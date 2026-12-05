@@ -4,14 +4,25 @@
 # into bin/<arch>/ by the release workflow.
 
 ARG DEBIAN_RELEASE=trixie
+# The base image's index digest (`sha256:…`). The release workflow requires
+# it; a local build without it takes whatever the tag points at.
+ARG DEBIAN_DIGEST=""
 
-FROM debian:${DEBIAN_RELEASE}-slim
+FROM debian:${DEBIAN_RELEASE}-slim${DEBIAN_DIGEST:+@${DEBIAN_DIGEST}}
 
 ARG DEBIAN_RELEASE
 ARG TARGETARCH
 # The jellyfin-ffmpeg package (major in the name) from the Jellyfin
 # repository; its ffmpeg lands under /usr/lib/jellyfin-ffmpeg.
 ARG JELLYFIN_FFMPEG_PACKAGE=jellyfin-ffmpeg8
+# Exact package versions (`apt-get install pkg=version`). The release
+# workflow requires the jellyfin-ffmpeg one; empty means the newest.
+ARG JELLYFIN_FFMPEG_VERSION=""
+ARG INTEL_VA_DRIVER_VERSION=""
+ARG MESA_VA_DRIVERS_VERSION=""
+# The only key apt trusts for the Jellyfin repository. The build stops if
+# the downloaded key file holds any other key.
+ARG JELLYFIN_KEY_FINGERPRINT=4918AABC486CA052358D778D49023CD01DE21A7B
 # Set by the release workflow; a local build leaves them empty.
 ARG SOURCE_URL=""
 ARG REVISION=""
@@ -21,18 +32,28 @@ LABEL org.opencontainers.image.title="scryer-transcode-worker" \
       org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.revision="${REVISION}"
 
+# On amd64 both VA-API drivers come from Debian main, or the build fails. The
+# non-free Intel build needs the non-free component, which this image does
+# not enable.
 RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl gnupg; \
     install -d -m 0755 /etc/apt/keyrings; \
-    curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key | gpg --dearmor -o /etc/apt/keyrings/jellyfin.gpg; \
+    curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key -o /tmp/jellyfin.key; \
+    fprs="$(gpg --show-keys --with-colons /tmp/jellyfin.key | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')"; \
+    if [ "$fprs" != "$JELLYFIN_KEY_FINGERPRINT" ]; then \
+        echo "the Jellyfin key file holds [$fprs], expected [$JELLYFIN_KEY_FINGERPRINT]" >&2; exit 1; \
+    fi; \
+    gpg --dearmor -o /etc/apt/keyrings/jellyfin.gpg /tmp/jellyfin.key; \
+    rm -f /tmp/jellyfin.key; \
     printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: %s\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/jellyfin.gpg\n' \
         "$DEBIAN_RELEASE" "$TARGETARCH" > /etc/apt/sources.list.d/jellyfin.sources; \
     apt-get update; \
-    apt-get install -y --no-install-recommends "$JELLYFIN_FFMPEG_PACKAGE"; \
+    apt-get install -y --no-install-recommends "${JELLYFIN_FFMPEG_PACKAGE}${JELLYFIN_FFMPEG_VERSION:+=$JELLYFIN_FFMPEG_VERSION}"; \
     if [ "$TARGETARCH" = amd64 ]; then \
-        apt-get install -y --no-install-recommends intel-media-va-driver-non-free mesa-va-drivers || \
-        apt-get install -y --no-install-recommends mesa-va-drivers; \
+        apt-get install -y --no-install-recommends \
+            "intel-media-va-driver${INTEL_VA_DRIVER_VERSION:+=$INTEL_VA_DRIVER_VERSION}" \
+            "mesa-va-drivers${MESA_VA_DRIVERS_VERSION:+=$MESA_VA_DRIVERS_VERSION}"; \
     fi; \
     apt-get purge -y curl gnupg; \
     apt-get autoremove -y; \
