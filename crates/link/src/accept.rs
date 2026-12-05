@@ -439,12 +439,8 @@ impl Leases {
     /// fails the target.
     pub fn seal(&self, up: &UploadLease, fin: &UploadFinish) -> Result<Sealed, LinkError> {
         let mut st = self.lock();
-        let j = st
-            .workers
-            .get_mut(&up.key.worker)
-            .and_then(|w| w.jobs.get_mut(&up.key.job))
-            .filter(|j| j.generation == up.key.generation)
-            .ok_or_else(unknown)?;
+        let j =
+            st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
         let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
         if t.phase != Phase::Open {
             return Err(mismatch("the target is no longer open"));
@@ -633,7 +629,13 @@ pub trait Handler: Send + Sync + 'static {
 /// Accept worker connections until the listener fails. Each handshake runs
 /// in its own task under a semaphore; the accept loop itself never waits
 /// on a peer.
-pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(listener: TcpListener, me: Arc<Identity>, policy: Arc<P>, limits: ServeLimits, handler: Arc<H>) {
+pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
+    listener: TcpListener,
+    me: Arc<Identity>,
+    policy: Arc<P>,
+    limits: ServeLimits,
+    handler: Arc<H>,
+) {
     let handshakes = Arc::new(Semaphore::new(limits.handshakes));
     let busy = Arc::new(Semaphore::new(limits.busy_answers));
     let connections = Arc::new(Semaphore::new(limits.connections));

@@ -69,7 +69,18 @@ fn replace(s: &mut String, bad: fn(char) -> bool) {
     if !s.chars().any(bad) {
         return;
     }
-    *s = s.chars().map(|c| if c == '\t' { ' ' } else if bad(c) { REPLACEMENT } else { c }).collect();
+    *s = s
+        .chars()
+        .map(|c| {
+            if c == '\t' {
+                ' '
+            } else if bad(c) {
+                REPLACEMENT
+            } else {
+                c
+            }
+        })
+        .collect();
 }
 
 /// Replace every character [`is_clean`] refuses with [`REPLACEMENT`] (a tab
@@ -99,7 +110,22 @@ mod tests {
 
     #[test]
     fn forged_lines_and_reordering_are_caught_and_replaced() {
-        for bad in ["a\nb", "a\rb", "\x1b[31mred", "x\u{7f}", "x\u{85}y", "evil\u{202E}txt.exe", "a\u{2066}b", "a\u{2028}b", "nul\0", "zero\u{200B}width", "bom\u{FEFF}", "tag\u{E0041}", "soft\u{00AD}hyphen", "word\u{2060}joiner"] {
+        for bad in [
+            "a\nb",
+            "a\rb",
+            "\x1b[31mred",
+            "x\u{7f}",
+            "x\u{85}y",
+            "evil\u{202E}txt.exe",
+            "a\u{2066}b",
+            "a\u{2028}b",
+            "nul\0",
+            "zero\u{200B}width",
+            "bom\u{FEFF}",
+            "tag\u{E0041}",
+            "soft\u{00AD}hyphen",
+            "word\u{2060}joiner",
+        ] {
             assert!(!is_clean(bad), "{bad:?}");
             assert!(!is_clean_name(bad), "{bad:?}");
             let mut s = bad.to_string();
