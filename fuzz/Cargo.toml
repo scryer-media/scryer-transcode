@@ -122,3 +122,10 @@ path = "fuzz_targets/enrolment.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "upload_leases"
+path = "fuzz_targets/upload_leases.rs"
+test = false
+doc = false
+bench = false

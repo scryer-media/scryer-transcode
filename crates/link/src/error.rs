@@ -65,7 +65,7 @@ pub mod codes {
     /// received so far, or overlaps bytes already received.
     pub const UPLOAD_OFFSET: &str = "LINK_UPLOAD_OFFSET";
     /// An upload would pass the bytes allowed for its target, job
-    /// or worker.
+    /// or worker, or the blocks or targets a job may hold.
     pub const UPLOAD_QUOTA: &str = "LINK_UPLOAD_QUOTA";
     /// An upload's finish does not match what was received: a gap,
     /// another size, or another CRC64-NVMe.

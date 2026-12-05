@@ -9,8 +9,9 @@
 //! - Upload assembly: a block is admitted only at or after the bytes already
 //!   received and inside a stated window ([`UploadLimits::window`]), never
 //!   overlapping another, within per-target, per-job and per-worker byte
-//!   caps. A finish is sealed only when every byte up to its size was
-//!   written (no hole is ever filled with zeros), and the final rename runs
+//!   caps. A block cut off before it was written gives its range back. A
+//!   finish is sealed only when every byte up to its size was written (no
+//!   hole is ever filled with zeros), and the final rename runs
 //!   under the lease lock after the lease is checked again
 //!   ([`Leases::commit`]).
 //! - [`h2_server_builder`] and [`serve`]: h2 limits, handshakes in their own
@@ -31,7 +32,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
 use crate::crypto::Identity;
 use crate::error::{ErrorKind, LinkError};
-use crate::handshake::{Accepted, ServerPolicy, refuse_busy, server_handshake};
+use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, server_handshake};
 use crate::messages::UploadFinish;
 
 /// Most concurrent h2 streams one worker may open. The worker uses one
@@ -71,6 +72,17 @@ pub fn h2_client_builder() -> h2::client::Builder {
 
 // ---------------------------------------------------------------- leases
 
+/// Most admitted blocks one target holds past the bytes it received in
+/// order (written out of order, or still being written). The worker keeps
+/// four blocks in flight per target.
+pub const MAX_PENDING_BLOCKS: usize = 256;
+/// Most such blocks one job holds across all its targets. The worker
+/// uploads one segment and the side stream at a time.
+pub const MAX_JOB_PENDING_BLOCKS: usize = 4096;
+/// Most upload targets one job lease keeps state for: every segment of
+/// every run of the job, and its side streams.
+pub const MAX_JOB_TARGETS: usize = 1 << 18;
+
 /// Byte bounds on what a worker uploads.
 #[derive(Debug, Clone, Copy)]
 pub struct UploadLimits {
@@ -86,6 +98,20 @@ impl Default for UploadLimits {
     fn default() -> Self {
         Self { window: 4 * MAX_UPLOAD_BLOCK as u64, per_worker: 1 << 40 }
     }
+}
+
+/// What one job lease holds for its uploads ([`Leases::upload_counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadCounts {
+    /// Targets the lease keeps state for.
+    pub targets: usize,
+    /// Admitted blocks past the bytes received in order, all targets
+    /// together.
+    pub pending_blocks: usize,
+    /// The most such blocks any one target holds.
+    pub most_on_one_target: usize,
+    /// Bytes the job's uploads count against its budget.
+    pub bytes: u64,
 }
 
 /// A job the core gives a worker.
@@ -114,23 +140,41 @@ struct TargetState {
     received: u64,
     /// Admitted blocks past `received`: start -> (end, written).
     ranges: BTreeMap<u64, (u64, bool)>,
+    /// The furthest end of any block ever admitted, written or not. A
+    /// finish must not be shorter, so no byte of a block given back can
+    /// lie past the finished size.
+    reached: u64,
     bytes: u64,
     phase: Phase,
 }
 
 impl TargetState {
     fn new() -> Self {
-        Self { received: 0, ranges: BTreeMap::new(), bytes: 0, phase: Phase::Open }
+        Self { received: 0, ranges: BTreeMap::new(), reached: 0, bytes: 0, phase: Phase::Open }
     }
 
-    fn advance(&mut self) {
+    /// Move `received` over the written blocks that now follow it in
+    /// order. Returns how many blocks it took off `ranges`.
+    fn advance(&mut self) -> usize {
+        let mut taken = 0;
         while let Some((&start, &(end, true))) = self.ranges.first_key_value() {
             if start != self.received {
                 break;
             }
             self.ranges.remove(&start);
             self.received = end;
+            taken += 1;
         }
+        taken
+    }
+
+    /// The target takes no more blocks; what it held past `received` is
+    /// dropped. Returns how many blocks that was.
+    fn fail(&mut self) -> usize {
+        self.phase = Phase::Failed;
+        let taken = self.ranges.len();
+        self.ranges.clear();
+        taken
     }
 
     fn overlaps(&self, start: u64, end: u64) -> bool {
@@ -148,6 +192,17 @@ struct JobLease {
     runs: HashSet<u32>,
     bytes: u64,
     targets: HashMap<Target, TargetState>,
+    /// Blocks held in `ranges` across all targets.
+    pending: usize,
+}
+
+impl JobLease {
+    /// Fail target `t` of this job and stop counting its pending blocks.
+    fn fail_target(&mut self, t: &Target) {
+        if let Some(t) = self.targets.get_mut(t) {
+            self.pending -= t.fail();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -284,7 +339,16 @@ impl Leases {
         }
         w.jobs.insert(
             g.job,
-            JobLease { generation, handle: g.handle, size: g.size, budget: g.output_budget, runs: HashSet::new(), bytes: 0, targets: HashMap::new() },
+            JobLease {
+                generation,
+                handle: g.handle,
+                size: g.size,
+                budget: g.output_budget,
+                runs: HashSet::new(),
+                bytes: 0,
+                targets: HashMap::new(),
+                pending: 0,
+            },
         );
     }
 
@@ -379,6 +443,21 @@ impl Leases {
         })
     }
 
+    /// What `worker`'s lease on `job` holds for its uploads, or `None`
+    /// without one. Exposed for diagnostics and the fuzz targets.
+    pub fn upload_counts(&self, worker: &str, job: &str) -> Option<UploadCounts> {
+        let st = self.lock();
+        let j = st.workers.get(worker)?.jobs.get(job)?;
+        let pending_blocks = j.targets.values().map(|t| t.ranges.len()).sum();
+        debug_assert_eq!(j.pending, pending_blocks, "the job's pending-block count drifted");
+        Some(UploadCounts {
+            targets: j.targets.len(),
+            pending_blocks,
+            most_on_one_target: j.targets.values().map(|t| t.ranges.len()).max().unwrap_or(0),
+            bytes: j.bytes,
+        })
+    }
+
     /// Whether the lease a value was made for still stands.
     pub fn current(&self, pass: &PassLease) -> bool {
         let st = self.lock();
@@ -388,10 +467,15 @@ impl Leases {
     /// Admit a block of `len` bytes at `offset`. It must start at or after
     /// the bytes the target has received, end within the window past them,
     /// overlap no other admitted block, and fit the target's, job's and
-    /// worker's caps; otherwise `LINK_UPLOAD_OFFSET`, `LINK_UPLOAD_QUOTA` or
-    /// `LINK_UPLOAD_MISMATCH` (the target was sealed or failed). The caller
+    /// worker's caps, and the target, its job and the job's other targets
+    /// hold no more than [`MAX_PENDING_BLOCKS`], [`MAX_JOB_PENDING_BLOCKS`]
+    /// (a block at the bytes received in order is exempt) and
+    /// [`MAX_JOB_TARGETS`]; otherwise `LINK_UPLOAD_OFFSET`,
+    /// `LINK_UPLOAD_QUOTA` or `LINK_UPLOAD_MISMATCH` (the target was sealed
+    /// or failed). A refused block leaves no state behind. The caller
     /// writes the bytes at `offset` and then calls [`Block::written`]; a
-    /// block dropped unwritten fails the target.
+    /// block dropped unwritten gives its range and its bytes back, so the
+    /// worker can send it again.
     pub fn admit(&self, up: &UploadLease, offset: u64, len: u64) -> Result<Block, LinkError> {
         let limits = self.limits;
         let mut st = self.lock();
@@ -406,7 +490,14 @@ impl Leases {
             return Err(LinkError::new(ErrorKind::UploadQuota, "past the largest output"));
         };
         let budget = j.budget;
-        let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
+        let fresh = TargetState::new();
+        let t = match j.targets.get(&up.target) {
+            Some(t) => t,
+            None if j.targets.len() >= MAX_JOB_TARGETS => {
+                return Err(LinkError::new(ErrorKind::UploadQuota, format!("the job's {MAX_JOB_TARGETS} upload targets")));
+            }
+            None => &fresh,
+        };
         if t.phase != Phase::Open {
             return Err(mismatch("the target is no longer open"));
         }
@@ -425,29 +516,59 @@ impl Leases {
         if *worker_bytes + len > limits.per_worker {
             return Err(LinkError::new(ErrorKind::UploadQuota, "the worker's upload budget"));
         }
+        // A block at the bytes received in order always goes in: it is the
+        // one that lets the target move on, and only one such block can be
+        // admitted at a time.
+        let in_order = offset == t.received;
+        if !in_order && t.ranges.len() >= MAX_PENDING_BLOCKS {
+            return Err(LinkError::new(ErrorKind::UploadQuota, format!("the target's {MAX_PENDING_BLOCKS} blocks past the bytes received in order")));
+        }
+        if !in_order && j.pending >= MAX_JOB_PENDING_BLOCKS {
+            return Err(LinkError::new(ErrorKind::UploadQuota, format!("the job's {MAX_JOB_PENDING_BLOCKS} blocks past the bytes received in order")));
+        }
+        let t = j.targets.entry(up.target).or_insert(fresh);
         t.ranges.insert(offset, (end, false));
+        t.reached = t.reached.max(end);
         t.bytes += len;
         j.bytes += len;
+        j.pending += 1;
         *worker_bytes += len;
         Ok(Block { state: self.state.clone(), up: up.clone(), offset, done: false })
     }
 
     /// Check a finish against what the target received: every byte below
-    /// `size` written and nothing past it, no block in flight. The target
+    /// `size` written, no block ever admitted past it, no block in flight.
+    /// The target
     /// then takes no more blocks. The caller checks the assembled bytes'
     /// CRC64-NVMe and then [`Leases::commit`]s; dropping the [`Sealed`]
     /// fails the target.
+    ///
+    /// A target that was sent no block is refused without keeping any
+    /// state, except for an empty side stream (a pass that wrote nothing to
+    /// its standard output): that one seals with size 0. An empty video
+    /// segment is never sealed.
     pub fn seal(&self, up: &UploadLease, fin: &UploadFinish) -> Result<Sealed, LinkError> {
         let mut st = self.lock();
         let j =
             st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
-        let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
+        let may_be_empty = matches!(up.target, Target::Side { .. });
+        let Some(t) = j.targets.get_mut(&up.target) else {
+            if fin.size != 0 || !may_be_empty {
+                return Err(mismatch(&format!("no block was received, the finish says {}", fin.size)));
+            }
+            if j.targets.len() >= MAX_JOB_TARGETS {
+                return Err(LinkError::new(ErrorKind::UploadQuota, format!("the job's {MAX_JOB_TARGETS} upload targets")));
+            }
+            j.targets.insert(up.target, TargetState { phase: Phase::Sealed, ..TargetState::new() });
+            return Ok(Sealed { state: self.state.clone(), up: up.clone(), size: 0, done: false });
+        };
         if t.phase != Phase::Open {
             return Err(mismatch("the target is no longer open"));
         }
-        if !t.ranges.is_empty() || t.received != fin.size {
-            t.phase = Phase::Failed;
-            return Err(mismatch(&format!("{} bytes received in order, the finish says {}", t.received, fin.size)));
+        if !t.ranges.is_empty() || t.received != fin.size || t.reached != fin.size || (fin.size == 0 && !may_be_empty) {
+            let received = t.received;
+            j.fail_target(&up.target);
+            return Err(mismatch(&format!("{received} bytes received in order, the finish says {}", fin.size)));
         }
         t.phase = Phase::Sealed;
         Ok(Sealed { state: self.state.clone(), up: up.clone(), size: fin.size, done: false })
@@ -484,20 +605,18 @@ impl Leases {
 
 fn fail_target(state: &Mutex<State>, up: &UploadLease, phase_from: &[Phase]) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = st
-        .workers
-        .get_mut(&up.key.worker)
-        .and_then(|w| w.jobs.get_mut(&up.key.job))
-        .filter(|j| j.generation == up.key.generation)
-        .and_then(|j| j.targets.get_mut(&up.target))
-        && phase_from.contains(&t.phase)
+    if let Some(j) = st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation)
+        && j.targets.get(&up.target).is_some_and(|t| phase_from.contains(&t.phase))
     {
-        t.phase = Phase::Failed;
+        j.fail_target(&up.target);
     }
 }
 
-/// An admitted block: write it, then [`Block::written`].
-#[must_use = "a block dropped unwritten fails its target"]
+/// An admitted block: write it, then [`Block::written`]. Dropping it
+/// unwritten (the connection went away mid-block) gives its range back, so
+/// the same bytes can be admitted again; drop it only once nothing more
+/// will be written for it.
+#[must_use = "a block dropped unwritten gives its range back"]
 pub struct Block {
     state: Arc<Mutex<State>>,
     up: UploadLease,
@@ -514,24 +633,38 @@ impl Block {
     pub fn written(mut self) {
         self.done = true;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = st
-            .workers
-            .get_mut(&self.up.key.worker)
-            .and_then(|w| w.jobs.get_mut(&self.up.key.job))
-            .filter(|j| j.generation == self.up.key.generation)
-            .and_then(|j| j.targets.get_mut(&self.up.target))
+        if let Some(j) =
+            st.workers.get_mut(&self.up.key.worker).and_then(|w| w.jobs.get_mut(&self.up.key.job)).filter(|j| j.generation == self.up.key.generation)
+            && let Some(t) = j.targets.get_mut(&self.up.target)
             && let Some(r) = t.ranges.get_mut(&self.offset)
         {
             r.1 = true;
-            t.advance();
+            j.pending -= t.advance();
         }
     }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
-        if !self.done {
-            fail_target(&self.state, &self.up, &[Phase::Open]);
+        if self.done {
+            return;
+        }
+        // Take the unwritten range off the target and give its bytes back
+        // to the target's, job's and worker's counts. A target that failed
+        // or a lease that changed meanwhile no longer holds the range.
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = st.workers.get_mut(&self.up.key.worker) else { return };
+        let WorkerLeases { jobs, bytes: worker_bytes } = w;
+        if let Some(j) = jobs.get_mut(&self.up.key.job).filter(|j| j.generation == self.up.key.generation)
+            && let Some(t) = j.targets.get_mut(&self.up.target)
+            && let Some(&(end, false)) = t.ranges.get(&self.offset)
+        {
+            t.ranges.remove(&self.offset);
+            let len = end - self.offset;
+            t.bytes -= len;
+            j.bytes -= len;
+            j.pending -= 1;
+            *worker_bytes -= len;
         }
     }
 }
@@ -576,6 +709,10 @@ pub struct ServeLimits {
     pub connections: usize,
     /// The whole handshake, and the h2 preface after it.
     pub handshake: Duration,
+    /// Each handshake frame the worker sends (its hello, its finish) must
+    /// arrive within this, so a slow or silent peer frees its handshake
+    /// slot well before `handshake`.
+    pub handshake_frame: Duration,
     /// A ping goes out this long after the last answer; an unanswered one
     /// ends the connection after `ping_timeout`.
     pub ping_every: Duration,
@@ -592,6 +729,7 @@ impl Default for ServeLimits {
             busy_answers: 16,
             connections: 1024,
             handshake: Duration::from_secs(30),
+            handshake_frame: Duration::from_secs(10),
             ping_every: Duration::from_secs(10),
             ping_timeout: Duration::from_secs(20),
             idle: Duration::from_secs(120),
@@ -639,6 +777,7 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
     let handshakes = Arc::new(Semaphore::new(limits.handshakes));
     let busy = Arc::new(Semaphore::new(limits.busy_answers));
     let connections = Arc::new(Semaphore::new(limits.connections));
+    let deadlines = HandshakeDeadlines { frame: limits.handshake_frame, total: limits.handshake };
     while let Ok((tcp, peer)) = listener.accept().await {
         let _ = tcp.set_nodelay(true);
         let slot = connections.clone().try_acquire_owned().ok().zip(handshakes.clone().try_acquire_owned().ok());
@@ -646,7 +785,7 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
             if let Ok(p) = busy.clone().try_acquire_owned() {
                 let me = me.clone();
                 tokio::spawn(async move {
-                    let _ = refuse_busy(tcp, &me, limits.handshake).await;
+                    let _ = refuse_busy(tcp, &me, deadlines).await;
                     drop(p);
                 });
             }
@@ -655,7 +794,7 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
         let (me, policy, handler) = (me.clone(), policy.clone(), handler.clone());
         tokio::spawn(async move {
             let opened = async {
-                let (stream, accepted) = server_handshake(tcp, &me, &*policy, limits.handshake).await?;
+                let (stream, accepted) = server_handshake(tcp, peer, &me, &*policy, deadlines).await?;
                 let conn = tokio::time::timeout(limits.handshake, h2_server_builder().handshake::<_, Bytes>(stream))
                     .await
                     .map_err(|_| LinkError::new(ErrorKind::Timeout, "h2 preface"))??;
@@ -804,15 +943,52 @@ mod tests {
     }
 
     #[test]
-    fn a_finish_with_a_hole_or_a_lost_block_fails_the_target() {
+    fn a_finish_with_a_hole_fails_the_target() {
         let l = leases();
         let up = upload(&l, Target::Video { run: 0, index: 1 });
         l.admit(&up, 10, 10).unwrap().written();
         assert_eq!(l.seal(&up, &UploadFinish { size: 20, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "failed for good");
+    }
+
+    /// A block cut off before it was written gives its range and its bytes
+    /// back and can be sent again; the overlap, window and budget checks
+    /// still hold, and no finish can stop short of any block ever admitted.
+    #[test]
+    fn a_block_dropped_unwritten_can_be_sent_again() {
+        let l = Leases::new(UploadLimits { window: 100, per_worker: 1 << 20 });
+        l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 30 });
+        l.allow_run(W, "job-1", 0);
         let up = upload(&l, Target::Video { run: 0, index: 2 });
-        drop(l.admit(&up, 0, 10).unwrap());
-        assert_eq!(l.admit(&up, 10, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "a block dropped unwritten fails the target");
+        let held = l.admit(&up, 0, 10).unwrap();
+        drop(l.admit(&up, 10, 20).unwrap());
+        assert_eq!(job_state(&l, |j| (j.bytes, j.pending, j.targets[&up.target].bytes)), (10, 1, 10), "the dropped block's bytes are back");
+        assert_eq!(l.admit(&up, 5, 10).err().unwrap().kind(), ErrorKind::UploadOffset, "a held block still refuses overlap");
+        assert_eq!(l.admit(&up, 10, 21).err().unwrap().kind(), ErrorKind::UploadQuota, "the budget still holds");
+        // The same range again, written this time.
+        l.admit(&up, 10, 20).unwrap().written();
+        held.written();
+        l.commit(l.seal(&up, &UploadFinish { size: 30, crc: 0 }).unwrap(), || Ok(())).unwrap();
+
+        // Sent again shorter: the finish may not stop before the dropped
+        // block's end, so none of its bytes can lie past the output.
+        let up = upload(&l, Target::Video { run: 0, index: 3 });
+        l.end(W, "job-1");
+        l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 30 });
+        l.allow_run(W, "job-1", 0);
+        let up = upload(&l, up.target);
+        l.admit(&up, 0, 10).unwrap().written();
+        drop(l.admit(&up, 10, 20).unwrap());
+        l.admit(&up, 10, 5).unwrap().written();
+        assert_eq!(l.seal(&up, &UploadFinish { size: 15, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+
+        // A block dropped after its target failed or its lease changed
+        // changes nothing.
+        let up = upload(&l, Target::Video { run: 0, index: 4 });
+        let late = l.admit(&up, 0, 5).unwrap();
+        l.end(W, "job-1");
+        drop(late);
+        assert!(l.lock().workers.get(W).is_none());
     }
 
     #[test]
@@ -836,6 +1012,94 @@ mod tests {
         assert_eq!(l.admit(&ub, 15, 1).err().unwrap().kind(), ErrorKind::UploadQuota, "the worker's budget");
         l.end(W, "a");
         l.admit(&ub, 15, 1).unwrap().written();
+    }
+
+    fn job_state<T>(l: &Leases, f: impl FnOnce(&JobLease) -> T) -> T {
+        f(&l.lock().workers[W].jobs["job-1"])
+    }
+
+    fn target_lease(up: &UploadLease, target: Target) -> UploadLease {
+        UploadLease { key: up.key.clone(), target }
+    }
+
+    /// Small blocks with gaps between them cannot grow a target's or a
+    /// job's state past the pending-block caps, and refusals keep nothing.
+    #[test]
+    fn pending_blocks_are_capped_per_target_and_per_job() {
+        let l = leases();
+        let up = upload(&l, Target::Video { run: 0, index: 0 });
+        for i in 0..MAX_PENDING_BLOCKS as u64 {
+            l.admit(&up, 1 + 2 * i, 1).unwrap().written();
+        }
+        let e = l.admit(&up, 1 + 2 * MAX_PENDING_BLOCKS as u64, 1).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::UploadQuota);
+        assert_eq!(job_state(&l, |j| (j.pending, j.targets[&up.target].ranges.len())), (MAX_PENDING_BLOCKS, MAX_PENDING_BLOCKS));
+        assert_eq!(
+            l.upload_counts(W, "job-1"),
+            Some(UploadCounts { targets: 1, pending_blocks: MAX_PENDING_BLOCKS, most_on_one_target: MAX_PENDING_BLOCKS, bytes: MAX_PENDING_BLOCKS as u64 })
+        );
+        assert_eq!(l.upload_counts(W, "job-2"), None);
+        // Filling the first gap lets the target move on in order.
+        l.admit(&up, 0, 1).unwrap().written();
+        assert_eq!(job_state(&l, |j| (j.pending, j.targets[&up.target].received)), (MAX_PENDING_BLOCKS - 1, 2));
+
+        let l = leases();
+        let up = upload(&l, Target::Video { run: 0, index: 0 });
+        let per_target = MAX_PENDING_BLOCKS as u64;
+        let targets = (MAX_JOB_PENDING_BLOCKS as u64).div_ceil(per_target) as u32;
+        let mut held = 0;
+        'fill: for index in 0..targets {
+            let t = target_lease(&up, Target::Video { run: 0, index });
+            for i in 0..per_target {
+                if held == MAX_JOB_PENDING_BLOCKS {
+                    break 'fill;
+                }
+                l.admit(&t, 1 + 2 * i, 1).unwrap().written();
+                held += 1;
+            }
+        }
+        let t = target_lease(&up, Target::Video { run: 0, index: targets });
+        assert_eq!(l.admit(&t, 1, 1).err().unwrap().kind(), ErrorKind::UploadQuota);
+        assert_eq!(job_state(&l, |j| (j.pending, j.targets.len())), (MAX_JOB_PENDING_BLOCKS, targets as usize), "a refused block keeps no target");
+        // A target that fails gives its pending blocks back.
+        let first = target_lease(&up, Target::Video { run: 0, index: 0 });
+        assert_eq!(l.seal(&first, &UploadFinish { size: 1, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(job_state(&l, |j| j.pending), MAX_JOB_PENDING_BLOCKS - MAX_PENDING_BLOCKS);
+        l.admit(&t, 1, 1).unwrap().written();
+    }
+
+    #[test]
+    fn upload_targets_are_capped_per_job() {
+        let l = leases();
+        let up = upload(&l, Target::Video { run: 0, index: 0 });
+        for index in 0..MAX_JOB_TARGETS as u32 {
+            l.admit(&target_lease(&up, Target::Video { run: 0, index }), 0, 1).unwrap().written();
+        }
+        let next = target_lease(&up, Target::Video { run: 0, index: MAX_JOB_TARGETS as u32 });
+        assert_eq!(l.admit(&next, 0, 1).err().unwrap().kind(), ErrorKind::UploadQuota);
+        let side = target_lease(&up, Target::Side { run: 0 });
+        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadQuota);
+        assert_eq!(job_state(&l, |j| j.targets.len()), MAX_JOB_TARGETS);
+        // Targets that already have state still finish.
+        l.commit(l.seal(&up, &UploadFinish { size: 1, crc: 0 }).unwrap(), || Ok(())).unwrap();
+    }
+
+    /// A finish for a target that was sent nothing keeps no state and seals
+    /// only an empty side stream; an empty video segment never seals.
+    #[test]
+    fn a_finish_without_blocks_seals_only_an_empty_side_stream() {
+        let l = leases();
+        let up = upload(&l, Target::Video { run: 0, index: 7 });
+        assert_eq!(l.seal(&up, &UploadFinish { size: 10, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&up, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        let side = upload(&l, Target::Side { run: 0 });
+        assert_eq!(l.seal(&side, &UploadFinish { size: 10, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(job_state(&l, |j| j.targets.len()), 0, "refused finishes keep no state");
+        // A refused finish did not fail the target: blocks still go in.
+        l.admit(&up, 0, 10).unwrap().written();
+        l.commit(l.seal(&up, &UploadFinish { size: 10, crc: 0 }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).unwrap(), || Ok(())).unwrap();
+        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch, "committed once");
     }
 
     /// The rename runs only while the lease stands, under the same lock.
