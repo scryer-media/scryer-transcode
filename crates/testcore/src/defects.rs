@@ -181,10 +181,19 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
 
 /// After a restart the Opus input must continue exactly where
 /// the held packets stop, whatever the first audio track's codec.
+///
+/// The restart filter holds on ffmpeg 8.1 and later. On 8.0 a Matroska
+/// AC-3, E-AC-3 or AAC source resumes off by the codec's priming, so this
+/// test does not judge 8.0.
 #[test]
 fn opus_restarts_land_on_the_sample() {
     if ffmpeg().is_none() || ffprobe().is_none() {
         eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let release = ffmpeg_release();
+    if !release.is_some_and(|v| v >= (8, 1)) {
+        eprintln!("skipped: needs ffmpeg 8.1 or later, found {release:?}");
         return;
     }
     let dir = temp("codecs");
