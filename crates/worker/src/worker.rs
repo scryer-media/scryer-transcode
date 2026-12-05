@@ -339,30 +339,37 @@ impl Worker {
         let rechecks = self.clone();
         tokio::spawn(async move { rechecks.recheck_loop().await });
         let saved = state::load(&self.cfg.state).context("state folder")?;
-        let enrolled = saved.as_ref().is_some_and(|s| s.core.is_some());
-        // An enrolled worker ignores the enrolment string, so a fixed start
-        // command can name the enrolment file on every start.
-        if enrolled && self.cfg.enrol.is_some() {
-            self.log.info("worker::link", "already enrolled: the enrolment string is ignored");
-        }
-        let mut pending = match (enrolled, &self.cfg.enrol) {
-            (true, _) => None,
-            (false, None) => bail!("not enrolled: give the enrolment string from the core"),
-            (false, Some(s)) => Some(Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?),
-        };
-        if let Some(e) = &pending {
-            self.log.add_secret(&e.token);
-        }
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
-        let (id, mut core) = match saved {
-            Some(s) => (s.id, s.core),
+        let (id, mut core, saved_mac) = match saved {
+            Some(s) => (s.id, s.core, s.enrol_mac),
             None => {
                 let id = Identity::generate();
                 state::save_key(&self.cfg.state, &id).context("state folder")?;
-                (id, None)
+                (id, None, None)
             }
         };
+        // A fixed start command can name the enrolment file on every start:
+        // the string this worker enrolled with is recognised by its keyed
+        // hash and ignored, and a different one is a new enrolment to try.
+        let given = self.cfg.enrol.as_ref().map(|s| (s, state::enrol_mac(&id, s)));
+        let mut pending = match (&core, given) {
+            (None, None) => bail!("not enrolled: give the enrolment string from the core"),
+            (Some(_), None) => None,
+            (Some(_), Some((_, mac))) if saved_mac.as_deref().is_none_or(|m| scryer_transcode_link::crypto::secret_eq(m.as_bytes(), mac.as_bytes())) => {
+                self.log.info("worker::link", "already enrolled with this enrolment string: it is ignored");
+                None
+            }
+            (_, Some((s, mac))) => {
+                if core.is_some() {
+                    self.log.info("worker::link", "a new enrolment string was given: enrolling again");
+                }
+                Some((Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?, mac))
+            }
+        };
+        if let Some((e, _)) = &pending {
+            self.log.add_secret(&e.token);
+        }
         let mut backoff = self.cfg.intervals.backoff_min;
         let mut attempt = 0u64;
         loop {
@@ -370,25 +377,42 @@ impl Worker {
                 return Ok(());
             }
             attempt += 1;
-            let r = match (&core, &pending) {
-                (Some((public, addr)), _) => {
+            let r = match (&pending, &core) {
+                (Some((e, mac)), _) => {
+                    let addr = self.cfg.core.clone().unwrap_or_else(|| e.address.clone());
+                    self.dial(&addr, &id, &CorePin::Fingerprint(e.fingerprint.clone()), Some((&e.token, mac))).await
+                }
+                (None, Some((public, addr))) => {
                     let addr = self.cfg.core.clone().unwrap_or_else(|| addr.clone());
                     self.dial(&addr, &id, &CorePin::Key(public.clone()), None).await
                 }
-                (None, Some(e)) => {
-                    let addr = self.cfg.core.clone().unwrap_or_else(|| e.address.clone());
-                    self.dial(&addr, &id, &CorePin::Fingerprint(e.fingerprint.clone()), Some(&e.token)).await
-                }
                 (None, None) => unreachable!("checked above"),
             };
-            if core.is_none()
+            if let Some((_, mac)) = &pending
                 && let Some(s) = state::load(&self.cfg.state).context("state folder")?
                 && s.core.is_some()
+                && s.enrolled_with(mac)
             {
                 core = s.core;
-                if let Some(e) = pending.take() {
+                if let Some((e, _)) = pending.take() {
                     self.log.forget_secret(&e.token);
                 }
+            }
+            // A new enrolment string that did not enrol leaves the existing
+            // enrolment in use; the next start tries the string again.
+            if core.is_some()
+                && let Some((e, _)) = pending.take()
+            {
+                self.log.forget_secret(&e.token);
+                let code = r.as_ref().err().and_then(|e| e.downcast_ref::<LinkError>()).map_or(ErrorKind::Io.code(), LinkError::code);
+                self.log.with(
+                    Level::Warn,
+                    "worker::link",
+                    "the new enrolment string did not enrol this worker; the existing enrolment is kept",
+                    vec![("code".into(), code.into())],
+                );
+                attempt = 0;
+                continue;
             }
             if self.shutdown.is_cancelled() {
                 return Ok(());
@@ -450,16 +474,16 @@ impl Worker {
     }
 
     /// One connection. `Ok(true)` when a session ran and ended.
-    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, token: Option<&str>) -> anyhow::Result<bool> {
+    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, enrol: Option<(&str, &str)>) -> anyhow::Result<bool> {
         let t = &self.cfg.timeouts;
         let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
         let _ = tcp.set_nodelay(true);
         let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: self.cfg.distribution };
         let name = self.cfg.name.as_deref().unwrap_or("");
-        let link = client_handshake(tcp, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await?;
+        let link = client_handshake(tcp, id, pin, ClientHello { token: enrol.map(|e| e.0), name, facts: &facts }, t.handshake).await?;
         *self.clock.lock().unwrap() = Some(link.clock);
-        if token.is_some() {
-            state::save_core(&self.cfg.state, &link.core_public, addr).context("state folder")?;
+        if let Some((_, mac)) = enrol {
+            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context("state folder")?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));

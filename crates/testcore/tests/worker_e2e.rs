@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use scryer_transcode_link::api::{Target, UNIT};
 use scryer_transcode_link::crc64;
+use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::messages::{Arg, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::compose::*;
@@ -61,8 +62,13 @@ fn compose(dir: &Path) -> Composed {
 }
 
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
+    start_worker_with(core, state, scratch, enrol.then(|| core.enrolment()), cache_units).await
+}
+
+/// Starts a worker that dials `core`, given `enrol` as its enrolment string.
+async fn start_worker_with(core: &TestCore, state: &Path, scratch: &Path, enrol: Option<String>, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
     let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg_under_test().unwrap());
-    cfg.enrol = enrol.then(|| core.enrolment());
+    cfg.enrol = enrol;
     cfg.core = Some(core.addr.to_string());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = cache_units;
@@ -235,22 +241,67 @@ async fn spill_outlives_the_link_and_the_process() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The next connection `core` accepts: whether the worker enrolled on it.
+async fn next_connection(core: &TestCore) -> bool {
+    core.wait_for(LIMIT, |e| if let Event::Connected(a) = e { Some(a.enrolled_now) } else { None }).await.expect("a connection")
+}
+
+/// Stops a worker. It does not redial once told to stop, and the next
+/// worker starts only when this one has let go of the scratch folder.
+fn stop_worker(w: Arc<Worker>, stop: CancellationToken) {
+    stop.cancel();
+    drop(w);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test")]
-async fn an_enrolled_worker_ignores_the_enrolment_string() {
-    let dir = temp("e2e-reenrol");
+async fn an_enrolled_worker_ignores_the_string_it_enrolled_with() {
+    let dir = temp("e2e-reenrol-same");
     let (state, scratch) = (dir.join("state"), dir.join("scratch"));
     let core = TestCore::start().await.unwrap();
     let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
-    // The first check-in follows the saved enrolment.
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in from the enrolled worker");
-    assert!(state.join("core.pub").exists(), "enrolled");
-    // No redial from the first worker: it is told to stop, and the second
-    // one starts only once the first has let go of the scratch folder.
-    stop.cancel();
-    drop(w);
+    assert!(next_connection(&core).await, "the first connection enrols");
+    stop_worker(w, stop);
     let (_w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
-    core.wait_for(LIMIT, |e| matches!(e, Event::Connected(_)).then_some(())).await.expect("a connection after the restart, enrolment string given again");
+    assert!(!next_connection(&core).await, "the same string again: connected with the saved key, not enrolled again");
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test")]
+async fn a_new_enrolment_string_enrols_the_worker_again() {
+    let dir = temp("e2e-reenrol-new");
+    let (state, scratch) = (dir.join("state"), dir.join("scratch"));
+    let first = TestCore::start().await.unwrap();
+    let (w, stop) = start_worker(&first, &state, &scratch, true, 2).await;
+    assert!(next_connection(&first).await);
+    stop_worker(w, stop);
+    // Another core's string: the worker enrols there and pins its key.
+    let second = TestCore::start().await.unwrap();
+    let (w, stop) = start_worker(&second, &state, &scratch, true, 2).await;
+    assert!(next_connection(&second).await, "enrolled with the second core");
+    stop_worker(w, stop);
+    let (_w, stop) = start_worker(&second, &state, &scratch, true, 2).await;
+    assert!(!next_connection(&second).await, "the second string is now the one it enrolled with");
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test")]
+async fn a_refused_new_string_keeps_the_existing_enrolment() {
+    let dir = temp("e2e-reenrol-refused");
+    let (state, scratch) = (dir.join("state"), dir.join("scratch"));
+    let core = TestCore::start().await.unwrap();
+    let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
+    assert!(next_connection(&core).await);
+    stop_worker(w, stop);
+    // A different string for the same core, with a token it does not know.
+    let mut other = Enrolment::parse(&core.enrolment()).unwrap();
+    other.token = "not-the-token".into();
+    let (_w, stop) = start_worker_with(&core, &state, &scratch, Some(other.encode()), 2).await;
+    assert!(!next_connection(&core).await, "the refused string enrols nothing; the saved enrolment connects");
     stop.cancel();
     let _ = std::fs::remove_dir_all(&dir);
 }

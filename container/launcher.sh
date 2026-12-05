@@ -44,7 +44,9 @@ fi
 say "$version"
 
 set -- --image --ffmpeg "$ffmpeg" --state "$state" --scratch "$scratch" "$@"
-if [ -n "${SCRYER_TRANSCODE_ENROL_FILE:-}" ] && [ ! -s "$state/core.pub" ]; then
+# Given on every start: the worker ignores the string it enrolled with and
+# enrols again when the file holds a new one.
+if [ -n "${SCRYER_TRANSCODE_ENROL_FILE:-}" ]; then
     set -- "$@" --enrol-file "$SCRYER_TRANSCODE_ENROL_FILE"
 fi
 exec /usr/local/bin/scryer-transcode-worker "$@"
