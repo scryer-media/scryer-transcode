@@ -129,3 +129,10 @@ path = "fuzz_targets/guard.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "upload_leases"
+path = "fuzz_targets/upload_leases.rs"
+test = false
+doc = false
+bench = false

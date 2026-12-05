@@ -100,6 +100,20 @@ impl Default for UploadLimits {
     }
 }
 
+/// What one job lease holds for its uploads ([`Leases::upload_counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadCounts {
+    /// Targets the lease keeps state for.
+    pub targets: usize,
+    /// Admitted blocks past the bytes received in order, all targets
+    /// together.
+    pub pending_blocks: usize,
+    /// The most such blocks any one target holds.
+    pub most_on_one_target: usize,
+    /// Bytes the job's uploads count against its budget.
+    pub bytes: u64,
+}
+
 /// A job the core gives a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobGrant {
@@ -426,6 +440,21 @@ impl Leases {
                 }
                 Authorized::Report { pass: PassLease { key: key(j, l), run } }
             }
+        })
+    }
+
+    /// What `worker`'s lease on `job` holds for its uploads, or `None`
+    /// without one. Exposed for diagnostics and the fuzz targets.
+    pub fn upload_counts(&self, worker: &str, job: &str) -> Option<UploadCounts> {
+        let st = self.lock();
+        let j = st.workers.get(worker)?.jobs.get(job)?;
+        let pending_blocks = j.targets.values().map(|t| t.ranges.len()).sum();
+        debug_assert_eq!(j.pending, pending_blocks, "the job's pending-block count drifted");
+        Some(UploadCounts {
+            targets: j.targets.len(),
+            pending_blocks,
+            most_on_one_target: j.targets.values().map(|t| t.ranges.len()).max().unwrap_or(0),
+            bytes: j.bytes,
         })
     }
 
@@ -1005,6 +1034,11 @@ mod tests {
         let e = l.admit(&up, 1 + 2 * MAX_PENDING_BLOCKS as u64, 1).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::UploadQuota);
         assert_eq!(job_state(&l, |j| (j.pending, j.targets[&up.target].ranges.len())), (MAX_PENDING_BLOCKS, MAX_PENDING_BLOCKS));
+        assert_eq!(
+            l.upload_counts(W, "job-1"),
+            Some(UploadCounts { targets: 1, pending_blocks: MAX_PENDING_BLOCKS, most_on_one_target: MAX_PENDING_BLOCKS, bytes: MAX_PENDING_BLOCKS as u64 })
+        );
+        assert_eq!(l.upload_counts(W, "job-2"), None);
         // Filling the first gap lets the target move on in order.
         l.admit(&up, 0, 1).unwrap().written();
         assert_eq!(job_state(&l, |j| (j.pending, j.targets[&up.target].received)), (MAX_PENDING_BLOCKS - 1, 2));
