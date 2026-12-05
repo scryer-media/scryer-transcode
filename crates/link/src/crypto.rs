@@ -44,6 +44,13 @@ pub fn worker_id(public: &[u8]) -> String {
     fingerprint(public)
 }
 
+/// Whether two secrets (enrolment tokens) are equal, in time that depends
+/// only on their lengths: both are hashed and the digests compared in
+/// constant time.
+pub fn secret_eq(a: &[u8], b: &[u8]) -> bool {
+    blake3::hash(a) == blake3::hash(b)
+}
+
 /// CRC64-NVMe of a block (READ answers, uploads, the CRC exchange).
 pub fn crc64(data: &[u8]) -> u64 {
     crc_turbo::crc64_nvme(data)

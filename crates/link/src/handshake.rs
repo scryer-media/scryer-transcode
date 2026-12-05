@@ -386,15 +386,32 @@ pub enum WorkerRecord {
     Revoked {
         public: Vec<u8>,
     },
+    /// The store has no record of this worker id: a definite miss.
     Unknown,
+    /// The store could not answer (an error, a timeout). The worker is
+    /// refused with the retryable `LINK_BUSY`, never `LINK_WORKER_UNKNOWN`,
+    /// which makes a worker stop for good.
+    Unavailable,
 }
 
 /// The core's decisions about workers and tokens.
 pub trait ServerPolicy: Send + Sync {
+    /// Whether to spend work on this hello at all, asked before any
+    /// signature check, key encapsulation or store lookup. `enrol` is true
+    /// for an enrolling worker (nothing about it is known yet). The core
+    /// rate-limits here, per source address and overall; a `false` is
+    /// answered with the retryable `LINK_BUSY`.
+    fn admit(&self, enrol: bool) -> bool {
+        let _ = enrol;
+        true
+    }
     fn lookup(&self, worker_id: &str) -> WorkerRecord;
     /// Check the token (issued, unexpired, unused or burned by this same
     /// key), burn it and store the worker. A worker whose Welcome was lost
-    /// presents the same key and token again and must be accepted.
+    /// presents the same key and token again and must be accepted. A store
+    /// failure returns [`ErrorKind::Busy`], so the worker tries again.
+    /// `name` is a clean name ([`crate::text::is_clean_name`]) of at most
+    /// [`MAX_NAME`] bytes.
     fn enrol(&self, token: &str, public: &[u8], name: &str) -> Result<(), ErrorKind>;
 }
 
@@ -460,6 +477,10 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let hello = parse_hello(&hello_bytes)?;
+    if !policy.admit(hello.enrol) {
+        write_frame(&mut io, &refuse(ErrorKind::Busy)).await?;
+        return Err(LinkError::new(ErrorKind::Busy, "not admitted"));
+    }
     let mut known: Option<(Vec<u8>, String, String)> = None;
     if !hello.enrol {
         let wid = hex(hello.worker_id);
@@ -467,6 +488,10 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
             WorkerRecord::Enrolled { public, name } => (Some(public), false, name),
             WorkerRecord::Revoked { public } => (Some(public), true, String::new()),
             WorkerRecord::Unknown => (None, false, String::new()),
+            WorkerRecord::Unavailable => {
+                write_frame(&mut io, &refuse(ErrorKind::Busy)).await?;
+                return Err(LinkError::new(ErrorKind::Busy, format!("worker store unavailable for {wid}")));
+            }
         };
         // The same work on every path, so timing does not tell them apart.
         let signed_ok = match &key {
@@ -500,7 +525,10 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let mut stream = SecureStream::new(io, *c2w, Direction::CoreToWorker, *w2c);
     let fin_bytes = read_frame(&mut stream).await?;
     let fin = parse_finish(&fin_bytes)?;
-    let name = String::from_utf8_lossy(fin.name).into_owned();
+    let name = match std::str::from_utf8(fin.name) {
+        Ok(n) if crate::text::is_clean_name(n) => n.to_string(),
+        _ => return Err(LinkError::new(ErrorKind::TextUnprintable, "worker name")),
+    };
     let welcome_refuse = |kind: ErrorKind| tlv(&[kind.code().as_bytes(), b""]);
     let accepted = match known {
         Some((public, stored_name, wid)) => {
@@ -538,9 +566,19 @@ mod tests {
     struct Policy {
         worker: Mutex<Option<(Vec<u8>, String)>>,
         revoked: Mutex<bool>,
+        store_down: Mutex<bool>,
+        refuse_enrol: Mutex<bool>,
+        lookups: Mutex<u32>,
     }
     impl ServerPolicy for Policy {
+        fn admit(&self, enrol: bool) -> bool {
+            !(enrol && *self.refuse_enrol.lock().unwrap())
+        }
         fn lookup(&self, id: &str) -> WorkerRecord {
+            *self.lookups.lock().unwrap() += 1;
+            if *self.store_down.lock().unwrap() {
+                return WorkerRecord::Unavailable;
+            }
             match &*self.worker.lock().unwrap() {
                 Some((p, _)) if *self.revoked.lock().unwrap() && worker_id(p) == id => WorkerRecord::Revoked { public: p.clone() },
                 Some((p, n)) if worker_id(p) == id => WorkerRecord::Enrolled { public: p.clone(), name: n.clone() },
@@ -669,6 +707,47 @@ mod tests {
         let (c, _) = run(&core, &policy, &Identity::generate(), CorePin::Fingerprint(Identity::generate().fingerprint()), Some("good")).await;
         assert_eq!(c.err().unwrap().kind(), ErrorKind::CoreFingerprint);
         assert!(policy.worker.lock().unwrap().is_none(), "the token reached the core");
+    }
+
+    /// A store that cannot answer is a retryable refusal, never the final
+    /// `WORKER_UNKNOWN`; an enrol hello the core does not admit costs no
+    /// lookup or crypto and is retryable too; a worker name with a control
+    /// character is refused before the policy sees it.
+    #[tokio::test]
+    async fn store_errors_and_admission_are_retryable_and_names_are_clean() {
+        let core = Arc::new(Identity::generate());
+        let worker = Identity::generate();
+        let policy = Arc::new(Policy::default());
+        let pin = || CorePin::Key(core.public().to_vec());
+        run(&core, &policy, &worker, CorePin::Fingerprint(core.fingerprint()), Some("good")).await.0.unwrap();
+        *policy.store_down.lock().unwrap() = true;
+        let (c, s) = run(&core, &policy, &worker, pin(), None).await;
+        let e = c.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Busy);
+        assert!(!e.is_final());
+        assert_eq!(s.unwrap_err().kind(), ErrorKind::Busy);
+        *policy.store_down.lock().unwrap() = false;
+        run(&core, &policy, &worker, pin(), None).await.0.unwrap();
+
+        let fresh = Arc::new(Policy::default());
+        *fresh.refuse_enrol.lock().unwrap() = true;
+        let (c, s) = run(&core, &fresh, &Identity::generate(), CorePin::Fingerprint(core.fingerprint()), Some("good")).await;
+        assert_eq!(c.err().unwrap().kind(), ErrorKind::Busy);
+        assert_eq!(s.unwrap_err().kind(), ErrorKind::Busy);
+        assert!(fresh.worker.lock().unwrap().is_none());
+        assert_eq!(*fresh.lookups.lock().unwrap(), 0);
+
+        let fresh = Arc::new(Policy::default());
+        for bad in ["Evil\nWorker", "x\u{202E}y", "\x1b[2J"] {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (cc, p) = (core.clone(), fresh.clone());
+            let server = tokio::spawn(async move { server_handshake(b, &cc, p.as_ref(), T).await.map(|_| ()) });
+            let f = facts();
+            let pin = CorePin::Fingerprint(core.fingerprint());
+            let _ = client_handshake(a, &Identity::generate(), &pin, ClientHello { token: Some("good"), name: bad, facts: &f }, T).await;
+            assert_eq!(server.await.unwrap().unwrap_err().kind(), ErrorKind::TextUnprintable, "{bad:?}");
+        }
+        assert!(fresh.worker.lock().unwrap().is_none(), "an unclean name reached the store");
     }
 
     /// §9.12: an unknown key and a known key with a bad signature get the

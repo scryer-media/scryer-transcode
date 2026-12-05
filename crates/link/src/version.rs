@@ -49,7 +49,13 @@ impl ProtocolRange {
         let b: [u8; 8] = b.try_into().ok()?;
         let current = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         let min = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
-        (min >= 1 && min <= current).then_some(Self { current, min })
+        let r = Self { current, min };
+        r.is_valid().then_some(r)
+    }
+
+    /// `1 <= min <= current`.
+    pub fn is_valid(self) -> bool {
+        self.min >= 1 && self.min <= self.current
     }
 }
 

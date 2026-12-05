@@ -13,6 +13,7 @@
 //! [`handshake::ServerPolicy`]. Every error carries an [`ErrorKind`] with a
 //! stable code.
 
+pub mod accept;
 pub mod api;
 pub mod body;
 pub mod checkin;
@@ -23,6 +24,7 @@ pub mod handshake;
 pub mod log;
 pub mod messages;
 pub mod record;
+pub mod text;
 pub mod version;
 
 pub use crypto::{Identity, crc64, fingerprint, worker_id};

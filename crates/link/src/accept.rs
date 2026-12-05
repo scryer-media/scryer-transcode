@@ -1,0 +1,855 @@
+//! The accepting side's guard rails, so a core built on this crate gets the
+//! safe behaviour by default:
+//!
+//! - [`Leases`]: every request that names a source handle, a job, an upload
+//!   target or a run resolves through the authenticated worker id to the
+//!   lease the core granted it ([`Leases::authorize`]). A handler only ever
+//!   holds an [`Authorized`] value; the job behind it is reachable only
+//!   through the lease, and refusals carry `LINK_LEASE_UNKNOWN`.
+//! - Upload assembly: a block is admitted only at or after the bytes already
+//!   received and inside a stated window ([`UploadLimits::window`]), never
+//!   overlapping another, within per-target, per-job and per-worker byte
+//!   caps. A finish is sealed only when every byte up to its size was
+//!   written (no hole is ever filled with zeros), and the final rename runs
+//!   under the lease lock after the lease is checked again
+//!   ([`Leases::commit`]).
+//! - [`h2_server_builder`] and [`serve`]: h2 limits, handshakes in their own
+//!   tasks under a semaphore, a cap on open connections, keep-alive pings
+//!   and an idle timeout.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, Semaphore};
+
+use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
+use crate::crypto::Identity;
+use crate::error::{ErrorKind, LinkError};
+use crate::handshake::{Accepted, ServerPolicy, refuse_busy, server_handshake};
+use crate::messages::UploadFinish;
+
+/// Most concurrent h2 streams one worker may open. The worker uses one
+/// control stream, a heartbeat, a log post, a few reads and four upload
+/// blocks per file.
+pub const MAX_STREAMS: u32 = 64;
+/// Largest header block either side accepts.
+pub const MAX_HEADER_LIST: u32 = 16 * 1024;
+/// h2 frame size both sides use.
+pub const MAX_FRAME: u32 = 1 << 20;
+
+/// The core's h2 settings for a worker connection.
+pub fn h2_server_builder() -> h2::server::Builder {
+    let mut b = h2::server::Builder::new();
+    b.initial_window_size(crate::api::H2_WINDOW)
+        .initial_connection_window_size(crate::api::H2_WINDOW)
+        .max_frame_size(MAX_FRAME)
+        .max_concurrent_streams(MAX_STREAMS)
+        .max_header_list_size(MAX_HEADER_LIST)
+        .max_send_buffer_size(1 << 20)
+        .max_concurrent_reset_streams(MAX_STREAMS as usize)
+        .max_pending_accept_reset_streams(MAX_STREAMS as usize);
+    b
+}
+
+/// The worker's h2 settings: no server push, small headers.
+pub fn h2_client_builder() -> h2::client::Builder {
+    let mut b = h2::client::Builder::new();
+    b.initial_window_size(crate::api::H2_WINDOW)
+        .initial_connection_window_size(crate::api::H2_WINDOW)
+        .max_frame_size(MAX_FRAME)
+        .max_header_list_size(MAX_HEADER_LIST)
+        .enable_push(false)
+        .max_send_buffer_size(1 << 20);
+    b
+}
+
+// ---------------------------------------------------------------- leases
+
+/// Byte bounds on what a worker uploads.
+#[derive(Debug, Clone, Copy)]
+pub struct UploadLimits {
+    /// How far past the bytes received so far a block may end. The worker
+    /// sends `UPLOADS_IN_FLIGHT` blocks of `UPLOAD_BLOCK` at once, so four
+    /// of the largest blocks.
+    pub window: u64,
+    /// Most bytes one worker may have uploaded across its open jobs.
+    pub per_worker: u64,
+}
+
+impl Default for UploadLimits {
+    fn default() -> Self {
+        Self { window: 4 * MAX_UPLOAD_BLOCK as u64, per_worker: 1 << 40 }
+    }
+}
+
+/// A job the core gives a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobGrant {
+    pub job: String,
+    pub handle: String,
+    /// The source's size: reads past it are refused.
+    pub size: u64,
+    /// Most bytes the job's uploads may hold, all targets together (and so
+    /// also the cap on one target).
+    pub output_budget: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    Sealed,
+    Committed,
+    Failed,
+}
+
+#[derive(Debug)]
+struct TargetState {
+    /// Every byte below this was written.
+    received: u64,
+    /// Admitted blocks past `received`: start -> (end, written).
+    ranges: BTreeMap<u64, (u64, bool)>,
+    bytes: u64,
+    phase: Phase,
+}
+
+impl TargetState {
+    fn new() -> Self {
+        Self { received: 0, ranges: BTreeMap::new(), bytes: 0, phase: Phase::Open }
+    }
+
+    fn advance(&mut self) {
+        while let Some((&start, &(end, true))) = self.ranges.first_key_value() {
+            if start != self.received {
+                break;
+            }
+            self.ranges.remove(&start);
+            self.received = end;
+        }
+    }
+
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        // The last range starting before `end` is the only one that can reach in.
+        self.ranges.range(..end).next_back().is_some_and(|(_, &(e, _))| e > start)
+    }
+}
+
+#[derive(Debug)]
+struct JobLease {
+    generation: u64,
+    handle: String,
+    size: u64,
+    budget: u64,
+    runs: HashSet<u32>,
+    bytes: u64,
+    targets: HashMap<Target, TargetState>,
+}
+
+#[derive(Debug, Default)]
+struct WorkerLeases {
+    jobs: HashMap<String, JobLease>,
+    bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    workers: HashMap<String, WorkerLeases>,
+    next_generation: u64,
+}
+
+fn unknown() -> LinkError {
+    LinkError::new(ErrorKind::LeaseUnknown, "no lease for this request")
+}
+
+fn mismatch(what: &str) -> LinkError {
+    LinkError::new(ErrorKind::UploadMismatch, what.to_string())
+}
+
+/// Which worker and which grant of a job a value was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Key {
+    worker: String,
+    job: String,
+    generation: u64,
+}
+
+/// A read or CRC exchange on a source this worker holds a lease for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLease {
+    key: Key,
+    handle: String,
+    size: u64,
+}
+
+impl SourceLease {
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+    pub fn job(&self) -> &str {
+        &self.key.job
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// An upload target of a run this worker was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadLease {
+    key: Key,
+    target: Target,
+}
+
+impl UploadLease {
+    pub fn job(&self) -> &str {
+        &self.key.job
+    }
+    pub fn target(&self) -> Target {
+        self.target
+    }
+}
+
+/// A run this worker was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassLease {
+    key: Key,
+    run: u32,
+}
+
+impl PassLease {
+    pub fn job(&self) -> &str {
+        &self.key.job
+    }
+    pub fn run(&self) -> u32 {
+        self.run
+    }
+}
+
+/// A request a handler may act on. Values that name a job come only from
+/// [`Leases::authorize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authorized {
+    CheckIn,
+    Heartbeat,
+    Log,
+    Control,
+    Read { source: SourceLease, offset: u64, length: u64 },
+    Crcs { source: SourceLease },
+    UploadBlock { upload: UploadLease, offset: u64 },
+    UploadFinish { upload: UploadLease },
+    Report { pass: PassLease },
+}
+
+/// The core's record of which jobs and runs each worker holds, and of what
+/// each upload target has received. Keyed by the worker id the handshake
+/// proved, so it outlives a connection.
+#[derive(Clone, Default)]
+pub struct Leases {
+    state: Arc<Mutex<State>>,
+    limits: UploadLimits,
+}
+
+impl Leases {
+    pub fn new(limits: UploadLimits) -> Self {
+        Self { state: Default::default(), limits }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Give `worker` the job. Granting the same job, handle and size again
+    /// (after a reconnect or a worker restart) keeps what its uploads have
+    /// received; anything else replaces the lease, and values made for the
+    /// old one are refused from then on.
+    pub fn grant(&self, worker: &str, g: JobGrant) {
+        let mut st = self.lock();
+        st.next_generation += 1;
+        let generation = st.next_generation;
+        let w = st.workers.entry(worker.to_string()).or_default();
+        if let Some(j) = w.jobs.get(&g.job)
+            && j.handle == g.handle
+            && j.size == g.size
+            && j.budget == g.output_budget
+        {
+            return;
+        }
+        if let Some(old) = w.jobs.remove(&g.job) {
+            w.bytes -= old.bytes;
+        }
+        w.jobs.insert(
+            g.job,
+            JobLease { generation, handle: g.handle, size: g.size, budget: g.output_budget, runs: HashSet::new(), bytes: 0, targets: HashMap::new() },
+        );
+    }
+
+    /// Give `worker` run `run` of a job it holds. False when it holds none.
+    pub fn allow_run(&self, worker: &str, job: &str, run: u32) -> bool {
+        let mut st = self.lock();
+        match st.workers.get_mut(worker).and_then(|w| w.jobs.get_mut(job)) {
+            Some(j) => {
+                j.runs.insert(run);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The job ended or was cancelled: its lease and its upload state go.
+    pub fn end(&self, worker: &str, job: &str) {
+        let mut st = self.lock();
+        if let Some(w) = st.workers.get_mut(worker) {
+            if let Some(j) = w.jobs.remove(job) {
+                w.bytes -= j.bytes;
+            }
+            if w.jobs.is_empty() {
+                st.workers.remove(worker);
+            }
+        }
+    }
+
+    /// The worker was revoked: every lease it held goes.
+    pub fn end_worker(&self, worker: &str) {
+        self.lock().workers.remove(worker);
+    }
+
+    /// Jobs the worker holds.
+    pub fn jobs(&self, worker: &str) -> Vec<String> {
+        self.lock().workers.get(worker).map(|w| w.jobs.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Whether any lease still names the source `handle`, so state kept per
+    /// handle (the CRCs of units served) can go once none does.
+    pub fn handle_in_use(&self, handle: &str) -> bool {
+        self.lock().workers.values().any(|w| w.jobs.values().any(|j| j.handle == handle))
+    }
+
+    /// Resolve a parsed route for the authenticated `worker`. Anything that
+    /// names a handle, job, target or run the worker does not hold now is
+    /// refused with `LINK_LEASE_UNKNOWN`.
+    pub fn authorize(&self, worker: &str, route: Route) -> Result<Authorized, LinkError> {
+        let st = self.lock();
+        let w = st.workers.get(worker);
+        let job = |job: &str| w.and_then(|w| w.jobs.get_key_value(job)).ok_or_else(unknown);
+        let key = |job: &str, l: &JobLease| Key { worker: worker.to_string(), job: job.to_string(), generation: l.generation };
+        let source = |handle: &str| {
+            w.and_then(|w| w.jobs.iter().find(|(_, l)| l.handle == handle))
+                .map(|(j, l)| SourceLease { key: key(j, l), handle: l.handle.clone(), size: l.size })
+                .ok_or_else(unknown)
+        };
+        Ok(match route {
+            Route::CheckIn => Authorized::CheckIn,
+            Route::Heartbeat => Authorized::Heartbeat,
+            Route::Log => Authorized::Log,
+            Route::Control => Authorized::Control,
+            Route::Read { handle, offset, length } => {
+                let source = source(&handle)?;
+                if offset.checked_add(length).is_none_or(|e| e > source.size) {
+                    return Err(LinkError::new(ErrorKind::Protocol, "read past the end of the source"));
+                }
+                Authorized::Read { source, offset, length }
+            }
+            Route::Crcs { handle } => Authorized::Crcs { source: source(&handle)? },
+            Route::UploadBlock { job: j, target, offset } => {
+                let (j, l) = job(&j)?;
+                if !l.runs.contains(&target.run()) {
+                    return Err(unknown());
+                }
+                Authorized::UploadBlock { upload: UploadLease { key: key(j, l), target }, offset }
+            }
+            Route::UploadFinish { job: j, target } => {
+                let (j, l) = job(&j)?;
+                if !l.runs.contains(&target.run()) {
+                    return Err(unknown());
+                }
+                Authorized::UploadFinish { upload: UploadLease { key: key(j, l), target } }
+            }
+            Route::Report { job: j, run } => {
+                let (j, l) = job(&j)?;
+                if !l.runs.contains(&run) {
+                    return Err(unknown());
+                }
+                Authorized::Report { pass: PassLease { key: key(j, l), run } }
+            }
+        })
+    }
+
+    /// Whether the lease a value was made for still stands.
+    pub fn current(&self, pass: &PassLease) -> bool {
+        let st = self.lock();
+        st.workers.get(&pass.key.worker).and_then(|w| w.jobs.get(&pass.key.job)).is_some_and(|j| j.generation == pass.key.generation)
+    }
+
+    /// Admit a block of `len` bytes at `offset`. It must start at or after
+    /// the bytes the target has received, end within the window past them,
+    /// overlap no other admitted block, and fit the target's, job's and
+    /// worker's caps; otherwise `LINK_UPLOAD_OFFSET`, `LINK_UPLOAD_QUOTA` or
+    /// `LINK_UPLOAD_MISMATCH` (the target was sealed or failed). The caller
+    /// writes the bytes at `offset` and then calls [`Block::written`]; a
+    /// block dropped unwritten fails the target.
+    pub fn admit(&self, up: &UploadLease, offset: u64, len: u64) -> Result<Block, LinkError> {
+        let limits = self.limits;
+        let mut st = self.lock();
+        let w = st.workers.get_mut(&up.key.worker).ok_or_else(unknown)?;
+        let WorkerLeases { jobs, bytes: worker_bytes } = w;
+        let j = jobs.get_mut(&up.key.job).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
+        let offset_err = |what: String| Err(LinkError::new(ErrorKind::UploadOffset, what));
+        if len == 0 || len > MAX_UPLOAD_BLOCK as u64 {
+            return offset_err(format!("block of {len} bytes"));
+        }
+        let Some(end) = offset.checked_add(len).filter(|e| *e <= MAX_OUTPUT_BYTES) else {
+            return Err(LinkError::new(ErrorKind::UploadQuota, "past the largest output"));
+        };
+        let budget = j.budget;
+        let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
+        if t.phase != Phase::Open {
+            return Err(mismatch("the target is no longer open"));
+        }
+        if offset < t.received {
+            return offset_err(format!("block at {offset} below the {} bytes received", t.received));
+        }
+        if end > t.received.saturating_add(limits.window) {
+            return offset_err(format!("block at {offset} past the window after {}", t.received));
+        }
+        if t.overlaps(offset, end) {
+            return offset_err(format!("block at {offset} overlaps another"));
+        }
+        if j.bytes + len > budget || t.bytes + len > budget {
+            return Err(LinkError::new(ErrorKind::UploadQuota, format!("the job's {budget}-byte budget")));
+        }
+        if *worker_bytes + len > limits.per_worker {
+            return Err(LinkError::new(ErrorKind::UploadQuota, "the worker's upload budget"));
+        }
+        t.ranges.insert(offset, (end, false));
+        t.bytes += len;
+        j.bytes += len;
+        *worker_bytes += len;
+        Ok(Block { state: self.state.clone(), up: up.clone(), offset, done: false })
+    }
+
+    /// Check a finish against what the target received: every byte below
+    /// `size` written and nothing past it, no block in flight. The target
+    /// then takes no more blocks. The caller checks the assembled bytes'
+    /// CRC64-NVMe and then [`Leases::commit`]s; dropping the [`Sealed`]
+    /// fails the target.
+    pub fn seal(&self, up: &UploadLease, fin: &UploadFinish) -> Result<Sealed, LinkError> {
+        let mut st = self.lock();
+        let j = st
+            .workers
+            .get_mut(&up.key.worker)
+            .and_then(|w| w.jobs.get_mut(&up.key.job))
+            .filter(|j| j.generation == up.key.generation)
+            .ok_or_else(unknown)?;
+        let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
+        if t.phase != Phase::Open {
+            return Err(mismatch("the target is no longer open"));
+        }
+        if !t.ranges.is_empty() || t.received != fin.size {
+            t.phase = Phase::Failed;
+            return Err(mismatch(&format!("{} bytes received in order, the finish says {}", t.received, fin.size)));
+        }
+        t.phase = Phase::Sealed;
+        Ok(Sealed { state: self.state.clone(), up: up.clone(), size: fin.size, done: false })
+    }
+
+    /// Check the lease once more and run `rename` under the same lock, so a
+    /// lease ended or replaced meanwhile can never have its output moved
+    /// into place. Keep `rename` short: it holds the lease lock.
+    pub fn commit<T>(&self, mut sealed: Sealed, rename: impl FnOnce() -> Result<T, LinkError>) -> Result<T, LinkError> {
+        let mut st = self.lock();
+        sealed.done = true;
+        let t = st
+            .workers
+            .get_mut(&sealed.up.key.worker)
+            .and_then(|w| w.jobs.get_mut(&sealed.up.key.job))
+            .filter(|j| j.generation == sealed.up.key.generation)
+            .and_then(|j| j.targets.get_mut(&sealed.up.target))
+            .ok_or_else(unknown)?;
+        if t.phase != Phase::Sealed {
+            return Err(mismatch("the target is not sealed"));
+        }
+        match rename() {
+            Ok(v) => {
+                t.phase = Phase::Committed;
+                Ok(v)
+            }
+            Err(e) => {
+                t.phase = Phase::Failed;
+                Err(e)
+            }
+        }
+    }
+}
+
+fn fail_target(state: &Mutex<State>, up: &UploadLease, phase_from: &[Phase]) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = st
+        .workers
+        .get_mut(&up.key.worker)
+        .and_then(|w| w.jobs.get_mut(&up.key.job))
+        .filter(|j| j.generation == up.key.generation)
+        .and_then(|j| j.targets.get_mut(&up.target))
+        && phase_from.contains(&t.phase)
+    {
+        t.phase = Phase::Failed;
+    }
+}
+
+/// An admitted block: write it, then [`Block::written`].
+#[must_use = "a block dropped unwritten fails its target"]
+pub struct Block {
+    state: Arc<Mutex<State>>,
+    up: UploadLease,
+    offset: u64,
+    done: bool,
+}
+
+impl Block {
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The bytes are in place.
+    pub fn written(mut self) {
+        self.done = true;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = st
+            .workers
+            .get_mut(&self.up.key.worker)
+            .and_then(|w| w.jobs.get_mut(&self.up.key.job))
+            .filter(|j| j.generation == self.up.key.generation)
+            .and_then(|j| j.targets.get_mut(&self.up.target))
+            && let Some(r) = t.ranges.get_mut(&self.offset)
+        {
+            r.1 = true;
+            t.advance();
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if !self.done {
+            fail_target(&self.state, &self.up, &[Phase::Open]);
+        }
+    }
+}
+
+/// A finish that matched what was received; see [`Leases::commit`].
+#[must_use = "a seal dropped uncommitted fails its target"]
+pub struct Sealed {
+    state: Arc<Mutex<State>>,
+    up: UploadLease,
+    size: u64,
+    done: bool,
+}
+
+impl Sealed {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn upload(&self) -> &UploadLease {
+        &self.up
+    }
+}
+
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        if !self.done {
+            fail_target(&self.state, &self.up, &[Phase::Sealed]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- serving
+
+/// Bounds on the accept loop and each connection.
+#[derive(Debug, Clone, Copy)]
+pub struct ServeLimits {
+    /// Handshakes running at once; past it a hello gets a signed
+    /// `LINK_BUSY` refusal while `busy_answers` allows, and is closed
+    /// unanswered after that.
+    pub handshakes: usize,
+    pub busy_answers: usize,
+    /// Open worker connections.
+    pub connections: usize,
+    /// The whole handshake, and the h2 preface after it.
+    pub handshake: Duration,
+    /// A ping goes out this long after the last answer; an unanswered one
+    /// ends the connection after `ping_timeout`.
+    pub ping_every: Duration,
+    pub ping_timeout: Duration,
+    /// A connection that opens no stream for this long is closed (the worker
+    /// heartbeats far more often).
+    pub idle: Duration,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            handshakes: 16,
+            busy_answers: 16,
+            connections: 1024,
+            handshake: Duration::from_secs(30),
+            ping_every: Duration::from_secs(10),
+            ping_timeout: Duration::from_secs(20),
+            idle: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Closes one connection from outside (a revoked worker, a test).
+#[derive(Clone, Default)]
+pub struct Closer(Arc<Notify>);
+
+impl Closer {
+    pub fn close(&self) {
+        // A stored permit: a close before the loop waits is not lost.
+        self.0.notify_one();
+    }
+}
+
+pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// What the core does with each connection.
+pub trait Handler: Send + Sync + 'static {
+    /// The handshake finished; `closer` ends this connection.
+    fn opened(&self, accepted: &Accepted, peer: SocketAddr, closer: Closer) {
+        let _ = (accepted, peer, closer);
+    }
+    /// One request. Runs in its own task.
+    fn request(self: Arc<Self>, who: Arc<Accepted>, req: http::Request<h2::RecvStream>, respond: h2::server::SendResponse<Bytes>) -> BoxFuture;
+    /// The connection ended, for any reason.
+    fn closed(&self, accepted: &Accepted) {
+        let _ = accepted;
+    }
+}
+
+/// Accept worker connections until the listener fails. Each handshake runs
+/// in its own task under a semaphore; the accept loop itself never waits
+/// on a peer.
+pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(listener: TcpListener, me: Arc<Identity>, policy: Arc<P>, limits: ServeLimits, handler: Arc<H>) {
+    let handshakes = Arc::new(Semaphore::new(limits.handshakes));
+    let busy = Arc::new(Semaphore::new(limits.busy_answers));
+    let connections = Arc::new(Semaphore::new(limits.connections));
+    while let Ok((tcp, peer)) = listener.accept().await {
+        let _ = tcp.set_nodelay(true);
+        let slot = connections.clone().try_acquire_owned().ok().zip(handshakes.clone().try_acquire_owned().ok());
+        let Some((conn_permit, hs_permit)) = slot else {
+            if let Ok(p) = busy.clone().try_acquire_owned() {
+                let me = me.clone();
+                tokio::spawn(async move {
+                    let _ = refuse_busy(tcp, &me, limits.handshake).await;
+                    drop(p);
+                });
+            }
+            continue;
+        };
+        let (me, policy, handler) = (me.clone(), policy.clone(), handler.clone());
+        tokio::spawn(async move {
+            let opened = async {
+                let (stream, accepted) = server_handshake(tcp, &me, &*policy, limits.handshake).await?;
+                let conn = tokio::time::timeout(limits.handshake, h2_server_builder().handshake::<_, Bytes>(stream))
+                    .await
+                    .map_err(|_| LinkError::new(ErrorKind::Timeout, "h2 preface"))??;
+                Ok::<_, LinkError>((conn, accepted))
+            }
+            .await;
+            drop(hs_permit);
+            if let Ok((conn, accepted)) = opened {
+                run_connection(conn, Arc::new(accepted), peer, limits, handler).await;
+            }
+            drop(conn_permit);
+        });
+    }
+}
+
+async fn run_connection<S, H>(mut conn: h2::server::Connection<S, Bytes>, who: Arc<Accepted>, peer: SocketAddr, limits: ServeLimits, handler: Arc<H>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    H: Handler,
+{
+    let closer = Closer::default();
+    handler.opened(&who, peer, closer.clone());
+    let mut pings = conn.ping_pong();
+    let mut outstanding = false;
+    let mut next_ping = tokio::time::Instant::now() + limits.ping_every;
+    let mut idle_until = tokio::time::Instant::now() + limits.idle;
+    loop {
+        let pong = async {
+            match (&mut pings, outstanding) {
+                (Some(p), true) => std::future::poll_fn(|cx| p.poll_pong(cx)).await.is_ok(),
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            r = conn.accept() => match r {
+                Some(Ok((req, respond))) => {
+                    idle_until = tokio::time::Instant::now() + limits.idle;
+                    tokio::spawn(handler.clone().request(who.clone(), req, respond));
+                }
+                _ => break,
+            },
+            ok = pong => {
+                if !ok {
+                    break;
+                }
+                outstanding = false;
+                next_ping = tokio::time::Instant::now() + limits.ping_every;
+            }
+            _ = tokio::time::sleep_until(next_ping) => {
+                if outstanding {
+                    break;
+                }
+                let sent = pings.as_mut().is_some_and(|p| p.send_ping(h2::Ping::opaque()).is_ok());
+                outstanding = sent;
+                next_ping = tokio::time::Instant::now() + if sent { limits.ping_timeout } else { limits.ping_every };
+            }
+            _ = tokio::time::sleep_until(idle_until) => break,
+            _ = closer.0.notified() => break,
+        }
+    }
+    conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+    let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
+    handler.closed(&who);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: &str = "worker-a";
+
+    fn leases() -> Leases {
+        let l = Leases::default();
+        l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 64 << 20 });
+        assert!(l.allow_run(W, "job-1", 0));
+        l
+    }
+
+    fn upload(l: &Leases, target: Target) -> UploadLease {
+        match l.authorize(W, Route::UploadFinish { job: "job-1".into(), target }).unwrap() {
+            Authorized::UploadFinish { upload } => upload,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Nothing that names a job, handle, target or run resolves unless the
+    /// authenticated worker holds it now.
+    #[test]
+    fn every_route_parameter_resolves_through_the_workers_lease() {
+        let l = leases();
+        let v = Target::Video { run: 0, index: 0 };
+        assert!(matches!(l.authorize(W, Route::Read { handle: "src-1".into(), offset: 0, length: 1000 }), Ok(Authorized::Read { .. })));
+        assert!(matches!(l.authorize(W, Route::Report { job: "job-1".into(), run: 0 }), Ok(Authorized::Report { .. })));
+        let refused = [
+            ("worker-b", Route::Read { handle: "src-1".into(), offset: 0, length: 1 }),
+            ("worker-b", Route::UploadBlock { job: "job-1".into(), target: v, offset: 0 }),
+            (W, Route::Read { handle: "src-2".into(), offset: 0, length: 1 }),
+            (W, Route::Crcs { handle: "src-2".into() }),
+            (W, Route::UploadBlock { job: "job-2".into(), target: v, offset: 0 }),
+            (W, Route::UploadFinish { job: "job-1".into(), target: Target::Side { run: 1 } }),
+            (W, Route::Report { job: "job-1".into(), run: 1 }),
+        ];
+        for (who, r) in refused {
+            assert_eq!(l.authorize(who, r.clone()).unwrap_err().kind(), ErrorKind::LeaseUnknown, "{who} {r:?}");
+        }
+        assert_eq!(l.authorize(W, Route::Read { handle: "src-1".into(), offset: 999, length: 2 }).unwrap_err().kind(), ErrorKind::Protocol);
+        let up = upload(&l, v);
+        l.end(W, "job-1");
+        assert_eq!(l.admit(&up, 0, 1).err().unwrap().kind(), ErrorKind::LeaseUnknown);
+        // A new grant of the same job is a new lease: old values stay refused.
+        l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 64 << 20 });
+        l.allow_run(W, "job-1", 0);
+        assert_eq!(l.admit(&up, 0, 1).err().unwrap().kind(), ErrorKind::LeaseUnknown);
+    }
+
+    /// Blocks arrive out of order within the window; anything below what was
+    /// received, past the window, or overlapping is refused, and a finish
+    /// seals only a target with no hole.
+    #[test]
+    fn blocks_are_admitted_in_a_window_without_overlap_or_holes() {
+        let l = leases();
+        let t = Target::Video { run: 0, index: 0 };
+        let up = upload(&l, t);
+        let m = MAX_UPLOAD_BLOCK as u64;
+        let b1 = l.admit(&up, m, m).unwrap();
+        let b0 = l.admit(&up, 0, m).unwrap();
+        assert_eq!(l.admit(&up, m / 2, m).err().unwrap().kind(), ErrorKind::UploadOffset, "overlap");
+        assert_eq!(l.admit(&up, 4 * m, m).err().unwrap().kind(), ErrorKind::UploadOffset, "past the window");
+        assert_eq!(l.admit(&up, 2 * m, 0).err().unwrap().kind(), ErrorKind::UploadOffset, "empty");
+        assert_eq!(l.admit(&up, 2 * m, m + 1).err().unwrap().kind(), ErrorKind::UploadOffset, "too large");
+        b1.written();
+        // Block 0 is still in flight: a finish now would leave a hole.
+        let other = upload(&l, Target::Side { run: 0 });
+        let sealed = l.seal(&other, &UploadFinish { size: 0, crc: 0 }).unwrap();
+        l.commit(sealed, || Ok(())).unwrap();
+        b0.written();
+        assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadOffset, "below what was received");
+        let b2 = l.admit(&up, 2 * m, 10).unwrap();
+        b2.written();
+        let fin = UploadFinish { size: 2 * m + 10, crc: 0 };
+        let sealed = l.seal(&up, &fin).unwrap();
+        assert_eq!(l.admit(&up, 2 * m + 10, 1).err().unwrap().kind(), ErrorKind::UploadMismatch, "a sealed target takes no blocks");
+        let renamed = l.commit(sealed, || Ok("renamed")).unwrap();
+        assert_eq!(renamed, "renamed");
+        assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::UploadMismatch, "committed once");
+    }
+
+    #[test]
+    fn a_finish_with_a_hole_or_a_lost_block_fails_the_target() {
+        let l = leases();
+        let up = upload(&l, Target::Video { run: 0, index: 1 });
+        l.admit(&up, 10, 10).unwrap().written();
+        assert_eq!(l.seal(&up, &UploadFinish { size: 20, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "failed for good");
+        let up = upload(&l, Target::Video { run: 0, index: 2 });
+        drop(l.admit(&up, 0, 10).unwrap());
+        assert_eq!(l.admit(&up, 10, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "a block dropped unwritten fails the target");
+    }
+
+    #[test]
+    fn byte_caps_hold_per_job_and_per_worker() {
+        let l = Leases::new(UploadLimits { window: 1 << 30, per_worker: 30 });
+        l.grant(W, JobGrant { job: "a".into(), handle: "h".into(), size: 1, output_budget: 20 });
+        l.grant(W, JobGrant { job: "b".into(), handle: "h".into(), size: 1, output_budget: 20 });
+        l.allow_run(W, "a", 0);
+        l.allow_run(W, "b", 0);
+        let ua = match l.authorize(W, Route::UploadFinish { job: "a".into(), target: Target::Side { run: 0 } }).unwrap() {
+            Authorized::UploadFinish { upload } => upload,
+            _ => unreachable!(),
+        };
+        let ub = match l.authorize(W, Route::UploadFinish { job: "b".into(), target: Target::Side { run: 0 } }).unwrap() {
+            Authorized::UploadFinish { upload } => upload,
+            _ => unreachable!(),
+        };
+        l.admit(&ua, 0, 15).unwrap().written();
+        assert_eq!(l.admit(&ua, 15, 10).err().unwrap().kind(), ErrorKind::UploadQuota, "the job's budget");
+        l.admit(&ub, 0, 15).unwrap().written();
+        assert_eq!(l.admit(&ub, 15, 1).err().unwrap().kind(), ErrorKind::UploadQuota, "the worker's budget");
+        l.end(W, "a");
+        l.admit(&ub, 15, 1).unwrap().written();
+    }
+
+    /// The rename runs only while the lease stands, under the same lock.
+    #[test]
+    fn a_commit_rechecks_the_lease() {
+        let l = leases();
+        let up = upload(&l, Target::Side { run: 0 });
+        l.admit(&up, 0, 5).unwrap().written();
+        let sealed = l.seal(&up, &UploadFinish { size: 5, crc: 0 }).unwrap();
+        l.end(W, "job-1");
+        let mut ran = false;
+        let r = l.commit(sealed, || {
+            ran = true;
+            Ok(())
+        });
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::LeaseUnknown);
+        assert!(!ran);
+    }
+}
