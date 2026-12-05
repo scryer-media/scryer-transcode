@@ -9,8 +9,9 @@
 //! - Upload assembly: a block is admitted only at or after the bytes already
 //!   received and inside a stated window ([`UploadLimits::window`]), never
 //!   overlapping another, within per-target, per-job and per-worker byte
-//!   caps. A finish is sealed only when every byte up to its size was
-//!   written (no hole is ever filled with zeros), and the final rename runs
+//!   caps. A block cut off before it was written gives its range back. A
+//!   finish is sealed only when every byte up to its size was written (no
+//!   hole is ever filled with zeros), and the final rename runs
 //!   under the lease lock after the lease is checked again
 //!   ([`Leases::commit`]).
 //! - [`h2_server_builder`] and [`serve`]: h2 limits, handshakes in their own
@@ -125,13 +126,17 @@ struct TargetState {
     received: u64,
     /// Admitted blocks past `received`: start -> (end, written).
     ranges: BTreeMap<u64, (u64, bool)>,
+    /// The furthest end of any block ever admitted, written or not. A
+    /// finish must not be shorter, so no byte of a block given back can
+    /// lie past the finished size.
+    reached: u64,
     bytes: u64,
     phase: Phase,
 }
 
 impl TargetState {
     fn new() -> Self {
-        Self { received: 0, ranges: BTreeMap::new(), bytes: 0, phase: Phase::Open }
+        Self { received: 0, ranges: BTreeMap::new(), reached: 0, bytes: 0, phase: Phase::Open }
     }
 
     /// Move `received` over the written blocks that now follow it in
@@ -440,7 +445,8 @@ impl Leases {
     /// `LINK_UPLOAD_QUOTA` or `LINK_UPLOAD_MISMATCH` (the target was sealed
     /// or failed). A refused block leaves no state behind. The caller
     /// writes the bytes at `offset` and then calls [`Block::written`]; a
-    /// block dropped unwritten fails the target.
+    /// block dropped unwritten gives its range and its bytes back, so the
+    /// worker can send it again.
     pub fn admit(&self, up: &UploadLease, offset: u64, len: u64) -> Result<Block, LinkError> {
         let limits = self.limits;
         let mut st = self.lock();
@@ -493,6 +499,7 @@ impl Leases {
         }
         let t = j.targets.entry(up.target).or_insert(fresh);
         t.ranges.insert(offset, (end, false));
+        t.reached = t.reached.max(end);
         t.bytes += len;
         j.bytes += len;
         j.pending += 1;
@@ -501,7 +508,8 @@ impl Leases {
     }
 
     /// Check a finish against what the target received: every byte below
-    /// `size` written and nothing past it, no block in flight. The target
+    /// `size` written, no block ever admitted past it, no block in flight.
+    /// The target
     /// then takes no more blocks. The caller checks the assembled bytes'
     /// CRC64-NVMe and then [`Leases::commit`]s; dropping the [`Sealed`]
     /// fails the target.
@@ -528,7 +536,7 @@ impl Leases {
         if t.phase != Phase::Open {
             return Err(mismatch("the target is no longer open"));
         }
-        if !t.ranges.is_empty() || t.received != fin.size || (fin.size == 0 && !may_be_empty) {
+        if !t.ranges.is_empty() || t.received != fin.size || t.reached != fin.size || (fin.size == 0 && !may_be_empty) {
             let received = t.received;
             j.fail_target(&up.target);
             return Err(mismatch(&format!("{received} bytes received in order, the finish says {}", fin.size)));
@@ -575,8 +583,11 @@ fn fail_target(state: &Mutex<State>, up: &UploadLease, phase_from: &[Phase]) {
     }
 }
 
-/// An admitted block: write it, then [`Block::written`].
-#[must_use = "a block dropped unwritten fails its target"]
+/// An admitted block: write it, then [`Block::written`]. Dropping it
+/// unwritten (the connection went away mid-block) gives its range back, so
+/// the same bytes can be admitted again; drop it only once nothing more
+/// will be written for it.
+#[must_use = "a block dropped unwritten gives its range back"]
 pub struct Block {
     state: Arc<Mutex<State>>,
     up: UploadLease,
@@ -606,8 +617,25 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        if !self.done {
-            fail_target(&self.state, &self.up, &[Phase::Open]);
+        if self.done {
+            return;
+        }
+        // Take the unwritten range off the target and give its bytes back
+        // to the target's, job's and worker's counts. A target that failed
+        // or a lease that changed meanwhile no longer holds the range.
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = st.workers.get_mut(&self.up.key.worker) else { return };
+        let WorkerLeases { jobs, bytes: worker_bytes } = w;
+        if let Some(j) = jobs.get_mut(&self.up.key.job).filter(|j| j.generation == self.up.key.generation)
+            && let Some(t) = j.targets.get_mut(&self.up.target)
+            && let Some(&(end, false)) = t.ranges.get(&self.offset)
+        {
+            t.ranges.remove(&self.offset);
+            let len = end - self.offset;
+            t.bytes -= len;
+            j.bytes -= len;
+            j.pending -= 1;
+            *worker_bytes -= len;
         }
     }
 }
@@ -880,15 +908,52 @@ mod tests {
     }
 
     #[test]
-    fn a_finish_with_a_hole_or_a_lost_block_fails_the_target() {
+    fn a_finish_with_a_hole_fails_the_target() {
         let l = leases();
         let up = upload(&l, Target::Video { run: 0, index: 1 });
         l.admit(&up, 10, 10).unwrap().written();
         assert_eq!(l.seal(&up, &UploadFinish { size: 20, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "failed for good");
+    }
+
+    /// A block cut off before it was written gives its range and its bytes
+    /// back and can be sent again; the overlap, window and budget checks
+    /// still hold, and no finish can stop short of any block ever admitted.
+    #[test]
+    fn a_block_dropped_unwritten_can_be_sent_again() {
+        let l = Leases::new(UploadLimits { window: 100, per_worker: 1 << 20 });
+        l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 30 });
+        l.allow_run(W, "job-1", 0);
         let up = upload(&l, Target::Video { run: 0, index: 2 });
-        drop(l.admit(&up, 0, 10).unwrap());
-        assert_eq!(l.admit(&up, 10, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "a block dropped unwritten fails the target");
+        let held = l.admit(&up, 0, 10).unwrap();
+        drop(l.admit(&up, 10, 20).unwrap());
+        assert_eq!(job_state(&l, |j| (j.bytes, j.pending, j.targets[&up.target].bytes)), (10, 1, 10), "the dropped block's bytes are back");
+        assert_eq!(l.admit(&up, 5, 10).err().unwrap().kind(), ErrorKind::UploadOffset, "a held block still refuses overlap");
+        assert_eq!(l.admit(&up, 10, 21).err().unwrap().kind(), ErrorKind::UploadQuota, "the budget still holds");
+        // The same range again, written this time.
+        l.admit(&up, 10, 20).unwrap().written();
+        held.written();
+        l.commit(l.seal(&up, &UploadFinish { size: 30, crc: 0 }).unwrap(), || Ok(())).unwrap();
+
+        // Sent again shorter: the finish may not stop before the dropped
+        // block's end, so none of its bytes can lie past the output.
+        let up = upload(&l, Target::Video { run: 0, index: 3 });
+        l.end(W, "job-1");
+        l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 30 });
+        l.allow_run(W, "job-1", 0);
+        let up = upload(&l, up.target);
+        l.admit(&up, 0, 10).unwrap().written();
+        drop(l.admit(&up, 10, 20).unwrap());
+        l.admit(&up, 10, 5).unwrap().written();
+        assert_eq!(l.seal(&up, &UploadFinish { size: 15, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+
+        // A block dropped after its target failed or its lease changed
+        // changes nothing.
+        let up = upload(&l, Target::Video { run: 0, index: 4 });
+        let late = l.admit(&up, 0, 5).unwrap();
+        l.end(W, "job-1");
+        drop(late);
+        assert!(l.lock().workers.get(W).is_none());
     }
 
     #[test]
