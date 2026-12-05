@@ -13,7 +13,7 @@ use scryer_transcode_link::crc64;
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::messages::{Arg, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::compose::*;
-use scryer_transcode_testcore::facts::{FRAMES_ARGS, FrameList, PROBE_ARGS, audio_args};
+use scryer_transcode_testcore::facts::SourceFacts;
 use scryer_transcode_testcore::fixture::*;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::WorkerConfig;
@@ -51,15 +51,11 @@ fn compose(dir: &Path) -> Result<Composed, String> {
     };
     eprintln!("encoding with {encoder}");
     let src = av_source(dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv");
-    let frames = FrameList::parse(&probe_text(FRAMES_ARGS, &src)).unwrap();
-    let probe = probe_text(PROBE_ARGS, &src);
+    let source = SourceFacts::read(&src).map_err(|e| format!("{e:#}"))?;
+    let frames = source.frames().map_err(|e| format!("{e:#}"))?;
     let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio, video_copy: false };
-    let shape = Shape::from_probe(&probe, &preset).unwrap();
-    let opus = shape.side.iter().find(|t| t.kind == SideKind::Opus).map(|t| {
-        let ai = t.source_index;
-        let audio = probe_text(&audio_args(ai).iter().map(String::as_str).collect::<Vec<_>>(), &src);
-        OpusFacts::new(&probe, &audio, ai).unwrap()
-    });
+    let shape = Shape::from_facts(&source, &preset).unwrap();
+    let opus = shape.side.iter().find(|t| t.kind == SideKind::Opus).map(|t| OpusFacts::new(&source, t.source_index).unwrap());
     let per = 50;
     let b = boundaries(&frames, per);
     let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
@@ -132,26 +128,22 @@ fn segment_starts(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<i64> {
         .map(|(i, d)| {
             let p = dir.join(format!("seg{i}.mkv"));
             std::fs::write(&p, d).unwrap();
-            let v = probe(&["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "json"], &p);
-            v["packets"].as_array().unwrap().iter().filter_map(|p| p["pts"].as_i64()).min().unwrap()
+            mkv_blocks(&p).iter().map(|b| b.1).min().unwrap()
         })
         .collect()
 }
 
+/// The side stream's codecs, as mediaprobe reads them.
 fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
     let side = &files.iter().find(|(t, _)| matches!(t, Target::Side { .. })).expect("a side stream").1;
     let p = dir.join("side.mkv");
     std::fs::write(&p, side).unwrap();
-    let v = probe(PROBE_ARGS, &p);
-    v["streams"].as_array().unwrap().iter().map(|s| s["codec_name"].as_str().unwrap_or("").to_string()).collect()
+    let d = mediaprobe::probe(&p).unwrap();
+    d.streams.iter().map(|s| s.codec.as_ref().map(|c| c.as_str().to_string()).unwrap_or_default()).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_composed_pass_runs_end_to_end() {
-    if ffprobe().is_none() {
-        eprintln!("skipped: no ffprobe");
-        return;
-    }
     let dir = temp("e2e");
     let c = match compose(&dir) {
         Ok(c) => c,
@@ -208,10 +200,6 @@ async fn a_composed_pass_runs_end_to_end() {
 /// pass runs again reading less from the core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spill_outlives_the_link_and_the_process() {
-    if ffprobe().is_none() {
-        eprintln!("skipped: no ffprobe");
-        return;
-    }
     let dir = temp("e2e-restart");
     let c = match compose(&dir) {
         Ok(c) => c,

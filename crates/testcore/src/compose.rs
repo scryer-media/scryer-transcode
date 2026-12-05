@@ -12,9 +12,8 @@
 use scryer_transcode_link::api::SOURCE_FORMATS;
 use scryer_transcode_link::messages::{Arg, Filter, HwFamily};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::facts::{FrameList, ratio};
+use crate::facts::{FrameList, Kind, Packet, SourceFacts, StreamFacts};
 
 pub mod codes {
     /// The source has no stream the preset needs (no video, or no audio for Opus).
@@ -84,37 +83,29 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub fn from_probe(probe_json: &str, preset: &Preset) -> Result<Shape, (&'static str, String)> {
-        let v: Value = serde_json::from_str(probe_json).map_err(|e| (codes::PASS_SOURCE_STREAMS, e.to_string()))?;
-        let streams = v["streams"].as_array().ok_or((codes::PASS_SOURCE_STREAMS, "no streams".to_string()))?;
-        // `format_name` lists the demuxer's names ("matroska,webm"); `-f`
-        // takes any one of them.
-        let format = v["format"]["format_name"].as_str().and_then(|f| f.split(',').next()).unwrap_or("");
+    pub fn from_facts(facts: &SourceFacts, preset: &Preset) -> Result<Shape, (&'static str, String)> {
+        let format = facts.format.as_str();
         if !SOURCE_FORMATS.contains(&format) {
             return Err((codes::PASS_SOURCE_FORMAT, format!("source container {format:?} is not one a pass reads")));
         }
-        let track = |kind, s: &Value| {
-            let (n, d) = s["time_base"].as_str().and_then(|t| ratio(t).ok()).unwrap_or((1, 1000));
-            SideTrack { kind, source_index: s["index"].as_u64().unwrap_or(0) as usize, tb_num: n, tb_den: d }
-        };
-        let of = |t: &'static str| streams.iter().filter(move |s| s["codec_type"] == t);
-        let video =
-            of("video").find(|s| s["disposition"]["attached_pic"].as_i64() != Some(1)).ok_or((codes::PASS_SOURCE_STREAMS, "no video stream".to_string()))?;
+        let track = |kind, s: &StreamFacts| SideTrack { kind, source_index: s.index, tb_num: s.tb_num, tb_den: s.tb_den };
+        let of = |k: Kind| facts.streams.iter().filter(move |s| s.kind == k);
+        let video = facts.video().ok_or((codes::PASS_SOURCE_STREAMS, "no video stream".to_string()))?;
         let mut side = vec![];
         if preset.video_copy {
             side.push(track(SideKind::Copy, video));
         }
         match preset.audio {
-            AudioMode::Copy => side.extend(of("audio").map(|s| track(SideKind::Copy, s))),
+            AudioMode::Copy => side.extend(of(Kind::Audio).map(|s| track(SideKind::Copy, s))),
             AudioMode::Opus | AudioMode::CopyAndOpus => {
-                let a = of("audio").next().ok_or((codes::PASS_SOURCE_STREAMS, "Opus wanted but the source has no audio".to_string()))?;
+                let a = of(Kind::Audio).next().ok_or((codes::PASS_SOURCE_STREAMS, "Opus wanted but the source has no audio".to_string()))?;
                 if preset.audio == AudioMode::CopyAndOpus {
-                    side.extend(of("audio").map(|s| track(SideKind::Copy, s)));
+                    side.extend(of(Kind::Audio).map(|s| track(SideKind::Copy, s)));
                 }
                 side.push(track(SideKind::Opus, a));
             }
         }
-        side.extend(of("subtitle").map(|s| track(SideKind::Copy, s)));
+        side.extend(of(Kind::Subtitle).map(|s| track(SideKind::Copy, s)));
         Ok(Shape { video_copy: preset.video_copy, side, input_format: format.to_string() })
     }
 
@@ -139,25 +130,19 @@ pub struct OpusFacts {
 }
 
 impl OpusFacts {
-    /// From the probe (stream facts) and the stream's packet list
-    /// ([`crate::facts::audio_args`]).
-    pub fn new(probe_json: &str, audio_json: &str, source_index: usize) -> Result<OpusFacts, (&'static str, String)> {
+    /// From the audio stream's facts and packets.
+    pub fn new(facts: &SourceFacts, source_index: usize) -> Result<OpusFacts, (&'static str, String)> {
         let bad = |m: String| (codes::PASS_OPUS_GRID, m);
-        let v: Value = serde_json::from_str(probe_json).map_err(|e| bad(e.to_string()))?;
-        let s = v["streams"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["index"].as_u64() == Some(source_index as u64)))
-            .ok_or_else(|| bad("no such stream".into()))?;
-        let sr: i64 = s["sample_rate"].as_str().and_then(|x| x.parse().ok()).ok_or_else(|| bad("no sample rate".into()))?;
+        let s = facts.stream(source_index).ok_or_else(|| bad("no such stream".into()))?;
+        let sr = s.sample_rate.ok_or_else(|| bad("no sample rate".into()))?;
         if sr <= 0 || sr % 50 != 0 {
             return Err(bad(format!("sample rate {sr} is not a whole number of samples per 20 ms")));
         }
-        let pad = s["initial_padding"].as_i64().unwrap_or(0);
-        let (num, den) = s["time_base"].as_str().and_then(|t| ratio(t).ok()).ok_or_else(|| bad("time base".into()))?;
-        let a: Value = serde_json::from_str(audio_json).map_err(|e| bad(e.to_string()))?;
-        let pk = a["packets"].as_array().ok_or_else(|| bad("no packets".into()))?;
-        let start = crate::facts::num(&s["start_time"]).map(|t| (t * sr as f64).round() as i64);
-        let snap = grid(pk, sr, num, den, pad, start).map_err(bad)?;
+        if s.tb_num <= 0 || s.tb_den <= 0 {
+            return Err(bad("time base".into()));
+        }
+        let start = s.start_s.map(|t| (t * sr as f64).round() as i64);
+        let snap = grid(&s.packets, sr, s.tb_num, s.tb_den, s.initial_padding, start).map_err(bad)?;
         Ok(OpusFacts { sample_rate: sr, per_packet: sr / 50, snap })
     }
 }
@@ -186,10 +171,10 @@ impl OpusFacts {
 /// `entry + f - S`, where `entry` is the key packet the decoder started at,
 /// found from the frame's own (rounded) timestamp. The value is computed
 /// once, on the first frame (`N` = 0), and held in expression variable 0.
-fn grid(pk: &[Value], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>) -> Result<String, String> {
+fn grid(pk: &[Packet], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>) -> Result<String, String> {
     // ticks -> samples, rounded half up (as the decoder's pts)
     let to_s = |t: i64| (2 * t * num * sr + den).div_euclid(2 * den);
-    let timed: Vec<(i64, i64)> = pk.iter().enumerate().filter_map(|(i, p)| Some((i as i64, to_s(p["pts"].as_i64()?)))).collect();
+    let timed: Vec<(i64, i64)> = pk.iter().enumerate().filter_map(|(i, p)| Some((i as i64, to_s(p.pts?)))).collect();
     let (Some(&(i0, s0)), Some(&(i1, s1))) = (timed.first(), timed.last()) else { return Err("no timestamped packets".into()) };
     if i1 <= i0 {
         return Err("too few timestamped packets".into());
@@ -204,7 +189,7 @@ fn grid(pk: &[Value], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>)
     if f <= 0 || timed.iter().any(|(i, s)| (s - (o + i * f)).abs() > tol) {
         return Err("the packets are not one frame size apart".into());
     }
-    let keys: Vec<i64> = pk.iter().enumerate().filter(|(_, p)| p["flags"].as_str().is_some_and(|f| f.starts_with('K'))).map(|(i, _)| i as i64).collect();
+    let keys: Vec<i64> = pk.iter().enumerate().filter(|(_, p)| p.key).map(|(i, _)| i as i64).collect();
     let Some(&k0) = keys.first() else { return Err("no key packets".into()) };
     let m = keys.iter().fold(0, |g, k| gcd(g, k - k0));
     let m = if m == 0 { pk.len() as i64 } else { m };
@@ -505,8 +490,8 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
 mod tests {
     use super::*;
 
-    fn packets(list: &[(Option<i64>, bool)]) -> Vec<Value> {
-        list.iter().map(|(pts, key)| serde_json::json!({"pts": pts, "flags": if *key { "K__" } else { "___" }})).collect()
+    fn packets(list: &[(Option<i64>, bool)]) -> Vec<Packet> {
+        list.iter().map(|(pts, key)| Packet { pts: *pts, key: *key, discard: false }).collect()
     }
 
     #[test]

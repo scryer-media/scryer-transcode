@@ -975,7 +975,7 @@ pub(crate) mod tests {
         assert_eq!(r("ffmpeg version 7.1.2-Jellyfin Copyright"), Some(FfmpegRelease { major: 7, minor: 1 }));
         assert_eq!(r("ffmpeg version N-120000-g0123456789-20261204 Copyright"), None, "a git build has no release");
         assert_eq!(r("ffmpeg version 8 Copyright"), None);
-        assert_eq!(r("ffprobe version 8.1"), None);
+        assert_eq!(r("ffplay version 8.1"), None);
         assert!(FfmpegRelease { major: 10, minor: 0 }.meets_floor());
         assert!(FfmpegRelease { major: 8, minor: 1 }.meets_floor());
         assert!(!FfmpegRelease { major: 8, minor: 0 }.meets_floor());

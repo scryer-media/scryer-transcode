@@ -84,7 +84,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.89 --profile minimal
-      - run: cargo +1.89 check --locked --workspace
+      # The test core needs 1.97.1 (mediaprobe) and ships nowhere.
+      - run: cargo +1.89 check --locked --workspace --exclude scryer-transcode-testcore
       # The link crate on its own, with only its own features, as an
       # application that pulls it in as a git dependency builds it.
       - run: cargo +1.89 check --locked -p scryer-transcode-link

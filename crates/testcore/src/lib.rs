@@ -4,6 +4,7 @@
 pub mod compose;
 pub mod facts;
 pub mod fixture;
+pub mod mkv;
 pub mod server;
 
 #[cfg(test)]

@@ -13,7 +13,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use scryer_transcode_link::messages::Arg;
-use serde_json::Value;
 
 /// A fresh, empty folder under the system temporary folder.
 pub fn temp(tag: &str) -> PathBuf {
@@ -49,10 +48,6 @@ pub fn fixture_ffmpeg() -> Option<PathBuf> {
 /// `SCRYER_TX_FFMPEG`, else the fixture ffmpeg.
 pub fn ffmpeg_under_test() -> Option<PathBuf> {
     from_env("SCRYER_TX_FFMPEG").or_else(fixture_ffmpeg)
-}
-
-pub fn ffprobe() -> Option<PathBuf> {
-    on_path("ffprobe")
 }
 
 /// The release of the ffmpeg under test, read as the worker reads it.
@@ -153,16 +148,6 @@ pub fn run_under_test(args: &[String]) {
     run_with(ffmpeg_under_test(), "under test", args)
 }
 
-pub fn probe(args: &[&str], file: &Path) -> Value {
-    let out = Command::new(ffprobe().expect("ffprobe")).args(args).arg(file).output().unwrap();
-    assert!(out.status.success(), "ffprobe: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
-pub fn probe_text(args: &[&str], file: &Path) -> String {
-    probe(args, file).to_string()
-}
-
 /// A composed pass as a local ffmpeg command line: the link input becomes
 /// `input`, scratch names land in `scratch`, standard output in `side`.
 pub fn local_argv(args: &[Arg], input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
@@ -178,15 +163,16 @@ pub fn local_argv(args: &[Arg], input: &Path, scratch: &Path, side: &Path) -> Ve
         .collect()
 }
 
-/// Packets of one stream: (pts, dts) with `None` for N/A.
-pub fn packets(file: &Path, stream: usize) -> Vec<(Option<i64>, Option<i64>)> {
-    let v = probe(&["-v", "error", "-select_streams", &stream.to_string(), "-show_entries", "packet=pts,dts", "-of", "json"], file);
-    v["packets"].as_array().unwrap().iter().map(|p| (p["pts"].as_i64(), p["dts"].as_i64())).collect()
+/// The packets of the stream at ffmpeg index `stream` of a Matroska file,
+/// as the demuxer gives them.
+pub fn packets(file: &Path, stream: usize) -> Vec<crate::facts::Packet> {
+    let m = crate::mkv::Mkv::read(file).unwrap();
+    let number = m.track_at(stream).unwrap().number;
+    m.packets(number)
 }
 
-/// The blocks of a Matroska file, read without any codec parser (ffprobe's
-/// parsers drop TrueHD units before the first major sync, for one):
-/// (track, timestamp in ms, frames in the block).
+/// The blocks of a Matroska file, read without any codec parser: (track,
+/// timestamp in ms, frames in the block).
 pub fn mkv_blocks(file: &Path) -> Vec<(u64, i64, usize)> {
     fn vint(b: &[u8], strip: bool) -> Option<(u64, usize)> {
         let first = *b.first()?;
@@ -297,7 +283,7 @@ pub fn laced_mkv(out: &Path, codec_id: &str, sample_rate: f64, channels: u64, fr
 
 /// An H.264 + AAC MP4 cut by stream copy at a point between key frames: the
 /// MP4 muxer keeps the frames from the key frame before the cut and writes
-/// an edit list that discards them (ffprobe flags them `D`), so the
+/// an edit list that discards them (the demuxer flags them discarded), so the
 /// earliest pts is negative while the first frame shown is at 0.
 pub fn edit_list_mp4(dir: &Path) -> PathBuf {
     let src = dir.join("src.mp4");
@@ -345,24 +331,13 @@ pub fn av_source_secs(dir: &Path, name: &str, audio: &[&str], sample_rate: u32, 
     out
 }
 
-/// One audio stream of a file, decoded to 48 kHz stereo, first channel.
-pub fn decode_first_channel(file: &Path, stream: usize) -> Vec<i16> {
-    let raw = file.with_extension("s16");
-    run_fixture(&[
-        "-i".into(),
-        file.display().to_string(),
-        "-map".into(),
-        format!("0:{stream}"),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-f".into(),
-        "s16le".into(),
-        raw.display().to_string(),
-    ]);
-    let b = std::fs::read(&raw).unwrap();
-    b.as_chunks::<4>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+/// The first channel of a pass's PCM output (the stream at ffmpeg index
+/// `stream` of a Matroska file), which must be 16-bit 48 kHz PCM: read from
+/// the file, not decoded by another program.
+pub fn pcm_first_channel(file: &Path, stream: usize) -> Vec<i16> {
+    let (rate, samples) = crate::mkv::Mkv::read(file).unwrap().pcm_first_channel(stream).unwrap();
+    assert_eq!(rate, 48000.0, "the pass's PCM is 48 kHz");
+    samples
 }
 
 /// The offset `d` (samples) at which `part` best matches `whole[start + d..]`,
