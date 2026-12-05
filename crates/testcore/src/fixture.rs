@@ -5,8 +5,14 @@
 //! audio encoders, the MP4 muxer, the lavfi input device):
 //! `SCRYER_TX_FIXTURE_FFMPEG`, else the `ffmpeg` on `PATH`. The ffmpeg under
 //! test runs the passes and the worker: `SCRYER_TX_FFMPEG`, else the fixture
-//! one. Tests that need either skip when there is none, and a test that
-//! needs an encoder one of them lacks skips naming that encoder.
+//! one.
+//!
+//! A test that needs an encoder or a binary that is missing is not run: the
+//! build script (`build.rs`) reads both binaries and sets the cfgs a test's
+//! `ignore` condition names, so the test runner lists it as ignored with
+//! what it needs. At run time [`require`] checks the same needs again and
+//! fails the test, rather than letting it pass without running, when the
+//! binaries changed after the build.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,17 +66,12 @@ pub fn ffmpeg_release() -> Option<scryer_transcode_link::checkin::FfmpegRelease>
 /// The encoders an ffmpeg lists, by name.
 pub fn encoders(ffmpeg: &Path) -> Vec<String> {
     let out = Command::new(ffmpeg).args(["-hide_banner", "-encoders"]).output().expect("ffmpeg -encoders");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .skip_while(|l| !l.trim_start().starts_with("------"))
-        .skip(1)
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect()
+    crate::caps::encoder_names(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Which of `wanted` the fixture ffmpeg and the ffmpeg under test lack, as
-/// skip messages naming each binary's missing encoders; empty when both
-/// have every one. Either binary missing altogether is reported as such.
+/// Which of `wanted` the fixture ffmpeg and the ffmpeg under test lack,
+/// one line per binary naming its missing encoders; empty when both have
+/// every one. Either binary missing altogether is reported as such.
 pub fn missing(fixture: &[&str], under_test: &[&str]) -> Vec<String> {
     let mut out = vec![];
     for (role, bin, wanted) in [("fixture", fixture_ffmpeg(), fixture), ("under test", ffmpeg_under_test(), under_test)] {
@@ -87,19 +88,13 @@ pub fn missing(fixture: &[&str], under_test: &[&str]) -> Vec<String> {
     out
 }
 
-/// True when both binaries have the encoders; otherwise prints which are
-/// missing, prefixed with `test`, and returns false.
-pub fn have_encoders(test: &str, fixture: &[&str], under_test: &[&str]) -> bool {
+/// Fails the test when either binary lacks an encoder it needs. The test's
+/// `ignore` condition names the same needs; this catches binaries that
+/// changed after the build script read them.
+pub fn require(fixture: &[&str], under_test: &[&str]) {
     let m = missing(fixture, under_test);
-    for line in &m {
-        eprintln!("{test}: skipped: {line}");
-    }
-    m.is_empty()
+    assert!(m.is_empty(), "the test cannot run: {}", m.join("; "));
 }
-
-/// Video encoders a pass may be composed with, in order of preference, and
-/// their quality arguments.
-const VIDEO_ENCODERS: &[&str] = &["libx265", "libsvtav1", "hevc_videotoolbox", "hevc_nvenc", "av1_nvenc"];
 
 /// Quality arguments for a pass's video encoder.
 pub fn quality_args(encoder: &str) -> Vec<String> {
@@ -113,23 +108,20 @@ pub fn quality_args(encoder: &str) -> Vec<String> {
 }
 
 /// The video encoder passes under test use: `SCRYER_TX_E2E_ENCODER` when
-/// set, else the first of [`VIDEO_ENCODERS`] the ffmpeg under test lists.
-/// `Err` says why there is none.
-pub fn video_encoder_under_test() -> Result<String, String> {
-    let bin = ffmpeg_under_test().ok_or("no ffmpeg under test")?;
+/// set, else the first of [`crate::caps::VIDEO_ENCODERS`] the ffmpeg under
+/// test lists. Fails the test when there is none.
+pub fn video_encoder_under_test() -> String {
+    let bin = ffmpeg_under_test().expect("no ffmpeg under test");
     let have = encoders(&bin);
-    let pick = match std::env::var("SCRYER_TX_E2E_ENCODER") {
-        Ok(e) if !e.is_empty() => e,
-        _ => VIDEO_ENCODERS
-            .iter()
-            .find(|e| have.iter().any(|h| h == *e))
-            .map(|e| e.to_string())
-            .ok_or_else(|| format!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), VIDEO_ENCODERS.join(", ")))?,
-    };
-    if !have.contains(&pick) {
-        return Err(format!("the ffmpeg under test ({}) has no {pick} encoder", bin.display()));
-    }
-    Ok(pick)
+    let pick =
+        match std::env::var("SCRYER_TX_E2E_ENCODER") {
+            Ok(e) if !e.is_empty() => e,
+            _ => crate::caps::VIDEO_ENCODERS.iter().find(|e| have.iter().any(|h| h == *e)).map(|e| e.to_string()).unwrap_or_else(|| {
+                panic!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), crate::caps::VIDEO_ENCODERS.join(", "))
+            }),
+        };
+    assert!(have.contains(&pick), "the ffmpeg under test ({}) has no {pick} encoder", bin.display());
+    pick
 }
 
 fn run_with(bin: Option<PathBuf>, role: &str, args: &[String]) {
@@ -331,13 +323,52 @@ pub fn av_source_secs(dir: &Path, name: &str, audio: &[&str], sample_rate: u32, 
     out
 }
 
-/// The first channel of a pass's PCM output (the stream at ffmpeg index
-/// `stream` of a Matroska file), which must be 16-bit 48 kHz PCM: read from
-/// the file, not decoded by another program.
-pub fn pcm_first_channel(file: &Path, stream: usize) -> Vec<i16> {
-    let (rate, samples) = crate::mkv::Mkv::read(file).unwrap().pcm_first_channel(stream).unwrap();
-    assert_eq!(rate, 48000.0, "the pass's PCM is 48 kHz");
-    samples
+/// An Opus track of a pass's output, decoded by the test core's own decoder
+/// (`opus1`, a Rust port of libopus; not ffmpeg) from its first packet on.
+pub struct OpusDecoded {
+    /// The first channel, as the decoder puts it out: the pre-skip
+    /// (Matroska `CodecDelay`) is not removed. Only the samples inside the
+    /// windows asked for are kept, one vector per window.
+    pub windows: Vec<Vec<i16>>,
+    /// Samples the decoder put out, per channel.
+    pub samples: usize,
+    /// Pre-skip in samples at 48 kHz.
+    pub pre_skip: i64,
+    /// Each packet's block timestamp (ms, as stored) and decoded length in
+    /// samples, in file order.
+    pub packets: Vec<(i64, usize)>,
+}
+
+/// Decodes the Opus track at ffmpeg index `stream` of a Matroska file,
+/// keeping the first channel's samples in `windows` (start, length; in
+/// decoder output samples, pre-skip included).
+pub fn opus_decode(file: &Path, stream: usize, windows: &[(usize, usize)]) -> OpusDecoded {
+    let m = crate::mkv::Mkv::read(file).unwrap();
+    let t = m.track_at(stream).unwrap();
+    assert_eq!(t.codec_id, "A_OPUS", "stream {stream} of {}", file.display());
+    let ch = t.channels.unwrap_or(2) as usize;
+    let channels = if ch == 1 { opus1::Channels::Mono } else { opus1::Channels::Stereo };
+    let mut dec = opus1::OpusDecoder::new(opus1::SampleRate::Hz48000, channels).unwrap();
+    // 120 ms, the longest Opus packet.
+    let max = 5760;
+    let mut pcm = vec![0i16; max * ch];
+    let mut out: Vec<Vec<i16>> = windows.iter().map(|_| vec![]).collect();
+    let (mut at, mut packets) = (0usize, vec![]);
+    for b in m.blocks.iter().filter(|b| b.track == t.number) {
+        for f in &b.frames {
+            let n = dec.decode_i16(f, max, &mut pcm).unwrap_or_else(|e| panic!("opus packet at {} ms: {e}", b.ts));
+            packets.push((b.ts, n));
+            for (w, (start, len)) in out.iter_mut().zip(windows) {
+                let (lo, hi) = (at.max(*start), (at + n).min(start.saturating_add(*len)));
+                if lo < hi {
+                    w.extend(pcm[(lo - at) * ch..(hi - at) * ch].iter().step_by(ch));
+                }
+            }
+            at += n;
+        }
+    }
+    let pre_skip = ((t.codec_delay_ns as i128 * 48_000 + 500_000_000) / 1_000_000_000) as i64;
+    OpusDecoded { windows: out, samples: at, pre_skip, packets }
 }
 
 /// The offset `d` (samples) at which `part` best matches `whole[start + d..]`,

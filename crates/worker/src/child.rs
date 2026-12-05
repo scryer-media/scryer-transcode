@@ -125,10 +125,9 @@ mod tests {
     /// Run only as the helper process of the test below: start a tied
     /// long-running child, print its pid, then wait to be killed.
     #[test]
+    #[ignore = "the helper process of a_killed_worker_takes_its_children_with_it, which runs it"]
     fn tie_helper() {
-        if std::env::var_os(HELPER_ENV).is_none() {
-            return;
-        }
+        assert!(std::env::var_os(HELPER_ENV).is_some(), "run only by a_killed_worker_takes_its_children_with_it");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let mut cmd = if cfg!(windows) {
@@ -152,11 +151,8 @@ mod tests {
     /// Kill the helper outright; its tied child goes with it.
     #[test]
     fn a_killed_worker_takes_its_children_with_it() {
-        if std::env::var_os(HELPER_ENV).is_some() {
-            return;
-        }
         let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "child::tests::tie_helper", "--nocapture", "--test-threads", "1"])
+            .args(["--exact", "child::tests::tie_helper", "--ignored", "--nocapture", "--test-threads", "1"])
             .env(HELPER_ENV, "1")
             .stdout(std::process::Stdio::piped())
             .spawn()

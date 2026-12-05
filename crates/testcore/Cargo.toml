@@ -3,9 +3,9 @@ name = "scryer-transcode-testcore"
 description = "A reference accepting side and pass composer, for testing the worker end to end."
 version.workspace = true
 edition.workspace = true
-# mediaprobe needs 1.97.1; the worker and the link crate keep the
-# workspace's.
-rust-version = "1.97.1"
+# mediaprobe needs 1.97.1 and opus1 1.98; the worker and the link crate
+# keep the workspace's.
+rust-version = "1.98"
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,10 +16,14 @@ bytes = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 mediaprobe = { workspace = true }
+opus1 = { workspace = true }
 scryer-transcode-link = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+
+[build-dependencies]
+scryer-transcode-link = { workspace = true }
 
 [dev-dependencies]
 scryer-transcode-worker = { workspace = true }

@@ -266,23 +266,6 @@ impl Mkv {
         }
         out
     }
-
-    /// The samples of the first channel of a 16-bit little-endian PCM track
-    /// at ffmpeg stream index `index`, in file order.
-    pub fn pcm_first_channel(&self, index: usize) -> anyhow::Result<(f64, Vec<i16>)> {
-        let t = self.track_at(index)?;
-        if t.codec_id != "A_PCM/INT/LIT" || t.bit_depth != Some(16) {
-            bail!("track {index} is {} at {:?} bits, not 16-bit little-endian PCM", t.codec_id, t.bit_depth);
-        }
-        let ch = t.channels.unwrap_or(1).max(1) as usize;
-        let mut out = vec![];
-        for b in self.blocks.iter().filter(|b| b.track == t.number) {
-            for f in &b.frames {
-                out.extend(f.as_chunks::<2>().0.iter().step_by(ch).map(|c| i16::from_le_bytes(*c)));
-            }
-        }
-        Ok((t.sample_rate.unwrap_or(0.0), out))
-    }
 }
 
 fn gcd(a: i64, b: i64) -> i64 {

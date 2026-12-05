@@ -62,10 +62,9 @@ fn copy_run(src: &Path, dir: &Path, cut_ms: Option<i64>, drop: Option<&str>) -> 
 /// drop it wherever it lies, because NOPTS reads as the most negative
 /// number.
 #[test]
+#[cfg_attr(not(fixture_has = "truehd"), ignore = "needs the truehd encoder in the fixture ffmpeg")]
 fn a_restart_keeps_copied_packets_that_have_no_pts() {
-    if !have_encoders("nopts", &["truehd"], &[]) {
-        return;
-    }
+    require(&["truehd"], &[]);
     let dir = temp("nopts");
     let frames = truehd_frames(&dir, 4);
     let n = frames.len();
@@ -110,26 +109,6 @@ fn a_restart_keeps_copied_packets_that_have_no_pts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The pass with its Opus encoder swapped for PCM, so what the filter chain
-/// feeds the encoder can be compared sample by sample.
-fn opus_as_pcm(args: Vec<Arg>) -> Vec<Arg> {
-    let mut out: Vec<Arg> = vec![];
-    let mut it = args.into_iter().peekable();
-    while let Some(a) = it.next() {
-        match &a {
-            Arg::Lit(s) if s == "libopus" => out.push(Arg::Lit("pcm_s16le".into())),
-            Arg::Lit(s)
-                if s.starts_with("-b:")
-                    || (s.starts_with("-bsf:") && matches!(it.peek(), Some(Arg::Filters(f)) if f[0].options[0].value.starts_with("lt(n"))) =>
-            {
-                it.next();
-            }
-            _ => out.push(a),
-        }
-    }
-    out
-}
-
 struct OpusCheck {
     snap: Result<String, String>,
     /// Sample offset of the restart's audio against the first run's.
@@ -137,8 +116,9 @@ struct OpusCheck {
     error: f64,
 }
 
-/// A first run and a restart holding `kept` Opus packets, with PCM in place
-/// of Opus: where the restart's audio lands against the first run's.
+/// A first run and a restart holding `kept` Opus packets: where the
+/// restart's audio lands against the first run's. Both side streams are
+/// decoded by the test core's own Opus decoder.
 fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
     let source = crate::facts::SourceFacts::read(src).unwrap();
@@ -158,8 +138,8 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
         let (args, list) = pass_args(&preset, &shape, &[], 0.0, r, Some(&facts));
         guarded(&args, list.as_deref());
         let side = dir.join(format!("{tag}.mkv"));
-        run_under_test(&local_argv(&opus_as_pcm(args), src, &dir, &side));
-        pcm_first_channel(&side, opus_at)
+        run_under_test(&local_argv(&args, src, &dir, &side));
+        opus_decode(&side, opus_at, &[(0, usize::MAX)]).windows.remove(0)
     };
     let first = Restart::first(&shape);
     let whole = run(&first, "first");
@@ -173,69 +153,92 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     let r = Restart::after(&first, Some(&ledger), 0, &shape, Some(&facts), &seek);
     assert!(r.ss > 0.0, "the restart seeks");
     let part = run(&r, "restart");
-    let x = ((kept - pe) * 960) as usize;
+    // The restart's encoder starts `pe` packets before the first one it
+    // keeps, so its decoded sample j is the first run's decoded sample
+    // kept * 960 + j: both carry the same pre-skip.
+    let x = (kept * 960) as usize;
     let (offset, error) = best_offset(&whole, &part, x, 24000, 4800, 2048);
     let _ = std::fs::remove_dir_all(&dir);
     OpusCheck { snap, offset, error }
+}
+
+/// One case of [`opus_restarts_land_on_the_sample`]: a source of the
+/// fixture ffmpeg with `audio`, restarted after 600 Opus packets. Returns
+/// whether the restart landed on the sample.
+fn opus_case(dir: &Path, name: &str, audio: &[&str], sr: u32, container: &str) -> bool {
+    let src = av_source(dir, name, audio, sr, container);
+    let c = opus_restart_offset(&src, 600);
+    eprintln!("OPUS {name}: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
+    c.snap.is_ok() && c.offset == 0
 }
 
 /// After a restart the Opus input must continue exactly where
 /// the held packets stop, whatever the first audio track's codec.
 ///
 /// The restart filter holds on ffmpeg 8.1 and later. On 8.0 a Matroska
-/// AC-3, E-AC-3 or AAC source resumes off by the codec's priming, so this
-/// test does not judge 8.0.
+/// AC-3, E-AC-3 or AAC source resumes off by the codec's priming, so the
+/// test needs an ffmpeg under test at the worker's floor.
 #[test]
+#[cfg_attr(
+    not(all(
+        under_test_floor,
+        under_test_has = "libopus",
+        fixture_has = "libx264",
+        fixture_has = "ac3",
+        fixture_has = "eac3",
+        fixture_has = "aac",
+        fixture_has = "truehd",
+        fixture_has = "flac",
+        fixture_has = "dca",
+        fixture_has = "pcm_s16le",
+        fixture_has = "libopus"
+    )),
+    ignore = "needs the fixture ffmpeg's libx264, ac3, eac3, aac, truehd, flac, dca, pcm_s16le and libopus encoders, and an ffmpeg under test at the release floor with libopus"
+)]
 fn opus_restarts_land_on_the_sample() {
-    // The pass's Opus encoder is swapped for PCM, which the ffmpeg under
-    // test must have.
-    if !have_encoders("opus restarts", &["libx264"], &["pcm_s16le"]) {
-        return;
-    }
+    require(&["libx264", "ac3", "eac3", "aac", "truehd", "flac", "dca", "pcm_s16le", "libopus"], &["libopus"]);
     let release = ffmpeg_release();
-    if !release.is_some_and(|v| v.meets_floor()) {
-        eprintln!("skipped: needs ffmpeg {} or later, found {release:?}", scryer_transcode_link::checkin::FFMPEG_FLOOR);
-        return;
-    }
+    assert!(release.is_some_and(|v| v.meets_floor()), "needs ffmpeg {} or later, found {release:?}", scryer_transcode_link::checkin::FFMPEG_FLOOR);
     let dir = temp("codecs");
-    let cases: Vec<(&str, Vec<&str>, u32, &str)> = vec![
-        ("ac3", vec!["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv"),
-        ("eac3", vec!["-c:a", "eac3", "-b:a", "192k"], 48000, "mkv"),
-        ("aac", vec!["-c:a", "aac"], 48000, "mkv"),
-        ("aac44", vec!["-c:a", "aac"], 44100, "mkv"),
-        ("truehd", vec!["-c:a", "truehd", "-strict", "-2"], 48000, "mkv"),
-        ("flac", vec!["-c:a", "flac"], 48000, "mkv"),
-        ("dts", vec!["-c:a", "dca", "-strict", "-2"], 48000, "mkv"),
-        ("pcm", vec!["-c:a", "pcm_s16le"], 48000, "mkv"),
-        ("opus", vec!["-c:a", "libopus"], 48000, "mkv"),
+    let cases: Vec<(&str, Vec<&str>, u32)> = vec![
+        ("ac3", vec!["-c:a", "ac3", "-b:a", "192k"], 48000),
+        ("eac3", vec!["-c:a", "eac3", "-b:a", "192k"], 48000),
+        ("aac", vec!["-c:a", "aac"], 48000),
+        ("aac44", vec!["-c:a", "aac"], 44100),
+        ("truehd", vec!["-c:a", "truehd", "-strict", "-2"], 48000),
+        ("flac", vec!["-c:a", "flac"], 48000),
+        ("dts", vec!["-c:a", "dca", "-strict", "-2"], 48000),
+        ("pcm", vec!["-c:a", "pcm_s16le"], 48000),
+        ("opus", vec!["-c:a", "libopus"], 48000),
     ];
-    // AAC in MP4 (an edit list trims the priming) is not checked here.
-    eprintln!("opus restarts, aacmp4: skipped: {}", crate::facts::PACKETS_BLOCKED);
     let mut bad = vec![];
-    for (name, audio, sr, container) in cases {
-        if !have_encoders(&format!("opus restarts, {name}"), &[audio[1]], &[]) {
-            continue;
-        }
-        let src = av_source(&dir, name, &audio, sr, container);
-        let c = opus_restart_offset(&src, 600);
-        eprintln!("OPUS {name}: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
-        if c.snap.is_err() || c.offset != 0 {
+    for (name, audio, sr) in cases {
+        if !opus_case(&dir, name, &audio, sr, "mkv") {
             bad.push(name);
         }
     }
     // TrueHD as many sources carry it: eight units laced to a block, so
     // most units demux without a timestamp.
-    if have_encoders("opus restarts, laced truehd", &["truehd"], &[]) {
-        let laced = dir.join("laced.mkv");
-        laced_mkv(&laced, "A_TRUEHD", 48000.0, 2, &truehd_frames(&dir, 20), 40, 8);
-        let c = opus_restart_offset(&laced, 600);
-        eprintln!("OPUS laced truehd: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
-        if c.snap.is_err() || c.offset != 0 {
-            bad.push("laced truehd");
-        }
+    let laced = dir.join("laced.mkv");
+    laced_mkv(&laced, "A_TRUEHD", 48000.0, 2, &truehd_frames(&dir, 20), 40, 8);
+    let c = opus_restart_offset(&laced, 600);
+    eprintln!("OPUS laced truehd: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
+    if c.snap.is_err() || c.offset != 0 {
+        bad.push("laced truehd");
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "off the sample: {bad:?}");
+}
+
+/// [`opus_restarts_land_on_the_sample`] for AAC in MP4, where an edit list
+/// trims the priming.
+#[test]
+#[ignore = "blocked: needs a per-stream packet index (pts, dts, duration, key, discard), time base and start time for MP4/MOV, which mediaprobe 0.1.0 does not give"]
+fn opus_restarts_land_on_the_sample_aac_in_mp4() {
+    require(&["libx264", "aac"], &["libopus"]);
+    let dir = temp("codecs-mp4");
+    assert!(opus_case(&dir, "aacmp4", &["-c:a", "aac"], 48000, "mp4"), "off the sample");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Runs a composed pass locally; returns each listed segment's first video
@@ -271,18 +274,10 @@ fn without_segment_avoid_negative_ts(mut args: Vec<Arg>) -> Vec<Arg> {
 /// Ignored: the source is an MP4, whose packets the test core cannot read
 /// ([`crate::facts::PACKETS_BLOCKED`]).
 #[test]
-#[ignore = "needs per-packet facts of an MP4 source, which mediaprobe 0.1.0 does not read"]
+#[ignore = "blocked: needs a per-stream packet index (pts, dts, duration, key, discard), time base and start time for MP4/MOV, which mediaprobe 0.1.0 does not give"]
 fn segments_start_on_their_boundary_frames() {
-    let encoder = match video_encoder_under_test() {
-        Ok(e) => e,
-        Err(why) => {
-            eprintln!("segments: skipped: {why}");
-            return;
-        }
-    };
-    if !have_encoders("segments", &["libx264", "aac"], &[]) {
-        return;
-    }
+    require(&["libx264", "aac"], &[]);
+    let encoder = video_encoder_under_test();
     let dir = temp("segments");
     let src = edit_list_mp4(&dir);
     let source = crate::facts::SourceFacts::read(&src).unwrap();
@@ -337,17 +332,13 @@ fn segments_start_on_their_boundary_frames() {
 /// the same pass with the cut times counted from zero or from `-ss` is run
 /// too, and must cut elsewhere.
 #[test]
+#[cfg_attr(
+    not(all(under_test_video, fixture_has = "libx264", fixture_has = "aac")),
+    ignore = "needs the fixture ffmpeg's libx264 and aac encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+)]
 fn restart_segments_cut_on_their_boundaries() {
-    let encoder = match video_encoder_under_test() {
-        Ok(e) => e,
-        Err(why) => {
-            eprintln!("restart cuts: skipped: {why}");
-            return;
-        }
-    };
-    if !have_encoders("restart cuts", &["libx264", "aac"], &[]) {
-        return;
-    }
+    require(&["libx264", "aac"], &[]);
+    let encoder = video_encoder_under_test();
     let dir = temp("restart-cuts");
     // Key frames every 2 s, B-frames, and segments of 40 frames (1.6 s), so
     // no boundary sits on a key frame and the seek lands well before it.
@@ -421,48 +412,106 @@ fn stream_end_s(file: &Path, stream: usize) -> f64 {
     (2 * last - prev) as f64 * s.tb_num as f64 / s.tb_den as f64
 }
 
+/// The first channel of [`av_source_secs`]'s chirp at `t` seconds of a
+/// source of `secs` seconds, at full scale.
+fn chirp(t: f64, secs: u32) -> i16 {
+    let u = if secs <= 20 { t } else { t.rem_euclid(10.0) };
+    ((2.0 * std::f64::consts::PI * (200.0 + 40.0 * u) * u).sin() * 32767.0).round() as i16
+}
+
+/// One case of [`opus_timeline_over_a_long_pass`]: a first pass over a
+/// source of `secs` seconds with `audio`. Checks the Opus track's packets
+/// (each 960 samples, each timestamp on the 20 ms grid counted from the
+/// first) and returns the end against the source's (ms) and the content
+/// drift (samples): where the decoded output matches the source's chirp
+/// near the end, less where it matches near the start.
+fn drift_case(dir: &Path, name: &str, audio: &[&str], sr: u32, container: &str, secs: u32) -> (f64, i64) {
+    let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
+    let src = av_source_secs(dir, name, audio, sr, container, secs);
+    let source = crate::facts::SourceFacts::read(&src).unwrap();
+    let shape = Shape::from_facts(&source, &preset).unwrap();
+    let opus_at = shape.side.iter().position(|t| t.kind == SideKind::Opus).unwrap();
+    let ai = shape.side[opus_at].source_index;
+    let facts = OpusFacts::new(&source, ai).unwrap();
+    let (args, list) = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts));
+    guarded(&args, list.as_deref());
+    let side = dir.join(format!("{name}-side.mkv"));
+    run_under_test(&local_argv(&args, &src, dir, &side));
+    let (src_end, out_end) = (stream_end_s(&src, ai), stream_end_s(&side, opus_at));
+
+    // Ten seconds from 5 s in and from 15 s before the end, by output
+    // timestamp: decoder sample k is at first_ts + (k - pre_skip) / 48 kHz.
+    let m = crate::mkv::Mkv::read(&side).unwrap();
+    let t = m.track_at(opus_at).unwrap();
+    let first_ts = m.blocks.iter().find(|b| b.track == t.number).unwrap().ts;
+    let pre_skip = ((t.codec_delay_ns as i128 * 48_000 + 500_000_000) / 1_000_000_000) as i64;
+    drop(m);
+    let len = 480_000;
+    let (early_s, late_s) = (5.0, f64::from(secs) - 15.0);
+    let at = |t: f64| (pre_skip + ((t - first_ts as f64 / 1000.0) * 48_000.0).round() as i64) as usize;
+    let d = opus_decode(&side, opus_at, &[(at(early_s), len), (at(late_s), len)]);
+    let mut counted = 0usize;
+    for (i, (ts, n)) in d.packets.iter().enumerate() {
+        let want = first_ts + (counted as f64 / 48.0).round() as i64;
+        assert!((ts - want).abs() <= 1, "{name}: packet {i} at {ts} ms, {want} ms by sample count");
+        assert!(*n == 960 || i + 1 == d.packets.len(), "{name}: packet {i} decodes to {n} samples");
+        counted += n;
+    }
+    // The chirp from 0.2 s before each window, so the match is searched
+    // 0.2 s either side.
+    let offset_at = |w: &[i16], t: f64| {
+        let reference: Vec<i16> = (0..len + 2 * 9600).map(|i| chirp(t - 0.2 + i as f64 / 48_000.0, secs)).collect();
+        best_offset(&reference, w, 9600, 4800, 24_000, 9600)
+    };
+    let (early, e1) = offset_at(&d.windows[0], early_s);
+    let (late, e2) = offset_at(&d.windows[1], late_s);
+    let end_ms = (out_end - src_end) * 1000.0;
+    eprintln!(
+        "DRIFT {name} over {secs} s: {} packets of 960 samples on the 20 ms grid; end {out_end:.4} s vs source {src_end:.4} s ({end_ms:+.1} ms); content offset {early} samples at {early_s} s, {late} at {late_s} s (drift {:+} samples; mean errors {e1:.1}, {e2:.1})",
+        d.packets.len(),
+        late - early
+    );
+    (end_ms, late - early)
+}
+
 /// Over a long first pass, the Opus track's `asetpts` (`snap + N`) places
 /// audio by sample count. This measures how far that lands from the
-/// source's own timeline at the end of the pass, by the end timestamps.
+/// source's own timeline at the end of the pass: by the end timestamps,
+/// by the packet grid, and by the content found at the same timestamp near
+/// the start and near the end, against the chirp the source was made from.
 /// Long-running, so ignored by default; `SCRYER_TX_DRIFT_SECS` sets the
-/// length (default 3600).
-///
-/// The content check (the same window of source and output compared near
-/// the start and the end) needs decoded samples of the AC-3, AAC and Opus
-/// streams, and an MP4 case needs its packets; neither is read here.
+/// length (default 3600, at least 30).
 #[test]
-#[ignore]
+#[ignore = "long: an hour of media by default (SCRYER_TX_DRIFT_SECS); needs the fixture ffmpeg's libx264, ac3 and aac encoders and libopus in the ffmpeg under test"]
 fn opus_timeline_over_a_long_pass() {
-    if !have_encoders("drift", &["libx264", "ac3", "aac"], &["libopus"]) {
-        return;
-    }
+    require(&["libx264", "ac3", "aac"], &["libopus"]);
     let secs: u32 = std::env::var("SCRYER_TX_DRIFT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
+    assert!(secs >= 30, "SCRYER_TX_DRIFT_SECS below 30");
     let dir = temp("drift");
-    let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
-    let cases: Vec<(&str, Vec<&str>, u32, &str)> =
-        vec![("ac3", vec!["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv"), ("aac44", vec!["-c:a", "aac"], 44100, "mkv")];
-    eprintln!("drift, aacmp4: skipped: {}", crate::facts::PACKETS_BLOCKED);
-    eprintln!("drift: content offsets not measured: they need decoded samples, which no reader here gives");
-    let mut worst = 0.0f64;
-    for (name, audio, sr, container) in cases {
-        let src = av_source_secs(&dir, name, &audio, sr, container, secs);
-        let source = crate::facts::SourceFacts::read(&src).unwrap();
-        let shape = Shape::from_facts(&source, &preset).unwrap();
-        let opus_at = shape.side.iter().position(|t| t.kind == SideKind::Opus).unwrap();
-        let ai = shape.side[opus_at].source_index;
-        let facts = OpusFacts::new(&source, ai).unwrap();
-        let (args, list) = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts));
-        guarded(&args, list.as_deref());
-        let side = dir.join(format!("{name}-side.mkv"));
-        run_under_test(&local_argv(&args, &src, &dir, &side));
-        let (src_end, out_end) = (stream_end_s(&src, ai), stream_end_s(&side, opus_at));
-        let end_ms = (out_end - src_end) * 1000.0;
-        eprintln!("DRIFT {name} over {secs} s: end {out_end:.4} s vs source {src_end:.4} s ({end_ms:+.1} ms)");
-        if end_ms.abs() > worst.abs() {
-            worst = end_ms;
+    let mut worst = (0.0f64, 0i64);
+    for (name, audio, sr) in [("ac3", &["-c:a", "ac3", "-b:a", "192k"][..], 48000), ("aac44", &["-c:a", "aac"][..], 44100)] {
+        let (end_ms, drift) = drift_case(&dir, name, audio, sr, "mkv", secs);
+        if end_ms.abs() > worst.0.abs() {
+            worst.0 = end_ms;
+        }
+        if drift.abs() > worst.1.abs() {
+            worst.1 = drift;
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    // The end within one Opus packet (20 ms).
-    assert!(worst.abs() <= 20.0, "drift: end {worst:+.1} ms");
+    // The end within one Opus packet (20 ms); no content drift past one
+    // sample at 48 kHz.
+    assert!(worst.0.abs() <= 20.0 && worst.1.abs() <= 1, "drift: end {:+.1} ms, content {} samples", worst.0, worst.1);
+}
+
+/// [`opus_timeline_over_a_long_pass`] for AAC in MP4.
+#[test]
+#[ignore = "blocked: needs a per-stream packet index (pts, dts, duration, key, discard), time base and start time for MP4/MOV, which mediaprobe 0.1.0 does not give"]
+fn opus_timeline_over_a_long_pass_aac_in_mp4() {
+    require(&["libx264", "aac"], &["libopus"]);
+    let secs: u32 = std::env::var("SCRYER_TX_DRIFT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
+    let dir = temp("drift-mp4");
+    let (end_ms, drift) = drift_case(&dir, "aacmp4", &["-c:a", "aac"], 48000, "mp4", secs);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(end_ms.abs() <= 20.0 && drift.abs() <= 1, "drift: end {end_ms:+.1} ms, content {drift} samples");
 }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::mkv::{self, Mkv};
 
 /// Why packet facts of a source other than Matroska cannot be read.
-pub const PACKETS_BLOCKED: &str = "per-packet facts (pts, key and discard flags, time base, start time) of a source that is not Matroska: mediaprobe 0.1.0 reads no packets, and the test core reads only Matroska";
+pub const PACKETS_BLOCKED: &str = "blocked: needs a per-stream packet index (pts, dts, duration, key, discard), time base and start time for MP4/MOV, which mediaprobe 0.1.0 does not give; the test core reads packets of Matroska only";
 
 /// One demuxed packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

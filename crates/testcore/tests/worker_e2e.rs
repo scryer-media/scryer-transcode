@@ -33,15 +33,10 @@ struct Composed {
     want: Vec<i64>,
 }
 
-/// The pass to run, or why it cannot run on these binaries.
-fn compose(dir: &Path) -> Result<Composed, String> {
-    if fixture_ffmpeg().is_none() {
-        return Err("no fixture ffmpeg".into());
-    }
-    if let Some(why) = missing(&["libx264", "ac3"], &[]).first() {
-        return Err(why.clone());
-    }
-    let encoder = video_encoder_under_test()?;
+/// The pass to run.
+fn compose(dir: &Path) -> Composed {
+    require(&["libx264", "ac3"], &[]);
+    let encoder = video_encoder_under_test();
     // Opus when the ffmpeg under test has its encoder, else the audio copied.
     let (audio, side) = if missing(&[], &["libopus"]).is_empty() {
         (AudioMode::Opus, vec!["opus"])
@@ -51,8 +46,8 @@ fn compose(dir: &Path) -> Result<Composed, String> {
     };
     eprintln!("encoding with {encoder}");
     let src = av_source(dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv");
-    let source = SourceFacts::read(&src).map_err(|e| format!("{e:#}"))?;
-    let frames = source.frames().map_err(|e| format!("{e:#}"))?;
+    let source = SourceFacts::read(&src).unwrap();
+    let frames = source.frames().unwrap();
     let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio, video_copy: false };
     let shape = Shape::from_facts(&source, &preset).unwrap();
     let opus = shape.side.iter().find(|t| t.kind == SideKind::Opus).map(|t| OpusFacts::new(&source, t.source_index).unwrap());
@@ -62,7 +57,7 @@ fn compose(dir: &Path) -> Result<Composed, String> {
     let want = (0..=b.len()).map(|j| ms(frames.pts[j * per])).collect();
     let origin = segment_origin(&frames, &b, 0);
     let (args, list) = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), opus.as_ref());
-    Ok(Composed { src, side, args, list, want })
+    Composed { src, side, args, list, want }
 }
 
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
@@ -143,15 +138,13 @@ fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+)]
 async fn a_composed_pass_runs_end_to_end() {
     let dir = temp("e2e");
-    let c = match compose(&dir) {
-        Ok(c) => c,
-        Err(why) => {
-            eprintln!("skipped: {why}");
-            return;
-        }
-    };
+    let c = compose(&dir);
     let data = Bytes::from(std::fs::read(&c.src).unwrap());
     let core = TestCore::start().await.unwrap();
     core.add_source("src-1", data.clone());
@@ -199,15 +192,13 @@ async fn a_composed_pass_runs_end_to_end() {
 /// its spill, the core vouches for it with the CRCs it served, and the
 /// pass runs again reading less from the core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+)]
 async fn spill_outlives_the_link_and_the_process() {
     let dir = temp("e2e-restart");
-    let c = match compose(&dir) {
-        Ok(c) => c,
-        Err(why) => {
-            eprintln!("skipped: {why}");
-            return;
-        }
-    };
+    let c = compose(&dir);
     let data = Bytes::from(std::fs::read(&c.src).unwrap());
     let (state, scratch) = (dir.join("state"), dir.join("scratch"));
     let core = TestCore::start().await.unwrap();
