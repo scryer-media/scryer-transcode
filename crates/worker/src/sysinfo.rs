@@ -251,15 +251,26 @@ mod imp {
 
     pub fn fill(s: &mut System) {
         const NT: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
-        s.os_name = reg_string(NT, "ProductName");
-        s.os_version = reg_string(NT, "DisplayVersion");
         s.kernel = reg_string(NT, "CurrentBuild");
+        s.os_name = reg_string(NT, "ProductName").map(|n| windows_product_name(n, s.kernel.as_deref()));
+        s.os_version = reg_string(NT, "DisplayVersion");
         s.cpu_model = reg_string("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString");
         s.memory_total_bytes = status().map(|m| m.ullTotalPhys);
     }
 
     pub fn memory_available() -> Option<u64> {
         status().map(|m| m.ullAvailPhys)
+    }
+}
+
+/// Windows 11 still writes "Windows 10 …" as its registry product name; build
+/// 22000 and later is Windows 11.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_product_name(name: String, build: Option<&str>) -> String {
+    let eleven = build.and_then(|b| b.trim().parse::<u32>().ok()).is_some_and(|b| b >= 22000);
+    match name.strip_prefix("Windows 10") {
+        Some(rest) if eleven => format!("Windows 11{rest}"),
+        _ => name,
     }
 }
 
@@ -288,6 +299,16 @@ mod tests {
             assert!(s.os_version.is_some() && s.cpu_model.is_some());
         }
         assert_eq!(runtime(true).evidence, RuntimeEvidence::ContainerImage);
+    }
+
+    #[test]
+    fn windows_11_is_named_by_its_build() {
+        let name = |n: &str, b: Option<&str>| windows_product_name(n.into(), b);
+        assert_eq!(name("Windows 10 Pro", Some("26100")), "Windows 11 Pro");
+        assert_eq!(name("Windows 10 Pro", Some("22000")), "Windows 11 Pro");
+        assert_eq!(name("Windows 10 Pro", Some("19045")), "Windows 10 Pro");
+        assert_eq!(name("Windows 10 Pro", None), "Windows 10 Pro");
+        assert_eq!(name("Windows Server 2025 Datacenter", Some("26100")), "Windows Server 2025 Datacenter");
     }
 
     #[test]

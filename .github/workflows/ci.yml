@@ -85,6 +85,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --locked --workspace
+      # The link crate on its own, with only its own features, as an
+      # application that pulls it in as a git dependency builds it.
+      - run: cargo +1.89 check --locked -p scryer-transcode-link
 
   fuzz:
     runs-on: ubuntu-26.04
@@ -92,21 +95,28 @@ jobs:
     env:
       # Seconds each target runs.
       FUZZ_SECONDS: "120"
+      # A dated nightly, so a new nightly cannot break the job unannounced.
+      NIGHTLY: nightly-2026-08-12
+      # The sanitizer needs the glibc target; the installed cargo-fuzz
+      # otherwise builds for musl.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
       - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:
           tool: cargo-fuzz
-      - run: cargo +nightly fuzz build -O
+      # cargo-fuzz has no --locked; this fails first if fuzz/Cargo.lock is stale.
+      - run: cargo +"$NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
+      - run: cargo +"$NIGHTLY" fuzz build -O --target "$FUZZ_TARGET"
       - name: Run every target for its time budget
         run: |
           set -eu
-          for t in $(cargo +nightly fuzz list); do
+          for t in $(cargo +"$NIGHTLY" fuzz list); do
             echo "::group::$t"
-            cargo +nightly fuzz run -O "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
+            cargo +"$NIGHTLY" fuzz run -O --target "$FUZZ_TARGET" "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
             echo "::endgroup::"
           done
       - if: failure()
