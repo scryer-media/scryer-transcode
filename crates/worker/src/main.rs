@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use scryer_transcode_link::log::Level;
 use scryer_transcode_worker::config::WorkerConfig;
+use scryer_transcode_worker::discover;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::{Worker, cancel_on_signal};
 use tokio_util::sync::CancellationToken;
@@ -23,9 +24,11 @@ const MAX_CACHE_MIB: u64 = 64 << 10;
 /// Largest enrolment file read.
 const MAX_ENROL_FILE: u64 = 4096;
 
-fn parse(args: Vec<String>) -> Result<Option<WorkerConfig>, String> {
+/// The configuration, and whether ffmpeg is still to be found (no
+/// `--ffmpeg`).
+fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool)>, String> {
     let mut it = args.into_iter();
-    let (mut state, mut scratch, mut ffmpeg) = (None, None, PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
+    let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
     let mut rest: Vec<(String, Option<String>)> = Vec::new();
     while let Some(a) = it.next() {
         let value = |it: &mut std::vec::IntoIter<String>| it.next().ok_or_else(|| format!("{a} needs a value"));
@@ -33,7 +36,7 @@ fn parse(args: Vec<String>) -> Result<Option<WorkerConfig>, String> {
             "--version" => return Ok(None),
             "--state" => state = Some(PathBuf::from(value(&mut it)?)),
             "--scratch" => scratch = Some(PathBuf::from(value(&mut it)?)),
-            "--ffmpeg" => ffmpeg = PathBuf::from(value(&mut it)?),
+            "--ffmpeg" => ffmpeg = Some(PathBuf::from(value(&mut it)?)),
             "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
             "--enrol-file" | "--core" | "--name" | "--scratch-label" | "--scratch-floor-gib" | "--cache-mib" | "--log-level" => {
                 let v = value(&mut it)?;
@@ -43,7 +46,8 @@ fn parse(args: Vec<String>) -> Result<Option<WorkerConfig>, String> {
         }
     }
     let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
-    let mut cfg = WorkerConfig::new(state, scratch, ffmpeg);
+    let search = ffmpeg.is_none();
+    let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_else(discover::path_name));
     for (k, v) in rest {
         let v = v.unwrap_or_default();
         let num = |v: &str| v.parse::<u64>().map_err(|_| format!("{k} takes a whole number"));
@@ -76,7 +80,7 @@ fn parse(args: Vec<String>) -> Result<Option<WorkerConfig>, String> {
             _ => unreachable!("listed above"),
         }
     }
-    Ok(Some(cfg))
+    Ok(Some((cfg, search)))
 }
 
 fn short_name(v: &str, what: &str) -> Result<String, String> {
@@ -97,7 +101,7 @@ fn read_enrolment(path: &str) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
-    let cfg = match parse(std::env::args().skip(1).collect()) {
+    let (mut cfg, search) = match parse(std::env::args().skip(1).collect()) {
         Ok(Some(c)) => c,
         Ok(None) => {
             println!("scryer-transcode-worker {} (link protocol {})", env!("CARGO_PKG_VERSION"), scryer_transcode_link::version::PROTOCOL_VERSION);
@@ -119,6 +123,10 @@ fn main() -> ExitCode {
         let log = Logger::stderr(cfg.local_log_level);
         let shutdown = CancellationToken::new();
         cancel_on_signal(shutdown.clone());
+        if search {
+            (cfg.ffmpeg, cfg.ffmpeg_source) = discover::discover().await;
+            log.info("worker::ffmpeg", format!("using {} ({:?})", cfg.ffmpeg.display(), cfg.ffmpeg_source));
+        }
         let worker = match Worker::new(cfg, log.clone(), shutdown.clone()).await {
             Ok(w) => w,
             Err(e) => {
@@ -146,10 +154,14 @@ mod tests {
 
     #[test]
     fn the_command_line_is_bounded() {
-        let c = parse(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
+        let (c, search) = parse(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
+        assert!(search, "no --ffmpeg: the worker looks for one");
         assert_eq!(c.cache_units, 1024);
         assert!(c.hardware_only && c.launcher_image);
         assert_eq!(c.name.as_deref(), Some("box-1"));
+        let (c, search) = parse(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
+        assert!(!search, "an operator's path wins");
+        assert_eq!((c.ffmpeg, c.ffmpeg_source), (PathBuf::from("/opt/ff/ffmpeg"), scryer_transcode_link::checkin::FfmpegSource::Operator));
         assert!(parse(args("--state s")).is_err());
         assert!(parse(args("--state s --scratch t --cache-mib 0")).is_err());
         assert!(parse(args("--state s --scratch t --name has/slash")).is_err());

@@ -4,6 +4,7 @@ pub mod cache;
 pub mod child;
 pub mod client;
 pub mod config;
+pub mod discover;
 pub mod fsx;
 pub mod guard;
 pub mod logging;
