@@ -1,0 +1,543 @@
+//! A reference accepting side: what a core does on the link, kept small
+//! enough to read. Tests drive a real worker against it.
+//!
+//! It is built on the link crate's accepting-side API
+//! ([`scryer_transcode_link::accept`]): the accept loop and h2 limits come
+//! from [`serve`], every route is resolved through the worker's lease
+//! ([`Leases::authorize`]), uploads are assembled through the lease's block
+//! window and committed under it, and logs go through a per-worker
+//! [`LogIntake`]. It serves sources from memory with a CRC64-NVMe on every
+//! read, remembers the CRC of every whole unit it served (that is what
+//! vouches for a worker's spill after a restart), and hands everything the
+//! worker sends to the test as [`Event`]s.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use h2::server::SendResponse;
+use scryer_transcode_link::accept::{Authorized, BoxFuture, Closer, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve};
+use scryer_transcode_link::api::{
+    CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
+};
+use scryer_transcode_link::body::{read_body, send_all};
+use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTBEAT};
+use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
+use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
+use scryer_transcode_link::messages::{CrcAnswer, CrcQuery, MAX_REPORT, MAX_UPLOAD_FINISH, PassEnd, PassReport, Push, UploadFinish, encode_push};
+use scryer_transcode_link::{ErrorKind, Identity, crc64, worker_id};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc};
+
+/// Largest output a job may upload, all targets together; the reference
+/// core assembles them in memory.
+pub const MAX_ASSEMBLED: u64 = 1 << 30;
+/// Bytes of log records the reference core keeps per worker; the oldest go
+/// first.
+pub const LOG_KEEP_BYTES: u64 = 4 << 20;
+/// Events waiting for the test, and pushes waiting for the worker.
+const EVENTS: usize = 4096;
+const PUSHES: usize = 64;
+
+/// What the worker sent, in the order it arrived.
+#[derive(Debug)]
+pub enum Event {
+    Connected(Accepted),
+    CheckIn(Box<CheckIn>),
+    Heartbeat(Box<Heartbeat>),
+    /// Records as received; `time_ms` and `source` in each are the worker's
+    /// claims, `received_ms` is this core's clock.
+    Log {
+        records: Vec<Received>,
+        dropped: u64,
+    },
+    /// A whole output file, checked against its finish.
+    Uploaded {
+        job: String,
+        target: Target,
+        data: Vec<u8>,
+    },
+    Report {
+        job: String,
+        run: u32,
+        report: Box<PassReport>,
+    },
+    /// A CRC exchange: how many units the worker asked about.
+    Crcs {
+        handle: String,
+        asked: u64,
+        known: bool,
+    },
+    Closed,
+}
+
+#[derive(Default)]
+struct Policy {
+    token: String,
+    worker: Mutex<Option<(Vec<u8>, String)>>,
+}
+
+impl ServerPolicy for Policy {
+    fn lookup(&self, id: &str) -> WorkerRecord {
+        match &*self.worker.lock().unwrap() {
+            Some((p, n)) if worker_id(p) == id => WorkerRecord::Enrolled { public: p.clone(), name: n.clone() },
+            _ => WorkerRecord::Unknown,
+        }
+    }
+
+    fn enrol(&self, token: &str, public: &[u8], name: &str) -> Result<(), ErrorKind> {
+        let good = scryer_transcode_link::crypto::secret_eq(token.as_bytes(), self.token.as_bytes());
+        let mut w = self.worker.lock().unwrap();
+        match &*w {
+            // The same key again: its Welcome was lost.
+            Some((p, _)) if p == public && good => Ok(()),
+            Some(_) => Err(ErrorKind::TokenUsed),
+            None if good => {
+                *w = Some((public.to_vec(), name.to_string()));
+                Ok(())
+            }
+            None => Err(ErrorKind::TokenUnknown),
+        }
+    }
+}
+
+/// Records kept for one worker, oldest first by receive time.
+#[derive(Default)]
+struct LogStore {
+    records: VecDeque<(u64, Received)>,
+    bytes: u64,
+    /// Records the worker said it dropped, summed.
+    dropped: u64,
+}
+
+struct Shared {
+    identity: Identity,
+    events: mpsc::Sender<Event>,
+    leases: Leases,
+    logs_in: LogIntake,
+    logs: Mutex<HashMap<String, LogStore>>,
+    sources: Mutex<HashMap<String, Bytes>>,
+    /// Per source handle: the CRC of each whole unit served. Pruned once no
+    /// lease names the handle.
+    served: Mutex<HashMap<String, HashMap<u64, u64>>>,
+    /// Uploads being assembled, by job and target. Pruned at a finish and
+    /// when the job's lease ends.
+    uploads: Mutex<HashMap<(String, Target), Vec<u8>>>,
+    retain: Mutex<Vec<String>>,
+    /// `x-keep-from` answers for segment finishes.
+    keep_from: Mutex<HashMap<Target, u64>>,
+    /// The connected worker, its push channel and its closer.
+    worker: Mutex<Option<String>>,
+    control: Mutex<Option<(usize, mpsc::Sender<Bytes>)>>,
+    control_ready: Notify,
+    closer: Mutex<Option<(usize, Closer)>>,
+    reads: AtomicU64,
+    /// Answer pass reports with 503, so the worker keeps holding the job.
+    refuse_reports: AtomicBool,
+}
+
+pub struct TestCore {
+    pub addr: SocketAddr,
+    shared: Arc<Shared>,
+    policy: Arc<Policy>,
+    events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
+}
+
+impl TestCore {
+    pub async fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (tx, rx) = mpsc::channel(EVENTS);
+        let token = scryer_transcode_link::crypto::hex(&scryer_transcode_link::crypto::random::<16>());
+        let policy = Arc::new(Policy { token, ..Default::default() });
+        let shared = Arc::new(Shared {
+            identity: Identity::generate(),
+            events: tx,
+            leases: Leases::new(UploadLimits::default()),
+            logs_in: LogIntake::default(),
+            logs: Default::default(),
+            sources: Default::default(),
+            served: Default::default(),
+            uploads: Default::default(),
+            retain: Default::default(),
+            keep_from: Default::default(),
+            worker: Default::default(),
+            control: Default::default(),
+            control_ready: Notify::new(),
+            closer: Default::default(),
+            reads: Default::default(),
+            refuse_reports: Default::default(),
+        });
+        let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
+        tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
+        Ok(Self { addr, shared, policy, events: tokio::sync::Mutex::new(rx) })
+    }
+
+    /// The enrolment string a worker takes once.
+    pub fn enrolment(&self) -> String {
+        Enrolment { address: self.addr.to_string(), fingerprint: self.shared.identity.fingerprint(), token: self.policy.token.clone() }.encode()
+    }
+
+    pub fn add_source(&self, handle: &str, data: Bytes) {
+        self.shared.sources.lock().unwrap().insert(handle.into(), data);
+    }
+
+    /// The jobs listed in the first push of each session.
+    pub fn set_retain(&self, jobs: Vec<String>) {
+        *self.shared.retain.lock().unwrap() = jobs;
+    }
+
+    /// Answer the finish of `target` with this `x-keep-from`.
+    pub fn set_keep_from(&self, target: Target, byte: u64) {
+        self.shared.keep_from.lock().unwrap().insert(target, byte);
+    }
+
+    /// Answer pass reports with 503 (the report is still an event): the
+    /// worker then keeps the job, its cache and its spill.
+    pub fn refuse_reports(&self, on: bool) {
+        self.shared.refuse_reports.store(on, Ordering::Relaxed);
+    }
+
+    /// Source reads served so far.
+    pub fn reads(&self) -> u64 {
+        self.shared.reads.load(Ordering::Relaxed)
+    }
+
+    /// The connected worker's log as kept, by receive time, and the drops it
+    /// reported.
+    pub fn logs(&self) -> (Vec<Received>, u64) {
+        let w = self.shared.worker.lock().unwrap().clone().unwrap_or_default();
+        let logs = self.shared.logs.lock().unwrap();
+        logs.get(&w).map(|s| (s.records.iter().map(|(_, r)| r.clone()).collect(), s.dropped)).unwrap_or_default()
+    }
+
+    /// Push down the control stream, once the worker has opened it. A job or
+    /// pass push is granted to the worker first: its reads and uploads are
+    /// accepted only under that lease.
+    pub async fn push(&self, p: &Push, attachment: &[u8]) -> anyhow::Result<()> {
+        let frame = encode_push(p, attachment)?;
+        let tx = loop {
+            let ready = self.shared.control_ready.notified();
+            if let Some((_, tx)) = self.shared.control.lock().unwrap().clone() {
+                break tx;
+            }
+            tokio::time::timeout(Duration::from_secs(60), ready).await.map_err(|_| anyhow::anyhow!("no control stream"))?;
+        };
+        let worker = self.shared.worker.lock().unwrap().clone().unwrap_or_default();
+        match p {
+            Push::Job { job, handle, size, prefetch, .. } => {
+                self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: handle.clone(), size: *size, output_budget: MAX_ASSEMBLED });
+                // Pre-fetched units are served too: their CRCs vouch for them.
+                let mut served = self.shared.served.lock().unwrap();
+                let m = served.entry(handle.clone()).or_default();
+                for u in prefetch {
+                    m.insert(u.index, u.crc);
+                }
+            }
+            Push::Pass { job, run, .. } => {
+                self.shared.leases.allow_run(&worker, job, *run);
+            }
+            Push::Cancel { job } => self.shared.end_job(&worker, job),
+            _ => {}
+        }
+        tx.send(frame).await.map_err(|_| anyhow::anyhow!("the control stream closed"))
+    }
+
+    /// Drop the current connection, as a network failure would.
+    pub fn drop_link(&self) {
+        *self.shared.control.lock().unwrap() = None;
+        if let Some((_, c)) = self.shared.closer.lock().unwrap().take() {
+            c.close();
+        }
+    }
+
+    /// The next event, or `None` after `limit`.
+    pub async fn next(&self, limit: Duration) -> Option<Event> {
+        tokio::time::timeout(limit, self.events.lock().await.recv()).await.ok().flatten()
+    }
+
+    /// Events until one `pick` takes, within `limit`; the others are dropped.
+    pub async fn wait_for<T>(&self, limit: Duration, mut pick: impl FnMut(Event) -> Option<T>) -> Option<T> {
+        let until = tokio::time::Instant::now() + limit;
+        loop {
+            let left = until.checked_duration_since(tokio::time::Instant::now())?;
+            if let Some(t) = pick(self.next(left).await?) {
+                return Some(t);
+            }
+        }
+    }
+}
+
+impl Shared {
+    /// The job is over: its lease, its partial uploads, and the CRCs of a
+    /// source no other lease names.
+    fn end_job(&self, worker: &str, job: &str) {
+        let handles: Vec<String> = self.served.lock().unwrap().keys().cloned().collect();
+        self.leases.end(worker, job);
+        self.uploads.lock().unwrap().retain(|(j, _), _| j != job);
+        let mut served = self.served.lock().unwrap();
+        for h in handles {
+            if !self.leases.handle_in_use(&h) {
+                served.remove(&h);
+            }
+        }
+    }
+
+    fn keep_logs(&self, worker: &str, records: Vec<Received>, bytes: u64, dropped: u64) {
+        let mut logs = self.logs.lock().unwrap();
+        let s = logs.entry(worker.to_string()).or_default();
+        s.dropped = s.dropped.saturating_add(dropped);
+        let each = bytes / records.len().max(1) as u64;
+        for r in records {
+            s.records.push_back((each, r));
+            s.bytes += each;
+        }
+        let mut freed = 0;
+        while s.bytes > LOG_KEEP_BYTES {
+            let Some((b, _)) = s.records.pop_front() else { break };
+            s.bytes -= b;
+            freed += b;
+        }
+        drop(logs);
+        self.logs_in.released(worker, freed);
+    }
+}
+
+impl Handler for Shared {
+    fn opened(&self, accepted: &Accepted, _peer: SocketAddr, closer: Closer) {
+        *self.worker.lock().unwrap() = Some(accepted.worker_id.clone());
+        *self.closer.lock().unwrap() = Some((conn_id(accepted), closer));
+        let _ = self.events.try_send(Event::Connected(accepted.clone()));
+    }
+
+    fn request(self: Arc<Self>, who: Arc<Accepted>, req: http::Request<h2::RecvStream>, respond: SendResponse<Bytes>) -> BoxFuture {
+        Box::pin(async move {
+            let _ = request(self, who, req, respond).await;
+        })
+    }
+
+    fn closed(&self, accepted: &Accepted) {
+        // Only this connection's: a new one may already have opened.
+        let id = conn_id(accepted);
+        {
+            let mut c = self.control.lock().unwrap();
+            if c.as_ref().is_some_and(|(i, _)| *i == id) {
+                *c = None;
+            }
+        }
+        {
+            let mut c = self.closer.lock().unwrap();
+            if c.as_ref().is_some_and(|(i, _)| *i == id) {
+                *c = None;
+            }
+        }
+        let _ = self.events.try_send(Event::Closed);
+    }
+}
+
+/// One connection: its handshake result stays at one address for the
+/// connection's life.
+fn conn_id(a: &Accepted) -> usize {
+    std::ptr::from_ref(a) as usize
+}
+
+fn status(respond: &mut SendResponse<Bytes>, code: u16, reason: Option<&str>) -> anyhow::Result<()> {
+    let mut b = http::Response::builder().status(code);
+    if let Some(r) = reason {
+        b = b.header(REASON_HEADER, r);
+    }
+    respond.send_response(b.body(())?, true)?;
+    Ok(())
+}
+
+/// A refusal with the error's reason code: 4xx, so the worker does not
+/// retry the same request.
+fn refuse(respond: &mut SendResponse<Bytes>, e: &scryer_transcode_link::LinkError) -> anyhow::Result<()> {
+    let code = match e.kind() {
+        ErrorKind::LeaseUnknown => 404,
+        ErrorKind::BodyTooLarge | ErrorKind::UploadQuota | ErrorKind::LogQuota => 413,
+        ErrorKind::UploadOffset | ErrorKind::UploadMismatch => 409,
+        ErrorKind::LogRate => 429,
+        _ => 400,
+    };
+    status(respond, code, Some(e.code()))
+}
+
+async fn with_body(respond: &mut SendResponse<Bytes>, headers: &[(&str, String)], body: Bytes) -> anyhow::Result<()> {
+    let mut b = http::Response::builder().status(200);
+    for (k, v) in headers {
+        b = b.header(*k, v);
+    }
+    let mut tx = respond.send_response(b.body(())?, body.is_empty())?;
+    if !body.is_empty() {
+        send_all(&mut tx, body, true).await?;
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::RecvStream>, mut respond: SendResponse<Bytes>) -> anyhow::Result<()> {
+    let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("");
+    let route = match Route::parse(req.method().as_str(), path) {
+        Ok(r) => r,
+        Err(e) => return refuse(&mut respond, &e),
+    };
+    // Nothing below reaches a job except through the worker's lease.
+    let authorized = match s.leases.authorize(&who.worker_id, route) {
+        Ok(a) => a,
+        Err(e) => return refuse(&mut respond, &e),
+    };
+    let crc = req.headers().get(CRC_HEADER).and_then(|v| parse_crc_header(v.as_bytes()));
+    let mut body = req.into_body();
+    match authorized {
+        Authorized::CheckIn => match CheckIn::decode_for(&read_body(&mut body, MAX_CHECKIN).await?, &who) {
+            Ok(c) => {
+                let _ = s.events.send(Event::CheckIn(Box::new(c))).await;
+                status(&mut respond, 204, None)
+            }
+            Err(e) => refuse(&mut respond, &e),
+        },
+        Authorized::Heartbeat => match Heartbeat::decode(&read_body(&mut body, MAX_HEARTBEAT).await?) {
+            Ok(h) => {
+                let _ = s.events.send(Event::Heartbeat(Box::new(h))).await;
+                status(&mut respond, 204, None)
+            }
+            Err(e) => refuse(&mut respond, &e),
+        },
+        Authorized::Log => {
+            let raw = read_body(&mut body, MAX_BATCH_BYTES).await?;
+            match s.logs_in.accept(&who.worker_id, &raw, std::time::Instant::now(), now_ms()) {
+                Ok(a) => {
+                    s.keep_logs(&who.worker_id, a.records.clone(), a.bytes, a.dropped);
+                    let _ = s.events.send(Event::Log { records: a.records, dropped: a.dropped }).await;
+                    status(&mut respond, 204, None)
+                }
+                Err(e) => refuse(&mut respond, &e),
+            }
+        }
+        Authorized::Control => {
+            let mut tx = respond.send_response(http::Response::builder().status(200).body(())?, false)?;
+            let (ptx, mut prx) = mpsc::channel::<Bytes>(PUSHES);
+            let jobs = s.retain.lock().unwrap().clone();
+            ptx.send(encode_push(&Push::Retain { jobs }, &[])?).await?;
+            *s.control.lock().unwrap() = Some((conn_id(&who), ptx));
+            s.control_ready.notify_waiters();
+            while let Some(frame) = prx.recv().await {
+                send_all(&mut tx, frame, false).await?;
+            }
+            Ok(())
+        }
+        Authorized::Read { source, offset, length } => {
+            let src = s.sources.lock().unwrap().get(source.handle()).cloned();
+            let Some(src) = src.filter(|b| b.len() as u64 == source.size()) else { return status(&mut respond, 404, Some("TESTCORE_NO_SOURCE")) };
+            // The lease bounded the range by the source's size.
+            let data = src.slice(offset as usize..(offset + length) as usize);
+            if offset % UNIT == 0 {
+                let mut served = s.served.lock().unwrap();
+                let m = served.entry(source.handle().to_string()).or_default();
+                for (i, chunk) in data.chunks(UNIT as usize).enumerate() {
+                    // A whole unit, or the source's last one.
+                    let at = offset + i as u64 * UNIT;
+                    if chunk.len() as u64 == UNIT || at + chunk.len() as u64 == src.len() as u64 {
+                        m.insert(at / UNIT, crc64(chunk));
+                    }
+                }
+            }
+            s.reads.fetch_add(1, Ordering::Relaxed);
+            let c = crc64(&data);
+            with_body(&mut respond, &[(CRC_HEADER, crc_header_value(c))], data).await
+        }
+        Authorized::Crcs { source } => {
+            let q: CrcQuery = match serde_json::from_slice(&read_body(&mut body, MAX_JSON_BODY).await?) {
+                Ok(q) => q,
+                Err(_) => return status(&mut respond, 400, Some("TESTCORE_MALFORMED")),
+            };
+            let Some(asked) = q.count(source.size().div_ceil(UNIT)) else { return status(&mut respond, 400, Some("TESTCORE_MALFORMED")) };
+            let served = s.served.lock().unwrap().get(source.handle()).cloned();
+            let answer = match &served {
+                None => CrcAnswer { known: false, crcs: vec![] },
+                Some(m) => CrcAnswer { known: true, crcs: q.runs.iter().flat_map(|&(a, b)| a..b).map(|u| m.get(&u).copied()).collect() },
+            };
+            let _ = s.events.send(Event::Crcs { handle: source.handle().to_string(), asked, known: answer.known }).await;
+            let body = Bytes::from(serde_json::to_vec(&answer)?);
+            let c = crc64(&body);
+            with_body(&mut respond, &[(CRC_HEADER, crc_header_value(c))], body).await
+        }
+        Authorized::UploadBlock { upload, offset } => {
+            let data = read_body(&mut body, MAX_UPLOAD_BLOCK).await?;
+            if crc != Some(crc64(&data)) {
+                return status(&mut respond, 400, Some("TESTCORE_BLOCK_CRC"));
+            }
+            let block = match s.leases.admit(&upload, offset, data.len() as u64) {
+                Ok(b) => b,
+                Err(e) => return refuse(&mut respond, &e),
+            };
+            {
+                let mut ups = s.uploads.lock().unwrap();
+                let buf = ups.entry((upload.job().to_string(), upload.target())).or_default();
+                // The block window bounds `end`; bytes not yet written are
+                // never accepted, because a finish seals only a target with
+                // every byte below its size written.
+                let end = offset as usize + data.len();
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[offset as usize..end].copy_from_slice(&data);
+            }
+            block.written();
+            status(&mut respond, 204, None)
+        }
+        Authorized::UploadFinish { upload } => {
+            let f = match UploadFinish::decode(&read_body(&mut body, MAX_UPLOAD_FINISH).await?) {
+                Ok(f) => f,
+                Err(e) => return refuse(&mut respond, &e),
+            };
+            let sealed = match s.leases.seal(&upload, &f) {
+                Ok(x) => x,
+                Err(e) => return refuse(&mut respond, &e),
+            };
+            let key = (upload.job().to_string(), upload.target());
+            let data = s.uploads.lock().unwrap().remove(&key).unwrap_or_default();
+            if data.len() as u64 != f.size || crc64(&data) != f.crc {
+                // Dropping the seal fails the target.
+                return status(&mut respond, 409, Some("TESTCORE_FILE_CRC"));
+            }
+            // The "rename": the file becomes the job's output only while the
+            // lease stands.
+            if let Err(e) = s.leases.commit(sealed, || Ok(())) {
+                return refuse(&mut respond, &e);
+            }
+            let keep = s.keep_from.lock().unwrap().get(&upload.target()).copied();
+            let _ = s.events.send(Event::Uploaded { job: key.0, target: key.1, data }).await;
+            let mut b = http::Response::builder().status(204);
+            if let Some(k) = keep {
+                b = b.header(KEEP_FROM_HEADER, k.to_string());
+            }
+            respond.send_response(b.body(())?, true)?;
+            Ok(())
+        }
+        Authorized::Report { pass } => match PassReport::decode(&read_body(&mut body, MAX_REPORT).await?) {
+            Ok(r) => {
+                let end = r.end;
+                let _ = s.events.send(Event::Report { job: pass.job().to_string(), run: pass.run(), report: Box::new(r) }).await;
+                if s.refuse_reports.load(Ordering::Relaxed) {
+                    return status(&mut respond, 503, Some("TESTCORE_REPORT_REFUSED"));
+                }
+                // A done pass ends the job here (this core runs one pass per
+                // job); a job the worker did not take ends too.
+                if matches!(end, PassEnd::PassDone | PassEnd::PassNotHeld) {
+                    s.end_job(&who.worker_id, pass.job());
+                }
+                status(&mut respond, 204, None)
+            }
+            Err(e) => refuse(&mut respond, &e),
+        },
+    }
+}

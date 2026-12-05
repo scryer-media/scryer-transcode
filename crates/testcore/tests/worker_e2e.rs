@@ -1,0 +1,215 @@
+//! The real worker against the reference core, with the local ffmpeg: a
+//! composed single pass end to end, and a job held across a dropped link
+//! and a worker restart.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use scryer_transcode_link::api::{Target, UNIT};
+use scryer_transcode_link::crc64;
+use scryer_transcode_link::log::Level;
+use scryer_transcode_link::messages::{Arg, PassEnd, PassReport, PrefetchUnit, Push};
+use scryer_transcode_testcore::compose::*;
+use scryer_transcode_testcore::facts::{FRAMES_ARGS, FrameList, PROBE_ARGS, audio_args};
+use scryer_transcode_testcore::fixture::*;
+use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_worker::config::WorkerConfig;
+use scryer_transcode_worker::logging::Logger;
+use scryer_transcode_worker::worker::Worker;
+use tokio_util::sync::CancellationToken;
+
+const LIMIT: Duration = Duration::from_secs(180);
+
+struct Composed {
+    src: PathBuf,
+    args: Vec<Arg>,
+    list: Option<String>,
+    /// First frame of each segment, in ms.
+    want: Vec<i64>,
+}
+
+fn compose(dir: &Path) -> Composed {
+    let src = av_source(dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv");
+    let frames = FrameList::parse(&probe_text(FRAMES_ARGS, &src)).unwrap();
+    let probe = probe_text(PROBE_ARGS, &src);
+    // Another video encoder the local ffmpeg has, such as hevc_nvenc, for a
+    // run on a machine with that hardware.
+    let encoder = std::env::var("SCRYER_TX_E2E_ENCODER").unwrap_or_else(|_| "libx264".into());
+    let quality = if encoder.starts_with("lib") { ["-preset", "veryfast", "-crf", "30"] } else { ["-preset", "p4", "-cq", "30"] };
+    let preset = Preset { encoder, decode: None, quality: quality.map(str::to_string).to_vec(), audio: AudioMode::Opus, video_copy: false };
+    let shape = Shape::from_probe(&probe, &preset).unwrap();
+    let ai = shape.side.iter().find(|t| t.kind == SideKind::Opus).unwrap().source_index;
+    let audio = probe_text(&audio_args(ai).iter().map(String::as_str).collect::<Vec<_>>(), &src);
+    let opus = OpusFacts::new(&probe, &audio, ai).unwrap();
+    let per = 50;
+    let b = boundaries(&frames, per);
+    let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
+    let want = (0..=b.len()).map(|j| ms(frames.pts[j * per])).collect();
+    let origin = segment_origin(&frames, &b, 0);
+    let (args, list) = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), Some(&opus));
+    Composed { src, args, list, want }
+}
+
+async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
+    let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg().unwrap());
+    cfg.enrol = enrol.then(|| core.enrolment());
+    cfg.core = Some(core.addr.to_string());
+    cfg.scratch_floor_bytes = 0;
+    cfg.cache_units = cache_units;
+    cfg.nice = false;
+    cfg.intervals.heartbeat = Duration::from_millis(200);
+    let shutdown = CancellationToken::new();
+    // The previous process's scratch lock goes once its last task ends.
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    let w = loop {
+        match Worker::new(cfg.clone(), Logger::stderr(Level::Warn), shutdown.clone()).await {
+            Ok(w) => break w,
+            Err(e) if tokio::time::Instant::now() < until && format!("{e:#}").contains("in use") => tokio::task::yield_now().await,
+            Err(e) => panic!("worker: {e:#}"),
+        }
+    };
+    let r = w.clone();
+    tokio::spawn(async move { r.run().await });
+    (w, shutdown)
+}
+
+fn job_push(handle: &str, data: &Bytes) -> (Push, Vec<u8>) {
+    // The head unit pre-fetched, as a core pins the container header.
+    let head = data.slice(..(UNIT as usize).min(data.len()));
+    let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
+    (Push::Job { job: "job-1".into(), handle: handle.into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) }, head.to_vec())
+}
+
+/// Runs `run` and collects its uploads and report.
+async fn run_pass(core: &TestCore, c: &Composed, run: u32, keep_from: Option<u64>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+    let pass = Push::Pass { job: "job-1".into(), run, args: c.args.clone(), segment_list: c.list.clone(), keep_from };
+    core.push(&pass, &[]).await.unwrap();
+    let mut files = vec![];
+    let report = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { target, data, .. } => {
+                files.push((target, data));
+                None
+            }
+            Event::Report { run: r, report, .. } if r == run => Some(report),
+            _ => None,
+        })
+        .await
+        .expect("a report");
+    (report, files)
+}
+
+/// First video timestamp of each uploaded segment, in ms.
+fn segment_starts(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<i64> {
+    let mut segs: Vec<(u32, &Vec<u8>)> = files
+        .iter()
+        .filter_map(|(t, d)| match t {
+            Target::Video { index, .. } => Some((*index, d)),
+            _ => None,
+        })
+        .collect();
+    segs.sort_by_key(|s| s.0);
+    segs.iter()
+        .map(|(i, d)| {
+            let p = dir.join(format!("seg{i}.mkv"));
+            std::fs::write(&p, d).unwrap();
+            let v = probe(&["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "json"], &p);
+            v["packets"].as_array().unwrap().iter().filter_map(|p| p["pts"].as_i64()).min().unwrap()
+        })
+        .collect()
+}
+
+fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
+    let side = &files.iter().find(|(t, _)| matches!(t, Target::Side { .. })).expect("a side stream").1;
+    let p = dir.join("side.mkv");
+    std::fs::write(&p, side).unwrap();
+    let v = probe(PROBE_ARGS, &p);
+    v["streams"].as_array().unwrap().iter().map(|s| s["codec_name"].as_str().unwrap_or("").to_string()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_composed_pass_runs_end_to_end() {
+    if ffmpeg().is_none() || ffprobe().is_none() {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let dir = temp("e2e");
+    let c = compose(&dir);
+    let data = Bytes::from(std::fs::read(&c.src).unwrap());
+    let core = TestCore::start().await.unwrap();
+    core.add_source("src-1", data.clone());
+    let (_w, stop) = start_worker(&core, &dir.join("state"), &dir.join("scratch"), true, 1024).await;
+
+    let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
+    assert!(checkin.ffmpeg.found, "the check-in reports the ffmpeg it found");
+    eprintln!("check-in: {checkin:#?}");
+    let (job, att) = job_push("src-1", &data);
+    core.push(&job, &att).await.unwrap();
+    // A second job while one is held is not taken; its pass is answered at
+    // once as not held, and nothing of it runs.
+    let other = Push::Job { job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
+    core.push(&other, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-2".into(), run: 7, args: c.args.clone(), segment_list: c.list.clone(), keep_from: None }, &[]).await.unwrap();
+    let stray = core.wait_for(LIMIT, |e| if let Event::Report { run: 7, report, .. } = e { Some(report) } else { None }).await.expect("a report");
+    assert_eq!(stray.end, PassEnd::PassNotHeld);
+    let (report, files) = run_pass(&core, &c, 0, None).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    eprintln!("pass: {:?} in {} ms, {} uploads", report.end, report.wall_ms, files.len());
+    assert_eq!(segment_starts(&dir, &files), c.want, "every segment starts on its boundary frame");
+    assert_eq!(side_codecs(&dir, &files), ["opus"]);
+    assert!(report.cache.served_bytes >= data.len() as u64 - UNIT);
+    let hb = core.wait_for(LIMIT, |e| if let Event::Heartbeat(h) = e { Some(h) } else { None }).await;
+    assert!(hb.is_some(), "heartbeats keep coming");
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The core does not accept the first report, so the worker keeps the job;
+/// the link drops and the worker process restarts. The new process lists
+/// its spill, the core vouches for it with the CRCs it served, and the
+/// pass runs again reading less from the core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spill_outlives_the_link_and_the_process() {
+    if ffmpeg().is_none() || ffprobe().is_none() {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let dir = temp("e2e-restart");
+    let c = compose(&dir);
+    let data = Bytes::from(std::fs::read(&c.src).unwrap());
+    let (state, scratch) = (dir.join("state"), dir.join("scratch"));
+    let core = TestCore::start().await.unwrap();
+    core.add_source("src-1", data.clone());
+    core.set_retain(vec!["job-1".into()]);
+    core.refuse_reports(true);
+    // A RAM cap far below the source: holding from byte 0 spills the rest.
+    let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
+    let (job, att) = job_push("src-1", &data);
+    core.push(&job, &att).await.unwrap();
+    let (first, _) = run_pass(&core, &c, 0, Some(0)).await;
+    assert_eq!(first.end, PassEnd::PassDone, "{}", first.detail);
+    let reads_first = core.reads();
+    assert!(first.cache.peak_spill_bytes > 0, "the hold spilled: {:?}", first.cache);
+
+    core.drop_link();
+    stop.cancel();
+    drop(w);
+    core.refuse_reports(false);
+    let (_w, stop) = start_worker(&core, &state, &scratch, false, 2).await;
+    core.push(&job, &att).await.unwrap();
+    let crcs = core.wait_for(LIMIT, |e| if let Event::Crcs { asked, known, .. } = e { Some((asked, known)) } else { None }).await;
+    let (asked, known) = crcs.expect("a CRC exchange");
+    assert!(asked > 0 && known);
+    let (second, files) = run_pass(&core, &c, 1, Some(0)).await;
+    assert_eq!(second.end, PassEnd::PassDone, "{}", second.detail);
+    let reads_second = core.reads() - reads_first;
+    eprintln!("first run: {reads_first} reads; after the restart: {reads_second} reads; cache {:?}", second.cache);
+    assert!(second.cache.kept_units > 0 && second.cache.kept_served_bytes > 0, "{:?}", second.cache);
+    assert_eq!((second.cache.crc_dropped, second.cache.unvouched), (0, 0));
+    assert!(reads_second < reads_first);
+    assert_eq!(segment_starts(&dir, &files), c.want);
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}

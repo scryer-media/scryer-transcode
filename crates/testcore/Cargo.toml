@@ -1,5 +1,6 @@
 [package]
 name = "scryer-transcode-testcore"
+description = "A reference accepting side and pass composer, for testing the worker end to end."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,4 +8,15 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
 scryer-transcode-link = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+
+[dev-dependencies]
+scryer-transcode-worker = { workspace = true }
+tokio-util = { workspace = true }

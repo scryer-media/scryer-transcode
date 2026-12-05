@@ -1,1 +1,10 @@
-//! Test support: a reference core for the worker link.
+//! A reference core for the worker link: the pass composer Scryer follows,
+//! and (for tests) an accepting side that drives a real worker.
+
+pub mod compose;
+pub mod facts;
+pub mod fixture;
+pub mod server;
+
+#[cfg(test)]
+mod defects;
