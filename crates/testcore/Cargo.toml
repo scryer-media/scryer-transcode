@@ -27,5 +27,5 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "syn
 scryer-transcode-link = { workspace = true }
 
 [dev-dependencies]
-scryer-transcode-worker = { workspace = true }
+scryer-transcode-worker = { workspace = true, features = ["fault-injection"] }
 tokio-util = { workspace = true }

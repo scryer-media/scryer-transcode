@@ -12,6 +12,7 @@
 //! [`MAX_CHECKS`] lookups at once), and the request head has one deadline
 //! for the whole of it ([`HEAD_DEADLINE`]).
 
+use crate::LockExt;
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::JobCache;
 use crate::logging::Logger;
+use crate::panicguard::Outcome;
 use crate::peer;
 
 /// Largest request head.
@@ -149,7 +151,7 @@ impl RouteHandle {
 
 impl Drop for RouteHandle {
     fn drop(&mut self) {
-        self.lb.routes.lock().unwrap().remove(&self.id);
+        self.lb.routes.locked().remove(&self.id);
     }
 }
 
@@ -188,10 +190,18 @@ impl Loopback {
                             // Not a pass's ffmpeg: closed at once, nothing read.
                             let Some((id, cache, failed)) = owner else { return };
                             let Ok(open) = m.open.clone().try_acquire_owned() else { return };
-                            if let Err(e) = m.serve(s, &id, &cache).await {
+                            // A panic while serving is a source answer cut short too.
+                            let (mm, c) = (m.clone(), cache.clone());
+                            let short = match crate::panicguard::run(async move { mm.serve(s, &id, &c).await }).await {
+                                Outcome::Done(Ok(())) => None,
+                                Outcome::Done(Err(e)) => Some(format!("{e:#}")),
+                                Outcome::Panicked(p) => Some(p.describe()),
+                                Outcome::Cancelled => Some("stopped".to_string()),
+                            };
+                            if let Some(why) = short {
                                 failed.store(true, Ordering::Release);
                                 crate::metrics::m::source_short_answers().inc();
-                                m.log.job(Level::Warn, "loopback", cache.job(), None, format!("a source answer to ffmpeg stopped short: {e:#}"));
+                                m.log.job(Level::Warn, "loopback", cache.job(), None, format!("a source answer to ffmpeg stopped short: {why}"));
                             }
                             drop(open);
                         });
@@ -211,7 +221,7 @@ impl Loopback {
         let id = hex(&random::<16>());
         let (tx, rx) = watch::channel(None);
         let source_failed = Arc::new(AtomicBool::new(false));
-        self.routes.lock().unwrap().insert(id.clone(), Route { cache, pid: rx, source_failed: source_failed.clone() });
+        self.routes.locked().insert(id.clone(), Route { cache, pid: rx, source_failed: source_failed.clone() });
         RouteHandle { lb: self.clone(), id, pid: tx, source_failed }
     }
 
@@ -234,7 +244,7 @@ impl Loopback {
         loop {
             pids.mark_unchanged();
             let (known, starting) = {
-                let routes = self.routes.lock().unwrap();
+                let routes = self.routes.locked();
                 let known: Vec<(String, u32)> = routes.iter().filter_map(|(id, r)| r.pid.borrow().map(|p| (id.clone(), p))).collect();
                 (known, routes.values().any(|r| r.pid.borrow().is_none()))
             };
@@ -249,7 +259,7 @@ impl Loopback {
                 .ok()
                 .flatten();
                 if let Some(id) = found {
-                    return self.routes.lock().unwrap().get(&id).map(|r| (id, r.cache.clone(), r.source_failed.clone()));
+                    return self.routes.locked().get(&id).map(|r| (id, r.cache.clone(), r.source_failed.clone()));
                 }
             }
             if starting && waiter.is_none() {

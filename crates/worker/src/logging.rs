@@ -5,6 +5,7 @@
 //! a bounded queue, which drops (and counts) the newest lines while it is
 //! full, so a slow log reader never holds up the worker.
 
+use crate::{LockExt, RwLockExt};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -53,14 +54,14 @@ impl Local {
         if spawned.is_err() {
             // No thread: nothing is ever written, and lines are dropped once
             // the queue is full.
-            me.queue.lock().unwrap().closed = true;
+            me.queue.locked().closed = true;
         }
         me
     }
 
     /// Never waits: a full queue drops the line and counts it.
     fn push(&self, line: String) {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.locked();
         if q.closed || q.lines.len() >= LOCAL_QUEUE {
             q.dropped += 1;
             return;
@@ -74,7 +75,7 @@ impl Local {
     fn write_out(&self, sink: &mut Sink) {
         loop {
             let (lines, dropped) = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = self.queue.locked();
                 while q.lines.is_empty() && q.dropped == 0 && !q.closed {
                     q = self.work.wait(q).unwrap();
                 }
@@ -91,21 +92,21 @@ impl Local {
                 let _ = sink.write_all(l.as_bytes());
             }
             let _ = sink.flush();
-            self.queue.lock().unwrap().written += lines.len() as u64;
+            self.queue.locked().written += lines.len() as u64;
             self.done.notify_all();
         }
     }
 
     /// Wait, at most `limit`, until every line queued so far is written.
     fn flush(&self, limit: Duration) -> bool {
-        let q = self.queue.lock().unwrap();
+        let q = self.queue.locked();
         let target = q.queued;
         let (q, _) = self.done.wait_timeout_while(q, limit, |q| q.written < target && !q.closed).unwrap();
         q.written >= target
     }
 
     fn close(&self) {
-        self.queue.lock().unwrap().closed = true;
+        self.queue.locked().closed = true;
         self.work.notify_one();
     }
 }
@@ -178,37 +179,37 @@ impl Logger {
 
     /// The level the core asked for (`Push::LogLevel`).
     pub fn set_core_level(&self, level: Level) {
-        self.0.ring.lock().unwrap().set_level(level);
+        self.0.ring.locked().set_level(level);
         self.0.core_level.store(level_code(level), Ordering::Relaxed);
     }
 
     pub fn add_secret(&self, s: &str) {
-        self.0.redactor.write().unwrap().add_secret(s);
+        self.0.redactor.write_locked().add_secret(s);
     }
 
     pub fn forget_secret(&self, s: &str) {
-        self.0.redactor.write().unwrap().forget_secret(s);
+        self.0.redactor.write_locked().forget_secret(s);
     }
 
     pub fn set_scratch_root(&self, root: &str) {
-        self.0.redactor.write().unwrap().set_scratch_root(root);
+        self.0.redactor.write_locked().set_scratch_root(root);
     }
 
     /// Another spelling of the scratch folder (its canonical path).
     pub fn add_scratch_root(&self, root: &str) {
-        self.0.redactor.write().unwrap().add_scratch_root(root);
+        self.0.redactor.write_locked().add_scratch_root(root);
     }
 
     /// Clean `text` as a record would be.
     pub fn clean(&self, text: &str) -> String {
-        self.0.redactor.read().unwrap().clean(text)
+        self.0.redactor.read_locked().clean(text)
     }
 
     pub fn record(&self, r: Record) {
         if !self.enabled(r.level) {
             return;
         }
-        let r = self.0.redactor.read().unwrap().record(r);
+        let r = self.0.redactor.read_locked().record(r);
         if r.level.passes(self.0.local_level)
             && let Some(local) = &self.0.local
         {
@@ -217,7 +218,7 @@ impl Logger {
             let fields: String = r.fields.iter().map(|(k, v)| format!(" {k}={v}")).collect();
             local.push(format!("{} {:?} {}{job}{run}: {}{fields}\n", r.time_ms, r.level, r.target, r.message));
         }
-        self.0.ring.lock().unwrap().push(r);
+        self.0.ring.locked().push(r);
         self.0.ready.notify_one();
     }
 
@@ -281,19 +282,21 @@ impl Logger {
     }
 
     pub fn peek_batch(&self) -> Batch {
-        self.0.ring.lock().unwrap().peek_batch()
+        self.0.ring.locked().peek_batch()
     }
 
     pub fn sent(&self, b: &Batch) {
-        self.0.ring.lock().unwrap().sent(b);
+        self.0.ring.locked().sent(b);
+        crate::metrics::m::log_records("sent").add(b.records.len() as u64);
     }
 
     pub fn shed(&self, b: &Batch) {
-        self.0.ring.lock().unwrap().shed(b);
+        self.0.ring.locked().shed(b);
+        crate::metrics::m::log_records("dropped").add(b.records.len() as u64);
     }
 
     pub fn pending(&self) -> usize {
-        self.0.ring.lock().unwrap().len()
+        self.0.ring.locked().len()
     }
 }
 
@@ -323,7 +326,7 @@ mod tests {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
             let _ = self.began.send(());
             let (m, c) = &*self.open;
-            let (_open, timeout) = c.wait_timeout_while(m.lock().unwrap(), WAIT, |open| !*open).unwrap();
+            let (_open, timeout) = c.wait_timeout_while(m.locked(), WAIT, |open| !*open).unwrap();
             assert!(!timeout.timed_out(), "the test never opened the sink");
             self.out.write(b)
         }
@@ -348,10 +351,10 @@ mod tests {
             log.info("w", format!("line {i}"));
         }
         assert_eq!(log.pending(), LOCAL_QUEUE + 6, "the ring for the core keeps every record");
-        *open.0.lock().unwrap() = true;
+        *open.0.locked() = true;
         open.1.notify_all();
         assert!(log.flush_local(WAIT));
-        let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let local = String::from_utf8(out.0.locked().clone()).unwrap();
         let lines: Vec<&str> = local.lines().collect();
         assert_eq!(lines.len(), LOCAL_QUEUE + 2, "first, the drop count, and the queued lines");
         assert!(lines[0].ends_with("w: first"), "{}", lines[0]);
@@ -363,7 +366,7 @@ mod tests {
 
     impl Write for Shared {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
+            self.0.locked().extend_from_slice(b);
             Ok(b.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -388,7 +391,7 @@ mod tests {
         );
         log.ffmpeg(Level::Info, "job-1", 0, &format!("Opening 'http://127.0.0.1:9/s/{secret}' for reading"), 0);
         assert!(log.flush_local(WAIT));
-        let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let local = String::from_utf8(out.0.locked().clone()).unwrap();
         let ring = serde_json::to_string(&log.peek_batch()).unwrap();
         for text in [&local, &ring] {
             assert!(!text.contains(secret), "{text}");
@@ -406,7 +409,7 @@ mod tests {
         let log = Logger::new(Level::Info, Some(Box::new(out.clone())));
         log.job(Level::Info, "worker::job", "job-1\n1700000000000 Error worker: forged\x1b[2J", None, "taken");
         assert!(log.flush_local(WAIT));
-        let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let local = String::from_utf8(out.0.locked().clone()).unwrap();
         assert_eq!(local.lines().count(), 1, "{local:?}");
         assert!(scryer_transcode_link::text::is_clean(local.trim_end()), "{local:?}");
     }

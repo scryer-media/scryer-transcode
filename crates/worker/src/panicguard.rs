@@ -118,6 +118,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LockExt;
     use std::time::Duration;
 
     /// A panic in the work becomes an outcome with its message and place,
@@ -137,7 +138,7 @@ mod tests {
         assert!(p.location.as_deref().is_some_and(|l| l.contains("panicguard.rs")), "{p:?}");
         assert!(p.describe().contains("the pass found no stream"));
         assert!(matches!(run(async { 7 }).await, Outcome::Done(7)), "still working after a panic");
-        assert!(recorded().lock().unwrap().is_empty(), "collected");
+        assert!(recorded().locked().is_empty(), "collected");
     }
 
     #[tokio::test]
@@ -160,6 +161,6 @@ mod tests {
         // A panic outside a guarded task is left to the hook before ours.
         let plain = tokio::spawn(async { panic!("unguarded") }).await;
         assert!(plain.is_err());
-        assert!(recorded().lock().unwrap().is_empty());
+        assert!(recorded().locked().is_empty());
     }
 }

@@ -32,6 +32,10 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
+[features]
+# For tests only: lets a test make a pass panic (see `fault`).
+fault-injection = []
+
 [dev-dependencies]
 # The paused clock for deadline tests.
 tokio = { workspace = true, features = ["test-util"] }

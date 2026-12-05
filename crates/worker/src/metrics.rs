@@ -288,6 +288,64 @@ pub mod m {
         global().gauge("scryer_worker_parked_jobs", "Jobs parked for the operator.", &[])
     }
 
+    /// `end`: a pass end code.
+    pub fn passes(end: &'static str) -> Counter {
+        global().counter("scryer_worker_passes_total", "Passes run, by how they ended.", &[("end", end)])
+    }
+
+    /// `class`: `ok`, `error` (a non-zero exit) or `signal`.
+    pub fn ffmpeg_exits(class: &'static str) -> Counter {
+        global().counter("scryer_worker_ffmpeg_exits_total", "ffmpeg processes that ended, by how.", &[("class", class)])
+    }
+
+    /// `level`: `warn` or `error`.
+    pub fn ffmpeg_lines(level: &'static str) -> Counter {
+        global().counter("scryer_worker_ffmpeg_lines_total", "ffmpeg warning and error lines forwarded to the core.", &[("level", level)])
+    }
+
+    pub fn segments_uploaded() -> Counter {
+        global().counter("scryer_worker_segments_uploaded_total", "Video segments the core accepted.", &[])
+    }
+
+    pub fn jobs_held() -> Gauge {
+        global().gauge("scryer_worker_jobs_held", "Jobs this worker holds (0 or 1).", &[])
+    }
+
+    pub fn scratch_used_bytes() -> Gauge {
+        global().gauge("scryer_worker_scratch_used_bytes", "Bytes used on the scratch volume.", &[])
+    }
+
+    pub fn scratch_free_bytes() -> Gauge {
+        global().gauge("scryer_worker_scratch_free_bytes", "Bytes free on the scratch volume.", &[])
+    }
+
+    pub fn link_reconnects() -> Counter {
+        global().counter("scryer_worker_link_reconnects_total", "Dials to the core after the first.", &[])
+    }
+
+    pub fn handshake_failures() -> Counter {
+        global().counter("scryer_worker_handshake_failures_total", "Link handshakes that failed.", &[])
+    }
+
+    pub fn heartbeat_seconds() -> Histogram {
+        global().histogram("scryer_worker_heartbeat_seconds", "Heartbeat round trips.", SECONDS_BUCKETS, &[])
+    }
+
+    /// `result`: `sent` or `dropped`.
+    pub fn log_records(result: &'static str) -> Counter {
+        global().counter("scryer_worker_log_records_total", "Log records sent to the core, or dropped.", &[("result", result)])
+    }
+
+    /// `kind`: the push's name.
+    pub fn control_pushes(kind: &'static str) -> Counter {
+        global().counter("scryer_worker_control_pushes_total", "Pushes from the core, by kind.", &[("kind", kind)])
+    }
+
+    /// Requests sent again after their connection failed or the core was busy.
+    pub fn resends() -> Counter {
+        global().counter("scryer_worker_resends_total", "Requests sent again after a failed connection or a busy core.", &[])
+    }
+
     pub fn metrics_sent() -> Counter {
         global().counter("scryer_worker_metrics_snapshots_sent_total", "Metrics snapshots the core acknowledged.", &[])
     }

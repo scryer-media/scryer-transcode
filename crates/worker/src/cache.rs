@@ -2,6 +2,7 @@
 //! 64 KiB units, read ahead within a bound, spilled to scratch past a RAM
 //! cap, and served to the worker's own ffmpeg by the loopback server.
 
+use crate::LockExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -245,7 +246,7 @@ struct Waiting<'a> {
 impl Waiting<'_> {
     fn set(&mut self, u: u64) {
         if self.unit.is_none() {
-            *self.cache.inner.lock().unwrap().waiting.entry(u).or_insert(0) += 1;
+            *self.cache.inner.locked().waiting.entry(u).or_insert(0) += 1;
             self.unit = Some(u);
         }
     }
@@ -254,7 +255,7 @@ impl Waiting<'_> {
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         if let Some(u) = self.unit {
-            let mut inner = self.cache.inner.lock().unwrap();
+            let mut inner = self.cache.inner.locked();
             if let Some(n) = inner.waiting.get_mut(&u) {
                 *n -= 1;
                 if *n == 0 {
@@ -402,7 +403,7 @@ impl JobCache {
 
     /// Bytes on scratch now.
     pub fn spill_bytes(&self) -> u64 {
-        self.inner.lock().unwrap().spill_bytes
+        self.inner.locked().spill_bytes
     }
 
     pub fn units(&self) -> u64 {
@@ -448,7 +449,7 @@ impl JobCache {
     pub fn set_hold_byte(self: &Arc<Self>, byte: Option<u64>) {
         let u = byte.map(|b| (b / UNIT).saturating_sub(1));
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.locked();
             inner.hold = u;
             inner.hold_blocked = false;
         }
@@ -465,7 +466,7 @@ impl JobCache {
             return;
         }
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.locked();
             if !inner.hold_blocked || inner.hold.is_none() {
                 return;
             }
@@ -485,7 +486,7 @@ impl JobCache {
     /// creating the folder and before each unit.
     pub(crate) fn persist_pinned(self: &Arc<Self>) {
         let todo: Vec<(u64, Bytes)> = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.locked();
             let inner = &mut *guard;
             if inner.closed {
                 return;
@@ -517,7 +518,7 @@ impl JobCache {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.lock().unwrap().closed
+        self.inner.locked().closed
     }
 }
 
@@ -602,9 +603,9 @@ impl JobCache {
     /// The job came back on a new connection to this same process: read
     /// from `source` from now on and count what was kept.
     pub fn take_over(&self, source: Arc<dyn SourceRead>) {
-        *self.source.lock().unwrap() = source;
+        *self.source.locked() = source;
         self.reset_counters();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.locked();
         inner.generation += 1;
         inner.failed.clear();
         inner.moved = false;
@@ -637,7 +638,7 @@ impl JobCache {
         };
         let mut unvouched = Vec::new();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.locked();
             for (u, c) in pairs {
                 match c {
                     // A pre-fetch unit goes back to RAM, pinned, if it checks out.
@@ -689,7 +690,7 @@ impl JobCache {
     /// and leave RAM (one already written to scratch stays there as an
     /// ordinary spilled unit, which the window keeps or drops).
     pub(crate) fn add_prefetch(&self, units: &[PrefetchUnit], data: &Bytes) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.locked();
         let listed: HashSet<u64> = units.iter().map(|u| u.index).collect();
         let unpin: Vec<u64> = inner.pinned.iter().filter(|k| !listed.contains(k)).copied().collect();
         for k in unpin {
@@ -730,7 +731,7 @@ impl JobCache {
         let mut spans = Vec::new();
         let mut now_blocked = false;
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.locked();
             if inner.closed {
                 return;
             }
@@ -794,8 +795,8 @@ impl JobCache {
         let _inflight = Inflight { cache: &self, a, b };
         let offset = a * UNIT;
         let length = (b * UNIT).min(self.size) - offset;
-        let source = self.source.lock().unwrap().clone();
-        let generation = self.inner.lock().unwrap().generation;
+        let source = self.source.locked().clone();
+        let generation = self.inner.locked().generation;
         let mut last = String::new();
         for attempt in 0..=FETCH_RETRIES {
             if attempt > 0 {
@@ -814,7 +815,7 @@ impl JobCache {
                     metrics::m::source_read_bytes().add(data.len() as u64);
                     metrics::m::source_reads(if attempt == 0 { "ok" } else { "retried" }).inc();
                     self.trace("fetch", a, b);
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.locked();
                     for x in a..b {
                         let lo = ((x - a) * UNIT) as usize;
                         let hi = (lo + self.unit_len(x) as usize).min(data.len());
@@ -839,7 +840,7 @@ impl JobCache {
             }
         }
         metrics::m::source_reads("failed").inc();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.locked();
         // A read on a link that has since been replaced fails nothing.
         if inner.generation == generation {
             inner.fail_seq += 1;
@@ -858,7 +859,7 @@ impl JobCache {
     /// and write the oldest RAM units beyond the cap to the spill folder.
     fn rebalance(self: &Arc<Self>) {
         let (gone, take) = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.locked();
             let inner = &mut *guard;
             if inner.closed {
                 return;
@@ -965,7 +966,7 @@ impl JobCache {
             .unwrap_or_default();
             let mut late = Vec::new();
             {
-                let mut guard = me.inner.lock().unwrap();
+                let mut guard = me.inner.locked();
                 let inner = &mut *guard;
                 let floor = me.floor(inner);
                 for (k, s, ok) in written {
@@ -1019,7 +1020,7 @@ impl JobCache {
     /// (`None` when nothing is deleted).
     pub(crate) fn close(self: &Arc<Self>, delete: bool) -> Option<tokio::task::JoinHandle<()>> {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.locked();
             inner.closed = true;
             inner.units.clear();
             inner.pinned.clear();
@@ -1046,7 +1047,6 @@ impl JobCache {
     /// [`close`](Self::close) without deleting, and a handle that finishes
     /// once no task can still write into or remove from the spill folder,
     /// so the caller may then remove the folder itself.
-    #[cfg_attr(not(test), allow(dead_code, reason = "for the cancel path, which removes the folder itself"))]
     pub(crate) fn close_settled(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         self.close(false);
         let me = self.clone();
@@ -1056,7 +1056,7 @@ impl JobCache {
     async fn writers_done(&self) {
         loop {
             let changed = self.changed.notified();
-            if self.inner.lock().unwrap().writers == 0 {
+            if self.inner.locked().writers == 0 {
                 return;
             }
             changed.await;
@@ -1068,13 +1068,13 @@ impl JobCache {
         let deadline = tokio::time::Instant::now() + self.data_wait;
         let mut waiting = Waiting { cache: self, unit: None };
         // Failures numbered above this happened while this reader asked.
-        let asked_at = self.inner.lock().unwrap().fail_seq;
+        let asked_at = self.inner.locked().fail_seq;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let (ram, on_disk, pinned, ahead) = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.locked();
                 if let Some((seq, e)) = inner.failed.get(&u)
                     && *seq > asked_at
                 {
@@ -1118,7 +1118,7 @@ impl JobCache {
                             self.log.job(Level::Warn, "cache", &self.job, None, format!("spilled unit {u:x} failed its check; fetching it again"));
                             let _ = tokio::fs::remove_file(spill_file(&self.spill, u)).await;
                         }
-                        let mut inner = self.inner.lock().unwrap();
+                        let mut inner = self.inner.locked();
                         if let Some(s) = inner.spilled.remove(&u) {
                             inner.spill_bytes -= s.len;
                         }
@@ -1133,7 +1133,7 @@ impl JobCache {
                 if pinned {
                     self.hits_prefetch.fetch_add(1, Ordering::Relaxed);
                 }
-                if self.inner.lock().unwrap().kept.remove(&u) {
+                if self.inner.locked().kept.remove(&u) {
                     self.kept_served_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
                 }
                 // Keep the reader fed; move the window once per run.
@@ -1211,7 +1211,7 @@ mod tests {
             let n = cache.changed.notified();
             tokio::pin!(n);
             n.as_mut().enable();
-            if f(&cache.inner.lock().unwrap()) {
+            if f(&cache.inner.locked()) {
                 return;
             }
             tokio::time::timeout_at(deadline, n).await.expect("condition not reached");
@@ -1236,7 +1236,7 @@ mod tests {
         }
         wait_for(&cache, |i| settled(i) && !i.spilled.is_empty()).await;
         assert!(cache.peak_loose.load(Ordering::Relaxed) as usize <= cache.loose_bound());
-        let victim = *cache.inner.lock().unwrap().spilled.keys().next().unwrap();
+        let victim = *cache.inner.locked().spilled.keys().next().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1318,7 +1318,7 @@ mod tests {
         let pre: HashSet<u64> = [0, 1].into();
         // Unit 99 is past the source: ignored, not a panic.
         cache.adopt_spill(&[0, 1, 99], &[crc(0), crc(1), Some(0)], &pre).await;
-        assert!(cache.inner.lock().unwrap().pinned.contains(&0));
+        assert!(cache.inner.locked().pinned.contains(&0));
         assert_eq!(cache.crc_dropped.load(Ordering::Relaxed), 1);
         assert!(!spill_file(&dir, 1).exists(), "the over-long file was dropped");
         assert_eq!(cache.get(0).await.unwrap().as_ref(), expect_unit(size, 0, 0).as_slice());
@@ -1326,8 +1326,8 @@ mod tests {
 
         cache.close(true).unwrap().await.unwrap();
         assert!(!dir.exists());
-        cache.inner.lock().unwrap().pinned.insert(2);
-        cache.inner.lock().unwrap().units.insert(2, Unit { data: Bytes::from(vec![1u8; UNIT as usize]), spilling: false });
+        cache.inner.locked().pinned.insert(2);
+        cache.inner.locked().units.insert(2, Unit { data: Bytes::from(vec![1u8; UNIT as usize]), spilling: false });
         cache.persist_pinned();
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(!dir.exists(), "a closed cache does not recreate its folder");
@@ -1373,7 +1373,7 @@ mod tests {
         }
         wait_for(&cache, settled).await;
         {
-            let i = cache.inner.lock().unwrap();
+            let i = cache.inner.locked();
             assert_eq!(i.hold, Some(9));
             for u in 9..112 {
                 assert!(i.spilled.contains_key(&u), "unit {u} was served after the hold and is not on scratch");
@@ -1392,7 +1392,7 @@ mod tests {
         };
         wait_for(&cache, |i| i.hold_blocked).await;
         cache.release_if_stuck(1);
-        assert!(cache.inner.lock().unwrap().hold.is_some(), "a segment waits to be confirmed: the hold stays");
+        assert!(cache.inner.locked().hold.is_some(), "a segment waits to be confirmed: the hold stays");
         assert!(cache.peak_held.load(Ordering::Relaxed) as usize <= cache.hold_cap);
         // A confirmation moves the hold up: the units below it go.
         cache.set_hold_byte(Some(100 * UNIT));
@@ -1430,7 +1430,7 @@ mod tests {
         }
 
         fn asked(&self) -> Vec<(u64, tokio::time::Instant)> {
-            self.asked.lock().unwrap().clone()
+            self.asked.locked().clone()
         }
     }
 
@@ -1440,7 +1440,7 @@ mod tests {
 
     impl SourceRead for ScriptedSource {
         fn read<'a>(&'a self, h: &'a str, offset: u64, length: u64) -> BoxFuture<'a, anyhow::Result<Bytes>> {
-            self.asked.lock().unwrap().push((offset, tokio::time::Instant::now()));
+            self.asked.locked().push((offset, tokio::time::Instant::now()));
             Box::pin(async move {
                 if take_one(&self.hang_first) {
                     std::future::pending::<()>().await;
@@ -1495,7 +1495,7 @@ mod tests {
             assert!(format!("{e:#}").contains("could not read"), "{e:#}");
         }
         {
-            let inner = cache.inner.lock().unwrap();
+            let inner = cache.inner.locked();
             assert!(inner.inflight.is_empty() && inner.failed.is_empty() && inner.waiting.is_empty());
         }
         let asked = src.asked().len();
@@ -1556,7 +1556,7 @@ mod tests {
         let (list, data) = push_of(size, &[1, 40]);
         assert_eq!(cache.add_prefetch(&list, &data), 2);
         {
-            let inner = cache.inner.lock().unwrap();
+            let inner = cache.inner.locked();
             assert_eq!(inner.pinned, HashSet::from([1, 40]));
             assert!(!inner.units.contains_key(&0) && !inner.units.contains_key(&2), "unpinned units left RAM");
             assert!(inner.spilled.contains_key(&0) && inner.spilled.contains_key(&2), "their scratch copies stay");
@@ -1570,7 +1570,7 @@ mod tests {
             let (list, data) = push_of(size, &[3, 4]);
             cache.add_prefetch(&list, &data);
         }
-        assert_eq!(cache.inner.lock().unwrap().pinned, HashSet::from([3, 4]));
+        assert_eq!(cache.inner.locked().pinned, HashSet::from([3, 4]));
         cache.close(true).unwrap().await.unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1582,7 +1582,7 @@ mod tests {
         let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
         let (d, cache) = scripted_cache("cache-settle", src);
         private_dir(cache.spill_dir()).unwrap();
-        cache.inner.lock().unwrap().writers += 1;
+        cache.inner.locked().writers += 1;
         let writer = WriterGuard(&cache);
         let mut done = cache.close_settled();
         assert!(tokio::time::timeout(Duration::from_secs(60), &mut done).await.is_err(), "a writer is still at work");

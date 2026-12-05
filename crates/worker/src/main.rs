@@ -21,6 +21,8 @@ const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [-
 
 /// Largest RAM cap one job's cache may be given: 64 GiB.
 const MAX_CACHE_MIB: u64 = 64 << 10;
+/// Longest wait for the local log lines at exit.
+const LOCAL_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 /// Largest enrolment file read.
 const MAX_ENROL_FILE: u64 = 4096;
 
@@ -134,13 +136,17 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match worker.run().await {
+        let code = match worker.run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 log.error("worker", format!("{e:#}"));
                 ExitCode::FAILURE
             }
-        }
+        };
+        // The local log lines written before the process ends.
+        let l = log.clone();
+        let _ = tokio::task::spawn_blocking(move || l.flush_local(LOCAL_FLUSH)).await;
+        code
     })
 }
 
