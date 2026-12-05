@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use scryer_transcode_link::checkin::{
-    Ffmpeg, FfmpegSource, GpuDevice, Hardware, HwProbe, MAX_DEVICES, MAX_ENCODERS, MAX_PROBES, MAX_TEXT, ProbeFailure, ProbeKind,
+    Ffmpeg, FfmpegRelease, FfmpegSource, GpuDevice, Hardware, HwProbe, MAX_DEVICES, MAX_ENCODERS, MAX_PROBES, MAX_TEXT, ProbeFailure, ProbeKind,
 };
 use scryer_transcode_link::messages::HwFamily;
 
@@ -238,7 +238,7 @@ async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String]
 pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probed {
     let mut p = Probed::default();
     let Ok(v) = run(ffmpeg, &strings(&["-hide_banner", "-version"]), LIST_TIMEOUT).await else {
-        p.ffmpeg = Some(Ffmpeg { found: false, version: None, source, encoders: vec![] });
+        p.ffmpeg = Some(Ffmpeg { found: false, version: None, release: None, source, encoders: vec![] });
         return p;
     };
     let mut version = String::from_utf8_lossy(&v.stdout).lines().next().unwrap_or_default().to_string();
@@ -251,7 +251,8 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     let mut encoders: Vec<String> = SOFTWARE_VIDEO.iter().chain(SOFTWARE_AUDIO).filter(|e| names.iter().any(|n| n == *e)).map(|e| e.to_string()).collect();
     encoders.truncate(MAX_ENCODERS);
     p.software_video = SOFTWARE_VIDEO.iter().filter(|e| encoders.iter().any(|n| n == *e)).count();
-    p.ffmpeg = Some(Ffmpeg { found: v.success, version: (!version.is_empty()).then_some(version), source, encoders: encoders.clone() });
+    let release = FfmpegRelease::from_version_line(&version);
+    p.ffmpeg = Some(Ffmpeg { found: v.success, version: (!version.is_empty()).then_some(version), release, source, encoders: encoders.clone() });
     if !v.success {
         return p;
     }

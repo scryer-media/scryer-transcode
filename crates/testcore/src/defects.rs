@@ -192,8 +192,8 @@ fn opus_restarts_land_on_the_sample() {
         return;
     }
     let release = ffmpeg_release();
-    if !release.is_some_and(|v| v >= (8, 1)) {
-        eprintln!("skipped: needs ffmpeg 8.1 or later, found {release:?}");
+    if !release.is_some_and(|v| v.meets_floor()) {
+        eprintln!("skipped: needs ffmpeg {} or later, found {release:?}", scryer_transcode_link::checkin::FFMPEG_FLOOR);
         return;
     }
     let dir = temp("codecs");

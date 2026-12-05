@@ -107,15 +107,58 @@ pub struct System {
     pub memory_limit_bytes: Option<u64>,
 }
 
+/// Where the worker's ffmpeg came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FfmpegSource {
     /// The ffmpeg shipped in the all-in-one image.
     Bundled,
-    /// An ffmpeg the operator provides.
+    /// The path the operator configured.
     Operator,
+    /// `ffmpeg` found on the worker's `PATH`.
+    Path,
+    /// A jellyfin-ffmpeg install the worker found in its usual location.
+    Jellyfin,
     #[serde(other)]
     Unknown,
+}
+
+/// An ffmpeg release, `major.minor`, read from ffmpeg's version line.
+/// Ordered, so the core can compare it with [`FFMPEG_FLOOR`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FfmpegRelease {
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// The oldest ffmpeg a worker may run passes with. Below it, or when the
+/// release is unknown, the worker reports [`ProblemCode::FfmpegTooOld`].
+pub const FFMPEG_FLOOR: FfmpegRelease = FfmpegRelease { major: 8, minor: 1 };
+
+impl FfmpegRelease {
+    /// The release in the first line of `ffmpeg -version`: `ffmpeg version
+    /// 8.1.1`, `n9.1-10-g…` (BtbN), `8.0.1-3ubuntu2` (a distribution) or
+    /// `7.1.2-Jellyfin`. `None` for a build from git (`N-120000-g…`) or a
+    /// line that is not ffmpeg's.
+    pub fn from_version_line(line: &str) -> Option<Self> {
+        let v = line.strip_prefix("ffmpeg version ")?;
+        let v = v.strip_prefix('n').unwrap_or(v);
+        let mut parts = v.split(|c: char| !c.is_ascii_digit());
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some(Self { major, minor })
+    }
+
+    /// At or above [`FFMPEG_FLOOR`].
+    pub fn meets_floor(self) -> bool {
+        self >= FFMPEG_FLOOR
+    }
+}
+
+impl fmt::Display for FfmpegRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +167,10 @@ pub struct Ffmpeg {
     /// ffmpeg's own version line, for people. Never compared.
     #[serde(default)]
     pub version: Option<String>,
+    /// The release read from the version line; `None` when unknown (a
+    /// build from git, or no ffmpeg). This is what is compared.
+    #[serde(default)]
+    pub release: Option<FfmpegRelease>,
     pub source: FfmpegSource,
     /// Software encoders the worker would use that this ffmpeg has.
     #[serde(default)]
@@ -307,6 +354,7 @@ pub enum ProblemCode {
     HardwareOnlyWithoutHardware,
     ClockSkew,
     SourceGuardUnavailable,
+    FfmpegTooOld,
     Other(String),
 }
 
@@ -327,8 +375,18 @@ pub mod codes {
     /// The check that only ffmpeg started by this worker may read a source
     /// over the loopback failed its self-test on this system.
     pub const SOURCE_GUARD_UNAVAILABLE: &str = "WORKER_SOURCE_GUARD_UNAVAILABLE";
-    pub const ALL: &[&str] =
-        &[SCRATCH_NOT_WRITABLE, SCRATCH_BELOW_FLOOR, FFMPEG_MISSING, NO_USABLE_ENCODER, HARDWARE_ONLY_WITHOUT_HARDWARE, CLOCK_SKEW, SOURCE_GUARD_UNAVAILABLE];
+    /// ffmpeg runs, but its release is below the floor or cannot be read.
+    pub const FFMPEG_TOO_OLD: &str = "WORKER_FFMPEG_TOO_OLD";
+    pub const ALL: &[&str] = &[
+        SCRATCH_NOT_WRITABLE,
+        SCRATCH_BELOW_FLOOR,
+        FFMPEG_MISSING,
+        NO_USABLE_ENCODER,
+        HARDWARE_ONLY_WITHOUT_HARDWARE,
+        CLOCK_SKEW,
+        SOURCE_GUARD_UNAVAILABLE,
+        FFMPEG_TOO_OLD,
+    ];
 }
 
 impl ProblemCode {
@@ -340,6 +398,7 @@ impl ProblemCode {
         Self::HardwareOnlyWithoutHardware,
         Self::ClockSkew,
         Self::SourceGuardUnavailable,
+        Self::FfmpegTooOld,
     ];
 
     pub fn code(&self) -> &str {
@@ -351,6 +410,7 @@ impl ProblemCode {
             Self::HardwareOnlyWithoutHardware => codes::HARDWARE_ONLY_WITHOUT_HARDWARE,
             Self::ClockSkew => codes::CLOCK_SKEW,
             Self::SourceGuardUnavailable => codes::SOURCE_GUARD_UNAVAILABLE,
+            Self::FfmpegTooOld => codes::FFMPEG_TOO_OLD,
             Self::Other(c) => c,
         }
     }
@@ -405,11 +465,17 @@ pub struct Problem {
     pub skew_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_ms: Option<u64>,
+    /// The ffmpeg release the worker found (absent when unknown) and the
+    /// floor it is below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_release: Option<FfmpegRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_floor: Option<FfmpegRelease>,
 }
 
 impl Problem {
     pub fn new(code: ProblemCode) -> Self {
-        Self { code, write_failure: None, free_bytes: None, floor_bytes: None, skew_ms: None, bound_ms: None }
+        Self { code, write_failure: None, free_bytes: None, floor_bytes: None, skew_ms: None, bound_ms: None, ffmpeg_release: None, ffmpeg_floor: None }
     }
 }
 
@@ -417,6 +483,8 @@ impl Problem {
 #[derive(Debug, Clone, Default)]
 pub struct HealthInputs {
     pub ffmpeg_found: bool,
+    /// The found ffmpeg's release; `None` when it cannot be read.
+    pub ffmpeg_release: Option<FfmpegRelease>,
     /// Software encoders the worker would use that ffmpeg offers.
     pub software_encoders: usize,
     /// Hardware encoders that passed a probe.
@@ -444,6 +512,9 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
         && free < i.floor_bytes
     {
         out.push(Problem { free_bytes: Some(free), floor_bytes: Some(i.floor_bytes), ..Problem::new(ProblemCode::ScratchBelowFloor) });
+    }
+    if i.ffmpeg_found && !i.ffmpeg_release.is_some_and(FfmpegRelease::meets_floor) {
+        out.push(Problem { ffmpeg_release: i.ffmpeg_release, ffmpeg_floor: Some(FFMPEG_FLOOR), ..Problem::new(ProblemCode::FfmpegTooOld) });
     }
     if !i.ffmpeg_found {
         out.push(Problem::new(ProblemCode::FfmpegMissing));
@@ -764,7 +835,8 @@ pub(crate) mod tests {
             },
             ffmpeg: Ffmpeg {
                 found: true,
-                version: Some("ffmpeg version n8.0".into()),
+                version: Some("ffmpeg version n8.1".into()),
+                release: Some(FfmpegRelease { major: 8, minor: 1 }),
                 source: FfmpegSource::Bundled,
                 encoders: vec!["libsvtav1".into(), "libopus".into()],
             },
@@ -862,6 +934,9 @@ pub(crate) mod tests {
         let c = CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(c.runtime, Runtime { kind: RuntimeKind::Unknown, evidence: RuntimeEvidence::Unknown });
         assert_eq!(c.ffmpeg.source, FfmpegSource::Unknown);
+        let mut no_release = serde_json::to_value(sample()).unwrap();
+        no_release["ffmpeg"].as_object_mut().unwrap().remove("release");
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&no_release).unwrap()).unwrap().ffmpeg.release, None, "an older worker sends no release");
         assert_eq!(c.hardware.probes[0].family, HwFamily::Unknown);
         assert_eq!(c.hardware.probes[1].failure, Some(ProbeFailure::Unknown));
         assert_eq!(c.status.job, JobState::Unknown);
@@ -880,7 +955,48 @@ pub(crate) mod tests {
     }
 
     fn healthy() -> HealthInputs {
-        HealthInputs { ffmpeg_found: true, software_encoders: 2, hardware_encoders: 0, floor_bytes: 100, free_bytes: Some(1000), ..Default::default() }
+        HealthInputs {
+            ffmpeg_found: true,
+            ffmpeg_release: Some(FFMPEG_FLOOR),
+            software_encoders: 2,
+            hardware_encoders: 0,
+            floor_bytes: 100,
+            free_bytes: Some(1000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ffmpeg_releases_parse_from_version_lines() {
+        let r = |l: &str| FfmpegRelease::from_version_line(l);
+        assert_eq!(r("ffmpeg version 8.1.1 Copyright (c) 2000-2026"), Some(FfmpegRelease { major: 8, minor: 1 }));
+        assert_eq!(r("ffmpeg version n9.1-10-g918444b930-20261204 Copyright"), Some(FfmpegRelease { major: 9, minor: 1 }));
+        assert_eq!(r("ffmpeg version 8.0.1-3ubuntu2 Copyright"), Some(FfmpegRelease { major: 8, minor: 0 }));
+        assert_eq!(r("ffmpeg version 7.1.2-Jellyfin Copyright"), Some(FfmpegRelease { major: 7, minor: 1 }));
+        assert_eq!(r("ffmpeg version N-120000-g0123456789-20261204 Copyright"), None, "a git build has no release");
+        assert_eq!(r("ffmpeg version 8 Copyright"), None);
+        assert_eq!(r("ffprobe version 8.1"), None);
+        assert!(FfmpegRelease { major: 10, minor: 0 }.meets_floor());
+        assert!(FfmpegRelease { major: 8, minor: 1 }.meets_floor());
+        assert!(!FfmpegRelease { major: 8, minor: 0 }.meets_floor());
+        assert!(!FfmpegRelease { major: 7, minor: 9 }.meets_floor());
+    }
+
+    #[test]
+    fn ffmpeg_too_old() {
+        let old = FfmpegRelease { major: 8, minor: 0 };
+        let p = assess(&HealthInputs { ffmpeg_release: Some(old), ..healthy() });
+        assert_eq!(p[0].code.code(), codes::FFMPEG_TOO_OLD);
+        assert_eq!((p[0].ffmpeg_release, p[0].ffmpeg_floor), (Some(old), Some(FFMPEG_FLOOR)));
+        assert!(p[0].code.blocks_jobs());
+        let unknown = assess(&HealthInputs { ffmpeg_release: None, ..healthy() });
+        assert_eq!((unknown[0].code.clone(), unknown[0].ffmpeg_release), (ProblemCode::FfmpegTooOld, None), "an unknown release is too old");
+        assert!(assess(&HealthInputs { ffmpeg_release: Some(FfmpegRelease { major: 9, minor: 1 }), ..healthy() }).is_empty());
+        assert_eq!(
+            codes_of(&HealthInputs { ffmpeg_found: false, ffmpeg_release: None, ..healthy() }),
+            [ProblemCode::FfmpegMissing],
+            "missing is not also too old"
+        );
     }
 
     fn codes_of(i: &HealthInputs) -> Vec<ProblemCode> {

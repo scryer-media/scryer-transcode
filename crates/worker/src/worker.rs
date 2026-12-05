@@ -26,7 +26,7 @@ use bytes::Bytes;
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{CRC_HEADER, MAX_JSON_BODY, MAX_SEGMENTS, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK, crc_header_value};
 use scryer_transcode_link::checkin::{
-    self, CheckIn, Ffmpeg, HealthInputs, Heartbeat, JobState, Problem, ScratchConfig, ScratchStatus, Status, WriteFailure, WriteTest,
+    self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure, WriteTest,
 };
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
@@ -252,6 +252,7 @@ impl Worker {
         let f = self.facts.lock().unwrap();
         HealthInputs {
             ffmpeg_found: f.probed.ffmpeg.as_ref().is_some_and(|x| x.found),
+            ffmpeg_release: f.probed.ffmpeg.as_ref().and_then(|x| x.release),
             software_encoders: f.probed.software_video,
             hardware_encoders: f.probed.hardware_video,
             hardware_only: self.cfg.hardware_only,
@@ -308,7 +309,7 @@ impl Worker {
             distribution: self.cfg.distribution,
             runtime: f.runtime,
             system: f.system.clone(),
-            ffmpeg: f.probed.ffmpeg.clone().unwrap_or(Ffmpeg { found: false, version: None, source: self.cfg.ffmpeg_source, encoders: vec![] }),
+            ffmpeg: f.probed.ffmpeg.clone().unwrap_or(Ffmpeg { found: false, version: None, release: None, source: self.cfg.ffmpeg_source, encoders: vec![] }),
             hardware: f.probed.hardware.clone(),
             hardware_only: self.cfg.hardware_only,
             cache_ram_cap_bytes: self.cfg.cache_units as u64 * UNIT,
@@ -931,6 +932,16 @@ impl Worker {
     async fn run_pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, args: &[Arg], list: Option<&str>, dir: &Path, report: &mut PassReport) {
         let problems = self.blocking_problems().await;
         if !problems.is_empty() {
+            if let Some(p) = problems.iter().find(|p| p.code == ProblemCode::FfmpegTooOld) {
+                let found = p.ffmpeg_release.map_or_else(|| "an unknown release".to_string(), |r| format!("ffmpeg {r}"));
+                self.log.job(
+                    Level::Error,
+                    "worker::pass",
+                    &h.job,
+                    Some(run),
+                    format!("pass refused: this worker needs ffmpeg {FFMPEG_FLOOR} or later and found {found}"),
+                );
+            }
             report.end = PassEnd::PassRefused;
             report.detail = format!("health: {}", problems.iter().map(|p| p.code.code().to_string()).collect::<Vec<_>>().join(", "));
             report.problems = problems;
