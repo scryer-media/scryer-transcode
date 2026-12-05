@@ -15,7 +15,7 @@ fn copy_only_shape() -> Shape {
 }
 
 fn preset() -> Preset {
-    Preset { encoder: "libx264".into(), decode: None, quality: vec![], audio: AudioMode::Copy, video_copy: true }
+    Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Copy, video_copy: true }
 }
 
 /// The worker's guard must accept every pass the composer writes: a fix the
@@ -140,7 +140,7 @@ struct OpusCheck {
 /// A first run and a restart holding `kept` Opus packets, with PCM in place
 /// of Opus: where the restart's audio lands against the first run's.
 fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
-    let preset = Preset { encoder: "libx264".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
+    let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
     let source = crate::facts::SourceFacts::read(src).unwrap();
     let shape = Shape::from_facts(&source, &preset).unwrap_or_else(|_| {
         // An audio-only fixture: the Opus track alone.
@@ -357,7 +357,7 @@ fn opus_timeline_over_a_long_pass() {
     }
     let secs: u32 = std::env::var("SCRYER_TX_DRIFT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
     let dir = temp("drift");
-    let preset = Preset { encoder: "libx264".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
+    let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
     let cases: Vec<(&str, Vec<&str>, u32, &str)> =
         vec![("ac3", vec!["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv"), ("aac44", vec!["-c:a", "aac"], 44100, "mkv")];
     eprintln!("drift, aacmp4: skipped: {}", crate::facts::PACKETS_BLOCKED);

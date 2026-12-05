@@ -99,12 +99,12 @@ pub fn have_encoders(test: &str, fixture: &[&str], under_test: &[&str]) -> bool 
 
 /// Video encoders a pass may be composed with, in order of preference, and
 /// their quality arguments.
-const VIDEO_ENCODERS: &[&str] = &["libx264", "libx265", "libsvtav1", "hevc_videotoolbox", "h264_videotoolbox", "hevc_nvenc", "av1_nvenc"];
+const VIDEO_ENCODERS: &[&str] = &["libx265", "libsvtav1", "hevc_videotoolbox", "hevc_nvenc", "av1_nvenc"];
 
 /// Quality arguments for a pass's video encoder.
 pub fn quality_args(encoder: &str) -> Vec<String> {
     let q: &[&str] = match encoder {
-        "libx264" | "libx265" => &["-preset", "veryfast", "-crf", "30"],
+        "libx265" => &["-preset", "veryfast", "-crf", "30"],
         "libsvtav1" => &["-preset", "10", "-crf", "35"],
         e if e.ends_with("_videotoolbox") => &["-b:v", "2M"],
         _ => &["-preset", "p4", "-cq", "30"],

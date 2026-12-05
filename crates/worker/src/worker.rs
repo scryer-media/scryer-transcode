@@ -1520,7 +1520,7 @@ mod tests {
         let lit = |s: &str| Arg::Lit(s.into());
         assert_eq!(software_video_encoder(&[lit("-c:v"), lit("libsvtav1")]), Some("libsvtav1".into()));
         assert_eq!(software_video_encoder(&[lit("-c:v:0"), lit("libx265")]), Some("libx265".into()));
-        assert_eq!(software_video_encoder(&[lit("-vcodec"), lit("libx264")]), Some("libx264".into()));
+        assert_eq!(software_video_encoder(&[lit("-vcodec"), lit("libx265")]), Some("libx265".into()));
         assert_eq!(software_video_encoder(&[lit("-c:v"), lit("hevc_vaapi")]), None);
         assert_eq!(software_video_encoder(&[lit("-c:v"), lit("copy"), lit("-c:a"), lit("libopus")]), None);
     }

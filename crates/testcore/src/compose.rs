@@ -367,9 +367,11 @@ fn secs6(v: f64) -> String {
 }
 
 /// The encoder option that makes a forced key frame an IDR, for the
-/// hardware encoders that have one.
+/// encoders that have one: the hardware ones, and libx265, whose forced key
+/// frames are otherwise open-GOP CRA pictures with leading frames shown
+/// before them.
 fn forced_idr_option(encoder: &str) -> Option<&'static str> {
-    if encoder.ends_with("_nvenc") {
+    if encoder.ends_with("_nvenc") || encoder == "libx265" {
         Some("-forced-idr")
     } else if encoder.ends_with("_qsv") || encoder.ends_with("_amf") {
         Some("-forced_idr")
@@ -411,8 +413,8 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         let rest: Vec<String> = b[r.vj.min(b.len())..].iter().map(|x| secs6(*x - origin_s)).collect();
         if !all.is_empty() {
             a.extend([lit("-force_key_frames"), lit(all.join(","))]);
-            // Hardware encoders force a plain I frame unless told to make it
-            // an IDR, and the segment muxer cuts only on IDRs.
+            // Hardware encoders and libx265 force a plain I frame unless told
+            // to make it an IDR, and the segment muxer cuts only on IDRs.
             if let Some(o) = forced_idr_option(&preset.encoder) {
                 a.extend([lit(o), lit("1")]);
             }

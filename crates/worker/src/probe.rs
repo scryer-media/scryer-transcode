@@ -23,7 +23,7 @@ use scryer_transcode_link::messages::HwFamily;
 /// Output codecs the core may ask for.
 pub const CODECS: &[&str] = &["av1", "hevc", "h264"];
 /// Software encoders the worker would use: video, then audio.
-pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libx264", "libaom-av1"];
+pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1"];
 pub const SOFTWARE_AUDIO: &[&str] = &["libopus"];
 /// Bound on one probe run.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,6 +36,20 @@ const MAX_LISTING: usize = 1 << 20;
 const PROBE_SOURCE: &str = "color=c=black:s=512x512:r=25:d=1";
 /// One second of a moving pattern, for decode samples.
 const SAMPLE_SOURCE: &str = "testsrc2=s=256x144:r=24:d=1";
+/// The H.264 decode sample, made ahead of time so no H.264 encoder is
+/// needed: one second of `testsrc2` at 256x144, 24 fps, yuv420p, Main
+/// profile, one key frame, no B-frames, its SEI removed, written
+/// bit-exactly to Matroska (12 KiB). Remade with an ffmpeg that has
+/// libx264:
+///
+/// ```text
+/// ffmpeg -f lavfi -i testsrc2=s=256x144:r=24:d=1 -pix_fmt yuv420p \
+///   -c:v libx264 -profile:v main -preset veryslow -crf 30 -g 24 -bf 0 \
+///   -x264-params threads=1 -bsf:v filter_units=remove_types=6 \
+///   -fflags +bitexact -flags:v +bitexact -map_metadata -1 \
+///   -f matroska probe-h264.mkv
+/// ```
+const H264_SAMPLE: &[u8] = include_bytes!("../assets/probe-h264.mkv");
 
 /// Environment variables ffmpeg keeps; everything else is cleared. None of
 /// these is a secret: they locate libraries and drivers.
@@ -158,10 +172,14 @@ fn device_args(family: HwFamily, node: Option<&str>) -> (Vec<String>, &'static s
 }
 
 pub fn probe_encode_args(encoder: &str, family: HwFamily, node: Option<&str>, out: &Path) -> Vec<String> {
+    encode_args(PROBE_SOURCE, encoder, family, node, out)
+}
+
+fn encode_args(source: &str, encoder: &str, family: HwFamily, node: Option<&str>, out: &Path) -> Vec<String> {
     let (dev, vf) = device_args(family, node);
     let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y"]);
     a.extend(dev);
-    a.extend(strings(&["-filter_complex", &format!("{PROBE_SOURCE},{vf}"), "-c:v", encoder, "-f", "matroska"]));
+    a.extend(strings(&["-filter_complex", &format!("{source},{vf}"), "-c:v", encoder, "-f", "matroska"]));
     a.push(out.to_string_lossy().into_owned());
     a
 }
@@ -215,18 +233,32 @@ async fn probe_decode(ffmpeg: &Path, dir: &Path, codec: &str, family: HwFamily, 
     HwProbe { kind: ProbeKind::Decode, name: codec.into(), family, device: node.map(|n| n.0.to_string()), failure }
 }
 
-/// A one-second sample in `codec` made with a software encoder, if any.
-async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String]) -> Option<PathBuf> {
+/// A hardware encoder whose encode probe passed: name, family and the
+/// render node (id, path) it passed on.
+type ProvenEncoder = (String, HwFamily, Option<(String, String)>);
+
+/// A one-second sample in `codec`: the embedded one for H.264; otherwise
+/// made with a listed software encoder, or else with a hardware encoder of
+/// that codec whose encode probe passed.
+async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String], proven: &[ProvenEncoder]) -> Option<PathBuf> {
+    let path = dir.join(format!("sample-{codec}.mkv"));
+    if codec == "h264" {
+        return std::fs::write(&path, H264_SAMPLE).is_ok().then_some(path);
+    }
     let software: &[&str] = match codec {
-        "h264" => &["libx264"],
         "hevc" => &["libx265"],
         "av1" => &["libsvtav1", "libaom-av1"],
         _ => &[],
     };
-    let path = dir.join(format!("sample-{codec}.mkv"));
     for enc in software.iter().filter(|e| encoders.iter().any(|x| x == *e)) {
         let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y", "-filter_complex", &format!("{SAMPLE_SOURCE},format=yuv420p"), "-c:v", enc]);
         a.push(path.to_string_lossy().into_owned());
+        if run(ffmpeg, &a, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&path) > 0 {
+            return Some(path);
+        }
+    }
+    for (enc, family, node) in proven.iter().filter(|(e, _, _)| e.split('_').next() == Some(codec)) {
+        let a = encode_args(SAMPLE_SOURCE, enc, *family, node.as_ref().map(|n| n.1.as_str()), &path);
         if run(ffmpeg, &a, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&path) > 0 {
             return Some(path);
         }
@@ -282,6 +314,14 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             probes.push(probe_encode(ffmpeg, dir, enc, family, None).await);
         }
     }
+    let proven: Vec<ProvenEncoder> = probes
+        .iter()
+        .filter(|p| p.kind == ProbeKind::Encode && p.passed())
+        .map(|p| {
+            let node = p.device.as_ref().and_then(|id| nodes.iter().find(|(n, _)| n == id)).cloned();
+            (p.name.clone(), p.family, node)
+        })
+        .collect();
     // Decode probes: every hardware decode path of a family the worker knows.
     for accel in &hwaccels {
         let family = match accel.as_str() {
@@ -293,7 +333,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             _ => continue,
         };
         for codec in CODECS {
-            let Some(sample) = make_sample(ffmpeg, dir, codec, &names).await else { continue };
+            let Some(sample) = make_sample(ffmpeg, dir, codec, &names, &proven).await else { continue };
             if needs_node(family) && !nodes.is_empty() {
                 for (id, path) in &nodes {
                     probes.push(probe_decode(ffmpeg, dir, codec, family, Some((id, path)), &sample).await);
@@ -329,8 +369,8 @@ mod tests {
 
     #[test]
     fn listings_parse() {
-        let enc = " V..... = Video\n ------\n V....D libx264   H.264\n A....D libopus  Opus\n V....D hevc_vaapi  HEVC\n";
-        assert_eq!(codec_list(enc), vec![('V', "libx264".into()), ('A', "libopus".into()), ('V', "hevc_vaapi".into())]);
+        let enc = " V..... = Video\n ------\n V....D libx265   HEVC\n A....D libopus  Opus\n V....D hevc_vaapi  HEVC\n";
+        assert_eq!(codec_list(enc), vec![('V', "libx265".into()), ('A', "libopus".into()), ('V', "hevc_vaapi".into())]);
         assert_eq!(hwaccel_list("Hardware acceleration methods:\nvaapi\ncuda\n\n"), vec!["vaapi", "cuda"]);
         assert!(codec_list("no table").is_empty());
     }

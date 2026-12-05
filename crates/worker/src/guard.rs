@@ -206,7 +206,6 @@ const ALLOWED_OPTIONS: &[(&str, Val)] = &[
     ("-forced_idr", Val::Enum(&["0", "1"])),
     ("-svtav1-params", Val::Params(SVTAV1_KEYS)),
     ("-x265-params", Val::Params(X26X_KEYS)),
-    ("-x264-params", Val::Params(X26X_KEYS)),
     // the segment muxer
     ("-segment_times", Val::Times),
     ("-segment_start_number", Val::Int),
@@ -262,7 +261,7 @@ const EXPR_WORDS: &[&str] = &[
     "st", "ld", "if", "eq", "lt", "lte", "gt", "gte", "round", "floor", "ceil", "trunc", "min", "max", "abs",
 ];
 
-/// Encoder parameter keys (`-svtav1-params`, `-x265-params`, `-x264-params`).
+/// Encoder parameter keys (`-svtav1-params`, `-x265-params`).
 /// None of them takes a file name.
 const SVTAV1_KEYS: &[&str] = &[
     "tune",
