@@ -122,10 +122,3 @@ path = "fuzz_targets/enrolment.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "guard"
-path = "fuzz_targets/guard.rs"
-test = false
-doc = false
-bench = false

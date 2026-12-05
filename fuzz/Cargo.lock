@@ -593,6 +593,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "scryer-transcode-command"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "scryer-transcode-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -616,6 +623,7 @@ dependencies = [
  "http",
  "ml-dsa",
  "ml-kem",
+ "scryer-transcode-command",
  "serde",
  "serde_json",
  "tokio",
@@ -633,6 +641,7 @@ dependencies = [
  "h2",
  "http",
  "libc",
+ "scryer-transcode-command",
  "scryer-transcode-link",
  "serde",
  "serde_json",
