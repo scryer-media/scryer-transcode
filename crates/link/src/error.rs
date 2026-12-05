@@ -75,6 +75,9 @@ pub mod codes {
     /// A check-in claims a worker version or protocol range other
     /// than the one its handshake proved.
     pub const CHECKIN_MISMATCH: &str = "LINK_CHECKIN_MISMATCH";
+    /// A notice the worker sent up the control stream did not decode or
+    /// breaks one of its bounds.
+    pub const NOTICE_INVALID: &str = "LINK_NOTICE_INVALID";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -108,6 +111,7 @@ pub mod codes {
         UPLOAD_MISMATCH,
         LOG_QUOTA,
         CHECKIN_MISMATCH,
+        NOTICE_INVALID,
     ];
 }
 
@@ -145,6 +149,7 @@ pub enum ErrorKind {
     UploadMismatch,
     LogQuota,
     CheckinMismatch,
+    NoticeInvalid,
 }
 
 impl ErrorKind {
@@ -180,6 +185,7 @@ impl ErrorKind {
         Self::UploadMismatch,
         Self::LogQuota,
         Self::CheckinMismatch,
+        Self::NoticeInvalid,
     ];
 
     pub fn code(self) -> &'static str {
@@ -216,6 +222,7 @@ impl ErrorKind {
             Self::UploadMismatch => UPLOAD_MISMATCH,
             Self::LogQuota => LOG_QUOTA,
             Self::CheckinMismatch => CHECKIN_MISMATCH,
+            Self::NoticeInvalid => NOTICE_INVALID,
         }
     }
 

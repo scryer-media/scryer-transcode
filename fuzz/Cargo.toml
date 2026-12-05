@@ -61,6 +61,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "notice_stream"
+path = "fuzz_targets/notice_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "route"
 path = "fuzz_targets/route.rs"
 test = false

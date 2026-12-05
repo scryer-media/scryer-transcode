@@ -28,7 +28,9 @@ use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTB
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
-use scryer_transcode_link::messages::{CrcAnswer, CrcQuery, MAX_REPORT, MAX_UPLOAD_FINISH, PassEnd, PassReport, Push, UploadFinish, encode_push};
+use scryer_transcode_link::messages::{
+    CrcAnswer, CrcQuery, MAX_REPORT, MAX_UPLOAD_FINISH, Notice, NoticeReader, PassEnd, PassReport, Push, UploadFinish, encode_push,
+};
 use scryer_transcode_link::{ErrorKind, Identity, crc64, worker_id};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
@@ -72,6 +74,8 @@ pub enum Event {
         asked: u64,
         known: bool,
     },
+    /// A notice the worker sent up the control stream.
+    Notice(Notice),
     Closed,
 }
 
@@ -429,10 +433,29 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             ptx.send(encode_push(&Push::Retain { jobs }, &[])?).await?;
             *s.control.lock().unwrap() = Some((conn_id(&who), ptx));
             s.control_ready.notify_waiters();
-            while let Some(frame) = prx.recv().await {
-                send_all(&mut tx, frame, false).await?;
+            // Pushes go down; notices come up the request body. A notice
+            // that breaks its bounds ends the stream.
+            let mut notices = NoticeReader::default();
+            let mut up = true;
+            loop {
+                tokio::select! {
+                    frame = prx.recv() => match frame {
+                        Some(frame) => send_all(&mut tx, frame, false).await?,
+                        None => return Ok(()),
+                    },
+                    chunk = body.data(), if up => match chunk {
+                        Some(chunk) => {
+                            let chunk = chunk?;
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            notices.feed(&chunk);
+                            while let Some(n) = notices.next_notice()? {
+                                let _ = s.events.send(Event::Notice(n)).await;
+                            }
+                        }
+                        None => up = false,
+                    },
+                }
             }
-            Ok(())
         }
         Authorized::Read { source, offset, length } => {
             let src = s.sources.lock().unwrap().get(source.handle()).cloned();

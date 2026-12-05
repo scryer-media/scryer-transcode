@@ -34,12 +34,13 @@ use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::messages::{
-    Arg, CrcAnswer, CrcQuery, HwFamily, PassEnd, PassReport, PrefetchUnit, Push, PushReader, UploadFinish, guard as guard_code,
+    Arg, CrcAnswer, CrcQuery, HwFamily, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push, PushReader, UploadFinish, encode_notice,
+    guard as guard_code,
 };
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
@@ -70,6 +71,8 @@ const SIDE_MAX_AGE: Duration = Duration::from_secs(1);
 const SEGMENT_POLL: Duration = Duration::from_millis(250);
 /// Largest answer to a request that carries no data back.
 const SMALL_ANSWER: usize = 4096;
+/// Notices waiting for the control stream.
+const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
@@ -106,6 +109,9 @@ pub struct Worker {
     recheck_now: Notify,
     /// A recheck changed the check-in: the session sends it again.
     facts_changed: Notify,
+    /// Framed notices for the control stream's request body, while a
+    /// session is up.
+    notices: Mutex<Option<mpsc::Sender<Bytes>>>,
     shutdown: CancellationToken,
     _scratch_lock: std::fs::File,
 }
@@ -205,6 +211,7 @@ impl Worker {
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
+            notices: Mutex::new(None),
             shutdown,
             _scratch_lock: lock,
         });
@@ -506,11 +513,29 @@ impl Worker {
 
         let mut send = link.sender().ready().await?;
         let req = http::Request::builder().method("POST").uri(format!("https://core{}", Route::Control.path())).body(())?;
-        let (resp, _tx) = send.send_request(req, false)?;
+        let (resp, mut tx) = send.send_request(req, false)?;
         let resp = resp.await?;
         if resp.status() != 200 {
             bail!("control stream refused: {}", resp.status());
         }
+        // Notices go up the same stream. The queue is small and senders
+        // never wait on it: a notice that does not fit is dropped, and the
+        // log line beside it still says what happened.
+        let (ntx, mut nrx) = mpsc::channel::<Bytes>(NOTICE_QUEUE);
+        *self.notices.lock().unwrap() = Some(ntx);
+        let s = session.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    f = nrx.recv() => f,
+                    _ = s.cancelled() => None,
+                };
+                let Some(frame) = frame else { return };
+                if scryer_transcode_link::body::send_all(&mut tx, frame, false).await.is_err() {
+                    return;
+                }
+            }
+        });
         let mut body = resp.into_body();
         let mut reader = PushReader::default();
         loop {
@@ -526,6 +551,7 @@ impl Worker {
                 self.on_push(link, session, push, att).await;
             }
         }
+        *self.notices.lock().unwrap() = None;
         // The job's pass dies with the connection; its cache (and spill)
         // stays for the core to give back.
         if let Some(h) = self.held.lock().unwrap().take() {
@@ -628,6 +654,18 @@ impl Worker {
         });
     }
 
+    /// Queue a notice for the control stream. Never waits.
+    fn notify(&self, n: Notice) {
+        let frame = match encode_notice(&n) {
+            Ok(f) => f,
+            Err(e) => return self.log.warn("worker::link", format!("notice not sent: {e}")),
+        };
+        let sent = self.notices.lock().unwrap().as_ref().is_some_and(|q| q.try_send(frame).is_ok());
+        if !sent {
+            self.log.warn("worker::link", "notice not sent: the control stream is down or its queue is full");
+        }
+    }
+
     fn job_dir(&self, job: &str) -> PathBuf {
         rel_dir(&self.cfg.scratch, job)
     }
@@ -690,13 +728,14 @@ impl Worker {
         slice_units: Option<u32>,
         att: &Bytes,
     ) {
-        if let Some(h) = self.held.lock().unwrap().as_ref()
-            && h.job != job
-        {
-            return self.log.job(Level::Warn, "worker::job", &job, None, "a job while another is held; ignored (one job per worker)");
+        let other = self.held.lock().unwrap().as_ref().filter(|h| h.job != job).map(|h| h.job.clone());
+        if let Some(held) = other {
+            self.log.job(Level::Warn, "worker::job", &job, None, format!("job refused: this worker holds {held} (one job per worker)"));
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::WorkerHoldsAnother, held: Some(held) });
         }
         if !source_size_ok(size) {
-            return self.log.job(Level::Warn, "worker::job", &job, None, format!("source size {size} is outside 1..={MAX_SOURCE_BYTES} bytes; job refused"));
+            self.log.job(Level::Warn, "worker::job", &job, None, format!("source size {size} is outside 1..={MAX_SOURCE_BYTES} bytes; job refused"));
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::SourceSizeOutOfRange, held: None });
         }
         let bounds = CacheBounds {
             cap_units: self.cfg.cache_units,

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use scryer_transcode_link::api::{Target, UNIT};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::log::Level;
-use scryer_transcode_link::messages::{Arg, PassEnd, PassReport, PrefetchUnit, Push};
+use scryer_transcode_link::messages::{Arg, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::compose::*;
 use scryer_transcode_testcore::facts::{FRAMES_ARGS, FrameList, PROBE_ARGS, audio_args};
 use scryer_transcode_testcore::fixture::*;
@@ -147,13 +147,26 @@ async fn a_composed_pass_runs_end_to_end() {
     eprintln!("check-in: {checkin:#?}");
     let (job, att) = job_push("src-1", &data);
     core.push(&job, &att).await.unwrap();
-    // A second job while one is held is not taken; its pass is answered at
-    // once as not held, and nothing of it runs.
+    // A second job while one is held is refused up the control stream,
+    // naming both jobs; its pass is answered at once as not held, and
+    // nothing of it runs. The held job is not affected.
     let other = Push::Job { job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
     core.push(&other, &[]).await.unwrap();
     core.push(&Push::Pass { job: "job-2".into(), run: 7, args: c.args.clone(), segment_list: c.list.clone(), keep_from: None }, &[]).await.unwrap();
-    let stray = core.wait_for(LIMIT, |e| if let Event::Report { run: 7, report, .. } = e { Some(report) } else { None }).await.expect("a report");
-    assert_eq!(stray.end, PassEnd::PassNotHeld);
+    // The refusal and the report travel on different streams; either may come first.
+    let (mut refusal, mut stray) = (None, None);
+    core.wait_for(LIMIT, |e| {
+        match e {
+            Event::Notice(n) => refusal = Some(n),
+            Event::Report { run: 7, report, .. } => stray = Some(report),
+            _ => {}
+        }
+        (refusal.is_some() && stray.is_some()).then_some(())
+    })
+    .await
+    .expect("a refusal and a report");
+    assert_eq!(refusal.unwrap(), Notice::JobRefused { job: "job-2".into(), reason: JobRefusal::WorkerHoldsAnother, held: Some("job-1".into()) });
+    assert_eq!(stray.unwrap().end, PassEnd::PassNotHeld);
     let (report, files) = run_pass(&core, &c, 0, None).await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     eprintln!("pass: {:?} in {} ms, {} uploads", report.end, report.wall_ms, files.len());

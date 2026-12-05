@@ -178,6 +178,112 @@ pub enum Push {
     Unknown,
 }
 
+/// What the worker sends up the control stream (the request body of
+/// `POST /v1/control`), framed by [`encode_notice`] and read with
+/// [`NoticeReader`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice", rename_all = "snake_case")]
+pub enum Notice {
+    /// The worker did not take a pushed job; nothing of it runs and any
+    /// pass of it ends `PASS_NOT_HELD`. `held` names the job the worker
+    /// holds when that is the reason; that job is not affected.
+    JobRefused {
+        job: String,
+        reason: JobRefusal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<String>,
+    },
+    /// A notice a newer worker sends that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a worker did not take a pushed job. A released code is never renamed
+/// or reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JobRefusal {
+    /// The worker holds another job; a worker holds one at a time.
+    #[serde(rename = "JOB_WORKER_HOLDS_ANOTHER")]
+    WorkerHoldsAnother,
+    /// The job's source size is outside what a worker takes.
+    #[serde(rename = "JOB_SOURCE_SIZE_OUT_OF_RANGE")]
+    SourceSizeOutOfRange,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Largest notice JSON.
+pub const MAX_NOTICE: usize = 4096;
+
+impl Notice {
+    pub fn validate(&self) -> Result<(), LinkError> {
+        let bad = |what: &str| Err(LinkError::new(ErrorKind::NoticeInvalid, what.to_string()));
+        match self {
+            Self::JobRefused { job, held, .. } => {
+                if !crate::api::valid_id(job) {
+                    return bad("job id");
+                }
+                if held.as_deref().is_some_and(|h| !crate::api::valid_id(h)) {
+                    return bad("held job id");
+                }
+                Ok(())
+            }
+            Self::Unknown => Ok(()),
+        }
+    }
+}
+
+/// `u32 json length || json`, checked against [`Notice::validate`] and
+/// [`MAX_NOTICE`].
+pub fn encode_notice(n: &Notice) -> Result<Bytes, LinkError> {
+    n.validate()?;
+    let json = serde_json::to_vec(n).map_err(|e| LinkError::new(ErrorKind::NoticeInvalid, e.to_string()))?;
+    if json.len() > MAX_NOTICE {
+        return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", json.len())));
+    }
+    let mut b = BytesMut::with_capacity(4 + json.len());
+    b.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    b.extend_from_slice(&json);
+    Ok(b.freeze())
+}
+
+/// Splits the worker's side of the control stream into notices. The length
+/// is checked as soon as its four bytes are in, before anything is buffered
+/// toward it; every notice is validated.
+#[derive(Default)]
+pub struct NoticeReader {
+    buf: BytesMut,
+}
+
+impl NoticeReader {
+    pub fn feed(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// Bytes buffered toward the next notice.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn next_notice(&mut self) -> Result<Option<Notice>, LinkError> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let jl = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if jl > MAX_NOTICE {
+            return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("notice of {jl} bytes")));
+        }
+        if self.buf.len() < 4 + jl {
+            return Ok(None);
+        }
+        self.buf.advance(4);
+        let json = self.buf.split_to(jl);
+        let n: Notice = serde_json::from_slice(&json).map_err(|e| LinkError::new(ErrorKind::NoticeInvalid, e.to_string()))?;
+        n.validate()?;
+        Ok(Some(n))
+    }
+}
+
 /// `POST /v1/crcs/{handle}` after a worker restart: the units the worker
 /// still holds on scratch, as `[first, end)` runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,6 +646,48 @@ mod tests {
         r.feed(b"{}");
         r.feed(&0u32.to_be_bytes());
         assert_eq!(r.next_push().unwrap_err().kind(), ErrorKind::PushMalformed);
+    }
+
+    #[test]
+    fn notices_round_trip_in_pieces_and_are_checked() {
+        let n = Notice::JobRefused { job: "job-2".into(), reason: JobRefusal::WorkerHoldsAnother, held: Some("job-1".into()) };
+        let mut f = encode_notice(&n).unwrap().to_vec();
+        f.extend_from_slice(&encode_notice(&Notice::JobRefused { job: "j3".into(), reason: JobRefusal::SourceSizeOutOfRange, held: None }).unwrap());
+        let mut r = NoticeReader::default();
+        let mut got = vec![];
+        for b in &f {
+            r.feed(&[*b]);
+            while let Some(x) = r.next_notice().unwrap() {
+                got.push(x);
+            }
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], n);
+        assert_eq!(r.buffered(), 0);
+        let json = serde_json::to_string(&n).unwrap();
+        assert!(json.contains("\"JOB_WORKER_HOLDS_ANOTHER\""), "{json}");
+
+        let mut r = NoticeReader::default();
+        r.feed(&((MAX_NOTICE + 1) as u32).to_be_bytes());
+        assert_eq!(r.next_notice().unwrap_err().kind(), ErrorKind::BodyTooLarge, "refused before the body arrives");
+        let frame = |j: &str| {
+            let mut v = (j.len() as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(j.as_bytes());
+            v
+        };
+        let mut r = NoticeReader::default();
+        r.feed(&frame(r#"{"notice":"job_refused","job":"../x","reason":"JOB_WORKER_HOLDS_ANOTHER"}"#));
+        assert_eq!(r.next_notice().unwrap_err().kind(), ErrorKind::NoticeInvalid);
+        assert!(encode_notice(&Notice::JobRefused { job: "j".into(), reason: JobRefusal::WorkerHoldsAnother, held: Some("a/b".into()) }).is_err());
+        let mut r = NoticeReader::default();
+        r.feed(&frame("{"));
+        assert_eq!(r.next_notice().unwrap_err().kind(), ErrorKind::NoticeInvalid);
+        // A newer worker's notice and reason decode.
+        let mut r = NoticeReader::default();
+        r.feed(&frame(r#"{"notice":"draining","until":5}"#));
+        r.feed(&frame(r#"{"notice":"job_refused","job":"j","reason":"JOB_GPU_TOO_HOT"}"#));
+        assert_eq!(r.next_notice().unwrap(), Some(Notice::Unknown));
+        assert_eq!(r.next_notice().unwrap(), Some(Notice::JobRefused { job: "j".into(), reason: JobRefusal::Unknown, held: None }));
     }
 
     #[test]
