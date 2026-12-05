@@ -20,8 +20,10 @@ use scryer_transcode_link::checkin::{
 };
 use scryer_transcode_link::messages::HwFamily;
 
-/// Output codecs the core may ask for.
-pub const CODECS: &[&str] = &["av1", "hevc", "h264"];
+/// Output codecs the core may ask for. H.264 is never an output.
+pub const OUTPUT_CODECS: &[&str] = &["av1", "hevc"];
+/// Source codecs a hardware decode path is probed with.
+pub const DECODE_CODECS: &[&str] = &["av1", "hevc", "h264"];
 /// Software encoders the worker would use: video, then audio.
 pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1"];
 pub const SOFTWARE_AUDIO: &[&str] = &["libopus"];
@@ -303,7 +305,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     // on every render node when the family needs one.
     for (kind, enc) in &listed {
         let Some(family) = HwFamily::of_encoder(enc) else { continue };
-        if *kind != 'V' || !CODECS.contains(&enc.split('_').next().unwrap_or("")) {
+        if *kind != 'V' || !OUTPUT_CODECS.contains(&enc.split('_').next().unwrap_or("")) {
             continue;
         }
         if needs_node(family) && !nodes.is_empty() {
@@ -332,7 +334,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             "vulkan" => HwFamily::Vulkan,
             _ => continue,
         };
-        for codec in CODECS {
+        for codec in DECODE_CODECS {
             let Some(sample) = make_sample(ffmpeg, dir, codec, &names, &proven).await else { continue };
             if needs_node(family) && !nodes.is_empty() {
                 for (id, path) in &nodes {
