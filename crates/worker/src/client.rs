@@ -695,17 +695,30 @@ mod tests {
         out
     }
 
+    /// Each request is read in its own task, as the core reads them: blocks
+    /// in flight share the connection's window, so reading one body at a
+    /// time can leave the window held by a body nobody is reading yet.
     async fn serve_uploads(mut rx: mpsc::UnboundedReceiver<Incoming>, got: Arc<std::sync::Mutex<Received>>) {
-        while let Some((req, mut r)) = rx.recv().await {
-            let route = Route::parse(req.method().as_str(), req.uri().path_and_query().unwrap().as_str()).unwrap();
-            let crc = req.headers().get(CRC_HEADER).and_then(|v| parse_crc_header(v.as_bytes()));
-            let body = body_of(req.into_body()).await;
-            match route {
-                Route::UploadBlock { offset, .. } => got.locked().blocks.push((offset, crc.expect("block crc"), body)),
-                Route::UploadFinish { .. } => got.locked().finish = Some(serde_json::from_slice(&body).unwrap()),
-                other => panic!("unexpected {other:?}"),
+        let mut serving = JoinSet::new();
+        loop {
+            tokio::select! {
+                next = rx.recv() => {
+                    let Some((req, mut r)) = next else { break };
+                    let got = got.clone();
+                    serving.spawn(async move {
+                        let route = Route::parse(req.method().as_str(), req.uri().path_and_query().unwrap().as_str()).unwrap();
+                        let crc = req.headers().get(CRC_HEADER).and_then(|v| parse_crc_header(v.as_bytes()));
+                        let body = body_of(req.into_body()).await;
+                        match route {
+                            Route::UploadBlock { offset, .. } => got.locked().blocks.push((offset, crc.expect("block crc"), body)),
+                            Route::UploadFinish { .. } => got.locked().finish = Some(serde_json::from_slice(&body).unwrap()),
+                            other => panic!("unexpected {other:?}"),
+                        }
+                        r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+                    });
+                }
+                Some(done) = serving.join_next() => done.unwrap(),
             }
-            r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
         }
     }
 
