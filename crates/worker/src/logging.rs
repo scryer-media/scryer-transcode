@@ -1,12 +1,15 @@
 //! The worker's log: every record is cleaned at the source, written to the
 //! worker's own local log (standard error), and kept in a bounded ring for
 //! the core. Logging never blocks: a full ring drops its oldest records and
-//! counts them.
+//! counts them, and the local log is written by one thread of its own from
+//! a bounded queue, which drops (and counts) the newest lines while it is
+//! full, so a slow log reader never holds up the worker.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use scryer_transcode_link::log::{Batch, Level, Record, Redactor, Ring, Source};
 use tokio::sync::Notify;
@@ -14,7 +17,97 @@ use tokio::sync::Notify;
 /// Most bytes of one ffmpeg standard-error line kept in a record.
 pub const FFMPEG_LINE: usize = 1024;
 
+/// Most local log lines waiting for the writer thread.
+pub const LOCAL_QUEUE: usize = 4096;
+/// How long the last handle to the logger waits for the local lines still
+/// queued to be written.
+pub const LOCAL_DRAIN: Duration = Duration::from_secs(2);
+
 type Sink = Box<dyn Write + Send>;
+
+#[derive(Default)]
+struct LocalQueue {
+    lines: VecDeque<String>,
+    /// Lines refused while the queue was full, not yet reported.
+    dropped: u64,
+    /// Lines accepted, and lines written, since the start.
+    queued: u64,
+    written: u64,
+    closed: bool,
+}
+
+/// The local log: a bounded queue and the one thread that writes it out.
+struct Local {
+    queue: Mutex<LocalQueue>,
+    /// Lines are waiting, or the logger is gone.
+    work: Condvar,
+    /// The writer finished a batch.
+    done: Condvar,
+}
+
+impl Local {
+    fn start(mut sink: Sink) -> Arc<Self> {
+        let me = Arc::new(Self { queue: Mutex::new(LocalQueue::default()), work: Condvar::new(), done: Condvar::new() });
+        let w = me.clone();
+        let spawned = std::thread::Builder::new().name("local-log".into()).spawn(move || w.write_out(&mut sink));
+        if spawned.is_err() {
+            // No thread: nothing is ever written, and lines are dropped once
+            // the queue is full.
+            me.queue.lock().unwrap().closed = true;
+        }
+        me
+    }
+
+    /// Never waits: a full queue drops the line and counts it.
+    fn push(&self, line: String) {
+        let mut q = self.queue.lock().unwrap();
+        if q.closed || q.lines.len() >= LOCAL_QUEUE {
+            q.dropped += 1;
+            return;
+        }
+        q.lines.push_back(line);
+        q.queued += 1;
+        drop(q);
+        self.work.notify_one();
+    }
+
+    fn write_out(&self, sink: &mut Sink) {
+        loop {
+            let (lines, dropped) = {
+                let mut q = self.queue.lock().unwrap();
+                while q.lines.is_empty() && q.dropped == 0 && !q.closed {
+                    q = self.work.wait(q).unwrap();
+                }
+                if q.lines.is_empty() && q.dropped == 0 && q.closed {
+                    return;
+                }
+                (std::mem::take(&mut q.lines), std::mem::take(&mut q.dropped))
+            };
+            if dropped > 0 {
+                let _ = writeln!(sink, "{} Warn worker::logging: {dropped} local log lines dropped: the log output was full", now_ms());
+            }
+            for l in &lines {
+                let _ = sink.write_all(l.as_bytes());
+            }
+            let _ = sink.flush();
+            self.queue.lock().unwrap().written += lines.len() as u64;
+            self.done.notify_all();
+        }
+    }
+
+    /// Wait, at most `limit`, until every line queued so far is written.
+    fn flush(&self, limit: Duration) -> bool {
+        let q = self.queue.lock().unwrap();
+        let target = q.queued;
+        let (q, _) = self.done.wait_timeout_while(q, limit, |q| q.written < target && !q.closed).unwrap();
+        q.written >= target
+    }
+
+    fn close(&self) {
+        self.queue.lock().unwrap().closed = true;
+        self.work.notify_one();
+    }
+}
 
 struct Inner {
     ring: Mutex<Ring>,
@@ -25,7 +118,16 @@ struct Inner {
     local_level: Level,
     /// The core's level, mirrored for a lock-free `enabled`.
     core_level: AtomicU8,
-    local: Mutex<Option<Sink>>,
+    local: Option<Arc<Local>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(l) = &self.local {
+            l.flush(LOCAL_DRAIN);
+            l.close();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,7 +156,7 @@ impl Logger {
             ready: Notify::new(),
             local_level,
             core_level: AtomicU8::new(level_code(Level::Info)),
-            local: Mutex::new(sink),
+            local: sink.map(Local::start),
         }))
     }
 
@@ -107,12 +209,12 @@ impl Logger {
         }
         let r = self.0.redactor.read().unwrap().record(r);
         if r.level.passes(self.0.local_level)
-            && let Some(sink) = self.0.local.lock().unwrap().as_mut()
+            && let Some(local) = &self.0.local
         {
             let job = r.job.as_deref().map(|j| format!(" job={j}")).unwrap_or_default();
             let run = r.run.map(|n| format!(" run={n}")).unwrap_or_default();
             let fields: String = r.fields.iter().map(|(k, v)| format!(" {k}={v}")).collect();
-            let _ = writeln!(sink, "{} {:?} {}{job}{run}: {}{fields}", r.time_ms, r.level, r.target, r.message);
+            local.push(format!("{} {:?} {}{job}{run}: {}{fields}\n", r.time_ms, r.level, r.target, r.message));
         }
         self.0.ring.lock().unwrap().push(r);
         self.0.ready.notify_one();
@@ -144,6 +246,13 @@ impl Logger {
             scryer_transcode_link::text::cut(&mut m, FFMPEG_LINE);
             self.record(rec(level, Source::Ffmpeg, "ffmpeg", Some(job), Some(run), m, vec![]));
         }
+    }
+
+    /// Wait, at most `limit`, for the local lines logged so far to be
+    /// written; whether they were. Blocking: for the end of the process and
+    /// for tests.
+    pub fn flush_local(&self, limit: Duration) -> bool {
+        self.0.local.as_ref().is_none_or(|l| l.flush(limit))
     }
 
     pub fn info(&self, target: &str, message: impl Into<String>) {
@@ -192,8 +301,61 @@ fn rec(level: Level, source: Source, target: &str, job: Option<&str>, run: Optio
 mod tests {
     use super::*;
 
+    /// A failure bound only: a correct run never comes near it.
+    const WAIT: Duration = Duration::from_secs(30);
+
     #[derive(Clone, Default)]
     struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    /// A sink whose writes wait until the test opens it, and that says when
+    /// a write has begun.
+    struct Gated {
+        out: Shared,
+        began: std::sync::mpsc::Sender<()>,
+        open: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let _ = self.began.send(());
+            let (m, c) = &*self.open;
+            let (_open, timeout) = c.wait_timeout_while(m.lock().unwrap(), WAIT, |open| !*open).unwrap();
+            assert!(!timeout.timed_out(), "the test never opened the sink");
+            self.out.write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// While the local log output does not drain, logging returns at once:
+    /// lines past the queue's bound are dropped and counted, and the rest
+    /// come out in order, after a line that says how many were dropped.
+    #[test]
+    fn a_stalled_local_log_drops_and_counts_instead_of_blocking() {
+        let out = Shared::default();
+        let (began, writing) = std::sync::mpsc::channel();
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let log = Logger::new(Level::Info, Some(Box::new(Gated { out: out.clone(), began, open: open.clone() })));
+        log.info("w", "first");
+        // The writer holds "first" and waits on the sink: the queue is empty.
+        writing.recv_timeout(WAIT).expect("the writer started");
+        for i in 0..LOCAL_QUEUE + 5 {
+            log.info("w", format!("line {i}"));
+        }
+        assert_eq!(log.pending(), LOCAL_QUEUE + 6, "the ring for the core keeps every record");
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        assert!(log.flush_local(WAIT));
+        let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = local.lines().collect();
+        assert_eq!(lines.len(), LOCAL_QUEUE + 2, "first, the drop count, and the queued lines");
+        assert!(lines[0].ends_with("w: first"), "{}", lines[0]);
+        assert!(lines[1].contains("5 local log lines dropped"), "{}", lines[1]);
+        for (i, l) in lines[2..].iter().enumerate() {
+            assert!(l.ends_with(&format!("w: line {i}")), "{l}");
+        }
+    }
 
     impl Write for Shared {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -221,6 +383,7 @@ mod tests {
             vec![("route".into(), secret.into())],
         );
         log.ffmpeg(Level::Info, "job-1", 0, &format!("Opening 'http://127.0.0.1:9/s/{secret}' for reading"));
+        assert!(log.flush_local(WAIT));
         let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         let ring = serde_json::to_string(&log.peek_batch()).unwrap();
         for text in [&local, &ring] {
@@ -238,6 +401,7 @@ mod tests {
         let out = Shared::default();
         let log = Logger::new(Level::Info, Some(Box::new(out.clone())));
         log.job(Level::Info, "worker::job", "job-1\n1700000000000 Error worker: forged\x1b[2J", None, "taken");
+        assert!(log.flush_local(WAIT));
         let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         assert_eq!(local.lines().count(), 1, "{local:?}");
         assert!(scryer_transcode_link::text::is_clean(local.trim_end()), "{local:?}");
