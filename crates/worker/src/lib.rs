@@ -29,10 +29,21 @@ pub(crate) mod testutil {
         d
     }
 
-    /// The ffmpeg on `PATH`, for tests that run a real one; `None` skips them.
+    /// The ffmpeg under test, for tests that run a real one:
+    /// `SCRYER_TX_FFMPEG` when set, else the one on `PATH`. `None` skips
+    /// them, saying so.
     pub fn ffmpeg() -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
+        if let Some(v) = std::env::var_os("SCRYER_TX_FFMPEG").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(v);
+            assert!(p.is_file(), "SCRYER_TX_FFMPEG names no file: {}", p.display());
+            return Some(p);
+        }
+        let path = std::env::var_os("PATH");
         let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+        let found = path.and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()));
+        if found.is_none() {
+            eprintln!("skipped: no ffmpeg under test (SCRYER_TX_FFMPEG unset, none on PATH)");
+        }
+        found
     }
 }

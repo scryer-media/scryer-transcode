@@ -1,6 +1,7 @@
-//! The real worker against the reference core, with the local ffmpeg: a
-//! composed single pass end to end, and a job held across a dropped link
-//! and a worker restart.
+//! The real worker against the reference core: a composed single pass end
+//! to end, and a job held across a dropped link and a worker restart. The
+//! worker runs the ffmpeg under test; the source comes from the fixture
+//! ffmpeg (see `scryer_transcode_testcore::fixture`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,36 +25,52 @@ const LIMIT: Duration = Duration::from_secs(180);
 
 struct Composed {
     src: PathBuf,
+    /// The side stream's codecs.
+    side: Vec<&'static str>,
     args: Vec<Arg>,
     list: Option<String>,
     /// First frame of each segment, in ms.
     want: Vec<i64>,
 }
 
-fn compose(dir: &Path) -> Composed {
+/// The pass to run, or why it cannot run on these binaries.
+fn compose(dir: &Path) -> Result<Composed, String> {
+    if fixture_ffmpeg().is_none() {
+        return Err("no fixture ffmpeg".into());
+    }
+    if let Some(why) = missing(&["libx264", "ac3"], &[]).first() {
+        return Err(why.clone());
+    }
+    let encoder = video_encoder_under_test()?;
+    // Opus when the ffmpeg under test has its encoder, else the audio copied.
+    let (audio, side) = if missing(&[], &["libopus"]).is_empty() {
+        (AudioMode::Opus, vec!["opus"])
+    } else {
+        eprintln!("the ffmpeg under test has no libopus encoder: the audio is copied, not encoded to Opus");
+        (AudioMode::Copy, vec!["ac3"])
+    };
+    eprintln!("encoding with {encoder}");
     let src = av_source(dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv");
     let frames = FrameList::parse(&probe_text(FRAMES_ARGS, &src)).unwrap();
     let probe = probe_text(PROBE_ARGS, &src);
-    // Another video encoder the local ffmpeg has, such as hevc_nvenc, for a
-    // run on a machine with that hardware.
-    let encoder = std::env::var("SCRYER_TX_E2E_ENCODER").unwrap_or_else(|_| "libx264".into());
-    let quality = if encoder.starts_with("lib") { ["-preset", "veryfast", "-crf", "30"] } else { ["-preset", "p4", "-cq", "30"] };
-    let preset = Preset { encoder, decode: None, quality: quality.map(str::to_string).to_vec(), audio: AudioMode::Opus, video_copy: false };
+    let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio, video_copy: false };
     let shape = Shape::from_probe(&probe, &preset).unwrap();
-    let ai = shape.side.iter().find(|t| t.kind == SideKind::Opus).unwrap().source_index;
-    let audio = probe_text(&audio_args(ai).iter().map(String::as_str).collect::<Vec<_>>(), &src);
-    let opus = OpusFacts::new(&probe, &audio, ai).unwrap();
+    let opus = shape.side.iter().find(|t| t.kind == SideKind::Opus).map(|t| {
+        let ai = t.source_index;
+        let audio = probe_text(&audio_args(ai).iter().map(String::as_str).collect::<Vec<_>>(), &src);
+        OpusFacts::new(&probe, &audio, ai).unwrap()
+    });
     let per = 50;
     let b = boundaries(&frames, per);
     let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
     let want = (0..=b.len()).map(|j| ms(frames.pts[j * per])).collect();
     let origin = segment_origin(&frames, &b, 0);
-    let (args, list) = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), Some(&opus));
-    Composed { src, args, list, want }
+    let (args, list) = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), opus.as_ref());
+    Ok(Composed { src, side, args, list, want })
 }
 
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
-    let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg().unwrap());
+    let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg_under_test().unwrap());
     cfg.enrol = enrol.then(|| core.enrolment());
     cfg.core = Some(core.addr.to_string());
     cfg.scratch_floor_bytes = 0;
@@ -131,12 +148,18 @@ fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_composed_pass_runs_end_to_end() {
-    if ffmpeg().is_none() || ffprobe().is_none() {
-        eprintln!("skipped: no ffmpeg");
+    if ffprobe().is_none() {
+        eprintln!("skipped: no ffprobe");
         return;
     }
     let dir = temp("e2e");
-    let c = compose(&dir);
+    let c = match compose(&dir) {
+        Ok(c) => c,
+        Err(why) => {
+            eprintln!("skipped: {why}");
+            return;
+        }
+    };
     let data = Bytes::from(std::fs::read(&c.src).unwrap());
     let core = TestCore::start().await.unwrap();
     core.add_source("src-1", data.clone());
@@ -171,7 +194,7 @@ async fn a_composed_pass_runs_end_to_end() {
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     eprintln!("pass: {:?} in {} ms, {} uploads", report.end, report.wall_ms, files.len());
     assert_eq!(segment_starts(&dir, &files), c.want, "every segment starts on its boundary frame");
-    assert_eq!(side_codecs(&dir, &files), ["opus"]);
+    assert_eq!(side_codecs(&dir, &files), c.side);
     assert!(report.cache.served_bytes >= data.len() as u64 - UNIT);
     let hb = core.wait_for(LIMIT, |e| if let Event::Heartbeat(h) = e { Some(h) } else { None }).await;
     assert!(hb.is_some(), "heartbeats keep coming");
@@ -185,12 +208,18 @@ async fn a_composed_pass_runs_end_to_end() {
 /// pass runs again reading less from the core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spill_outlives_the_link_and_the_process() {
-    if ffmpeg().is_none() || ffprobe().is_none() {
-        eprintln!("skipped: no ffmpeg");
+    if ffprobe().is_none() {
+        eprintln!("skipped: no ffprobe");
         return;
     }
     let dir = temp("e2e-restart");
-    let c = compose(&dir);
+    let c = match compose(&dir) {
+        Ok(c) => c,
+        Err(why) => {
+            eprintln!("skipped: {why}");
+            return;
+        }
+    };
     let data = Bytes::from(std::fs::read(&c.src).unwrap());
     let (state, scratch) = (dir.join("state"), dir.join("scratch"));
     let core = TestCore::start().await.unwrap();

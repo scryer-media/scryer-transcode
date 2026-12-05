@@ -1,4 +1,5 @@
-//! Regression tests for the pass composer, run against the local ffmpeg.
+//! Regression tests for the pass composer. Sources come from the fixture
+//! ffmpeg; passes run on the ffmpeg under test (see [`crate::fixture`]).
 
 use std::path::Path;
 
@@ -46,7 +47,7 @@ fn copy_run(src: &Path, dir: &Path, cut_ms: Option<i64>, drop: Option<&str>) -> 
         }
     }
     let side = dir.join("side.mkv");
-    run_ffmpeg(&local_argv(&args, src, dir, &side));
+    run_under_test(&local_argv(&args, src, dir, &side));
     mkv_blocks(&side)
         .into_iter()
         .map(|(_, ts, frames)| {
@@ -62,8 +63,11 @@ fn copy_run(src: &Path, dir: &Path, cut_ms: Option<i64>, drop: Option<&str>) -> 
 /// number.
 #[test]
 fn a_restart_keeps_copied_packets_that_have_no_pts() {
-    if ffmpeg().is_none() || ffprobe().is_none() {
-        eprintln!("skipped: no ffmpeg");
+    if ffprobe().is_none() {
+        eprintln!("skipped: no ffprobe");
+        return;
+    }
+    if !have_encoders("nopts", &["truehd"], &[]) {
         return;
     }
     let dir = temp("nopts");
@@ -158,7 +162,7 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
         let (args, list) = pass_args(&preset, &shape, &[], 0.0, r, Some(&facts));
         guarded(&args, list.as_deref());
         let side = dir.join(format!("{tag}.mkv"));
-        run_ffmpeg(&local_argv(&opus_as_pcm(args), src, &dir, &side));
+        run_under_test(&local_argv(&opus_as_pcm(args), src, &dir, &side));
         decode_first_channel(&side, opus_at)
     };
     let first = Restart::first(&shape);
@@ -187,8 +191,13 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
 /// test does not judge 8.0.
 #[test]
 fn opus_restarts_land_on_the_sample() {
-    if ffmpeg().is_none() || ffprobe().is_none() {
-        eprintln!("skipped: no ffmpeg");
+    if ffprobe().is_none() {
+        eprintln!("skipped: no ffprobe");
+        return;
+    }
+    // The pass's Opus encoder is swapped for PCM, which the ffmpeg under
+    // test must have.
+    if !have_encoders("opus restarts", &["libx264"], &["pcm_s16le"]) {
         return;
     }
     let release = ffmpeg_release();
@@ -211,6 +220,9 @@ fn opus_restarts_land_on_the_sample() {
     ];
     let mut bad = vec![];
     for (name, audio, sr, container) in cases {
+        if !have_encoders(&format!("opus restarts, {name}"), &[audio[1]], &[]) {
+            continue;
+        }
         let src = av_source(&dir, name, &audio, sr, container);
         let c = opus_restart_offset(&src, 600);
         eprintln!("OPUS {name}: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
@@ -220,12 +232,14 @@ fn opus_restarts_land_on_the_sample() {
     }
     // TrueHD as many sources carry it: eight units laced to a block, so
     // most units demux without a timestamp.
-    let laced = dir.join("laced.mkv");
-    laced_mkv(&laced, "A_TRUEHD", 48000.0, 2, &truehd_frames(&dir, 20), 40, 8);
-    let c = opus_restart_offset(&laced, 600);
-    eprintln!("OPUS laced truehd: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
-    if c.snap.is_err() || c.offset != 0 {
-        bad.push("laced truehd");
+    if have_encoders("opus restarts, laced truehd", &["truehd"], &[]) {
+        let laced = dir.join("laced.mkv");
+        laced_mkv(&laced, "A_TRUEHD", 48000.0, 2, &truehd_frames(&dir, 20), 40, 8);
+        let c = opus_restart_offset(&laced, 600);
+        eprintln!("OPUS laced truehd: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
+        if c.snap.is_err() || c.offset != 0 {
+            bad.push("laced truehd");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bad.is_empty(), "off the sample: {bad:?}");
@@ -236,7 +250,7 @@ fn opus_restarts_land_on_the_sample() {
 fn segment_starts(args: &[Arg], src: &Path) -> Vec<i64> {
     let run = temp("run");
     let side = run.join("side.mkv");
-    run_ffmpeg(&local_argv(args, src, &run, &side));
+    run_under_test(&local_argv(args, src, &run, &side));
     let list = std::fs::read_to_string(run.join(SEGMENT_LIST)).unwrap();
     let starts = list
         .lines()
@@ -262,8 +276,18 @@ fn without_segment_avoid_negative_ts(mut args: Vec<Arg>) -> Vec<Arg> {
 /// not shift B-frame timestamps (`-avoid_negative_ts disabled`).
 #[test]
 fn segments_start_on_their_boundary_frames() {
-    if ffmpeg().is_none() || ffprobe().is_none() {
-        eprintln!("skipped: no ffmpeg");
+    if ffprobe().is_none() {
+        eprintln!("skipped: no ffprobe");
+        return;
+    }
+    let encoder = match video_encoder_under_test() {
+        Ok(e) => e,
+        Err(why) => {
+            eprintln!("segments: skipped: {why}");
+            return;
+        }
+    };
+    if !have_encoders("segments", &["libx264", "aac"], &[]) {
         return;
     }
     let dir = temp("segments");
@@ -271,13 +295,8 @@ fn segments_start_on_their_boundary_frames() {
     let frames_json = probe_text(crate::facts::FRAMES_ARGS, &src);
     let frames = crate::facts::FrameList::parse(&frames_json).unwrap();
     let probe = probe_text(crate::facts::PROBE_ARGS, &src);
-    let preset = Preset {
-        encoder: "libx264".into(),
-        decode: None,
-        quality: ["-preset", "veryfast", "-crf", "30"].map(str::to_string).to_vec(),
-        audio: AudioMode::Copy,
-        video_copy: false,
-    };
+    eprintln!("segments: encoding with {encoder}");
+    let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio: AudioMode::Copy, video_copy: false };
     let shape = Shape::from_probe(&probe, &preset).unwrap();
     assert_eq!(shape.input_format, "mov");
     let per = 50;
@@ -330,7 +349,7 @@ fn stream_end_s(file: &Path, stream: usize) -> f64 {
 /// channel.
 fn window(file: &Path, stream: usize, at_s: f64, len_s: f64, out: &Path) -> Vec<i16> {
     let s = |x: &str| x.to_string();
-    run_ffmpeg(&[
+    run_fixture(&[
         s("-ss"),
         format!("{at_s:.3}"),
         s("-i"),
@@ -359,8 +378,11 @@ fn window(file: &Path, stream: usize, at_s: f64, len_s: f64, out: &Path) -> Vec<
 #[test]
 #[ignore]
 fn opus_timeline_over_a_long_pass() {
-    if ffmpeg().is_none() || ffprobe().is_none() {
-        eprintln!("skipped: no ffmpeg");
+    if ffprobe().is_none() {
+        eprintln!("skipped: no ffprobe");
+        return;
+    }
+    if !have_encoders("drift", &["libx264", "ac3", "aac"], &["libopus"]) {
         return;
     }
     let secs: u32 = std::env::var("SCRYER_TX_DRIFT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
@@ -383,7 +405,7 @@ fn opus_timeline_over_a_long_pass() {
         let (args, list) = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts));
         guarded(&args, list.as_deref());
         let side = dir.join(format!("{name}-side.mkv"));
-        run_ffmpeg(&local_argv(&args, &src, &dir, &side));
+        run_under_test(&local_argv(&args, &src, &dir, &side));
         let (src_end, out_end) = (stream_end_s(&src, ai), stream_end_s(&side, opus_at));
         let offset_at = |at: f64, tag: &str| {
             let a = window(&src, ai, at, 10.0, &dir.join(format!("{name}-{tag}a.s16")));

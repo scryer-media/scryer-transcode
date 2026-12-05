@@ -1,5 +1,12 @@
-//! Test sources and a way to run a composed pass against a local file with
-//! the ffmpeg on `PATH`. Tests that need ffmpeg skip when there is none.
+//! Test sources and a way to run a composed pass against a local file.
+//!
+//! Two ffmpeg binaries take part. The fixture ffmpeg makes test sources and
+//! needs encoders and muxers a production build leaves out (libx264, the
+//! audio encoders, the MP4 muxer, the lavfi input device):
+//! `SCRYER_TX_FIXTURE_FFMPEG`, else the `ffmpeg` on `PATH`. The ffmpeg under
+//! test runs the passes and the worker: `SCRYER_TX_FFMPEG`, else the fixture
+//! one. Tests that need either skip when there is none, and a test that
+//! needs an encoder one of them lacks skips naming that encoder.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,25 +30,127 @@ fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(&name)).find(|p| p.is_file())
 }
 
-pub fn ffmpeg() -> Option<PathBuf> {
-    on_path("ffmpeg")
+/// The binary a variable names; a name that is not a file is a mistake in
+/// the test set-up, not a reason to skip.
+fn from_env(var: &str) -> Option<PathBuf> {
+    let v = std::env::var_os(var).filter(|v| !v.is_empty())?;
+    let p = PathBuf::from(v);
+    assert!(p.is_file(), "{var} names no file: {}", p.display());
+    Some(p)
+}
+
+/// The ffmpeg that makes test sources: `SCRYER_TX_FIXTURE_FFMPEG`, else the
+/// `ffmpeg` on `PATH`.
+pub fn fixture_ffmpeg() -> Option<PathBuf> {
+    from_env("SCRYER_TX_FIXTURE_FFMPEG").or_else(|| on_path("ffmpeg"))
+}
+
+/// The ffmpeg under test, which runs passes and the worker:
+/// `SCRYER_TX_FFMPEG`, else the fixture ffmpeg.
+pub fn ffmpeg_under_test() -> Option<PathBuf> {
+    from_env("SCRYER_TX_FFMPEG").or_else(fixture_ffmpeg)
 }
 
 pub fn ffprobe() -> Option<PathBuf> {
     on_path("ffprobe")
 }
 
-/// The release of the ffmpeg on `PATH`, read as the worker reads it. `None`
-/// without ffmpeg or for a build from git.
+/// The release of the ffmpeg under test, read as the worker reads it.
+/// `None` without one or for a build from git.
 pub fn ffmpeg_release() -> Option<scryer_transcode_link::checkin::FfmpegRelease> {
-    let out = Command::new(ffmpeg()?).args(["-hide_banner", "-version"]).output().ok()?;
+    let out = Command::new(ffmpeg_under_test()?).args(["-hide_banner", "-version"]).output().ok()?;
     scryer_transcode_link::checkin::FfmpegRelease::from_version_line(String::from_utf8_lossy(&out.stdout).lines().next()?)
 }
 
-/// Run ffmpeg; panics with its log on failure.
-pub fn run_ffmpeg(args: &[String]) {
-    let out = Command::new(ffmpeg().expect("ffmpeg")).args(["-hide_banner", "-nostdin", "-y", "-v", "error"]).args(args).output().unwrap();
-    assert!(out.status.success(), "ffmpeg {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+/// The encoders an ffmpeg lists, by name.
+pub fn encoders(ffmpeg: &Path) -> Vec<String> {
+    let out = Command::new(ffmpeg).args(["-hide_banner", "-encoders"]).output().expect("ffmpeg -encoders");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("------"))
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+/// Which of `wanted` the fixture ffmpeg and the ffmpeg under test lack, as
+/// skip messages naming each binary's missing encoders; empty when both
+/// have every one. Either binary missing altogether is reported as such.
+pub fn missing(fixture: &[&str], under_test: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    for (role, bin, wanted) in [("fixture", fixture_ffmpeg(), fixture), ("under test", ffmpeg_under_test(), under_test)] {
+        let Some(bin) = bin else {
+            out.push(format!("no {role} ffmpeg"));
+            continue;
+        };
+        let have = encoders(&bin);
+        let lack: Vec<&str> = wanted.iter().copied().filter(|e| !have.iter().any(|h| h == e)).collect();
+        if !lack.is_empty() {
+            out.push(format!("the {role} ffmpeg ({}) has no {} encoder", bin.display(), lack.join(", ")));
+        }
+    }
+    out
+}
+
+/// True when both binaries have the encoders; otherwise prints which are
+/// missing, prefixed with `test`, and returns false.
+pub fn have_encoders(test: &str, fixture: &[&str], under_test: &[&str]) -> bool {
+    let m = missing(fixture, under_test);
+    for line in &m {
+        eprintln!("{test}: skipped: {line}");
+    }
+    m.is_empty()
+}
+
+/// Video encoders a pass may be composed with, in order of preference, and
+/// their quality arguments.
+const VIDEO_ENCODERS: &[&str] = &["libx264", "libx265", "libsvtav1", "hevc_videotoolbox", "h264_videotoolbox", "hevc_nvenc", "av1_nvenc"];
+
+/// Quality arguments for a pass's video encoder.
+pub fn quality_args(encoder: &str) -> Vec<String> {
+    let q: &[&str] = match encoder {
+        "libx264" | "libx265" => &["-preset", "veryfast", "-crf", "30"],
+        "libsvtav1" => &["-preset", "10", "-crf", "35"],
+        e if e.ends_with("_videotoolbox") => &["-b:v", "2M"],
+        _ => &["-preset", "p4", "-cq", "30"],
+    };
+    q.iter().map(|s| s.to_string()).collect()
+}
+
+/// The video encoder passes under test use: `SCRYER_TX_E2E_ENCODER` when
+/// set, else the first of [`VIDEO_ENCODERS`] the ffmpeg under test lists.
+/// `Err` says why there is none.
+pub fn video_encoder_under_test() -> Result<String, String> {
+    let bin = ffmpeg_under_test().ok_or("no ffmpeg under test")?;
+    let have = encoders(&bin);
+    let pick = match std::env::var("SCRYER_TX_E2E_ENCODER") {
+        Ok(e) if !e.is_empty() => e,
+        _ => VIDEO_ENCODERS
+            .iter()
+            .find(|e| have.iter().any(|h| h == *e))
+            .map(|e| e.to_string())
+            .ok_or_else(|| format!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), VIDEO_ENCODERS.join(", ")))?,
+    };
+    if !have.contains(&pick) {
+        return Err(format!("the ffmpeg under test ({}) has no {pick} encoder", bin.display()));
+    }
+    Ok(pick)
+}
+
+fn run_with(bin: Option<PathBuf>, role: &str, args: &[String]) {
+    let bin = bin.unwrap_or_else(|| panic!("no {role} ffmpeg"));
+    let out = Command::new(&bin).args(["-hide_banner", "-nostdin", "-y", "-v", "error"]).args(args).output().unwrap();
+    assert!(out.status.success(), "{role} ffmpeg {} {args:?}: {}", bin.display(), String::from_utf8_lossy(&out.stderr));
+}
+
+/// Run the fixture ffmpeg; panics with its log on failure.
+pub fn run_fixture(args: &[String]) {
+    run_with(fixture_ffmpeg(), "fixture", args)
+}
+
+/// Run the ffmpeg under test; panics with its log on failure.
+pub fn run_under_test(args: &[String]) {
+    run_with(ffmpeg_under_test(), "under test", args)
 }
 
 pub fn probe(args: &[&str], file: &Path) -> Value {
@@ -194,7 +303,7 @@ pub fn edit_list_mp4(dir: &Path) -> PathBuf {
     let src = dir.join("src.mp4");
     let cut = dir.join("cut.mp4");
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    run_ffmpeg(
+    run_fixture(
         &[
             s(&["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=12", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=12"]),
             s(&["-c:v", "libx264", "-preset", "veryfast", "-g", "50", "-bf", "2", "-c:a", "aac", "-shortest"]),
@@ -202,7 +311,7 @@ pub fn edit_list_mp4(dir: &Path) -> PathBuf {
         ]
         .concat(),
     );
-    run_ffmpeg(&[s(&["-ss", "3.5", "-i"]), vec![src.display().to_string()], s(&["-c", "copy"]), vec![cut.display().to_string()]].concat());
+    run_fixture(&[s(&["-ss", "3.5", "-i"]), vec![src.display().to_string()], s(&["-c", "copy"]), vec![cut.display().to_string()]].concat());
     cut
 }
 
@@ -223,7 +332,7 @@ pub fn av_source_secs(dir: &Path, name: &str, audio: &[&str], sample_rate: u32, 
     } else {
         format!("aevalsrc=exprs=sin(2*PI*(200+40*mod(t\\,10))*mod(t\\,10))|0.5*sin(2*PI*(300+20*mod(t\\,10))*mod(t\\,10)):s={sample_rate}:d={secs}")
     };
-    run_ffmpeg(
+    run_fixture(
         &[
             vec!["-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=size=160x90:rate=25:duration={secs}"), "-f".into(), "lavfi".into(), "-i".into()],
             vec![chirp],
@@ -239,7 +348,7 @@ pub fn av_source_secs(dir: &Path, name: &str, audio: &[&str], sample_rate: u32, 
 /// One audio stream of a file, decoded to 48 kHz stereo, first channel.
 pub fn decode_first_channel(file: &Path, stream: usize) -> Vec<i16> {
     let raw = file.with_extension("s16");
-    run_ffmpeg(&[
+    run_fixture(&[
         "-i".into(),
         file.display().to_string(),
         "-map".into(),
@@ -278,7 +387,7 @@ pub fn best_offset(whole: &[i16], part: &[i16], start: usize, skip: usize, len: 
 /// first two bytes carry its length in 16-bit words (low 12 bits).
 pub fn truehd_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
     let raw = dir.join("tone.thd");
-    run_ffmpeg(&[
+    run_fixture(&[
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
@@ -311,7 +420,7 @@ pub fn truehd_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
 /// size (constant bit rate).
 pub fn ac3_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
     let raw = dir.join("tone.ac3");
-    run_ffmpeg(&[
+    run_fixture(&[
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
