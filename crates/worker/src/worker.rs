@@ -5,7 +5,8 @@
 //! What goes where on the link:
 //! - check-in (`POST /v1/checkin`): at every connect and whenever a fact in
 //!   it changes (after a recheck). Static facts: versions, platform,
-//!   distribution, runtime, system, ffmpeg, hardware probes, settings.
+//!   distribution, runtime, system, ffmpeg and what it lists (codecs,
+//!   formats, filters, build), hardware probes and devices, settings.
 //! - heartbeat (`POST /v1/heartbeat`, every `Intervals::heartbeat`): the
 //!   [`Status`] only (uptime, free memory, scratch space, spill bytes, ages
 //!   of the last write test and probes, job state, health). Gathering it
@@ -380,7 +381,7 @@ impl Worker {
             distribution: self.cfg.distribution,
             runtime: f.runtime,
             system: f.system.clone(),
-            ffmpeg: f.probed.ffmpeg.clone().unwrap_or(Ffmpeg { found: false, version: None, release: None, source: self.cfg.ffmpeg_source, encoders: vec![] }),
+            ffmpeg: f.probed.ffmpeg.clone().unwrap_or_else(|| Ffmpeg::missing(self.cfg.ffmpeg_source)),
             hardware: f.probed.hardware.clone(),
             hardware_only: self.cfg.hardware_only,
             cache_ram_cap_bytes: self.cfg.cache_units as u64 * UNIT,

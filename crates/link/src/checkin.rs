@@ -26,13 +26,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::capabilities::{CodecEntry, FfmpegBuild, FfmpegCapabilities, LibVersion, LibraryVersion, Licence, Listing, MediaKind, VideoEncoderDetail};
 use crate::error::{ErrorKind, LinkError};
 use crate::handshake::ClockReading;
 use crate::messages::HwFamily;
 use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
 
-/// Largest encoded check-in and heartbeat.
-pub const MAX_CHECKIN: usize = 128 * 1024;
+/// Largest encoded check-in and heartbeat. A check-in carries the whole of
+/// what the worker's ffmpeg lists ([`FfmpegCapabilities`]): a full
+/// distribution build comes to a few hundred KiB, far under this.
+pub const MAX_CHECKIN: usize = 16 << 20;
 pub const MAX_HEARTBEAT: usize = 64 * 1024;
 /// Most parked jobs a status lists; a worker parks no more than this.
 pub const MAX_PARKED_JOBS: usize = 64;
@@ -143,6 +146,48 @@ pub struct Ffmpeg {
     /// Software encoders the worker would use that this ffmpeg has.
     #[serde(default)]
     pub encoders: Vec<String>,
+    /// Everything this ffmpeg lists: codecs, formats, filters, build.
+    #[serde(default)]
+    pub capabilities: FfmpegCapabilities,
+}
+
+impl Ffmpeg {
+    /// No ffmpeg, or one that did not run.
+    pub fn missing(source: FfmpegSource) -> Self {
+        Self { found: false, version: None, release: None, source, encoders: vec![], capabilities: FfmpegCapabilities::default() }
+    }
+}
+
+/// A GPU's maker, from its PCI vendor id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Intel,
+    Amd,
+    Nvidia,
+    Apple,
+    Qualcomm,
+    Arm,
+    /// A virtual GPU (virtio).
+    Virtio,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl GpuVendor {
+    pub fn from_pci(id: u16) -> Self {
+        match id {
+            0x8086 => Self::Intel,
+            0x1002 | 0x1022 => Self::Amd,
+            0x10de => Self::Nvidia,
+            0x106b => Self::Apple,
+            0x5143 => Self::Qualcomm,
+            0x13b5 => Self::Arm,
+            0x1af4 => Self::Virtio,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// A GPU device the worker found, by the id it gave it (`gpu0`).
@@ -153,6 +198,28 @@ pub struct GpuDevice {
     /// Families whose probes ran on this device.
     #[serde(default)]
     pub families: Vec<HwFamily>,
+    /// Read from the device's PCI identity, when the system shows it.
+    #[serde(default)]
+    pub vendor: GpuVendor,
+    #[serde(default)]
+    pub vendor_id: Option<u16>,
+    #[serde(default)]
+    pub device_id: Option<u16>,
+    /// The kernel driver bound to it (`i915`, `xe`, `amdgpu`, `nvidia`).
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Hardware encoders whose encode probe passed on this device.
+    #[serde(default)]
+    pub encoders: Vec<String>,
+    /// Codecs whose hardware decode probe passed on this device.
+    #[serde(default)]
+    pub decoders: Vec<String>,
+}
+
+impl GpuDevice {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into(), families: vec![], vendor: GpuVendor::Unknown, vendor_id: None, device_id: None, driver: None, encoders: vec![], decoders: vec![] }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,8 +275,13 @@ impl HwProbe {
 pub struct Hardware {
     #[serde(default)]
     pub devices: Vec<GpuDevice>,
+    /// Every probe, passed or not. Families that need no render node
+    /// (NVENC, VideoToolbox, Vulkan) probe with no device.
     #[serde(default)]
     pub probes: Vec<HwProbe>,
+    /// `-hwaccels`: the hardware decode methods ffmpeg was built with.
+    #[serde(default)]
+    pub hwaccels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,6 +714,13 @@ impl CheckIn {
             scrub_text(t, MAX_TEXT);
         }
         scrub_text(&mut self.ffmpeg.version, MAX_TEXT);
+        self.ffmpeg.capabilities.scrub();
+        for d in &mut self.hardware.devices {
+            if let Some(dr) = &mut d.driver {
+                crate::text::scrub(dr);
+            }
+        }
+        self.hardware.hwaccels.iter_mut().for_each(crate::text::scrub);
     }
 
     pub fn validate(&self) -> Result<(), LinkError> {
@@ -818,9 +897,20 @@ pub(crate) mod tests {
                 release: Some(FfmpegRelease { major: 8, minor: 1 }),
                 source: FfmpegSource::Bundled,
                 encoders: vec!["libsvtav1".into(), "libopus".into()],
+                capabilities: FfmpegCapabilities::default(),
             },
             hardware: Hardware {
-                devices: vec![GpuDevice { id: "gpu0".into(), families: vec![HwFamily::Vaapi] }],
+                hwaccels: vec!["vaapi".into()],
+                devices: vec![GpuDevice {
+                    families: vec![HwFamily::Vaapi],
+                    vendor: GpuVendor::Intel,
+                    vendor_id: Some(0x8086),
+                    device_id: Some(0x56a0),
+                    driver: Some("i915".into()),
+                    encoders: vec!["hevc_vaapi".into()],
+                    decoders: vec![],
+                    ..GpuDevice::new("gpu0")
+                }],
                 probes: vec![
                     HwProbe { kind: ProbeKind::Encode, name: "hevc_vaapi".into(), family: HwFamily::Vaapi, device: Some("gpu0".into()), failure: None },
                     HwProbe {
@@ -853,6 +943,110 @@ pub(crate) mod tests {
                 parked_total: 0,
             },
         }
+    }
+
+    /// What a full distribution ffmpeg lists, rounded up: counts and text
+    /// lengths above those of a stock 8.x build with every library enabled.
+    fn full_capabilities() -> FfmpegCapabilities {
+        let codec = |i: usize, kind| CodecEntry {
+            name: format!("codec_name_{i:04}_vaapi"),
+            kind,
+            frame_threads: true,
+            slice_threads: i % 2 == 0,
+            experimental: i % 7 == 0,
+            hardware: i % 5 == 0,
+            family: (i % 5 == 0).then_some(HwFamily::Vaapi),
+            codec: Some(format!("codec{i}")),
+            description: format!("A long codec description for people, number {i}, as ffmpeg prints it (codec codec{i})"),
+        };
+        let names = |n: usize, what: &str| (0..n).map(|i| format!("{what}_{i:04}_name")).collect::<Vec<_>>();
+        let detail = |e: scryer_transcode_command::VideoEncoder| VideoEncoderDetail {
+            name: format!("{e:?}").to_lowercase(),
+            encoder: e,
+            hardware: e.family().is_some(),
+            hardware_devices: vec!["vaapi".into(), "cuda".into()],
+            pixel_formats: names(40, "yuv420p10le"),
+            bit_depths: vec![8, 10, 12],
+            profiles: names(8, "main10"),
+        };
+        FfmpegCapabilities {
+            decoders: (0..800).map(|i| codec(i, MediaKind::Video)).collect(),
+            encoders: (0..400).map(|i| codec(i, MediaKind::Audio)).collect(),
+            video_encoders: scryer_transcode_command::VideoEncoder::ALL.into_iter().map(detail).collect(),
+            demuxers: names(600, "demuxer"),
+            muxers: names(300, "muxer"),
+            filters: names(800, "filter"),
+            bitstream_filters: names(100, "bsf"),
+            input_protocols: names(80, "in"),
+            output_protocols: names(80, "out"),
+            build: FfmpegBuild {
+                configuration: names(300, "--enable-feature"),
+                libraries: (0..8)
+                    .map(|i| LibraryVersion { name: format!("libav{i}"), built: Some(LibVersion { major: 62, minor: 28, micro: 101 }), linked: None })
+                    .collect(),
+                licence: Licence::Gpl3OrLater,
+                compiler: Some("gcc 14.2.0 (Debian 14.2.0-19)".into()),
+            },
+            unavailable: vec![Listing::EncoderHelp],
+        }
+    }
+
+    /// A full listing fits the check-in bound many times over, and the
+    /// heartbeat carries none of it.
+    #[test]
+    fn a_full_ffmpeg_listing_fits_the_check_in_many_times_over() {
+        let mut c = sample();
+        c.ffmpeg.capabilities = full_capabilities();
+        let b = c.encode().unwrap();
+        assert!(b.len() * 16 < MAX_CHECKIN, "{} bytes", b.len());
+        assert_eq!(CheckIn::decode(&b).unwrap(), c);
+        let h = Heartbeat { seq: 1, status: c.status.clone() };
+        assert!(h.encode().unwrap().len() < 1024);
+    }
+
+    /// Capabilities from an older worker (none) or a newer one (values
+    /// this build does not know) decode.
+    #[test]
+    fn capabilities_decode_across_versions() {
+        let mut old = serde_json::to_value(sample()).unwrap();
+        old["ffmpeg"].as_object_mut().unwrap().remove("capabilities");
+        old["hardware"].as_object_mut().unwrap().remove("hwaccels");
+        old["hardware"]["devices"] = serde_json::json!([{"id": "gpu0", "families": ["vaapi"]}]);
+        let c = CheckIn::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(c.ffmpeg.capabilities, FfmpegCapabilities::default());
+        assert_eq!(c.hardware.devices[0], GpuDevice { families: vec![HwFamily::Vaapi], ..GpuDevice::new("gpu0") });
+        let mut new = sample();
+        new.ffmpeg.capabilities = full_capabilities();
+        let mut v = serde_json::to_value(new).unwrap();
+        let caps = &mut v["ffmpeg"]["capabilities"];
+        caps["decoders"][0]["kind"] = "hologram".into();
+        caps["decoders"][0]["family"] = "npu".into();
+        caps["decoders"][1] = serde_json::json!({"name": "minimal"});
+        caps["video_encoders"][0]["encoder"] = "vvc_npu".into();
+        caps["video_encoders"][1] = serde_json::json!({});
+        caps["build"]["licence"] = "gpl4".into();
+        caps["unavailable"] = serde_json::json!(["teleport"]);
+        caps["field_from_the_future"] = 1.into();
+        v["hardware"]["devices"][0]["vendor"] = "newco".into();
+        let c = CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let caps = &c.ffmpeg.capabilities;
+        assert_eq!((caps.decoders[0].kind, caps.decoders[0].family), (MediaKind::Unknown, Some(HwFamily::Unknown)));
+        assert_eq!(caps.decoders[1], CodecEntry { name: "minimal".into(), ..Default::default() });
+        assert_eq!(caps.video_encoders[0].encoder, scryer_transcode_command::VideoEncoder::Unknown);
+        assert_eq!(caps.video_encoders[1].encoder, scryer_transcode_command::VideoEncoder::Unknown);
+        assert_eq!(caps.build.licence, Licence::Unknown);
+        assert_eq!(caps.unavailable, [Listing::Unknown]);
+        assert_eq!(c.hardware.devices[0].vendor, GpuVendor::Unknown);
+    }
+
+    #[test]
+    fn listed_text_is_scrubbed_before_sending() {
+        let mut c = sample();
+        c.ffmpeg.capabilities.decoders.push(CodecEntry { name: "x".into(), description: "bad\u{202E}text".into(), ..Default::default() });
+        c.scrub();
+        assert!(crate::text::is_clean(&c.ffmpeg.capabilities.decoders[0].description));
+        assert_eq!(GpuVendor::from_pci(0x10de), GpuVendor::Nvidia);
+        assert_eq!(GpuVendor::from_pci(0x1234), GpuVendor::Unknown);
     }
 
     #[test]

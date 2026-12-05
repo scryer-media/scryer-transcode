@@ -159,6 +159,7 @@ async fn a_composed_pass_runs_end_to_end() {
 
     let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
     assert!(checkin.ffmpeg.found, "the check-in reports the ffmpeg it found");
+    assert!(!checkin.ffmpeg.capabilities.encoders.is_empty() && !checkin.ffmpeg.capabilities.decoders.is_empty(), "and what it lists");
     eprintln!("check-in: {checkin:#?}");
     let (job, att) = job_push("src-1", &data);
     core.push(&job, &att).await.unwrap();

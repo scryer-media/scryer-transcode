@@ -16,6 +16,7 @@
 pub mod accept;
 pub mod api;
 pub mod body;
+pub mod capabilities;
 pub mod checkin;
 pub mod crypto;
 pub mod enrol;

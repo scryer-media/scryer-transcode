@@ -7,7 +7,9 @@
 //! count. A failure is typed from what the worker saw of the process (spawn,
 //! exit status, time limit, output size), never from ffmpeg's log text.
 //!
-//! Probes run at start, on the slow recheck interval and on
+//! What the build lists is reported too (`listing`), read from all its
+//! listings in parallel. Probes and listings run at start, on the slow
+//! recheck interval and on
 //! `Push::Recheck`; never per heartbeat.
 
 use std::collections::HashMap;
@@ -15,10 +17,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, Hwaccel, Os};
+use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, Hwaccel, Os, VideoEncoder};
 use scryer_transcode_link::checkin::{
-    Ffmpeg, FfmpegRelease, FfmpegSource, GpuDevice, Hardware, HwProbe, MAX_DEVICES, MAX_ENCODERS, MAX_PROBES, MAX_TEXT, ProbeFailure, ProbeKind,
+    Ffmpeg, FfmpegBuild, FfmpegCapabilities, FfmpegRelease, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, Listing, MAX_DEVICES, MAX_ENCODERS,
+    MAX_PROBES, MAX_TEXT, MediaKind, ProbeFailure, ProbeKind, VideoEncoderDetail,
 };
+
+use crate::listing;
 use scryer_transcode_link::messages::HwFamily;
 
 /// Output codecs the core may ask for. H.264 is never an output.
@@ -30,7 +35,9 @@ pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1"];
 pub const SOFTWARE_AUDIO: &[&str] = &["libopus"];
 /// Bound on one probe run.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bound on `-version`, `-encoders` and `-hwaccels`.
+/// Bound on each listing (`-version`, `-encoders`, `-decoders`,
+/// `-hwaccels`, `-demuxers`, `-muxers`, `-filters`, `-bsfs`, `-protocols`,
+/// `-buildconf`, `-h encoder=<name>`).
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest output read from a listing.
 const MAX_LISTING: usize = 1 << 20;
@@ -111,22 +118,6 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// Names from `-encoders`: lines like ` V....D libsvtav1  ...`, with their
-/// media type letter.
-pub fn codec_list(text: &str) -> Vec<(char, String)> {
-    text.lines()
-        .skip_while(|l| !l.trim_start().starts_with("------"))
-        .skip(1)
-        .filter_map(|l| {
-            let mut parts = l.split_whitespace();
-            let flags = parts.next()?;
-            let name = parts.next()?;
-            let kind = flags.chars().next()?;
-            (name.len() <= 64).then(|| (kind, name.to_string()))
-        })
-        .collect()
-}
-
 /// `-hwaccels` output.
 pub fn hwaccel_list(text: &str) -> Vec<String> {
     text.lines().skip_while(|l| !l.starts_with("Hardware acceleration methods")).skip(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
@@ -142,6 +133,119 @@ pub struct Probed {
     /// Video encoders (software listed, hardware proven) the worker can run.
     pub software_video: usize,
     pub hardware_video: usize,
+}
+
+/// A listing's standard output; `None` when ffmpeg did not start, exited
+/// non-zero or ran past [`LIST_TIMEOUT`].
+async fn listing(ffmpeg: &Path, args: &[&str]) -> Option<String> {
+    let mut a = strings(&["-hide_banner"]);
+    a.extend(strings(args));
+    match run(ffmpeg, &a, LIST_TIMEOUT).await {
+        Ok(r) if r.success => Some(String::from_utf8_lossy(&r.stdout).into_owned()),
+        _ => None,
+    }
+}
+
+/// `-h encoder=<name>` for each video encoder a pass may name that ffmpeg
+/// lists, all at once; in [`VideoEncoder::ALL`]'s order. The flag is set
+/// when one of them could not be read.
+async fn encoder_details(ffmpeg: &Path, dialect: Option<&Dialect>, listed: &[String]) -> (Vec<VideoEncoderDetail>, bool) {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, e) in VideoEncoder::ALL.into_iter().enumerate() {
+        let Some(name) = dialect.and_then(|d| d.encoder_name(e)) else { continue };
+        if !listed.iter().any(|n| n == name) {
+            continue;
+        }
+        let ffmpeg = ffmpeg.to_path_buf();
+        set.spawn(async move {
+            let text = listing(&ffmpeg, &["-h", &format!("encoder={name}")]).await;
+            (i, text.map(|t| listing::encoder_help(&t, name, e)))
+        });
+    }
+    let (mut out, mut failed) = (Vec::new(), false);
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok((i, Some(Some(d)))) => out.push((i, d)),
+            Ok((_, Some(None))) => {}
+            _ => failed = true,
+        }
+    }
+    out.sort_by_key(|(i, _)| *i);
+    (out.into_iter().map(|(_, d)| d).collect(), failed)
+}
+
+/// What the build lists, read from all its listings at once, then the
+/// detail of each video encoder a pass may name, at once. The `-hwaccels`
+/// list goes into the hardware facts and is returned apart.
+async fn capabilities(ffmpeg: &Path, version_text: &str, dialect: Option<&Dialect>) -> (FfmpegCapabilities, Vec<String>) {
+    let (encoders, decoders, hwaccels, demuxers, muxers, filters, bsfs, protocols, buildconf) = tokio::join!(
+        listing(ffmpeg, &["-encoders"]),
+        listing(ffmpeg, &["-decoders"]),
+        listing(ffmpeg, &["-hwaccels"]),
+        listing(ffmpeg, &["-demuxers"]),
+        listing(ffmpeg, &["-muxers"]),
+        listing(ffmpeg, &["-filters"]),
+        listing(ffmpeg, &["-bsfs"]),
+        listing(ffmpeg, &["-protocols"]),
+        listing(ffmpeg, &["-buildconf"]),
+    );
+    let mut unavailable = Vec::new();
+    let mut read = |text: Option<String>, what: Listing| {
+        if text.is_none() {
+            unavailable.push(what);
+        }
+        text.unwrap_or_default()
+    };
+    let encoders = listing::codec_entries(&read(encoders, Listing::Encoders));
+    let decoders = listing::codec_entries(&read(decoders, Listing::Decoders));
+    let hwaccels = hwaccel_list(&read(hwaccels, Listing::Hwaccels));
+    let demuxers = listing::format_names(&read(demuxers, Listing::Demuxers), 'D');
+    let muxers = listing::format_names(&read(muxers, Listing::Muxers), 'E');
+    let filters = listing::filter_names(&read(filters, Listing::Filters));
+    let bitstream_filters = listing::bsf_names(&read(bsfs, Listing::BitstreamFilters));
+    let (input_protocols, output_protocols) = listing::protocol_names(&read(protocols, Listing::Protocols));
+    let buildconf = buildconf.map(|t| listing::configure_flags(&t));
+    if buildconf.is_none() {
+        unavailable.push(Listing::BuildConf);
+    }
+    let names: Vec<String> = encoders.iter().map(|e| e.name.clone()).collect();
+    let (video_encoders, help_failed) = encoder_details(ffmpeg, dialect, &names).await;
+    if help_failed {
+        unavailable.push(Listing::EncoderHelp);
+    }
+    let (libraries, compiler) = listing::version_info(version_text);
+    let build = FfmpegBuild {
+        licence: buildconf.as_deref().map_or(Default::default(), listing::licence),
+        configuration: buildconf.unwrap_or_default(),
+        libraries,
+        compiler,
+    };
+    let caps = FfmpegCapabilities {
+        decoders,
+        encoders,
+        video_encoders,
+        demuxers,
+        muxers,
+        filters,
+        bitstream_filters,
+        input_protocols,
+        output_protocols,
+        build,
+        unavailable,
+    };
+    (caps, hwaccels)
+}
+
+/// The PCI identity and kernel driver of a render node, from sysfs. Fields
+/// the system does not show stay empty.
+fn identify(dev: &mut GpuDevice, node: &str) {
+    let Some(name) = Path::new(node).file_name() else { return };
+    let sys = Path::new("/sys/class/drm").join(name).join("device");
+    let hex = |f: &str| std::fs::read_to_string(sys.join(f)).ok().and_then(|s| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
+    dev.vendor_id = hex("vendor");
+    dev.device_id = hex("device");
+    dev.vendor = dev.vendor_id.map_or(GpuVendor::Unknown, GpuVendor::from_pci);
+    dev.driver = std::fs::read_link(sys.join("driver")).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
 }
 
 /// Render nodes for VAAPI and QSV: `/dev/dri/renderD*`, sorted, given ids
@@ -282,39 +386,46 @@ async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String]
 pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probed {
     let mut p = Probed::default();
     let Ok(v) = run(ffmpeg, &strings(&["-hide_banner", "-version"]), LIST_TIMEOUT).await else {
-        p.ffmpeg = Some(Ffmpeg { found: false, version: None, release: None, source, encoders: vec![] });
+        p.ffmpeg = Some(Ffmpeg::missing(source));
         return p;
     };
-    let mut version = String::from_utf8_lossy(&v.stdout).lines().next().unwrap_or_default().to_string();
+    let version_text = String::from_utf8_lossy(&v.stdout).into_owned();
+    let mut version = version_text.lines().next().unwrap_or_default().to_string();
     version.truncate(MAX_TEXT);
-    let listed = match run(ffmpeg, &strings(&["-hide_banner", "-encoders"]), LIST_TIMEOUT).await {
-        Ok(r) if r.success => codec_list(&String::from_utf8_lossy(&r.stdout)),
-        _ => vec![],
-    };
+    let release = FfmpegRelease::from_version_line(&version);
+    // Passes and probes are spelled for the release; one older than the
+    // floor is spelled as the floor.
+    let dialect = Dialect::for_build(Some(release.filter(|r| r.meets_floor()).unwrap_or(FFMPEG_FLOOR)), Os::this_build()).ok();
+    let (caps, hwaccels) = capabilities(ffmpeg, &version_text, dialect.as_ref()).await;
+    let listed: Vec<(MediaKind, String)> = caps.encoders.iter().map(|e| (e.kind, e.name.clone())).collect();
     let names: Vec<String> = listed.iter().map(|(_, n)| n.clone()).collect();
     let mut encoders: Vec<String> = SOFTWARE_VIDEO.iter().chain(SOFTWARE_AUDIO).filter(|e| names.iter().any(|n| n == *e)).map(|e| e.to_string()).collect();
     encoders.truncate(MAX_ENCODERS);
     p.software_video = SOFTWARE_VIDEO.iter().filter(|e| encoders.iter().any(|n| n == *e)).count();
-    let release = FfmpegRelease::from_version_line(&version);
-    p.ffmpeg = Some(Ffmpeg { found: v.success, version: (!version.is_empty()).then_some(version), release, source, encoders: encoders.clone() });
+    p.ffmpeg =
+        Some(Ffmpeg { found: v.success, version: (!version.is_empty()).then_some(version), release, source, encoders: encoders.clone(), capabilities: caps });
     if !v.success {
         return p;
     }
-    let hwaccels = match run(ffmpeg, &strings(&["-hide_banner", "-hwaccels"]), LIST_TIMEOUT).await {
-        Ok(r) if r.success => hwaccel_list(&String::from_utf8_lossy(&r.stdout)),
-        _ => vec![],
-    };
+    p.hardware.hwaccels = hwaccels.clone();
     if crate::fsx::private_dir(dir).is_err() {
         return p;
     }
     let nodes = render_nodes();
-    let mut devices: Vec<GpuDevice> = nodes.iter().map(|(id, _)| GpuDevice { id: id.clone(), families: vec![] }).collect();
+    let mut devices: Vec<GpuDevice> = nodes
+        .iter()
+        .map(|(id, path)| {
+            let mut d = GpuDevice::new(id.clone());
+            identify(&mut d, path);
+            d
+        })
+        .collect();
     let mut probes = Vec::new();
     // Encode probes: every hardware encoder of a codec the core asks for,
     // on every render node when the family needs one.
     for (kind, enc) in &listed {
         let Some(family) = HwFamily::of_encoder(enc) else { continue };
-        if *kind != 'V' || !OUTPUT_CODECS.contains(&enc.split('_').next().unwrap_or("")) {
+        if *kind != MediaKind::Video || !OUTPUT_CODECS.contains(&enc.split('_').next().unwrap_or("")) {
             continue;
         }
         if needs_node(family) && !nodes.is_empty() {
@@ -334,9 +445,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
         })
         .collect();
     // Decode probes: every hardware decode path of a family the worker
-    // knows, spelled as passes will spell it. A release older than the
-    // floor is probed with the floor's spelling.
-    let dialect = Dialect::for_build(Some(release.filter(|r| r.meets_floor()).unwrap_or(FFMPEG_FLOOR)), Os::this_build()).ok();
+    // knows, spelled as passes will spell it.
     for accel in &hwaccels {
         let family = match accel.as_str() {
             "vaapi" => HwFamily::Vaapi,
@@ -359,15 +468,18 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     }
     probes.truncate(MAX_PROBES);
     for pr in probes.iter().filter(|p| p.passed()) {
-        if let Some(d) = pr.device.as_ref().and_then(|id| devices.iter_mut().find(|d| &d.id == id))
-            && !d.families.contains(&pr.family)
-        {
+        let Some(d) = pr.device.as_ref().and_then(|id| devices.iter_mut().find(|d| &d.id == id)) else { continue };
+        if !d.families.contains(&pr.family) {
             d.families.push(pr.family);
+        }
+        let list = if pr.kind == ProbeKind::Encode { &mut d.encoders } else { &mut d.decoders };
+        if !list.contains(&pr.name) {
+            list.push(pr.name.clone());
         }
     }
     p.hardware_video = probes.iter().filter(|p| p.kind == ProbeKind::Encode && p.passed()).count();
     p.proven = nodes.into_iter().filter(|(id, _)| devices.iter().any(|d| &d.id == id && !d.families.is_empty())).collect();
-    p.hardware = Hardware { devices, probes };
+    p.hardware = Hardware { devices, probes, hwaccels };
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let _ = std::fs::remove_file(e.path());
@@ -383,10 +495,7 @@ mod tests {
 
     #[test]
     fn listings_parse() {
-        let enc = " V..... = Video\n ------\n V....D libx265   HEVC\n A....D libopus  Opus\n V....D hevc_vaapi  HEVC\n";
-        assert_eq!(codec_list(enc), vec![('V', "libx265".into()), ('A', "libopus".into()), ('V', "hevc_vaapi".into())]);
         assert_eq!(hwaccel_list("Hardware acceleration methods:\nvaapi\ncuda\n\n"), vec!["vaapi", "cuda"]);
-        assert!(codec_list("no table").is_empty());
     }
 
     #[tokio::test]
@@ -395,7 +504,106 @@ mod tests {
         let p = probe_all(&d.join("no-such-ffmpeg"), FfmpegSource::Operator, &d.join("p")).await;
         let f = p.ffmpeg.unwrap();
         assert!(!f.found && f.version.is_none() && f.encoders.is_empty());
+        assert_eq!(f.capabilities, FfmpegCapabilities::default());
         assert!(p.hardware.probes.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A stand-in ffmpeg that answers each listing from a fixture, fails
+    /// `-demuxers` and libx265's help, and fails every encode.
+    #[cfg(unix)]
+    const FAKE_FFMPEG: &str = r#"#!/bin/sh
+case "$*" in
+"-hide_banner -version") cat <<'EOF'
+ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers
+built with gcc 14.2.0 (Debian 14.2.0-19)
+configuration: --prefix=/usr --enable-gpl
+libavutil      60. 26.101 / 60. 26.101
+libavcodec     62. 28.101 / 62. 28.101
+EOF
+;;
+"-hide_banner -encoders") cat <<'EOF'
+Encoders:
+ V..... = Video
+ A..... = Audio
+ S..... = Subtitle
+ .F.... = Frame-level multithreading
+ ..S... = Slice-level multithreading
+ ...X.. = Codec is experimental
+ ....B. = Supports draw_horiz_band
+ .....D = Supports direct rendering method 1
+ ------
+ V....D libsvtav1            SVT-AV1(Scalable Video Technology for AV1) encoder (codec av1)
+ V....D libx265              libx265 H.265 / HEVC (codec hevc)
+ A....D libopus              libopus Opus (codec opus)
+EOF
+;;
+"-hide_banner -decoders") cat <<'EOF'
+Decoders:
+ V..... = Video
+ ------
+ VFS..D hevc                 HEVC (High Efficiency Video Coding)
+EOF
+;;
+"-hide_banner -hwaccels") printf 'Hardware acceleration methods:\n\n' ;;
+"-hide_banner -muxers") cat <<'EOF'
+Formats:
+ D.. = Demuxing supported
+ .E. = Muxing supported
+ ..d = Is a device
+ ---
+  E  matroska        Matroska
+EOF
+;;
+"-hide_banner -filters") printf 'Filters:\n  ------\n .. scale            V->V       Scale the input video size.\n' ;;
+"-hide_banner -bsfs") printf 'Bitstream filters:\nhevc_mp4toannexb\n' ;;
+"-hide_banner -protocols") printf 'Supported file protocols:\nInput:\n  file\nOutput:\n  file\n' ;;
+"-hide_banner -buildconf") printf '\n  configuration:\n    --prefix=/usr\n    --enable-gpl\n    --enable-libsvtav1\n' ;;
+"-hide_banner -h encoder=libsvtav1") cat <<'EOF'
+Encoder libsvtav1 [SVT-AV1(Scalable Video Technology for AV1) encoder]:
+    General capabilities: delay threads
+    Threading capabilities: other
+    Supported pixel formats: yuv420p yuv420p10le
+libsvtav1 AVOptions:
+  -preset            <int>        E..V....... Encoding preset (from -2 to 13) (default -2)
+EOF
+;;
+*) exit 1 ;;
+esac
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_listing_is_read_and_a_failed_one_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("probe-listings");
+        let ffmpeg = d.join("ffmpeg");
+        std::fs::write(&ffmpeg, FAKE_FFMPEG).unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        let f = p.ffmpeg.clone().unwrap();
+        assert!(f.found);
+        assert_eq!(f.encoders, ["libsvtav1", "libx265", "libopus"]);
+        let c = &f.capabilities;
+        assert_eq!(c.encoders.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["libsvtav1", "libx265", "libopus"]);
+        assert_eq!(c.encoders[0].codec.as_deref(), Some("av1"));
+        assert_eq!(c.decoders.len(), 1);
+        assert_eq!(c.video_encoders.len(), 1, "libx265's help failed: {:?}", c.video_encoders);
+        assert_eq!((c.video_encoders[0].encoder, c.video_encoders[0].bit_depths.as_slice()), (VideoEncoder::SvtAv1, &[8u8, 10][..]));
+        assert!(c.demuxers.is_empty());
+        assert_eq!(c.muxers, ["matroska"]);
+        assert_eq!(c.filters, ["scale"]);
+        assert_eq!(c.bitstream_filters, ["hevc_mp4toannexb"]);
+        assert_eq!((c.input_protocols.as_slice(), c.output_protocols.as_slice()), (&["file".to_string()][..], &["file".to_string()][..]));
+        assert_eq!(c.build.configuration, ["--enable-gpl", "--enable-libsvtav1"], "the prefix is left out");
+        assert_eq!(c.build.licence, scryer_transcode_link::checkin::Licence::Gpl2OrLater);
+        assert_eq!(c.build.libraries.len(), 2);
+        assert_eq!(c.build.compiler.as_deref(), Some("gcc 14.2.0 (Debian 14.2.0-19)"));
+        assert_eq!(c.unavailable, [Listing::Demuxers, Listing::EncoderHelp]);
+        assert!(p.hardware.hwaccels.is_empty());
+        // The same ffmpeg reads the same: a recheck sees no change.
+        let again = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        assert_eq!(again.ffmpeg, p.ffmpeg);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
