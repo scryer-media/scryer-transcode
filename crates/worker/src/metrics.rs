@@ -1,0 +1,332 @@
+//! The worker's metrics: counters, gauges and histograms kept in memory and
+//! sent to the core as a [`MetricsSnapshot`] on an interval (see
+//! [`crate::client::Link::send_metrics`]). Adding a metric is a call here or
+//! at the place it counts; the core needs no change.
+//!
+//! Counters are cumulative since the process started ([`Registry::boot_id`]).
+//! Label values are a few fixed words each (never job ids, paths or titles).
+//! Nothing here touches the disk.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use scryer_transcode_link::crypto::{hex, random};
+use scryer_transcode_link::metrics::{Bucket, MetricKind, MetricsSnapshot, Sample};
+
+/// Seconds buckets for round trips and short waits.
+pub const SECONDS_BUCKETS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+
+type Labels = Vec<(&'static str, String)>;
+
+#[derive(Clone)]
+pub struct Counter(Arc<AtomicU64>);
+
+impl Counter {
+    pub fn inc(&self) {
+        self.add(1);
+    }
+
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+pub struct Gauge(Arc<AtomicI64>);
+
+impl Gauge {
+    pub fn set(&self, v: i64) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+
+    pub fn add(&self, d: i64) {
+        self.0.fetch_add(d, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> i64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+struct Hist {
+    bounds: &'static [f64],
+    /// One per bound, then `+Inf`; not cumulative.
+    counts: Vec<AtomicU64>,
+    sum: Mutex<f64>,
+}
+
+#[derive(Clone)]
+pub struct Histogram(Arc<Hist>);
+
+impl Histogram {
+    pub fn observe(&self, v: f64) {
+        let i = self.0.bounds.iter().position(|b| v <= *b).unwrap_or(self.0.bounds.len());
+        self.0.counts[i].fetch_add(1, Ordering::Relaxed);
+        *self.0.sum.lock().unwrap_or_else(|e| e.into_inner()) += v;
+    }
+}
+
+enum Value {
+    Counter(Counter),
+    Gauge(Gauge),
+    Histogram(Histogram),
+}
+
+struct Series {
+    help: &'static str,
+    value: Value,
+}
+
+pub struct Registry {
+    boot_id: String,
+    seq: AtomicU64,
+    started: Instant,
+    series: Mutex<BTreeMap<(&'static str, Labels), Series>>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process's registry.
+pub fn global() -> &'static Registry {
+    static R: OnceLock<Registry> = OnceLock::new();
+    R.get_or_init(Registry::new)
+}
+
+fn labels(l: &[(&'static str, &str)]) -> Labels {
+    let mut v: Labels = l.iter().map(|(k, v)| (*k, v.to_string())).collect();
+    v.sort();
+    v
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self { boot_id: hex(&random::<16>()), seq: AtomicU64::new(0), started: Instant::now(), series: Mutex::new(BTreeMap::new()) }
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    fn get_or_add(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        l: &[(&'static str, &str)],
+        make: impl FnOnce() -> Value,
+    ) -> (std::sync::MutexGuard<'_, BTreeMap<(&'static str, Labels), Series>>, (&'static str, Labels)) {
+        let key = (name, labels(l));
+        let mut s = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        s.entry(key.clone()).or_insert_with(|| Series { help, value: make() });
+        (s, key)
+    }
+
+    /// The counter `name` with labels `l`, made at its first use.
+    pub fn counter(&self, name: &'static str, help: &'static str, l: &[(&'static str, &str)]) -> Counter {
+        let (s, key) = self.get_or_add(name, help, l, || Value::Counter(Counter(Default::default())));
+        match &s[&key].value {
+            Value::Counter(c) => c.clone(),
+            _ => panic!("{name} is not a counter"),
+        }
+    }
+
+    pub fn gauge(&self, name: &'static str, help: &'static str, l: &[(&'static str, &str)]) -> Gauge {
+        let (s, key) = self.get_or_add(name, help, l, || Value::Gauge(Gauge(Default::default())));
+        match &s[&key].value {
+            Value::Gauge(g) => g.clone(),
+            _ => panic!("{name} is not a gauge"),
+        }
+    }
+
+    pub fn histogram(&self, name: &'static str, help: &'static str, bounds: &'static [f64], l: &[(&'static str, &str)]) -> Histogram {
+        let make =
+            || Value::Histogram(Histogram(Arc::new(Hist { bounds, counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(), sum: Mutex::new(0.0) })));
+        let (s, key) = self.get_or_add(name, help, l, make);
+        match &s[&key].value {
+            Value::Histogram(h) => h.clone(),
+            _ => panic!("{name} is not a histogram"),
+        }
+    }
+
+    /// Every series now, plus the process's own figures.
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        let mut samples = Vec::new();
+        let sample = |name: &str, kind, help: &str, labels: &Labels, value: f64| Sample {
+            name: name.to_string(),
+            kind,
+            help: help.to_string(),
+            labels: labels.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            value,
+            buckets: Vec::new(),
+            count: None,
+        };
+        for ((name, l), s) in self.series.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            samples.push(match &s.value {
+                Value::Counter(c) => sample(name, MetricKind::Counter, s.help, l, c.get() as f64),
+                Value::Gauge(g) => sample(name, MetricKind::Gauge, s.help, l, g.get() as f64),
+                Value::Histogram(h) => {
+                    let mut total = 0;
+                    let mut buckets = Vec::with_capacity(h.0.counts.len());
+                    for (i, c) in h.0.counts.iter().enumerate() {
+                        total += c.load(Ordering::Relaxed);
+                        buckets.push(Bucket { le: h.0.bounds.get(i).copied(), count: total });
+                    }
+                    let sum = *h.0.sum.lock().unwrap_or_else(|e| e.into_inner());
+                    Sample { buckets, count: Some(total), ..sample(name, MetricKind::Histogram, s.help, l, sum) }
+                }
+            });
+        }
+        let none = Labels::new();
+        samples.push(sample(
+            "scryer_worker_uptime_seconds",
+            MetricKind::Gauge,
+            "Seconds since the worker process started.",
+            &none,
+            self.started.elapsed().as_secs_f64(),
+        ));
+        for (name, help, v) in process_figures() {
+            samples.push(sample(name, MetricKind::Gauge, help, &none, v));
+        }
+        let taken_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        MetricsSnapshot { boot_id: self.boot_id.clone(), seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1, taken_ms, samples }
+    }
+}
+
+/// Resident memory and open descriptors, where reading them is cheap.
+#[cfg(target_os = "linux")]
+fn process_figures() -> Vec<(&'static str, &'static str, f64)> {
+    let mut out = Vec::new();
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(pages) = statm.split_whitespace().nth(1).and_then(|p| p.parse::<f64>().ok())
+    {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page > 0 {
+            out.push(("scryer_worker_resident_memory_bytes", "Resident memory of the worker process.", pages * page as f64));
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+        out.push(("scryer_worker_open_fds", "Open file descriptors of the worker process.", rd.count() as f64));
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_figures() -> Vec<(&'static str, &'static str, f64)> {
+    Vec::new()
+}
+
+/// The metrics the worker's own modules count, by name.
+pub mod m {
+    use super::*;
+
+    pub fn source_read_bytes() -> Counter {
+        global().counter("scryer_worker_source_read_bytes_total", "Source bytes read from the core.", &[])
+    }
+
+    /// `result`: `ok`, `retried` or `failed`.
+    pub fn source_reads(result: &'static str) -> Counter {
+        global().counter("scryer_worker_source_reads_total", "Source READs, by how they ended.", &[("result", result)])
+    }
+
+    /// `from`: `ram`, `scratch` or `miss`.
+    pub fn cache_lookups(from: &'static str) -> Counter {
+        global().counter("scryer_worker_cache_lookups_total", "Source cache lookups, by where the unit was.", &[("from", from)])
+    }
+
+    pub fn cache_spill_writes() -> Counter {
+        global().counter("scryer_worker_cache_spill_writes_total", "Source units written to scratch.", &[])
+    }
+
+    pub fn cache_evictions() -> Counter {
+        global().counter("scryer_worker_cache_evictions_total", "Source units dropped from the cache.", &[])
+    }
+
+    pub fn upload_bytes() -> Counter {
+        global().counter("scryer_worker_upload_bytes_total", "Output bytes uploaded.", &[])
+    }
+
+    pub fn upload_blocks() -> Counter {
+        global().counter("scryer_worker_upload_blocks_total", "Output blocks uploaded.", &[])
+    }
+
+    pub fn upload_failures() -> Counter {
+        global().counter("scryer_worker_upload_failures_total", "Output uploads that failed.", &[])
+    }
+
+    pub fn local_log_dropped() -> Counter {
+        global().counter("scryer_worker_local_log_dropped_total", "Local log lines dropped because the output was full.", &[])
+    }
+
+    pub fn loopback_refused() -> Counter {
+        global().counter("scryer_worker_loopback_refused_total", "Loopback connections closed because no pass's ffmpeg owned them.", &[])
+    }
+
+    pub fn source_short_answers() -> Counter {
+        global().counter("scryer_worker_source_short_answers_total", "Answers to ffmpeg cut short because the source could not be read.", &[])
+    }
+
+    pub fn panics() -> Counter {
+        global().counter("scryer_worker_panics_total", "Panics in a job's work.", &[])
+    }
+
+    /// `reason`: a park reason code.
+    pub fn strikes(reason: &'static str) -> Counter {
+        global().counter("scryer_worker_strikes_total", "Failures counted against a job, by reason.", &[("reason", reason)])
+    }
+
+    pub fn parked_jobs() -> Gauge {
+        global().gauge("scryer_worker_parked_jobs", "Jobs parked for the operator.", &[])
+    }
+
+    pub fn metrics_sent() -> Counter {
+        global().counter("scryer_worker_metrics_snapshots_sent_total", "Metrics snapshots the core acknowledged.", &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_only_go_up_and_snapshots_carry_every_series() {
+        let r = Registry::new();
+        let c = r.counter("t_events_total", "Events.", &[("kind", "a")]);
+        c.inc();
+        c.add(4);
+        assert_eq!(r.counter("t_events_total", "Events.", &[("kind", "a")]).get(), 5, "same series");
+        r.counter("t_events_total", "Events.", &[("kind", "b")]).inc();
+        r.gauge("t_level", "Level.", &[]).set(-3);
+        let h = r.histogram("t_wait_seconds", "Wait.", &[0.1, 1.0], &[]);
+        for v in [0.05, 0.5, 0.5, 9.0] {
+            h.observe(v);
+        }
+        let s1 = r.snapshot();
+        assert_eq!(s1.boot_id, r.boot_id());
+        let find = |s: &MetricsSnapshot, name: &str, label: Option<&str>| {
+            s.samples.iter().find(|x| x.name == name && label.is_none_or(|l| x.labels.get("kind").map(String::as_str) == Some(l))).cloned().unwrap()
+        };
+        assert_eq!(find(&s1, "t_events_total", Some("a")).value, 5.0);
+        assert_eq!(find(&s1, "t_events_total", Some("b")).value, 1.0);
+        assert_eq!(find(&s1, "t_level", None).value, -3.0);
+        let hs = find(&s1, "t_wait_seconds", None);
+        assert_eq!((hs.kind, hs.count, hs.value), (MetricKind::Histogram, Some(4), 10.05));
+        assert_eq!(hs.buckets, vec![Bucket { le: Some(0.1), count: 1 }, Bucket { le: Some(1.0), count: 3 }, Bucket { le: None, count: 4 }]);
+        assert!(s1.samples.iter().any(|x| x.name == "scryer_worker_uptime_seconds"));
+        c.inc();
+        let s2 = r.snapshot();
+        assert_eq!(s2.seq, s1.seq + 1);
+        assert!(find(&s2, "t_events_total", Some("a")).value > find(&s1, "t_events_total", Some("a")).value);
+        assert_ne!(Registry::new().boot_id(), r.boot_id(), "each start has its own boot id");
+        assert_eq!(MetricsSnapshot::decode(&s2.encode().unwrap()).unwrap(), s2);
+    }
+}

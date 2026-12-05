@@ -149,6 +149,44 @@ pub enum Route {
     Report { job: String, run: u32 },
 }
 
+/// Worker reports that are not about a job the worker holds now, so they
+/// need no lease: a parked job and a metrics snapshot. Both are `POST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportRoute {
+    /// A parked job ([`crate::park::ParkReport`]).
+    Park { job: String },
+    /// A metrics snapshot ([`crate::metrics::MetricsSnapshot`]).
+    Metrics,
+}
+
+impl ReportRoute {
+    pub fn path(&self) -> String {
+        match self {
+            Self::Park { job } => format!("/v1/park/{job}"),
+            Self::Metrics => "/v1/metrics".into(),
+        }
+    }
+
+    pub fn method(&self) -> &'static str {
+        "POST"
+    }
+
+    /// Parse a request line's method and path; anything else is refused,
+    /// as by [`Route::parse`].
+    pub fn parse(method: &str, path: &str) -> Result<Self, LinkError> {
+        let bad = || LinkError::new(ErrorKind::Protocol, "unknown or malformed request");
+        if path.len() > 512 || method != "POST" {
+            return Err(bad());
+        }
+        let parts: Vec<&str> = path.strip_prefix("/v1/").ok_or_else(bad)?.split('/').collect();
+        match parts.as_slice() {
+            ["park", j] if valid_id(j) => Ok(Self::Park { job: j.to_string() }),
+            ["metrics"] => Ok(Self::Metrics),
+            _ => Err(bad()),
+        }
+    }
+}
+
 impl Route {
     /// The path and query of this request.
     pub fn path(&self) -> String {
@@ -288,5 +326,16 @@ mod tests {
         assert_eq!(parse_keep_from_header(format!("{}", MAX_SOURCE_BYTES + 1).as_bytes()), None);
         assert_eq!(parse_reason_header(b"TRANSCODE_LEASE_GONE"), Some("TRANSCODE_LEASE_GONE"));
         assert_eq!(parse_reason_header(b"lower"), None);
+    }
+
+    #[test]
+    fn report_routes_round_trip_and_stay_apart_from_leased_routes() {
+        for r in [ReportRoute::Park { job: "job_1".into() }, ReportRoute::Metrics] {
+            assert_eq!(ReportRoute::parse(r.method(), &r.path()).unwrap(), r);
+            assert!(Route::parse(r.method(), &r.path()).is_err());
+        }
+        for (m, p) in [("GET", "/v1/metrics"), ("POST", "/v1/park/"), ("POST", "/v1/park/a/b"), ("POST", "/v1/metrics?x=1"), ("POST", "/v1/checkin")] {
+            assert!(ReportRoute::parse(m, p).is_err(), "{m} {p}");
+        }
     }
 }

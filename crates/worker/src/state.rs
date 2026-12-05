@@ -13,12 +13,17 @@
 //! older layout (`core.addr`, `enrol.mac`, `core.pub`) for builds that read
 //! it; a folder with `core.json` is read from it alone, and one without it
 //! (written by an older build) from the older layout.
+//!
+//! `jobs.json` is the job ledger ([`JobLedger`]): the pass under way, the
+//! failures in a row per job, and the jobs parked for the operator.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{anyhow, bail};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::crypto::{hex, secret_eq, unhex};
+use scryer_transcode_link::park::{ParkReason, ParkReport};
 use serde::{Deserialize, Serialize};
 
 use crate::fsx::{check_private_dir, private_dir, read_optional, write_private};
@@ -129,6 +134,176 @@ fn write_older_layout(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &st
     Ok(())
 }
 
+/// The file holding the job ledger.
+const JOBS_FILE: &str = "jobs.json";
+/// Failures in a row (panics, or the process stopping) that park a job.
+pub const PARK_STRIKES: u32 = 3;
+/// Most parked jobs kept in the ledger; the oldest are kept and later ones
+/// are still reported.
+pub const MAX_PARKED: usize = 64;
+/// Most jobs with failures counted; past it the oldest count is dropped.
+pub const MAX_STRIKE_JOBS: usize = 1024;
+/// Most reports waiting to be sent for jobs the parked list had no room for.
+pub const MAX_UNLISTED_REPORTS: usize = 64;
+
+/// A pass marked as under way before it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub job: String,
+    pub run: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parked {
+    pub report: ParkReport,
+    /// The core acknowledged the report.
+    pub reported: bool,
+}
+
+/// What the worker keeps about passes across restarts: the pass under way,
+/// failures in a row per job (cleared by a pass that ends in any reported
+/// way), and the jobs parked after [`PARK_STRIKES`] of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLedger {
+    #[serde(default)]
+    pub attempt: Option<Attempt>,
+    /// Failures in a row per job, with the order they were first counted in.
+    #[serde(default)]
+    strikes: BTreeMap<String, (u64, u32)>,
+    #[serde(default)]
+    strike_seq: u64,
+    #[serde(default)]
+    pub parked: Vec<Parked>,
+    /// Reports for jobs parked while the list was full, until acknowledged.
+    #[serde(default)]
+    pub unlisted: Vec<ParkReport>,
+    /// Jobs parked since the ledger was created, listed or not.
+    #[serde(default)]
+    pub parked_total: u64,
+}
+
+impl JobLedger {
+    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        if !check_state_dir(dir)? {
+            return Ok(Self::default());
+        }
+        match read_optional(&dir.join(JOBS_FILE))? {
+            None => Ok(Self::default()),
+            Some(t) => serde_json::from_str(&t).map_err(|_| anyhow!("{JOBS_FILE} is not a job ledger")),
+        }
+    }
+
+    /// Replace the file in one step.
+    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        private_dir(dir)?;
+        write_private(&dir.join(JOBS_FILE), &serde_json::to_vec(self)?)?;
+        Ok(())
+    }
+
+    /// A pass of `job` run `run` is about to start; saved before it does.
+    pub fn begin(&mut self, dir: &Path, job: &str, run: u32) -> anyhow::Result<()> {
+        self.attempt = Some(Attempt { job: job.to_string(), run });
+        self.save(dir)
+    }
+
+    /// The pass ended in a way the worker reported. Its failures in a row
+    /// end with it.
+    pub fn end(&mut self, dir: &Path, job: &str) -> anyhow::Result<()> {
+        let was = self.attempt.take().is_some();
+        let had = self.strikes.remove(job).is_some();
+        if was || had { self.save(dir) } else { Ok(()) }
+    }
+
+    pub fn strikes(&self, job: &str) -> u32 {
+        self.strikes.get(job).map_or(0, |s| s.1)
+    }
+
+    pub fn is_parked(&self, job: &str) -> bool {
+        self.parked.iter().any(|p| p.report.job == job) || self.unlisted.iter().any(|r| r.job == job)
+    }
+
+    /// The parked jobs listed, oldest first.
+    pub fn parked_jobs(&self) -> Vec<String> {
+        self.parked.iter().map(|p| p.report.job.clone()).collect()
+    }
+
+    /// The pass of `job` run `run` failed for `reason`. Counts a failure in
+    /// a row and, at [`PARK_STRIKES`], parks the job and returns its report.
+    /// Saved either way.
+    pub fn strike(&mut self, dir: &Path, job: &str, run: u32, reason: ParkReason, error: &str, at_ms: u64) -> anyhow::Result<Option<ParkReport>> {
+        if self.attempt.as_ref().is_some_and(|a| a.job == job) {
+            self.attempt = None;
+        }
+        self.strike_seq += 1;
+        let seq = self.strike_seq;
+        let n = {
+            let e = self.strikes.entry(job.to_string()).or_insert((seq, 0));
+            e.1 += 1;
+            e.1
+        };
+        if self.strikes.len() > MAX_STRIKE_JOBS
+            && let Some(oldest) = self.strikes.iter().filter(|(j, _)| *j != job).min_by_key(|(_, s)| s.0).map(|(j, _)| j.clone())
+        {
+            self.strikes.remove(&oldest);
+        }
+        crate::metrics::m::strikes(reason.code()).inc();
+        let report = (n >= PARK_STRIKES).then(|| self.park(ParkReport::new(job, run, reason, n, error, at_ms)));
+        crate::metrics::m::parked_jobs().set((self.parked.len() + self.unlisted.len()) as i64);
+        self.save(dir)?;
+        Ok(report)
+    }
+
+    fn park(&mut self, report: ParkReport) -> ParkReport {
+        self.strikes.remove(&report.job);
+        self.parked_total += 1;
+        if self.parked.len() < MAX_PARKED {
+            self.parked.push(Parked { report: report.clone(), reported: false });
+        } else if self.unlisted.len() < MAX_UNLISTED_REPORTS {
+            self.unlisted.push(report.clone());
+        }
+        report
+    }
+
+    /// At start: a pass still marked as under way stopped with the process,
+    /// which counts as a failure of its job.
+    pub fn recover(&mut self, dir: &Path, at_ms: u64) -> anyhow::Result<Option<ParkReport>> {
+        let Some(a) = self.attempt.clone() else { return Ok(None) };
+        self.strike(dir, &a.job, a.run, ParkReason::CrashLoop, "the worker process stopped during the pass", at_ms)
+    }
+
+    /// Reports the core has not acknowledged yet.
+    pub fn unreported(&self) -> Vec<ParkReport> {
+        self.parked.iter().filter(|p| !p.reported).map(|p| p.report.clone()).chain(self.unlisted.iter().cloned()).collect()
+    }
+
+    /// The core acknowledged the report for `job` parked at `at_ms`.
+    pub fn acknowledged(&mut self, dir: &Path, job: &str, at_ms: u64) -> anyhow::Result<()> {
+        let mut changed = false;
+        for p in self.parked.iter_mut().filter(|p| p.report.job == job && p.report.at_ms == at_ms && !p.reported) {
+            p.reported = true;
+            changed = true;
+        }
+        let before = self.unlisted.len();
+        self.unlisted.retain(|r| !(r.job == job && r.at_ms == at_ms));
+        if changed || self.unlisted.len() != before { self.save(dir) } else { Ok(()) }
+    }
+
+    /// The operator released `job`: it is no longer parked and its failures
+    /// start again from none. Returns whether anything changed.
+    pub fn release(&mut self, dir: &Path, job: &str) -> anyhow::Result<bool> {
+        let before = (self.parked.len(), self.unlisted.len());
+        self.parked.retain(|p| p.report.job != job);
+        self.unlisted.retain(|r| r.job != job);
+        let had = self.strikes.remove(job).is_some();
+        let changed = had || before != (self.parked.len(), self.unlisted.len());
+        crate::metrics::m::parked_jobs().set((self.parked.len() + self.unlisted.len()) as i64);
+        if changed {
+            self.save(dir)?;
+        }
+        Ok(changed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +399,89 @@ mod tests {
         assert!(load(&link).is_err());
         assert!(load(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn state_dir(name: &str) -> std::path::PathBuf {
+        let dir = temp(name).join("state");
+        save_key(&dir, &Identity::generate()).unwrap();
+        dir
+    }
+
+    /// A pass marked as under way when the process stops counts once against
+    /// its job at the next start; a pass that ends clears the count.
+    #[test]
+    fn a_pass_left_under_way_counts_one_failure_at_the_next_start() {
+        let dir = state_dir("ledger-crash");
+        let mut l = JobLedger::load(&dir).unwrap();
+        assert_eq!(l, JobLedger::default());
+        l.begin(&dir, "job_1", 2).unwrap();
+        // The process stops here; a new one loads the ledger.
+        let mut l = JobLedger::load(&dir).unwrap();
+        assert_eq!(l.attempt, Some(Attempt { job: "job_1".into(), run: 2 }));
+        assert_eq!(l.recover(&dir, 10).unwrap(), None);
+        let mut l2 = JobLedger::load(&dir).unwrap();
+        assert_eq!((l2.attempt.clone(), l2.strikes("job_1")), (None, 1));
+        assert_eq!(l2.recover(&dir, 11).unwrap(), None, "counted once");
+        assert_eq!(JobLedger::load(&dir).unwrap().strikes("job_1"), 1);
+        l.begin(&dir, "job_1", 2).unwrap();
+        l.end(&dir, "job_1").unwrap();
+        let l = JobLedger::load(&dir).unwrap();
+        assert_eq!((l.attempt.clone(), l.strikes("job_1")), (None, 0));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// The third failure in a row parks the job with its report; the job is
+    /// then not the one under way, another job starts clean, and a release
+    /// clears it.
+    #[test]
+    fn the_third_failure_in_a_row_parks_the_job() {
+        let dir = state_dir("ledger-park");
+        let mut l = JobLedger::load(&dir).unwrap();
+        for n in 1..PARK_STRIKES {
+            l.begin(&dir, "job_1", 1).unwrap();
+            assert_eq!(l.strike(&dir, "job_1", 1, ParkReason::PanicLoop, "boom", n as u64).unwrap(), None);
+        }
+        l.begin(&dir, "job_1", 1).unwrap();
+        let r = l.strike(&dir, "job_1", 1, ParkReason::PanicLoop, "boom at src/x.rs:1", 99).unwrap().expect("parked");
+        assert_eq!((r.reason, r.strikes, r.error.as_str(), r.at_ms), (ParkReason::PanicLoop, PARK_STRIKES, "boom at src/x.rs:1", 99));
+        let mut l = JobLedger::load(&dir).unwrap();
+        assert!(l.is_parked("job_1") && l.attempt.is_none() && l.strikes("job_1") == 0);
+        assert_eq!(l.parked_jobs(), vec!["job_1".to_string()]);
+        assert_eq!(l.unreported(), vec![r.clone()]);
+        l.begin(&dir, "job_2", 1).unwrap();
+        assert!(!l.is_parked("job_2"));
+        l.end(&dir, "job_2").unwrap();
+        l.acknowledged(&dir, "job_1", 99).unwrap();
+        let mut l = JobLedger::load(&dir).unwrap();
+        assert!(l.unreported().is_empty() && l.is_parked("job_1"), "acknowledged, still parked");
+        assert!(l.release(&dir, "job_1").unwrap());
+        assert!(!JobLedger::load(&dir).unwrap().is_parked("job_1"));
+        assert!(!l.release(&dir, "job_1").unwrap());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// The parked list keeps the oldest `MAX_PARKED` jobs; later parks are
+    /// still reported until acknowledged, and counted.
+    #[test]
+    fn the_parked_list_is_bounded_and_later_parks_are_still_reported() {
+        let dir = state_dir("ledger-bounds");
+        let mut l = JobLedger::default();
+        let total = MAX_PARKED + 3;
+        for i in 0..total {
+            let job = format!("job_{i}");
+            for _ in 0..PARK_STRIKES {
+                l.strike(&dir, &job, 0, ParkReason::CrashLoop, "", i as u64).unwrap();
+            }
+        }
+        let l = JobLedger::load(&dir).unwrap();
+        assert_eq!(l.parked.len(), MAX_PARKED);
+        assert_eq!(l.parked[0].report.job, "job_0", "the oldest kept");
+        assert_eq!(l.unlisted.len(), 3);
+        assert_eq!(l.unreported().len(), total);
+        assert_eq!(l.parked_total, total as u64);
+        assert!(l.is_parked(&format!("job_{}", total - 1)));
+        std::fs::write(dir.join(JOBS_FILE), b"{").unwrap();
+        assert!(JobLedger::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

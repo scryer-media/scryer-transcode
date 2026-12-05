@@ -190,6 +190,7 @@ impl Loopback {
                             let Ok(open) = m.open.clone().try_acquire_owned() else { return };
                             if let Err(e) = m.serve(s, &id, &cache).await {
                                 failed.store(true, Ordering::Release);
+                                crate::metrics::m::source_short_answers().inc();
                                 m.log.job(Level::Warn, "loopback", cache.job(), None, format!("a source answer to ffmpeg stopped short: {e:#}"));
                             }
                             drop(open);
@@ -257,6 +258,7 @@ impl Loopback {
             if !starting || waiter.is_none() || tokio::time::timeout_at(deadline, pids.changed()).await.is_err() {
                 // Logged at 1, 2, 4, 8, ... refusals: a flood cannot flood the log.
                 let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+                crate::metrics::m::loopback_refused().inc();
                 if n.is_power_of_two() {
                     self.log.warn("loopback", format!("closed a connection from {peer}: not a pass's ffmpeg ({n} so far)"));
                 }

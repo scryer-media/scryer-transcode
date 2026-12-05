@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::bail;
 use bytes::{Bytes, BytesMut};
 use scryer_transcode_link::api::{
-    CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_READ, REASON_HEADER, Route, Target, UPLOAD_BLOCK, crc_header_value, parse_crc_header,
+    CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_READ, REASON_HEADER, ReportRoute, Route, Target, UPLOAD_BLOCK, crc_header_value, parse_crc_header,
     parse_keep_from_header, parse_reason_header,
 };
 use scryer_transcode_link::crc64;
@@ -18,6 +18,9 @@ use tokio::task::JoinSet;
 
 use crate::cache::{BoxFuture, SourceRead};
 use crate::fsx::read_exact_at;
+use crate::metrics::{self, Registry};
+use crate::state::JobLedger;
+use tokio_util::sync::CancellationToken;
 
 /// Upload blocks in flight per file.
 pub const UPLOADS_IN_FLIGHT: usize = 4;
@@ -90,16 +93,29 @@ impl Link {
         // Source and output data are bounded by progress only; everything
         // else by the request bound as a whole too.
         if matches!(route, Route::Read { .. } | Route::UploadBlock { .. }) {
-            return Ok(self.exchange(route, headers, body, max).await?);
+            return Ok(self.exchange(route.method(), &route.path(), headers, body, max).await?);
         }
-        match tokio::time::timeout(self.request, self.exchange(route, headers, body, max)).await {
+        self.bounded(route.method(), &route.path(), route_name(route), headers, body, max).await
+    }
+
+    /// A report that needs no lease ([`ReportRoute`]), bounded as a whole.
+    pub async fn report(&self, route: &ReportRoute, body: Bytes) -> anyhow::Result<Answer> {
+        let name = match route {
+            ReportRoute::Park { .. } => "park",
+            ReportRoute::Metrics => "metrics",
+        };
+        self.bounded(route.method(), &route.path(), name, &[], body, SMALL_ANSWER).await
+    }
+
+    async fn bounded(&self, method: &str, path: &str, name: &str, headers: &[(&str, String)], body: Bytes, max: usize) -> anyhow::Result<Answer> {
+        match tokio::time::timeout(self.request, self.exchange(method, path, headers, body, max)).await {
             Ok(r) => Ok(r?),
-            Err(_) => Err(LinkError::new(ErrorKind::Timeout, format!("{} {}: no answer within {:?}", route.method(), route_name(route), self.request)).into()),
+            Err(_) => Err(LinkError::new(ErrorKind::Timeout, format!("{method} {name}: no answer within {:?}", self.request)).into()),
         }
     }
 
-    async fn exchange(&self, route: &Route, headers: &[(&str, String)], body: Bytes, max: usize) -> Result<Answer, LinkError> {
-        let mut b = http::Request::builder().method(route.method()).uri(format!("https://core{}", route.path()));
+    async fn exchange(&self, method: &str, path: &str, headers: &[(&str, String)], body: Bytes, max: usize) -> Result<Answer, LinkError> {
+        let mut b = http::Request::builder().method(method).uri(format!("https://core{path}"));
         for (k, v) in headers {
             b = b.header(*k, v);
         }
@@ -184,6 +200,14 @@ impl Link {
     /// is combined from the block CRCs in file order, and a block's buffer
     /// is used again once its request is done.
     pub async fn upload(&self, job: &str, target: Target, path: &Path) -> anyhow::Result<Option<u64>> {
+        let r = self.upload_file(job, target, path).await;
+        if r.is_err() {
+            metrics::m::upload_failures().inc();
+        }
+        r
+    }
+
+    async fn upload_file(&self, job: &str, target: Target, path: &Path) -> anyhow::Result<Option<u64>> {
         let file = Arc::new(std::fs::File::open(path)?);
         let size = file.metadata()?.len();
         let mut crc = crc64(&[]);
@@ -211,6 +235,8 @@ impl Link {
                     if a.status != 204 {
                         return Err(a.fail(&format!("upload {}@{at}", target.name())));
                     }
+                    metrics::m::upload_blocks().inc();
+                    metrics::m::upload_bytes().add(data.len() as u64);
                     // The buffer comes back when the connection let go of it.
                     anyhow::Ok(data.try_into_mut().ok().map(Vec::from))
                 });
@@ -226,6 +252,64 @@ impl Link {
             return Err(a.fail(&format!("finish {}", target.name())));
         }
         Ok(a.keep_from)
+    }
+}
+
+/// First pause before a park report is sent again; it doubles up to
+/// [`PARK_RETRY_MAX`].
+pub const PARK_RETRY: Duration = Duration::from_secs(1);
+pub const PARK_RETRY_MAX: Duration = Duration::from_secs(60);
+/// How often a metrics snapshot is sent while connected.
+pub const METRICS_EVERY: Duration = Duration::from_secs(15);
+
+impl Link {
+    /// Send every park report the core has not acknowledged, again after a
+    /// growing pause until each one is, or until `stop`. An acknowledged
+    /// report is saved as such in `state`; one that is not stays in the
+    /// ledger and is sent on the next connection.
+    pub async fn send_parks(&self, ledger: &std::sync::Mutex<JobLedger>, state: &Path, stop: &CancellationToken) -> anyhow::Result<()> {
+        let mut pause = PARK_RETRY;
+        loop {
+            let todo = ledger.lock().unwrap().unreported();
+            if todo.is_empty() {
+                return Ok(());
+            }
+            let mut failed = None;
+            for r in todo {
+                let route = ReportRoute::Park { job: r.job.clone() };
+                match self.report(&route, r.encode()?).await {
+                    Ok(a) if a.ok() => ledger.lock().unwrap().acknowledged(state, &r.job, r.at_ms)?,
+                    Ok(a) => failed = Some(a.fail("park report")),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            if failed.is_none() {
+                continue;
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return Err(failed.unwrap_or_else(|| anyhow::anyhow!("stopped"))),
+                _ = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(PARK_RETRY_MAX);
+        }
+    }
+
+    /// Send a snapshot of `registry` now and then every `every` until
+    /// `stop`. A snapshot that fails is not sent again: the next one carries
+    /// the counts.
+    pub async fn send_metrics(&self, registry: &Registry, every: Duration, stop: &CancellationToken) {
+        let mut tick = tokio::time::interval(every.max(Duration::from_millis(1)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let Ok(body) = registry.snapshot().encode() else { continue };
+            if self.report(&ReportRoute::Metrics, body).await.is_ok_and(|a| a.ok()) {
+                metrics::m::metrics_sent().inc();
+            }
+        }
     }
 }
 
@@ -433,5 +517,101 @@ mod tests {
             assert_eq!(got.finish, Some(UploadFinish { size: old_size, crc: old_crc }), "size {size}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answer every request 204, passing on its path and body.
+    async fn answer_all(mut rx: mpsc::UnboundedReceiver<Incoming>, got: mpsc::UnboundedSender<(String, Vec<u8>)>) {
+        while let Some((req, mut r)) = rx.recv().await {
+            let path = req.uri().path().to_string();
+            let body = body_of(req.into_body()).await;
+            r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+            let _ = got.send((path, body));
+        }
+    }
+
+    /// A park report whose connection drops stays unacknowledged in the
+    /// ledger and goes out on the next connection, which acknowledges it.
+    #[tokio::test(start_paused = true)]
+    async fn a_park_report_survives_a_dropped_connection() {
+        use crate::state::{JobLedger, PARK_STRIKES};
+        use scryer_transcode_link::park::{ParkReason, ParkReport};
+        let dir = crate::testutil::temp("client-park").join("state");
+        crate::fsx::private_dir(&dir).unwrap();
+        let mut l = JobLedger::default();
+        let mut report = None;
+        for _ in 0..PARK_STRIKES {
+            report = l.strike(&dir, "job_1", 2, ParkReason::PanicLoop, "boom", 5).unwrap();
+        }
+        let report = report.expect("parked");
+        let ledger = std::sync::Mutex::new(l);
+
+        // A connection that drops at the first request.
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(b).await.unwrap();
+            let first = conn.accept().await;
+            drop(first);
+            drop(conn);
+        });
+        let (send, conn) = h2::client::handshake(a).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let first = Link::with_request_timeout(send, REQUEST);
+        let stop = CancellationToken::new();
+        let sending = first.send_parks(&ledger, &dir, &stop);
+        let cancel = async {
+            server.await.unwrap();
+            stop.cancel();
+        };
+        let (r, ()) = tokio::time::timeout(Duration::from_secs(600), async { tokio::join!(sending, cancel) }).await.expect("bounded");
+        assert!(r.is_err());
+        assert_eq!(JobLedger::load(&dir).unwrap().unreported(), vec![report.clone()], "still owed");
+
+        // The next connection.
+        let (second, rx) = pair(REQUEST).await;
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let server = tokio::spawn(answer_all(rx, tx));
+        let fresh = std::sync::Mutex::new(JobLedger::load(&dir).unwrap());
+        tokio::time::timeout(Duration::from_secs(600), second.send_parks(&fresh, &dir, &CancellationToken::new())).await.expect("bounded").unwrap();
+        let (path, body) = got.recv().await.unwrap();
+        assert_eq!(path, "/v1/park/job_1");
+        assert_eq!(ParkReport::decode(&body).unwrap(), report);
+        let saved = JobLedger::load(&dir).unwrap();
+        assert!(saved.unreported().is_empty() && saved.is_parked("job_1"));
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// An idle connected worker sends a snapshot at once and then on every
+    /// interval, numbered in order under one boot id.
+    #[tokio::test(start_paused = true)]
+    async fn metrics_go_out_on_the_interval_while_connected() {
+        let (link, rx) = pair(REQUEST).await;
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let server = tokio::spawn(answer_all(rx, tx));
+        let registry = Registry::new();
+        registry.counter("t_things_total", "Things.", &[]).add(2);
+        let stop = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let collect = async {
+            let mut snaps = Vec::new();
+            while snaps.len() < 3 {
+                let (path, body) = got.recv().await.unwrap();
+                assert_eq!(path, "/v1/metrics");
+                snaps.push((scryer_transcode_link::metrics::MetricsSnapshot::decode(&body).unwrap(), tokio::time::Instant::now()));
+            }
+            stop.cancel();
+            snaps
+        };
+        let ((), snaps) = tokio::time::timeout(Duration::from_secs(600), async { tokio::join!(link.send_metrics(&registry, METRICS_EVERY, &stop), collect) })
+            .await
+            .expect("bounded");
+        assert_eq!(snaps.iter().map(|(s, _)| s.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(snaps.iter().all(|(s, _)| s.boot_id == registry.boot_id()));
+        assert!(snaps[0].0.samples.iter().any(|x| x.name == "t_things_total" && x.value == 2.0));
+        assert_eq!(snaps[0].1, start, "the first at once");
+        assert!(snaps[2].1 - start >= METRICS_EVERY * 2);
+        server.abort();
     }
 }

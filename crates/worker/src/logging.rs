@@ -84,6 +84,7 @@ impl Local {
                 (std::mem::take(&mut q.lines), std::mem::take(&mut q.dropped))
             };
             if dropped > 0 {
+                crate::metrics::m::local_log_dropped().add(dropped);
                 let _ = writeln!(sink, "{} Warn worker::logging: {dropped} local log lines dropped: the log output was full", now_ms());
             }
             for l in &lines {

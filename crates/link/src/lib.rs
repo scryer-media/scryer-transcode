@@ -23,6 +23,8 @@ pub mod error;
 pub mod handshake;
 pub mod log;
 pub mod messages;
+pub mod metrics;
+pub mod park;
 pub mod record;
 pub mod text;
 pub mod version;

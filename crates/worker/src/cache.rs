@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 
 use crate::fsx::{check_private_dir, private_dir, private_options};
 use crate::logging::Logger;
+use crate::metrics;
 
 /// Units fetched by one READ (1 MiB).
 pub const RUN_UNITS: u64 = 16;
@@ -727,6 +728,7 @@ impl JobCache {
         let total = self.units();
         let first_run = u / RUN_UNITS;
         let mut spans = Vec::new();
+        let mut now_blocked = false;
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
@@ -765,6 +767,7 @@ impl JobCache {
                     // Scratch bound: with a hold set, wait for the core to
                     // confirm a segment (the hold moves up) rather than grow.
                     if inner.hold.is_some() && inner.held() + inner.inflight.len() + (b - a) as usize > self.hold_cap {
+                        now_blocked = !inner.hold_blocked;
                         inner.hold_blocked = true;
                         break 'runs;
                     }
@@ -775,6 +778,10 @@ impl JobCache {
                     x = b;
                 }
             }
+        }
+        // Whoever watches for reads stopped at the scratch bound learns of it.
+        if now_blocked {
+            self.changed.notify_waiters();
         }
         for (a, b) in spans {
             let me = self.clone();
@@ -804,6 +811,8 @@ impl JobCache {
             match read {
                 Ok(data) => {
                     self.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    metrics::m::source_read_bytes().add(data.len() as u64);
+                    metrics::m::source_reads(if attempt == 0 { "ok" } else { "retried" }).inc();
                     self.trace("fetch", a, b);
                     let mut inner = self.inner.lock().unwrap();
                     for x in a..b {
@@ -829,6 +838,7 @@ impl JobCache {
                 Err(e) => last = format!("{e:#}"),
             }
         }
+        metrics::m::source_reads("failed").inc();
         let mut inner = self.inner.lock().unwrap();
         // A read on a link that has since been replaced fails nothing.
         if inner.generation == generation {
@@ -878,6 +888,7 @@ impl JobCache {
                 } else {
                     self.trace(if k < floor { "dropram-floor" } else { "dropram-ceil" }, k, k + 1);
                     inner.kept.remove(&k);
+                    metrics::m::cache_evictions().inc();
                 }
             }
             let mut keep = inner.spilled.split_off(&floor);
@@ -898,6 +909,7 @@ impl JobCache {
                 self.trace(if *k < floor { "dropdisk-floor" } else { "dropdisk-ceil" }, *k, *k + 1);
                 inner.kept.remove(k);
             }
+            metrics::m::cache_evictions().add(gone.len() as u64);
             let mut over = inner.loose().saturating_sub(inner.spilling + self.cap);
             // Served units a restart would need go to scratch now, so a
             // killed worker does not lose them with its RAM.
@@ -982,6 +994,7 @@ impl JobCache {
                     inner.spilled.insert(k, s);
                     inner.spill_bytes += s.len;
                     me.spill_writes.fetch_add(1, Ordering::Relaxed);
+                    metrics::m::cache_spill_writes().inc();
                 }
                 me.peak_spill_bytes.fetch_max(inner.spill_bytes, Ordering::Relaxed);
             }
@@ -1088,6 +1101,7 @@ impl JobCache {
                 let ahead = if !pinned && sequential && u >= inner.streak_from + RUN_UNITS { AHEAD_RUNS } else { 0 };
                 (inner.units.get(&u).map(|x| x.data.clone()), inner.spilled.get(&u).copied(), pinned, ahead)
             };
+            let from_ram = ram.is_some();
             let found = match (ram, on_disk) {
                 (Some(b), _) => Some(b),
                 (None, Some(s)) => match tokio::fs::read(spill_file(&self.spill, u)).await {
@@ -1115,6 +1129,7 @@ impl JobCache {
                 (None, None) => None,
             };
             if let Some(b) = found {
+                metrics::m::cache_lookups(if on_disk.is_some() && !from_ram { "scratch" } else { "ram" }).inc();
                 if pinned {
                     self.hits_prefetch.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1129,6 +1144,9 @@ impl JobCache {
                     self.rebalance();
                 }
                 return Ok(b);
+            }
+            if waiting.unit.is_none() {
+                metrics::m::cache_lookups("miss").inc();
             }
             waiting.set(u);
             self.schedule(u, ahead);

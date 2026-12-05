@@ -9,6 +9,8 @@ pub mod fsx;
 pub mod guard;
 pub mod logging;
 pub mod loopback;
+pub mod metrics;
+pub mod panicguard;
 pub mod peer;
 pub mod probe;
 pub mod state;
