@@ -329,6 +329,87 @@ fn segments_start_on_their_boundary_frames() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A restart pass cuts its segments on the planned boundaries. Under
+/// `-copyts` with an input seek, the segment muxer counts `-segment_times`
+/// from the first packet it is given, which is neither zero nor the `-ss`
+/// point: the restart seeks to a key frame before its first segment and
+/// trims up to it. The composer's cut times count from `segment_origin`;
+/// the same pass with the cut times counted from zero or from `-ss` is run
+/// too, and must cut elsewhere.
+#[test]
+fn restart_segments_cut_on_their_boundaries() {
+    let encoder = match video_encoder_under_test() {
+        Ok(e) => e,
+        Err(why) => {
+            eprintln!("restart cuts: skipped: {why}");
+            return;
+        }
+    };
+    if !have_encoders("restart cuts", &["libx264", "aac"], &[]) {
+        return;
+    }
+    let dir = temp("restart-cuts");
+    // Key frames every 2 s, B-frames, and segments of 40 frames (1.6 s), so
+    // no boundary sits on a key frame and the seek lands well before it.
+    let src = dir.join("src.mkv");
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    run_fixture(
+        &[
+            s(&["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=16", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=16"]),
+            s(&["-c:v", "libx264", "-preset", "veryfast", "-g", "50", "-bf", "2", "-c:a", "aac", "-shortest"]),
+            vec![src.display().to_string()],
+        ]
+        .concat(),
+    );
+    let source = crate::facts::SourceFacts::read(&src).unwrap();
+    let frames = source.frames().unwrap();
+    eprintln!("restart cuts: encoding with {encoder}");
+    let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio: AudioMode::Copy, video_copy: false };
+    let shape = Shape::from_facts(&source, &preset).unwrap();
+    assert_eq!(shape.input_format, "matroska");
+    let per = 40;
+    let b = boundaries(&frames, per);
+    let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
+    let want: Vec<i64> = (0..=b.len()).map(|j| ms(frames.pts[j * per])).collect();
+    let keys = frames.key_seconds();
+    eprintln!("restart cuts: boundaries {b:?}; key frames {keys:?}; boundary frames {want:?}");
+    let first = Restart::first(&shape);
+    let (args, list) = pass_args(&preset, &shape, &b, segment_origin(&frames, &b, 0), &first, None);
+    guarded(&args, list.as_deref());
+    let got = segment_starts(&args, &src);
+    eprintln!("restart cuts: first pass segments start at {got:?}");
+    assert_eq!(got, want);
+
+    let mut bad = vec![];
+    for vj in [2, 3, 5] {
+        let origin = segment_origin(&frames, &b, vj);
+        let ledger = [TrackLedger { track: 2, packets: 1, keep: 1, resume_ts: Some((b[vj - 1] * 1000.0) as i64) }];
+        let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: origin, format: &shape.input_format };
+        let r = Restart::after(&first, Some(&ledger), vj, &shape, None, &seek);
+        assert!(r.ss > 0.0 && r.ss < origin, "the restart seeks before its first segment");
+        let (args, list) = pass_args(&preset, &shape, &b, origin, &r, None);
+        guarded(&args, list.as_deref());
+        let got = segment_starts(&args, &src);
+        // The same pass with its cut times counted from zero, and from -ss.
+        let (zero, _) = pass_args(&preset, &shape, &b, 0.0, &r, None);
+        let from_zero = segment_starts(&zero, &src);
+        let (at_ss, _) = pass_args(&preset, &shape, &b, r.ss, &r, None);
+        let from_ss = segment_starts(&at_ss, &src);
+        eprintln!(
+            "restart cuts: at segment {vj}, -ss {:.2}, origin {origin}: segments start at {got:?}; cut times from zero {from_zero:?}; from -ss {from_ss:?}; planned {:?}",
+            r.ss,
+            &want[vj..]
+        );
+        if got != want[vj..] {
+            bad.push(vj);
+        }
+        assert_ne!(from_zero, want[vj..], "cut times counted from zero cut elsewhere");
+        assert_ne!(from_ss, want[vj..], "cut times counted from -ss cut elsewhere");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bad.is_empty(), "restarts at segments {bad:?} cut off their boundaries");
+}
+
 /// End of one stream of a Matroska file in seconds: its last packet's
 /// timestamp plus one packet (the spacing of the last two timestamped
 /// packets).
