@@ -177,6 +177,15 @@ pub struct ClockReading {
 }
 
 impl ClockReading {
+    /// The reading for a reply stamped `core_time_ms`, to a hello sent at
+    /// `sent_wall_ms` (worker clock) that took `rtt_ms` to answer. An
+    /// offset past what an `i64` holds saturates.
+    pub fn new(core_time_ms: u64, sent_wall_ms: u64, rtt_ms: u64) -> Self {
+        let midpoint = i128::from(sent_wall_ms) + i128::from(rtt_ms / 2);
+        let offset = (i128::from(core_time_ms) - midpoint).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+        Self { offset_ms: offset as i64, uncertainty_ms: rtt_ms.div_ceil(2) }
+    }
+
     /// The least the clocks can be apart, given the uncertainty.
     pub fn least_skew_ms(self) -> u64 {
         self.offset_ms.unsigned_abs().saturating_sub(self.uncertainty_ms)
@@ -322,7 +331,6 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let reply_bytes = read_frame(&mut io).await?;
     let rtt_ms = sent_at.elapsed().as_millis() as u64;
     let reply = parse_reply(&reply_bytes)?;
-    let clock = ClockReading { offset_ms: reply.core_time_ms as i64 - (sent_wall + rtt_ms / 2) as i64, uncertainty_ms: rtt_ms.div_ceil(2) };
     let pinned = match pin {
         CorePin::Fingerprint(fp) => fingerprint(reply.core_public).eq_ignore_ascii_case(fp.trim()),
         CorePin::Key(k) => k.as_slice() == reply.core_public,
@@ -352,6 +360,8 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     if !verify(reply.core_public, &[b"reply", &hello, reply.signed], reply.sig) {
         return Err(LinkError::new(ErrorKind::Signature, "core reply signature"));
     }
+    // The core's time is read only once the pinned core's signature covers it.
+    let clock = ClockReading::new(reply.core_time_ms, sent_wall, rtt_ms);
     if reply.ct.len() != CT_LEN {
         return Err(proto_err("ciphertext size"));
     }
@@ -865,6 +875,35 @@ mod tests {
         assert_eq!(ClockReading { offset_ms: 400_000, uncertainty_ms: 50 }.least_skew_ms(), 399_950);
         assert_eq!(ClockReading { offset_ms: -40, uncertainty_ms: 50 }.least_skew_ms(), 0);
         assert_eq!(ClockReading { offset_ms: i64::MIN, uncertainty_ms: 0 }.least_skew_ms(), 1 << 63);
+        assert_eq!(ClockReading::new(1_000_500, 1_000_000, 100), ClockReading { offset_ms: 450, uncertainty_ms: 50 });
+        assert_eq!(ClockReading::new(1_000, 1_000_000, 101), ClockReading { offset_ms: -999_050, uncertainty_ms: 51 });
+        // Times no real clock gives saturate instead of overflowing.
+        assert_eq!(ClockReading::new(u64::MAX, 0, 0).offset_ms, i64::MAX);
+        assert_eq!(ClockReading::new(0, u64::MAX, u64::MAX).offset_ms, i64::MIN);
+        assert_eq!(ClockReading::new(u64::MAX, u64::MAX, 0).offset_ms, 0);
+    }
+
+    /// A reply carrying a core time no clock gives is refused like any
+    /// other reply that is not the pinned core's, and the time is never
+    /// read before the signature check.
+    #[tokio::test]
+    async fn an_unsigned_reply_with_an_extreme_core_time_is_refused() {
+        let core = Arc::new(Identity::generate());
+        for time in [u64::MAX, 1 << 63, 0] {
+            let pin = CorePin::Key(core.public().to_vec());
+            let c = core.clone();
+            let e = refused_with(
+                move |_| {
+                    let body = tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), b"ok", &[0; CT_LEN], c.public(), &[0; 32], &time.to_be_bytes()]);
+                    let mut out = body;
+                    out.extend_from_slice(&tlv(&[b"not a signature"]));
+                    out
+                },
+                pin,
+            )
+            .await;
+            assert_eq!(e.kind(), ErrorKind::Signature, "{time}");
+        }
     }
 
     #[test]
