@@ -9,8 +9,9 @@
 //! dropped first and counted, and the rest go up after the reconnect. The
 //! sender never waits on the core: a full ring drops, and a batch the
 //! [`RateGate`] does not admit is dropped and counted. The core applies the
-//! same bounds with [`Batch::decode`] and its own [`RateGate`]; it never
-//! trusts the worker for them.
+//! same bounds with [`LogIntake`], which keeps one rate gate and one
+//! stored-bytes quota per worker id across reconnects; it never trusts the
+//! worker for them.
 //!
 //! Records are cleaned at the source with a [`Redactor`]: registered
 //! secrets (the enrolment token, loopback route ids) are replaced, and the
@@ -101,6 +102,9 @@ impl Record {
         if self.message.len() > MAX_MESSAGE {
             return big("message");
         }
+        if !crate::text::is_clean(&self.message) || !self.fields.iter().all(|(_, v)| crate::text::is_clean(v)) {
+            return Err(LinkError::new(ErrorKind::TextUnprintable, "log record"));
+        }
         if self.target.is_empty()
             || self.target.len() > MAX_TARGET
             || !self.target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
@@ -131,7 +135,12 @@ impl Record {
 
     /// Cut every part to its bound, at a character boundary, so a record
     /// built from long text still goes out.
+    /// Characters that may not appear are replaced first ([`crate::text`]).
     pub fn clamp(mut self) -> Self {
+        crate::text::scrub(&mut self.message);
+        for (_, v) in &mut self.fields {
+            crate::text::scrub(v);
+        }
         cut(&mut self.message, MAX_MESSAGE);
         cut(&mut self.target, MAX_TARGET);
         self.fields.truncate(MAX_FIELDS);
@@ -161,6 +170,12 @@ pub struct Batch {
     /// rate, or a record that broke a bound), so the core can say so.
     #[serde(default)]
     pub dropped: u64,
+    /// The worker's ring sequence of the last record in this batch. Never
+    /// sent: [`Ring::sent`] and [`Ring::shed`] remove only records up to
+    /// it, so records evicted while the batch was in flight are not
+    /// confused with newer ones.
+    #[serde(skip)]
+    pub upto: Option<u64>,
 }
 
 impl Batch {
@@ -227,10 +242,98 @@ impl RateGate {
     }
 }
 
+/// Most bytes of a worker's records the core keeps at once
+/// ([`LogIntake`]); past it a batch is refused with `LINK_LOG_QUOTA` until
+/// the core prunes and calls [`LogIntake::released`].
+pub const STORED_BYTES_PER_WORKER: u64 = 64 << 20;
+
+/// A record as the core received it. `received_ms` is the core's clock and
+/// is what records are ordered and kept by; `record.time_ms` and
+/// `record.source` are the worker's claims and are shown as such.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    pub received_ms: u64,
+    pub record: Record,
+}
+
+/// What [`LogIntake::accept`] admitted from one batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    pub records: Vec<Received>,
+    /// The worker's claim of records it dropped.
+    pub dropped: u64,
+    /// Bytes charged to the worker's stored quota; pass them back to
+    /// [`LogIntake::released`] when these records are pruned.
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct Budget {
+    gate: RateGate,
+    stored: u64,
+}
+
+/// The accepting side of `POST /v1/log`: one rate gate and one stored-bytes
+/// quota per worker id, kept across that worker's reconnects. A worker
+/// cannot reset its budget by dropping and redialling the connection.
+#[derive(Debug)]
+pub struct LogIntake {
+    budgets: std::sync::Mutex<std::collections::HashMap<String, Budget>>,
+    stored_cap: u64,
+}
+
+impl Default for LogIntake {
+    fn default() -> Self {
+        Self::new(STORED_BYTES_PER_WORKER)
+    }
+}
+
+impl LogIntake {
+    pub fn new(stored_cap: u64) -> Self {
+        Self { budgets: Default::default(), stored_cap }
+    }
+
+    /// Decode `body` from the authenticated `worker_id` and admit it whole
+    /// or refuse it whole: `LINK_LOG_*` bounds, `LINK_LOG_RATE`, or
+    /// `LINK_LOG_QUOTA` when keeping it would pass the worker's stored
+    /// bytes. `received_ms` is the core's clock now.
+    pub fn accept(&self, worker_id: &str, body: &[u8], now: std::time::Instant, received_ms: u64) -> Result<Admitted, LinkError> {
+        let batch = Batch::decode(body)?;
+        let bytes: u64 = batch.records.iter().map(|r| r.weight() as u64).sum();
+        let mut all = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let b = all.entry(worker_id.to_string()).or_default();
+        if b.stored.saturating_add(bytes) > self.stored_cap {
+            return Err(LinkError::new(ErrorKind::LogQuota, format!("{} bytes stored", b.stored)));
+        }
+        b.gate.admit(now, batch.records.len())?;
+        b.stored += bytes;
+        Ok(Admitted { records: batch.records.into_iter().map(|record| Received { received_ms, record }).collect(), dropped: batch.dropped, bytes })
+    }
+
+    /// The core pruned `bytes` of the worker's stored records.
+    pub fn released(&self, worker_id: &str, bytes: u64) {
+        if let Some(b) = self.budgets.lock().unwrap_or_else(|e| e.into_inner()).get_mut(worker_id) {
+            b.stored = b.stored.saturating_sub(bytes);
+        }
+    }
+
+    /// Bytes stored for the worker.
+    pub fn stored(&self, worker_id: &str) -> u64 {
+        self.budgets.lock().unwrap_or_else(|e| e.into_inner()).get(worker_id).map_or(0, |b| b.stored)
+    }
+
+    /// The worker was revoked or removed, and its records with it.
+    pub fn forget(&self, worker_id: &str) {
+        self.budgets.lock().unwrap_or_else(|e| e.into_inner()).remove(worker_id);
+    }
+}
+
 /// The worker's bounded buffer of records not yet accepted by the core.
 #[derive(Debug, Default)]
 pub struct Ring {
-    records: VecDeque<Record>,
+    /// Each record with its sequence number, which counts up from 0.
+    records: VecDeque<(u64, Record)>,
+    next: u64,
     bytes: usize,
     dropped: u64,
     level: Level,
@@ -263,12 +366,25 @@ impl Ring {
             return;
         }
         self.bytes += r.weight();
-        self.records.push_back(r);
+        self.records.push_back((self.next, r));
+        self.next += 1;
         while self.records.len() > RING_RECORDS || self.bytes > RING_BYTES {
-            let old = self.records.pop_front().expect("over a bound means not empty");
+            let (_, old) = self.records.pop_front().expect("over a bound means not empty");
             self.bytes -= old.weight();
             self.dropped += 1;
         }
+    }
+
+    /// Remove the records up to and including `upto`; how many went.
+    fn remove_upto(&mut self, upto: Option<u64>) -> u64 {
+        let Some(upto) = upto else { return 0 };
+        let mut n = 0;
+        while self.records.front().is_some_and(|(s, _)| *s <= upto) {
+            let (_, r) = self.records.pop_front().expect("checked");
+            self.bytes -= r.weight();
+            n += 1;
+        }
+        n
     }
 
     pub fn len(&self) -> usize {
@@ -288,8 +404,9 @@ impl Ring {
     /// them, so a batch lost with the connection goes again.
     pub fn peek_batch(&self) -> Batch {
         let mut records = Vec::new();
+        let mut upto = None;
         let mut size = 64;
-        for r in self.records.iter().take(MAX_BATCH_RECORDS) {
+        for (seq, r) in self.records.iter().take(MAX_BATCH_RECORDS) {
             // JSON can grow a string up to six-fold (\u escapes).
             let worst = 6 * r.weight();
             if size + worst > MAX_BATCH_BYTES && !records.is_empty() {
@@ -297,28 +414,24 @@ impl Ring {
             }
             size += worst;
             records.push(r.clone());
+            upto = Some(*seq);
         }
-        Batch { records, dropped: self.dropped }
+        Batch { records, dropped: self.dropped, upto }
     }
 
-    /// The core accepted `batch`: forget its records and the drops it
-    /// reported.
+    /// The core accepted `batch`: forget its records that are still here
+    /// (some may have been evicted, and counted, while it was in flight)
+    /// and the drops it reported.
     pub fn sent(&mut self, batch: &Batch) {
-        for _ in 0..batch.records.len().min(self.records.len()) {
-            let r = self.records.pop_front().expect("counted");
-            self.bytes -= r.weight();
-        }
+        self.remove_upto(batch.upto);
         self.dropped -= batch.dropped.min(self.dropped);
     }
 
-    /// The gate did not admit `batch`: drop its records and count them.
+    /// The core refused `batch` for a bound: drop its records that are
+    /// still here and count them.
     pub fn shed(&mut self, batch: &Batch) {
-        let n = batch.records.len().min(self.records.len());
-        for _ in 0..n {
-            let r = self.records.pop_front().expect("counted");
-            self.bytes -= r.weight();
-        }
-        self.dropped += n as u64;
+        let n = self.remove_upto(batch.upto);
+        self.dropped += n;
     }
 }
 
@@ -327,7 +440,8 @@ impl Ring {
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
     secrets: Vec<String>,
-    scratch_root: Option<String>,
+    /// Spellings of the scratch folder, longest first.
+    scratch_roots: Vec<String>,
 }
 
 /// What a secret becomes.
@@ -349,7 +463,17 @@ impl Redactor {
 
     /// The scratch folder's absolute path, shown as `<scratch>`.
     pub fn set_scratch_root(&mut self, root: &str) {
-        self.scratch_root = (!root.is_empty()).then(|| root.trim_end_matches(['/', '\\']).to_string());
+        self.scratch_roots.clear();
+        self.add_scratch_root(root);
+    }
+
+    /// Another spelling of the scratch folder, such as its canonical path.
+    pub fn add_scratch_root(&mut self, root: &str) {
+        let r = root.trim_end_matches(['/', '\\']);
+        if !r.is_empty() && !self.scratch_roots.iter().any(|x| x == r) {
+            self.scratch_roots.push(r.to_string());
+            self.scratch_roots.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
     }
 
     pub fn clean(&self, text: &str) -> String {
@@ -362,10 +486,10 @@ impl Redactor {
                 out = out.replace(s.as_str(), REDACTED);
             }
         }
-        if let Some(root) = &self.scratch_root
-            && out.contains(root.as_str())
-        {
-            out = out.replace(root.as_str(), "<scratch>");
+        for root in &self.scratch_roots {
+            if out.contains(root.as_str()) {
+                out = out.replace(root.as_str(), "<scratch>");
+            }
         }
         out
     }
@@ -373,8 +497,10 @@ impl Redactor {
     /// A record with its message and field values cleaned.
     pub fn record(&self, mut r: Record) -> Record {
         r.message = self.clean(&r.message);
+        crate::text::scrub(&mut r.message);
         for (_, v) in &mut r.fields {
             *v = self.clean(v);
+            crate::text::scrub(v);
         }
         r
     }
@@ -415,9 +541,10 @@ mod tests {
         let mut got = Vec::new();
         let mut core = RateGate::default();
         while !ring.is_empty() {
-            let b = Batch::decode(&ring.peek_batch().encode().unwrap()).unwrap();
+            let peeked = ring.peek_batch();
+            let b = Batch::decode(&peeked.encode().unwrap()).unwrap();
             core.admit(Instant::now(), b.records.len()).unwrap();
-            ring.sent(&b);
+            ring.sent(&peeked);
             got.extend(b.records);
         }
         assert_eq!(got.len(), 301);
@@ -467,19 +594,80 @@ mod tests {
     #[test]
     fn the_accepting_side_refuses_oversize_records_and_batches() {
         let raw = |b: &Batch| serde_json::to_vec(b).unwrap();
-        let long = Batch { records: vec![Record { message: "x".repeat(MAX_MESSAGE + 1), ..rec(0) }], dropped: 0 };
+        let long = Batch { records: vec![Record { message: "x".repeat(MAX_MESSAGE + 1), ..rec(0) }], dropped: 0, upto: None };
         assert_eq!(Batch::decode(&raw(&long)).unwrap_err().kind(), ErrorKind::LogRecordTooLarge);
-        let fields = Batch { records: vec![Record { fields: vec![("k".into(), "v".into()); MAX_FIELDS + 1], ..rec(0) }], dropped: 0 };
+        let fields = Batch { records: vec![Record { fields: vec![("k".into(), "v".into()); MAX_FIELDS + 1], ..rec(0) }], dropped: 0, upto: None };
         assert_eq!(Batch::decode(&raw(&fields)).unwrap_err().kind(), ErrorKind::LogRecordTooLarge);
-        let job = Batch { records: vec![Record { job: Some("../x".into()), ..rec(0) }], dropped: 0 };
+        let job = Batch { records: vec![Record { job: Some("../x".into()), ..rec(0) }], dropped: 0, upto: None };
         assert_eq!(Batch::decode(&raw(&job)).unwrap_err().kind(), ErrorKind::LogRecordTooLarge);
-        let many = Batch { records: vec![rec(0); MAX_BATCH_RECORDS + 1], dropped: 0 };
+        let many = Batch { records: vec![rec(0); MAX_BATCH_RECORDS + 1], dropped: 0, upto: None };
         assert_eq!(Batch::decode(&raw(&many)).unwrap_err().kind(), ErrorKind::LogBatchTooLarge);
         assert_eq!(Batch::decode(&vec![b' '; MAX_BATCH_BYTES + 1]).unwrap_err().kind(), ErrorKind::LogBatchTooLarge);
         // Forward compatible: unknown fields and enum values decode.
         let newer = br#"{"records":[{"time_ms":1,"level":"notice","source":"gpu","target":"w","message":"m","colour":"red"}],"dropped":0,"x":1}"#;
         let b = Batch::decode(newer).unwrap();
         assert_eq!((b.records[0].level, b.records[0].source), (Level::Unknown, Source::Unknown));
+    }
+
+    /// Records evicted while a batch was in flight are counted once, and
+    /// accepting the batch removes only records it carried.
+    #[test]
+    fn evictions_during_a_post_do_not_eat_newer_records() {
+        let mut ring = Ring::new();
+        for i in 0..RING_RECORDS {
+            ring.push(rec(i));
+        }
+        let batch = ring.peek_batch();
+        assert_eq!(batch.upto, Some(MAX_BATCH_RECORDS as u64 - 1));
+        // While the post is in flight, new records evict the oldest 10,
+        // which are in the batch.
+        for i in RING_RECORDS..RING_RECORDS + 10 {
+            ring.push(rec(i));
+        }
+        assert_eq!(ring.dropped(), 10);
+        ring.sent(&batch);
+        assert_eq!(ring.len(), RING_RECORDS + 10 - MAX_BATCH_RECORDS, "only the batch's records still here went");
+        assert_eq!(ring.peek_batch().records[0].time_ms, MAX_BATCH_RECORDS as u64);
+        assert_eq!(ring.dropped(), 10, "the evictions after the peek are still reported");
+        // A shed counts only what it removed.
+        let mut ring = Ring::new();
+        for i in 0..20 {
+            ring.push(rec(i));
+        }
+        let batch = ring.peek_batch();
+        for i in 20..RING_RECORDS + 5 {
+            ring.push(rec(i));
+        }
+        assert_eq!(ring.dropped(), 5);
+        ring.shed(&batch);
+        assert_eq!(ring.dropped(), 5 + 15);
+        assert_eq!(ring.peek_batch().records[0].time_ms, 20);
+    }
+
+    /// The core's budget belongs to the worker id, not the connection, and
+    /// stored bytes are capped until the core prunes.
+    #[test]
+    fn the_intake_budget_survives_reconnects_and_caps_stored_bytes() {
+        let body = |n: usize| Batch { records: (0..n).map(rec).collect(), dropped: 0, upto: None }.encode().unwrap();
+        let t = Instant::now();
+        let intake = LogIntake::default();
+        let mut n = 0;
+        while intake.accept("w1", &body(MAX_BATCH_RECORDS), t, 1).is_ok() {
+            n += MAX_BATCH_RECORDS;
+        }
+        assert!(n <= RATE_BURST as usize);
+        // A new connection of the same worker gets no fresh burst.
+        assert_eq!(intake.accept("w1", &body(1), t, 2).unwrap_err().kind(), ErrorKind::LogRate);
+        assert!(intake.accept("w2", &body(1), t, 2).is_ok(), "another worker has its own budget");
+
+        let small = LogIntake::new(1000);
+        let a = small.accept("w1", &body(5), t, 7).unwrap();
+        assert_eq!(a.records[0].received_ms, 7);
+        assert!(a.bytes > 0 && small.stored("w1") == a.bytes);
+        let refused = (0..20).find_map(|_| small.accept("w1", &body(5), t, 8).err()).expect("the cap is reached");
+        assert_eq!(refused.kind(), ErrorKind::LogQuota);
+        small.released("w1", small.stored("w1"));
+        assert!(small.accept("w1", &body(5), t, 9).is_ok());
     }
 
     #[test]
@@ -521,5 +709,17 @@ mod tests {
     fn clamping_keeps_char_boundaries() {
         let r = Record { message: "é".repeat(MAX_MESSAGE), ..rec(0) }.clamp();
         assert!(r.message.len() <= MAX_MESSAGE && r.validate().is_ok());
+    }
+    /// A forged line is refused on arrival; the sender's clamp replaces it.
+    #[test]
+    fn control_characters_are_refused_on_arrival_and_scrubbed_at_the_source() {
+        let forged = Record { message: "ok\n1700000000000 Error worker::link: forged".into(), fields: vec![("k".into(), "\x1b[2J".into())], ..rec(0) };
+        let raw = serde_json::to_vec(&Batch { records: vec![forged.clone()], dropped: 0, upto: None }).unwrap();
+        assert_eq!(Batch::decode(&raw).unwrap_err().kind(), ErrorKind::TextUnprintable);
+        let c = forged.clamp();
+        assert!(c.validate().is_ok() && !c.message.contains('\n'));
+        let mut ring = Ring::default();
+        ring.push(Record { message: "\u{202E}".repeat(MAX_MESSAGE), ..rec(1) });
+        assert!(ring.peek_batch().records.iter().all(|r| r.validate().is_ok()));
     }
 }
