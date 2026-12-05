@@ -1,0 +1,117 @@
+[package]
+name = "scryer-transcode-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+scryer-transcode-link = { path = "../crates/link" }
+scryer-transcode-worker = { path = "../crates/worker" }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "rt", "time"] }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "handshake_frames"
+path = "fuzz_targets/handshake_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake_server"
+path = "fuzz_targets/handshake_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake_client"
+path = "fuzz_targets/handshake_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_open"
+path = "fuzz_targets/record_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_roundtrip"
+path = "fuzz_targets/record_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "push_stream"
+path = "fuzz_targets/push_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route"
+path = "fuzz_targets/route.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkin"
+path = "fuzz_targets/checkin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heartbeat"
+path = "fuzz_targets/heartbeat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_batch"
+path = "fuzz_targets/log_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "version"
+path = "fuzz_targets/version.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_bodies"
+path = "fuzz_targets/json_bodies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enrolment"
+path = "fuzz_targets/enrolment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guard"
+path = "fuzz_targets/guard.rs"
+test = false
+doc = false
+bench = false
