@@ -28,7 +28,7 @@ ARG SOURCE_URL=""
 ARG REVISION=""
 
 LABEL org.opencontainers.image.title="scryer-transcode-worker" \
-      org.opencontainers.image.licenses="GPL-3.0-only" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
       org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.revision="${REVISION}"
 
