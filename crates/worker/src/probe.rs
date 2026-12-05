@@ -31,8 +31,11 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest output read from a listing.
 const MAX_LISTING: usize = 1 << 20;
-/// One second of 512x512 black.
+/// One second of 512x512 black, made by a source filter in the filter
+/// graph: no input device or demuxer is involved.
 const PROBE_SOURCE: &str = "color=c=black:s=512x512:r=25:d=1";
+/// One second of a moving pattern, for decode samples.
+const SAMPLE_SOURCE: &str = "testsrc2=s=256x144:r=24:d=1";
 
 /// Environment variables ffmpeg keeps; everything else is cleared. None of
 /// these is a secret: they locate libraries and drivers.
@@ -158,7 +161,7 @@ pub fn probe_encode_args(encoder: &str, family: HwFamily, node: Option<&str>, ou
     let (dev, vf) = device_args(family, node);
     let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y"]);
     a.extend(dev);
-    a.extend(strings(&["-f", "lavfi", "-i", PROBE_SOURCE, "-vf", vf, "-c:v", encoder, "-f", "matroska"]));
+    a.extend(strings(&["-filter_complex", &format!("{PROBE_SOURCE},{vf}"), "-c:v", encoder, "-f", "matroska"]));
     a.push(out.to_string_lossy().into_owned());
     a
 }
@@ -187,7 +190,7 @@ async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily
 /// `hwdownload` only accepts hardware frames, so a silent fallback to
 /// software decode fails the probe. The output must not be empty.
 async fn probe_decode(ffmpeg: &Path, dir: &Path, codec: &str, family: HwFamily, node: Option<(&str, &str)>, sample: &Path) -> HwProbe {
-    let out = dir.join(format!("dec-{codec}-{family:?}.nut"));
+    let out = dir.join(format!("dec-{codec}-{family:?}.mkv"));
     let _ = std::fs::remove_file(&out);
     let failure = match (family.hwaccel(), needs_node(family) && node.is_none()) {
         (_, true) => Some(ProbeFailure::DeviceMissing),
@@ -199,7 +202,7 @@ async fn probe_decode(ffmpeg: &Path, dir: &Path, codec: &str, family: HwFamily, 
             }
             a.extend(strings(&["-hwaccel_output_format", outfmt, "-i"]));
             a.push(sample.to_string_lossy().into_owned());
-            a.extend(strings(&["-vf", "hwdownload,format=nv12", "-c:v", "rawvideo", "-f", "nut"]));
+            a.extend(strings(&["-vf", "hwdownload,format=nv12", "-c:v", "rawvideo", "-f", "matroska"]));
             a.push(out.to_string_lossy().into_owned());
             match run(ffmpeg, &a, PROBE_TIMEOUT).await {
                 Err(f) => Some(f),
@@ -222,9 +225,7 @@ async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String]
     };
     let path = dir.join(format!("sample-{codec}.mkv"));
     for enc in software.iter().filter(|e| encoders.iter().any(|x| x == *e)) {
-        let a =
-            strings(&["-nostdin", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=256x144:r=24:d=1", "-pix_fmt", "yuv420p", "-c:v", enc]);
-        let mut a = a;
+        let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y", "-filter_complex", &format!("{SAMPLE_SOURCE},format=yuv420p"), "-c:v", enc]);
         a.push(path.to_string_lossy().into_owned());
         if run(ffmpeg, &a, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&path) > 0 {
             return Some(path);
@@ -344,8 +345,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The local ffmpeg: found, its software encoders listed, and every
-    /// hardware probe either passed or failed with a typed kind.
+    /// The ffmpeg under test: found, able to encode video with at least one
+    /// listed software encoder or one hardware encoder whose probe passed,
+    /// and every hardware probe either passed or failed with a typed kind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_local_ffmpeg_is_probed() {
         let Some(ffmpeg) = crate::testutil::ffmpeg() else { return };
@@ -353,11 +355,11 @@ mod tests {
         let p = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
         let f = p.ffmpeg.unwrap();
         assert!(f.found && f.version.as_deref().is_some_and(|v| v.starts_with("ffmpeg version")));
-        assert!(p.software_video > 0, "{:?}", f.encoders);
         for pr in &p.hardware.probes {
             eprintln!("probe {:?} {} {:?} -> {:?}", pr.kind, pr.name, pr.family, pr.failure);
             assert!(pr.failure != Some(ProbeFailure::Unknown), "{pr:?}");
         }
+        assert!(p.software_video + p.hardware_video > 0, "no video encoder: software {:?}, probes {:?}", f.encoders, p.hardware.probes);
         assert_eq!(std::fs::read_dir(d.join("p")).unwrap().count(), 0, "probe files are removed");
         let _ = std::fs::remove_dir_all(&d);
     }

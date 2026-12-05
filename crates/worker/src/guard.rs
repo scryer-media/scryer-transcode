@@ -854,7 +854,13 @@ mod tests {
             (with(|a| a.insert(0, lit("-/vf"))), code::OPTION),
             (with(|a| a.insert(0, lit("-headers"))), code::OPTION),
             (with(|a| a.insert(0, lit("-c:m:key"))), code::OPTION),
+            // The lavfi input device is not a source format; source filters
+            // in a filter graph are not reachable either (`-lavfi` is
+            // ffmpeg's alias for `-filter_complex`).
             (with(|a| a.splice(0..0, [lit("-f"), lit("lavfi"), lit("-i"), lit("anullsrc")]).for_each(drop)), code::FORMAT),
+            (with(|a| a.splice(0..0, [lit("-filter_complex"), lit("anullsrc")]).for_each(drop)), code::OPTION),
+            (with(|a| a.splice(0..0, [lit("-lavfi"), lit("anullsrc")]).for_each(drop)), code::OPTION),
+            (with(|a| a.splice(0..0, [lit("-filter_complex_script"), lit("g.txt")]).for_each(drop)), code::OPTION),
             (set("-f", lit("hls")), code::FORMAT),
             (set("-f", lit("concat")), code::FORMAT),
             (with(|a| a.splice(7..9, []).for_each(drop)), code::INPUT),
