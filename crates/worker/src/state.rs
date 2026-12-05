@@ -1,23 +1,38 @@
-//! The worker's state folder (private): `worker.key` (the ML-DSA-87 seed),
-//! `core.addr`, `enrol.mac` and `core.pub` (the core key pinned at
-//! enrolment). The one-time enrolment token is never written anywhere;
+//! The worker's state folder (private): `worker.key` (the ML-DSA-87 seed)
+//! and the enrolment: the core's address, the core key pinned at enrolment
+//! and `enrol.mac`. The one-time enrolment token is never written anywhere;
 //! `enrol.mac` is a BLAKE3 keyed hash of the enrolment string under a key
 //! derived from the worker's seed, kept so a later start can tell the
 //! string it enrolled with from a new one.
 //!
 //! `worker.key` is written first and alone, before the first dial, so a
 //! Welcome lost after the core burned the token is retried with the same
-//! key. Then `core.addr`, `enrol.mac`, then `core.pub`: `core.pub` marks the enrolment
-//! done. Each file is replaced atomically, so any crash leaves a loadable
-//! state.
+//! key. The enrolment's three values are one file, `core.json`, replaced
+//! atomically with one rename, so a crash leaves either the whole old
+//! enrolment or the whole new one. The same values are then written to the
+//! older layout (`core.addr`, `enrol.mac`, `core.pub`) for builds that read
+//! it; a folder with `core.json` is read from it alone, and one without it
+//! (written by an older build) from the older layout.
 
 use std::path::Path;
 
 use anyhow::{anyhow, bail};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::crypto::{hex, secret_eq, unhex};
+use serde::{Deserialize, Serialize};
 
 use crate::fsx::{check_private_dir, private_dir, read_optional, write_private};
+
+/// The file holding the enrolment as one unit.
+const CORE_FILE: &str = "core.json";
+
+#[derive(Serialize, Deserialize)]
+struct CoreFile {
+    addr: String,
+    /// The pinned core key, hex.
+    core_pub: String,
+    enrol_mac: String,
+}
 
 pub struct Saved {
     pub id: Identity,
@@ -63,6 +78,20 @@ pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
     }
     let Some(key) = read_optional(&dir.join("worker.key"))? else { return Ok(None) };
     let seed: [u8; 32] = unhex(key.trim()).and_then(|v| v.try_into().ok()).ok_or_else(|| anyhow!("worker.key is not a key"))?;
+    let (core, enrol_mac) = match read_optional(&dir.join(CORE_FILE))? {
+        Some(t) => {
+            let f: CoreFile = serde_json::from_str(&t).map_err(|_| anyhow!("{CORE_FILE} is not an enrolment"))?;
+            let public = unhex(&f.core_pub).ok_or_else(|| anyhow!("{CORE_FILE} holds no core key"))?;
+            (Some((public, f.addr)), Some(f.enrol_mac))
+        }
+        None => load_older_layout(dir)?,
+    };
+    Ok(Some(Saved { id: Identity::from_seed(seed), core, enrol_mac }))
+}
+
+/// The enrolment as builds before `core.json` wrote it: three files, with
+/// `core.pub` marking the enrolment done.
+fn load_older_layout(dir: &Path) -> anyhow::Result<(Option<(Vec<u8>, String)>, Option<String>)> {
     let core = match read_optional(&dir.join("core.pub"))? {
         None => None,
         Some(p) => {
@@ -75,7 +104,7 @@ pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
         Some(_) => read_optional(&dir.join("enrol.mac"))?.map(|m| m.trim().to_string()),
         None => None,
     };
-    Ok(Some(Saved { id: Identity::from_seed(seed), core, enrol_mac }))
+    Ok((core, enrol_mac))
 }
 
 pub fn save_key(dir: &Path, id: &Identity) -> anyhow::Result<()> {
@@ -86,6 +115,14 @@ pub fn save_key(dir: &Path, id: &Identity) -> anyhow::Result<()> {
 
 pub fn save_core(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &str) -> anyhow::Result<()> {
     private_dir(dir)?;
+    let unit = CoreFile { addr: addr.to_string(), core_pub: hex(core_public), enrol_mac: enrol_mac.to_string() };
+    write_private(&dir.join(CORE_FILE), &serde_json::to_vec(&unit)?)?;
+    write_older_layout(dir, core_public, addr, enrol_mac)
+}
+
+/// The older three-file layout, written after `core.json` and never read
+/// while `core.json` is there.
+fn write_older_layout(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &str) -> anyhow::Result<()> {
     write_private(&dir.join("core.addr"), addr.as_bytes())?;
     write_private(&dir.join("enrol.mac"), enrol_mac.as_bytes())?;
     write_private(&dir.join("core.pub"), hex(core_public).as_bytes())?;
@@ -117,6 +154,51 @@ mod tests {
         std::fs::write(dir.join("worker.key"), "zz").unwrap();
         assert!(load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every point a crash can stop `save_core` at loads as the whole old
+    /// enrolment or the whole new one, whether the old one was written by
+    /// this build or in the older three-file layout.
+    #[test]
+    fn a_crash_while_saving_an_enrolment_loads_the_old_or_the_new_one_whole() {
+        let d = temp("state-crash");
+        let id = Identity::generate();
+        let old = (b"old core key".to_vec(), "127.0.0.1:1".to_string(), "old-mac".to_string());
+        let new = (b"new core key".to_vec(), "127.0.0.2:2".to_string(), "new-mac".to_string());
+        let loaded = |dir: &Path| {
+            let s = load(dir).unwrap().unwrap();
+            let (public, addr) = s.core.unwrap();
+            (public, addr, s.enrol_mac.unwrap())
+        };
+        let new_unit = || serde_json::to_vec(&CoreFile { addr: new.1.clone(), core_pub: hex(&new.0), enrol_mac: new.2.clone() }).unwrap();
+        for this_build in [false, true] {
+            let dir = d.join(format!("start-{this_build}"));
+            save_key(&dir, &id).unwrap();
+            if this_build {
+                save_core(&dir, &old.0, &old.1, &old.2).unwrap();
+            } else {
+                write_older_layout(&dir, &old.0, &old.1, &old.2).unwrap();
+            }
+            assert_eq!(loaded(&dir), old);
+            // Stopped with the new unit only in its temporary file.
+            std::fs::write(dir.join("core.tmp"), new_unit()).unwrap();
+            assert_eq!(loaded(&dir), old, "before the rename: the old enrolment");
+            // The rename done; the older files then replaced one by one.
+            write_private(&dir.join(CORE_FILE), &new_unit()).unwrap();
+            assert_eq!(loaded(&dir), new, "after the rename: the new enrolment");
+            for (file, value) in [("core.addr", new.1.as_bytes().to_vec()), ("enrol.mac", new.2.as_bytes().to_vec()), ("core.pub", hex(&new.0).into_bytes())] {
+                write_private(&dir.join(file), &value).unwrap();
+                assert_eq!(loaded(&dir), new, "after {file}");
+            }
+            // And the whole save, start to end.
+            save_core(&dir, &old.0, &old.1, &old.2).unwrap();
+            assert_eq!(loaded(&dir), old);
+        }
+        // A damaged unit is an error, not a fall back to the older files.
+        let dir = d.join("start-false");
+        std::fs::write(dir.join(CORE_FILE), b"{").unwrap();
+        assert!(load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A missing state folder is a first start; one that other users may
