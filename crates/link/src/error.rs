@@ -1,0 +1,255 @@
+//! Link errors. Every condition a caller tells apart is an [`ErrorKind`]
+//! with a stable code; the detail text beside it is for people only.
+
+use std::fmt;
+use std::io;
+
+/// Stable reason codes. A released code is never renamed or reused.
+pub mod codes {
+    /// The enrolment token is not one the core issued.
+    pub const TOKEN_UNKNOWN: &str = "LINK_TOKEN_UNKNOWN";
+    /// The enrolment token was already used by another worker key.
+    pub const TOKEN_USED: &str = "LINK_TOKEN_USED";
+    /// The enrolment token expired.
+    pub const TOKEN_EXPIRED: &str = "LINK_TOKEN_EXPIRED";
+    /// The worker was revoked. Sent only after the worker's signature checked out.
+    pub const WORKER_REVOKED: &str = "LINK_WORKER_REVOKED";
+    /// The worker key is not enrolled, or its signature did not verify.
+    pub const WORKER_UNKNOWN: &str = "LINK_WORKER_UNKNOWN";
+    /// A signature of an enrolling worker did not verify.
+    pub const SIGNATURE: &str = "LINK_SIGNATURE";
+    /// The core's key does not match the enrolment fingerprint.
+    pub const CORE_FINGERPRINT: &str = "LINK_CORE_FINGERPRINT";
+    /// The core's key is not the one pinned at enrolment.
+    pub const CORE_KEY_CHANGED: &str = "LINK_CORE_KEY_CHANGED";
+    /// The core is at its limit of handshakes in progress; try again later.
+    pub const BUSY: &str = "LINK_BUSY";
+    /// The peer speaks another version of the link.
+    pub const VERSION: &str = "LINK_VERSION";
+    /// Malformed or unexpected link data, or a refusal that was not signed
+    /// by the pinned core.
+    pub const PROTOCOL: &str = "LINK_PROTOCOL";
+    /// The handshake did not finish in time.
+    pub const TIMEOUT: &str = "LINK_TIMEOUT";
+    /// Transport failure.
+    pub const IO: &str = "LINK_IO";
+    /// A pushed message's JSON part is larger than the link allows.
+    pub const PUSH_JSON_TOO_LARGE: &str = "LINK_PUSH_JSON_TOO_LARGE";
+    /// A pushed message's attachment is larger than the link allows.
+    pub const PUSH_ATTACHMENT_TOO_LARGE: &str = "LINK_PUSH_ATTACHMENT_TOO_LARGE";
+    /// A pushed message did not decode.
+    pub const PUSH_MALFORMED: &str = "LINK_PUSH_MALFORMED";
+    /// A request or response body is larger than its bound.
+    pub const BODY_TOO_LARGE: &str = "LINK_BODY_TOO_LARGE";
+    /// An h2 stream failed or closed early.
+    pub const STREAM: &str = "LINK_STREAM";
+
+    pub const ALL: &[&str] = &[
+        TOKEN_UNKNOWN,
+        TOKEN_USED,
+        TOKEN_EXPIRED,
+        WORKER_REVOKED,
+        WORKER_UNKNOWN,
+        SIGNATURE,
+        CORE_FINGERPRINT,
+        CORE_KEY_CHANGED,
+        BUSY,
+        VERSION,
+        PROTOCOL,
+        TIMEOUT,
+        IO,
+        PUSH_JSON_TOO_LARGE,
+        PUSH_ATTACHMENT_TOO_LARGE,
+        PUSH_MALFORMED,
+        BODY_TOO_LARGE,
+        STREAM,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    TokenUnknown,
+    TokenUsed,
+    TokenExpired,
+    WorkerRevoked,
+    WorkerUnknown,
+    Signature,
+    CoreFingerprint,
+    CoreKeyChanged,
+    Busy,
+    Version,
+    Protocol,
+    Timeout,
+    Io,
+    PushJsonTooLarge,
+    PushAttachmentTooLarge,
+    PushMalformed,
+    BodyTooLarge,
+    Stream,
+}
+
+impl ErrorKind {
+    pub const ALL: &[ErrorKind] = &[
+        Self::TokenUnknown,
+        Self::TokenUsed,
+        Self::TokenExpired,
+        Self::WorkerRevoked,
+        Self::WorkerUnknown,
+        Self::Signature,
+        Self::CoreFingerprint,
+        Self::CoreKeyChanged,
+        Self::Busy,
+        Self::Version,
+        Self::Protocol,
+        Self::Timeout,
+        Self::Io,
+        Self::PushJsonTooLarge,
+        Self::PushAttachmentTooLarge,
+        Self::PushMalformed,
+        Self::BodyTooLarge,
+        Self::Stream,
+    ];
+
+    pub fn code(self) -> &'static str {
+        use codes::*;
+        match self {
+            Self::TokenUnknown => TOKEN_UNKNOWN,
+            Self::TokenUsed => TOKEN_USED,
+            Self::TokenExpired => TOKEN_EXPIRED,
+            Self::WorkerRevoked => WORKER_REVOKED,
+            Self::WorkerUnknown => WORKER_UNKNOWN,
+            Self::Signature => SIGNATURE,
+            Self::CoreFingerprint => CORE_FINGERPRINT,
+            Self::CoreKeyChanged => CORE_KEY_CHANGED,
+            Self::Busy => BUSY,
+            Self::Version => VERSION,
+            Self::Protocol => PROTOCOL,
+            Self::Timeout => TIMEOUT,
+            Self::Io => IO,
+            Self::PushJsonTooLarge => PUSH_JSON_TOO_LARGE,
+            Self::PushAttachmentTooLarge => PUSH_ATTACHMENT_TOO_LARGE,
+            Self::PushMalformed => PUSH_MALFORMED,
+            Self::BodyTooLarge => BODY_TOO_LARGE,
+            Self::Stream => STREAM,
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|k| k.code() == code)
+    }
+
+    /// Codes the core may send as a refusal (signed in the hello stage,
+    /// inside the authenticated record stream after it).
+    pub fn is_refusal_code(self) -> bool {
+        matches!(
+            self,
+            Self::TokenUnknown
+                | Self::TokenUsed
+                | Self::TokenExpired
+                | Self::WorkerRevoked
+                | Self::WorkerUnknown
+                | Self::Signature
+                | Self::Busy
+                | Self::Version
+        )
+    }
+
+    /// A decision redialling will not change: the worker stops. Everything
+    /// else (transport, timeouts, a busy core, unsigned refusals) is retried.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::TokenUnknown
+                | Self::TokenUsed
+                | Self::TokenExpired
+                | Self::WorkerRevoked
+                | Self::WorkerUnknown
+                | Self::Signature
+                | Self::CoreFingerprint
+                | Self::CoreKeyChanged
+                | Self::Version
+        )
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkError {
+    kind: ErrorKind,
+    detail: String,
+}
+
+impl LinkError {
+    pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        Self { kind, detail: detail.into() }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    pub fn is_final(&self) -> bool {
+        self.kind.is_final()
+    }
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.kind.code(), self.detail)
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+impl From<io::Error> for LinkError {
+    fn from(e: io::Error) -> Self {
+        Self::new(ErrorKind::Io, e.to_string())
+    }
+}
+
+impl From<h2::Error> for LinkError {
+    fn from(e: h2::Error) -> Self {
+        if e.is_io() { Self::new(ErrorKind::Io, e.to_string()) } else { Self::new(ErrorKind::Stream, e.to_string()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_distinct_area_prefixed_and_round_trip() {
+        let mut all = codes::ALL.to_vec();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), codes::ALL.len());
+        assert_eq!(ErrorKind::ALL.len(), codes::ALL.len());
+        for k in ErrorKind::ALL {
+            assert!(k.code().starts_with("LINK_") && k.code().chars().all(|c| c.is_ascii_uppercase() || c == '_'), "{k}");
+            assert_eq!(ErrorKind::from_code(k.code()), Some(*k));
+            assert!(codes::ALL.contains(&k.code()));
+        }
+        assert_eq!(ErrorKind::from_code("LINK_SOMETHING_ELSE"), None);
+    }
+
+    #[test]
+    fn transport_trouble_is_never_final() {
+        for k in [ErrorKind::Io, ErrorKind::Timeout, ErrorKind::Protocol, ErrorKind::Busy, ErrorKind::Stream] {
+            assert!(!k.is_final(), "{k}");
+        }
+    }
+}
