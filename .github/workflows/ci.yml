@@ -85,6 +85,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --locked --workspace
+      # The link crate on its own, with only its own features, as an
+      # application that pulls it in as a git dependency builds it.
+      - run: cargo +1.89 check --locked -p scryer-transcode-link
 
   fuzz:
     runs-on: ubuntu-26.04
