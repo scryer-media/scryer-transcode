@@ -338,7 +338,7 @@ impl Worker {
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let rechecks = self.clone();
         tokio::spawn(async move { rechecks.recheck_loop().await });
-        let saved = state::load(&self.cfg.state)?;
+        let saved = state::load(&self.cfg.state).context("state folder")?;
         let enrolled = saved.as_ref().is_some_and(|s| s.core.is_some());
         let mut pending = match (enrolled, &self.cfg.enrol) {
             (true, Some(_)) => bail!("this worker already holds an enrolment; the enrolment string is not needed"),
@@ -355,7 +355,7 @@ impl Worker {
             Some(s) => (s.id, s.core),
             None => {
                 let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id)?;
+                state::save_key(&self.cfg.state, &id).context("state folder")?;
                 (id, None)
             }
         };
@@ -378,7 +378,7 @@ impl Worker {
                 (None, None) => unreachable!("checked above"),
             };
             if core.is_none()
-                && let Some(s) = state::load(&self.cfg.state)?
+                && let Some(s) = state::load(&self.cfg.state).context("state folder")?
                 && s.core.is_some()
             {
                 core = s.core;
@@ -455,7 +455,7 @@ impl Worker {
         let link = client_handshake(tcp, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await?;
         *self.clock.lock().unwrap() = Some(link.clock);
         if token.is_some() {
-            state::save_core(&self.cfg.state, &link.core_public, addr)?;
+            state::save_core(&self.cfg.state, &link.core_public, addr).context("state folder")?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));
