@@ -14,12 +14,13 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scryer_transcode_link::api::UNIT;
 use scryer_transcode_link::crypto::{hex, random};
+use scryer_transcode_link::log::Level;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
@@ -27,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::JobCache;
 use crate::logging::Logger;
-use crate::peer::{self, Verdict};
+use crate::peer;
 
 /// Largest request head.
 pub const MAX_HEAD: usize = 16 * 1024;
@@ -43,6 +44,11 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// lookups running at once (each one is a blocking system query).
 pub const MAX_PENDING: usize = 256;
 pub const MAX_CHECKS: usize = 4;
+/// Most connections waiting at once for a starting pass's ffmpeg pid to be
+/// known. Past it a connection that no known ffmpeg owns is closed at once,
+/// so waiting connections cannot use up the [`MAX_PENDING`] slots.
+pub const MAX_PID_WAITERS: usize = 64;
+const _: () = assert!(MAX_PID_WAITERS + MAX_CHECKS < MAX_PENDING);
 /// How long a connection waits for a lookup slot.
 pub const CHECK_WAIT: Duration = Duration::from_secs(5);
 
@@ -94,6 +100,7 @@ pub fn parse_head(head: &[u8]) -> Option<(&str, &str, Option<&str>)> {
 struct Route {
     cache: Arc<JobCache>,
     pid: watch::Receiver<Option<u32>>,
+    source_failed: Arc<AtomicBool>,
 }
 
 pub struct Loopback {
@@ -105,6 +112,7 @@ pub struct Loopback {
     open: Arc<Semaphore>,
     pending: Arc<Semaphore>,
     checks: Semaphore,
+    pid_waiters: Semaphore,
     /// Bumped whenever a pass's ffmpeg pid becomes known.
     pids: watch::Sender<u64>,
     /// Connections closed because no pass's ffmpeg owned them.
@@ -116,12 +124,20 @@ pub struct RouteHandle {
     lb: Arc<Loopback>,
     id: String,
     pid: watch::Sender<Option<u32>>,
+    source_failed: Arc<AtomicBool>,
 }
 
 impl RouteHandle {
     /// The URL given to ffmpeg. It carries no secret.
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/s/{}", self.lb.port, self.id)
+    }
+
+    /// Whether an answer to the pass's ffmpeg stopped short of what it
+    /// promised because the source could not be read: ffmpeg then saw the
+    /// source end early, and its output must not be taken as complete.
+    pub fn source_failed(&self) -> bool {
+        self.source_failed.load(Ordering::Acquire)
     }
 
     /// The pass's ffmpeg started: only it is served.
@@ -152,6 +168,7 @@ impl Loopback {
             open: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             pending: Arc::new(Semaphore::new(MAX_PENDING)),
             checks: Semaphore::new(MAX_CHECKS),
+            pid_waiters: Semaphore::new(MAX_PID_WAITERS),
             pids: watch::channel(0).0,
             refused: Default::default(),
         });
@@ -169,9 +186,12 @@ impl Loopback {
                             let owner = m.owner(peer).await;
                             drop(pending);
                             // Not a pass's ffmpeg: closed at once, nothing read.
-                            let Some((id, cache)) = owner else { return };
+                            let Some((id, cache, failed)) = owner else { return };
                             let Ok(open) = m.open.clone().try_acquire_owned() else { return };
-                            let _ = m.serve(s, &id, cache).await;
+                            if let Err(e) = m.serve(s, &id, &cache).await {
+                                failed.store(true, Ordering::Release);
+                                m.log.job(Level::Warn, "loopback", cache.job(), None, format!("a source answer to ffmpeg stopped short: {e:#}"));
+                            }
                             drop(open);
                         });
                     }
@@ -189,23 +209,27 @@ impl Loopback {
     pub fn register(self: &Arc<Self>, cache: Arc<JobCache>) -> RouteHandle {
         let id = hex(&random::<16>());
         let (tx, rx) = watch::channel(None);
-        self.routes.lock().unwrap().insert(id.clone(), Route { cache, pid: rx });
-        RouteHandle { lb: self.clone(), id, pid: tx }
+        let source_failed = Arc::new(AtomicBool::new(false));
+        self.routes.lock().unwrap().insert(id.clone(), Route { cache, pid: rx, source_failed: source_failed.clone() });
+        RouteHandle { lb: self.clone(), id, pid: tx, source_failed }
     }
 
     async fn refuse(s: &mut TcpStream, status: &str) -> std::io::Result<()> {
         s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await
     }
 
-    /// The route whose ffmpeg owns the connection from `peer`, or None. Waits
-    /// for a pid only while a pass is starting its ffmpeg, and never longer
-    /// than [`PID_WAIT`].
-    async fn owner(&self, peer: SocketAddrV4) -> Option<(String, Arc<JobCache>)> {
+    /// The route whose ffmpeg owns the connection from `peer`, or None. The
+    /// known pids are checked first, all in one lookup, without waiting. Only
+    /// while a pass is starting its ffmpeg does the connection wait for a
+    /// pid, never longer than [`PID_WAIT`] and only while fewer than
+    /// [`MAX_PID_WAITERS`] connections wait.
+    async fn owner(&self, peer: SocketAddrV4) -> Option<(String, Arc<JobCache>, Arc<AtomicBool>)> {
         if !self.guard_ok {
             return None;
         }
         let deadline = tokio::time::Instant::now() + PID_WAIT;
         let mut pids = self.pids.subscribe();
+        let mut waiter = None;
         loop {
             pids.mark_unchanged();
             let (known, starting) = {
@@ -216,15 +240,21 @@ impl Loopback {
             if !known.is_empty() {
                 let _slot = tokio::time::timeout_at(deadline.max(tokio::time::Instant::now() + CHECK_WAIT), self.checks.acquire()).await.ok()?.ok()?;
                 let port = self.port;
-                let found = tokio::task::spawn_blocking(move || known.into_iter().find(|(_, pid)| peer::check(port, peer, *pid) == Verdict::Owner))
-                    .await
-                    .ok()
-                    .flatten();
-                if let Some((id, _)) = found {
-                    return self.routes.lock().unwrap().get(&id).map(|r| (id, r.cache.clone()));
+                let found = tokio::task::spawn_blocking(move || {
+                    let list: Vec<u32> = known.iter().map(|(_, pid)| *pid).collect();
+                    peer::find_owner(port, peer, &list).map(|i| known[i].0.clone())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(id) = found {
+                    return self.routes.lock().unwrap().get(&id).map(|r| (id, r.cache.clone(), r.source_failed.clone()));
                 }
             }
-            if !starting || tokio::time::timeout_at(deadline, pids.changed()).await.is_err() {
+            if starting && waiter.is_none() {
+                waiter = self.pid_waiters.try_acquire().ok();
+            }
+            if !starting || waiter.is_none() || tokio::time::timeout_at(deadline, pids.changed()).await.is_err() {
                 // Logged at 1, 2, 4, 8, ... refusals: a flood cannot flood the log.
                 let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
@@ -235,20 +265,26 @@ impl Loopback {
         }
     }
 
-    /// Serves the route `id` to its own ffmpeg's connection.
-    async fn serve(&self, mut s: TcpStream, id: &str, cache: Arc<JobCache>) -> anyhow::Result<()> {
+    /// Serves the route `id` to its own ffmpeg's connection. An error means
+    /// the source could not be read for an answer under way; a connection
+    /// that fails or closes on ffmpeg's side is not one.
+    async fn serve(&self, mut s: TcpStream, id: &str, cache: &Arc<JobCache>) -> anyhow::Result<()> {
         let Ok(head) = tokio::time::timeout(HEAD_DEADLINE, read_head(&mut s)).await else { return Ok(()) };
-        let Some(head) = head? else { return Ok(()) };
-        let Some((method, asked, range)) = parse_head(&head) else { return Ok(Self::refuse(&mut s, "400 Bad Request").await?) };
+        let Ok(Some(head)) = head else { return Ok(()) };
+        let Some((method, asked, range)) = parse_head(&head) else {
+            let _ = Self::refuse(&mut s, "400 Bad Request").await;
+            return Ok(());
+        };
         if asked != id || !(method == "GET" || method == "HEAD") {
-            return Ok(Self::refuse(&mut s, "404 Not Found").await?);
+            let _ = Self::refuse(&mut s, "404 Not Found").await;
+            return Ok(());
         }
         let size = cache.size();
         let (start, end, status) = match byte_range(range, size) {
             ByteRange::Whole => (0, size, "200 OK"),
             ByteRange::Unsatisfiable => {
                 let h = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                s.write_all(h.as_bytes()).await?;
+                let _ = s.write_all(h.as_bytes()).await;
                 return Ok(());
             }
             ByteRange::Part(a, b) => (a, b, "206 Partial Content"),
@@ -261,7 +297,9 @@ impl Loopback {
             h.push_str(&format!("Content-Range: bytes {start}-{}/{size}\r\n", end - 1));
         }
         h.push_str("\r\n");
-        s.write_all(h.as_bytes()).await?;
+        if s.write_all(h.as_bytes()).await.is_err() {
+            return Ok(());
+        }
         if method == "HEAD" {
             return Ok(());
         }
@@ -392,6 +430,7 @@ mod tests {
         let got = get(lb.port, &path).await;
         assert!(got.starts_with("HTTP/1.1 206"), "{got}");
         assert!(got.ends_with("\x07\x07\x07\x07"));
+        assert!(!route.source_failed());
         assert!(get(lb.port, "/s/00").await.starts_with("HTTP/1.1 404"));
         drop(route);
         assert_eq!(get(lb.port, &path).await, "", "a dropped route serves no one");
@@ -458,6 +497,77 @@ mod tests {
         })
         .await
         .expect("the slot is released");
+        drop(route);
+        cache.close(true);
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct Failing;
+    impl SourceRead for Failing {
+        fn read<'a>(&'a self, _h: &'a str, _o: u64, _l: u64) -> BoxFuture<'a, anyhow::Result<Bytes>> {
+            Box::pin(async move { anyhow::bail!("the core could not read the source") })
+        }
+    }
+
+    /// An answer cut short because the source could not be read is marked on
+    /// the pass's route; an answer ffmpeg reads whole is not.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_cut_short_by_the_source_marks_the_route() {
+        let shutdown = CancellationToken::new();
+        let lb = Loopback::start(shutdown.clone(), Logger::quiet()).await.unwrap();
+        let d = temp("loopback-short");
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let cache = JobCache::new("job-1", "h", 4 * UNIT, bounds, d.join("s"), Arc::new(Failing), Logger::quiet());
+        let route = lb.register(cache.clone());
+        route.set_pid(std::process::id());
+        let path = route.url().split_once(&format!(":{}", lb.port)).unwrap().1.to_string();
+        let got = get(lb.port, &path).await;
+        assert!(got.starts_with("HTTP/1.1 206") && got.ends_with("\r\n\r\n"), "headers only: {got}");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !route.source_failed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("marked");
+        drop(route);
+        cache.close(true);
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// While a pass is starting, at most `MAX_PID_WAITERS` connections wait
+    /// for its pid; one more that no known ffmpeg owns is refused at once
+    /// instead of holding a pending slot, and every waiter lets go of its
+    /// place when its wait ends.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_starting_pass_is_bounded() {
+        let shutdown = CancellationToken::new();
+        let lb = Loopback::start(shutdown.clone(), Logger::quiet()).await.unwrap();
+        let d = temp("loopback-waiters");
+        let cache = cache(&d);
+        let route = lb.register(cache.clone());
+        let start = tokio::time::Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..=MAX_PID_WAITERS {
+            let lb = lb.clone();
+            set.spawn(
+                async move { (lb.owner(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 40_000 + i as u16)).await.is_some(), tokio::time::Instant::now()) },
+            );
+        }
+        let (served, at) = tokio::time::timeout(Duration::from_secs(60), set.join_next()).await.expect("one ended").unwrap().unwrap();
+        assert!(!served);
+        assert_eq!(at, start, "refused without waiting");
+        assert_eq!(lb.pid_waiters.available_permits(), 0);
+        let mut rest = 0;
+        while let Some(r) = tokio::time::timeout(Duration::from_secs(60), set.join_next()).await.expect("waits end") {
+            let (served, at) = r.unwrap();
+            assert!(!served && at - start >= PID_WAIT);
+            rest += 1;
+        }
+        assert_eq!(rest, MAX_PID_WAITERS);
+        assert_eq!(lb.pid_waiters.available_permits(), MAX_PID_WAITERS);
         drop(route);
         cache.close(true);
         shutdown.cancel();

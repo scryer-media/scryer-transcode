@@ -39,6 +39,17 @@ pub fn check(port: u16, peer: SocketAddrV4, pid: u32) -> Verdict {
     imp::check(port, peer, pid)
 }
 
+/// Which of `pids` owns the socket at `peer`, connected to our listener on
+/// 127.0.0.1:`port`: the same answer as calling [`check`] for each pid in
+/// turn and taking the first `Owner`, with the system's connection table
+/// read once for all of them where the check reads one. Blocking.
+pub fn find_owner(port: u16, peer: SocketAddrV4, pids: &[u32]) -> Option<usize> {
+    if *peer.ip() != Ipv4Addr::LOCALHOST || pids.is_empty() {
+        return None;
+    }
+    imp::find_owner(port, peer, pids)
+}
+
 /// Connect to a listener of our own and check that the connection is ours,
 /// and that a wrong port is not found. Blocking.
 pub fn self_test() -> bool {
@@ -80,17 +91,27 @@ fn linux_inode(table: &str, port: u16, peer: SocketAddrV4) -> Option<u64> {
 mod imp {
     use super::*;
 
+    fn inode(port: u16, peer: SocketAddrV4) -> Result<u64, Verdict> {
+        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return Err(Verdict::Unavailable) };
+        linux_inode(&table, port, peer).ok_or(Verdict::NotFound)
+    }
+
+    fn holds(pid: u32, want: &str) -> bool {
+        let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
+        rd.flatten().any(|e| std::fs::read_link(e.path()).is_ok_and(|t| t.as_os_str() == want))
+    }
+
     pub fn check(port: u16, peer: SocketAddrV4, pid: u32) -> Verdict {
-        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return Verdict::Unavailable };
-        let Some(inode) = linux_inode(&table, port, peer) else { return Verdict::NotFound };
-        let want = format!("socket:[{inode}]");
-        let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Verdict::NotOwner };
-        for e in rd.flatten() {
-            if std::fs::read_link(e.path()).is_ok_and(|t| t.as_os_str() == want.as_str()) {
-                return Verdict::Owner;
-            }
-        }
-        Verdict::NotOwner
+        let inode = match inode(port, peer) {
+            Ok(i) => i,
+            Err(v) => return v,
+        };
+        if holds(pid, &format!("socket:[{inode}]")) { Verdict::Owner } else { Verdict::NotOwner }
+    }
+
+    pub fn find_owner(port: u16, peer: SocketAddrV4, pids: &[u32]) -> Option<usize> {
+        let want = format!("socket:[{}]", inode(port, peer).ok()?);
+        pids.iter().position(|pid| holds(*pid, &want))
     }
 }
 
@@ -159,6 +180,10 @@ mod imp {
         }
         Verdict::NotOwner
     }
+
+    pub fn find_owner(port: u16, peer: SocketAddrV4, pids: &[u32]) -> Option<usize> {
+        pids.iter().position(|pid| check(port, peer, *pid) == Verdict::Owner)
+    }
 }
 
 #[cfg(windows)]
@@ -170,6 +195,20 @@ mod imp {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     pub fn check(port: u16, peer: SocketAddrV4, pid: u32) -> Verdict {
+        match owner_of(port, peer) {
+            Ok(owner) if owner == pid => Verdict::Owner,
+            Ok(_) => Verdict::NotOwner,
+            Err(v) => v,
+        }
+    }
+
+    pub fn find_owner(port: u16, peer: SocketAddrV4, pids: &[u32]) -> Option<usize> {
+        let owner = owner_of(port, peer).ok()?;
+        pids.iter().position(|pid| *pid == owner)
+    }
+
+    /// The pid owning the connection's row in the TCP table.
+    fn owner_of(port: u16, peer: SocketAddrV4) -> Result<u32, Verdict> {
         let mut size = 0u32;
         let mut buf: Vec<u32> = Vec::new();
         for _ in 0..4 {
@@ -188,13 +227,13 @@ mod imp {
                 break;
             }
             if r != ERROR_INSUFFICIENT_BUFFER && r != 0 {
-                return Verdict::Unavailable;
+                return Err(Verdict::Unavailable);
             }
             buf = vec![0u32; (size as usize).div_ceil(4) + 64];
             size = (buf.len() * 4) as u32;
         }
         if buf.is_empty() {
-            return Verdict::Unavailable;
+            return Err(Verdict::Unavailable);
         }
         let n = buf[0] as usize;
         let row_words = std::mem::size_of::<MIB_TCPROW_OWNER_PID>() / 4;
@@ -202,14 +241,14 @@ mod imp {
         let peer_ip = u32::from_ne_bytes(peer.ip().octets());
         for i in 0..n {
             let at = 1 + i * row_words;
-            let Some(w) = buf.get(at..at + row_words) else { return Verdict::Unavailable };
+            let Some(w) = buf.get(at..at + row_words) else { return Err(Verdict::Unavailable) };
             // dwState, dwLocalAddr, dwLocalPort, dwRemoteAddr, dwRemotePort, dwOwningPid
             let (laddr, lport, raddr, rport, owner) = (w[1], u16::from_be(w[2] as u16), w[3], u16::from_be(w[4] as u16), w[5]);
             if laddr == peer_ip && lport == peer.port() && raddr == lo && rport == port {
-                return if owner == pid { Verdict::Owner } else { Verdict::NotOwner };
+                return Ok(owner);
             }
         }
-        Verdict::NotFound
+        Err(Verdict::NotFound)
     }
 }
 
@@ -219,6 +258,10 @@ mod imp {
 
     pub fn check(_port: u16, _peer: SocketAddrV4, _pid: u32) -> Verdict {
         Verdict::Unavailable
+    }
+
+    pub fn find_owner(_port: u16, _peer: SocketAddrV4, _pids: &[u32]) -> Option<usize> {
+        None
     }
 }
 
@@ -243,10 +286,16 @@ mod tests {
             .spawn()
             .unwrap();
         let other = check(port, me, child.id());
+        // One lookup for several pids gives what checking each one gives.
+        let own = std::process::id();
+        let found = [find_owner(port, me, &[child.id(), own]), find_owner(port, me, &[own, child.id()]), find_owner(port, me, &[child.id()])];
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(other, Verdict::NotOwner);
-        assert_eq!(check(port, me, std::process::id()), Verdict::Owner);
+        assert_eq!(check(port, me, own), Verdict::Owner);
+        assert_eq!(found, [Some(1), Some(0), None]);
+        assert_eq!(find_owner(port, me, &[]), None);
+        assert_eq!(find_owner(port.wrapping_add(1).max(1), me, &[own]), None, "a wrong port is not found");
     }
 
     #[test]

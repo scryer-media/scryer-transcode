@@ -31,6 +31,10 @@ pub const CACHE_UNITS: usize = 512;
 pub const MIN_CACHE_UNITS: usize = RUN_UNITS as usize;
 /// A slice when the core sends none (16 MiB).
 pub const DEFAULT_SLICE_UNITS: u64 = 256;
+/// READs of one span: the first try and this many more, after a pause
+/// that doubles from `FETCH_BACKOFF` each time.
+pub const FETCH_RETRIES: u32 = 2;
+pub const FETCH_BACKOFF: Duration = Duration::from_millis(500);
 
 /// The scratch bound while a hold is set: eight slices, and never less than
 /// two slices plus twice the RAM window, so the hold cannot starve a reader
@@ -189,7 +193,13 @@ struct CacheInner {
     spilling: usize,
     pinned: HashSet<u64>,
     inflight: HashSet<u64>,
-    failed: Option<String>,
+    /// The last failed READ of a unit a reader was waiting on: its failure
+    /// number and the error. Readers that were already asking when it failed
+    /// see it; a reader that asks later tries again. Kept only while a
+    /// reader waits on the unit.
+    failed: HashMap<u64, (u64, Arc<str>)>,
+    /// Failures so far (numbers the entries of `failed`).
+    fail_seq: u64,
     /// The unit ffmpeg asked for last outside the pinned pre-fetch: the
     /// window trails it. `moved` once it was set in this take-over.
     pos: u64,
@@ -248,6 +258,7 @@ impl Drop for Waiting<'_> {
                 *n -= 1;
                 if *n == 0 {
                     inner.waiting.remove(&u);
+                    inner.failed.remove(&u);
                 }
             }
         }
@@ -509,6 +520,25 @@ impl JobCache {
     }
 }
 
+/// Takes a READ's units out of `inflight` when its task ends, however it
+/// ends, and wakes the readers.
+struct Inflight<'a> {
+    cache: &'a JobCache,
+    a: u64,
+    b: u64,
+}
+
+impl Drop for Inflight<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for x in self.a..self.b {
+            inner.inflight.remove(&x);
+        }
+        drop(inner);
+        self.cache.changed.notify_waiters();
+    }
+}
+
 /// Counts one spill-folder writer out when its task ends, however it ends.
 struct WriterGuard<'a>(&'a JobCache);
 
@@ -575,7 +605,7 @@ impl JobCache {
         self.reset_counters();
         let mut inner = self.inner.lock().unwrap();
         inner.generation += 1;
-        inner.failed = None;
+        inner.failed.clear();
         inner.moved = false;
         inner.top = 0;
         let kept: HashSet<u64> = inner.units.keys().filter(|k| !inner.pinned.contains(k)).chain(inner.spilled.keys()).copied().collect();
@@ -653,8 +683,26 @@ impl JobCache {
         }
     }
 
+    /// Pin the pre-fetch a take of the job carries. It replaces the pinned
+    /// set: units pinned by an earlier take and not listed now are unpinned
+    /// and leave RAM (one already written to scratch stays there as an
+    /// ordinary spilled unit, which the window keeps or drops).
     pub(crate) fn add_prefetch(&self, units: &[PrefetchUnit], data: &Bytes) -> usize {
         let mut inner = self.inner.lock().unwrap();
+        let listed: HashSet<u64> = units.iter().map(|u| u.index).collect();
+        let unpin: Vec<u64> = inner.pinned.iter().filter(|k| !listed.contains(k)).copied().collect();
+        for k in unpin {
+            inner.pinned.remove(&k);
+            let unit = inner.units.remove(&k);
+            if inner.pinned_on_disk.remove(&k)
+                && let Some(unit) = unit
+                && !inner.spilled.contains_key(&k)
+            {
+                let len = unit.data.len() as u64;
+                inner.spilled.insert(k, Spilled { len, crc: crc64(&unit.data) });
+                inner.spill_bytes += len;
+            }
+        }
         let mut at = 0usize;
         let mut kept = 0;
         for u in units {
@@ -735,13 +783,25 @@ impl JobCache {
     }
 
     async fn fetch(self: Arc<Self>, a: u64, b: u64) {
+        // Units a..b leave `inflight` however this ends.
+        let _inflight = Inflight { cache: &self, a, b };
         let offset = a * UNIT;
         let length = (b * UNIT).min(self.size) - offset;
         let source = self.source.lock().unwrap().clone();
         let generation = self.inner.lock().unwrap().generation;
         let mut last = String::new();
-        for _ in 0..3 {
-            match source.read(&self.handle, offset, length).await {
+        for attempt in 0..=FETCH_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(FETCH_BACKOFF * (1 << (attempt - 1))).await;
+                if self.is_closed() {
+                    return;
+                }
+            }
+            let read = match tokio::time::timeout(self.data_wait, source.read(&self.handle, offset, length)).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("no answer within {:?}", self.data_wait)),
+            };
+            match read {
                 Ok(data) => {
                     self.read_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                     self.trace("fetch", a, b);
@@ -770,15 +830,17 @@ impl JobCache {
             }
         }
         let mut inner = self.inner.lock().unwrap();
-        for x in a..b {
-            inner.inflight.remove(&x);
-        }
         // A read on a link that has since been replaced fails nothing.
         if inner.generation == generation {
-            inner.failed = Some(last);
+            inner.fail_seq += 1;
+            let (seq, e): (u64, Arc<str>) = (inner.fail_seq, last.into());
+            for x in a..b {
+                if inner.waiting.contains_key(&x) {
+                    inner.failed.insert(x, (seq, e.clone()));
+                }
+            }
         }
-        drop(inner);
-        self.changed.notify_waiters();
+        // `_inflight` clears the units and wakes the readers.
     }
 
     /// Move the window to the reader and keep RAM within `cap`: drop what
@@ -947,6 +1009,7 @@ impl JobCache {
             let mut inner = self.inner.lock().unwrap();
             inner.closed = true;
             inner.units.clear();
+            inner.pinned.clear();
             inner.spilled.clear();
             inner.spill_bytes = 0;
         }
@@ -958,13 +1021,7 @@ impl JobCache {
         // closed) before the folder goes, so none can create it again.
         let me = self.clone();
         Some(tokio::spawn(async move {
-            loop {
-                let changed = me.changed.notified();
-                if me.inner.lock().unwrap().writers == 0 {
-                    break;
-                }
-                changed.await;
-            }
+            me.writers_done().await;
             let dir = me.spill.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_dir_all(dir);
@@ -973,17 +1030,41 @@ impl JobCache {
         }))
     }
 
+    /// [`close`](Self::close) without deleting, and a handle that finishes
+    /// once no task can still write into or remove from the spill folder,
+    /// so the caller may then remove the folder itself.
+    #[cfg_attr(not(test), allow(dead_code, reason = "for the cancel path, which removes the folder itself"))]
+    pub(crate) fn close_settled(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.close(false);
+        let me = self.clone();
+        tokio::spawn(async move { me.writers_done().await })
+    }
+
+    async fn writers_done(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self.inner.lock().unwrap().writers == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// The unit's bytes, fetching it (and read-ahead) when missing.
     pub async fn get(self: &Arc<Self>, u: u64) -> anyhow::Result<Bytes> {
         let deadline = tokio::time::Instant::now() + self.data_wait;
         let mut waiting = Waiting { cache: self, unit: None };
+        // Failures numbered above this happened while this reader asked.
+        let asked_at = self.inner.lock().unwrap().fail_seq;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let (ram, on_disk, pinned, ahead) = {
                 let mut inner = self.inner.lock().unwrap();
-                if let Some(e) = inner.failed.take() {
+                if let Some((seq, e)) = inner.failed.get(&u)
+                    && *seq > asked_at
+                {
                     bail!("source read failed: {e}");
                 }
                 if inner.closed {
@@ -1305,6 +1386,192 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), reader).await.expect("reader finished").unwrap();
         assert!(cache.peak_held.load(Ordering::Relaxed) as usize <= cache.hold_cap);
         cache.close(true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A source that fails reads below `bad_below` (always) and the first
+    /// `fail_first` reads, never answers the first `hang_first` reads, and
+    /// records when each read was asked for.
+    struct ScriptedSource {
+        inner: FakeSource,
+        bad_below: u64,
+        fail_first: std::sync::atomic::AtomicU32,
+        hang_first: std::sync::atomic::AtomicU32,
+        asked: Mutex<Vec<(u64, tokio::time::Instant)>>,
+    }
+
+    impl ScriptedSource {
+        fn new(size: u64) -> Self {
+            Self {
+                inner: FakeSource { size, salt: 0, read: AtomicU64::new(0) },
+                bad_below: 0,
+                fail_first: Default::default(),
+                hang_first: Default::default(),
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(u64, tokio::time::Instant)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    fn take_one(n: &std::sync::atomic::AtomicU32) -> bool {
+        n.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok()
+    }
+
+    impl SourceRead for ScriptedSource {
+        fn read<'a>(&'a self, h: &'a str, offset: u64, length: u64) -> BoxFuture<'a, anyhow::Result<Bytes>> {
+            self.asked.lock().unwrap().push((offset, tokio::time::Instant::now()));
+            Box::pin(async move {
+                if take_one(&self.hang_first) {
+                    std::future::pending::<()>().await;
+                }
+                if offset < self.bad_below || take_one(&self.fail_first) {
+                    bail!("the core could not read the source");
+                }
+                self.inner.read(h, offset, length).await
+            })
+        }
+    }
+
+    fn scripted_cache(name: &str, src: Arc<ScriptedSource>) -> (PathBuf, Arc<JobCache>) {
+        let d = temp(name);
+        let size = 8 * RUN_UNITS * UNIT;
+        let cache = JobCache::new("sample-job", "h", size, bounds(16), d.join("spill"), src, Logger::quiet());
+        (d, cache)
+    }
+
+    /// A failed READ is tried again after a pause that grows, and the reader
+    /// gets the unit once a try succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_tried_again_after_a_growing_pause() {
+        let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
+        src.fail_first.store(FETCH_RETRIES, Ordering::Relaxed);
+        let (d, cache) = scripted_cache("cache-retry", src.clone());
+        let size = cache.size();
+        assert_eq!(cache.get(0).await.unwrap().as_ref(), expect_unit(size, 0, 0).as_slice());
+        let asked = src.asked();
+        let first: Vec<_> = asked.iter().filter(|(o, _)| *o == 0).map(|(_, t)| *t).collect();
+        assert_eq!(first.len(), FETCH_RETRIES as usize + 1, "{asked:?}");
+        for (i, w) in first.windows(2).enumerate() {
+            assert!(w[1] - w[0] >= FETCH_BACKOFF * (1 << i), "pause {i}: {:?}", w[1] - w[0]);
+        }
+        wait_for(&cache, settled).await;
+        cache.close(true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A READ that fails every try fails every reader waiting on its units,
+    /// leaves nothing in flight, and does not fail reads of other units or a
+    /// later read of the same unit, which asks again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_reaches_every_waiting_reader_and_no_later_one() {
+        let mut s = ScriptedSource::new(8 * RUN_UNITS * UNIT);
+        s.bad_below = RUN_UNITS * UNIT;
+        let src = Arc::new(s);
+        let (d, cache) = scripted_cache("cache-fail", src.clone());
+        let (a, b) = tokio::join!(cache.get(0), cache.get(0));
+        for r in [a, b] {
+            let e = r.err().expect("failed");
+            assert!(format!("{e:#}").contains("could not read"), "{e:#}");
+        }
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.inflight.is_empty() && inner.failed.is_empty() && inner.waiting.is_empty());
+        }
+        let asked = src.asked().len();
+        assert_eq!(asked, FETCH_RETRIES as usize + 1, "both readers shared one READ");
+        let other = 4 * RUN_UNITS;
+        assert_eq!(cache.get(other).await.unwrap().as_ref(), expect_unit(cache.size(), other, 0).as_slice());
+        assert!(cache.get(0).await.is_err(), "still failing at the source");
+        assert!(src.asked().iter().filter(|(o, _)| *o == 0).count() > asked, "a later reader asked again");
+        wait_for(&cache, settled).await;
+        cache.close(true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A READ that never answers is given up after the data wait; its units
+    /// leave the in-flight set and the next try fetches them.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_never_answers_is_given_up_and_tried_again() {
+        let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
+        src.hang_first.store(1, Ordering::Relaxed);
+        let (d, cache) = scripted_cache("cache-hang", src.clone());
+        let start = tokio::time::Instant::now();
+        assert!(cache.get(0).await.is_err(), "the reader's own wait ran out");
+        wait_for(&cache, settled).await;
+        assert!(start.elapsed() >= cache.data_wait);
+        assert_eq!(cache.get(0).await.unwrap().as_ref(), expect_unit(cache.size(), 0, 0).as_slice());
+        assert_eq!(src.asked().iter().filter(|(o, _)| *o == 0).count(), 2);
+        cache.close(true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A pre-fetch push for `units` of a FakeSource-shaped source.
+    fn push_of(size: u64, units: &[u64]) -> (Vec<PrefetchUnit>, Bytes) {
+        let mut data = Vec::new();
+        let list = units
+            .iter()
+            .map(|&u| {
+                let b = expect_unit(size, u, 0);
+                data.extend_from_slice(&b);
+                PrefetchUnit { index: u, len: b.len() as u32, crc: crc64(&b) }
+            })
+            .collect();
+        (list, Bytes::from(data))
+    }
+
+    /// A later take of the job replaces the pinned pre-fetch: units it no
+    /// longer lists leave RAM, and one already on scratch is still served
+    /// from there, checked.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_pre_fetch_replaces_the_pinned_set() {
+        let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
+        let (d, cache) = scripted_cache("cache-repin", src.clone());
+        let size = cache.size();
+        let (list, data) = push_of(size, &[0, 1, 2]);
+        assert_eq!(cache.add_prefetch(&list, &data), 3);
+        cache.persist_pinned();
+        wait_for(&cache, |i| i.writers == 0).await;
+        cache.take_over(src.clone());
+        let (list, data) = push_of(size, &[1, 40]);
+        assert_eq!(cache.add_prefetch(&list, &data), 2);
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert_eq!(inner.pinned, HashSet::from([1, 40]));
+            assert!(!inner.units.contains_key(&0) && !inner.units.contains_key(&2), "unpinned units left RAM");
+            assert!(inner.spilled.contains_key(&0) && inner.spilled.contains_key(&2), "their scratch copies stay");
+            assert!(!inner.pinned_on_disk.contains(&0) && inner.pinned_on_disk.contains(&1));
+        }
+        assert_eq!(cache.get(2).await.unwrap().as_ref(), expect_unit(size, 2, 0).as_slice());
+        assert_eq!(cache.spill_hits.load(Ordering::Relaxed), 1, "served from scratch");
+        assert!(!src.asked().iter().any(|(o, _)| *o <= 2 * UNIT), "unit 2 not fetched");
+        // Repeated takes do not grow the pinned set.
+        for _ in 0..4 {
+            let (list, data) = push_of(size, &[3, 4]);
+            cache.add_prefetch(&list, &data);
+        }
+        assert_eq!(cache.inner.lock().unwrap().pinned, HashSet::from([3, 4]));
+        cache.close(true).unwrap().await.unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `close_settled` finishes only once no task can still write into the
+    /// spill folder, and leaves the folder in place.
+    #[tokio::test(start_paused = true)]
+    async fn close_settled_waits_for_the_writers() {
+        let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
+        let (d, cache) = scripted_cache("cache-settle", src);
+        private_dir(cache.spill_dir()).unwrap();
+        cache.inner.lock().unwrap().writers += 1;
+        let writer = WriterGuard(&cache);
+        let mut done = cache.close_settled();
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut done).await.is_err(), "a writer is still at work");
+        assert!(cache.is_closed());
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(60), done).await.expect("settled").unwrap();
+        assert!(cache.spill_dir().is_dir(), "not deleted");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
