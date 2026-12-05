@@ -1,0 +1,338 @@
+//! How one ffmpeg release on one OS spells the things that differ between
+//! releases and systems.
+//!
+//! The translator writes everything that is the same everywhere itself and
+//! asks the dialect for the rest, through the named shim points of
+//! [`Shims`]. A release line is a `Shims` value: [`BASE`] is the spelling
+//! of the floor release, and a later line copies it and replaces only the
+//! points that changed (`Shims { since: …, forced_idr: …, ..BASE }`), then
+//! goes at the end of [`LINES`]. A worker's dialect is the newest line at or
+//! below its release; a release newer than every line uses the newest one.
+//!
+//! The spellings in [`BASE`] were read from ffmpeg's own sources for 8.1
+//! and 9.1: the encoder option tables, the hwaccel and log code and the
+//! configure checks, cited at each point.
+
+use crate::codes::{self, Refusal, no};
+use crate::release::{FFMPEG_FLOOR, FfmpegRelease, Os};
+use crate::spec::{HwFamily, VideoEncoder};
+
+/// A hardware decode path: `-hwaccel <name>` and the frame format it hands
+/// the encoder (`-hwaccel_output_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hwaccel {
+    pub name: &'static str,
+    pub output_format: &'static str,
+}
+
+/// How severe an ffmpeg log line is, as the worker forwards it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Debug,
+}
+
+/// One release line's spellings. Each field is a shim point.
+#[derive(Clone, Copy)]
+pub struct Shims {
+    /// The first release this line covers.
+    pub since: FfmpegRelease,
+    /// The ffmpeg encoder name.
+    pub encoder_name: fn(VideoEncoder) -> Option<&'static str>,
+    /// The encoder option that makes a forced key frame an IDR, where the
+    /// encoder has one.
+    pub forced_idr: fn(VideoEncoder) -> Option<&'static str>,
+    /// The decode path of a hardware family on an OS; None where ffmpeg has
+    /// none.
+    pub hwaccel: fn(HwFamily, Os) -> Option<Hwaccel>,
+    /// The arguments that set ffmpeg's log level and put the level on each
+    /// line.
+    pub log_level: &'static [&'static str],
+    /// One line of ffmpeg's standard error as a level and the text with the
+    /// level tag taken out. The one place ffmpeg's log text is read.
+    pub classify_log: fn(&str) -> (LogLevel, String),
+}
+
+/// The ffmpeg encoder names (`libavcodec/allcodecs.c`). ffmpeg has no AV1
+/// VideoToolbox encoder, so there is none here either.
+fn base_encoder_name(e: VideoEncoder) -> Option<&'static str> {
+    use VideoEncoder::*;
+    Some(match e {
+        SvtAv1 => "libsvtav1",
+        Aom => "libaom-av1",
+        X265 => "libx265",
+        Av1Vaapi => "av1_vaapi",
+        HevcVaapi => "hevc_vaapi",
+        Av1Qsv => "av1_qsv",
+        HevcQsv => "hevc_qsv",
+        Av1Nvenc => "av1_nvenc",
+        HevcNvenc => "hevc_nvenc",
+        HevcVideotoolbox => "hevc_videotoolbox",
+        Av1Vulkan => "av1_vulkan",
+        HevcVulkan => "hevc_vulkan",
+        Av1Amf => "av1_amf",
+        HevcAmf => "hevc_amf",
+        Unknown => return None,
+    })
+}
+
+/// libx265 and NVENC spell it `forced-idr` (`libx265.c`, `nvenc_hevc.c`,
+/// `nvenc_av1.c`); QSV and AMF `forced_idr` (`qsvenc.h`, `amfenc_hevc.c`,
+/// `amfenc_av1.c`). SVT-AV1 and libaom make every forced key frame a key
+/// frame; VAAPI, VideoToolbox and Vulkan have no such option.
+fn base_forced_idr(e: VideoEncoder) -> Option<&'static str> {
+    use VideoEncoder::*;
+    match e {
+        X265 | Av1Nvenc | HevcNvenc => Some("-forced-idr"),
+        Av1Qsv | HevcQsv | Av1Amf | HevcAmf => Some("-forced_idr"),
+        _ => None,
+    }
+}
+
+/// D3D11VA is Windows only (configure: `d3d11va_deps`, the
+/// `ID3D11VideoDecoder` check against `windows.h d3d11.h`), and AMF decodes
+/// through it. VideoToolbox is the macOS framework (configure: the
+/// `VideoToolbox/VideoToolbox.h` checks).
+fn base_hwaccel(f: HwFamily, os: Os) -> Option<Hwaccel> {
+    let h = |name, output_format| Some(Hwaccel { name, output_format });
+    match (f, os) {
+        (HwFamily::Vaapi, _) => h("vaapi", "vaapi"),
+        (HwFamily::Qsv, _) => h("qsv", "qsv"),
+        (HwFamily::Nvenc, _) => h("cuda", "cuda"),
+        (HwFamily::Vulkan, _) => h("vulkan", "vulkan"),
+        (HwFamily::Videotoolbox, Os::Macos) => h("videotoolbox", "videotoolbox_vld"),
+        (HwFamily::Amf, Os::Windows) => h("d3d11va", "d3d11"),
+        _ => None,
+    }
+}
+
+/// `-loglevel level+info`: the `level` flag puts `[<level>] ` on the first
+/// line of each message (`fftools/opt_common.c` `opt_loglevel`,
+/// `libavutil/log.c` `format_line`). Without a leading `+` the flags are
+/// set, not added to, so ffmpeg's own collapsing of repeated lines is off
+/// and every line arrives; the worker collapses them itself.
+const BASE_LOG_LEVEL: &[&str] = &["-loglevel", "level+info"];
+
+/// The tags `get_level_str` in `libavutil/log.c` writes.
+fn level_of(tag: &str) -> Option<LogLevel> {
+    Some(match tag {
+        "panic" | "fatal" | "error" => LogLevel::Error,
+        "warning" => LogLevel::Warn,
+        "info" | "verbose" | "debug" | "trace" => LogLevel::Debug,
+        _ => return None,
+    })
+}
+
+/// A line is `[<parent> @ <ptr>] [<context> @ <ptr>] [<level>] text`, each
+/// part optional (`format_line`). The level tag is found among the leading
+/// bracket groups only; a line without one (the rest of a message, a
+/// progress line) is Debug.
+fn base_classify_log(line: &str) -> (LogLevel, String) {
+    let mut at = 0;
+    while let Some(rest) = line[at..].strip_prefix('[') {
+        let Some(end) = rest.find("] ") else { break };
+        let tag = &rest[..end];
+        let next = at + 1 + end + 2;
+        if let Some(level) = level_of(tag) {
+            return (level, format!("{}{}", &line[..at], &line[next..]));
+        }
+        if !tag.contains(" @ ") {
+            break;
+        }
+        at = next;
+    }
+    (LogLevel::Debug, line.to_string())
+}
+
+/// ffmpeg 8.1, the floor; 9.1 spells everything the same.
+pub const BASE: Shims = Shims {
+    since: FFMPEG_FLOOR,
+    encoder_name: base_encoder_name,
+    forced_idr: base_forced_idr,
+    hwaccel: base_hwaccel,
+    log_level: BASE_LOG_LEVEL,
+    classify_log: base_classify_log,
+};
+
+/// Every release line, oldest first.
+pub const LINES: &[Shims] = &[BASE];
+
+/// The spelling for one worker's ffmpeg and OS.
+#[derive(Clone, Copy)]
+pub struct Dialect {
+    pub release: FfmpegRelease,
+    pub os: Os,
+    shims: &'static Shims,
+}
+
+impl std::fmt::Debug for Dialect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Dialect(ffmpeg {} on {:?}, line {})", self.release, self.os, self.shims.since)
+    }
+}
+
+impl Dialect {
+    /// The dialect of a worker's ffmpeg. An unknown release, one below the
+    /// floor, or an OS no line covers has none.
+    pub fn for_build(release: Option<FfmpegRelease>, os: Os) -> Result<Dialect, Refusal> {
+        let Some(release) = release else { return no(codes::DIALECT, "the worker's ffmpeg release is unknown") };
+        if os == Os::Unknown {
+            return no(codes::DIALECT, "the worker's OS is not one a dialect covers");
+        }
+        match LINES.iter().rev().find(|l| l.since <= release) {
+            Some(shims) => Ok(Dialect { release, os, shims }),
+            None => no(codes::DIALECT, format!("ffmpeg {release} is below the floor {FFMPEG_FLOOR}")),
+        }
+    }
+
+    /// The release line in use.
+    pub fn line(&self) -> FfmpegRelease {
+        self.shims.since
+    }
+
+    pub fn encoder_name(&self, e: VideoEncoder) -> Option<&'static str> {
+        (self.shims.encoder_name)(e)
+    }
+
+    /// The encoder an ffmpeg encoder name stands for, if it is one a pass may
+    /// name.
+    pub fn encoder_by_name(&self, name: &str) -> Option<VideoEncoder> {
+        VideoEncoder::ALL.into_iter().find(|e| self.encoder_name(*e) == Some(name))
+    }
+
+    pub fn forced_idr(&self, e: VideoEncoder) -> Option<&'static str> {
+        (self.shims.forced_idr)(e)
+    }
+
+    pub fn hwaccel(&self, f: HwFamily) -> Option<Hwaccel> {
+        (self.shims.hwaccel)(f, self.os)
+    }
+
+    pub fn log_level(&self) -> &'static [&'static str] {
+        self.shims.log_level
+    }
+
+    pub fn classify_log(&self, line: &str) -> (LogLevel, String) {
+        (self.shims.classify_log)(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V81: FfmpegRelease = FfmpegRelease { major: 8, minor: 1 };
+    const V91: FfmpegRelease = FfmpegRelease { major: 9, minor: 1 };
+
+    #[test]
+    fn a_dialect_needs_a_known_release_at_the_floor_and_a_known_os() {
+        for os in [Os::Linux, Os::Macos, Os::Windows] {
+            for r in [V81, V91, FfmpegRelease { major: 8, minor: 2 }, FfmpegRelease { major: 12, minor: 0 }] {
+                assert_eq!(Dialect::for_build(Some(r), os).unwrap().line(), V81, "{r} {os:?}");
+            }
+            for r in [Some(FfmpegRelease { major: 8, minor: 0 }), Some(FfmpegRelease { major: 7, minor: 1 }), None] {
+                assert_eq!(Dialect::for_build(r, os).unwrap_err().code, codes::DIALECT);
+            }
+        }
+        assert_eq!(Dialect::for_build(Some(V91), Os::Unknown).unwrap_err().code, codes::DIALECT);
+    }
+
+    /// Lines are oldest first and the first is the floor, so every release
+    /// at or above the floor has exactly one line.
+    #[test]
+    fn release_lines_are_ordered_from_the_floor() {
+        assert_eq!(LINES[0].since, FFMPEG_FLOOR);
+        assert!(LINES.windows(2).all(|w| w[0].since < w[1].since));
+    }
+
+    #[test]
+    fn every_encoder_has_one_name_and_none_is_h264() {
+        let d = Dialect::for_build(Some(V91), Os::Linux).unwrap();
+        let names: Vec<&str> = VideoEncoder::ALL.iter().map(|e| d.encoder_name(*e).unwrap()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len());
+        for (e, n) in VideoEncoder::ALL.iter().zip(&names) {
+            assert!(!n.contains("264") && !n.contains("h26"), "{n}");
+            assert_eq!(d.encoder_by_name(n), Some(*e));
+            assert_eq!(HwFamily::of_encoder(n), e.family(), "{n}");
+        }
+        assert_eq!(d.encoder_name(VideoEncoder::Unknown), None);
+        assert_eq!(d.encoder_by_name("libx264"), None);
+    }
+
+    /// The OS shim point: AMF decodes through D3D11VA, which ffmpeg builds on
+    /// Windows only; VideoToolbox exists on macOS only. The other families
+    /// keep one spelling everywhere.
+    #[test]
+    fn hardware_decode_follows_the_os() {
+        let on = |os| Dialect::for_build(Some(V81), os).unwrap();
+        assert_eq!(on(Os::Windows).hwaccel(HwFamily::Amf), Some(Hwaccel { name: "d3d11va", output_format: "d3d11" }));
+        assert_eq!(on(Os::Linux).hwaccel(HwFamily::Amf), None);
+        assert_eq!(on(Os::Macos).hwaccel(HwFamily::Amf), None);
+        assert_eq!(on(Os::Macos).hwaccel(HwFamily::Videotoolbox), Some(Hwaccel { name: "videotoolbox", output_format: "videotoolbox_vld" }));
+        assert_eq!(on(Os::Linux).hwaccel(HwFamily::Videotoolbox), None);
+        assert_eq!(on(Os::Windows).hwaccel(HwFamily::Videotoolbox), None);
+        for os in [Os::Linux, Os::Macos, Os::Windows] {
+            assert_eq!(on(os).hwaccel(HwFamily::Nvenc), Some(Hwaccel { name: "cuda", output_format: "cuda" }));
+            assert_eq!(on(os).hwaccel(HwFamily::Unknown), None);
+        }
+    }
+
+    #[test]
+    fn forced_idr_is_spelt_per_encoder() {
+        let d = Dialect::for_build(Some(V81), Os::Linux).unwrap();
+        use VideoEncoder::*;
+        for (e, want) in [
+            (X265, Some("-forced-idr")),
+            (HevcNvenc, Some("-forced-idr")),
+            (Av1Nvenc, Some("-forced-idr")),
+            (HevcQsv, Some("-forced_idr")),
+            (Av1Qsv, Some("-forced_idr")),
+            (HevcAmf, Some("-forced_idr")),
+            (Av1Amf, Some("-forced_idr")),
+            (SvtAv1, None),
+            (Aom, None),
+            (HevcVaapi, None),
+            (HevcVideotoolbox, None),
+            (HevcVulkan, None),
+        ] {
+            assert_eq!(d.forced_idr(e), want, "{e:?}");
+        }
+    }
+
+    /// Lines as ffmpeg writes them with `-loglevel level+info` (no colour:
+    /// standard error is a pipe).
+    #[test]
+    fn log_lines_are_classified_by_their_level_tag() {
+        let d = Dialect::for_build(Some(V91), Os::Linux).unwrap();
+        assert_eq!(d.log_level(), ["-loglevel", "level+info"]);
+        for (line, level, text) in [
+            ("[fatal] Error opening input files: Invalid data", LogLevel::Error, "Error opening input files: Invalid data"),
+            ("[panic] Assertion failed", LogLevel::Error, "Assertion failed"),
+            ("[error] Conversion failed!", LogLevel::Error, "Conversion failed!"),
+            ("[libx265 @ 0x7f8e4c000b80] [warning] VBV underflow", LogLevel::Warn, "[libx265 @ 0x7f8e4c000b80] VBV underflow"),
+            (
+                "[vost#0:0/libx265 @ 0x6000] [enc:libx265 @ 0x6001] [error] Error while opening encoder",
+                LogLevel::Error,
+                "[vost#0:0/libx265 @ 0x6000] [enc:libx265 @ 0x6001] Error while opening encoder",
+            ),
+            ("[hevc @ 0x1] [warning] [warning] doubled", LogLevel::Warn, "[hevc @ 0x1] [warning] doubled"),
+            ("[info] Stream mapping:", LogLevel::Debug, "Stream mapping:"),
+            ("[matroska,webm @ 0x55] [verbose] Opening input", LogLevel::Debug, "[matroska,webm @ 0x55] Opening input"),
+            ("[debug] probing", LogLevel::Debug, "probing"),
+            ("[info] frame=  240 fps= 60 q=28.0 size=N/A", LogLevel::Debug, "frame=  240 fps= 60 q=28.0 size=N/A"),
+            ("  Stream #0:0 -> #0:0 (hevc (native) -> av1 (libsvtav1))", LogLevel::Debug, "  Stream #0:0 -> #0:0 (hevc (native) -> av1 (libsvtav1))"),
+            ("[out#0/matroska @ 0x2] text with [error] later", LogLevel::Debug, "[out#0/matroska @ 0x2] text with [error] later"),
+            ("[notalevel] [error] after a tag that is not a context", LogLevel::Debug, "[notalevel] [error] after a tag that is not a context"),
+            ("[error]no space", LogLevel::Debug, "[error]no space"),
+            ("[warning] ", LogLevel::Warn, ""),
+            ("", LogLevel::Debug, ""),
+            ("[", LogLevel::Debug, "["),
+        ] {
+            assert_eq!(d.classify_log(line), (level, text.to_string()), "{line:?}");
+        }
+    }
+}

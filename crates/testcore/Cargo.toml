@@ -17,6 +17,7 @@ h2 = { workspace = true }
 http = { workspace = true }
 mediaprobe = { workspace = true }
 opus1 = { workspace = true }
+scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
