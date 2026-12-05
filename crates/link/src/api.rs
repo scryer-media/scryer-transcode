@@ -3,7 +3,9 @@
 //! answers.
 //!
 //! ```text
-//! POST /v1/caps                       Capabilities                    -> 204
+//! POST /v1/checkin                    CheckIn                         -> 204
+//! POST /v1/heartbeat                  Heartbeat                       -> 204
+//! POST /v1/log                        log::Batch                      -> 204
 //! POST /v1/control                    (long-lived; pushes come back)  -> 200 + push frames
 //! GET  /v1/read/{handle}?offset=&length=                              -> 200 bytes, x-crc64-nvme
 //! PUT  /v1/up/{job}/{target}?offset=  block, x-crc64-nvme              -> 204
@@ -135,7 +137,9 @@ fn small(s: &str, max: u32) -> Option<u32> {
 /// A worker request, as the core routes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    Caps,
+    CheckIn,
+    Heartbeat,
+    Log,
     Control,
     Read { handle: String, offset: u64, length: u64 },
     UploadBlock { job: String, target: Target, offset: u64 },
@@ -148,7 +152,9 @@ impl Route {
     /// The path and query of this request.
     pub fn path(&self) -> String {
         match self {
-            Self::Caps => "/v1/caps".into(),
+            Self::CheckIn => "/v1/checkin".into(),
+            Self::Heartbeat => "/v1/heartbeat".into(),
+            Self::Log => "/v1/log".into(),
             Self::Control => "/v1/control".into(),
             Self::Read { handle, offset, length } => format!("/v1/read/{handle}?offset={offset}&length={length}"),
             Self::UploadBlock { job, target, offset } => format!("/v1/up/{job}/{}?offset={offset}", target.name()),
@@ -182,7 +188,9 @@ impl Route {
         let id = |s: &str| valid_id(s).then(|| s.to_string()).ok_or_else(bad);
         let target = |s: &str| Target::parse(s).ok_or_else(bad);
         let route = match (method, parts.as_slice(), query) {
-            ("POST", ["caps"], None) => Self::Caps,
+            ("POST", ["checkin"], None) => Self::CheckIn,
+            ("POST", ["heartbeat"], None) => Self::Heartbeat,
+            ("POST", ["log"], None) => Self::Log,
             ("POST", ["control"], None) => Self::Control,
             ("GET", ["read", h], Some(q)) => {
                 let (offset, length) = match query_pairs(q).as_deref() {
@@ -224,7 +232,9 @@ mod tests {
     #[test]
     fn routes_round_trip() {
         let all = [
-            Route::Caps,
+            Route::CheckIn,
+            Route::Heartbeat,
+            Route::Log,
             Route::Control,
             Route::Read { handle: "h-1".into(), offset: 65536, length: MAX_READ },
             Route::UploadBlock { job: "job_1".into(), target: Target::Video { run: 2, index: 17 }, offset: 1 << 20 },
@@ -240,8 +250,10 @@ mod tests {
     #[test]
     fn malformed_routes_are_refused() {
         for (m, p) in [
-            ("GET", "/v1/caps"),
-            ("POST", "/v1/caps?x=1"),
+            ("GET", "/v1/checkin"),
+            ("POST", "/v1/checkin?x=1"),
+            ("POST", "/v1/caps"),
+            ("GET", "/v1/log"),
             ("GET", "/v1/read/h?offset=0"),
             ("GET", "/v1/read/h?length=1&offset=0"),
             ("GET", "/v1/read/h?offset=0&length=0"),
@@ -256,7 +268,7 @@ mod tests {
             ("POST", "/v1/up/j/r0-side"),
             ("POST", "/v1/report/j/00"),
             ("POST", &format!("/v1/report/{}/1", "a".repeat(MAX_ID + 1))),
-            ("POST", "/v2/caps"),
+            ("POST", "/v2/heartbeat"),
         ] {
             assert!(Route::parse(m, p).is_err(), "{m} {p}");
         }

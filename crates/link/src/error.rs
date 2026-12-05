@@ -24,8 +24,10 @@ pub mod codes {
     pub const CORE_KEY_CHANGED: &str = "LINK_CORE_KEY_CHANGED";
     /// The core is at its limit of handshakes in progress; try again later.
     pub const BUSY: &str = "LINK_BUSY";
-    /// The peer speaks another version of the link.
-    pub const VERSION: &str = "LINK_VERSION";
+    /// The worker speaks only link protocols older than the core's minimum.
+    pub const PROTOCOL_TOO_OLD: &str = "LINK_PROTOCOL_TOO_OLD";
+    /// The worker speaks only link protocols newer than the core's current one.
+    pub const PROTOCOL_TOO_NEW: &str = "LINK_PROTOCOL_TOO_NEW";
     /// Malformed or unexpected link data, or a refusal that was not signed
     /// by the pinned core.
     pub const PROTOCOL: &str = "LINK_PROTOCOL";
@@ -43,6 +45,14 @@ pub mod codes {
     pub const BODY_TOO_LARGE: &str = "LINK_BODY_TOO_LARGE";
     /// An h2 stream failed or closed early.
     pub const STREAM: &str = "LINK_STREAM";
+    /// A log record, or one of its parts, is larger than the link allows.
+    pub const LOG_RECORD_TOO_LARGE: &str = "LINK_LOG_RECORD_TOO_LARGE";
+    /// A log batch holds more records or bytes than the link allows.
+    pub const LOG_BATCH_TOO_LARGE: &str = "LINK_LOG_BATCH_TOO_LARGE";
+    /// The worker sent log batches faster than the link allows.
+    pub const LOG_RATE: &str = "LINK_LOG_RATE";
+    /// A check-in or heartbeat breaks one of its bounds.
+    pub const CHECKIN_INVALID: &str = "LINK_CHECKIN_INVALID";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -54,7 +64,8 @@ pub mod codes {
         CORE_FINGERPRINT,
         CORE_KEY_CHANGED,
         BUSY,
-        VERSION,
+        PROTOCOL_TOO_OLD,
+        PROTOCOL_TOO_NEW,
         PROTOCOL,
         TIMEOUT,
         IO,
@@ -63,6 +74,10 @@ pub mod codes {
         PUSH_MALFORMED,
         BODY_TOO_LARGE,
         STREAM,
+        LOG_RECORD_TOO_LARGE,
+        LOG_BATCH_TOO_LARGE,
+        LOG_RATE,
+        CHECKIN_INVALID,
     ];
 }
 
@@ -78,7 +93,8 @@ pub enum ErrorKind {
     CoreFingerprint,
     CoreKeyChanged,
     Busy,
-    Version,
+    ProtocolTooOld,
+    ProtocolTooNew,
     Protocol,
     Timeout,
     Io,
@@ -87,6 +103,10 @@ pub enum ErrorKind {
     PushMalformed,
     BodyTooLarge,
     Stream,
+    LogRecordTooLarge,
+    LogBatchTooLarge,
+    LogRate,
+    CheckinInvalid,
 }
 
 impl ErrorKind {
@@ -100,7 +120,8 @@ impl ErrorKind {
         Self::CoreFingerprint,
         Self::CoreKeyChanged,
         Self::Busy,
-        Self::Version,
+        Self::ProtocolTooOld,
+        Self::ProtocolTooNew,
         Self::Protocol,
         Self::Timeout,
         Self::Io,
@@ -109,6 +130,10 @@ impl ErrorKind {
         Self::PushMalformed,
         Self::BodyTooLarge,
         Self::Stream,
+        Self::LogRecordTooLarge,
+        Self::LogBatchTooLarge,
+        Self::LogRate,
+        Self::CheckinInvalid,
     ];
 
     pub fn code(self) -> &'static str {
@@ -123,7 +148,8 @@ impl ErrorKind {
             Self::CoreFingerprint => CORE_FINGERPRINT,
             Self::CoreKeyChanged => CORE_KEY_CHANGED,
             Self::Busy => BUSY,
-            Self::Version => VERSION,
+            Self::ProtocolTooOld => PROTOCOL_TOO_OLD,
+            Self::ProtocolTooNew => PROTOCOL_TOO_NEW,
             Self::Protocol => PROTOCOL,
             Self::Timeout => TIMEOUT,
             Self::Io => IO,
@@ -132,6 +158,10 @@ impl ErrorKind {
             Self::PushMalformed => PUSH_MALFORMED,
             Self::BodyTooLarge => BODY_TOO_LARGE,
             Self::Stream => STREAM,
+            Self::LogRecordTooLarge => LOG_RECORD_TOO_LARGE,
+            Self::LogBatchTooLarge => LOG_BATCH_TOO_LARGE,
+            Self::LogRate => LOG_RATE,
+            Self::CheckinInvalid => CHECKIN_INVALID,
         }
     }
 
@@ -151,12 +181,14 @@ impl ErrorKind {
                 | Self::WorkerUnknown
                 | Self::Signature
                 | Self::Busy
-                | Self::Version
+                | Self::ProtocolTooOld
+                | Self::ProtocolTooNew
         )
     }
 
     /// A decision redialling will not change: the worker stops. Everything
-    /// else (transport, timeouts, a busy core, unsigned refusals) is retried.
+    /// else (transport, timeouts, a busy core, a protocol mismatch that an
+    /// upgrade of either side resolves, unsigned refusals) is retried.
     pub fn is_final(self) -> bool {
         matches!(
             self,
@@ -168,7 +200,6 @@ impl ErrorKind {
                 | Self::Signature
                 | Self::CoreFingerprint
                 | Self::CoreKeyChanged
-                | Self::Version
         )
     }
 }
@@ -247,8 +278,10 @@ mod tests {
     }
 
     #[test]
-    fn transport_trouble_is_never_final() {
-        for k in [ErrorKind::Io, ErrorKind::Timeout, ErrorKind::Protocol, ErrorKind::Busy, ErrorKind::Stream] {
+    fn transport_trouble_and_version_mismatches_are_never_final() {
+        for k in
+            [ErrorKind::Io, ErrorKind::Timeout, ErrorKind::Protocol, ErrorKind::Busy, ErrorKind::Stream, ErrorKind::ProtocolTooOld, ErrorKind::ProtocolTooNew]
+        {
             assert!(!k.is_final(), "{k}");
         }
     }

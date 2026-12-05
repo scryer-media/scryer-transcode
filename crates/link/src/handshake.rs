@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! worker                                           core
-//!   Hello {proto, mode, worker id?, ML-KEM-1024 ek, nonce} + ML-DSA-87 sig ->
-//!       <- Reply {proto, "ok"|CODE, ct, core ML-DSA-87 key, nonce} + sig over hello||reply
+//!   Hello {name, protocol range, facts, mode, worker id?, ML-KEM-1024 ek, nonce} + ML-DSA-87 sig ->
+//!       <- Reply {name, protocol range, "ok"|CODE, ct, core ML-DSA-87 key, nonce, core time} + sig over hello||reply
 //!   (worker: core key == pinned key, or BLAKE3(core key) == enrolment fingerprint)
 //!   th = BLAKE3(hello || reply)
 //!   k_w2c, k_c2w = BLAKE3 derive_key(context, shared secret || th)
@@ -19,8 +19,16 @@
 //! revoked worker apart from an unknown one only after the worker's hello
 //! signature checked out: an unknown key and a bad signature get the same
 //! answer.
+//!
+//! Versions: the first two fields of the hello and the reply (the protocol
+//! name and the sender's [`ProtocolRange`]) and the layout of a refusal
+//! stay the same in every protocol version, so a core can refuse a worker
+//! whose hello it cannot otherwise read, and the worker can read why. The
+//! core refuses a worker whose range does not overlap its own with a signed
+//! `LINK_PROTOCOL_TOO_OLD` or `LINK_PROTOCOL_TOO_NEW`; neither stops the
+//! worker for good, since upgrading either side resolves it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem1024, TryKeyInit};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -28,9 +36,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::crypto::{Identity, fingerprint, hex, random, verify, worker_id};
 use crate::error::{ErrorKind, LinkError};
 use crate::record::{Direction, SecureStream};
+use crate::version::{HelloFacts, ProtocolRange, negotiate};
 
-/// The protocol name and version carried in every hello and reply.
-pub const PROTO: &str = "scryer-transcode-link/1";
+/// The protocol name, the first field of every hello and reply. The
+/// version travels beside it as a [`ProtocolRange`].
+pub const PROTO: &str = "scryer-transcode-link";
 const KDF_W2C: &str = "scryer-media transcode-link/1 2026-12-04 record key worker to core";
 const KDF_C2W: &str = "scryer-media transcode-link/1 2026-12-04 record key core to worker";
 /// Largest handshake frame either side reads.
@@ -77,10 +87,33 @@ pub fn untlv(mut b: &[u8], n: usize) -> Result<Vec<&[u8]>, LinkError> {
     Ok(out)
 }
 
+/// The two fields every hello and reply starts with, in every protocol
+/// version: the protocol name and the sender's range.
+pub fn parse_head(frame: &[u8]) -> Result<ProtocolRange, LinkError> {
+    let mut b = frame;
+    let mut field = || -> Result<&[u8], LinkError> {
+        if b.len() < 4 {
+            return Err(proto_err("short handshake field"));
+        }
+        let len = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        if b.len() - 4 < len {
+            return Err(proto_err("short handshake field"));
+        }
+        let (f, rest) = b[4..].split_at(len);
+        b = rest;
+        Ok(f)
+    };
+    if field()? != PROTO.as_bytes() {
+        return Err(proto_err("not the transcode link"));
+    }
+    ProtocolRange::from_bytes(field()?).ok_or_else(|| proto_err("protocol range"))
+}
+
 /// A worker's hello, parsed (not yet verified).
 #[derive(Debug)]
 pub struct Hello<'a> {
-    pub proto: &'a [u8],
+    pub range: ProtocolRange,
+    pub facts: HelloFacts,
     pub enrol: bool,
     /// Raw 32-byte worker id when `enrol` is false.
     pub worker_id: &'a [u8],
@@ -90,35 +123,64 @@ pub struct Hello<'a> {
     pub sig: &'a [u8],
 }
 
+/// Parse a protocol 1 hello.
 pub fn parse_hello(hello: &[u8]) -> Result<Hello<'_>, LinkError> {
-    let f = untlv(hello, 6)?;
-    let enrol = match f[1] {
+    let range = parse_head(hello)?;
+    let f = untlv(hello, 8)?;
+    let facts = HelloFacts::decode(f[2])?;
+    let enrol = match f[3] {
         b"enrol" => true,
         b"known" => false,
         _ => return Err(proto_err("hello mode")),
     };
-    if (enrol && !f[2].is_empty()) || (!enrol && f[2].len() != 32) || f[3].len() != EK_LEN || f[4].len() != NONCE_LEN {
+    if (enrol && !f[4].is_empty()) || (!enrol && f[4].len() != 32) || f[5].len() != EK_LEN || f[6].len() != NONCE_LEN {
         return Err(proto_err("hello field sizes"));
     }
-    let signed = &hello[..hello.len() - (4 + f[5].len())];
-    Ok(Hello { proto: f[0], enrol, worker_id: f[2], ek: f[3], signed, sig: f[5] })
+    let signed = &hello[..hello.len() - (4 + f[7].len())];
+    Ok(Hello { range, facts, enrol, worker_id: f[4], ek: f[5], signed, sig: f[7] })
 }
 
-/// The core's reply, parsed (not yet verified).
+/// The core's reply or refusal, parsed (not yet verified). This layout is
+/// the same in every protocol version.
 #[derive(Debug)]
 pub struct Reply<'a> {
-    pub proto: &'a [u8],
+    pub range: ProtocolRange,
     pub status: &'a [u8],
     pub ct: &'a [u8],
     pub core_public: &'a [u8],
+    /// The core's clock when it answered, in Unix milliseconds.
+    pub core_time_ms: u64,
     pub signed: &'a [u8],
     pub sig: &'a [u8],
 }
 
 pub fn parse_reply(reply: &[u8]) -> Result<Reply<'_>, LinkError> {
-    let f = untlv(reply, 6)?;
-    let signed = &reply[..reply.len() - (4 + f[5].len())];
-    Ok(Reply { proto: f[0], status: f[1], ct: f[2], core_public: f[3], signed, sig: f[5] })
+    let range = parse_head(reply)?;
+    let f = untlv(reply, 8)?;
+    let core_time_ms = u64::from_be_bytes(f[6].try_into().map_err(|_| proto_err("core time"))?);
+    let signed = &reply[..reply.len() - (4 + f[7].len())];
+    Ok(Reply { range, status: f[2], ct: f[3], core_public: f[4], core_time_ms, signed, sig: f[7] })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The worker's clock against the core's, read from the reply: the core's
+/// time lies within `offset_ms ± uncertainty_ms` of the worker's (half the
+/// round trip either way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockReading {
+    /// Core time minus worker time at the moment the core answered.
+    pub offset_ms: i64,
+    pub uncertainty_ms: u64,
+}
+
+impl ClockReading {
+    /// The least the clocks can be apart, given the uncertainty.
+    pub fn least_skew_ms(self) -> u64 {
+        self.offset_ms.unsigned_abs().saturating_sub(self.uncertainty_ms)
+    }
 }
 
 /// The worker's Finish, parsed (not yet verified).
@@ -170,9 +232,13 @@ fn keys(shared: &[u8], th: &[u8; 32]) -> (zeroize::Zeroizing<[u8; 32]>, zeroize:
 }
 
 /// A hello-stage refusal, signed by the core over the hello it answers:
-/// `{proto, CODE, "", core public key, "", sig("refuse" || hello || first five fields)}`.
+/// `{name, core range, CODE, "", core public key, "", core time, sig("refuse" || hello || first seven fields)}`.
 pub fn refusal_frame(core: &Identity, hello: &[u8], kind: ErrorKind) -> Vec<u8> {
-    let body = tlv(&[PROTO.as_bytes(), kind.code().as_bytes(), b"", core.public(), b""]);
+    refusal_frame_with(core, hello, kind, ProtocolRange::OURS)
+}
+
+fn refusal_frame_with(core: &Identity, hello: &[u8], kind: ErrorKind, range: ProtocolRange) -> Vec<u8> {
+    let body = tlv(&[PROTO.as_bytes(), &range.to_bytes(), kind.code().as_bytes(), b"", core.public(), b"", &now_ms().to_be_bytes()]);
     let sig = core.sign(&[b"refuse", hello, &body]);
     let mut out = body;
     out.extend_from_slice(&tlv(&[&sig]));
@@ -200,44 +266,63 @@ pub struct ClientLink<S> {
     pub stream: SecureStream<S>,
     pub core_public: Vec<u8>,
     pub worker_id: String,
+    /// The protocol version this connection speaks.
+    pub protocol: u32,
+    pub core_range: ProtocolRange,
+    pub clock: ClockReading,
 }
 
-/// Worker side. `token` is set only at enrolment. The whole exchange is
-/// bounded by `limit`.
+/// What the worker sends in its hello.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientHello<'a> {
+    /// Set only at enrolment.
+    pub token: Option<&'a str>,
+    pub name: &'a str,
+    pub facts: &'a HelloFacts,
+}
+
+/// Worker side. The whole exchange is bounded by `limit`.
 pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
     me: &Identity,
     pin: &CorePin,
-    token: Option<&str>,
-    name: &str,
+    hello: ClientHello<'_>,
     limit: Duration,
 ) -> Result<ClientLink<S>, LinkError> {
-    timed(limit, client_inner(io, me, pin, token, name)).await
+    timed(limit, client_inner(io, me, pin, hello, ProtocolRange::OURS)).await
 }
 
 async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     me: &Identity,
     pin: &CorePin,
-    token: Option<&str>,
-    name: &str,
+    h: ClientHello<'_>,
+    ours: ProtocolRange,
 ) -> Result<ClientLink<S>, LinkError> {
+    let (token, name) = (h.token, h.name);
     if name.len() > MAX_NAME || token.is_some_and(|t| t.len() > MAX_TOKEN) {
         return Err(proto_err("worker name or token too long"));
+    }
+    let facts = h.facts.encode();
+    if facts.len() > crate::version::MAX_HELLO_FACTS {
+        return Err(proto_err("hello facts too long"));
     }
     let (dk, ek) = MlKem1024::generate_keypair();
     let ek_bytes = ek.to_bytes();
     let my_id = blake3::hash(me.public());
     let (mode, wid): (&[u8], &[u8]) = if token.is_some() { (b"enrol", b"") } else { (b"known", my_id.as_bytes()) };
     let nonce_w: [u8; NONCE_LEN] = random();
-    let body = tlv(&[PROTO.as_bytes(), mode, wid, &ek_bytes, &nonce_w]);
+    let body = tlv(&[PROTO.as_bytes(), &ours.to_bytes(), &facts, mode, wid, &ek_bytes, &nonce_w]);
     let sig = me.sign(&[b"hello", &body]);
     let mut hello = body;
     hello.extend_from_slice(&tlv(&[&sig]));
+    let (sent_at, sent_wall) = (Instant::now(), now_ms());
     write_frame(&mut io, &hello).await?;
 
     let reply_bytes = read_frame(&mut io).await?;
+    let rtt_ms = sent_at.elapsed().as_millis() as u64;
     let reply = parse_reply(&reply_bytes)?;
+    let clock = ClockReading { offset_ms: reply.core_time_ms as i64 - (sent_wall + rtt_ms / 2) as i64, uncertainty_ms: rtt_ms.div_ceil(2) };
     let pinned = match pin {
         CorePin::Fingerprint(fp) => fingerprint(reply.core_public).eq_ignore_ascii_case(fp.trim()),
         CorePin::Key(k) => k.as_slice() == reply.core_public,
@@ -247,14 +332,16 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
         let kind = std::str::from_utf8(reply.status).ok().and_then(ErrorKind::from_code).filter(|k| k.is_refusal_code());
         if let Some(kind) = kind {
             if pinned && verify(reply.core_public, &[b"refuse", &hello, reply.signed], reply.sig) {
-                return Err(LinkError::new(kind, "the core refused the hello"));
+                let r = reply.range;
+                return Err(LinkError::new(kind, format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current)));
             }
         }
         return Err(proto_err("a hello refusal that the pinned core did not sign"));
     }
-    if reply.proto != PROTO.as_bytes() {
-        return Err(LinkError::new(ErrorKind::Version, format!("the core speaks {:?}", String::from_utf8_lossy(reply.proto))));
-    }
+    // The core judged the ranges already; a core that says yes to a range
+    // it shares nothing with is broken.
+    let reply_range = reply.range;
+    let protocol = negotiate(ours, reply.range).map_err(|_| proto_err("the core accepted a protocol range it does not share"))?;
     if !pinned {
         return Err(match pin {
             CorePin::Fingerprint(_) => LinkError::new(ErrorKind::CoreFingerprint, "the core key does not match the enrolment fingerprint"),
@@ -283,7 +370,7 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
         let kind = std::str::from_utf8(status).ok().and_then(ErrorKind::from_code).filter(|k| k.is_refusal_code()).unwrap_or(ErrorKind::Protocol);
         return Err(LinkError::new(kind, "the core refused the worker"));
     }
-    Ok(ClientLink { stream, core_public, worker_id: String::from_utf8_lossy(wid).into_owned() })
+    Ok(ClientLink { stream, core_public, worker_id: String::from_utf8_lossy(wid).into_owned(), protocol, core_range: reply_range, clock })
 }
 
 /// What the core knows about a worker id.
@@ -316,6 +403,12 @@ pub struct Accepted {
     pub worker_id: String,
     pub name: String,
     pub enrolled_now: bool,
+    /// The protocol version this connection speaks.
+    pub protocol: u32,
+    pub worker_range: ProtocolRange,
+    /// What the worker said about itself in its signed hello. The core
+    /// judges it with [`crate::version::judge`].
+    pub facts: HelloFacts,
 }
 
 /// A fixed key to spend the same verification work on for an unknown
@@ -333,7 +426,7 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     policy: &dyn ServerPolicy,
     limit: Duration,
 ) -> Result<(SecureStream<S>, Accepted), LinkError> {
-    timed(limit, server_inner(io, me, policy)).await
+    timed(limit, server_inner(io, me, policy, ProtocolRange::OURS)).await
 }
 
 /// Read a hello and answer it with a signed `LINK_BUSY` refusal: the worker
@@ -341,7 +434,7 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn refuse_busy<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, me: &Identity, limit: Duration) -> Result<(), LinkError> {
     timed(limit, async {
         let hello = read_frame(&mut io).await?;
-        parse_hello(&hello)?;
+        parse_head(&hello)?;
         write_frame(&mut io, &refusal_frame(me, &hello, ErrorKind::Busy)).await?;
         Ok(())
     })
@@ -352,14 +445,20 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     me: &Identity,
     policy: &dyn ServerPolicy,
+    ours: ProtocolRange,
 ) -> Result<(SecureStream<S>, Accepted), LinkError> {
     let hello_bytes = read_frame(&mut io).await?;
+    let refuse = |kind: ErrorKind| refusal_frame_with(me, &hello_bytes, kind, ours);
+    // The head alone decides whether the rest can be read at all.
+    let worker_range = parse_head(&hello_bytes)?;
+    let protocol = match negotiate(ours, worker_range) {
+        Ok(p) => p,
+        Err(kind) => {
+            write_frame(&mut io, &refuse(kind)).await?;
+            return Err(LinkError::new(kind, format!("the worker speaks link protocols {} to {}", worker_range.min, worker_range.current)));
+        }
+    };
     let hello = parse_hello(&hello_bytes)?;
-    let refuse = |kind: ErrorKind| refusal_frame(me, &hello_bytes, kind);
-    if hello.proto != PROTO.as_bytes() {
-        write_frame(&mut io, &refuse(ErrorKind::Version)).await?;
-        return Err(LinkError::new(ErrorKind::Version, format!("the worker speaks {:?}", String::from_utf8_lossy(hello.proto))));
-    }
     let mut known: Option<(Vec<u8>, String, String)> = None;
     if !hello.enrol {
         let wid = hex(hello.worker_id);
@@ -389,7 +488,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let ek = ml_kem::ml_kem_1024::EncapsulationKey::new_from_slice(hello.ek).map_err(|_| proto_err("bad ML-KEM key"))?;
     let (ct, shared) = ek.encapsulate();
     let nonce_c: [u8; NONCE_LEN] = random();
-    let body = tlv(&[PROTO.as_bytes(), b"ok", &ct, me.public(), &nonce_c]);
+    let body = tlv(&[PROTO.as_bytes(), &ours.to_bytes(), b"ok", &ct, me.public(), &nonce_c, &now_ms().to_be_bytes()]);
     let sig = me.sign(&[b"reply", &hello_bytes, &body]);
     let mut reply = body;
     reply.extend_from_slice(&tlv(&[&sig]));
@@ -408,7 +507,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
                 write_frame(&mut stream, &welcome_refuse(ErrorKind::WorkerUnknown)).await?;
                 return Err(LinkError::new(ErrorKind::WorkerUnknown, "worker finish signature"));
             }
-            Accepted { worker_id: wid, name: stored_name, enrolled_now: false }
+            Accepted { worker_id: wid, name: stored_name, enrolled_now: false, protocol, worker_range, facts: hello.facts.clone() }
         }
         None => {
             if !verify(fin.public, &[b"hello", hello.signed], hello.sig) || !verify(fin.public, &[b"finish", &th], fin.sig) {
@@ -420,7 +519,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
                 write_frame(&mut stream, &welcome_refuse(kind)).await?;
                 return Err(LinkError::new(kind, format!("enrolment of {name}")));
             }
-            Accepted { worker_id: worker_id(fin.public), name, enrolled_now: true }
+            Accepted { worker_id: worker_id(fin.public), name, enrolled_now: true, protocol, worker_range, facts: hello.facts.clone() }
         }
     };
     write_frame(&mut stream, &tlv(&[b"ok", accepted.worker_id.as_bytes()])).await?;
@@ -456,6 +555,38 @@ mod tests {
         }
     }
 
+    fn facts() -> HelloFacts {
+        use crate::version::{Distribution, Platform, Semver};
+        HelloFacts { worker_version: Semver::parse("1.2.3").unwrap(), platform: Platform::this_build(), distribution: Distribution::Standalone }
+    }
+
+    async fn dial(
+        io: tokio::io::DuplexStream,
+        worker: &Identity,
+        pin: &CorePin,
+        token: Option<&str>,
+        range: ProtocolRange,
+    ) -> Result<ClientLink<tokio::io::DuplexStream>, LinkError> {
+        let f = facts();
+        timed(T, client_inner(io, worker, pin, ClientHello { token, name: "Fixture Worker", facts: &f }, range)).await
+    }
+
+    async fn run_with(
+        core: &Arc<Identity>,
+        policy: &Arc<Policy>,
+        worker: &Identity,
+        pin: CorePin,
+        token: Option<&str>,
+        worker_range: ProtocolRange,
+        core_range: ProtocolRange,
+    ) -> (Result<ClientLink<tokio::io::DuplexStream>, LinkError>, Result<Accepted, LinkError>) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (c, p) = (core.clone(), policy.clone());
+        let server = tokio::spawn(async move { timed(T, server_inner(b, &c, p.as_ref(), core_range)).await.map(|(_, acc)| acc) });
+        let client = dial(a, worker, &pin, token, worker_range).await;
+        (client, server.await.unwrap())
+    }
+
     async fn run(
         core: &Arc<Identity>,
         policy: &Arc<Policy>,
@@ -463,11 +594,7 @@ mod tests {
         pin: CorePin,
         token: Option<&str>,
     ) -> (Result<ClientLink<tokio::io::DuplexStream>, LinkError>, Result<Accepted, LinkError>) {
-        let (a, b) = tokio::io::duplex(1 << 16);
-        let (c, p) = (core.clone(), policy.clone());
-        let server = tokio::spawn(async move { server_handshake(b, &c, p.as_ref(), T).await.map(|(_, acc)| acc) });
-        let client = client_handshake(a, worker, &pin, token, "Fixture Worker", T).await;
-        (client, server.await.unwrap())
+        run_with(core, policy, worker, pin, token, ProtocolRange::OURS, ProtocolRange::OURS).await
     }
 
     #[tokio::test]
@@ -479,18 +606,59 @@ mod tests {
             let (a, b) = tokio::io::duplex(1 << 16);
             let (c, p) = (core.clone(), policy.clone());
             let server = tokio::spawn(async move { server_handshake(b, &c, p.as_ref(), T).await });
-            let mut client = client_handshake(a, &worker, &pin, token, "Fixture Worker", T).await.unwrap();
+            let f = facts();
+            let mut client = client_handshake(a, &worker, &pin, ClientHello { token, name: "Fixture Worker", facts: &f }, T).await.unwrap();
             let (mut s, acc) = server.await.unwrap().unwrap();
             assert_eq!(acc.name, "Fixture Worker");
             assert_eq!(acc.worker_id, worker.fingerprint());
             assert_eq!(client.worker_id, worker.fingerprint());
             assert_eq!(acc.enrolled_now, token.is_some());
+            assert_eq!(acc.facts, f);
+            assert_eq!((acc.protocol, client.protocol), (crate::PROTOCOL_VERSION, crate::PROTOCOL_VERSION));
+            assert_eq!(acc.worker_range, ProtocolRange::OURS);
+            assert_eq!(client.core_range, ProtocolRange::OURS);
+            // Same clock on both ends: the reading brackets zero.
+            assert!(client.clock.least_skew_ms() == 0, "{:?}", client.clock);
             client.stream.write_all(b"ping").await.unwrap();
             client.stream.flush().await.unwrap();
             let mut got = [0u8; 4];
             s.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"ping");
         }
+    }
+
+    /// §9.6 and §7.6: a worker whose protocols do not overlap the core's is
+    /// refused in the hello with a signed code that does not stop it for
+    /// good; overlapping ranges agree on the newest shared version.
+    #[tokio::test]
+    async fn protocol_ranges_are_refused_or_negotiated_in_the_hello() {
+        let core = Arc::new(Identity::generate());
+        let worker = Identity::generate();
+        let policy = Arc::new(Policy::default());
+        let pin = || CorePin::Key(core.public().to_vec());
+        run(&core, &policy, &worker, CorePin::Fingerprint(core.fingerprint()), Some("good")).await.0.unwrap();
+        let r = |current, min| ProtocolRange { current, min };
+        for (w, c, want) in [(r(1, 1), r(3, 2), ErrorKind::ProtocolTooOld), (r(5, 4), r(3, 2), ErrorKind::ProtocolTooNew)] {
+            let (client, server) = run_with(&core, &policy, &worker, pin(), None, w, c).await;
+            let e = client.err().unwrap();
+            assert_eq!(e.kind(), want);
+            assert!(!e.is_final(), "{e}");
+            assert!(e.detail().contains("2 to 3"), "{e}");
+            assert_eq!(server.unwrap_err().kind(), want);
+        }
+        // An unsigned version refusal is a transport failure, like any other.
+        let e = refused_with(
+            |_| tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), ErrorKind::ProtocolTooOld.code().as_bytes(), b"", b"", b"", &[0; 8], b""]),
+            pin(),
+        )
+        .await;
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        // Overlapping ranges: the newest version both speak. Only protocol
+        // 1 exists, so a newer worker still has to include it.
+        let (client, server) = run_with(&core, &policy, &worker, pin(), None, r(4, 1), ProtocolRange::OURS).await;
+        assert_eq!(client.unwrap().protocol, 1);
+        let acc = server.unwrap();
+        assert_eq!((acc.protocol, acc.worker_range), (1, r(4, 1)));
     }
 
     #[tokio::test]
@@ -526,7 +694,15 @@ mod tests {
         let (cc, p) = (core.clone(), policy.clone());
         let server = tokio::spawn(async move { server_handshake(b, &cc, p.as_ref(), T).await.map(|_| ()) });
         let (_, ek) = MlKem1024::generate_keypair();
-        let body = tlv(&[PROTO.as_bytes(), b"known", blake3::hash(worker.public()).as_bytes(), &ek.to_bytes(), &random::<32>()]);
+        let body = tlv(&[
+            PROTO.as_bytes(),
+            &ProtocolRange::OURS.to_bytes(),
+            &facts().encode(),
+            b"known",
+            blake3::hash(worker.public()).as_bytes(),
+            &ek.to_bytes(),
+            &random::<32>(),
+        ]);
         let sig = Identity::generate().sign(&[b"hello", &body]);
         let mut hello = body;
         hello.extend_from_slice(&tlv(&[&sig]));
@@ -543,7 +719,7 @@ mod tests {
             let hello = read_frame(&mut b).await.unwrap();
             write_frame(&mut b, &make(&hello)).await.unwrap();
         });
-        let err = client_handshake(a, &Identity::generate(), &pin, None, "Fixture Worker", T).await.err().expect("refused");
+        let err = dial(a, &Identity::generate(), &pin, None, ProtocolRange::OURS).await.err().expect("refused");
         server.await.unwrap();
         err
     }
@@ -554,7 +730,11 @@ mod tests {
     async fn hello_refusals_count_only_when_signed_by_the_pinned_core() {
         let core = Arc::new(Identity::generate());
         let pin = || CorePin::Key(core.public().to_vec());
-        let e = refused_with(|_| tlv(&[PROTO.as_bytes(), ErrorKind::WorkerRevoked.code().as_bytes(), b"", b"", b"", b""]), pin()).await;
+        let e = refused_with(
+            |_| tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), ErrorKind::WorkerRevoked.code().as_bytes(), b"", b"", b"", &[0; 8], b""]),
+            pin(),
+        )
+        .await;
         assert!(!e.is_final(), "unsigned refusal honoured: {e}");
         let other = Identity::generate();
         let e = refused_with(move |h| refusal_frame(&other, h, ErrorKind::WorkerRevoked), pin()).await;
@@ -583,7 +763,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(1 << 16);
         let c = core.clone();
         let server = tokio::spawn(async move { refuse_busy(b, &c, T).await });
-        let e = client_handshake(a, &Identity::generate(), &CorePin::Key(core.public().to_vec()), None, "w", T).await.err().unwrap();
+        let e = dial(a, &Identity::generate(), &CorePin::Key(core.public().to_vec()), None, ProtocolRange::OURS).await.err().unwrap();
         assert_eq!(e.kind(), ErrorKind::Busy);
         server.await.unwrap().unwrap();
     }
@@ -591,18 +771,36 @@ mod tests {
     #[tokio::test]
     async fn a_silent_peer_times_out() {
         let (a, _b) = tokio::io::duplex(1 << 16);
-        let e = client_handshake(a, &Identity::generate(), &CorePin::Key(vec![]), None, "w", Duration::from_millis(50)).await.err().unwrap();
+        let f = facts();
+        let e = client_handshake(a, &Identity::generate(), &CorePin::Key(vec![]), ClientHello { token: None, name: "w", facts: &f }, Duration::from_millis(50))
+            .await
+            .err()
+            .unwrap();
         assert_eq!(e.kind(), ErrorKind::Timeout);
         assert!(!e.is_final());
     }
 
     #[test]
+    fn clock_readings_allow_for_the_round_trip() {
+        assert_eq!(ClockReading { offset_ms: 400_000, uncertainty_ms: 50 }.least_skew_ms(), 399_950);
+        assert_eq!(ClockReading { offset_ms: -40, uncertainty_ms: 50 }.least_skew_ms(), 0);
+        assert_eq!(ClockReading { offset_ms: i64::MIN, uncertainty_ms: 0 }.least_skew_ms(), 1 << 63);
+    }
+
+    #[test]
     fn parsers_refuse_malformed_frames() {
+        let range = ProtocolRange::OURS.to_bytes();
+        let f = facts().encode();
         assert!(untlv(&[0, 0, 0, 5, 1], 1).is_err());
         assert!(untlv(&[0, 0, 0, 0, 9], 1).is_err());
-        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), b"other", b"", &[0; EK_LEN], &[0; 32], b""])).is_err());
-        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), b"known", b"short", &[0; EK_LEN], &[0; 32], b""])).is_err());
-        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), b"enrol", b"", &[0; EK_LEN], &[0; 32], b"s"])).is_ok());
+        assert!(parse_head(&tlv(&[b"something-else", &range])).is_err());
+        assert!(parse_head(&tlv(&[PROTO.as_bytes(), &[0; 8]])).is_err());
+        assert_eq!(parse_head(&tlv(&[PROTO.as_bytes(), &range, b"anything a later version adds"])).unwrap(), ProtocolRange::OURS);
+        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), &range, &f, b"other", b"", &[0; EK_LEN], &[0; 32], b""])).is_err());
+        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), &range, &f, b"known", b"short", &[0; EK_LEN], &[0; 32], b""])).is_err());
+        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), &range, b"{}", b"enrol", b"", &[0; EK_LEN], &[0; 32], b"s"])).is_err());
+        assert!(parse_hello(&tlv(&[PROTO.as_bytes(), &range, &f, b"enrol", b"", &[0; EK_LEN], &[0; 32], b"s"])).is_ok());
+        assert!(parse_reply(&tlv(&[PROTO.as_bytes(), &range, b"ok", b"", b"", b"", &[0; 7], b""])).is_err());
         assert!(parse_finish(&tlv(&[&[b'x'; MAX_TOKEN + 1], b"", b"", b""])).is_err());
     }
 }

@@ -5,31 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorKind, LinkError};
 
-/// The worker's description of itself, sent once per connection. The core
-/// composes every argument list from this.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub protocol_version: u32,
-    pub worker_version: String,
-    pub ffmpeg_version: String,
-    pub ffprobe_version: String,
-    pub encoders: Vec<String>,
-    pub decoders: Vec<String>,
-    pub hwaccels: Vec<String>,
-    /// Hardware encoders that passed a trial encode on this worker, and the
-    /// ones that were listed but failed (with ffmpeg's error text).
-    pub hw_encoders: Vec<HwTrial>,
-    /// Hardware decode of each source codec, proven by a trial decode whose
-    /// frames had to stay on the device.
-    pub hw_decoders: Vec<HwTrial>,
-    /// The worker was started hardware-only. The core enforces its own
-    /// record of the worker's policy; this is what the worker was told.
-    pub hardware_only: bool,
-    /// The all-in-one image's package pin, when the worker runs in it.
-    #[serde(default)]
-    pub image: Option<serde_json::Value>,
-}
-
 /// Hardware families the core knows how to compose a pipeline for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +15,9 @@ pub enum HwFamily {
     Videotoolbox,
     Vulkan,
     Amf,
+    /// A family a newer worker knows and this build does not.
+    #[serde(other)]
+    Unknown,
 }
 
 impl HwFamily {
@@ -56,28 +34,17 @@ impl HwFamily {
     }
 
     /// The `-hwaccel` name and `-hwaccel_output_format` for decode.
-    pub fn hwaccel(self) -> (&'static str, &'static str) {
-        match self {
+    pub fn hwaccel(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
             Self::Vaapi => ("vaapi", "vaapi"),
             Self::Qsv => ("qsv", "qsv"),
             Self::Nvenc => ("cuda", "cuda"),
             Self::Videotoolbox => ("videotoolbox", "videotoolbox_vld"),
             Self::Vulkan => ("vulkan", "vulkan"),
             Self::Amf => ("d3d11va", "d3d11"),
-        }
+            Self::Unknown => return None,
+        })
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HwTrial {
-    /// Encoder name (`av1_vaapi`) for encoders, codec name (`h264`) for decoders.
-    pub name: String,
-    pub family: HwFamily,
-    /// Device path when the family takes one (`/dev/dri/renderD128`).
-    pub device: Option<String>,
-    pub ok: bool,
-    /// ffmpeg's error text when the trial failed (for the operator).
-    pub error: Option<String>,
 }
 
 /// One ffmpeg argument. Only `Lit` is free text, and the worker's guard
@@ -89,8 +56,9 @@ pub enum Arg {
     Lit(String),
     /// A plain file name inside the run's own scratch folder.
     Scratch(String),
-    /// A hardware device path. The worker accepts only a device one of its
-    /// own trials proved.
+    /// A hardware device by the id the worker's check-in gave it. The worker
+    /// resolves it to the device and accepts only a device one of its own
+    /// probes proved; device paths never travel on the link.
     Device(String),
     /// The job's source as the worker serves it to its own ffmpeg. Only
     /// valid as an input, right after `-f <one of SOURCE_FORMATS>`.
@@ -146,6 +114,14 @@ pub enum Push {
     /// First push of every session: the jobs the core may still give this
     /// worker. Kept spill of any other job is deleted.
     Retain { jobs: Vec<String> },
+    /// Run the scratch write test and the hardware probes again now (once
+    /// the worker is idle), then send a new check-in.
+    Recheck,
+    /// The least severe log level the worker sends from now on.
+    LogLevel { level: crate::log::Level },
+    /// A push a newer core sends that this build does not know. Ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `POST /v1/crcs/{handle}` after a worker restart: the units the worker
@@ -204,6 +180,9 @@ pub enum PassEnd {
     PassUploadFailed,
     /// The worker could not start or watch ffmpeg.
     PassWorkerError,
+    /// An end a newer worker reports that this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a worker's source cache did, counted since the cache was made or
@@ -254,6 +233,10 @@ pub struct PassReport {
     pub wall_ms: u64,
     pub peak_scratch_bytes: u64,
     pub cache: CacheFacts,
+    /// With [`PassEnd::PassRefused`]: the health problems that made the
+    /// worker refuse the pass, with the same codes its check-in shows.
+    #[serde(default)]
+    pub problems: Vec<crate::checkin::Problem>,
 }
 
 /// Largest push JSON and attachment the worker accepts.

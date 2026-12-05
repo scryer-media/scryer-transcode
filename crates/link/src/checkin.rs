@@ -1,0 +1,830 @@
+//! The worker's check-in and heartbeat.
+//!
+//! ```text
+//! POST /v1/checkin    CheckIn     at connect, and whenever a static fact changes (rev + 1)
+//! POST /v1/heartbeat  Heartbeat   every heartbeat interval: the changing facts only
+//! ```
+//!
+//! A [`CheckIn`] holds what does not change while the worker runs (or
+//! changes only when the write test or the hardware probes run again) plus
+//! the current [`Status`]. A [`Heartbeat`] holds only the [`Status`], which
+//! names the check-in revision it belongs to, so the core can tell when it
+//! missed a check-in.
+//!
+//! Privacy: no host name (the worker name is sent only when the operator
+//! set one), no user names, no paths (scratch is described by an optional
+//! operator label and devices by ids the worker gives them), no
+//! environment, no IP addresses.
+//!
+//! Every list and string has a bound, checked by [`CheckIn::decode`] and
+//! [`Heartbeat::decode`] on the accepting side and by `encode` on the
+//! sending side. Forward compatibility follows [`crate::version`]: unknown
+//! fields are ignored, later fields default, enums decode unknown values
+//! to `Unknown`, and an unknown problem keeps its code.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ErrorKind, LinkError};
+use crate::handshake::ClockReading;
+use crate::messages::HwFamily;
+use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
+
+/// Largest encoded check-in and heartbeat.
+pub const MAX_CHECKIN: usize = 64 * 1024;
+pub const MAX_HEARTBEAT: usize = 8 * 1024;
+/// Longest free-text field (versions for people, OS and CPU names).
+pub const MAX_TEXT: usize = 256;
+/// Longest name, label, encoder name or device id.
+pub const MAX_NAME: usize = 64;
+/// Most encoders, devices, probes and problems listed.
+pub const MAX_ENCODERS: usize = 128;
+pub const MAX_DEVICES: usize = 16;
+pub const MAX_PROBES: usize = 128;
+pub const MAX_PROBLEMS: usize = 32;
+/// Clocks further apart than this (after allowing for the handshake's
+/// round trip) are a [`ProblemCode::ClockSkew`].
+pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+
+/// Whether the worker runs in a container. `Unknown` when the worker cannot
+/// tell; it never guesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    Container,
+    Native,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the runtime kind rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEvidence {
+    /// Linux: `/.dockerenv`, which Docker creates in every container.
+    DockerEnvFile,
+    /// Linux: `/run/.containerenv`, which Podman creates in every container.
+    PodmanEnvFile,
+    /// The all-in-one image's launcher said so.
+    ContainerImage,
+    /// macOS: no container runtime runs macOS programs, so a worker built
+    /// for macOS runs natively.
+    DarwinHost,
+    /// Nothing the worker can check settles it.
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Runtime {
+    pub kind: RuntimeKind,
+    pub evidence: RuntimeEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct System {
+    pub os: Os,
+    /// Distribution or product name (`Debian GNU/Linux`, `macOS`), and its
+    /// version. Inside a container these describe the image, not the host.
+    #[serde(default)]
+    pub os_name: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    /// Kernel release; on Linux this is the host's, container or not.
+    #[serde(default)]
+    pub kernel: Option<String>,
+    pub arch: Arch,
+    #[serde(default)]
+    pub cpu_model: Option<String>,
+    /// Threads the worker may run on (affinity and container quota applied).
+    pub cpu_threads: u32,
+    #[serde(default)]
+    pub memory_total_bytes: Option<u64>,
+    /// A container's memory limit, when one is set below the total.
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FfmpegSource {
+    /// The ffmpeg shipped in the all-in-one image.
+    Bundled,
+    /// An ffmpeg the operator provides.
+    Operator,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ffmpeg {
+    pub found: bool,
+    /// ffmpeg's own version line, for people. Never compared.
+    #[serde(default)]
+    pub version: Option<String>,
+    pub source: FfmpegSource,
+    /// Software encoders the worker would use that this ffmpeg has.
+    #[serde(default)]
+    pub encoders: Vec<String>,
+}
+
+/// A GPU device the worker found, by the id it gave it (`gpu0`).
+/// [`crate::messages::Arg::Device`] names devices by this id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDevice {
+    pub id: String,
+    /// Families whose probes ran on this device.
+    #[serde(default)]
+    pub families: Vec<HwFamily>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeKind {
+    Encode,
+    Decode,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a hardware probe failed. Each is decided from what the worker saw
+/// of the process, never from ffmpeg's log text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailure {
+    /// The family needs a device and none was found.
+    DeviceMissing,
+    /// ffmpeg could not be started.
+    SpawnFailed,
+    /// ffmpeg exited non-zero or was killed by a signal.
+    ExitedNonZero,
+    /// The probe ran past its time limit and was stopped.
+    Timeout,
+    /// ffmpeg exited 0 but produced no output (or, for decode, frames that
+    /// left the device).
+    NoOutput,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One real probe encode or decode on hardware.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwProbe {
+    pub kind: ProbeKind,
+    /// Encoder name (`hevc_vaapi`) or decoded codec name (`h264`).
+    pub name: String,
+    pub family: HwFamily,
+    #[serde(default)]
+    pub device: Option<String>,
+    /// `None` when the probe passed.
+    #[serde(default)]
+    pub failure: Option<ProbeFailure>,
+}
+
+impl HwProbe {
+    pub fn passed(&self) -> bool {
+        self.failure.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hardware {
+    #[serde(default)]
+    pub devices: Vec<GpuDevice>,
+    #[serde(default)]
+    pub probes: Vec<HwProbe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchConfig {
+    /// The operator's label for the scratch folder, if one was set.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Below this much free space the worker takes no job.
+    pub floor_bytes: u64,
+}
+
+/// The step of the scratch write test that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteStage {
+    Create,
+    Write,
+    Sync,
+    ReadBack,
+    /// Read back fine, but not the bytes written.
+    Mismatch,
+    Remove,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The operating system's reason, from the typed error kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IoKind {
+    PermissionDenied,
+    NotFound,
+    StorageFull,
+    ReadOnly,
+    TimedOut,
+    Other,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<std::io::ErrorKind> for IoKind {
+    fn from(k: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind as K;
+        match k {
+            K::PermissionDenied => Self::PermissionDenied,
+            K::NotFound => Self::NotFound,
+            K::StorageFull | K::QuotaExceeded => Self::StorageFull,
+            K::ReadOnlyFilesystem => Self::ReadOnly,
+            K::TimedOut => Self::TimedOut,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFailure {
+    pub stage: WriteStage,
+    pub io: IoKind,
+}
+
+/// The last scratch write test: create, write, fsync, read back and delete
+/// a small file in the scratch folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteTest {
+    /// Seconds since it ran.
+    pub age_s: u64,
+    #[serde(default)]
+    pub failure: Option<WriteFailure>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchStatus {
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub free_bytes: Option<u64>,
+    #[serde(default)]
+    pub below_floor: bool,
+    /// Bytes of source spilled to scratch by the cache.
+    #[serde(default)]
+    pub spill_bytes: u64,
+    #[serde(default)]
+    pub write_test: Option<WriteTest>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum JobState {
+    #[default]
+    Idle,
+    /// Holding a job; `run` while a pass of it runs. Progress travels with
+    /// the pass's uploads and report, not here.
+    Running {
+        job: String,
+        #[serde(default)]
+        run: Option<u32>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// A health problem's stable code. A code this build does not know is kept
+/// as [`ProblemCode::Other`] so it can still be shown.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ProblemCode {
+    ScratchNotWritable,
+    ScratchBelowFloor,
+    FfmpegMissing,
+    NoUsableEncoder,
+    HardwareOnlyWithoutHardware,
+    ClockSkew,
+    Other(String),
+}
+
+/// Stable codes of [`ProblemCode`].
+pub mod codes {
+    /// The scratch write test failed.
+    pub const SCRATCH_NOT_WRITABLE: &str = "WORKER_SCRATCH_NOT_WRITABLE";
+    /// Free space on the scratch volume is below the configured floor.
+    pub const SCRATCH_BELOW_FLOOR: &str = "WORKER_SCRATCH_BELOW_FLOOR";
+    /// No ffmpeg was found, or it did not run.
+    pub const FFMPEG_MISSING: &str = "WORKER_FFMPEG_MISSING";
+    /// ffmpeg runs but offers no encoder the worker would use.
+    pub const NO_USABLE_ENCODER: &str = "WORKER_NO_USABLE_ENCODER";
+    /// The worker is hardware-only and no hardware encoder passed a probe.
+    pub const HARDWARE_ONLY_WITHOUT_HARDWARE: &str = "WORKER_HARDWARE_ONLY_WITHOUT_HARDWARE";
+    /// The worker's clock is further from the core's than the bound.
+    pub const CLOCK_SKEW: &str = "WORKER_CLOCK_SKEW";
+    pub const ALL: &[&str] = &[SCRATCH_NOT_WRITABLE, SCRATCH_BELOW_FLOOR, FFMPEG_MISSING, NO_USABLE_ENCODER, HARDWARE_ONLY_WITHOUT_HARDWARE, CLOCK_SKEW];
+}
+
+impl ProblemCode {
+    pub const KNOWN: &[ProblemCode] =
+        &[Self::ScratchNotWritable, Self::ScratchBelowFloor, Self::FfmpegMissing, Self::NoUsableEncoder, Self::HardwareOnlyWithoutHardware, Self::ClockSkew];
+
+    pub fn code(&self) -> &str {
+        match self {
+            Self::ScratchNotWritable => codes::SCRATCH_NOT_WRITABLE,
+            Self::ScratchBelowFloor => codes::SCRATCH_BELOW_FLOOR,
+            Self::FfmpegMissing => codes::FFMPEG_MISSING,
+            Self::NoUsableEncoder => codes::NO_USABLE_ENCODER,
+            Self::HardwareOnlyWithoutHardware => codes::HARDWARE_ONLY_WITHOUT_HARDWARE,
+            Self::ClockSkew => codes::CLOCK_SKEW,
+            Self::Other(c) => c,
+        }
+    }
+
+    /// Unknown codes must still look like codes: SCREAMING_SNAKE, bounded.
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some(k) = Self::KNOWN.iter().find(|k| k.code() == s) {
+            return Some(k.clone());
+        }
+        let ok = !s.is_empty() && s.len() <= MAX_NAME && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        ok.then(|| Self::Other(s.to_string()))
+    }
+
+    /// The worker takes no job while this problem stands, and refuses a
+    /// pass with it.
+    pub fn blocks_jobs(&self) -> bool {
+        !matches!(self, Self::ClockSkew | Self::Other(_))
+    }
+}
+
+impl fmt::Display for ProblemCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl Serialize for ProblemCode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.code())
+    }
+}
+
+impl<'de> Deserialize<'de> for ProblemCode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        ProblemCode::parse(&s).ok_or_else(|| serde::de::Error::custom("not a problem code"))
+    }
+}
+
+/// One health problem. The facts behind it are fields, not prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    pub code: ProblemCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_failure: Option<WriteFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_bytes: Option<u64>,
+    /// Core time minus worker time, and the bound it broke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_ms: Option<u64>,
+}
+
+impl Problem {
+    pub fn new(code: ProblemCode) -> Self {
+        Self { code, write_failure: None, free_bytes: None, floor_bytes: None, skew_ms: None, bound_ms: None }
+    }
+}
+
+/// What [`assess`] judges health from.
+#[derive(Debug, Clone, Default)]
+pub struct HealthInputs {
+    pub ffmpeg_found: bool,
+    /// Software encoders the worker would use that ffmpeg offers.
+    pub software_encoders: usize,
+    /// Hardware encoders that passed a probe.
+    pub hardware_encoders: usize,
+    pub hardware_only: bool,
+    /// The last write test's failure, if it failed.
+    pub write_failure: Option<WriteFailure>,
+    pub free_bytes: Option<u64>,
+    pub floor_bytes: u64,
+    /// The handshake's clock reading, when there was one.
+    pub clock: Option<ClockReading>,
+}
+
+/// The health problems these facts amount to. The worker runs it for every
+/// check-in and heartbeat and refuses jobs on any problem that
+/// [`ProblemCode::blocks_jobs`].
+pub fn assess(i: &HealthInputs) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if let Some(f) = i.write_failure {
+        out.push(Problem { write_failure: Some(f), ..Problem::new(ProblemCode::ScratchNotWritable) });
+    }
+    if let Some(free) = i.free_bytes
+        && free < i.floor_bytes
+    {
+        out.push(Problem { free_bytes: Some(free), floor_bytes: Some(i.floor_bytes), ..Problem::new(ProblemCode::ScratchBelowFloor) });
+    }
+    if !i.ffmpeg_found {
+        out.push(Problem::new(ProblemCode::FfmpegMissing));
+    } else if i.hardware_only {
+        if i.hardware_encoders == 0 {
+            out.push(Problem::new(ProblemCode::HardwareOnlyWithoutHardware));
+        }
+    } else if i.software_encoders + i.hardware_encoders == 0 {
+        out.push(Problem::new(ProblemCode::NoUsableEncoder));
+    }
+    if let Some(c) = i.clock
+        && c.least_skew_ms() > MAX_CLOCK_SKEW_MS
+    {
+        out.push(Problem { skew_ms: Some(c.offset_ms), bound_ms: Some(MAX_CLOCK_SKEW_MS), ..Problem::new(ProblemCode::ClockSkew) });
+    }
+    out
+}
+
+/// What changes while the worker runs. Sent in every check-in and
+/// heartbeat; gathering it reads counters and asks the OS for free space
+/// and memory, and writes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    /// The check-in revision these facts go with.
+    pub checkin_rev: u64,
+    pub uptime_s: u64,
+    #[serde(default)]
+    pub memory_available_bytes: Option<u64>,
+    #[serde(default)]
+    pub scratch: ScratchStatus,
+    /// Seconds since the hardware probes last ran.
+    #[serde(default)]
+    pub probes_age_s: Option<u64>,
+    #[serde(default)]
+    pub job: JobState,
+    #[serde(default)]
+    pub health: Vec<Problem>,
+}
+
+/// `POST /v1/checkin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckIn {
+    /// Bumped whenever a fact below changes; the first check-in of a
+    /// worker process is 1.
+    pub rev: u64,
+    /// The worker name the operator set, if any. Never the host name.
+    #[serde(default)]
+    pub worker_name: Option<String>,
+    pub worker_version: Semver,
+    pub protocol: ProtocolRange,
+    pub distribution: Distribution,
+    pub runtime: Runtime,
+    pub system: System,
+    pub ffmpeg: Ffmpeg,
+    #[serde(default)]
+    pub hardware: Hardware,
+    #[serde(default)]
+    pub hardware_only: bool,
+    /// The cache's RAM cap.
+    pub cache_ram_cap_bytes: u64,
+    pub scratch: ScratchConfig,
+    pub status: Status,
+}
+
+/// `POST /v1/heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    /// Counts up from 1 on each connection.
+    pub seq: u64,
+    pub status: Status,
+}
+
+fn bad(what: impl Into<String>) -> LinkError {
+    LinkError::new(ErrorKind::CheckinInvalid, what)
+}
+
+fn text(s: &Option<String>, max: usize, what: &str) -> Result<(), LinkError> {
+    match s {
+        Some(s) if s.len() > max => Err(bad(format!("{what} longer than {max} bytes"))),
+        _ => Ok(()),
+    }
+}
+
+fn name(s: &str, what: &str) -> Result<(), LinkError> {
+    if s.is_empty() || s.len() > MAX_NAME || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
+        return Err(bad(format!("{what} is not a short name")));
+    }
+    Ok(())
+}
+
+fn count<T>(v: &[T], max: usize, what: &str) -> Result<(), LinkError> {
+    if v.len() > max { Err(bad(format!("more than {max} {what}"))) } else { Ok(()) }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(b: &[u8], max: usize) -> Result<T, LinkError> {
+    if b.len() > max {
+        return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", b.len())));
+    }
+    serde_json::from_slice(b).map_err(|e| bad(e.to_string()))
+}
+
+fn encode<T: Serialize>(v: &T, max: usize) -> Result<Vec<u8>, LinkError> {
+    let b = serde_json::to_vec(v).map_err(|e| bad(e.to_string()))?;
+    if b.len() > max {
+        return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", b.len())));
+    }
+    Ok(b)
+}
+
+impl Status {
+    pub fn validate(&self) -> Result<(), LinkError> {
+        count(&self.health, MAX_PROBLEMS, "problems")?;
+        if let JobState::Running { job, .. } = &self.job
+            && !crate::api::valid_id(job)
+        {
+            return Err(bad("job id"));
+        }
+        Ok(())
+    }
+}
+
+impl CheckIn {
+    pub fn validate(&self) -> Result<(), LinkError> {
+        if self.rev == 0 {
+            return Err(bad("check-in revision 0"));
+        }
+        text(&self.worker_name, crate::handshake::MAX_NAME, "worker name")?;
+        let s = &self.system;
+        text(&s.os_name, MAX_TEXT, "OS name")?;
+        text(&s.os_version, MAX_TEXT, "OS version")?;
+        text(&s.kernel, MAX_TEXT, "kernel")?;
+        text(&s.cpu_model, MAX_TEXT, "CPU model")?;
+        text(&self.ffmpeg.version, MAX_TEXT, "ffmpeg version")?;
+        count(&self.ffmpeg.encoders, MAX_ENCODERS, "encoders")?;
+        self.ffmpeg.encoders.iter().try_for_each(|e| name(e, "encoder"))?;
+        count(&self.hardware.devices, MAX_DEVICES, "devices")?;
+        for d in &self.hardware.devices {
+            name(&d.id, "device id")?;
+            count(&d.families, 16, "families")?;
+        }
+        count(&self.hardware.probes, MAX_PROBES, "probes")?;
+        for p in &self.hardware.probes {
+            name(&p.name, "probe name")?;
+            if let Some(d) = &p.device {
+                name(d, "device id")?;
+            }
+        }
+        if let Some(l) = &self.scratch.label {
+            name(l, "scratch label")?;
+        }
+        if self.status.checkin_rev != self.rev {
+            return Err(bad("status of another check-in revision"));
+        }
+        self.status.validate()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, LinkError> {
+        self.validate()?;
+        encode(self, MAX_CHECKIN)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, LinkError> {
+        let c: Self = decode(b, MAX_CHECKIN)?;
+        c.validate()?;
+        Ok(c)
+    }
+}
+
+impl Heartbeat {
+    pub fn encode(&self) -> Result<Vec<u8>, LinkError> {
+        self.status.validate()?;
+        encode(self, MAX_HEARTBEAT)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, LinkError> {
+        let h: Self = decode(b, MAX_HEARTBEAT)?;
+        h.status.validate()?;
+        Ok(h)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::version::Platform;
+
+    pub(crate) fn sample() -> CheckIn {
+        let p = Platform::this_build();
+        CheckIn {
+            rev: 1,
+            worker_name: Some("Fixture Worker".into()),
+            worker_version: Semver::this_build(),
+            protocol: ProtocolRange::OURS,
+            distribution: Distribution::Container,
+            runtime: Runtime { kind: RuntimeKind::Container, evidence: RuntimeEvidence::ContainerImage },
+            system: System {
+                os: p.os,
+                os_name: Some("Fixture OS".into()),
+                os_version: Some("1".into()),
+                kernel: None,
+                arch: p.arch,
+                cpu_model: Some("Fixture CPU".into()),
+                cpu_threads: 8,
+                memory_total_bytes: Some(1 << 34),
+                memory_limit_bytes: None,
+            },
+            ffmpeg: Ffmpeg {
+                found: true,
+                version: Some("ffmpeg version n8.0".into()),
+                source: FfmpegSource::Bundled,
+                encoders: vec!["libsvtav1".into(), "libopus".into()],
+            },
+            hardware: Hardware {
+                devices: vec![GpuDevice { id: "gpu0".into(), families: vec![HwFamily::Vaapi] }],
+                probes: vec![
+                    HwProbe { kind: ProbeKind::Encode, name: "hevc_vaapi".into(), family: HwFamily::Vaapi, device: Some("gpu0".into()), failure: None },
+                    HwProbe {
+                        kind: ProbeKind::Encode,
+                        name: "av1_vaapi".into(),
+                        family: HwFamily::Vaapi,
+                        device: Some("gpu0".into()),
+                        failure: Some(ProbeFailure::ExitedNonZero),
+                    },
+                ],
+            },
+            hardware_only: false,
+            cache_ram_cap_bytes: 1 << 30,
+            scratch: ScratchConfig { label: Some("fast-ssd".into()), floor_bytes: 10 << 30 },
+            status: Status {
+                checkin_rev: 1,
+                uptime_s: 3,
+                memory_available_bytes: Some(1 << 33),
+                scratch: ScratchStatus {
+                    total_bytes: Some(1 << 40),
+                    free_bytes: Some(1 << 39),
+                    below_floor: false,
+                    spill_bytes: 0,
+                    write_test: Some(WriteTest { age_s: 3, failure: None }),
+                },
+                probes_age_s: Some(3),
+                job: JobState::Idle,
+                health: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn check_ins_round_trip_and_bounds_hold_on_both_sides() {
+        let c = sample();
+        assert_eq!(CheckIn::decode(&c.encode().unwrap()).unwrap(), c);
+        let mut big = sample();
+        big.ffmpeg.encoders = vec!["x".into(); MAX_ENCODERS + 1];
+        assert_eq!(big.encode().unwrap_err().kind(), ErrorKind::CheckinInvalid);
+        let raw = serde_json::to_vec(&big).unwrap();
+        assert_eq!(CheckIn::decode(&raw).unwrap_err().kind(), ErrorKind::CheckinInvalid, "the accepting side checks too");
+        let mut long = sample();
+        long.system.cpu_model = Some("x".repeat(MAX_TEXT + 1));
+        assert!(CheckIn::decode(&serde_json::to_vec(&long).unwrap()).is_err());
+        let mut path = sample();
+        path.hardware.devices[0].id = "/dev/dri/renderD128".into();
+        assert!(CheckIn::decode(&serde_json::to_vec(&path).unwrap()).is_err(), "device paths are not ids");
+        let mut label = sample();
+        label.scratch.label = Some("/srv/scratch".into());
+        assert!(CheckIn::decode(&serde_json::to_vec(&label).unwrap()).is_err(), "a label is not a path");
+        assert_eq!(CheckIn::decode(&vec![b' '; MAX_CHECKIN + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);
+        let mut stale = sample();
+        stale.status.checkin_rev = 2;
+        assert!(CheckIn::decode(&serde_json::to_vec(&stale).unwrap()).is_err());
+    }
+
+    #[test]
+    fn heartbeats_stay_small() {
+        let mut s = sample().status;
+        s.job = JobState::Running { job: "job_1".into(), run: Some(2) };
+        s.health = assess(&HealthInputs {
+            ffmpeg_found: false,
+            write_failure: Some(WriteFailure { stage: WriteStage::Sync, io: IoKind::StorageFull }),
+            free_bytes: Some(1),
+            floor_bytes: 2,
+            clock: Some(ClockReading { offset_ms: -900_000, uncertainty_ms: 10 }),
+            ..Default::default()
+        });
+        let h = Heartbeat { seq: 1, status: s };
+        let b = h.encode().unwrap();
+        assert!(b.len() < 1024, "{} bytes", b.len());
+        assert_eq!(Heartbeat::decode(&b).unwrap(), h);
+        let mut bad_job = h.clone();
+        bad_job.status.job = JobState::Running { job: "../x".into(), run: None };
+        assert!(Heartbeat::decode(&serde_json::to_vec(&bad_job).unwrap()).is_err());
+        assert_eq!(Heartbeat::decode(&vec![b' '; MAX_HEARTBEAT + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);
+    }
+
+    #[test]
+    fn messages_from_a_newer_worker_decode() {
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["field_from_the_future"] = serde_json::json!({"x": 1});
+        v["runtime"]["kind"] = "microvm".into();
+        v["runtime"]["evidence"] = "hypervisor_leaf".into();
+        v["ffmpeg"]["source"] = "network".into();
+        v["hardware"]["probes"][0]["family"] = "npu".into();
+        v["hardware"]["probes"][1]["failure"] = "thermal".into();
+        v["status"]["job"] = serde_json::json!({"state": "draining", "until": 5});
+        v["status"]["health"] = serde_json::json!([{"code": "WORKER_GPU_TOO_HOT", "celsius": 99}]);
+        let c = CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(c.runtime, Runtime { kind: RuntimeKind::Unknown, evidence: RuntimeEvidence::Unknown });
+        assert_eq!(c.ffmpeg.source, FfmpegSource::Unknown);
+        assert_eq!(c.hardware.probes[0].family, HwFamily::Unknown);
+        assert_eq!(c.hardware.probes[1].failure, Some(ProbeFailure::Unknown));
+        assert_eq!(c.status.job, JobState::Unknown);
+        assert_eq!(c.status.health[0].code, ProblemCode::Other("WORKER_GPU_TOO_HOT".into()));
+        assert!(!c.status.health[0].code.blocks_jobs());
+        // An older worker's check-in, without the optional fields.
+        let mut old = serde_json::to_value(sample()).unwrap();
+        for k in ["worker_name", "hardware", "hardware_only"] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        old["status"] = serde_json::json!({"checkin_rev": 1, "uptime_s": 0});
+        let c = CheckIn::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(c.hardware.devices.is_empty() && c.status.health.is_empty() && c.status.job == JobState::Idle);
+        // A problem code that is not a code is refused.
+        assert!(serde_json::from_str::<Problem>(r#"{"code":"not a code"}"#).is_err());
+    }
+
+    fn healthy() -> HealthInputs {
+        HealthInputs { ffmpeg_found: true, software_encoders: 2, hardware_encoders: 0, floor_bytes: 100, free_bytes: Some(1000), ..Default::default() }
+    }
+
+    fn codes_of(i: &HealthInputs) -> Vec<ProblemCode> {
+        assess(i).into_iter().map(|p| p.code).collect()
+    }
+
+    #[test]
+    fn healthy_has_no_problems() {
+        assert!(assess(&healthy()).is_empty());
+        assert!(assess(&HealthInputs { clock: Some(ClockReading { offset_ms: 299_000, uncertainty_ms: 0 }), ..healthy() }).is_empty());
+    }
+
+    #[test]
+    fn scratch_not_writable() {
+        let f = WriteFailure { stage: WriteStage::Create, io: IoKind::PermissionDenied };
+        let p = assess(&HealthInputs { write_failure: Some(f), ..healthy() });
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].code.code(), codes::SCRATCH_NOT_WRITABLE);
+        assert_eq!(p[0].write_failure, Some(f));
+        assert!(p[0].code.blocks_jobs());
+        assert_eq!(IoKind::from(std::io::ErrorKind::ReadOnlyFilesystem), IoKind::ReadOnly);
+    }
+
+    #[test]
+    fn scratch_below_floor() {
+        let p = assess(&HealthInputs { free_bytes: Some(99), ..healthy() });
+        assert_eq!(p[0].code.code(), codes::SCRATCH_BELOW_FLOOR);
+        assert_eq!((p[0].free_bytes, p[0].floor_bytes), (Some(99), Some(100)));
+        assert!(p[0].code.blocks_jobs());
+        assert!(assess(&HealthInputs { free_bytes: None, ..healthy() }).is_empty(), "unknown free space is not a problem by itself");
+    }
+
+    #[test]
+    fn ffmpeg_missing() {
+        assert_eq!(codes_of(&HealthInputs { ffmpeg_found: false, software_encoders: 0, ..healthy() }), [ProblemCode::FfmpegMissing]);
+        assert!(ProblemCode::FfmpegMissing.blocks_jobs());
+    }
+
+    #[test]
+    fn no_usable_encoder() {
+        assert_eq!(codes_of(&HealthInputs { software_encoders: 0, ..healthy() }), [ProblemCode::NoUsableEncoder]);
+        assert!(assess(&HealthInputs { software_encoders: 0, hardware_encoders: 1, ..healthy() }).is_empty());
+    }
+
+    #[test]
+    fn hardware_only_without_hardware() {
+        assert_eq!(codes_of(&HealthInputs { hardware_only: true, ..healthy() }), [ProblemCode::HardwareOnlyWithoutHardware]);
+        assert!(assess(&HealthInputs { hardware_only: true, hardware_encoders: 1, ..healthy() }).is_empty());
+        assert!(ProblemCode::HardwareOnlyWithoutHardware.blocks_jobs());
+    }
+
+    #[test]
+    fn clock_skew() {
+        let p = assess(&HealthInputs { clock: Some(ClockReading { offset_ms: -400_000, uncertainty_ms: 1000 }), ..healthy() });
+        assert_eq!(p[0].code.code(), codes::CLOCK_SKEW);
+        assert_eq!((p[0].skew_ms, p[0].bound_ms), (Some(-400_000), Some(MAX_CLOCK_SKEW_MS)));
+        assert!(!p[0].code.blocks_jobs(), "a skewed clock is shown, not refused");
+        // The round trip's uncertainty is allowed for.
+        assert!(assess(&HealthInputs { clock: Some(ClockReading { offset_ms: 301_000, uncertainty_ms: 2000 }), ..healthy() }).is_empty());
+    }
+
+    #[test]
+    fn problem_codes_are_distinct_and_round_trip() {
+        let mut all = codes::ALL.to_vec();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), ProblemCode::KNOWN.len());
+        for k in ProblemCode::KNOWN {
+            assert!(k.code().starts_with("WORKER_"));
+            assert_eq!(ProblemCode::parse(k.code()).as_ref(), Some(k));
+            assert_eq!(serde_json::from_str::<ProblemCode>(&serde_json::to_string(k).unwrap()).unwrap(), *k);
+        }
+    }
+}

@@ -3,7 +3,10 @@
 //! One TCP connection, dialled by the worker. A post-quantum handshake
 //! ([`handshake`]) sets up an AES-256-GCM record stream ([`record`]); HTTP/2
 //! runs over it with the worker as the client ([`api`], [`body`]). The core
-//! pushes work down one long-lived stream ([`messages`]).
+//! pushes work down one long-lived stream ([`messages`]). The worker checks
+//! in after the handshake and sends heartbeats ([`checkin`]) and its log
+//! records ([`log`]); the protocol and worker versions are judged with
+//! [`version`].
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -12,24 +15,16 @@
 
 pub mod api;
 pub mod body;
+pub mod checkin;
 pub mod crypto;
 pub mod enrol;
 pub mod error;
 pub mod handshake;
+pub mod log;
 pub mod messages;
 pub mod record;
+pub mod version;
 
 pub use crypto::{Identity, crc64, fingerprint, worker_id};
 pub use error::{ErrorKind, LinkError};
-
-/// The link's protocol version, carried in every hello and reply as
-/// [`handshake::PROTO`].
-pub const PROTOCOL_VERSION: u32 = 1;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_protocol_name_carries_the_version() {
-        assert!(crate::handshake::PROTO.ends_with(&format!("/{}", crate::PROTOCOL_VERSION)));
-    }
-}
+pub use version::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
