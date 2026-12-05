@@ -12,6 +12,7 @@ pub mod guard;
 pub mod listing;
 pub mod logging;
 pub mod loopback;
+pub mod mapped;
 pub mod metrics;
 pub mod panicguard;
 pub mod peer;

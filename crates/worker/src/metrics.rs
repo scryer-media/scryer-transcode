@@ -293,6 +293,17 @@ pub mod m {
         global().counter("scryer_worker_passes_total", "Passes run, by how they ended.", &[("end", end)])
     }
 
+    /// `mode`: `link` or `mapped`, where the pass's ffmpeg read its source.
+    pub fn pass_sources(mode: &'static str) -> Counter {
+        global().counter("scryer_worker_pass_sources_total", "Passes run, by where ffmpeg read the source.", &[("mode", mode)])
+    }
+
+    /// `reason`: a mapped source code: why a pass that named a mapped
+    /// source read over the link, or why its mapped read failed.
+    pub fn mapped_fallbacks(reason: &'static str) -> Counter {
+        global().counter("scryer_worker_mapped_fallbacks_total", "Mapped sources not used or failed, by reason.", &[("reason", reason)])
+    }
+
     /// `class`: `ok`, `error` (a non-zero exit) or `signal`.
     pub fn ffmpeg_exits(class: &'static str) -> Counter {
         global().counter("scryer_worker_ffmpeg_exits_total", "ffmpeg processes that ended, by how.", &[("class", class)])

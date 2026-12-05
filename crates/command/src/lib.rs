@@ -7,8 +7,9 @@
 //!
 //! The worker turns the spec into a command line with [`translate`]. The
 //! generic translator owns the whole command: its fixed prefix, the one
-//! loopback input, every option, the filter and bitstream filter text and
-//! its escaping, the scratch names and standard output as the last output.
+//! input (the loopback, or a mapped source file), every option, the filter
+//! and bitstream filter text and its escaping, the scratch names and
+//! standard output as the last output.
 //! Where ffmpeg releases or operating systems spell something differently,
 //! the translator asks the [`Dialect`] for the spelling; a dialect is the
 //! base spelling plus named shims (see [`dialect`]). Supporting a new ffmpeg
@@ -27,4 +28,4 @@ pub use codes::Refusal;
 pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
 pub use release::{FFMPEG_FLOOR, FfmpegRelease, Os};
 pub use spec::*;
-pub use translate::{Command, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, check_scratch_name, translate};
+pub use translate::{Command, Input, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, check_scratch_name, translate};

@@ -1,8 +1,9 @@
 //! The generic translator: a [`PassSpec`] to one ffmpeg command line.
 //!
 //! It owns the whole command: the fixed prefix (`-nostdin -n`, the log
-//! level), exactly one input (the worker's loopback URL behind a pinned
-//! demuxer and `-protocol_whitelist http,tcp`), every option, the filter
+//! level), exactly one input behind a pinned demuxer (the worker's loopback
+//! URL with `-protocol_whitelist http,tcp`, or a mapped source file with
+//! `-protocol_whitelist file`; see [`Input`]), every option, the filter
 //! and bitstream filter text and its escaping, the scratch names, and
 //! standard output as the last output. Only [`crate::Dialect`] shim points
 //! vary by release and OS.
@@ -18,13 +19,32 @@ pub const SEGMENT_LIST: &str = "v.csv";
 pub const SEGMENT_PATTERN: &str = "v%04d.mkv";
 /// ffmpeg's standard output: the side stream.
 pub const STDOUT: &str = "pipe:1";
-/// What logs show instead of the source URL.
+/// What logs show instead of the source URL or path.
 pub const SHOWN_SOURCE: &str = "<source>";
+/// The protocol prefix of a file input.
+pub const FILE_PROTOCOL: &str = "file:";
+
+/// Where ffmpeg reads the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input<'a> {
+    /// The loopback URL of this pass's route.
+    Link(&'a str),
+    /// A file on the worker's host, by its absolute path. ffmpeg is given
+    /// `file:<path>`: `url_find_protocol` in `libavformat/avio.c` takes the
+    /// scheme from the letters before the first `:`, so the explicit
+    /// `file:` makes the file protocol open it whatever the path holds (a
+    /// `:` after a name that reads like a scheme, a leading `-`, spaces,
+    /// quotes), and `file_open` in `libavformat/file.c` strips exactly that
+    /// one prefix before opening the rest verbatim. The argument is the
+    /// value of `-i`, never part of a filter or option string. The caller
+    /// gives a path without NUL.
+    File(&'a str),
+}
 
 /// What a pass resolves against on the worker.
 pub struct PassContext<'a> {
-    /// The loopback URL of this pass's route.
-    pub link_url: &'a str,
+    /// Where ffmpeg reads the source.
+    pub input: Input<'a>,
     /// Proven devices: check-in id to what ffmpeg opens.
     pub devices: &'a HashMap<String, String>,
 }
@@ -32,7 +52,7 @@ pub struct PassContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub argv: Vec<String>,
-    /// The argv as logs show it: the source URL is `<source>` and devices
+    /// The argv as logs show it: the source is `<source>` and devices
     /// are their ids.
     pub shown: Vec<String>,
     /// Standard output is the side stream.
@@ -259,9 +279,18 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
-    out.opt("-protocol_whitelist", "http,tcp");
-    out.push("-i");
-    out.hidden(ctx.link_url, SHOWN_SOURCE);
+    match ctx.input {
+        Input::Link(url) => {
+            out.opt("-protocol_whitelist", "http,tcp");
+            out.push("-i");
+            out.hidden(url, SHOWN_SOURCE);
+        }
+        Input::File(path) => {
+            out.opt("-protocol_whitelist", "file");
+            out.push("-i");
+            out.hidden(&format!("{FILE_PROTOCOL}{path}"), SHOWN_SOURCE);
+        }
+    }
     let mut segment_list = None;
     if let (Some(v), Some(name)) = (&spec.video, encoder) {
         video(&mut out, v, name, dialect);

@@ -39,12 +39,21 @@ pub enum Push {
     /// `keep_from`: the source byte a restart of this run would read from;
     /// the worker keeps the source from there on. Each accepted segment's
     /// finish answers with the next one (`x-keep-from`).
+    ///
+    /// `mapped`: the source as a file on the worker's host. When the
+    /// worker confirms it is the job's source, ffmpeg reads the file and
+    /// the pass makes no source reads over the link; otherwise the pass
+    /// reads over the link and its report says why
+    /// ([`PassReport::source`]). A worker that does not know the field
+    /// ignores it.
     Pass {
         job: String,
         run: u32,
         spec: PassSpec,
         #[serde(default)]
         keep_from: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mapped: Option<crate::mapped::MappedSource>,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -244,7 +253,9 @@ pub enum PassEnd {
     /// The worker could not start or watch ffmpeg.
     PassWorkerError,
     /// ffmpeg exited 0, but a source read it asked for failed, so what it
-    /// wrote may be cut short. Nothing of the pass is finished.
+    /// wrote may be cut short. Nothing of the pass is finished. Reading a
+    /// mapped source, also: the file failed or went away during the pass,
+    /// whatever ffmpeg's exit ([`crate::mapped::codes::READ_FAILED`]).
     PassSourceFailed,
     /// The scratch fell below its floor while the pass ran; ffmpeg stopped
     /// before the disk filled.
@@ -356,6 +367,45 @@ pub struct PassReport {
     /// (a newer worker may send one this build does not know).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
+    /// How the pass read its source, once the worker chose; `None` from a
+    /// worker that does not report it (it read over the link) and for a
+    /// pass refused before the choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceUse>,
+}
+
+/// Where a pass read its source from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceMode {
+    /// Over the link (`READ`s through the worker's cache and loopback).
+    Link,
+    /// The mapped file, opened by ffmpeg directly.
+    Mapped,
+    /// A mode a newer worker reports that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a pass read its source, and why it did not use, or stopped using,
+/// the mapped source the pass named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceUse {
+    pub mode: SourceMode,
+    /// One of [`crate::mapped::codes`] (a newer worker may send one this
+    /// build does not know). With [`SourceMode::Link`]: why the mapped
+    /// source was not used. With [`SourceMode::Mapped`]:
+    /// [`crate::mapped::codes::READ_FAILED`], the mapped read failed during
+    /// the pass. `None` when the pass named no mapped source or used it
+    /// without a problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// A code as reports carry one: uppercase ASCII, digits and `_`, at most
+/// [`crate::checkin::MAX_NAME`] bytes.
+fn is_code(c: &str) -> bool {
+    !c.is_empty() && c.len() <= crate::checkin::MAX_NAME && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Longest [`PassReport::detail`], in bytes.
@@ -409,10 +459,11 @@ impl PassReport {
         if self.problems.len() > crate::checkin::MAX_PROBLEMS {
             return bad(format!("more than {} problems", crate::checkin::MAX_PROBLEMS));
         }
-        if let Some(g) = &self.guard
-            && (g.is_empty() || g.len() > crate::checkin::MAX_NAME || !g.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
-        {
+        if self.guard.as_deref().is_some_and(|g| !is_code(g)) {
             return bad("guard code".into());
+        }
+        if self.source.as_ref().and_then(|s| s.fallback.as_deref()).is_some_and(|c| !is_code(c)) {
+            return bad("mapped source code".into());
         }
         Ok(())
     }
@@ -526,7 +577,7 @@ mod tests {
             video: None,
             tracks: vec![SideTrack::Copy { stream: 0, drop_before: Some(-3) }],
         };
-        let p = Push::Pass { job: "j1".into(), run: 2, spec, keep_from: Some(9) };
+        let p = Push::Pass { job: "j1".into(), run: 2, spec, keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -617,7 +668,30 @@ mod tests {
             cache: CacheFacts::default(),
             problems: vec![],
             guard: None,
+            source: None,
         }
+    }
+
+    /// The source mode and its code travel and are checked like the guard
+    /// code; a newer worker's mode decodes as unknown; an older worker's
+    /// report has none.
+    #[test]
+    fn reports_carry_the_source_mode() {
+        let mut r = report("");
+        r.source = Some(SourceUse { mode: SourceMode::Link, fallback: Some(crate::mapped::codes::SIZE_DIFFERS.into()) });
+        let b = r.encode().unwrap();
+        let json = String::from_utf8_lossy(&b).into_owned();
+        assert!(json.contains(r#""source":{"mode":"link","fallback":"MAPPED_SIZE_DIFFERS"}"#), "{json}");
+        assert_eq!(PassReport::decode(&b).unwrap(), r);
+        r.source = Some(SourceUse { mode: SourceMode::Mapped, fallback: None });
+        assert!(String::from_utf8(r.encode().unwrap()).unwrap().contains(r#""source":{"mode":"mapped"}"#));
+        r.source = Some(SourceUse { mode: SourceMode::Mapped, fallback: Some("mapped read".into()) });
+        assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
+        let newer =
+            String::from_utf8(report("").encode().unwrap()).unwrap().replacen('{', r#"{"source":{"mode":"remote_cache","fallback":"MAPPED_NEW","x":1},"#, 1);
+        assert_eq!(PassReport::decode(newer.as_bytes()).unwrap().source, Some(SourceUse { mode: SourceMode::Unknown, fallback: Some("MAPPED_NEW".into()) }));
+        r.source = None;
+        assert!(!String::from_utf8(r.encode().unwrap()).unwrap().contains("source"));
     }
 
     /// ffmpeg's progress lines and escape codes are cleaned before sending;

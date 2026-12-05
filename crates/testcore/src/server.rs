@@ -28,6 +28,7 @@ use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTB
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
+use scryer_transcode_link::mapped::{MappedSource, read_sample};
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, MAX_REPORT, MAX_UPLOAD_FINISH, Notice, NoticeReader, PassEnd, PassReport, Push, UploadFinish, encode_push,
 };
@@ -88,7 +89,25 @@ pub enum Event {
         worker: String,
         snapshot: Box<MetricsSnapshot>,
     },
+    /// An upload block arrived while blocks are held
+    /// ([`TestCore::hold_blocks`]); it is answered once they are released.
+    BlockHeld {
+        job: String,
+        target: Target,
+        offset: u64,
+    },
     Closed,
+}
+
+/// The mapped source of the file at `path` as a core sends it: the path,
+/// and the quick identity proof the worker checks, computed with the link
+/// crate's function.
+pub fn mapped_source(path: &std::path::Path) -> std::io::Result<MappedSource> {
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let (sample_bytes, sample_blake3) = read_sample(&mut f, size, &mut vec![0u8; 256 * 1024])?;
+    let path = path.to_str().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a path that is not UTF-8"))?.to_string();
+    Ok(MappedSource { path, size_bytes: size, sample_bytes, sample_blake3 })
 }
 
 #[derive(Default)]
@@ -159,6 +178,9 @@ struct Shared {
     /// Drop the connection after this many more upload blocks are written
     /// and before they are answered, as a link lost mid-upload would.
     drop_after_blocks: Mutex<Option<u64>>,
+    /// While true, each upload block waits unanswered (after an
+    /// [`Event::BlockHeld`]); the worker, and so its ffmpeg, waits with it.
+    hold_blocks: tokio::sync::watch::Sender<bool>,
 }
 
 pub struct TestCore {
@@ -194,6 +216,7 @@ impl TestCore {
             refuse_reports: Default::default(),
             refuse_parks: Default::default(),
             drop_after_blocks: Default::default(),
+            hold_blocks: tokio::sync::watch::channel(false).0,
         });
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
         tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
@@ -235,6 +258,12 @@ impl TestCore {
     /// hears it was taken.
     pub fn drop_link_after_blocks(&self, n: u64) {
         *self.shared.drop_after_blocks.lock().unwrap() = Some(n);
+    }
+
+    /// Hold every upload block unanswered from now on (each is announced
+    /// as an [`Event::BlockHeld`]), or release them.
+    pub fn hold_blocks(&self, on: bool) {
+        self.shared.hold_blocks.send_replace(on);
     }
 
     /// Source reads served so far.
@@ -547,6 +576,10 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             let data = read_body(&mut body, MAX_UPLOAD_BLOCK).await?;
             if crc != Some(crc64(&data)) {
                 return status(&mut respond, 400, Some("TESTCORE_BLOCK_CRC"));
+            }
+            if *s.hold_blocks.borrow() {
+                let _ = s.events.send(Event::BlockHeld { job: upload.job().to_string(), target: upload.target(), offset }).await;
+                let _ = s.hold_blocks.subscribe().wait_for(|held| !*held).await;
             }
             let block = match s.leases.admit(&upload, offset, data.len() as u64) {
                 Ok(b) => b,

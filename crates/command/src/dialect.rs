@@ -50,8 +50,13 @@ pub struct Shims {
     /// line.
     pub log_level: &'static [&'static str],
     /// One line of ffmpeg's standard error as a level and the text with the
-    /// level tag taken out. The one place ffmpeg's log text is read.
+    /// level tag taken out. With `read_failed`, the one place ffmpeg's log
+    /// text is read.
     pub classify_log: fn(&str) -> (LogLevel, String),
+    /// Whether a classified line says a read of the input failed during
+    /// the run. ffmpeg then ends the input as if it were whole and still
+    /// exits 0, so this line is the only sign the output is cut short.
+    pub read_failed: fn(LogLevel, &str) -> bool,
 }
 
 /// The ffmpeg encoder names (`libavcodec/allcodecs.c`). ffmpeg has no AV1
@@ -145,6 +150,16 @@ fn base_classify_log(line: &str) -> (LogLevel, String) {
     (LogLevel::Debug, line.to_string())
 }
 
+/// `input_thread` in `fftools/ffmpeg_demux.c` logs this at error level
+/// when `av_read_frame` fails with anything but end of file, then (without
+/// `-xerror`) treats the input as ended and exits 0. The line follows the
+/// demuxer's context tag (`[in#0/matroska @ 0x...] `).
+const DEMUX_READ_ERROR: &str = "Error during demuxing: ";
+
+fn base_read_failed(level: LogLevel, text: &str) -> bool {
+    level == LogLevel::Error && text.contains(DEMUX_READ_ERROR)
+}
+
 /// ffmpeg 8.1, the floor; 9.1 spells everything the same.
 pub const BASE: Shims = Shims {
     since: FFMPEG_FLOOR,
@@ -153,6 +168,7 @@ pub const BASE: Shims = Shims {
     hwaccel: base_hwaccel,
     log_level: BASE_LOG_LEVEL,
     classify_log: base_classify_log,
+    read_failed: base_read_failed,
 };
 
 /// Every release line, oldest first.
@@ -215,6 +231,12 @@ impl Dialect {
 
     pub fn classify_log(&self, line: &str) -> (LogLevel, String) {
         (self.shims.classify_log)(line)
+    }
+
+    /// Whether a line [`Self::classify_log`] classified says a read of the
+    /// input failed during the run.
+    pub fn read_failed(&self, level: LogLevel, text: &str) -> bool {
+        (self.shims.read_failed)(level, text)
     }
 }
 
@@ -333,6 +355,25 @@ mod tests {
             ("[", LogLevel::Debug, "["),
         ] {
             assert_eq!(d.classify_log(line), (level, text.to_string()), "{line:?}");
+        }
+    }
+
+    /// ffmpeg's line for a failed input read, as it arrives; not the same
+    /// words at a lower level, and not other errors.
+    #[test]
+    fn a_failed_input_read_is_recognised() {
+        for v in [V81, V91] {
+            let d = Dialect::for_build(Some(v), Os::Linux).unwrap();
+            let read = |line: &str| {
+                let (level, text) = d.classify_log(line);
+                d.read_failed(level, &text)
+            };
+            assert!(read("[in#0/matroska @ 0x6000] [error] Error during demuxing: Input/output error"));
+            assert!(read("[in#0/mov @ 0x1] [error] Error during demuxing: Operation timed out"));
+            assert!(!read("[in#0/matroska @ 0x6000] [warning] Error during demuxing: Input/output error"));
+            assert!(!read("[in#0/matroska @ 0x6000] [verbose] EOF while reading input"));
+            assert!(!read("[fatal] Error opening input files: Invalid data"));
+            assert!(!read("Error during demuxing: Input/output error"), "an untagged line is debug");
         }
     }
 }

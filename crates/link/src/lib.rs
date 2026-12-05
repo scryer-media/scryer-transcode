@@ -3,7 +3,8 @@
 //! One TCP connection, dialled by the worker. A post-quantum handshake
 //! ([`handshake`]) sets up an AES-256-GCM record stream ([`record`]); HTTP/2
 //! runs over it with the worker as the client ([`api`], [`body`]). The core
-//! pushes work down one long-lived stream ([`messages`]). The worker checks
+//! pushes work down one long-lived stream ([`messages`]); a pass may name its
+//! source as a file on the worker's host ([`mapped`]). The worker checks
 //! in after the handshake and sends heartbeats ([`checkin`]) and its log
 //! records ([`log`]); the protocol and worker versions are judged with
 //! [`version`].
@@ -23,6 +24,7 @@ pub mod enrol;
 pub mod error;
 pub mod handshake;
 pub mod log;
+pub mod mapped;
 pub mod messages;
 pub mod metrics;
 pub mod park;

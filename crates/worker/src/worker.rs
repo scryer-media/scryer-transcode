@@ -34,13 +34,13 @@ use crate::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
-use scryer_transcode_command::{Dialect, LogLevel};
+use scryer_transcode_command::{Dialect, Input, LogLevel};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SEGMENTS, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{
@@ -51,7 +51,10 @@ use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::log::{Level, RateGate};
-use scryer_transcode_link::messages::{CrcAnswer, CrcQuery, JobRefusal, Notice, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, encode_notice};
+use scryer_transcode_link::mapped::{MappedSource, codes};
+use scryer_transcode_link::messages::{
+    CrcAnswer, CrcQuery, JobRefusal, Notice, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, SourceMode, SourceUse, encode_notice,
+};
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
 use tokio::io::AsyncReadExt;
@@ -66,6 +69,7 @@ use crate::fsx::{check_owned_dir, check_private_dir, private_dir, work_dir, writ
 use crate::guard::{self, PassContext};
 use crate::logging::Logger;
 use crate::loopback::Loopback;
+use crate::mapped;
 use crate::metrics::m;
 use crate::panicguard::{self, Outcome, PanicInfo};
 use crate::probe::{self, Probed};
@@ -117,6 +121,9 @@ struct HeldJob {
     run: Mutex<Option<u32>>,
     /// True while no ffmpeg of the job runs and no pass touches its folders.
     idle: watch::Sender<bool>,
+    /// A mapped read failed in a pass of this job: later passes read over
+    /// the link.
+    mapped_failed: AtomicBool,
 }
 
 pub struct Worker {
@@ -149,6 +156,9 @@ pub struct Worker {
     /// Pass tasks still running (their report included).
     passes: watch::Sender<usize>,
     shutdown: CancellationToken,
+    /// The spellings of the operator's scratch root; a mapped source inside
+    /// it is never read.
+    scratch_roots: Vec<PathBuf>,
     _scratch_lock: std::fs::File,
 }
 
@@ -186,7 +196,20 @@ impl Worker {
     /// root ([`work_dir`]); `cfg.scratch` is that folder from here on.
     pub async fn new(mut cfg: WorkerConfig, log: Logger, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
         let root = cfg.scratch.clone();
+        let operator_root = root.clone();
         cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context("scratch folder")?;
+        // Every spelling of the operator's scratch root, which holds the
+        // worker's folder: a mapped source inside it is refused.
+        let mut scratch_roots = Vec::new();
+        if let Ok(abs) = std::path::absolute(&operator_root) {
+            scratch_roots.push(abs);
+        }
+        if let Ok(canon) = std::fs::canonicalize(&operator_root) {
+            if let Some(plain) = canon.to_str().and_then(|c| c.strip_prefix(r"\\?\")) {
+                scratch_roots.push(PathBuf::from(plain));
+            }
+            scratch_roots.push(canon);
+        }
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.scratch.join(".lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -268,6 +291,7 @@ impl Worker {
             queue_rx: Mutex::new(Some(queue_rx)),
             passes: watch::channel(0).0,
             shutdown,
+            scratch_roots,
             _scratch_lock: lock,
         });
         me.recheck().await;
@@ -819,6 +843,7 @@ impl Worker {
             cache: Default::default(),
             problems: vec![],
             guard: None,
+            source: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -881,7 +906,7 @@ impl Worker {
     async fn on_job_push(self: &Arc<Self>, push: Push, att: Bytes) {
         match push {
             Push::Job { job, handle, size, prefetch, slice_units } => self.take_job(job, handle, size, &prefetch, slice_units, &att).await,
-            Push::Pass { job, run, spec, keep_from } => {
+            Push::Pass { job, run, spec, keep_from, mapped } => {
                 let held = self.held.locked().clone();
                 let Some(h) = held.filter(|h| h.job == job) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -900,7 +925,7 @@ impl Worker {
                 h.cache.set_hold_byte(keep_from);
                 self.passes.send_modify(|n| *n += 1);
                 let me = self.clone();
-                tokio::spawn(async move { me.pass(h, run, spec).await });
+                tokio::spawn(async move { me.pass(h, run, spec, mapped).await });
             }
             Push::Cancel { job } => {
                 self.drop_job(&job).await;
@@ -1001,7 +1026,14 @@ impl Worker {
             self.set_busy(true);
             return;
         }
-        let held = Arc::new(HeldJob { job: job.clone(), cache, cancel: self.shutdown.child_token(), run: Mutex::new(None), idle: watch::channel(true).0 });
+        let held = Arc::new(HeldJob {
+            job: job.clone(),
+            cache,
+            cancel: self.shutdown.child_token(),
+            run: Mutex::new(None),
+            idle: watch::channel(true).0,
+            mapped_failed: AtomicBool::new(false),
+        });
         if let Some(old) = self.held.locked().replace(held) {
             old.cancel.cancel();
         }
@@ -1141,7 +1173,7 @@ impl Worker {
     /// the job on this worker. The pass runs as its own task: a panic in it
     /// is reported, counted against the job, and drops the job (see
     /// [`Self::panicked`]). Called with the pass counted in `passes`.
-    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec) {
+    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec, mapped: Option<MappedSource>) {
         if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
             self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
         }
@@ -1159,10 +1191,11 @@ impl Worker {
                 cache: Default::default(),
                 problems: vec![],
                 guard: None,
+                source: None,
             };
             #[cfg(feature = "fault-injection")]
             me.injected_fault(&hh.job);
-            me.run_pass(&hh, run, &spec, &d, &mut report).await;
+            me.run_pass(&hh, run, &spec, mapped, &d, &mut report).await;
             report
         })
         .await;
@@ -1184,6 +1217,7 @@ impl Worker {
                 cache: Default::default(),
                 problems: vec![],
                 guard: None,
+                source: None,
             },
         };
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1292,6 +1326,7 @@ impl Worker {
             cache: Default::default(),
             problems: vec![],
             guard: None,
+            source: None,
         }
     }
 
@@ -1328,7 +1363,34 @@ impl Worker {
         h.cache.close(true);
     }
 
-    async fn run_pass(&self, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, dir: &Path, report: &mut PassReport) {
+    /// Open and check the pass's mapped source off the async runtime,
+    /// within the stall bound. `None`: the job was cancelled meanwhile.
+    async fn check_mapped(&self, h: &HeldJob, m: MappedSource) -> Option<Result<mapped::Opened, mapped::Refused>> {
+        let roots = self.scratch_roots.clone();
+        let size = h.cache.size();
+        let check = tokio::task::spawn_blocking(move || mapped::open(&m, size, &roots));
+        let bound = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        let refused = |code, detail: &str| Some(Err(mapped::Refused { code, detail: detail.into() }));
+        tokio::select! {
+            r = tokio::time::timeout(bound, check) => match r {
+                Ok(Ok(r)) => Some(r),
+                Ok(Err(_)) => refused(codes::IO_ERROR, "the check stopped"),
+                Err(_) => refused(codes::TIMED_OUT, "the file did not answer within the stall bound"),
+            },
+            _ = h.cancel.cancelled() => None,
+        }
+    }
+
+    /// The checked mapped source was removed, changed size or stopped
+    /// answering during the pass (asked of the open handle, off the async
+    /// runtime, within the stall bound).
+    async fn mapped_changed(&self, o: &Arc<mapped::Opened>) -> bool {
+        let o = o.clone();
+        let bound = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        !matches!(tokio::time::timeout(bound, tokio::task::spawn_blocking(move || o.still_whole())).await, Ok(Ok(Ok(()))))
+    }
+
+    async fn run_pass(&self, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, mapped: Option<MappedSource>, dir: &Path, report: &mut PassReport) {
         let problems = self.blocking_problems().await;
         if !problems.is_empty() {
             if let Some(p) = problems.iter().find(|p| p.code == ProblemCode::FfmpegTooOld) {
@@ -1346,15 +1408,63 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let route = self.loopback.register(h.cache.clone());
-        let url = route.url();
         let (devices, release) = {
             let f = self.facts.locked();
             (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release))
         };
-        let resolved = match Dialect::for_build(release, Platform::this_build().os)
-            .and_then(|d| guard::resolve_pass(spec, &d, &PassContext { link_url: &url, devices: &devices }, self.cfg.hardware_only).map(|c| (c, d)))
-        {
+        let dialect = match Dialect::for_build(release, Platform::this_build().os) {
+            Ok(d) => d,
+            Err(r) => {
+                report.end = PassEnd::PassRefused;
+                report.guard = Some(r.code.into());
+                report.detail = r.detail;
+                return;
+            }
+        };
+        let (opened, fallback) = match mapped {
+            None => (None, None),
+            Some(_) if h.mapped_failed.load(Ordering::SeqCst) => (None, Some(codes::FAILED_EARLIER)),
+            Some(m) => match self.check_mapped(h, m).await {
+                Some(Ok(o)) => (Some(o), None),
+                Some(Err(refused)) => {
+                    self.log.job(
+                        Level::Warn,
+                        "worker::pass",
+                        &h.job,
+                        Some(run),
+                        format!("the mapped source is not used ({}): {}; reading over the link", refused.code, refused.detail),
+                    );
+                    (None, Some(refused.code))
+                }
+                None => {
+                    report.end = PassEnd::PassCancelled;
+                    report.detail = "cancelled\n".into();
+                    return;
+                }
+            },
+        };
+        let source = match opened {
+            Some(o) => PassSource::Mapped(Arc::new(o)),
+            None => {
+                let route = self.loopback.register(h.cache.clone());
+                let url = route.url();
+                PassSource::Link { route, url }
+            }
+        };
+        let mode = match &source {
+            PassSource::Link { .. } => SourceMode::Link,
+            PassSource::Mapped(_) => SourceMode::Mapped,
+        };
+        m::pass_sources(if mode == SourceMode::Mapped { "mapped" } else { "link" }).inc();
+        if let Some(code) = fallback {
+            m::mapped_fallbacks(code).inc();
+        }
+        report.source = Some(SourceUse { mode, fallback: fallback.map(String::from) });
+        let input = match &source {
+            PassSource::Link { url, .. } => Input::Link(url),
+            PassSource::Mapped(o) => Input::File(o.path()),
+        };
+        let resolved = match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices }, self.cfg.hardware_only) {
             Ok(r) => r,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
@@ -1365,10 +1475,14 @@ impl Worker {
         };
         // The route id is not a credential (the loopback serves only this
         // pass's ffmpeg), but it never goes into a log either.
-        self.log.add_secret(&url);
-        let r = self.spawn_pass(h, run, &resolved.0, &resolved.1, dir, &route, report).await;
-        self.log.forget_secret(&url);
-        drop(route);
+        if let PassSource::Link { url, .. } = &source {
+            self.log.add_secret(url);
+        }
+        let r = self.spawn_pass(h, run, &resolved, &dialect, dir, &source, report).await;
+        if let PassSource::Link { url, .. } = &source {
+            self.log.forget_secret(url);
+        }
+        drop(source);
         if let Err(e) = r {
             report.end = if report.end == PassEnd::PassDone { PassEnd::PassUploadFailed } else { report.end };
             report.detail = format!("{}{e:#}", report.detail);
@@ -1383,7 +1497,7 @@ impl Worker {
         resolved: &guard::Command,
         dialect: &Dialect,
         dir: &Path,
-        route: &crate::loopback::RouteHandle,
+        source: &PassSource,
         report: &mut PassReport,
     ) -> anyhow::Result<()> {
         let d = dir.to_path_buf();
@@ -1409,7 +1523,7 @@ impl Worker {
             report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
             return Ok(());
         }
-        if let Some(pid) = child.id() {
+        if let (Some(pid), PassSource::Link { route, .. }) = (child.id(), source) {
             route.set_pid(pid);
         }
         let list = resolved.segment_list;
@@ -1495,6 +1609,30 @@ impl Worker {
             self.log.job(Level::Info, "worker::pass", job, Some(run), format!("{dropped} bytes of ffmpeg output past the per-pass bound were not forwarded"));
         }
         let scratch_low = watch.scratch_low.load(Ordering::SeqCst);
+        let source_failed = match source {
+            PassSource::Link { route, .. } => route.source_failed(),
+            PassSource::Mapped(o) => {
+                // ffmpeg logged a failed read (it may still exit 0 with a
+                // short output), the pass stalled, or the file was removed
+                // or changed size: the mapped read failed.
+                let failed = watch.input_read_failed.load(Ordering::SeqCst) || matches!(end, Ended::Stalled) || self.mapped_changed(o).await;
+                if failed {
+                    h.mapped_failed.store(true, Ordering::SeqCst);
+                    m::mapped_fallbacks(codes::READ_FAILED).inc();
+                    if let Some(s) = &mut report.source {
+                        s.fallback = Some(codes::READ_FAILED.into());
+                    }
+                    self.log.job(
+                        Level::Warn,
+                        "worker::pass",
+                        job,
+                        Some(run),
+                        format!("the mapped source failed during the pass ({}); the job's later passes read over the link", codes::READ_FAILED),
+                    );
+                }
+                failed
+            }
+        };
         report.end = match &end {
             Ended::Cancelled => PassEnd::PassCancelled,
             Ended::Stalled => PassEnd::PassStalled,
@@ -1504,7 +1642,7 @@ impl Worker {
             Ended::Exited(Err(_)) => PassEnd::PassWorkerError,
             // ffmpeg was given less source than it asked for: whatever it
             // made of that, the output is not the whole pass.
-            Ended::Exited(Ok(_)) if route.source_failed() => PassEnd::PassSourceFailed,
+            Ended::Exited(Ok(_)) if source_failed => PassEnd::PassSourceFailed,
             Ended::Exited(Ok(s)) if !s.success() => PassEnd::PassFfmpegFailed,
             Ended::Exited(Ok(_)) => PassEnd::PassDone,
         };
@@ -1591,6 +1729,14 @@ fn lower_priority(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
 }
 
+/// Where a pass's ffmpeg reads the source: the job's loopback route (with
+/// its URL), or the checked mapped file, held open for the after-pass check.
+/// The worker never writes, moves or deletes the mapped file.
+enum PassSource {
+    Link { route: crate::loopback::RouteHandle, url: String },
+    Mapped(Arc<mapped::Opened>),
+}
+
 enum Ended {
     Exited(std::io::Result<std::process::ExitStatus>),
     Cancelled,
@@ -1612,6 +1758,8 @@ struct PassWatch {
     exit: Notify,
     /// The scratch's free space fell below its floor and the pass stopped.
     scratch_low: std::sync::atomic::AtomicBool,
+    /// ffmpeg logged that a read of its input failed.
+    input_read_failed: AtomicBool,
 }
 
 impl PassWatch {
@@ -1682,6 +1830,11 @@ impl<'a> StderrForward<'a> {
 
     fn line(&mut self, l: &str) {
         let (level, text) = self.dialect.classify_log(l);
+        // Whatever level the core asked for: ffmpeg says a read of its
+        // input failed, which it otherwise only shows as a short output.
+        if self.dialect.read_failed(level, &text) {
+            self.watch.input_read_failed.store(true, Ordering::SeqCst);
+        }
         let level = match level {
             LogLevel::Error => Level::Error,
             LogLevel::Warn => Level::Warn,

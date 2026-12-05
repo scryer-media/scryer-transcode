@@ -17,7 +17,7 @@ fn devices() -> HashMap<String, String> {
 
 fn run(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<Command, Refusal> {
     let d = devices();
-    translate(spec, &Dialect::for_build(Some(release), os).unwrap(), &PassContext { link_url: URL, devices: &d })
+    translate(spec, &Dialect::for_build(Some(release), os).unwrap(), &PassContext { input: Input::Link(URL), devices: &d })
 }
 
 fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
@@ -729,6 +729,32 @@ fn every_pass_matches_the_old_composer_on_every_release_and_os() {
                 assert_eq!(c.stdout, name != 'e', "{name}");
                 assert_eq!(c.segment_list, spec.video.as_ref().map(|_| SEGMENT_LIST), "{name}");
             }
+        }
+    }
+}
+
+/// A mapped source file replaces only the input: the file protocol alone
+/// is allowed, the path goes in whole behind an explicit `file:` as the
+/// value of `-i` and logs show `<source>`; everything else is the link
+/// pass's argv.
+#[test]
+fn a_file_input_changes_only_the_input() {
+    let d = devices();
+    for name in CASES {
+        let spec = case(name);
+        for path in ["/mnt/media/a.mkv", "-x.mkv", "/m/with space/'q\"/x:y.mkv", "/m/file:x", "C:\\Media\\x.mkv", "\\\\nas\\share\\x.mkv", "/m/ü/日本.mkv"] {
+            let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
+            let Ok(link) = translate(&spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d }) else { continue };
+            let file = translate(&spec, &dialect, &PassContext { input: Input::File(path), devices: &d }).unwrap();
+            let i = link.argv.iter().position(|a| a == URL).unwrap();
+            let mut want = link.argv.clone();
+            want[i - 2..=i].clone_from_slice(&["file".to_string(), "-i".to_string(), format!("file:{path}")]);
+            assert_eq!(file.argv, want, "{name} {path}");
+            assert_eq!(file.argv.iter().filter(|a| a.contains(path)).count(), 1, "the path is one argument and nowhere else");
+            let mut shown = link.shown.clone();
+            shown[i - 2] = "file".into();
+            assert_eq!(file.shown, shown, "{name}");
+            assert!(!file.shown.iter().any(|a| a.contains(path)));
         }
     }
 }

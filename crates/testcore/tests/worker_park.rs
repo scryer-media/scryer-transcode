@@ -49,7 +49,7 @@ fn job_push(job: &str, data: &Bytes) -> (Push, Vec<u8>) {
 fn pass(job: &str, run: u32) -> Push {
     use scryer_transcode_command::{PassSpec, Source, SourceFormat};
     let spec = PassSpec { source: Source { format: SourceFormat::Matroska, seek_cs: 0 }, video: None, tracks: vec![] };
-    Push::Pass { job: job.into(), run, spec, keep_from: None }
+    Push::Pass { job: job.into(), run, spec, keep_from: None, mapped: None }
 }
 
 /// The park reports the core saw while waiting for other events.
