@@ -439,6 +439,7 @@ impl Ring {
 /// through [`Redactor::clean`].
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
+    /// Longest first, so a secret containing another is replaced whole.
     secrets: Vec<String>,
     /// Spellings of the scratch folder, longest first.
     scratch_roots: Vec<String>,
@@ -454,6 +455,7 @@ impl Redactor {
     pub fn add_secret(&mut self, s: &str) {
         if s.len() >= 8 && !self.secrets.iter().any(|x| x == s) {
             self.secrets.push(s.to_string());
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         }
     }
 
@@ -478,10 +480,7 @@ impl Redactor {
 
     pub fn clean(&self, text: &str) -> String {
         let mut out = text.to_string();
-        // Longest first, so a secret containing another is replaced whole.
-        let mut secrets: Vec<&String> = self.secrets.iter().collect();
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for s in secrets {
+        for s in &self.secrets {
             if out.contains(s.as_str()) {
                 out = out.replace(s.as_str(), REDACTED);
             }
@@ -703,6 +702,22 @@ mod tests {
         assert!(r.clean("a short word").contains("short"), "secrets under 8 bytes are not registered");
         r.forget_secret(route);
         assert!(r.clean(route).contains(route));
+    }
+
+    /// A secret inside a longer one is replaced with it whole, whichever
+    /// was registered first.
+    #[test]
+    fn longer_secrets_win_whatever_the_order_they_came_in() {
+        let (short, long) = ("route-0123456789", "route-0123456789-and-more");
+        for order in [[short, long], [long, short]] {
+            let mut r = Redactor::default();
+            for s in order {
+                r.add_secret(s);
+            }
+            assert_eq!(r.clean(&format!("a {long} b {short} c")), format!("a {REDACTED} b {REDACTED} c"));
+            r.forget_secret(long);
+            assert_eq!(r.clean(long), format!("{REDACTED}-and-more"));
+        }
     }
 
     #[test]
