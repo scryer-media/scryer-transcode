@@ -34,10 +34,58 @@ impl AsyncWrite for Wire<'_> {
     }
 }
 
+/// A transport that flips bits of one byte of what it reads, at byte `at`
+/// of the stream, and passes writes through: a tampering hop between two
+/// peers.
+pub struct Tamper<S> {
+    pub io: S,
+    pub at: usize,
+    pub mask: u8,
+    /// Bytes read so far.
+    pub read: usize,
+    /// Set once a byte was changed.
+    pub hit: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tamper<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        if r.is_ready() {
+            let got = buf.filled().len() - before;
+            let (start, at, mask) = (self.read, self.at, self.mask);
+            if mask != 0 && (start..start + got).contains(&at) {
+                buf.filled_mut()[before + at - start] ^= mask;
+                self.hit.set(true);
+            }
+            self.read += got;
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Tamper<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// A single-threaded runtime with timers, built once per process.
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| tokio::runtime::Builder::new_current_thread().enable_time().build().expect("runtime"))
+}
+
+/// A single-threaded runtime whose clock is paused: when every task waits,
+/// time jumps to the next timer, so a stalled exchange times out at once.
+pub fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().expect("runtime")
 }
 
 /// A model of libavutil's `av_get_token`: leading whitespace skipped, `\`
