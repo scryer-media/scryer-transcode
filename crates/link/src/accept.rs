@@ -32,7 +32,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
 use crate::crypto::Identity;
 use crate::error::{ErrorKind, LinkError};
-use crate::handshake::{Accepted, ServerPolicy, refuse_busy, server_handshake};
+use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, server_handshake};
 use crate::messages::UploadFinish;
 
 /// Most concurrent h2 streams one worker may open. The worker uses one
@@ -680,6 +680,10 @@ pub struct ServeLimits {
     pub connections: usize,
     /// The whole handshake, and the h2 preface after it.
     pub handshake: Duration,
+    /// Each handshake frame the worker sends (its hello, its finish) must
+    /// arrive within this, so a slow or silent peer frees its handshake
+    /// slot well before `handshake`.
+    pub handshake_frame: Duration,
     /// A ping goes out this long after the last answer; an unanswered one
     /// ends the connection after `ping_timeout`.
     pub ping_every: Duration,
@@ -696,6 +700,7 @@ impl Default for ServeLimits {
             busy_answers: 16,
             connections: 1024,
             handshake: Duration::from_secs(30),
+            handshake_frame: Duration::from_secs(10),
             ping_every: Duration::from_secs(10),
             ping_timeout: Duration::from_secs(20),
             idle: Duration::from_secs(120),
@@ -743,6 +748,7 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
     let handshakes = Arc::new(Semaphore::new(limits.handshakes));
     let busy = Arc::new(Semaphore::new(limits.busy_answers));
     let connections = Arc::new(Semaphore::new(limits.connections));
+    let deadlines = HandshakeDeadlines { frame: limits.handshake_frame, total: limits.handshake };
     while let Ok((tcp, peer)) = listener.accept().await {
         let _ = tcp.set_nodelay(true);
         let slot = connections.clone().try_acquire_owned().ok().zip(handshakes.clone().try_acquire_owned().ok());
@@ -750,7 +756,7 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
             if let Ok(p) = busy.clone().try_acquire_owned() {
                 let me = me.clone();
                 tokio::spawn(async move {
-                    let _ = refuse_busy(tcp, &me, limits.handshake).await;
+                    let _ = refuse_busy(tcp, &me, deadlines).await;
                     drop(p);
                 });
             }
@@ -759,7 +765,7 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
         let (me, policy, handler) = (me.clone(), policy.clone(), handler.clone());
         tokio::spawn(async move {
             let opened = async {
-                let (stream, accepted) = server_handshake(tcp, &me, &*policy, limits.handshake).await?;
+                let (stream, accepted) = server_handshake(tcp, peer, &me, &*policy, deadlines).await?;
                 let conn = tokio::time::timeout(limits.handshake, h2_server_builder().handshake::<_, Bytes>(stream))
                     .await
                     .map_err(|_| LinkError::new(ErrorKind::Timeout, "h2 preface"))??;

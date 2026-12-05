@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use scryer_transcode_fuzz::{Wire, runtime};
-use scryer_transcode_link::handshake::{ServerPolicy, WorkerRecord, server_handshake};
+use scryer_transcode_link::handshake::{HandshakeDeadlines, ServerPolicy, WorkerRecord, server_handshake};
 use scryer_transcode_link::{ErrorKind, Identity};
+
+const PEER: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40_000);
 
 struct Policy;
 impl ServerPolicy for Policy {
@@ -25,6 +27,7 @@ fn core() -> &'static Identity {
 fuzz_target!(|data: &[u8]| {
     let step = data.first().map_or(1, |b| *b as usize + 1);
     let wire = Wire { data: data.get(1..).unwrap_or_default(), step };
-    let r = runtime().block_on(server_handshake(wire, core(), &Policy, Duration::from_secs(5)));
+    let r =
+        runtime().block_on(server_handshake(wire, PEER, core(), &Policy, HandshakeDeadlines { frame: Duration::from_secs(5), total: Duration::from_secs(5) }));
     assert!(r.is_err(), "no input enrols with an unknown token");
 });

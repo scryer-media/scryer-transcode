@@ -24,4 +24,4 @@ tokio = { workspace = true, features = ["io-util", "time", "net", "sync", "rt", 
 zeroize = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "time", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["io-util", "time", "rt-multi-thread", "macros", "test-util"] }
