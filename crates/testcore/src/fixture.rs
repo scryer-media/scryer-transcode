@@ -18,7 +18,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use scryer_transcode_link::messages::Arg;
+use scryer_transcode_command::{
+    Command as PassCommand, Dialect, PassContext, PassSpec, RateControl, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, VideoEncoder, X265Speed,
+};
+
+use crate::compose::Quality;
 
 /// A fresh, empty folder under the system temporary folder.
 pub fn temp(tag: &str) -> PathBuf {
@@ -96,21 +100,34 @@ pub fn require(fixture: &[&str], under_test: &[&str]) {
     assert!(m.is_empty(), "the test cannot run: {}", m.join("; "));
 }
 
-/// Quality arguments for a pass's video encoder.
-pub fn quality_args(encoder: &str) -> Vec<String> {
-    let q: &[&str] = match encoder {
-        "libx265" => &["-preset", "veryfast", "-crf", "30"],
-        "libsvtav1" => &["-preset", "10", "-crf", "35"],
-        e if e.ends_with("_videotoolbox") => &["-b:v", "2M"],
-        _ => &["-preset", "p4", "-cq", "30"],
+/// Speed and rate for a pass's video encoder.
+pub fn quality(encoder: VideoEncoder) -> Quality {
+    use scryer_transcode_command::Preset as Speed;
+    let (preset, rate) = match encoder {
+        VideoEncoder::X265 => (Some(Speed::X265 { speed: X265Speed::Veryfast }), RateControl::Crf { value: 30 }),
+        VideoEncoder::SvtAv1 => (Some(Speed::SvtAv1 { level: 10 }), RateControl::Crf { value: 35 }),
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => (Some(Speed::Nvenc { level: 4 }), RateControl::Cq { value: 30 }),
+        _ => (None, RateControl::Bitrate { bits_per_second: 2_000_000 }),
     };
-    q.iter().map(|s| s.to_string()).collect()
+    Quality { preset, rate: Some(rate) }
+}
+
+/// How the ffmpeg under test spells a pass: its release's dialect, or the
+/// floor's for a build from git or an older one, on this OS.
+pub fn local_dialect() -> Dialect {
+    let release = ffmpeg_release().filter(|r| r.meets_floor()).unwrap_or(scryer_transcode_command::FFMPEG_FLOOR);
+    Dialect::for_build(Some(release), scryer_transcode_command::Os::this_build()).expect("a dialect for this OS")
 }
 
 /// The video encoder passes under test use: `SCRYER_TX_E2E_ENCODER` when
 /// set, else the first of [`crate::caps::VIDEO_ENCODERS`] the ffmpeg under
 /// test lists. Fails the test when there is none.
-pub fn video_encoder_under_test() -> String {
+pub fn video_encoder_under_test() -> VideoEncoder {
+    let name = video_encoder_name_under_test();
+    local_dialect().encoder_by_name(&name).unwrap_or_else(|| panic!("{name} is not an encoder a pass can name"))
+}
+
+fn video_encoder_name_under_test() -> String {
     let bin = ffmpeg_under_test().expect("no ffmpeg under test");
     let have = encoders(&bin);
     let pick =
@@ -140,17 +157,38 @@ pub fn run_under_test(args: &[String]) {
     run_with(ffmpeg_under_test(), "under test", args)
 }
 
+/// The loopback route a local translation names; replaced by the file.
+const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
+
+/// A pass as the worker's translator writes it for the ffmpeg under test.
+pub fn translated(spec: &PassSpec) -> PassCommand {
+    let devices = std::collections::HashMap::new();
+    scryer_transcode_command::translate(spec, &local_dialect(), &PassContext { link_url: LOCAL_URL, devices: &devices })
+        .unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
+}
+
 /// A composed pass as a local ffmpeg command line: the link input becomes
 /// `input`, scratch names land in `scratch`, standard output in `side`.
-pub fn local_argv(args: &[Arg], input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
-    args.iter()
-        .map(|a| match a {
-            Arg::Lit(s) => s.clone(),
-            Arg::Scratch(n) => scratch.join(n).display().to_string(),
-            Arg::LinkInput => input.display().to_string(),
-            Arg::Stdout => side.display().to_string(),
-            Arg::Device(d) => panic!("no device {d} in local runs"),
-            Arg::Filters(fs) => scryer_transcode_link::messages::render_filters(fs),
+/// The worker's own run settings (no stdin, no overwrite, the log level,
+/// the protocol list a link input needs) are left to [`run_under_test`].
+pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
+    let c = translated(spec);
+    let dialect = local_dialect();
+    let mut argv = c.argv;
+    assert_eq!(&argv[..2], ["-nostdin", "-n"]);
+    argv.drain(..2);
+    let level = dialect.log_level();
+    assert_eq!(&argv[..level.len()], level);
+    argv.drain(..level.len());
+    let w = argv.iter().position(|a| a == "-protocol_whitelist").unwrap();
+    argv.drain(w..w + 2);
+    assert!(!argv.iter().any(|a| a == "-hwaccel_device"), "no device in local runs");
+    argv.into_iter()
+        .map(|a| match a.as_str() {
+            LOCAL_URL => input.display().to_string(),
+            SEGMENT_LIST | SEGMENT_PATTERN => scratch.join(&a).display().to_string(),
+            STDOUT => side.display().to_string(),
+            _ => a,
         })
         .collect()
 }

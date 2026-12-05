@@ -137,12 +137,15 @@ impl Logger {
     }
 
     /// One line of a pass's ffmpeg standard error. Redacted before it is
-    /// cut, so a secret across the cut is still replaced whole.
-    pub fn ffmpeg(&self, level: Level, job: &str, run: u32, line: &str) {
+    /// cut, so a secret across the cut is still replaced whole. `repeats`
+    /// above zero says the line came that many more times in a row after
+    /// it was first sent.
+    pub fn ffmpeg(&self, level: Level, job: &str, run: u32, line: &str, repeats: u64) {
         if self.enabled(level) {
             let mut m = self.clean(line);
             scryer_transcode_link::text::cut(&mut m, FFMPEG_LINE);
-            self.record(rec(level, Source::Ffmpeg, "ffmpeg", Some(job), Some(run), m, vec![]));
+            let fields = if repeats > 0 { vec![("repeated".to_string(), repeats.to_string())] } else { vec![] };
+            self.record(rec(level, Source::Ffmpeg, "ffmpeg", Some(job), Some(run), m, fields));
         }
     }
 
@@ -220,7 +223,7 @@ mod tests {
             format!("ffmpeg -i http://127.0.0.1:9/s/{secret} /var/lib/worker/scratch/j/v.csv"),
             vec![("route".into(), secret.into())],
         );
-        log.ffmpeg(Level::Info, "job-1", 0, &format!("Opening 'http://127.0.0.1:9/s/{secret}' for reading"));
+        log.ffmpeg(Level::Info, "job-1", 0, &format!("Opening 'http://127.0.0.1:9/s/{secret}' for reading"), 0);
         let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         let ring = serde_json::to_string(&log.peek_batch()).unwrap();
         for text in [&local, &ring] {
@@ -241,7 +244,7 @@ mod tests {
         assert!(log.enabled(Level::Trace));
         log.debug("w", "kept");
         assert_eq!(log.pending(), 1);
-        log.ffmpeg(Level::Info, "job-1", 0, &"x".repeat(FFMPEG_LINE * 3));
+        log.ffmpeg(Level::Info, "job-1", 0, &"x".repeat(FFMPEG_LINE * 3), 0);
         assert_eq!(log.peek_batch().records[1].message.len(), FFMPEG_LINE);
     }
 
@@ -256,11 +259,11 @@ mod tests {
         log.set_scratch_root("/var/scratch/w");
         log.add_scratch_root("/private/var/scratch/w");
         let line = format!("{}{secret} /private/var/scratch/w/j", "x".repeat(FFMPEG_LINE - 10));
-        log.ffmpeg(Level::Info, "job-1", 0, &line);
+        log.ffmpeg(Level::Info, "job-1", 0, &line, 0);
         let m = &log.peek_batch().records[0].message;
         assert!(!m.contains(&secret[..10]), "{m}");
         let line = "open /private/var/scratch/w/j/v.csv failed";
-        log.ffmpeg(Level::Info, "job-1", 0, line);
+        log.ffmpeg(Level::Info, "job-1", 0, line, 0);
         assert_eq!(log.peek_batch().records[1].message, "open <scratch>/j/v.csv failed");
     }
 }

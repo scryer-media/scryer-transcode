@@ -123,43 +123,9 @@ pub enum FfmpegSource {
     Unknown,
 }
 
-/// An ffmpeg release, `major.minor`, read from ffmpeg's version line.
-/// Ordered, so the core can compare it with [`FFMPEG_FLOOR`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct FfmpegRelease {
-    pub major: u32,
-    pub minor: u32,
-}
-
-/// The oldest ffmpeg a worker may run passes with. Below it, or when the
+/// An ffmpeg release and the floor a worker needs; below it, or when the
 /// release is unknown, the worker reports [`ProblemCode::FfmpegTooOld`].
-pub const FFMPEG_FLOOR: FfmpegRelease = FfmpegRelease { major: 8, minor: 1 };
-
-impl FfmpegRelease {
-    /// The release in the first line of `ffmpeg -version`: `ffmpeg version
-    /// 8.1.1`, `n9.1-10-g…` (BtbN), `8.0.1-3ubuntu2` (a distribution) or
-    /// `7.1.2-Jellyfin`. `None` for a build from git (`N-120000-g…`) or a
-    /// line that is not ffmpeg's.
-    pub fn from_version_line(line: &str) -> Option<Self> {
-        let v = line.strip_prefix("ffmpeg version ")?;
-        let v = v.strip_prefix('n').unwrap_or(v);
-        let mut parts = v.split(|c: char| !c.is_ascii_digit());
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        Some(Self { major, minor })
-    }
-
-    /// At or above [`FFMPEG_FLOOR`].
-    pub fn meets_floor(self) -> bool {
-        self >= FFMPEG_FLOOR
-    }
-}
-
-impl fmt::Display for FfmpegRelease {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.major, self.minor)
-    }
-}
+pub use scryer_transcode_command::{FFMPEG_FLOOR, FfmpegRelease};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ffmpeg {
@@ -178,7 +144,7 @@ pub struct Ffmpeg {
 }
 
 /// A GPU device the worker found, by the id it gave it (`gpu0`).
-/// [`crate::messages::Arg::Device`] names devices by this id.
+/// A pass names a hardware decode device by this id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuDevice {
     pub id: String,

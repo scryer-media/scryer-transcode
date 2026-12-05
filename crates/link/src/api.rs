@@ -31,8 +31,8 @@ pub const MAX_UPLOAD_BLOCK: usize = 4 << 20;
 pub const MAX_OUTPUT_BYTES: u64 = 1 << 44;
 /// Largest source the link describes (1 PiB).
 pub const MAX_SOURCE_BYTES: u64 = 1 << 50;
-/// Largest video segment index and run number in a target name.
-pub const MAX_SEGMENTS: u32 = 1 << 20;
+/// Largest video segment index (below) and run number in a target name.
+pub use scryer_transcode_command::spec::MAX_SEGMENTS;
 pub const MAX_RUNS: u32 = 1 << 16;
 /// Largest job id or handle in a path.
 pub const MAX_ID: usize = 128;
@@ -41,12 +41,12 @@ pub const H2_WINDOW: u32 = 16 << 20;
 /// Largest JSON body of a request or answer other than a push or a READ.
 pub const MAX_JSON_BODY: usize = 16 << 20;
 
-/// Demuxers a pass may pin its source to (`-f` before the link input). The
-/// core takes the name from the source's probe (`format_name`, first entry)
-/// and refuses anything else; the worker's guard accepts no other input
-/// format, so ffmpeg never probes the source into a demuxer that opens other
-/// files or URLs (hls, dash, concat, image2, ...).
-pub const SOURCE_FORMATS: &[&str] = &["matroska", "mov", "mpegts", "avi", "flv", "asf", "ogg", "mxf", "mpeg"];
+/// Demuxers a pass may pin its source to. The core takes the name from the
+/// source's probe (`format_name`, first entry) and refuses anything else; a
+/// pass names one as a [`scryer_transcode_command::SourceFormat`], so ffmpeg
+/// never probes the source into a demuxer that opens other files or URLs
+/// (hls, dash, concat, image2, ...).
+pub use scryer_transcode_command::spec::SOURCE_FORMATS;
 
 /// Header carrying a block's CRC64-NVMe (16 lower-case hex digits).
 pub const CRC_HEADER: &str = "x-crc64-nvme";

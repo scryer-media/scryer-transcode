@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use scryer_transcode_command::{Decode, PassSpec};
 use scryer_transcode_link::api::{Target, UNIT};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::log::Level;
-use scryer_transcode_link::messages::{Arg, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
+use scryer_transcode_link::messages::{JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::compose::*;
 use scryer_transcode_testcore::facts::SourceFacts;
 use scryer_transcode_testcore::fixture::*;
@@ -28,8 +29,7 @@ struct Composed {
     src: PathBuf,
     /// The side stream's codecs.
     side: Vec<&'static str>,
-    args: Vec<Arg>,
-    list: Option<String>,
+    spec: PassSpec,
     /// First frame of each segment, in ms.
     want: Vec<i64>,
 }
@@ -45,11 +45,11 @@ fn compose(dir: &Path) -> Composed {
         eprintln!("the ffmpeg under test has no libopus encoder: the audio is copied, not encoded to Opus");
         (AudioMode::Copy, vec!["ac3"])
     };
-    eprintln!("encoding with {encoder}");
+    eprintln!("encoding with {encoder:?}");
     let src = av_source(dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv");
     let source = SourceFacts::read(&src).unwrap();
     let frames = source.frames().unwrap();
-    let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio, video_copy: false };
+    let preset = Preset { quality: quality(encoder), encoder, decode: Decode::Software, audio, video_copy: false };
     let shape = Shape::from_facts(&source, &preset).unwrap();
     let opus = shape.side.iter().find(|t| t.kind == SideKind::Opus).map(|t| OpusFacts::new(&source, t.source_index).unwrap());
     let per = 50;
@@ -57,8 +57,8 @@ fn compose(dir: &Path) -> Composed {
     let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
     let want = (0..=b.len()).map(|j| ms(frames.pts[j * per])).collect();
     let origin = segment_origin(&frames, &b, 0);
-    let (args, list) = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), opus.as_ref());
-    Composed { src, side, args, list, want }
+    let spec = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), opus.as_ref());
+    Composed { src, side, spec, want }
 }
 
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
@@ -99,7 +99,7 @@ fn job_push(handle: &str, data: &Bytes) -> (Push, Vec<u8>) {
 
 /// Runs `run` and collects its uploads and report.
 async fn run_pass(core: &TestCore, c: &Composed, run: u32, keep_from: Option<u64>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
-    let pass = Push::Pass { job: "job-1".into(), run, args: c.args.clone(), segment_list: c.list.clone(), keep_from };
+    let pass = Push::Pass { job: "job-1".into(), run, spec: c.spec.clone(), keep_from };
     core.push(&pass, &[]).await.unwrap();
     let mut files = vec![];
     let report = core
@@ -167,7 +167,7 @@ async fn a_composed_pass_runs_end_to_end() {
     // nothing of it runs. The held job is not affected.
     let other = Push::Job { job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
     core.push(&other, &[]).await.unwrap();
-    core.push(&Push::Pass { job: "job-2".into(), run: 7, args: c.args.clone(), segment_list: c.list.clone(), keep_from: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-2".into(), run: 7, spec: c.spec.clone(), keep_from: None }, &[]).await.unwrap();
     // The refusal and the report travel on different streams; either may come first.
     let (mut refusal, mut stray) = (None, None);
     core.wait_for(LIMIT, |e| {

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
+use scryer_transcode_command::{Dialect, LogLevel};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{CRC_HEADER, MAX_JSON_BODY, MAX_SEGMENTS, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK, crc_header_value};
 use scryer_transcode_link::checkin::{
@@ -34,8 +35,7 @@ use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::messages::{
-    Arg, CrcAnswer, CrcQuery, HwFamily, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push, PushReader, UploadFinish, encode_notice,
-    guard as guard_code,
+    CrcAnswer, CrcQuery, JobRefusal, Notice, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, UploadFinish, encode_notice,
 };
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
 use tokio::io::AsyncReadExt;
@@ -692,7 +692,7 @@ impl Worker {
     async fn on_push(self: &Arc<Self>, link: &Link, session: &CancellationToken, push: Push, att: Bytes) {
         match push {
             Push::Job { job, handle, size, prefetch, slice_units } => self.take_job(link, session, job, handle, size, &prefetch, slice_units, &att).await,
-            Push::Pass { job, run, args, segment_list, keep_from } => {
+            Push::Pass { job, run, spec, keep_from } => {
                 let held = self.held.lock().unwrap().clone();
                 let Some(h) = held.filter(|h| h.job == job) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -706,7 +706,7 @@ impl Worker {
                 h.cache.set_hold_byte(keep_from);
                 let me = self.clone();
                 let link = link.clone();
-                tokio::spawn(async move { me.pass(&link, &h, run, &args, segment_list.as_deref()).await });
+                tokio::spawn(async move { me.pass(&link, &h, run, &spec).await });
             }
             Push::Cancel { job } => {
                 let gone = {
@@ -908,7 +908,7 @@ impl Worker {
 
     /// Run one pass and report it. A pass the core accepted as done ends
     /// the job on this worker.
-    async fn pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, args: &[Arg], list: Option<&str>) {
+    async fn pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, spec: &PassSpec) {
         let jd = self.job_dir(&h.job);
         let dir = jd.join(format!("run-{run}"));
         let started = Instant::now();
@@ -922,7 +922,7 @@ impl Worker {
             problems: vec![],
             guard: None,
         };
-        self.run_pass(link, h, run, args, list, &dir, &mut report).await;
+        self.run_pass(link, h, run, spec, &dir, &mut report).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         report.wall_ms = started.elapsed().as_millis() as u64;
         report.cache = h.cache.facts();
@@ -982,8 +982,7 @@ impl Worker {
         h.cache.close(true);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, args: &[Arg], list: Option<&str>, dir: &Path, report: &mut PassReport) {
+    async fn run_pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, dir: &Path, report: &mut PassReport) {
         let problems = self.blocking_problems().await;
         if !problems.is_empty() {
             if let Some(p) = problems.iter().find(|p| p.code == ProblemCode::FfmpegTooOld) {
@@ -1001,26 +1000,15 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        if let Some(l) = list
-            && let Err(r) = guard::check_scratch_name(l)
-        {
-            report.end = PassEnd::PassRefused;
-            report.guard = Some(r.code.into());
-            report.detail = format!("segment list: {}", r.detail);
-            return;
-        }
-        if self.cfg.hardware_only
-            && let Some(enc) = software_video_encoder(args)
-        {
-            report.end = PassEnd::PassRefused;
-            report.guard = Some(guard_code::HARDWARE_ONLY.into());
-            report.detail = format!("hardware-only worker; the pass names the software encoder {enc}");
-            return;
-        }
         let route = self.loopback.register(h.cache.clone());
         let url = route.url();
-        let devices = self.facts.lock().unwrap().probed.proven.clone();
-        let resolved = match guard::resolve_pass(args, &PassContext { link_url: &url, devices: &devices, segment_list: list }) {
+        let (devices, release) = {
+            let f = self.facts.lock().unwrap();
+            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release))
+        };
+        let resolved = match Dialect::for_build(release, Platform::this_build().os)
+            .and_then(|d| guard::resolve_pass(spec, &d, &PassContext { link_url: &url, devices: &devices }, self.cfg.hardware_only).map(|c| (c, d)))
+        {
             Ok(r) => r,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
@@ -1032,7 +1020,7 @@ impl Worker {
         // The route id is not a credential (the loopback serves only this
         // pass's ffmpeg), but it never goes into a log either.
         self.log.add_secret(&url);
-        let r = self.spawn_pass(link, h, run, &resolved, list, dir, &route, report).await;
+        let r = self.spawn_pass(link, h, run, &resolved.0, &resolved.1, dir, &route, report).await;
         self.log.forget_secret(&url);
         drop(route);
         if let Err(e) = r {
@@ -1047,8 +1035,8 @@ impl Worker {
         link: &Link,
         h: &Arc<HeldJob>,
         run: u32,
-        resolved: &guard::Resolved,
-        list: Option<&str>,
+        resolved: &guard::Command,
+        dialect: &Dialect,
         dir: &Path,
         route: &crate::loopback::RouteHandle,
         report: &mut PassReport,
@@ -1079,6 +1067,7 @@ impl Worker {
         if let Some(pid) = child.id() {
             route.set_pid(pid);
         }
+        let list = resolved.segment_list;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take().expect("piped");
         let watch = PassWatch::default();
@@ -1101,7 +1090,7 @@ impl Worker {
             }
             r
         };
-        let errors = read_stderr(stderr, &watch, &self.log, job, run);
+        let errors = read_stderr(stderr, &watch, &self.log, dialect, job, run);
         let main = async {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let mut last = watch.activity(&h.cache);
@@ -1164,7 +1153,7 @@ impl Worker {
             // asked for less than debug.
             let lines: Vec<&str> = tail.lines().collect();
             for l in &lines[lines.len().saturating_sub(FAILURE_TAIL_LINES)..] {
-                self.log.ffmpeg(Level::Warn, job, run, l);
+                self.log.ffmpeg(Level::Warn, job, run, l, 0);
             }
         }
         if let Err(e) = &seg_r {
@@ -1186,16 +1175,6 @@ impl Worker {
         }
         Ok(())
     }
-}
-
-/// A video encoder in `-c:v`/`-codec:v`/`-vcodec` that is not hardware.
-fn software_video_encoder(args: &[Arg]) -> Option<String> {
-    let lits: Vec<&str> = args.iter().map(|a| if let Arg::Lit(s) = a { s.as_str() } else { "" }).collect();
-    lits.windows(2).find_map(|w| {
-        let opt = w[0];
-        let is_video = opt == "-vcodec" || opt == "-c:v" || opt == "-codec:v" || opt.starts_with("-c:v:") || opt.starts_with("-codec:v:");
-        (is_video && w[1] != "copy" && HwFamily::of_encoder(w[1]).is_none()).then(|| w[1].to_string())
-    })
 }
 
 #[cfg(unix)]
@@ -1276,14 +1255,78 @@ impl Lines {
     }
 }
 
-/// Forward ffmpeg's standard error as debug records (bounded per pass) and
-/// keep its tail for the report.
-async fn read_stderr(mut stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, job: &str, run: u32) -> String {
+/// Sends ffmpeg's standard-error lines up as records: errors and warnings
+/// at their own level whenever that level is wanted, everything else at
+/// debug. The dialect classifies each line once; nothing here reads
+/// ffmpeg's text. A line goes up when it arrives; the same line repeated
+/// back to back goes up once more, with the number of repeats, when a
+/// different line (or the end) follows. At most [`FFMPEG_LOG_PER_PASS`]
+/// bytes go up per pass; what is past it is counted.
+struct StderrForward<'a> {
+    log: &'a Logger,
+    dialect: &'a Dialect,
+    watch: &'a PassWatch,
+    job: &'a str,
+    run: u32,
+    forwarded: u64,
+    cap: u64,
+    /// The last line sent, its level and how many times it came again since.
+    last: Option<(Level, String, u64)>,
+}
+
+impl<'a> StderrForward<'a> {
+    fn new(log: &'a Logger, dialect: &'a Dialect, watch: &'a PassWatch, job: &'a str, run: u32) -> Self {
+        Self { log, dialect, watch, job, run, forwarded: 0, cap: FFMPEG_LOG_PER_PASS, last: None }
+    }
+
+    fn line(&mut self, l: &str) {
+        let (level, text) = self.dialect.classify_log(l);
+        let level = match level {
+            LogLevel::Error => Level::Error,
+            LogLevel::Warn => Level::Warn,
+            LogLevel::Debug => Level::Debug,
+        };
+        if !self.log.enabled(level) {
+            return;
+        }
+        if let Some((ll, lt, n)) = &mut self.last
+            && *ll == level
+            && *lt == text
+        {
+            *n += 1;
+            return;
+        }
+        self.flush();
+        self.send(level, &text, 0);
+        self.last = Some((level, text, 0));
+    }
+
+    /// Sends the repeats of the last line, if it came again.
+    fn flush(&mut self) {
+        if let Some((level, text, n)) = self.last.take()
+            && n > 0
+        {
+            self.send(level, &text, n);
+        }
+    }
+
+    fn send(&mut self, level: Level, text: &str, repeats: u64) {
+        if self.forwarded + text.len() as u64 > self.cap {
+            self.watch.stderr_unsent.fetch_add(text.len() as u64 * repeats.max(1), Ordering::Relaxed);
+            return;
+        }
+        self.forwarded += text.len() as u64;
+        self.log.ffmpeg(level, self.job, self.run, text, repeats);
+    }
+}
+
+/// Forward ffmpeg's standard error (see [`StderrForward`]) and keep its
+/// tail for the report.
+async fn read_stderr(mut stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, dialect: &Dialect, job: &str, run: u32) -> String {
     let mut keep: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 8192];
     let mut lines = Lines::default();
-    let mut forwarded = 0u64;
-    let forward = log.enabled(Level::Debug);
+    let mut fwd = StderrForward::new(log, dialect, watch, job, run);
     while let Ok(n) = stderr.read(&mut buf).await {
         if n == 0 {
             break;
@@ -1293,17 +1336,10 @@ async fn read_stderr(mut stderr: tokio::process::ChildStderr, watch: &PassWatch,
         if keep.len() > 2 * STDERR_KEEP {
             keep.drain(..keep.len() - STDERR_KEEP);
         }
-        if forward {
-            lines.feed(&buf[..n], |l| {
-                if forwarded + l.len() as u64 <= FFMPEG_LOG_PER_PASS {
-                    forwarded += l.len() as u64;
-                    log.ffmpeg(Level::Debug, job, run, l);
-                } else {
-                    watch.stderr_unsent.fetch_add(l.len() as u64, Ordering::Relaxed);
-                }
-            });
-        }
+        lines.feed(&buf[..n], |l| fwd.line(l));
     }
+    lines.flush(&mut |l: &str| fwd.line(l));
+    fwd.flush();
     tail_from_line(&keep, STDERR_KEEP)
 }
 
@@ -1530,13 +1566,106 @@ mod tests {
         assert_eq!(tail_from_line("é\r1".as_bytes(), 3), "1");
     }
 
+    fn linux() -> Dialect {
+        Dialect::for_build(Some(FFMPEG_FLOOR), scryer_transcode_command::Os::Linux).unwrap()
+    }
+
+    /// The records in the ring: level, message and the repeat count.
+    fn sent(log: &Logger) -> Vec<(Level, String, Option<String>)> {
+        log.peek_batch()
+            .records
+            .into_iter()
+            .map(|r| {
+                assert_eq!((r.job.as_deref(), r.run), (Some("job-1"), Some(2)));
+                let n = r.fields.iter().find(|(k, _)| k == "repeated").map(|(_, v)| v.clone());
+                (r.level, r.message, n)
+            })
+            .collect()
+    }
+
+    /// At the default core level a warning goes up as a warning and an
+    /// info line does not go up at all; errors keep their level.
     #[test]
-    fn hardware_only_refuses_software_video_encoders() {
-        let lit = |s: &str| Arg::Lit(s.into());
-        assert_eq!(software_video_encoder(&[lit("-c:v"), lit("libsvtav1")]), Some("libsvtav1".into()));
-        assert_eq!(software_video_encoder(&[lit("-c:v:0"), lit("libx265")]), Some("libx265".into()));
-        assert_eq!(software_video_encoder(&[lit("-vcodec"), lit("libx265")]), Some("libx265".into()));
-        assert_eq!(software_video_encoder(&[lit("-c:v"), lit("hevc_vaapi")]), None);
-        assert_eq!(software_video_encoder(&[lit("-c:v"), lit("copy"), lit("-c:a"), lit("libopus")]), None);
+    fn ffmpeg_warnings_reach_the_core_at_info_and_info_lines_do_not() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Info);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("[libx265 @ 0x55d0] [warning] VBV buffer size not set");
+        f.line("[info] Stream mapping:");
+        f.line("frame=  10 fps=0.0 q=-0.0 size=       0KiB time=00:00:00.40");
+        f.line("[matroska @ 0x1] [error] Invalid data found when processing input");
+        f.line("[fatal] Error opening output files");
+        f.flush();
+        assert_eq!(
+            sent(&log),
+            vec![
+                (Level::Warn, "[libx265 @ 0x55d0] VBV buffer size not set".to_string(), None),
+                (Level::Error, "[matroska @ 0x1] Invalid data found when processing input".to_string(), None),
+                (Level::Error, "Error opening output files".to_string(), None),
+            ]
+        );
+        assert_eq!(w.stderr_unsent.load(Ordering::Relaxed), 0);
+    }
+
+    /// At debug every line goes up; info and unprefixed lines at debug.
+    #[test]
+    fn at_debug_every_line_goes_up() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Debug);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("[info] Stream mapping:");
+        f.line("no prefix at all");
+        f.line("[hevc @ 0x1] [verbose] verbose text");
+        f.flush();
+        let levels: Vec<Level> = sent(&log).into_iter().map(|r| r.0).collect();
+        assert_eq!(levels, vec![Level::Debug; 3]);
+    }
+
+    /// A line repeated back to back goes up once, then once more with the
+    /// number of repeats when a different line or the end follows.
+    #[test]
+    fn repeated_lines_collapse_with_a_count() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Info);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        for _ in 0..5 {
+            f.line("[hevc @ 0x1] [warning] missing picture");
+        }
+        f.line("[hevc @ 0x1] [error] other");
+        f.line("[hevc @ 0x1] [error] other");
+        // The same text at another level is another line.
+        f.line("[hevc @ 0x1] [warning] other");
+        f.flush();
+        let warn = |m: &str, n: Option<&str>| (Level::Warn, m.to_string(), n.map(str::to_string));
+        let err = |m: &str, n: Option<&str>| (Level::Error, m.to_string(), n.map(str::to_string));
+        assert_eq!(
+            sent(&log),
+            vec![
+                warn("[hevc @ 0x1] missing picture", None),
+                warn("[hevc @ 0x1] missing picture", Some("4")),
+                err("[hevc @ 0x1] other", None),
+                err("[hevc @ 0x1] other", Some("1")),
+                warn("[hevc @ 0x1] other", None),
+            ]
+        );
+    }
+
+    /// Past the per-pass cap nothing more goes up; the dropped bytes are
+    /// counted, repeats included.
+    #[test]
+    fn the_per_pass_cap_holds_and_counts_what_is_dropped() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Info);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.cap = 20;
+        f.line("[warning] 0123456789"); // 10 bytes sent
+        f.line("[warning] abcdefghij"); // 10 more: at the cap
+        f.line("[warning] klmnopqrst"); // dropped
+        f.line("[warning] klmnopqrst"); // a repeat of a dropped line
+        f.line("[warning] klmnopqrst");
+        f.line("[error] x"); // dropped
+        f.flush();
+        assert_eq!(sent(&log).len(), 2);
+        assert_eq!(w.stderr_unsent.load(Ordering::Relaxed), 10 + 10 * 2 + 1);
     }
 }

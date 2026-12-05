@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, Hwaccel, Os};
 use scryer_transcode_link::checkin::{
     Ffmpeg, FfmpegRelease, FfmpegSource, GpuDevice, Hardware, HwProbe, MAX_DEVICES, MAX_ENCODERS, MAX_PROBES, MAX_TEXT, ProbeFailure, ProbeKind,
 };
@@ -209,13 +210,21 @@ async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily
 /// Decode a sample on the device and require the frames to arrive there:
 /// `hwdownload` only accepts hardware frames, so a silent fallback to
 /// software decode fails the probe. The output must not be empty.
-async fn probe_decode(ffmpeg: &Path, dir: &Path, codec: &str, family: HwFamily, node: Option<(&str, &str)>, sample: &Path) -> HwProbe {
+async fn probe_decode(
+    ffmpeg: &Path,
+    dir: &Path,
+    dialect: Option<&Dialect>,
+    codec: &str,
+    family: HwFamily,
+    node: Option<(&str, &str)>,
+    sample: &Path,
+) -> HwProbe {
     let out = dir.join(format!("dec-{codec}-{family:?}.mkv"));
     let _ = std::fs::remove_file(&out);
-    let failure = match (family.hwaccel(), needs_node(family) && node.is_none()) {
+    let failure = match (dialect.and_then(|d| d.hwaccel(family)), needs_node(family) && node.is_none()) {
         (_, true) => Some(ProbeFailure::DeviceMissing),
         (None, _) => Some(ProbeFailure::Unknown),
-        (Some((accel, outfmt)), false) => {
+        (Some(Hwaccel { name: accel, output_format: outfmt }), false) => {
             let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y", "-hwaccel", accel]);
             if let Some((_, dev)) = node {
                 a.extend(strings(&["-hwaccel_device", dev]));
@@ -324,7 +333,10 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             (p.name.clone(), p.family, node)
         })
         .collect();
-    // Decode probes: every hardware decode path of a family the worker knows.
+    // Decode probes: every hardware decode path of a family the worker
+    // knows, spelled as passes will spell it. A release older than the
+    // floor is probed with the floor's spelling.
+    let dialect = Dialect::for_build(Some(release.filter(|r| r.meets_floor()).unwrap_or(FFMPEG_FLOOR)), Os::this_build()).ok();
     for accel in &hwaccels {
         let family = match accel.as_str() {
             "vaapi" => HwFamily::Vaapi,
@@ -338,10 +350,10 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             let Some(sample) = make_sample(ffmpeg, dir, codec, &names, &proven).await else { continue };
             if needs_node(family) && !nodes.is_empty() {
                 for (id, path) in &nodes {
-                    probes.push(probe_decode(ffmpeg, dir, codec, family, Some((id, path)), &sample).await);
+                    probes.push(probe_decode(ffmpeg, dir, dialect.as_ref(), codec, family, Some((id, path)), &sample).await);
                 }
             } else {
-                probes.push(probe_decode(ffmpeg, dir, codec, family, None, &sample).await);
+                probes.push(probe_decode(ffmpeg, dir, dialect.as_ref(), codec, family, None, &sample).await);
             }
         }
     }
