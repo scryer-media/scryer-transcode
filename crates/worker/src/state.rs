@@ -13,11 +13,11 @@
 
 use std::path::Path;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::crypto::{hex, secret_eq, unhex};
 
-use crate::fsx::{private_dir, read_optional, write_private};
+use crate::fsx::{check_private_dir, private_dir, read_optional, write_private};
 
 pub struct Saved {
     pub id: Identity,
@@ -41,7 +41,26 @@ impl Saved {
     }
 }
 
+/// The state folder may be trusted: a real folder (not a link), owned by
+/// this user and, on Unix, closed to every other user. On Windows its
+/// protected DACL is applied again. A missing folder is `Ok(false)`.
+fn check_state_dir(dir: &Path) -> anyhow::Result<bool> {
+    match check_private_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            bail!("the state folder is not private to this user ({e}); it must be a folder owned by this user with no access for anyone else (chmod 700)")
+        }
+    }
+    #[cfg(windows)]
+    private_dir(dir)?;
+    Ok(true)
+}
+
 pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
+    if !check_state_dir(dir)? {
+        return Ok(None);
+    }
     let Some(key) = read_optional(&dir.join("worker.key"))? else { return Ok(None) };
     let seed: [u8; 32] = unhex(key.trim()).and_then(|v| v.try_into().ok()).ok_or_else(|| anyhow!("worker.key is not a key"))?;
     let core = match read_optional(&dir.join("core.pub"))? {
@@ -98,5 +117,30 @@ mod tests {
         std::fs::write(dir.join("worker.key"), "zz").unwrap();
         assert!(load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing state folder is a first start; one that other users may
+    /// open, or a link to a folder, is refused before anything in it is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_folder_open_to_others_or_reached_by_a_link_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("state-private");
+        assert!(load(&d.join("absent")).unwrap().is_none());
+        let dir = d.join("state");
+        save_key(&dir, &Identity::generate()).unwrap();
+        assert!(load(&dir).unwrap().is_some());
+        for mode in [0o750, 0o705, 0o777] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = load(&dir).err().expect("refused");
+            assert!(format!("{e:#}").contains("not private"), "{e:#}");
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, mode, "left as it was");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(load(&link).is_err());
+        assert!(load(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
