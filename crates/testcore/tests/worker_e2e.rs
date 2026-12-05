@@ -62,11 +62,14 @@ fn compose(dir: &Path) -> Composed {
 }
 
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
-    start_worker_with(core, state, scratch, enrol.then(|| core.enrolment()), cache_units).await
+    let (w, shutdown) = new_worker(core, state, scratch, enrol.then(|| core.enrolment()), cache_units).await;
+    let r = w.clone();
+    tokio::spawn(async move { r.run().await });
+    (w, shutdown)
 }
 
-/// Starts a worker that dials `core`, given `enrol` as its enrolment string.
-async fn start_worker_with(core: &TestCore, state: &Path, scratch: &Path, enrol: Option<String>, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
+/// A worker that will dial `core`, given `enrol` as its enrolment string.
+async fn new_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: Option<String>, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
     let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg_under_test().unwrap());
     cfg.enrol = enrol;
     cfg.core = Some(core.addr.to_string());
@@ -84,8 +87,6 @@ async fn start_worker_with(core: &TestCore, state: &Path, scratch: &Path, enrol:
             Err(e) => panic!("worker: {e:#}"),
         }
     };
-    let r = w.clone();
-    tokio::spawn(async move { r.run().await });
     (w, shutdown)
 }
 
@@ -290,18 +291,26 @@ async fn a_new_enrolment_string_enrols_the_worker_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test")]
-async fn a_refused_new_string_keeps_the_existing_enrolment() {
+async fn a_refused_new_string_stops_the_worker() {
     let dir = temp("e2e-reenrol-refused");
     let (state, scratch) = (dir.join("state"), dir.join("scratch"));
     let core = TestCore::start().await.unwrap();
     let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
     assert!(next_connection(&core).await);
     stop_worker(w, stop);
+    let saved = std::fs::read(state.join("enrol.mac")).unwrap();
     // A different string for the same core, with a token it does not know.
     let mut other = Enrolment::parse(&core.enrolment()).unwrap();
     other.token = "not-the-token".into();
-    let (_w, stop) = start_worker_with(&core, &state, &scratch, Some(other.encode()), 2).await;
-    assert!(!next_connection(&core).await, "the refused string enrols nothing; the saved enrolment connects");
+    let (w, stop) = new_worker(&core, &state, &scratch, Some(other.encode()), 2).await;
+    let r = tokio::time::timeout(LIMIT, w.run()).await.expect("the worker stops");
+    assert!(r.is_err(), "a refused enrolment string is an error, not a fall back to the saved enrolment");
+    // Its background tasks let go of the scratch folder once told to stop.
+    stop.cancel();
+    // The saved enrolment is untouched: the string it was made with still connects.
+    assert_eq!(std::fs::read(state.join("enrol.mac")).unwrap(), saved);
+    let (_w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
+    assert!(!next_connection(&core).await);
     stop.cancel();
     let _ = std::fs::remove_dir_all(&dir);
 }

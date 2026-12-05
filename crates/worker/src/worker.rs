@@ -351,7 +351,10 @@ impl Worker {
         };
         // A fixed start command can name the enrolment file on every start:
         // the string this worker enrolled with is recognised by its keyed
-        // hash and ignored, and a different one is a new enrolment to try.
+        // hash and ignored, and a different one is a new enrolment. A new
+        // string replaces the saved enrolment only by enrolling: until it
+        // does, the worker dials with it alone, and a refusal stops the
+        // worker with the saved enrolment left as it was.
         let given = self.cfg.enrol.as_ref().map(|s| (s, state::enrol_mac(&id, s)));
         let mut pending = match (&core, given) {
             (None, None) => bail!("not enrolled: give the enrolment string from the core"),
@@ -397,22 +400,6 @@ impl Worker {
                 if let Some((e, _)) = pending.take() {
                     self.log.forget_secret(&e.token);
                 }
-            }
-            // A new enrolment string that did not enrol leaves the existing
-            // enrolment in use; the next start tries the string again.
-            if core.is_some()
-                && let Some((e, _)) = pending.take()
-            {
-                self.log.forget_secret(&e.token);
-                let code = r.as_ref().err().and_then(|e| e.downcast_ref::<LinkError>()).map_or(ErrorKind::Io.code(), LinkError::code);
-                self.log.with(
-                    Level::Warn,
-                    "worker::link",
-                    "the new enrolment string did not enrol this worker; the existing enrolment is kept",
-                    vec![("code".into(), code.into())],
-                );
-                attempt = 0;
-                continue;
             }
             if self.shutdown.is_cancelled() {
                 return Ok(());
