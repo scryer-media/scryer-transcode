@@ -66,6 +66,60 @@ pub enum Arg {
     /// ffmpeg's standard output (`pipe:1`): the pass's side stream. Only
     /// valid as the last argument.
     Stdout,
+    /// A filter chain (after `-vf`, `-af`, `-filter`) or a bitstream filter
+    /// list (after `-bsf`). The worker checks each filter and option against
+    /// its lists and writes the text ffmpeg parses itself: values never
+    /// carry ffmpeg's quoting or escapes.
+    Filters(Vec<Filter>),
+}
+
+/// One filter or bitstream filter and its options, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    pub name: String,
+    #[serde(default)]
+    pub options: Vec<FilterOption>,
+}
+
+/// `key=value`. Options are always named: positional values are not sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterOption {
+    pub key: String,
+    pub value: String,
+}
+
+/// The text ffmpeg parses for a filter chain or bitstream filter list:
+/// `name=key=value:key=value,name...`, with each `,` inside a value escaped
+/// once for the list level. This is exact only for values that hold none of
+/// ffmpeg's other special characters (`\ ' : = ; [ ]` and spaces), which is
+/// what the worker's guard accepts.
+pub fn render_filters(fs: &[Filter]) -> String {
+    let mut out = String::new();
+    for (i, f) in fs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&f.name);
+        for (j, o) in f.options.iter().enumerate() {
+            out.push(if j == 0 { '=' } else { ':' });
+            out.push_str(&o.key);
+            out.push('=');
+            out.push_str(&o.value.replace(',', "\\,"));
+        }
+    }
+    out
+}
+
+impl Filter {
+    pub fn new(name: &str) -> Self {
+        Filter { name: name.into(), options: vec![] }
+    }
+
+    /// Adds `key=value`.
+    pub fn opt(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.options.push(FilterOption { key: key.into(), value: value.into() });
+        self
+    }
 }
 
 /// One pre-fetched unit of the source (index in `UNIT`s).
@@ -164,6 +218,23 @@ pub struct UploadFinish {
     pub crc: u64,
 }
 
+/// Largest encoded [`UploadFinish`].
+pub const MAX_UPLOAD_FINISH: usize = 256;
+
+impl UploadFinish {
+    /// A finish of at most [`crate::api::MAX_OUTPUT_BYTES`].
+    pub fn decode(b: &[u8]) -> Result<Self, LinkError> {
+        if b.len() > MAX_UPLOAD_FINISH {
+            return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", b.len())));
+        }
+        let f: Self = serde_json::from_slice(b).map_err(|e| LinkError::new(ErrorKind::ReportInvalid, e.to_string()))?;
+        if f.size > crate::api::MAX_OUTPUT_BYTES {
+            return Err(LinkError::new(ErrorKind::UploadQuota, format!("{} bytes", f.size)));
+        }
+        Ok(f)
+    }
+}
+
 /// How a pass ended on the worker. Stable codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -180,6 +251,10 @@ pub enum PassEnd {
     PassUploadFailed,
     /// The worker could not start or watch ffmpeg.
     PassWorkerError,
+    /// The worker does not hold this job (it holds another one, or none),
+    /// or a pass of the job is already running; nothing ran. A job pushed
+    /// while another is held is not taken, so its passes end this way.
+    PassNotHeld,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -237,6 +312,117 @@ pub struct PassReport {
     /// worker refuse the pass, with the same codes its check-in shows.
     #[serde(default)]
     pub problems: Vec<crate::checkin::Problem>,
+    /// With [`PassEnd::PassRefused`] by the guard: one of [`guard`]'s codes
+    /// (a newer worker may send one this build does not know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
+}
+
+/// Longest [`PassReport::detail`], in bytes.
+pub const MAX_DETAIL: usize = 32 * 1024;
+/// Largest encoded [`PassReport`]: room for a detail of quotes and
+/// backslashes (each escaped to two bytes) and the problems.
+pub const MAX_REPORT: usize = 128 * 1024;
+
+impl PassReport {
+    /// Make `detail` fit [`PassReport::validate`]: `\r\n` and lone `\r`
+    /// (ffmpeg's progress lines) become `\n`, every other character
+    /// [`crate::text::is_clean`] refuses is replaced in each line, and the
+    /// last [`MAX_DETAIL`] bytes are kept from the start of a line. What
+    /// ffmpeg prints is not ours to refuse, so it is cleaned before sending.
+    pub fn scrub(&mut self) {
+        let d = &mut self.detail;
+        let lines_ok = d.split('\n').all(crate::text::is_clean);
+        if !lines_ok {
+            let mut out = String::with_capacity(d.len());
+            for (i, line) in d.replace("\r\n", "\n").split(['\n', '\r']).enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                let mut l = line.to_string();
+                crate::text::scrub(&mut l);
+                out.push_str(&l);
+            }
+            *d = out;
+        }
+        if d.len() > MAX_DETAIL {
+            let mut from = d.len() - MAX_DETAIL;
+            while !d.is_char_boundary(from) {
+                from += 1;
+            }
+            // Start at a whole line when one begins inside the kept part.
+            if let Some(nl) = d[from..].find('\n') {
+                from += nl + 1;
+            }
+            d.drain(..from);
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), LinkError> {
+        let bad = |what: String| Err(LinkError::new(ErrorKind::ReportInvalid, what));
+        if self.detail.len() > MAX_DETAIL {
+            return bad(format!("detail longer than {MAX_DETAIL} bytes"));
+        }
+        if !self.detail.split('\n').all(crate::text::is_clean) {
+            return Err(LinkError::new(ErrorKind::TextUnprintable, "report detail"));
+        }
+        if self.problems.len() > crate::checkin::MAX_PROBLEMS {
+            return bad(format!("more than {} problems", crate::checkin::MAX_PROBLEMS));
+        }
+        if let Some(g) = &self.guard
+            && (g.is_empty() || g.len() > crate::checkin::MAX_NAME || !g.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+        {
+            return bad("guard code".into());
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, LinkError> {
+        self.validate()?;
+        let b = serde_json::to_vec(self).map_err(|e| LinkError::new(ErrorKind::ReportInvalid, e.to_string()))?;
+        if b.len() > MAX_REPORT {
+            return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", b.len())));
+        }
+        Ok(b)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, LinkError> {
+        if b.len() > MAX_REPORT {
+            return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", b.len())));
+        }
+        let r: Self = serde_json::from_slice(b).map_err(|e| LinkError::new(ErrorKind::ReportInvalid, e.to_string()))?;
+        r.validate()?;
+        Ok(r)
+    }
+}
+
+/// Why the worker's guard refused a pass's arguments.
+pub mod guard {
+    /// An option the worker does not run, or one it reserves for itself.
+    pub const OPTION: &str = "GUARD_OPTION";
+    /// A container format other than the source formats, matroska or segment.
+    pub const FORMAT: &str = "GUARD_FORMAT";
+    /// A literal that names a file, a URL or a protocol.
+    pub const LOCATION: &str = "GUARD_LOCATION";
+    /// The input is not exactly one link input after a source format.
+    pub const INPUT: &str = "GUARD_INPUT";
+    /// An output that is not a scratch name, the segment pattern or standard
+    /// output last.
+    pub const OUTPUT: &str = "GUARD_OUTPUT";
+    /// A filter not on the list, or one that opens files or channels.
+    pub const FILTER: &str = "GUARD_FILTER";
+    /// A bitstream filter or its expression is not on the list.
+    pub const BSF: &str = "GUARD_BSF";
+    /// An encoder parameter key or value not on the list.
+    pub const ENCODER_PARAMS: &str = "GUARD_ENCODER_PARAMS";
+    /// A device id this worker did not prove.
+    pub const DEVICE: &str = "GUARD_DEVICE";
+    /// More arguments or longer ones than the bounds.
+    pub const BOUNDS: &str = "GUARD_BOUNDS";
+    /// The worker is hardware-only and the pass names a software video
+    /// encoder.
+    pub const HARDWARE_ONLY: &str = "GUARD_HARDWARE_ONLY";
+    pub const ALL: &[&str] = &[OPTION, FORMAT, LOCATION, INPUT, OUTPUT, FILTER, BSF, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY];
 }
 
 /// Largest push JSON and attachment the worker accepts.
@@ -310,6 +496,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guard_codes_are_distinct() {
+        let mut all = guard::ALL.to_vec();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), guard::ALL.len());
+        assert!(all.iter().all(|c| c.starts_with("GUARD_") && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')));
+    }
+
+    #[test]
     fn push_frames_round_trip_in_pieces() {
         let p = Push::Pass {
             job: "j1".into(),
@@ -354,6 +549,53 @@ mod tests {
         assert_eq!(CrcQuery { runs: vec![(4, 4)] }.count(11), None);
         assert_eq!(CrcQuery { runs: vec![(5, 6), (0, 1)] }.count(11), None);
         assert_eq!(CrcQuery { runs: vec![(0, 4), (4, 6)] }.count(11), None, "adjacent runs are one run");
+    }
+
+    fn report(detail: &str) -> PassReport {
+        PassReport {
+            end: PassEnd::PassFfmpegFailed,
+            detail: detail.into(),
+            exit_code: Some(1),
+            wall_ms: 1,
+            peak_scratch_bytes: 0,
+            cache: CacheFacts::default(),
+            problems: vec![],
+            guard: None,
+        }
+    }
+
+    /// ffmpeg's progress lines and escape codes are cleaned before sending;
+    /// a report that still holds them, or is past its bounds, is refused.
+    #[test]
+    fn reports_are_scrubbed_on_send_and_bounded_on_arrival() {
+        let mut r = report("frame=1\rframe=2\r\n\x1b[31merror\x1b[0m\nlast\u{202E}");
+        assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::TextUnprintable);
+        r.scrub();
+        assert_eq!(r.detail, "frame=1\nframe=2\n\u{FFFD}[31merror\u{FFFD}[0m\nlast\u{FFFD}");
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+
+        let mut long = report(&format!("{}\n{}", "a".repeat(MAX_DETAIL), "b\\\"".repeat(MAX_DETAIL / 4)));
+        assert_eq!(PassReport::decode(&serde_json::to_vec(&long).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
+        long.scrub();
+        assert!(long.detail.len() <= MAX_DETAIL && long.detail.starts_with('b'), "the tail is kept from a line start");
+        assert!(PassReport::decode(&long.encode().unwrap()).is_ok());
+
+        let mut g = report("");
+        g.guard = Some("GUARD_option".into());
+        assert_eq!(PassReport::decode(&serde_json::to_vec(&g).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
+        g.guard = Some(guard::OPTION.into());
+        g.problems = vec![crate::checkin::Problem::new(crate::checkin::ProblemCode::FfmpegMissing); crate::checkin::MAX_PROBLEMS + 1];
+        assert_eq!(PassReport::decode(&serde_json::to_vec(&g).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
+        assert_eq!(PassReport::decode(&vec![b' '; MAX_REPORT + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);
+    }
+
+    #[test]
+    fn finishes_are_bounded() {
+        let ok = UploadFinish { size: 9, crc: 1 };
+        assert_eq!(UploadFinish::decode(&serde_json::to_vec(&ok).unwrap()).unwrap(), ok);
+        let big = UploadFinish { size: crate::api::MAX_OUTPUT_BYTES + 1, crc: 1 };
+        assert_eq!(UploadFinish::decode(&serde_json::to_vec(&big).unwrap()).unwrap_err().kind(), ErrorKind::UploadQuota);
+        assert_eq!(UploadFinish::decode(b"{").unwrap_err().kind(), ErrorKind::ReportInvalid);
     }
 
     #[test]

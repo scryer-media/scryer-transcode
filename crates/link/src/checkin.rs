@@ -306,6 +306,7 @@ pub enum ProblemCode {
     NoUsableEncoder,
     HardwareOnlyWithoutHardware,
     ClockSkew,
+    SourceGuardUnavailable,
     Other(String),
 }
 
@@ -323,12 +324,23 @@ pub mod codes {
     pub const HARDWARE_ONLY_WITHOUT_HARDWARE: &str = "WORKER_HARDWARE_ONLY_WITHOUT_HARDWARE";
     /// The worker's clock is further from the core's than the bound.
     pub const CLOCK_SKEW: &str = "WORKER_CLOCK_SKEW";
-    pub const ALL: &[&str] = &[SCRATCH_NOT_WRITABLE, SCRATCH_BELOW_FLOOR, FFMPEG_MISSING, NO_USABLE_ENCODER, HARDWARE_ONLY_WITHOUT_HARDWARE, CLOCK_SKEW];
+    /// The check that only ffmpeg started by this worker may read a source
+    /// over the loopback failed its self-test on this system.
+    pub const SOURCE_GUARD_UNAVAILABLE: &str = "WORKER_SOURCE_GUARD_UNAVAILABLE";
+    pub const ALL: &[&str] =
+        &[SCRATCH_NOT_WRITABLE, SCRATCH_BELOW_FLOOR, FFMPEG_MISSING, NO_USABLE_ENCODER, HARDWARE_ONLY_WITHOUT_HARDWARE, CLOCK_SKEW, SOURCE_GUARD_UNAVAILABLE];
 }
 
 impl ProblemCode {
-    pub const KNOWN: &[ProblemCode] =
-        &[Self::ScratchNotWritable, Self::ScratchBelowFloor, Self::FfmpegMissing, Self::NoUsableEncoder, Self::HardwareOnlyWithoutHardware, Self::ClockSkew];
+    pub const KNOWN: &[ProblemCode] = &[
+        Self::ScratchNotWritable,
+        Self::ScratchBelowFloor,
+        Self::FfmpegMissing,
+        Self::NoUsableEncoder,
+        Self::HardwareOnlyWithoutHardware,
+        Self::ClockSkew,
+        Self::SourceGuardUnavailable,
+    ];
 
     pub fn code(&self) -> &str {
         match self {
@@ -338,6 +350,7 @@ impl ProblemCode {
             Self::NoUsableEncoder => codes::NO_USABLE_ENCODER,
             Self::HardwareOnlyWithoutHardware => codes::HARDWARE_ONLY_WITHOUT_HARDWARE,
             Self::ClockSkew => codes::CLOCK_SKEW,
+            Self::SourceGuardUnavailable => codes::SOURCE_GUARD_UNAVAILABLE,
             Self::Other(c) => c,
         }
     }
@@ -415,6 +428,8 @@ pub struct HealthInputs {
     pub floor_bytes: u64,
     /// The handshake's clock reading, when there was one.
     pub clock: Option<ClockReading>,
+    /// The loopback peer check failed its self-test.
+    pub source_guard_failed: bool,
 }
 
 /// The health problems these facts amount to. The worker runs it for every
@@ -438,6 +453,9 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
         }
     } else if i.software_encoders + i.hardware_encoders == 0 {
         out.push(Problem::new(ProblemCode::NoUsableEncoder));
+    }
+    if i.source_guard_failed {
+        out.push(Problem::new(ProblemCode::SourceGuardUnavailable));
     }
     if let Some(c) = i.clock
         && c.least_skew_ms() > MAX_CLOCK_SKEW_MS
@@ -508,7 +526,17 @@ fn bad(what: impl Into<String>) -> LinkError {
 fn text(s: &Option<String>, max: usize, what: &str) -> Result<(), LinkError> {
     match s {
         Some(s) if s.len() > max => Err(bad(format!("{what} longer than {max} bytes"))),
+        Some(s) if !crate::text::is_clean(s) => Err(LinkError::new(ErrorKind::TextUnprintable, what.to_string())),
         _ => Ok(()),
+    }
+}
+
+/// The sending side of [`text`]: replace what may not appear, then cut to
+/// `max` at a character boundary.
+fn scrub_text(s: &mut Option<String>, max: usize) {
+    if let Some(s) = s {
+        crate::text::scrub(s);
+        crate::text::cut(s, max);
     }
 }
 
@@ -551,11 +579,32 @@ impl Status {
 }
 
 impl CheckIn {
+    /// Make the free-text facts (OS, kernel, CPU, ffmpeg version, name) fit
+    /// [`CheckIn::validate`]: what the OS or ffmpeg reports is not ours to
+    /// refuse, so it is cleaned before it is sent.
+    pub fn scrub(&mut self) {
+        if let Some(n) = &mut self.worker_name {
+            crate::text::scrub_name(n);
+            crate::text::cut(n, crate::handshake::MAX_NAME);
+        }
+        let s = &mut self.system;
+        for t in [&mut s.os_name, &mut s.os_version, &mut s.kernel, &mut s.cpu_model] {
+            scrub_text(t, MAX_TEXT);
+        }
+        scrub_text(&mut self.ffmpeg.version, MAX_TEXT);
+    }
+
     pub fn validate(&self) -> Result<(), LinkError> {
         if self.rev == 0 {
             return Err(bad("check-in revision 0"));
         }
         text(&self.worker_name, crate::handshake::MAX_NAME, "worker name")?;
+        if self.worker_name.as_deref().is_some_and(|n| !crate::text::is_clean_name(n)) {
+            return Err(LinkError::new(ErrorKind::TextUnprintable, "worker name"));
+        }
+        if !self.protocol.is_valid() {
+            return Err(bad("protocol range"));
+        }
         let s = &self.system;
         text(&s.os_name, MAX_TEXT, "OS name")?;
         text(&s.os_version, MAX_TEXT, "OS version")?;
@@ -595,6 +644,32 @@ impl CheckIn {
         c.validate()?;
         Ok(c)
     }
+
+    /// Decode a check-in that arrived on the connection `accepted` was
+    /// made for. The facts the worker signed in its hello (version,
+    /// protocol range, OS, architecture, distribution) are the ones that
+    /// count; a check-in that repeats them differently is refused with
+    /// `LINK_CHECKIN_MISMATCH`. `status.job` and `status.health` stay the
+    /// worker's claims: the core's own record of the jobs it gave this
+    /// worker decides what it holds.
+    pub fn decode_for(b: &[u8], accepted: &crate::handshake::Accepted) -> Result<Self, LinkError> {
+        let c = Self::decode(b)?;
+        let f = &accepted.facts;
+        let mismatch = |what: &str| Err(LinkError::new(ErrorKind::CheckinMismatch, format!("{what} differs from the handshake")));
+        if c.protocol != accepted.worker_range {
+            return mismatch("protocol range");
+        }
+        if c.worker_version != f.worker_version {
+            return mismatch("worker version");
+        }
+        if c.distribution != f.distribution {
+            return mismatch("distribution");
+        }
+        if c.system.os != f.platform.os || c.system.arch != f.platform.arch {
+            return mismatch("platform");
+        }
+        Ok(c)
+    }
 }
 
 impl Heartbeat {
@@ -614,6 +689,58 @@ impl Heartbeat {
 pub(crate) mod tests {
     use super::*;
     use crate::version::Platform;
+
+    /// Text the OS or ffmpeg reports is cleaned before sending; a check-in
+    /// that still holds a control character is refused on arrival.
+    #[test]
+    fn unprintable_facts_are_scrubbed_on_send_and_refused_on_arrival() {
+        let mut c = sample();
+        c.ffmpeg.version = Some("8.1\u{202E}".into());
+        let raw = serde_json::to_vec(&c).unwrap();
+        assert_eq!(CheckIn::decode(&raw).unwrap_err().kind(), ErrorKind::TextUnprintable);
+        c.system.cpu_model = Some(format!("CPU\r\n{}", "x".repeat(MAX_TEXT)));
+        c.scrub();
+        let back = CheckIn::decode(&c.encode().unwrap()).unwrap();
+        assert!(back.system.cpu_model.unwrap().len() <= MAX_TEXT);
+    }
+
+    #[test]
+    fn a_reversed_protocol_range_or_a_format_character_in_the_name_is_refused() {
+        let mut c = sample();
+        c.protocol = ProtocolRange { current: 1, min: 2 };
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&c).unwrap()).unwrap_err().kind(), ErrorKind::CheckinInvalid);
+        c.protocol = ProtocolRange { current: 0, min: 0 };
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&c).unwrap()).unwrap_err().kind(), ErrorKind::CheckinInvalid);
+        let mut c = sample();
+        c.worker_name = Some("box\u{200D}1".into());
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&c).unwrap()).unwrap_err().kind(), ErrorKind::TextUnprintable);
+        c.scrub();
+        assert!(CheckIn::decode(&c.encode().unwrap()).is_ok());
+    }
+
+    /// The handshake's signed facts decide; a check-in that repeats them
+    /// differently is refused.
+    #[test]
+    fn a_check_in_that_disagrees_with_the_handshake_is_refused() {
+        let c = sample();
+        let accepted = |f: crate::version::HelloFacts, range| crate::handshake::Accepted {
+            worker_id: "w".into(),
+            name: String::new(),
+            enrolled_now: false,
+            protocol: 1,
+            worker_range: range,
+            facts: f,
+        };
+        let facts = crate::version::HelloFacts { worker_version: c.worker_version.clone(), platform: Platform::this_build(), distribution: c.distribution };
+        let raw = c.encode().unwrap();
+        assert!(CheckIn::decode_for(&raw, &accepted(facts.clone(), ProtocolRange::OURS)).is_ok());
+        let wider = ProtocolRange { current: ProtocolRange::OURS.current + 1, min: 1 };
+        assert_eq!(CheckIn::decode_for(&raw, &accepted(facts.clone(), wider)).unwrap_err().kind(), ErrorKind::CheckinMismatch);
+        let older = crate::version::HelloFacts { worker_version: Semver::parse("0.0.1").unwrap(), ..facts.clone() };
+        assert_eq!(CheckIn::decode_for(&raw, &accepted(older, ProtocolRange::OURS)).unwrap_err().kind(), ErrorKind::CheckinMismatch);
+        let other = crate::version::HelloFacts { distribution: Distribution::Standalone, ..facts };
+        assert_eq!(CheckIn::decode_for(&raw, &accepted(other, ProtocolRange::OURS)).unwrap_err().kind(), ErrorKind::CheckinMismatch);
+    }
 
     pub(crate) fn sample() -> CheckIn {
         let p = Platform::this_build();
@@ -813,6 +940,12 @@ pub(crate) mod tests {
         assert!(!p[0].code.blocks_jobs(), "a skewed clock is shown, not refused");
         // The round trip's uncertainty is allowed for.
         assert!(assess(&HealthInputs { clock: Some(ClockReading { offset_ms: 301_000, uncertainty_ms: 2000 }), ..healthy() }).is_empty());
+    }
+
+    #[test]
+    fn source_guard_unavailable() {
+        assert_eq!(codes_of(&HealthInputs { source_guard_failed: true, ..healthy() }), [ProblemCode::SourceGuardUnavailable]);
+        assert!(ProblemCode::SourceGuardUnavailable.blocks_jobs());
     }
 
     #[test]

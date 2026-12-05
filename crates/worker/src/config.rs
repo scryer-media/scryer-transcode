@@ -1,0 +1,147 @@
+//! The worker's settings. Every bound and interval the worker runs by is
+//! here, with its default; nothing is read from test-only environment
+//! variables.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use scryer_transcode_link::checkin::FfmpegSource;
+use scryer_transcode_link::log::{BATCH_DELAY, Level};
+use scryer_transcode_link::version::Distribution;
+
+use crate::cache::CACHE_UNITS;
+
+#[derive(Debug, Clone)]
+pub struct Timeouts {
+    /// TCP connect to the core.
+    pub connect: Duration,
+    /// The whole handshake.
+    pub handshake: Duration,
+    /// An h2 ping goes out this often, and the link is dropped when its
+    /// answer takes longer than `ping_timeout`.
+    pub ping_every: Duration,
+    pub ping_timeout: Duration,
+    /// A pass with no source read, output or log line for this long is
+    /// stopped.
+    pub pass_stall: Duration,
+    /// Any single wait of the source cache for data from the core.
+    pub data_wait: Duration,
+    /// One request to the core that carries no source or output data.
+    pub request: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(15),
+            handshake: Duration::from_secs(30),
+            ping_every: Duration::from_secs(10),
+            ping_timeout: Duration::from_secs(20),
+            pass_stall: Duration::from_secs(120),
+            data_wait: Duration::from_secs(120),
+            request: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Intervals {
+    /// A heartbeat: status only, no disk write.
+    pub heartbeat: Duration,
+    /// The scratch write test and hardware probes run at start, then this
+    /// often (and on `Push::Recheck`), only while no job is held.
+    pub recheck: Duration,
+    /// How long log records gather before a batch goes up.
+    pub log_batch: Duration,
+    /// Redial backoff: doubles from `backoff_min` to `backoff_max`.
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+    /// Redial after the core refused this worker's protocol version (a
+    /// signed refusal that does not stop the worker): slow, since only an
+    /// upgrade of one side changes the answer.
+    pub refused_retry: Duration,
+}
+
+impl Default for Intervals {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(15),
+            recheck: Duration::from_secs(6 * 3600),
+            log_batch: BATCH_DELAY,
+            backoff_min: Duration::from_millis(200),
+            backoff_max: Duration::from_secs(30),
+            refused_retry: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// The worker name the operator set. Without one the worker sends no
+    /// name (never the host name).
+    pub name: Option<String>,
+    /// Private folder for the worker key and the pinned core key.
+    pub state: PathBuf,
+    /// Private folder for runs, spill and probes. One worker process holds
+    /// it at a time.
+    pub scratch: PathBuf,
+    /// A label the operator gave the scratch, shown instead of its path.
+    pub scratch_label: Option<String>,
+    /// Below this much free scratch space the worker takes no job.
+    pub scratch_floor_bytes: u64,
+    pub ffmpeg: PathBuf,
+    pub ffmpeg_source: FfmpegSource,
+    pub distribution: Distribution,
+    /// Set by the all-in-one image's launcher.
+    pub launcher_image: bool,
+    /// The core address; when unset, the one saved at enrolment.
+    pub core: Option<String>,
+    /// The enrolment string, taken once.
+    pub enrol: Option<String>,
+    /// RAM for one job's source cache, in 64 KiB units beyond the pinned
+    /// pre-fetch.
+    pub cache_units: usize,
+    /// Refuse passes that use a software video encoder.
+    pub hardware_only: bool,
+    /// Run ffmpeg at a lower scheduling priority.
+    pub nice: bool,
+    /// Level of the worker's own local log.
+    pub local_log_level: Level,
+    pub timeouts: Timeouts,
+    pub intervals: Intervals,
+}
+
+/// Default floor: 10 GiB.
+pub const DEFAULT_SCRATCH_FLOOR: u64 = 10 << 30;
+
+impl WorkerConfig {
+    pub fn new(state: PathBuf, scratch: PathBuf, ffmpeg: PathBuf) -> Self {
+        Self {
+            name: None,
+            state,
+            scratch,
+            scratch_label: None,
+            scratch_floor_bytes: DEFAULT_SCRATCH_FLOOR,
+            ffmpeg,
+            ffmpeg_source: FfmpegSource::Operator,
+            distribution: Distribution::Standalone,
+            launcher_image: false,
+            core: None,
+            enrol: None,
+            cache_units: CACHE_UNITS,
+            hardware_only: false,
+            nice: true,
+            local_log_level: Level::Info,
+            timeouts: Timeouts::default(),
+            intervals: Intervals::default(),
+        }
+    }
+
+    /// The all-in-one image: its launcher passes `--image`.
+    pub fn image(mut self) -> Self {
+        self.launcher_image = true;
+        self.distribution = Distribution::Container;
+        self.ffmpeg_source = FfmpegSource::Bundled;
+        self
+    }
+}

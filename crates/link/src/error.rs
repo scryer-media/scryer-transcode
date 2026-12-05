@@ -53,6 +53,28 @@ pub mod codes {
     pub const LOG_RATE: &str = "LINK_LOG_RATE";
     /// A check-in or heartbeat breaks one of its bounds.
     pub const CHECKIN_INVALID: &str = "LINK_CHECKIN_INVALID";
+    /// Text from the peer (a worker name, a log record, a check-in field)
+    /// holds a control or bidirectional-format character.
+    pub const TEXT_UNPRINTABLE: &str = "LINK_TEXT_UNPRINTABLE";
+    /// A pass report or upload finish breaks one of its bounds.
+    pub const REPORT_INVALID: &str = "LINK_REPORT_INVALID";
+    /// A request names a job, source, target or run that the
+    /// authenticated worker does not hold a lease for.
+    pub const LEASE_UNKNOWN: &str = "LINK_LEASE_UNKNOWN";
+    /// An upload block is outside the window after the bytes
+    /// received so far, or overlaps bytes already received.
+    pub const UPLOAD_OFFSET: &str = "LINK_UPLOAD_OFFSET";
+    /// An upload would pass the bytes allowed for its target, job
+    /// or worker.
+    pub const UPLOAD_QUOTA: &str = "LINK_UPLOAD_QUOTA";
+    /// An upload's finish does not match what was received: a gap,
+    /// another size, or another CRC64-NVMe.
+    pub const UPLOAD_MISMATCH: &str = "LINK_UPLOAD_MISMATCH";
+    /// The core holds as many log bytes for this worker as it keeps.
+    pub const LOG_QUOTA: &str = "LINK_LOG_QUOTA";
+    /// A check-in claims a worker version or protocol range other
+    /// than the one its handshake proved.
+    pub const CHECKIN_MISMATCH: &str = "LINK_CHECKIN_MISMATCH";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -78,6 +100,14 @@ pub mod codes {
         LOG_BATCH_TOO_LARGE,
         LOG_RATE,
         CHECKIN_INVALID,
+        TEXT_UNPRINTABLE,
+        REPORT_INVALID,
+        LEASE_UNKNOWN,
+        UPLOAD_OFFSET,
+        UPLOAD_QUOTA,
+        UPLOAD_MISMATCH,
+        LOG_QUOTA,
+        CHECKIN_MISMATCH,
     ];
 }
 
@@ -107,6 +137,14 @@ pub enum ErrorKind {
     LogBatchTooLarge,
     LogRate,
     CheckinInvalid,
+    TextUnprintable,
+    ReportInvalid,
+    LeaseUnknown,
+    UploadOffset,
+    UploadQuota,
+    UploadMismatch,
+    LogQuota,
+    CheckinMismatch,
 }
 
 impl ErrorKind {
@@ -134,6 +172,14 @@ impl ErrorKind {
         Self::LogBatchTooLarge,
         Self::LogRate,
         Self::CheckinInvalid,
+        Self::TextUnprintable,
+        Self::ReportInvalid,
+        Self::LeaseUnknown,
+        Self::UploadOffset,
+        Self::UploadQuota,
+        Self::UploadMismatch,
+        Self::LogQuota,
+        Self::CheckinMismatch,
     ];
 
     pub fn code(self) -> &'static str {
@@ -162,6 +208,14 @@ impl ErrorKind {
             Self::LogBatchTooLarge => LOG_BATCH_TOO_LARGE,
             Self::LogRate => LOG_RATE,
             Self::CheckinInvalid => CHECKIN_INVALID,
+            Self::TextUnprintable => TEXT_UNPRINTABLE,
+            Self::ReportInvalid => REPORT_INVALID,
+            Self::LeaseUnknown => LEASE_UNKNOWN,
+            Self::UploadOffset => UPLOAD_OFFSET,
+            Self::UploadQuota => UPLOAD_QUOTA,
+            Self::UploadMismatch => UPLOAD_MISMATCH,
+            Self::LogQuota => LOG_QUOTA,
+            Self::CheckinMismatch => CHECKIN_MISMATCH,
         }
     }
 

@@ -1,0 +1,159 @@
+//! `scryer-transcode-worker`: the command line.
+//!
+//! The enrolment string carries a one-time secret, so it is never taken as
+//! an argument (arguments are visible in the process list): it is read from
+//! a file (`--enrol-file`) or from standard input (`--enrol-file -`).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use scryer_transcode_link::log::Level;
+use scryer_transcode_worker::config::WorkerConfig;
+use scryer_transcode_worker::logging::Logger;
+use scryer_transcode_worker::worker::{Worker, cancel_on_signal};
+use tokio_util::sync::CancellationToken;
+
+const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
+  [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
+  [--log-level error|warn|info|debug|trace] [--image]
+  scryer-transcode-worker --version";
+
+/// Largest RAM cap one job's cache may be given: 64 GiB.
+const MAX_CACHE_MIB: u64 = 64 << 10;
+/// Largest enrolment file read.
+const MAX_ENROL_FILE: u64 = 4096;
+
+fn parse(args: Vec<String>) -> Result<Option<WorkerConfig>, String> {
+    let mut it = args.into_iter();
+    let (mut state, mut scratch, mut ffmpeg) = (None, None, PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
+    let mut rest: Vec<(String, Option<String>)> = Vec::new();
+    while let Some(a) = it.next() {
+        let value = |it: &mut std::vec::IntoIter<String>| it.next().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--version" => return Ok(None),
+            "--state" => state = Some(PathBuf::from(value(&mut it)?)),
+            "--scratch" => scratch = Some(PathBuf::from(value(&mut it)?)),
+            "--ffmpeg" => ffmpeg = PathBuf::from(value(&mut it)?),
+            "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
+            "--enrol-file" | "--core" | "--name" | "--scratch-label" | "--scratch-floor-gib" | "--cache-mib" | "--log-level" => {
+                let v = value(&mut it)?;
+                rest.push((a, Some(v)));
+            }
+            _ => return Err(format!("unknown argument {a:?}")),
+        }
+    }
+    let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
+    let mut cfg = WorkerConfig::new(state, scratch, ffmpeg);
+    for (k, v) in rest {
+        let v = v.unwrap_or_default();
+        let num = |v: &str| v.parse::<u64>().map_err(|_| format!("{k} takes a whole number"));
+        match k.as_str() {
+            "--hardware-only" => cfg.hardware_only = true,
+            "--no-nice" => cfg.nice = false,
+            "--image" => cfg = cfg.image(),
+            "--core" => cfg.core = Some(v),
+            "--name" => cfg.name = Some(short_name(&v, "--name")?),
+            "--scratch-label" => cfg.scratch_label = Some(short_name(&v, "--scratch-label")?),
+            "--scratch-floor-gib" => cfg.scratch_floor_bytes = num(&v)?.checked_mul(1 << 30).ok_or("--scratch-floor-gib is too large")?,
+            "--cache-mib" => {
+                let mib = num(&v)?;
+                if mib == 0 || mib > MAX_CACHE_MIB {
+                    return Err(format!("--cache-mib takes 1 to {MAX_CACHE_MIB}"));
+                }
+                cfg.cache_units = (mib * 16) as usize;
+            }
+            "--log-level" => {
+                cfg.local_log_level = match v.as_str() {
+                    "error" => Level::Error,
+                    "warn" => Level::Warn,
+                    "info" => Level::Info,
+                    "debug" => Level::Debug,
+                    "trace" => Level::Trace,
+                    _ => return Err("--log-level takes error, warn, info, debug or trace".into()),
+                }
+            }
+            "--enrol-file" => cfg.enrol = Some(read_enrolment(&v)?),
+            _ => unreachable!("listed above"),
+        }
+    }
+    Ok(Some(cfg))
+}
+
+fn short_name(v: &str, what: &str) -> Result<String, String> {
+    let ok = !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+    if ok { Ok(v.to_string()) } else { Err(format!("{what} takes up to 64 letters, digits, '.', '-' or '_'")) }
+}
+
+fn read_enrolment(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut s = String::new();
+    let r = if path == "-" {
+        std::io::stdin().take(MAX_ENROL_FILE).read_to_string(&mut s)
+    } else {
+        std::fs::File::open(path).and_then(|f| f.take(MAX_ENROL_FILE).read_to_string(&mut s))
+    };
+    r.map_err(|e| format!("could not read the enrolment string: {:?}", e.kind()))?;
+    Ok(s.trim().to_string())
+}
+
+fn main() -> ExitCode {
+    let cfg = match parse(std::env::args().skip(1).collect()) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            println!("scryer-transcode-worker {} (link protocol {})", env!("CARGO_PKG_VERSION"), scryer_transcode_link::version::PROTOCOL_VERSION);
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async move {
+        let log = Logger::stderr(cfg.local_log_level);
+        let shutdown = CancellationToken::new();
+        cancel_on_signal(shutdown.clone());
+        let worker = match Worker::new(cfg, log.clone(), shutdown.clone()).await {
+            Ok(w) => w,
+            Err(e) => {
+                log.error("worker", format!("{e:#}"));
+                return ExitCode::FAILURE;
+            }
+        };
+        match worker.run().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                log.error("worker", format!("{e:#}"));
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_command_line_is_bounded() {
+        let c = parse(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
+        assert_eq!(c.cache_units, 1024);
+        assert!(c.hardware_only && c.launcher_image);
+        assert_eq!(c.name.as_deref(), Some("box-1"));
+        assert!(parse(args("--state s")).is_err());
+        assert!(parse(args("--state s --scratch t --cache-mib 0")).is_err());
+        assert!(parse(args("--state s --scratch t --name has/slash")).is_err());
+        assert!(parse(args("--state s --scratch t --enrol scryer-tx1")).is_err(), "the enrolment string is never an argument");
+        assert!(parse(args("--version")).unwrap().is_none());
+    }
+}
