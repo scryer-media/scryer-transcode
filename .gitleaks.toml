@@ -1,0 +1,21 @@
+title = "scryer-transcode gitleaks config"
+
+# Without this, a config file replaces gitleaks' built-in rules with none.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "allow obvious examples and test placeholders"
+regexes = [
+  '''example\.com''',
+  '''(?i)(example|sample|placeholder|changeme|replace-me|replace_me|dummy|fake|test[-_]?key|test[-_]?token)''',
+]
+
+[[allowlists]]
+description = "earlier spellings of the worker's redaction test placeholders"
+condition = "AND"
+paths = ['''^crates/worker/src/logging\.rs$''']
+regexes = [
+  '''s3cret-route-0123456789''',
+  '''^0123456789abcdef0123456789abcdef$''',
+]
