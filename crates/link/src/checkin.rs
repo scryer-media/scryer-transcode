@@ -32,8 +32,10 @@ use crate::messages::HwFamily;
 use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
 
 /// Largest encoded check-in and heartbeat.
-pub const MAX_CHECKIN: usize = 64 * 1024;
-pub const MAX_HEARTBEAT: usize = 8 * 1024;
+pub const MAX_CHECKIN: usize = 128 * 1024;
+pub const MAX_HEARTBEAT: usize = 64 * 1024;
+/// Most parked jobs a status lists; a worker parks no more than this.
+pub const MAX_PARKED_JOBS: usize = 64;
 /// Longest free-text field (versions for people, OS and CPU names).
 pub const MAX_TEXT: usize = 256;
 /// Longest name, label, encoder name or device id.
@@ -521,6 +523,13 @@ pub struct Status {
     pub job: JobState,
     #[serde(default)]
     pub health: Vec<Problem>,
+    /// Jobs this worker parked and holds no more ([`crate::park`]), until
+    /// the core releases them (`Push::ReleaseParked`).
+    #[serde(default)]
+    pub parked_jobs: Vec<String>,
+    /// Jobs this worker parked since its state folder was made.
+    #[serde(default)]
+    pub parked_total: u64,
 }
 
 /// `POST /v1/checkin`.
@@ -606,6 +615,10 @@ fn encode<T: Serialize>(v: &T, max: usize) -> Result<Vec<u8>, LinkError> {
 impl Status {
     pub fn validate(&self) -> Result<(), LinkError> {
         count(&self.health, MAX_PROBLEMS, "problems")?;
+        count(&self.parked_jobs, MAX_PARKED_JOBS, "parked jobs")?;
+        if !self.parked_jobs.iter().all(|j| crate::api::valid_id(j)) {
+            return Err(bad("parked job id"));
+        }
         if let JobState::Running { job, .. } = &self.job
             && !crate::api::valid_id(job)
         {
@@ -836,6 +849,8 @@ pub(crate) mod tests {
                 probes_age_s: Some(3),
                 job: JobState::Idle,
                 health: vec![],
+                parked_jobs: vec![],
+                parked_total: 0,
             },
         }
     }
@@ -884,6 +899,26 @@ pub(crate) mod tests {
         bad_job.status.job = JobState::Running { job: "../x".into(), run: None };
         assert!(Heartbeat::decode(&serde_json::to_vec(&bad_job).unwrap()).is_err());
         assert_eq!(Heartbeat::decode(&vec![b' '; MAX_HEARTBEAT + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);
+    }
+
+    /// The most parked jobs, each with the longest id, fit a heartbeat and a
+    /// check-in; one more, or an id that is not one, is refused.
+    #[test]
+    fn parked_jobs_fit_and_are_checked() {
+        let ids: Vec<String> = (0..MAX_PARKED_JOBS).map(|i| format!("{i:0>width$}", width = crate::api::MAX_ID)).collect();
+        let mut h = Heartbeat { seq: 1, status: sample().status };
+        h.status.parked_jobs = ids.clone();
+        h.status.parked_total = 70;
+        assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
+        let mut c = sample();
+        c.status.parked_jobs = ids;
+        assert_eq!(CheckIn::decode(&c.encode().unwrap()).unwrap(), c);
+        let mut more = h.clone();
+        more.status.parked_jobs.push("one_more".into());
+        assert_eq!(more.encode().unwrap_err().kind(), ErrorKind::CheckinInvalid);
+        let mut bad = h;
+        bad.status.parked_jobs = vec!["../x".into()];
+        assert!(Heartbeat::decode(&serde_json::to_vec(&bad).unwrap()).is_err());
     }
 
     #[test]

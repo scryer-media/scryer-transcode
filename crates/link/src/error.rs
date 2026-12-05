@@ -70,6 +70,9 @@ pub mod codes {
     /// An upload's finish does not match what was received: a gap,
     /// another size, or another CRC64-NVMe.
     pub const UPLOAD_MISMATCH: &str = "LINK_UPLOAD_MISMATCH";
+    /// A finish for a target already committed at the same size: the
+    /// worker resent it after its answer was lost. The output stands.
+    pub const UPLOAD_COMMITTED: &str = "LINK_UPLOAD_COMMITTED";
     /// The core holds as many log bytes for this worker as it keeps.
     pub const LOG_QUOTA: &str = "LINK_LOG_QUOTA";
     /// A check-in claims a worker version or protocol range other
@@ -109,6 +112,7 @@ pub mod codes {
         UPLOAD_OFFSET,
         UPLOAD_QUOTA,
         UPLOAD_MISMATCH,
+        UPLOAD_COMMITTED,
         LOG_QUOTA,
         CHECKIN_MISMATCH,
         NOTICE_INVALID,
@@ -147,6 +151,7 @@ pub enum ErrorKind {
     UploadOffset,
     UploadQuota,
     UploadMismatch,
+    UploadCommitted,
     LogQuota,
     CheckinMismatch,
     NoticeInvalid,
@@ -183,6 +188,7 @@ impl ErrorKind {
         Self::UploadOffset,
         Self::UploadQuota,
         Self::UploadMismatch,
+        Self::UploadCommitted,
         Self::LogQuota,
         Self::CheckinMismatch,
         Self::NoticeInvalid,
@@ -220,6 +226,7 @@ impl ErrorKind {
             Self::UploadOffset => UPLOAD_OFFSET,
             Self::UploadQuota => UPLOAD_QUOTA,
             Self::UploadMismatch => UPLOAD_MISMATCH,
+            Self::UploadCommitted => UPLOAD_COMMITTED,
             Self::LogQuota => LOG_QUOTA,
             Self::CheckinMismatch => CHECKIN_MISMATCH,
             Self::NoticeInvalid => NOTICE_INVALID,

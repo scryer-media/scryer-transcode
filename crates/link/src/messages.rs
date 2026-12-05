@@ -56,6 +56,9 @@ pub enum Push {
     Recheck,
     /// The least severe log level the worker sends from now on.
     LogLevel { level: crate::log::Level },
+    /// The operator released a job this worker parked: the worker forgets
+    /// its strikes and stops reporting it, and takes it again when pushed.
+    ReleaseParked { job: String },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
@@ -240,6 +243,18 @@ pub enum PassEnd {
     PassUploadFailed,
     /// The worker could not start or watch ffmpeg.
     PassWorkerError,
+    /// ffmpeg exited 0, but a source read it asked for failed, so what it
+    /// wrote may be cut short. Nothing of the pass is finished.
+    PassSourceFailed,
+    /// The scratch fell below its floor while the pass ran; ffmpeg stopped
+    /// before the disk filled.
+    PassScratchLow,
+    /// The core cancelled the job or the worker is shutting down; ffmpeg
+    /// stopped.
+    PassCancelled,
+    /// The worker itself failed (a panic) while running the pass. Repeated,
+    /// it parks the job.
+    PassWorkerPanicked,
     /// The worker does not hold this job (it holds another one, or none),
     /// or a pass of the job is already running; nothing ran. A job pushed
     /// while another is held is not taken, so its passes end this way.
@@ -247,6 +262,42 @@ pub enum PassEnd {
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
+}
+
+impl PassEnd {
+    /// Every end this build knows, `Unknown` last.
+    pub const ALL: &[PassEnd] = &[
+        PassEnd::PassDone,
+        PassEnd::PassRefused,
+        PassEnd::PassFfmpegFailed,
+        PassEnd::PassStalled,
+        PassEnd::PassUploadFailed,
+        PassEnd::PassWorkerError,
+        PassEnd::PassSourceFailed,
+        PassEnd::PassScratchLow,
+        PassEnd::PassCancelled,
+        PassEnd::PassWorkerPanicked,
+        PassEnd::PassNotHeld,
+        PassEnd::Unknown,
+    ];
+
+    /// The stable code, as it travels on the wire.
+    pub fn code(self) -> &'static str {
+        match self {
+            PassEnd::PassDone => "PASS_DONE",
+            PassEnd::PassRefused => "PASS_REFUSED",
+            PassEnd::PassFfmpegFailed => "PASS_FFMPEG_FAILED",
+            PassEnd::PassStalled => "PASS_STALLED",
+            PassEnd::PassUploadFailed => "PASS_UPLOAD_FAILED",
+            PassEnd::PassWorkerError => "PASS_WORKER_ERROR",
+            PassEnd::PassSourceFailed => "PASS_SOURCE_FAILED",
+            PassEnd::PassScratchLow => "PASS_SCRATCH_LOW",
+            PassEnd::PassCancelled => "PASS_CANCELLED",
+            PassEnd::PassWorkerPanicked => "PASS_WORKER_PANICKED",
+            PassEnd::PassNotHeld => "PASS_NOT_HELD",
+            PassEnd::Unknown => "UNKNOWN",
+        }
+    }
 }
 
 /// What a worker's source cache did, counted since the cache was made or
@@ -606,5 +657,18 @@ mod tests {
     #[test]
     fn pass_end_codes_are_stable() {
         assert_eq!(serde_json::to_string(&PassEnd::PassStalled).unwrap(), "\"PASS_STALLED\"");
+        for (e, code) in [
+            (PassEnd::PassSourceFailed, "PASS_SOURCE_FAILED"),
+            (PassEnd::PassScratchLow, "PASS_SCRATCH_LOW"),
+            (PassEnd::PassCancelled, "PASS_CANCELLED"),
+            (PassEnd::PassWorkerPanicked, "PASS_WORKER_PANICKED"),
+        ] {
+            assert_eq!(serde_json::to_string(&e).unwrap(), format!("\"{code}\""));
+        }
+        for e in PassEnd::ALL.iter().filter(|e| **e != PassEnd::Unknown) {
+            assert_eq!(serde_json::to_string(e).unwrap(), format!("\"{}\"", e.code()), "code() is the wire form");
+        }
+        let p: Push = serde_json::from_str(r#"{"push":"release_parked","job":"j1"}"#).unwrap();
+        assert_eq!(p, Push::ReleaseParked { job: "j1".into() });
     }
 }

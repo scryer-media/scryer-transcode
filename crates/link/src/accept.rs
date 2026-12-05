@@ -34,6 +34,8 @@ use crate::crypto::Identity;
 use crate::error::{ErrorKind, LinkError};
 use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, server_handshake};
 use crate::messages::UploadFinish;
+use crate::metrics::{MAX_METRICS_BODY, MetricsSnapshot};
+use crate::park::{MAX_PARK_REPORT, ParkReport};
 
 /// Most concurrent h2 streams one worker may open. The worker uses one
 /// control stream, a heartbeat, a log post, a few reads and four upload
@@ -293,11 +295,30 @@ pub enum Authorized {
     Heartbeat,
     Log,
     Control,
-    Read { source: SourceLease, offset: u64, length: u64 },
-    Crcs { source: SourceLease },
-    UploadBlock { upload: UploadLease, offset: u64 },
-    UploadFinish { upload: UploadLease },
-    Report { pass: PassLease },
+    Read {
+        source: SourceLease,
+        offset: u64,
+        length: u64,
+    },
+    Crcs {
+        source: SourceLease,
+    },
+    UploadBlock {
+        upload: UploadLease,
+        offset: u64,
+    },
+    UploadFinish {
+        upload: UploadLease,
+    },
+    Report {
+        pass: PassLease,
+    },
+    /// A parked job; it needs no lease (see [`take_worker_report`]).
+    Park {
+        job: String,
+    },
+    /// A metrics snapshot (see [`take_worker_report`]).
+    Metrics,
 }
 
 /// The core's record of which jobs and runs each worker holds, and of what
@@ -440,6 +461,8 @@ impl Leases {
                 }
                 Authorized::Report { pass: PassLease { key: key(j, l), run } }
             }
+            Route::Park { job } => Authorized::Park { job },
+            Route::Metrics => Authorized::Metrics,
         })
     }
 
@@ -456,6 +479,15 @@ impl Leases {
             most_on_one_target: j.targets.values().map(|t| t.ranges.len()).max().unwrap_or(0),
             bytes: j.bytes,
         })
+    }
+
+    /// The bytes `up`'s target holds in order, or `None` when the lease is
+    /// gone. A core answers it in `x-received` beside a `LINK_UPLOAD_OFFSET`
+    /// refusal, so a worker resending blocks goes on from there.
+    pub fn received(&self, up: &UploadLease) -> Option<u64> {
+        let st = self.lock();
+        let j = st.workers.get(&up.key.worker)?.jobs.get(&up.key.job).filter(|j| j.generation == up.key.generation)?;
+        Some(j.targets.get(&up.target).map_or(0, |t| t.received))
     }
 
     /// Whether the lease a value was made for still stands.
@@ -562,6 +594,9 @@ impl Leases {
             j.targets.insert(up.target, TargetState { phase: Phase::Sealed, ..TargetState::new() });
             return Ok(Sealed { state: self.state.clone(), up: up.clone(), size: 0, done: false });
         };
+        if t.phase == Phase::Committed && t.received == fin.size {
+            return Err(LinkError::new(ErrorKind::UploadCommitted, "the target was already committed at this size"));
+        }
         if t.phase != Phase::Open {
             return Err(mismatch("the target is no longer open"));
         }
@@ -762,6 +797,44 @@ pub trait Handler: Send + Sync + 'static {
     fn closed(&self, accepted: &Accepted) {
         let _ = accepted;
     }
+    /// The worker parked a job ([`Authorized::Park`], read by
+    /// [`take_worker_report`]). The report's job is the one in the path.
+    fn parked(&self, who: &Accepted, report: ParkReport) -> Result<(), LinkError> {
+        let _ = (who, report);
+        Ok(())
+    }
+    /// The worker sent a metrics snapshot ([`Authorized::Metrics`], read by
+    /// [`take_worker_report`]).
+    fn metrics(&self, who: &Accepted, snapshot: MetricsSnapshot) -> Result<(), LinkError> {
+        let _ = (who, snapshot);
+        Ok(())
+    }
+}
+
+/// For [`Authorized::Park`] and [`Authorized::Metrics`]: read and decode the
+/// body within its bound and hand it to [`Handler::parked`] or
+/// [`Handler::metrics`] with the worker's identity. `None` for any other
+/// request. `Ok(())` is answered 204; an error is a refusal with its code.
+pub async fn take_worker_report<H: Handler + ?Sized>(
+    handler: &H,
+    who: &Accepted,
+    authorized: &Authorized,
+    body: &mut h2::RecvStream,
+) -> Option<Result<(), LinkError>> {
+    Some(match authorized {
+        Authorized::Park { job } => {
+            async {
+                let r = ParkReport::decode(&crate::body::read_body(body, MAX_PARK_REPORT).await?)?;
+                if r.job != *job {
+                    return Err(LinkError::new(ErrorKind::Protocol, "the park report names another job than its path"));
+                }
+                handler.parked(who, r)
+            }
+            .await
+        }
+        Authorized::Metrics => async { handler.metrics(who, MetricsSnapshot::decode(&crate::body::read_body(body, MAX_METRICS_BODY).await?)?) }.await,
+        _ => return None,
+    })
 }
 
 /// Accept worker connections until the listener fails. Each handshake runs
@@ -888,6 +961,9 @@ mod tests {
         let v = Target::Video { run: 0, index: 0 };
         assert!(matches!(l.authorize(W, Route::Read { handle: "src-1".into(), offset: 0, length: 1000 }), Ok(Authorized::Read { .. })));
         assert!(matches!(l.authorize(W, Route::Report { job: "job-1".into(), run: 0 }), Ok(Authorized::Report { .. })));
+        // Park and metrics reports need no lease.
+        assert_eq!(l.authorize("worker-b", Route::Park { job: "gone".into() }).unwrap(), Authorized::Park { job: "gone".into() });
+        assert_eq!(l.authorize("worker-b", Route::Metrics).unwrap(), Authorized::Metrics);
         let refused = [
             ("worker-b", Route::Read { handle: "src-1".into(), offset: 0, length: 1 }),
             ("worker-b", Route::UploadBlock { job: "job-1".into(), target: v, offset: 0 }),
@@ -904,6 +980,7 @@ mod tests {
         let up = upload(&l, v);
         l.end(W, "job-1");
         assert_eq!(l.admit(&up, 0, 1).err().unwrap().kind(), ErrorKind::LeaseUnknown);
+        assert_eq!(l.received(&up), None);
         // A new grant of the same job is a new lease: old values stay refused.
         l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 64 << 20 });
         l.allow_run(W, "job-1", 0);
@@ -930,7 +1007,9 @@ mod tests {
         let other = upload(&l, Target::Side { run: 0 });
         let sealed = l.seal(&other, &UploadFinish { size: 0, crc: 0 }).unwrap();
         l.commit(sealed, || Ok(())).unwrap();
+        assert_eq!(l.received(&up), Some(0));
         b0.written();
+        assert_eq!(l.received(&up), Some(2 * m), "a resending worker goes on from here");
         assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadOffset, "below what was received");
         let b2 = l.admit(&up, 2 * m, 10).unwrap();
         b2.written();
@@ -939,7 +1018,9 @@ mod tests {
         assert_eq!(l.admit(&up, 2 * m + 10, 1).err().unwrap().kind(), ErrorKind::UploadMismatch, "a sealed target takes no blocks");
         let renamed = l.commit(sealed, || Ok("renamed")).unwrap();
         assert_eq!(renamed, "renamed");
-        assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::UploadMismatch, "committed once");
+        assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once; a resent finish is told so");
+        assert_eq!(l.seal(&up, &UploadFinish { size: 1, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.received(&up), Some(2 * m + 10));
     }
 
     #[test]
@@ -1099,7 +1180,7 @@ mod tests {
         l.admit(&up, 0, 10).unwrap().written();
         l.commit(l.seal(&up, &UploadFinish { size: 10, crc: 0 }).unwrap(), || Ok(())).unwrap();
         l.commit(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).unwrap(), || Ok(())).unwrap();
-        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch, "committed once");
+        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once");
     }
 
     /// The rename runs only while the lease stands, under the same lock.
