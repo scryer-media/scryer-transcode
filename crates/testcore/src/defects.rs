@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use scryer_transcode_link::messages::Arg;
+use scryer_transcode_command::{Decode, PassSpec, ResumeGrid, SourceFormat, VideoEncoder};
 
 use crate::compose::*;
 use crate::fixture::*;
@@ -11,43 +11,45 @@ use crate::fixture::*;
 fn copy_only_shape() -> Shape {
     // A shape whose only side track is the copied audio: the restart filter
     // under test is the same for every copied track.
-    Shape { video_copy: true, side: vec![SideTrack { kind: SideKind::Copy, source_index: 0, tb_num: 1, tb_den: 1000 }], input_format: "matroska".into() }
+    Shape { video_copy: true, side: vec![SideTrack { kind: SideKind::Copy, source_index: 0, tb_num: 1, tb_den: 1000 }], input_format: SourceFormat::Matroska }
 }
 
 fn preset() -> Preset {
-    Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Copy, video_copy: true }
+    Preset { encoder: VideoEncoder::X265, decode: Decode::Software, quality: Quality::default(), audio: AudioMode::Copy, video_copy: true }
 }
 
 /// The worker's guard must accept every pass the composer writes: a fix the
 /// guard refuses would only show up on a live job.
-fn guarded(args: &[Arg], list: Option<&str>) {
+fn guarded(spec: &PassSpec) {
     use scryer_transcode_worker::guard::{PassContext, resolve_pass};
     let devices = std::collections::HashMap::new();
-    let ctx = PassContext { link_url: "http://127.0.0.1:1/s/0", devices: &devices, segment_list: list };
-    if let Err(e) = resolve_pass(args, &ctx) {
-        panic!("the worker's guard refuses a composed pass: {e:?}\n{args:?}");
+    let ctx = PassContext { link_url: "http://127.0.0.1:1/s/0", devices: &devices };
+    if let Err(e) = resolve_pass(spec, &local_dialect(), &ctx, false) {
+        panic!("the worker's guard refuses a composed pass: {e:?}\n{spec:?}");
     }
 }
 
 /// A run of the copy-only pass, from the start or resuming at `cut_ms`,
 /// with the composer's drop filter or `drop` in its place. Returns the
-/// side stream's packets.
+/// side stream's packets. `drop` is filter text written straight onto the
+/// command line, to see what ffmpeg's filter sees; a pass cannot say it.
 fn copy_run(src: &Path, dir: &Path, cut_ms: Option<i64>, drop: Option<&str>) -> Vec<i64> {
     let r = Restart { ss: 0.0, vj: 0, copy_from_ms: vec![cut_ms], opus_kept: 0 };
-    let (mut args, list) = pass_args(&preset(), &copy_only_shape(), &[], 0.0, &r, None);
-    assert!(list.is_none());
-    guarded(&args, None);
+    let args = pass_args(&preset(), &copy_only_shape(), &[], 0.0, &r, None);
+    assert!(args.video.is_none());
+    guarded(&args);
+    let side = dir.join("side.mkv");
+    let mut argv = local_argv(&args, src, dir, &side);
     if let Some(d) = drop {
-        match args.iter().position(|a| matches!(a, Arg::Filters(f) if f[0].name == "noise")) {
-            Some(i) => args[i] = Arg::Lit(d.into()),
+        match argv.iter().position(|a| a == "-bsf:0") {
+            Some(i) => argv[i + 1] = d.into(),
             None => {
-                let i = args.iter().position(|a| matches!(a, Arg::Lit(s) if s == "-c:0")).unwrap();
-                args.splice(i + 2..i + 2, [Arg::Lit("-bsf:0".into()), Arg::Lit(d.into())]);
+                let i = argv.iter().position(|a| a == "-c:0").unwrap();
+                argv.splice(i + 2..i + 2, ["-bsf:0".to_string(), d.to_string()]);
             }
         }
     }
-    let side = dir.join("side.mkv");
-    run_under_test(&local_argv(&args, src, dir, &side));
+    run_under_test(&argv);
     mkv_blocks(&side)
         .into_iter()
         .map(|(_, ts, frames)| {
@@ -110,7 +112,7 @@ fn a_restart_keeps_copied_packets_that_have_no_pts() {
 }
 
 struct OpusCheck {
-    snap: Result<String, String>,
+    snap: Result<ResumeGrid, String>,
     /// Sample offset of the restart's audio against the first run's.
     offset: i64,
     error: f64,
@@ -120,23 +122,28 @@ struct OpusCheck {
 /// restart's audio lands against the first run's. Both side streams are
 /// decoded by the test core's own Opus decoder.
 fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
-    let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
+    let preset = Preset { encoder: VideoEncoder::X265, decode: Decode::Software, quality: Quality::default(), audio: AudioMode::Opus, video_copy: true };
     let source = crate::facts::SourceFacts::read(src).unwrap();
     let shape = Shape::from_facts(&source, &preset).unwrap_or_else(|_| {
         // An audio-only fixture: the Opus track alone.
-        Shape { video_copy: true, side: vec![SideTrack { kind: SideKind::Opus, source_index: 0, tb_num: 1, tb_den: 1000 }], input_format: "matroska".into() }
+        Shape {
+            video_copy: true,
+            side: vec![SideTrack { kind: SideKind::Opus, source_index: 0, tb_num: 1, tb_den: 1000 }],
+            input_format: SourceFormat::Matroska,
+        }
     });
     let opus_at = shape.side.iter().position(|t| t.kind == SideKind::Opus).unwrap();
     let ai = shape.side[opus_at].source_index;
     let facts = OpusFacts::new(&source, ai);
-    let snap = facts.as_ref().map(|f| f.snap.clone()).map_err(|e| e.1.clone());
-    let facts = facts.unwrap_or(OpusFacts { sample_rate: 48000, per_packet: 960, snap: "STARTPTS".into() });
+    let snap = facts.as_ref().map(|f| f.grid.expect("a measured grid")).map_err(|e| e.1.clone());
+    // No grid: the case fails on `snap`; the run still shows where it lands.
+    let facts = facts.unwrap_or(OpusFacts { sample_rate: 48000, per_packet: 960, grid: None });
     let frames = source.frames().ok();
     let keys = frames.as_ref().map(|f| f.key_seconds()).unwrap_or_default();
     let dir = temp("opus");
     let run = |r: &Restart, tag: &str| {
-        let (args, list) = pass_args(&preset, &shape, &[], 0.0, r, Some(&facts));
-        guarded(&args, list.as_deref());
+        let args = pass_args(&preset, &shape, &[], 0.0, r, Some(&facts));
+        guarded(&args);
         let side = dir.join(format!("{tag}.mkv"));
         run_under_test(&local_argv(&args, src, &dir, &side));
         opus_decode(&side, opus_at, &[(0, usize::MAX)]).windows.remove(0)
@@ -149,7 +156,7 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     ledger.truncate(opus_at);
     ledger.push(TrackLedger { track: opus_at as u64 + 1, packets: kept, keep: kept, resume_ts: None });
     let start_s = frames.as_ref().map_or(0.0, |f| f.format_start_s);
-    let seek = SeekFacts { start_s, keys_s: &keys, video_from_s: 0.0, format: &shape.input_format };
+    let seek = SeekFacts { start_s, keys_s: &keys, video_from_s: 0.0, format: shape.input_format };
     let r = Restart::after(&first, Some(&ledger), 0, &shape, Some(&facts), &seek);
     assert!(r.ss > 0.0, "the restart seeks");
     let part = run(&r, "restart");
@@ -243,10 +250,15 @@ fn opus_restarts_land_on_the_sample_aac_in_mp4() {
 
 /// Runs a composed pass locally; returns each listed segment's first video
 /// timestamp (ms), in list order.
-fn segment_starts(args: &[Arg], src: &Path) -> Vec<i64> {
+fn segment_starts(spec: &PassSpec, src: &Path) -> Vec<i64> {
+    segment_starts_with(spec, src, |a| a)
+}
+
+/// [`segment_starts`] with the local command line changed by `edit`.
+fn segment_starts_with(spec: &PassSpec, src: &Path, edit: impl FnOnce(Vec<String>) -> Vec<String>) -> Vec<i64> {
     let run = temp("run");
     let side = run.join("side.mkv");
-    run_under_test(&local_argv(args, src, &run, &side));
+    run_under_test(&edit(local_argv(spec, src, &run, &side)));
     let list = std::fs::read_to_string(run.join(SEGMENT_LIST)).unwrap();
     let starts = list
         .lines()
@@ -259,9 +271,9 @@ fn segment_starts(args: &[Arg], src: &Path) -> Vec<i64> {
     starts
 }
 
-fn without_segment_avoid_negative_ts(mut args: Vec<Arg>) -> Vec<Arg> {
-    let f = args.iter().position(|a| matches!(a, Arg::Lit(s) if s == "segment")).unwrap();
-    assert!(matches!(&args[f - 2], Arg::Lit(s) if s == "disabled"));
+fn without_segment_avoid_negative_ts(mut args: Vec<String>) -> Vec<String> {
+    let f = args.iter().position(|a| a == "segment").unwrap();
+    assert_eq!(args[f - 2], "disabled");
     args.drain(f - 3..f - 1);
     args
 }
@@ -282,10 +294,10 @@ fn segments_start_on_their_boundary_frames() {
     let src = edit_list_mp4(&dir);
     let source = crate::facts::SourceFacts::read(&src).unwrap();
     let frames = source.frames().unwrap();
-    eprintln!("segments: encoding with {encoder}");
-    let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio: AudioMode::Copy, video_copy: false };
+    eprintln!("segments: encoding with {encoder:?}");
+    let preset = Preset { quality: quality(encoder), encoder, decode: Decode::Software, audio: AudioMode::Copy, video_copy: false };
     let shape = Shape::from_facts(&source, &preset).unwrap();
-    assert_eq!(shape.input_format, "mov");
+    assert_eq!(shape.input_format, SourceFormat::Mov);
     let per = 50;
     let b = boundaries(&frames, per);
     let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
@@ -293,16 +305,16 @@ fn segments_start_on_their_boundary_frames() {
     let first = Restart::first(&shape);
 
     let origin = segment_origin(&frames, &b, 0);
-    let (args, list) = pass_args(&preset, &shape, &b, origin, &first, None);
-    guarded(&args, list.as_deref());
+    let args = pass_args(&preset, &shape, &b, origin, &first, None);
+    guarded(&args);
     let got = segment_starts(&args, &src);
     // With the earliest pts as the origin, discarded frames included, the cuts miss.
     let earliest = crate::facts::FrameList::new(source.video().unwrap(), source.start_s, true);
     let old_origin = earliest.seconds(earliest.pts[0]);
-    let (old_args, _) = pass_args(&preset, &shape, &b, old_origin, &first, None);
+    let old_args = pass_args(&preset, &shape, &b, old_origin, &first, None);
     let old = segment_starts(&old_args, &src);
     // Without `-avoid_negative_ts disabled`, B-frame timestamps shift.
-    let shifted = segment_starts(&without_segment_avoid_negative_ts(args.clone()), &src);
+    let shifted = segment_starts_with(&args, &src, without_segment_avoid_negative_ts);
     eprintln!("origin {origin} (earliest pts {old_origin}); boundary frames {want:?}");
     eprintln!("segments start at {got:?}; with the earliest-pts origin {old:?}; without -avoid_negative_ts {shifted:?}");
     assert_ne!(old, want, "the earliest-pts origin cuts elsewhere on this source");
@@ -313,10 +325,10 @@ fn segments_start_on_their_boundary_frames() {
     let keys = frames.key_seconds();
     let o2 = segment_origin(&frames, &b, 2);
     let ledger = [TrackLedger { track: 2, packets: 1, keep: 1, resume_ts: Some((b[1] * 1000.0) as i64) }];
-    let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: o2, format: &shape.input_format };
+    let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: o2, format: shape.input_format };
     let r = Restart::after(&first, Some(&ledger), 2, &shape, None, &seek);
-    let (args, list) = pass_args(&preset, &shape, &b, o2, &r, None);
-    guarded(&args, list.as_deref());
+    let args = pass_args(&preset, &shape, &b, o2, &r, None);
+    guarded(&args);
     let got = segment_starts(&args, &src);
     eprintln!("restart at segment 2 with -ss {}: segments start at {got:?}", r.ss);
     assert!(r.ss > 0.0);
@@ -354,10 +366,10 @@ fn restart_segments_cut_on_their_boundaries() {
     );
     let source = crate::facts::SourceFacts::read(&src).unwrap();
     let frames = source.frames().unwrap();
-    eprintln!("restart cuts: encoding with {encoder}");
-    let preset = Preset { quality: quality_args(&encoder), encoder, decode: None, audio: AudioMode::Copy, video_copy: false };
+    eprintln!("restart cuts: encoding with {encoder:?}");
+    let preset = Preset { quality: quality(encoder), encoder, decode: Decode::Software, audio: AudioMode::Copy, video_copy: false };
     let shape = Shape::from_facts(&source, &preset).unwrap();
-    assert_eq!(shape.input_format, "matroska");
+    assert_eq!(shape.input_format, SourceFormat::Matroska);
     let per = 40;
     let b = boundaries(&frames, per);
     let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
@@ -365,8 +377,8 @@ fn restart_segments_cut_on_their_boundaries() {
     let keys = frames.key_seconds();
     eprintln!("restart cuts: boundaries {b:?}; key frames {keys:?}; boundary frames {want:?}");
     let first = Restart::first(&shape);
-    let (args, list) = pass_args(&preset, &shape, &b, segment_origin(&frames, &b, 0), &first, None);
-    guarded(&args, list.as_deref());
+    let args = pass_args(&preset, &shape, &b, segment_origin(&frames, &b, 0), &first, None);
+    guarded(&args);
     let got = segment_starts(&args, &src);
     eprintln!("restart cuts: first pass segments start at {got:?}");
     assert_eq!(got, want);
@@ -375,16 +387,16 @@ fn restart_segments_cut_on_their_boundaries() {
     for vj in [2, 3, 5] {
         let origin = segment_origin(&frames, &b, vj);
         let ledger = [TrackLedger { track: 2, packets: 1, keep: 1, resume_ts: Some((b[vj - 1] * 1000.0) as i64) }];
-        let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: origin, format: &shape.input_format };
+        let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: origin, format: shape.input_format };
         let r = Restart::after(&first, Some(&ledger), vj, &shape, None, &seek);
         assert!(r.ss > 0.0 && r.ss < origin, "the restart seeks before its first segment");
-        let (args, list) = pass_args(&preset, &shape, &b, origin, &r, None);
-        guarded(&args, list.as_deref());
+        let args = pass_args(&preset, &shape, &b, origin, &r, None);
+        guarded(&args);
         let got = segment_starts(&args, &src);
         // The same pass with its cut times counted from zero, and from -ss.
-        let (zero, _) = pass_args(&preset, &shape, &b, 0.0, &r, None);
+        let zero = pass_args(&preset, &shape, &b, 0.0, &r, None);
         let from_zero = segment_starts(&zero, &src);
-        let (at_ss, _) = pass_args(&preset, &shape, &b, r.ss, &r, None);
+        let at_ss = pass_args(&preset, &shape, &b, r.ss, &r, None);
         let from_ss = segment_starts(&at_ss, &src);
         eprintln!(
             "restart cuts: at segment {vj}, -ss {:.2}, origin {origin}: segments start at {got:?}; cut times from zero {from_zero:?}; from -ss {from_ss:?}; planned {:?}",
@@ -426,15 +438,15 @@ fn chirp(t: f64, secs: u32) -> i16 {
 /// drift (samples): where the decoded output matches the source's chirp
 /// near the end, less where it matches near the start.
 fn drift_case(dir: &Path, name: &str, audio: &[&str], sr: u32, container: &str, secs: u32) -> (f64, i64) {
-    let preset = Preset { encoder: "libx265".into(), decode: None, quality: vec![], audio: AudioMode::Opus, video_copy: true };
+    let preset = Preset { encoder: VideoEncoder::X265, decode: Decode::Software, quality: Quality::default(), audio: AudioMode::Opus, video_copy: true };
     let src = av_source_secs(dir, name, audio, sr, container, secs);
     let source = crate::facts::SourceFacts::read(&src).unwrap();
     let shape = Shape::from_facts(&source, &preset).unwrap();
     let opus_at = shape.side.iter().position(|t| t.kind == SideKind::Opus).unwrap();
     let ai = shape.side[opus_at].source_index;
     let facts = OpusFacts::new(&source, ai).unwrap();
-    let (args, list) = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts));
-    guarded(&args, list.as_deref());
+    let args = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts));
+    guarded(&args);
     let side = dir.join(format!("{name}-side.mkv"));
     run_under_test(&local_argv(&args, &src, dir, &side));
     let (src_end, out_end) = (stream_end_s(&src, ai), stream_end_s(&side, opus_at));

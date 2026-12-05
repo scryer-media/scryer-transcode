@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit};
+use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Tag};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
 
@@ -43,9 +42,11 @@ struct Rx {
     ctr: u64,
     hdr: [u8; 4],
     hdr_got: usize,
+    /// The record being read; once opened, its first `plain_len` bytes are
+    /// the plaintext.
     body: Vec<u8>,
     body_got: usize,
-    plain: Vec<u8>,
+    plain_len: usize,
     pos: usize,
     eof: bool,
     broken: bool,
@@ -110,7 +111,7 @@ impl<S> SecureStream<S> {
                 hdr_got: 0,
                 body: Vec::new(),
                 body_got: 0,
-                plain: Vec::new(),
+                plain_len: 0,
                 pos: 0,
                 eof: false,
                 broken: false,
@@ -128,20 +129,29 @@ impl<S> SecureStream<S> {
         self.io
     }
 
+    /// Append one record for `plain` to the send buffer: the length, the
+    /// plaintext copied in and encrypted where it lies, then the tag. The
+    /// buffer keeps its capacity between records.
     fn seal(&mut self, plain: &[u8]) -> io::Result<()> {
-        if self.tx.ctr == u64::MAX {
+        let tx = &mut self.tx;
+        if tx.ctr == u64::MAX {
             return Err(io::Error::other("record counter exhausted"));
         }
         let len = (plain.len() + TAG) as u32;
-        let ct = self
-            .tx
-            .cipher
-            .encrypt(&nonce(self.tx.ctr).into(), Payload { msg: plain, aad: &aad(len, self.tx.ctr, self.tx.dir) })
-            .map_err(|_| io::Error::other("seal failed"))?;
-        debug_assert_eq!(ct.len(), len as usize);
-        self.tx.out.extend_from_slice(&len.to_be_bytes());
-        self.tx.out.extend_from_slice(&ct);
-        self.tx.ctr += 1;
+        let start = tx.out.len();
+        tx.out.extend_from_slice(&len.to_be_bytes());
+        tx.out.extend_from_slice(plain);
+        let sealed = tx.cipher.encrypt_inout_detached(&nonce(tx.ctr).into(), &aad(len, tx.ctr, tx.dir), (&mut tx.out[start + 4..]).into());
+        let tag = match sealed {
+            Ok(tag) => tag,
+            Err(_) => {
+                tx.out.truncate(start);
+                return Err(io::Error::other("seal failed"));
+            }
+        };
+        tx.out.extend_from_slice(&tag);
+        debug_assert_eq!(tx.out.len() - start, 4 + len as usize);
+        tx.ctr += 1;
         Ok(())
     }
 }
@@ -154,9 +164,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
             if rx.broken {
                 return Poll::Ready(Err(bad("record stream failed authentication earlier")));
             }
-            if rx.pos < rx.plain.len() {
-                let n = buf.remaining().min(rx.plain.len() - rx.pos);
-                buf.put_slice(&rx.plain[rx.pos..rx.pos + n]);
+            if rx.pos < rx.plain_len {
+                let n = buf.remaining().min(rx.plain_len - rx.pos);
+                buf.put_slice(&rx.body[rx.pos..rx.pos + n]);
                 rx.pos += n;
                 return Poll::Ready(Ok(()));
             }
@@ -199,10 +209,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
                 rx.broken = true;
                 return Poll::Ready(Err(bad("record counter exhausted")));
             }
-            let opened = rx.cipher.decrypt(&nonce(rx.ctr).into(), Payload { msg: &rx.body, aad: &aad(len as u32, rx.ctr, rx.dir) });
+            // Opened where it lies: the plaintext is the body's first
+            // `len - TAG` bytes, served from there until the next record.
+            let (msg, tag) = rx.body.split_at_mut(len - TAG);
+            let tag = Tag::try_from(&*tag).expect("the body ends in a whole tag");
+            let opened = rx.cipher.decrypt_inout_detached(&nonce(rx.ctr).into(), &aad(len as u32, rx.ctr, rx.dir), msg.into(), &tag);
             match opened {
-                Ok(p) => {
-                    rx.plain = p;
+                Ok(()) => {
+                    rx.plain_len = len - TAG;
                     rx.pos = 0;
                     rx.ctr += 1;
                     rx.hdr_got = 0;
@@ -384,6 +398,63 @@ mod tests {
         let mut r = SecureStream::new(wire.as_slice(), a, Direction::WorkerToCore, b);
         let mut out = Vec::new();
         assert!(r.read_to_end(&mut out).await.is_err());
+    }
+
+    /// The wire is exactly `length || AES-256-GCM(plaintext) || tag` per
+    /// record, with the counter nonce and the length, counter and direction
+    /// in the AAD, as a one-shot `Aead::encrypt` of each record gives it,
+    /// for seeded keys and messages around every size boundary; it reads
+    /// back whole, and after one bad record every later read fails too.
+    #[tokio::test]
+    async fn wire_bytes_match_the_record_format_for_seeded_input() {
+        use aes_gcm::aead::{Aead, Payload};
+        let (a, b) = ([0x11u8; 32], [0x22u8; 32]);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        let sizes = [1, 15, 16, 17, 4096, MAX_RECORD - 1, MAX_RECORD, MAX_RECORD + 1, 3 * MAX_RECORD + 7, 2];
+        let msgs: Vec<Vec<u8>> = sizes.iter().map(|&n| (0..n).map(|_| next()).collect()).collect();
+
+        let cipher = Aes256Gcm::new_from_slice(&a).unwrap();
+        let mut expected = Vec::new();
+        let mut ctr = 0u64;
+        for chunk in msgs.iter().flat_map(|m| m.chunks(MAX_RECORD)) {
+            let len = (chunk.len() + TAG) as u32;
+            let ct = cipher.encrypt(&nonce(ctr).into(), Payload { msg: chunk, aad: &aad(len, ctr, Direction::WorkerToCore) }).unwrap();
+            expected.extend_from_slice(&len.to_be_bytes());
+            expected.extend_from_slice(&ct);
+            ctr += 1;
+        }
+        let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+        let wire = write_records(a, b, &refs).await.concat();
+        assert_eq!(wire.len(), expected.len());
+        assert!(wire == expected, "the wire bytes differ from the record format");
+        assert_eq!(read_all(a, b, wire.clone()).await.unwrap(), msgs.concat());
+
+        // Read through small buffers, then hit a tampered record: that read
+        // and every one after it fails.
+        let mut bad = wire;
+        let second = 4 + msgs[0].len() + TAG;
+        bad[second + 4] ^= 0x80;
+        let mut r = SecureStream::new(bad.as_slice(), b, Direction::CoreToWorker, a);
+        let mut got = [0u8; 7];
+        let mut out = Vec::new();
+        let err = loop {
+            match r.read(&mut got).await {
+                Ok(0) => panic!("read past a tampered record"),
+                Ok(n) => out.extend_from_slice(&got[..n]),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(out, msgs[0]);
+        for _ in 0..3 {
+            assert_eq!(r.read(&mut got).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

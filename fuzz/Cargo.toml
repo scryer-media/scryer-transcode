@@ -124,8 +124,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "guard"
-path = "fuzz_targets/guard.rs"
+name = "upload_leases"
+path = "fuzz_targets/upload_leases.rs"
 test = false
 doc = false
 bench = false

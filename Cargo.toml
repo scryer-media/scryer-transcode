@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/link", "crates/worker", "crates/testcore"]
+members = ["crates/command", "crates/link", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -34,6 +34,7 @@ tokio-util = "0.7.20"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 zeroize = "1.9.2"
 
+scryer-transcode-command = { path = "crates/command" }
 scryer-transcode-link = { path = "crates/link" }
 scryer-transcode-worker = { path = "crates/worker" }
 

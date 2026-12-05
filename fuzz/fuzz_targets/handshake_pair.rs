@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use scryer_transcode_fuzz::{Tamper, paused_runtime};
-use scryer_transcode_link::handshake::{ClientHello, CorePin, MAX_NAME, ServerPolicy, WorkerRecord, client_handshake, server_handshake};
+use scryer_transcode_link::handshake::{ClientHello, CorePin, HandshakeDeadlines, MAX_NAME, ServerPolicy, WorkerRecord, client_handshake, server_handshake};
 use scryer_transcode_link::text::is_clean_name;
 use scryer_transcode_link::version::{Distribution, HelloFacts, Platform, Semver};
 use scryer_transcode_link::{ErrorKind, Identity, worker_id};
 
 const T: Duration = Duration::from_secs(5);
+const PEER: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40_000);
 
 fn identity(seed: u8) -> &'static Identity {
     static IDS: std::sync::OnceLock<[Identity; 3]> = std::sync::OnceLock::new();
@@ -50,7 +51,7 @@ struct Policy {
 }
 
 impl ServerPolicy for Policy {
-    fn admit(&self, _: bool) -> bool {
+    fn admit(&self, _: std::net::SocketAddr, _: bool) -> bool {
         self.admit
     }
     fn lookup(&self, _: &str) -> WorkerRecord {
@@ -107,8 +108,12 @@ fuzz_target!(|data: &[u8]| {
     };
     let client_io = Tamper { io: a, at, mask: c2w_mask, read: 0, hit: c2w_hit.clone() };
     let server_io = Tamper { io: b, at, mask: w2c_mask, read: 0, hit: w2c_hit.clone() };
-    let (c, s) = paused_runtime()
-        .block_on(async { tokio::join!(client_handshake(client_io, worker(), &pin, hello, T), server_handshake(server_io, core(), &policy, T)) });
+    let (c, s) = paused_runtime().block_on(async {
+        tokio::join!(
+            client_handshake(client_io, worker(), &pin, hello, T),
+            server_handshake(server_io, PEER, core(), &policy, HandshakeDeadlines { frame: T, total: T })
+        )
+    });
     let tampered = w2c_hit.get() || c2w_hit.get();
 
     if let Ok((_, acc)) = &s {

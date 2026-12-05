@@ -3,124 +3,9 @@
 use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
+pub use scryer_transcode_command::{HwFamily, PassSpec};
+
 use crate::error::{ErrorKind, LinkError};
-
-/// Hardware families the core knows how to compose a pipeline for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HwFamily {
-    Vaapi,
-    Qsv,
-    Nvenc,
-    Videotoolbox,
-    Vulkan,
-    Amf,
-    /// A family a newer worker knows and this build does not.
-    #[serde(other)]
-    Unknown,
-}
-
-impl HwFamily {
-    pub fn of_encoder(name: &str) -> Option<Self> {
-        Some(match name.rsplit('_').next()? {
-            "vaapi" => Self::Vaapi,
-            "qsv" => Self::Qsv,
-            "nvenc" => Self::Nvenc,
-            "videotoolbox" => Self::Videotoolbox,
-            "vulkan" => Self::Vulkan,
-            "amf" => Self::Amf,
-            _ => return None,
-        })
-    }
-
-    /// The `-hwaccel` name and `-hwaccel_output_format` for decode.
-    pub fn hwaccel(self) -> Option<(&'static str, &'static str)> {
-        Some(match self {
-            Self::Vaapi => ("vaapi", "vaapi"),
-            Self::Qsv => ("qsv", "qsv"),
-            Self::Nvenc => ("cuda", "cuda"),
-            Self::Videotoolbox => ("videotoolbox", "videotoolbox_vld"),
-            Self::Vulkan => ("vulkan", "vulkan"),
-            Self::Amf => ("d3d11va", "d3d11"),
-            Self::Unknown => return None,
-        })
-    }
-}
-
-/// One ffmpeg argument. Only `Lit` is free text, and the worker's guard
-/// vets it; everything that names a file or a location is typed, so the
-/// worker resolves it and can bound it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Arg {
-    Lit(String),
-    /// A plain file name inside the run's own scratch folder.
-    Scratch(String),
-    /// A hardware device by the id the worker's check-in gave it. The worker
-    /// resolves it to the device and accepts only a device one of its own
-    /// probes proved; device paths never travel on the link.
-    Device(String),
-    /// The job's source as the worker serves it to its own ffmpeg. Only
-    /// valid as an input, right after `-f <one of SOURCE_FORMATS>`.
-    LinkInput,
-    /// ffmpeg's standard output (`pipe:1`): the pass's side stream. Only
-    /// valid as the last argument.
-    Stdout,
-    /// A filter chain (after `-vf`, `-af`, `-filter`) or a bitstream filter
-    /// list (after `-bsf`). The worker checks each filter and option against
-    /// its lists and writes the text ffmpeg parses itself: values never
-    /// carry ffmpeg's quoting or escapes.
-    Filters(Vec<Filter>),
-}
-
-/// One filter or bitstream filter and its options, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Filter {
-    pub name: String,
-    #[serde(default)]
-    pub options: Vec<FilterOption>,
-}
-
-/// `key=value`. Options are always named: positional values are not sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilterOption {
-    pub key: String,
-    pub value: String,
-}
-
-/// The text ffmpeg parses for a filter chain or bitstream filter list:
-/// `name=key=value:key=value,name...`, with each `,` inside a value escaped
-/// once for the list level. This is exact only for values that hold none of
-/// ffmpeg's other special characters (`\ ' : = ; [ ]` and spaces), which is
-/// what the worker's guard accepts.
-pub fn render_filters(fs: &[Filter]) -> String {
-    let mut out = String::new();
-    for (i, f) in fs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&f.name);
-        for (j, o) in f.options.iter().enumerate() {
-            out.push(if j == 0 { '=' } else { ':' });
-            out.push_str(&o.key);
-            out.push('=');
-            out.push_str(&o.value.replace(',', "\\,"));
-        }
-    }
-    out
-}
-
-impl Filter {
-    pub fn new(name: &str) -> Self {
-        Filter { name: name.into(), options: vec![] }
-    }
-
-    /// Adds `key=value`.
-    pub fn opt(mut self, key: &str, value: impl Into<String>) -> Self {
-        self.options.push(FilterOption { key: key.into(), value: value.into() });
-        self
-    }
-}
 
 /// One pre-fetched unit of the source (index in `UNIT`s).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,11 +31,10 @@ pub enum Push {
         slice_units: Option<u32>,
     },
     /// Run one pass of the job: one ffmpeg that reads the source once from
-    /// where its arguments seek to. Each video segment named in
-    /// `segment_list` (a scratch file ffmpeg appends to when it closes a
-    /// segment) goes up as `r<run>-v<n>` and leaves the scratch once the
-    /// core accepts it; ffmpeg's standard output goes up as `r<run>-side`
-    /// as it is produced.
+    /// the spec's seek on. The worker translates the spec into its own
+    /// ffmpeg's command line. Each encoded video segment goes up as
+    /// `r<run>-v<n>` and leaves the scratch once the core accepts it; the
+    /// side tracks go up as `r<run>-side` as ffmpeg produces them.
     ///
     /// `keep_from`: the source byte a restart of this run would read from;
     /// the worker keeps the source from there on. Each accepted segment's
@@ -158,8 +42,7 @@ pub enum Push {
     Pass {
         job: String,
         run: u32,
-        args: Vec<Arg>,
-        segment_list: Option<String>,
+        spec: PassSpec,
         #[serde(default)]
         keep_from: Option<u64>,
     },
@@ -502,34 +385,8 @@ impl PassReport {
     }
 }
 
-/// Why the worker's guard refused a pass's arguments.
-pub mod guard {
-    /// An option the worker does not run, or one it reserves for itself.
-    pub const OPTION: &str = "GUARD_OPTION";
-    /// A container format other than the source formats, matroska or segment.
-    pub const FORMAT: &str = "GUARD_FORMAT";
-    /// A literal that names a file, a URL or a protocol.
-    pub const LOCATION: &str = "GUARD_LOCATION";
-    /// The input is not exactly one link input after a source format.
-    pub const INPUT: &str = "GUARD_INPUT";
-    /// An output that is not a scratch name, the segment pattern or standard
-    /// output last.
-    pub const OUTPUT: &str = "GUARD_OUTPUT";
-    /// A filter not on the list, or one that opens files or channels.
-    pub const FILTER: &str = "GUARD_FILTER";
-    /// A bitstream filter or its expression is not on the list.
-    pub const BSF: &str = "GUARD_BSF";
-    /// An encoder parameter key or value not on the list.
-    pub const ENCODER_PARAMS: &str = "GUARD_ENCODER_PARAMS";
-    /// A device id this worker did not prove.
-    pub const DEVICE: &str = "GUARD_DEVICE";
-    /// More arguments or longer ones than the bounds.
-    pub const BOUNDS: &str = "GUARD_BOUNDS";
-    /// The worker is hardware-only and the pass names a software video
-    /// encoder.
-    pub const HARDWARE_ONLY: &str = "GUARD_HARDWARE_ONLY";
-    pub const ALL: &[&str] = &[OPTION, FORMAT, LOCATION, INPUT, OUTPUT, FILTER, BSF, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY];
-}
+/// Why the worker refused a pass before running it.
+pub use scryer_transcode_command::codes as guard;
 
 /// Largest push JSON and attachment the worker accepts.
 pub const MAX_PUSH_JSON: usize = 16 << 20;
@@ -612,13 +469,13 @@ mod tests {
 
     #[test]
     fn push_frames_round_trip_in_pieces() {
-        let p = Push::Pass {
-            job: "j1".into(),
-            run: 2,
-            args: vec![Arg::Lit("-y".into()), Arg::LinkInput, Arg::Stdout],
-            segment_list: Some("v.csv".into()),
-            keep_from: Some(9),
+        use scryer_transcode_command::{SideTrack, Source, SourceFormat};
+        let spec = PassSpec {
+            source: Source { format: SourceFormat::Mov, seek_cs: 350 },
+            video: None,
+            tracks: vec![SideTrack::Copy { stream: 0, drop_before: Some(-3) }],
         };
+        let p = Push::Pass { job: "j1".into(), run: 2, spec, keep_from: Some(9) };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -731,7 +588,7 @@ mod tests {
         let mut g = report("");
         g.guard = Some("GUARD_option".into());
         assert_eq!(PassReport::decode(&serde_json::to_vec(&g).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
-        g.guard = Some(guard::OPTION.into());
+        g.guard = Some(guard::FORMAT.into());
         g.problems = vec![crate::checkin::Problem::new(crate::checkin::ProblemCode::FfmpegMissing); crate::checkin::MAX_PROBLEMS + 1];
         assert_eq!(PassReport::decode(&serde_json::to_vec(&g).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
         assert_eq!(PassReport::decode(&vec![b' '; MAX_REPORT + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);

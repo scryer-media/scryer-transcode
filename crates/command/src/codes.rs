@@ -1,0 +1,62 @@
+//! Why a pass was refused before anything ran. A released code is never
+//! renamed or reused; the sentence beside it is for people.
+
+/// A container format other than the source formats.
+pub const FORMAT: &str = "GUARD_FORMAT";
+/// A scratch name that is not a plain file name in the run's folder.
+pub const OUTPUT: &str = "GUARD_OUTPUT";
+/// An encoder setting the chosen encoder does not take, or a value outside
+/// its range.
+pub const ENCODER_PARAMS: &str = "GUARD_ENCODER_PARAMS";
+/// A device id this worker did not prove.
+pub const DEVICE: &str = "GUARD_DEVICE";
+/// Values ffmpeg would read differently than the pass means: times out of
+/// order or past the last cut, segment numbers past the link's, a pass with no output.
+pub const BOUNDS: &str = "GUARD_BOUNDS";
+/// The worker is hardware-only and the pass encodes video in software.
+pub const HARDWARE_ONLY: &str = "GUARD_HARDWARE_ONLY";
+/// A video encoder this build does not know (a newer core's), or one the
+/// worker's ffmpeg dialect has no name for.
+pub const ENCODER: &str = "GUARD_ENCODER";
+/// The worker's ffmpeg has no dialect: its release is unknown or below the
+/// floor, or the worker's OS is not one a dialect covers.
+pub const DIALECT: &str = "GUARD_DIALECT";
+/// Hardware decode of a family the worker's ffmpeg has no decode path for on
+/// this OS.
+pub const HWACCEL: &str = "GUARD_HWACCEL";
+/// A part of the pass this build does not know: a newer core's video mode,
+/// decode kind or side track kind.
+pub const SPEC: &str = "GUARD_SPEC";
+
+pub const ALL: &[&str] = &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC];
+
+/// A refused pass: one of this module's codes and a sentence for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl Refusal {
+    pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Refusal { code, detail: detail.into() }
+    }
+}
+
+pub(crate) fn no<T>(code: &'static str, detail: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal::new(code, detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_distinct() {
+        let mut all = ALL.to_vec();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), ALL.len());
+        assert!(all.iter().all(|c| c.starts_with("GUARD_") && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')));
+    }
+}

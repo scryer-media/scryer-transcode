@@ -1,0 +1,395 @@
+//! The generic translator: a [`PassSpec`] to one ffmpeg command line.
+//!
+//! It owns the whole command: the fixed prefix (`-nostdin -n`, the log
+//! level), exactly one input (the worker's loopback URL behind a pinned
+//! demuxer and `-protocol_whitelist http,tcp`), every option, the filter
+//! and bitstream filter text and its escaping, the scratch names, and
+//! standard output as the last output. Only [`crate::Dialect`] shim points
+//! vary by release and OS.
+
+use std::collections::HashMap;
+
+use crate::codes::{self, Refusal, no};
+use crate::dialect::Dialect;
+use crate::spec::*;
+
+/// The segment list and segment file names in the run's scratch folder.
+pub const SEGMENT_LIST: &str = "v.csv";
+pub const SEGMENT_PATTERN: &str = "v%04d.mkv";
+/// ffmpeg's standard output: the side stream.
+pub const STDOUT: &str = "pipe:1";
+/// What logs show instead of the source URL.
+pub const SHOWN_SOURCE: &str = "<source>";
+
+/// What a pass resolves against on the worker.
+pub struct PassContext<'a> {
+    /// The loopback URL of this pass's route.
+    pub link_url: &'a str,
+    /// Proven devices: check-in id to what ffmpeg opens.
+    pub devices: &'a HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub argv: Vec<String>,
+    /// The argv as logs show it: the source URL is `<source>` and devices
+    /// are their ids.
+    pub shown: Vec<String>,
+    /// Standard output is the side stream.
+    pub stdout: bool,
+    /// The segment list ffmpeg appends to as it closes each segment, when
+    /// the pass writes segments.
+    pub segment_list: Option<&'static str>,
+}
+
+struct Out {
+    argv: Vec<String>,
+    shown: Vec<String>,
+}
+
+impl Out {
+    fn push(&mut self, a: impl Into<String>) {
+        let a = a.into();
+        self.shown.push(a.clone());
+        self.argv.push(a);
+    }
+
+    fn all<const N: usize>(&mut self, a: [&str; N]) {
+        a.into_iter().for_each(|x| self.push(x));
+    }
+
+    fn opt(&mut self, o: &str, v: impl Into<String>) {
+        self.push(o);
+        self.push(v);
+    }
+
+    /// An argument logs show as `shown`.
+    fn hidden(&mut self, real: &str, shown: &str) {
+        self.argv.push(real.into());
+        self.shown.push(shown.into());
+    }
+}
+
+/// `s.ss` from centiseconds.
+fn centis(cs: u32) -> String {
+    format!("{}.{:02}", cs / 100, cs % 100)
+}
+
+/// `s.ssssss` from microseconds.
+fn micros(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// A bit rate as ffmpeg reads it: `2M`, `160k` or plain bits.
+fn bits(b: u32) -> String {
+    if b.is_multiple_of(1_000_000) {
+        format!("{}M", b / 1_000_000)
+    } else if b.is_multiple_of(1000) {
+        format!("{}k", b / 1000)
+    } else {
+        b.to_string()
+    }
+}
+
+/// `name=key=value:key=value` with each `,` in a value escaped once for the
+/// filter list level. The values the translator writes hold no other
+/// character ffmpeg's filter syntax treats specially.
+fn filter(name: &str, opts: &[(&str, String)]) -> String {
+    let mut s = name.to_string();
+    for (i, (k, v)) in opts.iter().enumerate() {
+        s.push(if i == 0 { '=' } else { ':' });
+        s.push_str(k);
+        s.push('=');
+        s.push_str(&v.replace(',', "\\,"));
+    }
+    s
+}
+
+/// Leaves out a copied track's packets below `t`. A packet the demuxer
+/// gives no pts (a Matroska lace after the first, for one) is judged by its
+/// dts: `pts` then reads as NOPTS, the most negative number, and
+/// `lt(pts,t)` would drop it wherever it lies.
+fn copy_drop(t: i64) -> String {
+    filter("noise", &[("drop", format!("if(eq(pts,nopts),lt(dts,{t}),lt(pts,{t}))"))])
+}
+
+/// The `asetpts` expression that places the first decoded frame after a
+/// seek at its true sample: its end lies on the packet grid, past the key
+/// packet the decoder started at. Computed on the first frame and held in
+/// variable 0.
+fn snap(g: &ResumeGrid) -> String {
+    let ResumeGrid { spacing: s, frame: f, key_offset: o, first_sample: p } = *g;
+    format!("st(0,if(eq(N,0),{s}*round((PTS+S-{f}-({o}))/{s})+({o})+{f}-S-({p}),ld(0)))")
+}
+
+fn x265_speed(s: X265Speed) -> &'static str {
+    use X265Speed::*;
+    match s {
+        Ultrafast => "ultrafast",
+        Superfast => "superfast",
+        Veryfast => "veryfast",
+        Faster => "faster",
+        Fast => "fast",
+        Medium => "medium",
+        Slow => "slow",
+        Slower => "slower",
+        Veryslow => "veryslow",
+        Placebo | Unknown => "placebo",
+    }
+}
+
+fn x265_tune(t: X265Tune) -> &'static str {
+    use X265Tune::*;
+    match t {
+        Psnr | Unknown => "psnr",
+        Ssim => "ssim",
+        Grain => "grain",
+        Fastdecode => "fastdecode",
+        Zerolatency => "zerolatency",
+        Animation => "animation",
+    }
+}
+
+/// SVT-AV1's `tune` numbers.
+fn svt_tune(t: SvtAv1Tune) -> u8 {
+    match t {
+        SvtAv1Tune::VisualQuality | SvtAv1Tune::Unknown => 0,
+        SvtAv1Tune::Psnr => 1,
+        SvtAv1Tune::Ssim => 2,
+    }
+}
+
+/// `n/d` as a decimal with as many places as `d` has zeros (`d` a power of
+/// ten).
+fn decimal(n: u64, d: u64, places: usize) -> String {
+    format!("{}.{:0places$}", n / d, n % d)
+}
+
+/// SVT-AV1 reads the mastering display in floats:
+/// `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`.
+fn svt_mastering(m: &MasteringDisplay) -> String {
+    let c = |p: [u16; 2]| format!("({},{})", decimal(p[0] as u64 * 2, 100_000, 5), decimal(p[1] as u64 * 2, 100_000, 5));
+    format!(
+        "G{}B{}R{}WP{}L({},{})",
+        c(m.green),
+        c(m.blue),
+        c(m.red),
+        c(m.white),
+        decimal(m.max_luminance as u64, 10_000, 4),
+        decimal(m.min_luminance as u64, 10_000, 4)
+    )
+}
+
+/// x265 reads it in the stream's own integer units, same order.
+fn x265_mastering(m: &MasteringDisplay) -> String {
+    let c = |p: [u16; 2]| format!("({},{})", p[0], p[1]);
+    format!("G{}B{}R{}WP{}L({},{})", c(m.green), c(m.blue), c(m.red), c(m.white), m.max_luminance, m.min_luminance)
+}
+
+fn colour(out: &mut Out, c: &Colour) {
+    if let Some(p) = c.primaries {
+        out.opt("-color_primaries", if p == Primaries::Bt2020 { "bt2020" } else { "bt709" });
+    }
+    if let Some(t) = c.transfer {
+        out.opt(
+            "-color_trc",
+            match t {
+                Transfer::Smpte2084 => "smpte2084",
+                Transfer::AribStdB67 => "arib-std-b67",
+                _ => "bt709",
+            },
+        );
+    }
+    if let Some(m) = c.matrix {
+        out.opt("-colorspace", if m == Matrix::Bt2020Nc { "bt2020nc" } else { "bt709" });
+    }
+    if let Some(r) = c.range {
+        out.opt("-color_range", if r == Range::Pc { "pc" } else { "tv" });
+    }
+}
+
+/// Windows reserves these device names in any folder, with any extension.
+const WINDOWS_DEVICES: &[&str] = &["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"];
+
+/// `NUL`, `con.mkv`, `COM1` and the like: Windows opens the device.
+pub fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_lowercase();
+    WINDOWS_DEVICES.contains(&stem.as_str()) || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// A plain file name in the run's scratch folder.
+pub fn check_scratch_name(name: &str) -> Result<(), Refusal> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !is_windows_device(name)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok { Ok(()) } else { no(codes::OUTPUT, format!("scratch name {name:?} is not a plain file name")) }
+}
+
+/// The pass as one ffmpeg command line in `dialect`'s spelling.
+pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
+    spec.validate()?;
+    let mut out = Out { argv: vec![], shown: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(["-copyts", "-noaccurate_seek"]);
+    if spec.source.seek_cs > 0 {
+        out.opt("-ss", centis(spec.source.seek_cs));
+    }
+    let encoder = match &spec.video {
+        Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
+        None => None,
+    };
+    if let Some(v) = &spec.video
+        && let Decode::Hardware { device } = &v.decode
+    {
+        let family = v.encoder.family().ok_or_else(|| Refusal::new(codes::ENCODER_PARAMS, "hardware decode needs a hardware encoder"))?;
+        let accel =
+            dialect.hwaccel(family).ok_or_else(|| Refusal::new(codes::HWACCEL, format!("no {family:?} decode path in this worker's ffmpeg on this OS")))?;
+        out.opt("-hwaccel", accel.name);
+        if let Some(id) = device {
+            let path = ctx.devices.get(id).ok_or_else(|| Refusal::new(codes::DEVICE, format!("device {id:?} is not one this worker proved")))?;
+            out.push("-hwaccel_device");
+            out.hidden(path, id);
+        }
+        out.opt("-hwaccel_output_format", accel.output_format);
+    }
+    // Pin the demuxer: ffmpeg must not probe the source into another one.
+    let demuxer = spec.source.format.demuxer().expect("validated");
+    out.opt("-f", demuxer);
+    out.opt("-protocol_whitelist", "http,tcp");
+    out.push("-i");
+    out.hidden(ctx.link_url, SHOWN_SOURCE);
+    let mut segment_list = None;
+    if let (Some(v), Some(name)) = (&spec.video, encoder) {
+        video(&mut out, v, name, dialect);
+        segment_list = Some(SEGMENT_LIST);
+    }
+    let stdout = !spec.tracks.is_empty();
+    if stdout {
+        side(&mut out, &spec.tracks);
+    }
+    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list })
+}
+
+fn video(out: &mut Out, v: &VideoEncode, name: &str, dialect: &Dialect) {
+    out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    if let Some(t) = v.trim_us {
+        out.opt("-vf", filter("trim", &[("start", micros(t))]));
+    }
+    out.opt("-c:v", name);
+    match v.preset {
+        Some(Preset::SvtAv1 { level }) => out.opt("-preset", level.to_string()),
+        Some(Preset::Aom { cpu_used }) => out.opt("-cpu-used", cpu_used.to_string()),
+        Some(Preset::X265 { speed }) => out.opt("-preset", x265_speed(speed)),
+        Some(Preset::Nvenc { level }) => out.opt("-preset", format!("p{level}")),
+        Some(Preset::Unknown) | None => {}
+    }
+    match v.rate {
+        Some(RateControl::Crf { value }) => out.opt("-crf", value.to_string()),
+        Some(RateControl::Cq { value }) => out.opt("-cq", value.to_string()),
+        Some(RateControl::Bitrate { bits_per_second }) => out.opt("-b:v", bits(bits_per_second)),
+        Some(RateControl::Unknown) | None => {}
+    }
+    if let Some(Tune::X265 { tune }) = v.tune {
+        out.opt("-tune", x265_tune(tune));
+    }
+    if let Some(g) = v.key_interval {
+        out.opt("-g", g.to_string());
+    }
+    if let Some(c) = &v.colour {
+        colour(out, c);
+    }
+    let mut params = vec![];
+    let hdr = v.hdr.unwrap_or_default();
+    match v.encoder {
+        VideoEncoder::SvtAv1 => {
+            if let Some(Tune::SvtAv1 { metric }) = v.tune {
+                params.push(format!("tune={}", svt_tune(metric)));
+            }
+            if let Some(g) = v.film_grain {
+                params.push(format!("film-grain={g}"));
+            }
+            if let Some(m) = &hdr.mastering {
+                params.push(format!("mastering-display={}", svt_mastering(m)));
+            }
+            if let Some(c) = hdr.content_light {
+                params.push(format!("content-light={},{}", c.max_cll, c.max_fall));
+            }
+            if !params.is_empty() {
+                out.opt("-svtav1-params", params.join(":"));
+            }
+        }
+        VideoEncoder::X265 => {
+            if let Some(m) = &hdr.mastering {
+                params.push(format!("master-display={}", x265_mastering(m)));
+            }
+            if let Some(c) = hdr.content_light {
+                params.push(format!("max-cll={},{}", c.max_cll, c.max_fall));
+            }
+            if !params.is_empty() {
+                out.opt("-x265-params", params.join(":"));
+            }
+        }
+        _ => {}
+    }
+    if !v.key_frames_us.is_empty() {
+        out.opt("-force_key_frames", v.key_frames_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(","));
+        // Hardware encoders and libx265 force a plain I frame unless told to
+        // make it an IDR, and the segment muxer cuts only on IDRs.
+        if let Some(o) = dialect.forced_idr(v.encoder) {
+            out.opt(o, "1");
+        }
+    }
+    // Without this the muxer shifts B-frame timestamps so the first dts is
+    // not negative, and each segment moves by the reorder delay.
+    out.opt("-avoid_negative_ts", "disabled");
+    out.opt("-f", "segment");
+    // No cut left: one segment to the end.
+    let cuts = if v.cuts_us.is_empty() { "999999".to_string() } else { v.cuts_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(",") };
+    out.opt("-segment_times", cuts);
+    out.opt("-segment_start_number", v.first_segment.to_string());
+    out.opt("-segment_format", "matroska");
+    out.opt("-segment_list", SEGMENT_LIST);
+    out.opt("-segment_list_type", "csv");
+    out.push(SEGMENT_PATTERN);
+}
+
+fn side(out: &mut Out, tracks: &[SideTrack]) {
+    for t in tracks {
+        let (SideTrack::Copy { stream, .. } | SideTrack::Opus { stream, .. }) = t else { continue };
+        out.opt("-map", format!("0:{stream}"));
+    }
+    for (i, t) in tracks.iter().enumerate() {
+        match t {
+            SideTrack::Copy { drop_before, .. } => {
+                out.opt(&format!("-c:{i}"), "copy");
+                if let Some(t) = drop_before {
+                    out.opt(&format!("-bsf:{i}"), copy_drop(*t));
+                }
+            }
+            SideTrack::Opus { channels, bits_per_second, resume, trim_samples, preroll_packets, .. } => {
+                let start = resume.as_ref().map_or("0".to_string(), snap);
+                let mut chain = vec![filter("asetpts", &[("expr", format!("{start}+N"))])];
+                if let Some(x) = trim_samples {
+                    chain.push(filter("atrim", &[("start_pts", x.to_string())]));
+                }
+                chain.push(filter("aresample", &[("sample_rate", "48000".into())]));
+                out.opt(&format!("-filter:{i}"), chain.join(","));
+                out.opt(&format!("-ac:{i}"), channels.to_string());
+                out.opt(&format!("-c:{i}"), "libopus");
+                out.opt(&format!("-b:{i}"), bits(*bits_per_second));
+                if *preroll_packets > 0 {
+                    // Counted in packets the encoder puts out, which all
+                    // carry timestamps: no NOPTS hazard here.
+                    out.opt(&format!("-bsf:{i}"), filter("noise", &[("drop", format!("lt(n,{preroll_packets})"))]));
+                }
+            }
+            SideTrack::Unknown => {}
+        }
+    }
+    out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska"]);
+    out.push(STDOUT);
+}
