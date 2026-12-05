@@ -231,6 +231,18 @@ mod tests {
         assert!(ring.contains(r#""source":"ffmpeg""#));
     }
 
+    /// A job id with a line break or control characters writes one local
+    /// line, not a forged second one.
+    #[test]
+    fn a_job_id_cannot_forge_a_local_line() {
+        let out = Shared::default();
+        let log = Logger::new(Level::Info, Some(Box::new(out.clone())));
+        log.job(Level::Info, "worker::job", "job-1\n1700000000000 Error worker: forged\x1b[2J", None, "taken");
+        let local = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(local.lines().count(), 1, "{local:?}");
+        assert!(scryer_transcode_link::text::is_clean(local.trim_end()), "{local:?}");
+    }
+
     #[test]
     fn the_core_level_gates_the_ring_and_trace() {
         let log = Logger::quiet();

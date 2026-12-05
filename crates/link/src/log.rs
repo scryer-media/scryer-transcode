@@ -493,10 +493,14 @@ impl Redactor {
         out
     }
 
-    /// A record with its message and field values cleaned.
+    /// A record with its message, job id and field values cleaned.
     pub fn record(&self, mut r: Record) -> Record {
         r.message = self.clean(&r.message);
         crate::text::scrub(&mut r.message);
+        if let Some(j) = &mut r.job {
+            *j = self.clean(j);
+            crate::text::scrub(j);
+        }
         for (_, v) in &mut r.fields {
             *v = self.clean(v);
             crate::text::scrub(v);
@@ -718,6 +722,17 @@ mod tests {
             r.forget_secret(long);
             assert_eq!(r.clean(long), format!("{REDACTED}-and-more"));
         }
+    }
+
+    /// A job id cannot carry a line break, a control character or a secret.
+    #[test]
+    fn job_ids_are_cleaned() {
+        let long = "route-0123456789-and-more";
+        let mut r = Redactor::default();
+        r.add_secret(long);
+        let rec = r.record(Record { job: Some(format!("job-1\n1700000000000 Error worker: forged\x1b[2J {long}")), ..rec(0) });
+        let job = rec.job.unwrap();
+        assert!(crate::text::is_clean(&job) && !job.contains('\n') && !job.contains(long), "{job:?}");
     }
 
     #[test]
