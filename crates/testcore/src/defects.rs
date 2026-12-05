@@ -56,9 +56,9 @@ fn copy_run(src: &Path, dir: &Path, cut_ms: Option<i64>, drop: Option<&str>) -> 
         .collect()
 }
 
-/// The fifth defect: a copied packet the demuxer gives no pts (here a
-/// Matroska lace after the first, as with a laced TrueHD track) was dropped
-/// by `lt(pts,X)` wherever it lay, because NOPTS reads as the most negative
+/// A copied packet the demuxer gives no pts (here a Matroska lace after the
+/// first, as with a laced TrueHD track) is kept: `lt(pts,X)` alone would
+/// drop it wherever it lies, because NOPTS reads as the most negative
 /// number.
 #[test]
 fn a_restart_keeps_copied_packets_that_have_no_pts() {
@@ -179,7 +179,7 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     OpusCheck { snap, offset, error }
 }
 
-/// D2 and D4: after a restart the Opus input must continue exactly where
+/// After a restart the Opus input must continue exactly where
 /// the held packets stop, whatever the first audio track's codec.
 #[test]
 fn opus_restarts_land_on_the_sample() {
@@ -247,7 +247,7 @@ fn without_segment_avoid_negative_ts(mut args: Vec<Arg>) -> Vec<Arg> {
     args
 }
 
-/// D1 and D3. Segments must start on the frames their boundaries name:
+/// Segments must start on the frames their boundaries name:
 /// the cut origin is the first frame shown, not the earliest pts (an MP4
 /// edit list puts discarded frames before it), and the segment output must
 /// not shift B-frame timestamps (`-avoid_negative_ts disabled`).
@@ -281,17 +281,17 @@ fn segments_start_on_their_boundary_frames() {
     let (args, list) = pass_args(&preset, &shape, &b, origin, &first, None);
     guarded(&args, list.as_deref());
     let got = segment_starts(&args, &src);
-    // D1 before the fix: the origin was the earliest pts, discarded frames included.
+    // With the earliest pts as the origin, discarded frames included, the cuts miss.
     let earliest = crate::facts::FrameList::parse(&frames_json.replace("D_", "__")).unwrap();
     let old_origin = earliest.seconds(earliest.pts[0]);
     let (old_args, _) = pass_args(&preset, &shape, &b, old_origin, &first, None);
     let old = segment_starts(&old_args, &src);
-    // D3 before the fix.
+    // Without `-avoid_negative_ts disabled`, B-frame timestamps shift.
     let shifted = segment_starts(&without_segment_avoid_negative_ts(args.clone()), &src);
     eprintln!("origin {origin} (earliest pts {old_origin}); boundary frames {want:?}");
     eprintln!("segments start at {got:?}; with the earliest-pts origin {old:?}; without -avoid_negative_ts {shifted:?}");
-    assert_ne!(old, want, "reproduces D1");
-    assert_ne!(shifted, want, "reproduces D3");
+    assert_ne!(old, want, "the earliest-pts origin cuts elsewhere on this source");
+    assert_ne!(shifted, want, "shifted timestamps cut elsewhere on this source");
     assert_eq!(got, want);
 
     // A restart at segment 2, seeking to the key frame before it.

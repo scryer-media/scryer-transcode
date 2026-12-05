@@ -666,7 +666,7 @@ mod tests {
         }
     }
 
-    /// §9.6 and §7.6: a worker whose protocols do not overlap the core's is
+    /// A worker whose protocols do not overlap the core's is
     /// refused in the hello with a signed code that does not stop it for
     /// good; overlapping ranges agree on the newest shared version.
     #[tokio::test]
@@ -750,7 +750,7 @@ mod tests {
         assert!(fresh.worker.lock().unwrap().is_none(), "an unclean name reached the store");
     }
 
-    /// §9.12: an unknown key and a known key with a bad signature get the
+    /// An unknown key and a known key with a bad signature get the
     /// same refusal; a revoked worker learns it only after its signature
     /// checked out.
     #[tokio::test]
@@ -804,7 +804,7 @@ mod tests {
         err
     }
 
-    /// §9.6: only a refusal the pinned core signed over this very hello
+    /// Only a refusal the pinned core signed over this very hello
     /// stops a worker for good.
     #[tokio::test]
     async fn hello_refusals_count_only_when_signed_by_the_pinned_core() {

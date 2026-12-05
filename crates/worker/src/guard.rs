@@ -911,7 +911,7 @@ mod tests {
         assert_eq!(resolve(big, None).unwrap_err().code, code::BOUNDS);
     }
 
-    /// The review's first reproduction: ffmpeg's tokenizer takes no escape
+    /// ffmpeg's tokenizer takes no escape
     /// inside single quotes, so this text is two filters to ffmpeg, the second
     /// writing a file. Neither as text nor as a typed value is it accepted.
     #[test]
@@ -948,8 +948,8 @@ mod tests {
         }
     }
 
-    /// The review's second reproduction: a literal after `-hwaccel_device`
-    /// reached ffmpeg unchecked.
+    /// A literal after `-hwaccel_device` is refused: only device ids the
+    /// worker proved are accepted.
     #[test]
     fn hardware_devices_are_only_proven_ids() {
         for v in ["/dev/dri/renderD129", "renderD128", "0", "vaapi:/dev/dri/renderD128"] {

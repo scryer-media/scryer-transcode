@@ -211,7 +211,7 @@ mod tests {
     fn a_secret_never_appears_in_either_log() {
         let out = Shared::default();
         let log = Logger::new(Level::Debug, Some(Box::new(out.clone())));
-        let secret = "s3cret-route-0123456789";
+        let secret = "test-token-route-0123456789";
         log.add_secret(secret);
         log.set_scratch_root("/var/lib/worker/scratch");
         log.with(
@@ -251,7 +251,7 @@ mod tests {
     fn ffmpeg_lines_are_redacted_before_the_cut() {
         let log = Logger::quiet();
         log.set_core_level(Level::Debug);
-        let secret = "0123456789abcdef0123456789abcdef";
+        let secret = "test-token-0123456789abcdef0123456789abcdef";
         log.add_secret(secret);
         log.set_scratch_root("/var/scratch/w");
         log.add_scratch_root("/private/var/scratch/w");
