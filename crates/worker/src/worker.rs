@@ -340,11 +340,15 @@ impl Worker {
         tokio::spawn(async move { rechecks.recheck_loop().await });
         let saved = state::load(&self.cfg.state).context("state folder")?;
         let enrolled = saved.as_ref().is_some_and(|s| s.core.is_some());
+        // An enrolled worker ignores the enrolment string, so a fixed start
+        // command can name the enrolment file on every start.
+        if enrolled && self.cfg.enrol.is_some() {
+            self.log.info("worker::link", "already enrolled: the enrolment string is ignored");
+        }
         let mut pending = match (enrolled, &self.cfg.enrol) {
-            (true, Some(_)) => bail!("this worker already holds an enrolment; the enrolment string is not needed"),
+            (true, _) => None,
             (false, None) => bail!("not enrolled: give the enrolment string from the core"),
             (false, Some(s)) => Some(Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?),
-            (true, None) => None,
         };
         if let Some(e) = &pending {
             self.log.add_secret(&e.token);

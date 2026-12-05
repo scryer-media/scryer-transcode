@@ -234,3 +234,23 @@ async fn spill_outlives_the_link_and_the_process() {
     stop.cancel();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test")]
+async fn an_enrolled_worker_ignores_the_enrolment_string() {
+    let dir = temp("e2e-reenrol");
+    let (state, scratch) = (dir.join("state"), dir.join("scratch"));
+    let core = TestCore::start().await.unwrap();
+    let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
+    // The first check-in follows the saved enrolment.
+    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in from the enrolled worker");
+    assert!(state.join("core.pub").exists(), "enrolled");
+    // No redial from the first worker: it is told to stop, and the second
+    // one starts only once the first has let go of the scratch folder.
+    stop.cancel();
+    drop(w);
+    let (_w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
+    core.wait_for(LIMIT, |e| matches!(e, Event::Connected(_)).then_some(())).await.expect("a connection after the restart, enrolment string given again");
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}
