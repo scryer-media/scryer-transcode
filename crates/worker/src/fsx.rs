@@ -146,7 +146,8 @@ pub fn private_options() -> OpenOptions {
 }
 
 /// Replace `path` atomically with `data` (a private temporary file, synced,
-/// then renamed into place).
+/// then renamed into place). On Unix the folder is synced after the rename,
+/// so the new name survives a power loss.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -154,7 +155,31 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    sync_parent(path)
+}
+
+/// Sync the folder holding `path`, so a rename into it is on the disk. Some
+/// file systems cannot sync a folder and say so with `EINVAL`; that is not
+/// an error here. Nothing to do on other platforms.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let d = File::open(dir)?;
+        match d.sync_all() {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+            r => r,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 pub fn read_optional(path: &Path) -> io::Result<Option<String>> {
@@ -363,6 +388,21 @@ mod tests {
         assert_eq!(read_optional(&p.join("g")).unwrap(), None);
         let (total, free) = volume_space(&p).unwrap();
         assert!(total > 0 && free <= total);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A replace syncs the folder it renamed into; the folder must exist,
+    /// and a second replace leaves the new bytes and no temporary file.
+    #[cfg(unix)]
+    #[test]
+    fn a_replace_syncs_its_folder() {
+        let d = temp("fsx-sync");
+        sync_parent(&d.join("f")).unwrap();
+        assert_eq!(sync_parent(&d.join("absent").join("f")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        write_private(&d.join("f"), b"one").unwrap();
+        write_private(&d.join("f"), b"two").unwrap();
+        assert_eq!(read_optional(&d.join("f")).unwrap().as_deref(), Some("two"));
+        assert!(!d.join("f.tmp").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
