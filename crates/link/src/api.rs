@@ -80,7 +80,8 @@ pub fn parse_reason_header(v: &[u8]) -> Option<&str> {
 }
 
 fn parse_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    // One spelling per number: no sign, no leading zero.
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }
     s.parse().ok()
@@ -259,6 +260,9 @@ mod tests {
             ("GET", "/v1/read/h?offset=0&length=0"),
             ("GET", &format!("/v1/read/h?offset=0&length={}", MAX_READ + 1)),
             ("GET", "/v1/read/h?offset=-1&length=1"),
+            ("GET", "/v1/read/h?offset=00&length=1"),
+            ("GET", "/v1/read/h?offset=0&length=01"),
+            ("PUT", "/v1/up/j/r0-v1?offset=07"),
             ("GET", "/v1/read/h?offset=99999999999999999999999&length=1"),
             ("GET", "/v1/read/../x?offset=0&length=1"),
             ("GET", "/v1/read/a%2Fb?offset=0&length=1"),

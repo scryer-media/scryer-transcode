@@ -330,11 +330,12 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     if reply.status != b"ok" {
         // Honoured only when the pinned core signed it over this hello.
         let kind = std::str::from_utf8(reply.status).ok().and_then(ErrorKind::from_code).filter(|k| k.is_refusal_code());
-        if let Some(kind) = kind {
-            if pinned && verify(reply.core_public, &[b"refuse", &hello, reply.signed], reply.sig) {
-                let r = reply.range;
-                return Err(LinkError::new(kind, format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current)));
-            }
+        if let Some(kind) = kind
+            && pinned
+            && verify(reply.core_public, &[b"refuse", &hello, reply.signed], reply.sig)
+        {
+            let r = reply.range;
+            return Err(LinkError::new(kind, format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current)));
         }
         return Err(proto_err("a hello refusal that the pinned core did not sign"));
     }
