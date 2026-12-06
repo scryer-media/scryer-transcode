@@ -866,9 +866,6 @@ impl SideTrack {
                 if !OPUS_CHANNELS.contains(channels) || !OPUS_BIT_RATE.contains(bits_per_second) {
                     return params("channels or a bit rate libopus does not take");
                 }
-                if *channels == 7 {
-                    return no(codes::OPUS_CHANNELS, "seven Opus channels come out in the wrong order; ask for six or eight");
-                }
                 // The snap divides by the spacing and steps by the frame.
                 if resume.is_some_and(|g| g.spacing <= 0 || g.frame <= 0) {
                     return no(codes::BOUNDS, "an Opus resume grid with no spacing or frame");

@@ -53,31 +53,8 @@ pub const SUBTITLE: &str = "GUARD_SUBTITLE";
 /// character ([`Refusal::stream`] names the track's stream).
 pub const TITLE: &str = "GUARD_TITLE";
 
-/// An Opus track of seven channels. ffmpeg's libopus wrapper (8.1 and 9.1)
-/// puts three of a 6.1 layout's channels in the wrong place: the centre
-/// plays from the left side, the back centre from the centre and the left
-/// side from the back centre. Six channels (the back centre split into
-/// the two back channels) or eight are written correctly.
-pub const OPUS_CHANNELS: &str = "GUARD_OPUS_CHANNELS";
-
-pub const ALL: &[&str] = &[
-    FORMAT,
-    OUTPUT,
-    ENCODER_PARAMS,
-    DEVICE,
-    BOUNDS,
-    HARDWARE_ONLY,
-    ENCODER,
-    DIALECT,
-    HWACCEL,
-    SPEC,
-    BIT_DEPTH,
-    FILTER,
-    STREAM_ID,
-    SUBTITLE,
-    TITLE,
-    OPUS_CHANNELS,
-];
+pub const ALL: &[&str] =
+    &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH, FILTER, STREAM_ID, SUBTITLE, TITLE];
 
 /// A refused pass: one of this module's codes and a sentence for people.
 #[derive(Debug, Clone, PartialEq, Eq)]

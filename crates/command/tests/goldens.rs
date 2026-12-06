@@ -16,7 +16,8 @@ fn devices() -> HashMap<String, String> {
 }
 
 /// Every filter the translator writes: a build that lists them all.
-const EVERY_FILTER: &[&str] = &["trim", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample"];
+const EVERY_FILTER: &[&str] =
+    &["trim", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample", "aformat"];
 
 fn listing(without: &[&str]) -> Vec<String> {
     EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
@@ -745,6 +746,15 @@ fn expected(name: char) -> Vec<String> {
         let input = v.iter().position(|a| a == "-f").unwrap();
         v.insert(input, "-noautorotate".into());
     }
+    // An Opus track names its Vorbis layout in the filter chain instead of
+    // `-ac` (these old passes are all stereo).
+    while let Some(at) = v.iter().position(|a| a.starts_with("-ac:")) {
+        let i = v[at][4..].to_string();
+        assert_eq!(v[at + 1], "2");
+        let chain = v.iter().position(|a| *a == format!("-filter:{i}")).unwrap() + 1;
+        v[chain].push_str(",aformat=channel_layouts=stereo");
+        v.drain(at..at + 2);
+    }
     if name == 'e' {
         let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
         assert!(v.ends_with(&side.map(String::from)));
@@ -1118,7 +1128,8 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         (trimmed.clone(), Os::Linux, "format"),
         (trimmed.clone(), Os::Linux, "asetpts"),
         (trimmed.clone(), Os::Linux, "atrim"),
-        (trimmed, Os::Linux, "aresample"),
+        (trimmed.clone(), Os::Linux, "aresample"),
+        (trimmed, Os::Linux, "aformat"),
         // The upload VAAPI and Vulkan encoders need from software decode.
         (depth(HevcVaapi, Decode::Software, BitDepth::Source), Os::Linux, "hwupload"),
         (depth(HevcVulkan, Decode::Software, BitDepth::Ten), Os::Linux, "hwupload"),
@@ -1655,9 +1666,10 @@ fn a_probe_bound_is_written_before_the_input() {
     assert_eq!(json, r#"{"format":"mpegts","seek_cs":0}"#);
 }
 
-/// Seven Opus channels are refused; six and eight are written.
+/// Every Opus count gets its Vorbis layout by name, and above two channels
+/// mapping family 1, which places five and seven channels correctly.
 #[test]
-fn seven_opus_channels_are_refused() {
+fn opus_tracks_name_the_vorbis_layout() {
     let opus = |channels| SideTrack::Opus {
         stream: 1,
         stream_id: None,
@@ -1669,9 +1681,13 @@ fn seven_opus_channels_are_refused() {
         title: Title::Keep,
         default: DefaultFlag::Keep,
     };
-    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(7)])).unwrap_err().code, codes::OPUS_CHANNELS);
-    for n in [1, 2, 6, 8] {
+    let layouts = ["mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1", "7.1"];
+    for (n, layout) in (1..=8u8).zip(layouts) {
         let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(n)])).unwrap();
-        assert!(c.argv.windows(2).any(|w| w == ["-ac:0".to_string(), n.to_string()]), "{n}");
+        let chain = c.argv.windows(2).find(|w| w[0] == "-filter:0").map(|w| w[1].clone()).unwrap();
+        assert!(chain.ends_with(&format!(",aresample=sample_rate=48000,aformat=channel_layouts={layout}")), "{n}: {chain}");
+        assert!(!c.argv.iter().any(|a| a.starts_with("-ac")), "{n}");
+        let family = c.argv.windows(2).find(|w| w[0] == "-mapping_family:0").map(|w| w[1].as_str());
+        assert_eq!(family, (n > 2).then_some("1"), "{n}");
     }
 }

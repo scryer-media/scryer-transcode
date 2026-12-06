@@ -175,6 +175,20 @@ fn bits(b: u32) -> String {
 /// `name=key=value:key=value` with each `,` in a value escaped once for the
 /// filter list level. The values the translator writes hold no other
 /// character ffmpeg's filter syntax treats specially.
+/// The Vorbis channel layout libopus takes for a count (ffmpeg's names).
+fn opus_layout(channels: u8) -> &'static str {
+    match channels {
+        1 => "mono",
+        2 => "stereo",
+        3 => "3.0",
+        4 => "quad",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        _ => "7.1",
+    }
+}
+
 fn filter(name: &str, opts: &[(&str, String)]) -> String {
     let mut s = name.to_string();
     for (i, (k, v)) in opts.iter().enumerate() {
@@ -615,9 +629,17 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
                     chain.push(filter("atrim", &[("start_pts", x.to_string())]));
                 }
                 chain.push(filter("aresample", &[("sample_rate", "48000".into())]));
+                // libopus takes only the Vorbis layout for a count; `-ac`
+                // alone gives ffmpeg's default layout, which it refuses for
+                // three and four channels.
+                chain.push(filter("aformat", &[("channel_layouts", opus_layout(*channels).into())]));
                 out.chain(&format!("-filter:{i}"), &chain);
-                out.opt(&format!("-ac:{i}"), channels.to_string());
                 out.opt(&format!("-c:{i}"), "libopus");
+                if *channels > 2 {
+                    // The wrapper's default (-1) misplaces five and seven
+                    // channels; family 1 reorders into Vorbis order itself.
+                    out.opt(&format!("-mapping_family:{i}"), "1");
+                }
                 out.opt(&format!("-b:{i}"), bits(*bits_per_second));
                 if *preroll_packets > 0 {
                     // Counted in packets the encoder puts out, which all
