@@ -413,6 +413,7 @@ impl Worker {
             cache_ram_cap_bytes: self.cfg.cache_units as u64 * UNIT,
             scratch: ScratchConfig { label: self.cfg.scratch_label.clone(), floor_bytes: self.cfg.scratch_floor_bytes },
             status,
+            pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
         };
         c.scrub();
         c

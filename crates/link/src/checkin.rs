@@ -48,6 +48,8 @@ pub const MAX_ENCODERS: usize = 128;
 pub const MAX_DEVICES: usize = 16;
 pub const MAX_PROBES: usize = 128;
 pub const MAX_PROBLEMS: usize = 32;
+/// Most pass field names a check-in lists.
+pub const MAX_PASS_FIELDS: usize = 256;
 /// Clocks further apart than this (after allowing for the handshake's
 /// round trip) are a [`ProblemCode::ClockSkew`].
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
@@ -627,6 +629,12 @@ pub struct CheckIn {
     pub cache_ram_cap_bytes: u64,
     pub scratch: ScratchConfig,
     pub status: Status,
+    /// The pass fields this worker reads, by their names in
+    /// [`scryer_transcode_command::fields`]. A field a worker does not read
+    /// it ignores without a word, so the core gives a pass that sets one
+    /// only to a worker that names it. Absent (an older worker): none.
+    #[serde(default)]
+    pub pass_fields: Vec<String>,
 }
 
 /// `POST /v1/heartbeat`.
@@ -757,6 +765,8 @@ impl CheckIn {
         if let Some(l) = &self.scratch.label {
             name(l, "scratch label")?;
         }
+        count(&self.pass_fields, MAX_PASS_FIELDS, "pass fields")?;
+        self.pass_fields.iter().try_for_each(|f| name(f, "pass field"))?;
         if self.status.checkin_rev != self.rev {
             return Err(bad("status of another check-in revision"));
         }
@@ -847,6 +857,21 @@ pub(crate) mod tests {
         assert!(CheckIn::decode(&c.encode().unwrap()).is_ok());
     }
 
+    /// A check-in names the pass fields its worker reads; one from an older
+    /// worker, without the list, reads none.
+    #[test]
+    fn pass_fields_travel_and_an_older_check_in_reads_none() {
+        let c = sample();
+        let back = CheckIn::decode(&c.encode().unwrap()).unwrap();
+        assert_eq!(back.pass_fields, scryer_transcode_command::fields::ALL);
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("pass_fields");
+        assert!(CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap().pass_fields.is_empty());
+        let mut bad = sample();
+        bad.pass_fields.push("bit depth".into());
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err().kind(), ErrorKind::CheckinInvalid);
+    }
+
     /// The handshake's signed facts decide; a check-in that repeats them
     /// differently is refused.
     #[test]
@@ -925,6 +950,7 @@ pub(crate) mod tests {
             hardware_only: false,
             cache_ram_cap_bytes: 1 << 30,
             scratch: ScratchConfig { label: Some("fast-ssd".into()), floor_bytes: 10 << 30 },
+            pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             status: Status {
                 checkin_rev: 1,
                 uptime_s: 3,

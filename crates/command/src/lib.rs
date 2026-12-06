@@ -20,6 +20,7 @@
 
 pub mod codes;
 pub mod dialect;
+pub mod fields;
 pub mod release;
 pub mod spec;
 pub mod translate;
