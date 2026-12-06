@@ -64,7 +64,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attachments::Scanned;
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
-use crate::client::{Link, Links, METRICS_EVERY};
+use crate::client::{Block, Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
 use crate::fsx::{check_owned_dir, check_private_dir, private_dir, work_dir, write_private};
 use crate::guard::{self, PassContext};
@@ -927,7 +927,7 @@ impl Worker {
                 h.cache.set_hold_byte(keep_from);
                 self.passes.send_modify(|n| *n += 1);
                 let me = self.clone();
-                tokio::spawn(async move { me.pass(h, run, spec, mapped).await });
+                tokio::spawn(async move { me.pass(h, run, *spec, mapped).await });
             }
             Push::Cancel { job } => {
                 self.drop_job(&job).await;
@@ -1969,7 +1969,7 @@ async fn upload_side(
         let block = pending.split_to(n).freeze();
         digest.update(&block);
         let c = crc64(&block);
-        links.put_block(job, Target::Side { run }, sent, block, c, stop, limit).await.with_context(|| format!("side block at {sent}"))?;
+        links.put_block(job, Target::Side { run }, Block { offset: sent, data: block, crc: c }, stop, limit).await.with_context(|| format!("side block at {sent}"))?;
         sent += n as u64;
         oldest = if pending.is_empty() { None } else { Some(Instant::now()) };
     }

@@ -286,7 +286,7 @@ mod tests {
         for i in 0..20u8 {
             // A TrueHD-shaped unit with a major sync on every fourth.
             let mut f = vec![0, 0, 0, 0, 0, 0, 0, 0, i];
-            if i % 4 == 0 {
+            if i.is_multiple_of(4) {
                 f[4..8].copy_from_slice(&[0xF8, 0x72, 0x6F, 0xBA]);
             }
             frames.push(f);

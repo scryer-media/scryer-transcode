@@ -74,7 +74,7 @@ async fn run_job(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (B
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job { job: job.into(), handle: format!("src-{job}"), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: job.into(), run: 0, spec, keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None }, &[]).await.unwrap();
     let mut side = None;
     let report = core
         .wait_for(LIMIT, |e| match e {

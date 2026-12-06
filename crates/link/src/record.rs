@@ -421,13 +421,11 @@ mod tests {
 
         let cipher = Aes256Gcm::new_from_slice(&a).unwrap();
         let mut expected = Vec::new();
-        let mut ctr = 0u64;
-        for chunk in msgs.iter().flat_map(|m| m.chunks(MAX_RECORD)) {
+        for (ctr, chunk) in (0u64..).zip(msgs.iter().flat_map(|m| m.chunks(MAX_RECORD))) {
             let len = (chunk.len() + TAG) as u32;
             let ct = cipher.encrypt(&nonce(ctr).into(), Payload { msg: chunk, aad: &aad(len, ctr, Direction::WorkerToCore) }).unwrap();
             expected.extend_from_slice(&len.to_be_bytes());
             expected.extend_from_slice(&ct);
-            ctr += 1;
         }
         let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
         let wire = write_records(a, b, &refs).await.concat();

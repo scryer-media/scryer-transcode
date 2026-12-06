@@ -19,6 +19,8 @@ use scryer_transcode_link::metrics::{Bucket, MetricKind, MetricsSnapshot, Sample
 pub const SECONDS_BUCKETS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
 
 type Labels = Vec<(&'static str, String)>;
+/// A series: its name and sorted labels.
+type Key = (&'static str, Labels);
 
 #[derive(Clone)]
 pub struct Counter(Arc<AtomicU64>);
@@ -87,7 +89,7 @@ pub struct Registry {
     boot_id: String,
     seq: AtomicU64,
     started: Instant,
-    series: Mutex<BTreeMap<(&'static str, Labels), Series>>,
+    series: Mutex<BTreeMap<Key, Series>>,
 }
 
 impl Default for Registry {
@@ -123,7 +125,7 @@ impl Registry {
         help: &'static str,
         l: &[(&'static str, &str)],
         make: impl FnOnce() -> Value,
-    ) -> (std::sync::MutexGuard<'_, BTreeMap<(&'static str, Labels), Series>>, (&'static str, Labels)) {
+    ) -> (std::sync::MutexGuard<'_, BTreeMap<Key, Series>>, Key) {
         let key = (name, labels(l));
         let mut s = self.series.lock().unwrap_or_else(|e| e.into_inner());
         s.entry(key.clone()).or_insert_with(|| Series { help, value: make() });

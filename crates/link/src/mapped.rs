@@ -241,7 +241,7 @@ mod tests {
         digest[0] = 1;
         digest[31] = 255;
         let mapped = MappedSource { path: "/mnt/media/a b/-x:y.mkv".into(), size_bytes: 9, sample_bytes: 9, sample_blake3: digest };
-        let p = Push::Pass { job: "j".into(), run: 1, spec: spec.clone(), keep_from: None, mapped: Some(mapped.clone()) };
+        let p = Push::Pass { job: "j".into(), run: 1, spec: Box::new(spec.clone()), keep_from: None, mapped: Some(mapped.clone()) };
         let json = serde_json::to_string(&p).unwrap();
         let bytes = format!("[1{}{}]", ",0".repeat(30), ",255");
         assert!(json.contains(&format!(r#""mapped":{{"path":"/mnt/media/a b/-x:y.mkv","size_bytes":9,"sample_bytes":9,"sample_blake3":{bytes}}}"#)), "{json}");
@@ -249,7 +249,7 @@ mod tests {
         // A digest of another length is refused, not padded.
         let short = json.replacen(&bytes, "[1,2,3]", 1);
         assert!(serde_json::from_str::<Push>(&short).is_err());
-        let old = Push::Pass { job: "j".into(), run: 1, spec, keep_from: None, mapped: None };
+        let old = Push::Pass { job: "j".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None };
         let json = serde_json::to_string(&old).unwrap();
         assert!(!json.contains("mapped"), "{json}");
         assert_eq!(serde_json::from_str::<Push>(&json).unwrap(), old);

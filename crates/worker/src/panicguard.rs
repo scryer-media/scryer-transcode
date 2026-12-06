@@ -65,7 +65,11 @@ pub fn install_hook() {
             if GUARDED.try_with(|_| ()).is_ok()
                 && let Some(id) = tokio::task::try_id()
             {
-                let message = cut(info.payload_as_str().unwrap_or("a panic with no message"), MAX_PANIC_TEXT).to_string();
+                // What `PanicHookInfo::payload_as_str` (Rust 1.91) reads;
+                // the worker builds on 1.89.
+                let p = info.payload();
+                let text = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str));
+                let message = cut(text.unwrap_or("a panic with no message"), MAX_PANIC_TEXT).to_string();
                 let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
                 let mut r = recorded().lock().unwrap_or_else(|e| e.into_inner());
                 if r.len() < MAX_RECORDED {

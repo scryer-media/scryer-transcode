@@ -49,7 +49,8 @@ pub enum Push {
     Pass {
         job: String,
         run: u32,
-        spec: PassSpec,
+        /// Boxed only to keep `Push` small; encoded as the spec itself.
+        spec: Box<PassSpec>,
         #[serde(default)]
         keep_from: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,7 +586,7 @@ mod tests {
             tracks: vec![SideTrack::Copy { stream: 0, drop_before: Some(-3) }],
             attachments: false,
         };
-        let p = Push::Pass { job: "j1".into(), run: 2, spec, keep_from: Some(9), mapped: None };
+        let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {

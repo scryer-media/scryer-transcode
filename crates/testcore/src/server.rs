@@ -541,7 +541,7 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             let Some(src) = src.filter(|b| b.len() as u64 == source.size()) else { return status(&mut respond, 404, Some("TESTCORE_NO_SOURCE")) };
             // The lease bounded the range by the source's size.
             let data = src.slice(offset as usize..(offset + length) as usize);
-            if offset % UNIT == 0 {
+            if offset.is_multiple_of(UNIT) {
                 let mut served = s.served.lock().unwrap();
                 let m = served.entry(source.handle().to_string()).or_default();
                 for (i, chunk) in data.chunks(UNIT as usize).enumerate() {

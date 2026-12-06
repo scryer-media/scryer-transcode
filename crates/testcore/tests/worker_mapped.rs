@@ -105,7 +105,7 @@ async fn take_job(core: &TestCore, job: &str, data: &Bytes) {
 
 /// Push a pass and collect its uploads and report.
 async fn run_pass(core: &TestCore, job: &str, run: u32, seek_cs: u32, mapped: Option<MappedSource>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
-    core.push(&Push::Pass { job: job.into(), run, spec: spec(seek_cs), keep_from: None, mapped }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: job.into(), run, spec: Box::new(spec(seek_cs)), keep_from: None, mapped }, &[]).await.unwrap();
     let mut files = vec![];
     let report = core
         .wait_for(LIMIT, |e| match e {
@@ -346,7 +346,7 @@ async fn a_mapped_file_lost_mid_pass_sends_the_job_over_the_link() {
         take_job(&core, &job, &data).await;
         // ffmpeg waits on its output while the core holds the first block.
         core.hold_blocks(true);
-        core.push(&Push::Pass { job: job.clone(), run: 0, spec: spec(0), keep_from: None, mapped: Some(m.clone()) }, &[]).await.unwrap();
+        core.push(&Push::Pass { job: job.clone(), run: 0, spec: Box::new(spec(0)), keep_from: None, mapped: Some(m.clone()) }, &[]).await.unwrap();
         core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { .. }).then_some(())).await.expect("a held block");
         match lose {
             "removed" => std::fs::remove_file(&copy).unwrap(),
@@ -492,7 +492,7 @@ async fn clean_ups_never_touch_the_mapped_file() {
     // A pass cancelled while ffmpeg runs: the job is dropped.
     take_job(&core, "job-2", &data).await;
     core.hold_blocks(true);
-    core.push(&Push::Pass { job: "job-2".into(), run: 0, spec: spec(0), keep_from: None, mapped: Some(m.clone()) }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-2".into(), run: 0, spec: Box::new(spec(0)), keep_from: None, mapped: Some(m.clone()) }, &[]).await.unwrap();
     core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { .. }).then_some(())).await.expect("a held block");
     core.push(&Push::Cancel { job: "job-2".into() }, &[]).await.unwrap();
     core.hold_blocks(false);

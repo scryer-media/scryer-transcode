@@ -29,6 +29,14 @@ pub const UPLOADS_IN_FLIGHT: usize = 4;
 /// Largest answer to a request that carries no data back.
 const SMALL_ANSWER: usize = 4096;
 
+/// One upload block: where it starts in its target, its bytes and their
+/// CRC64-NVMe.
+pub struct Block {
+    pub offset: u64,
+    pub data: Bytes,
+    pub crc: u64,
+}
+
 /// The request bound a [`Link`] made with [`Link::new`] uses: the default
 /// of the worker's `request` timeout.
 pub const DEFAULT_REQUEST: Duration = Duration::from_secs(60);
@@ -324,16 +332,8 @@ impl Links {
     /// One upload block, sent again until the core holds it: answered 204,
     /// or refused as below the bytes it already holds in order (the answer
     /// to an earlier send was lost with its connection).
-    pub async fn put_block(
-        &self,
-        job: &str,
-        target: Target,
-        offset: u64,
-        data: Bytes,
-        crc: u64,
-        stop: &CancellationToken,
-        limit: Duration,
-    ) -> anyhow::Result<()> {
+    pub async fn put_block(&self, job: &str, target: Target, block: Block, stop: &CancellationToken, limit: Duration) -> anyhow::Result<()> {
+        let Block { offset, data, crc } = block;
         let end = offset + data.len() as u64;
         let route = Route::UploadBlock { job: job.into(), target, offset };
         let mut patience = Patience::new(limit);
@@ -429,7 +429,7 @@ impl Links {
                 let (me, job, stop) = (self.clone(), job.to_string(), stop.clone());
                 puts.spawn(async move {
                     let data = Bytes::from(buf);
-                    me.put_block(&job, target, at, data.clone(), c, &stop, limit).await?;
+                    me.put_block(&job, target, Block { offset: at, data: data.clone(), crc: c }, &stop, limit).await?;
                     // The buffer comes back when the connection let go of it.
                     anyhow::Ok(data.try_into_mut().ok().map(Vec::from))
                 });
@@ -747,7 +747,7 @@ mod tests {
             assert_eq!(got.blocks.iter().map(|b| b.0).collect::<Vec<_>>(), expected, "size {size}");
             for (offset, crc, body) in &got.blocks {
                 let end = (offset + block).min(size) as usize;
-                assert!(body.len() <= MAX_UPLOAD_BLOCK as usize);
+                assert!(body.len() <= MAX_UPLOAD_BLOCK);
                 assert_eq!(body.as_slice(), &data[*offset as usize..end], "size {size} block {offset}");
                 assert_eq!(*crc, crc64(body), "size {size} block {offset}");
             }

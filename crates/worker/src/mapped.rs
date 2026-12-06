@@ -82,7 +82,7 @@ pub fn usable_path(p: &str) -> bool {
         && !p.contains('\0')
         && Path::new(p).is_absolute()
         // Split by hand: `components` drops an inner `.` silently.
-        && !p.split(|c| std::path::is_separator(c)).any(|part| part == "." || part == "..")
+        && !p.split(std::path::is_separator).any(|part| part == "." || part == "..")
 }
 
 /// Whether `p` lies inside one of `roots` (each the scratch folder in one

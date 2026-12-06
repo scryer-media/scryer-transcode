@@ -1491,7 +1491,7 @@ mod tests {
         let (d, cache) = scripted_cache("cache-fail", src.clone());
         let (a, b) = tokio::join!(cache.get(0), cache.get(0));
         for r in [a, b] {
-            let e = r.err().expect("failed");
+            let e = r.expect_err("failed");
             assert!(format!("{e:#}").contains("could not read"), "{e:#}");
         }
         {

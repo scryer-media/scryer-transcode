@@ -39,10 +39,13 @@ struct CoreFile {
     enrol_mac: String,
 }
 
+/// A pinned core key and the address it was reached at.
+pub type PinnedCore = (Vec<u8>, String);
+
 pub struct Saved {
     pub id: Identity,
     /// The pinned core key and its address; `None` until a Welcome arrived.
-    pub core: Option<(Vec<u8>, String)>,
+    pub core: Option<PinnedCore>,
     /// The keyed hash of the enrolment string `core` was enrolled with;
     /// `None` when there is no enrolment or none was recorded.
     pub enrol_mac: Option<String>,
@@ -96,7 +99,7 @@ pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
 
 /// The enrolment as builds before `core.json` wrote it: three files, with
 /// `core.pub` marking the enrolment done.
-fn load_older_layout(dir: &Path) -> anyhow::Result<(Option<(Vec<u8>, String)>, Option<String>)> {
+fn load_older_layout(dir: &Path) -> anyhow::Result<(Option<PinnedCore>, Option<String>)> {
     let core = match read_optional(&dir.join("core.pub"))? {
         None => None,
         Some(p) => {

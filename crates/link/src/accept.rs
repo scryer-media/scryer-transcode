@@ -1069,7 +1069,7 @@ mod tests {
         let late = l.admit(&up, 0, 5).unwrap();
         l.end(W, "job-1");
         drop(late);
-        assert!(l.lock().workers.get(W).is_none());
+        assert!(!l.lock().workers.contains_key(W));
     }
 
     #[test]
