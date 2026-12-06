@@ -24,6 +24,8 @@ pub const OPUS_CHANNELS: std::ops::RangeInclusive<u8> = 1..=8;
 pub const OPUS_BIT_RATE: std::ops::RangeInclusive<u32> = 6_000..=510_000;
 /// SVT-AV1's film grain levels.
 pub const MAX_FILM_GRAIN: u8 = 50;
+/// Longest track title a pass may set, in bytes.
+pub const MAX_TITLE: usize = 256;
 
 /// Hardware families the core knows how to compose a pipeline for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,6 +77,14 @@ pub enum SourceFormat {
 }
 
 impl SourceFormat {
+    /// Whether a stream of this container can be named by its id
+    /// (`-map 0:i:<id>`): ffmpeg's demuxer sets the id from the container
+    /// (the MP4/MOV track ID, the MPEG-TS PID), and it is the id mediaprobe
+    /// reports. Matroska's demuxer sets none.
+    pub fn addressable_by_id(self) -> bool {
+        matches!(self, Self::Mov | Self::Mpegts)
+    }
+
     pub const ALL: [SourceFormat; 9] = [Self::Matroska, Self::Mov, Self::Mpegts, Self::Avi, Self::Flv, Self::Asf, Self::Ogg, Self::Mxf, Self::Mpeg];
 
     /// ffmpeg's demuxer name; None for `Unknown`.
@@ -200,6 +210,10 @@ pub struct VideoEncode {
     /// picture (cover art).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<u32>,
+    /// The source stream encoded, by its container id (see
+    /// [`SourceFormat::addressable_by_id`]). Wins over `stream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<u32>,
     #[serde(default)]
     pub decode: Decode,
     #[serde(default)]
@@ -452,15 +466,30 @@ pub struct ContentLight {
 pub enum SideTrack {
     /// A source stream copied as is.
     Copy {
+        /// The source stream, by its index among all the source's streams.
         stream: u32,
+        /// The source stream by its container id; wins over `stream`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u32>,
         /// Packets before this tick of the stream's time base are left
         /// out: a restart's earlier runs already delivered them.
         #[serde(default)]
         drop_before: Option<i64>,
+        /// The stream is a subtitle: its codec, and whether it is copied
+        /// or converted to SRT.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<Subtitle>,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
     },
     /// A source audio stream encoded to Opus at 48 kHz.
     Opus {
         stream: u32,
+        /// The source stream by its container id; wins over `stream`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u32>,
         channels: u8,
         bits_per_second: u32,
         /// Where a decoder can start after a seek; with it the first frame
@@ -474,7 +503,122 @@ pub enum SideTrack {
         /// restart).
         #[serde(default)]
         preroll_packets: u32,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
     },
+    #[serde(other)]
+    Unknown,
+}
+
+/// A side track's title in the output.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Title {
+    /// The source stream's title, if it has one.
+    #[default]
+    Keep,
+    /// No title.
+    Clear,
+    /// This title: 1 to [`MAX_TITLE`] bytes, no control characters.
+    Set { text: String },
+    #[serde(other)]
+    Unknown,
+}
+
+impl Title {
+    pub fn is_keep(&self) -> bool {
+        *self == Title::Keep
+    }
+}
+
+/// A side track's default flag in the output. Only the default flag
+/// changes; forced, hearing-impaired and the other flags stay the source's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultFlag {
+    /// The source stream's flag.
+    #[default]
+    Keep,
+    Off,
+    On,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DefaultFlag {
+    pub fn is_keep(&self) -> bool {
+        *self == DefaultFlag::Keep
+    }
+}
+
+/// A subtitle side track: what the source stream holds and what the pass
+/// does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtitle {
+    pub codec: SubtitleCodec,
+    pub action: SubtitleAction,
+}
+
+/// Subtitle codecs, by mediaprobe's names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleCodec {
+    Subrip,
+    Ass,
+    Webvtt,
+    MovText,
+    Ttml,
+    Text,
+    DvdSubtitle,
+    HdmvPgsSubtitle,
+    HdmvTextSubtitle,
+    DvbSubtitle,
+    DvbTeletext,
+    Eia608,
+    AribCaption,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SubtitleCodec {
+    /// Whether ffmpeg's Matroska muxer takes the codec as it is
+    /// (`ff_mkv_codec_tags` and `mkv_write_track` in libavformat): every
+    /// other codec is refused when the header is written.
+    pub fn matroska_holds(self) -> bool {
+        use SubtitleCodec::*;
+        matches!(self, Subrip | Ass | Webvtt | Text | DvdSubtitle | HdmvPgsSubtitle | HdmvTextSubtitle | DvbSubtitle | AribCaption)
+    }
+
+    /// The ffmpeg decoder that reads the codec as text, for a conversion
+    /// to SRT; None where ffmpeg has none (TTML), or the codec is a
+    /// picture (DVD, PGS, DVB) or not one a conversion is written for.
+    pub fn text_decoder(self) -> Option<&'static str> {
+        use SubtitleCodec::*;
+        Some(match self {
+            Subrip => "subrip",
+            Ass => "ass",
+            Webvtt => "webvtt",
+            MovText => "mov_text",
+            Text => "text",
+            Eia608 => "cc_dec",
+            DvbTeletext => "libzvbi_teletext",
+            Ttml | DvdSubtitle | HdmvPgsSubtitle | HdmvTextSubtitle | DvbSubtitle | AribCaption | Unknown => return None,
+        })
+    }
+}
+
+/// The ffmpeg encoder a conversion to SRT uses.
+pub const SRT_ENCODER: &str = "subrip";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleAction {
+    /// Copied as it is: the codec must be one Matroska holds.
+    Copy,
+    /// Decoded and written as SRT.
+    Srt,
     #[serde(other)]
     Unknown,
 }
@@ -518,6 +662,13 @@ impl PassSpec {
         }
         if self.attachments && self.tracks.is_empty() {
             return no(codes::BOUNDS, "attachments travel in the side stream, and the pass has no side tracks");
+        }
+        let by_id = self.source.format.addressable_by_id();
+        let ids = self.video.iter().filter_map(|v| v.stream_id).chain(self.tracks.iter().filter_map(SideTrack::stream_id));
+        if !by_id && let Some(id) = ids.into_iter().next() {
+            return Err(
+                Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", self.source.format)).with_stream(id)
+            );
         }
         if let Some(v) = &self.video {
             v.validate()?;
@@ -632,11 +783,58 @@ impl VideoEncode {
     }
 }
 
+fn check_title(t: &Title, stream: u32) -> Result<(), Refusal> {
+    let bad = match t {
+        Title::Keep | Title::Clear => return Ok(()),
+        Title::Set { text } => text.is_empty() || text.len() > MAX_TITLE || text.chars().any(char::is_control),
+        Title::Unknown => true,
+    };
+    if bad {
+        return Err(Refusal::new(codes::TITLE, format!("a track title must be 1 to {MAX_TITLE} bytes with no control characters")).with_stream(stream));
+    }
+    Ok(())
+}
+
 impl SideTrack {
-    fn validate(&self) -> Result<(), Refusal> {
+    /// A plain copy of stream `stream`: no id, drop, subtitle handling,
+    /// title or flag change.
+    pub fn copy(stream: u32) -> Self {
+        SideTrack::Copy { stream, stream_id: None, drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep }
+    }
+
+    /// The source stream as the pass names it: its id when it has one,
+    /// else its index. None for `Unknown`.
+    pub fn source_stream(&self) -> Option<u32> {
         match self {
-            SideTrack::Copy { .. } => {}
-            SideTrack::Opus { channels, bits_per_second, resume, .. } => {
+            SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. } => Some(stream_id.unwrap_or(*stream)),
+            SideTrack::Unknown => None,
+        }
+    }
+
+    pub fn stream_id(&self) -> Option<u32> {
+        match self {
+            SideTrack::Copy { stream_id, .. } | SideTrack::Opus { stream_id, .. } => *stream_id,
+            SideTrack::Unknown => None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), Refusal> {
+        let named = self.source_stream().unwrap_or_default();
+        match self {
+            SideTrack::Copy { subtitle, title, default, .. } => {
+                check_title(title, named)?;
+                if *default == DefaultFlag::Unknown {
+                    return no(codes::SPEC, "a default flag this worker does not know");
+                }
+                if let Some(s) = subtitle {
+                    s.validate(named)?;
+                }
+            }
+            SideTrack::Opus { channels, bits_per_second, resume, title, default, .. } => {
+                check_title(title, named)?;
+                if *default == DefaultFlag::Unknown {
+                    return no(codes::SPEC, "a default flag this worker does not know");
+                }
                 if !OPUS_CHANNELS.contains(channels) || !OPUS_BIT_RATE.contains(bits_per_second) {
                     return params("channels or a bit rate libopus does not take");
                 }
@@ -648,5 +846,24 @@ impl SideTrack {
             SideTrack::Unknown => return no(codes::SPEC, "a side track kind this worker does not know"),
         }
         Ok(())
+    }
+}
+
+impl Subtitle {
+    /// What needs no listing: a copy Matroska holds, or a conversion from a
+    /// codec ffmpeg can read as text. Whether this ffmpeg lists the decoder
+    /// and the SRT encoder is the translator's to check.
+    fn validate(&self, stream: u32) -> Result<(), Refusal> {
+        let refuse = |why: String| Err(Refusal::new(codes::SUBTITLE, why).with_stream(stream));
+        if self.codec == SubtitleCodec::Unknown {
+            return refuse("a subtitle codec this worker does not know".into());
+        }
+        match self.action {
+            SubtitleAction::Copy if !self.codec.matroska_holds() => refuse(format!("Matroska cannot hold {:?} subtitles as they are", self.codec)),
+            SubtitleAction::Copy => Ok(()),
+            SubtitleAction::Srt if self.codec.text_decoder().is_none() => refuse(format!("{:?} subtitles cannot be read as text", self.codec)),
+            SubtitleAction::Srt => Ok(()),
+            SubtitleAction::Unknown => refuse("a subtitle action this worker does not know".into()),
+        }
     }
 }

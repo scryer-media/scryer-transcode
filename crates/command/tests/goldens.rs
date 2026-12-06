@@ -29,7 +29,11 @@ fn run(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<Command, Refus
 
 fn run_with(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: Filters) -> Result<Command, Refusal> {
     let d = devices();
-    translate(spec, &Dialect::for_build(Some(release), os).unwrap(), &PassContext { input: Input::Link(URL), devices: &d, filters })
+    translate(
+        spec,
+        &Dialect::for_build(Some(release), os).unwrap(),
+        &PassContext { input: Input::Link(URL), devices: &d, filters, decoders: Default::default(), encoders: Default::default() },
+    )
 }
 
 fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
@@ -40,6 +44,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
     VideoEncode {
         encoder,
         stream: None,
+        stream_id: None,
         decode: Decode::Software,
         rate: None,
         preset: None,
@@ -61,7 +66,7 @@ fn hw(device: Option<&str>) -> Decode {
 }
 
 fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
-    SideTrack::Copy { stream, drop_before }
+    SideTrack::Copy { stream, stream_id: None, drop_before, subtitle: None, title: Default::default(), default: Default::default() }
 }
 
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
@@ -99,7 +104,17 @@ fn case(name: char) -> PassSpec {
             }),
             vec![
                 copy(1, Some(3968)),
-                SideTrack::Opus { stream: 1, channels: 2, bits_per_second: 160_000, resume: Some(GRID), trim_samples: Some(67200), preroll_packets: 50 },
+                SideTrack::Opus {
+                    stream: 1,
+                    channels: 2,
+                    bits_per_second: 160_000,
+                    resume: Some(GRID),
+                    trim_samples: Some(67200),
+                    preroll_packets: 50,
+                    stream_id: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
                 copy(3, Some(4000)),
             ],
         ),
@@ -109,7 +124,17 @@ fn case(name: char) -> PassSpec {
             None,
             vec![
                 copy(0, None),
-                SideTrack::Opus { stream: 1, channels: 2, bits_per_second: 160_000, resume: None, trim_samples: None, preroll_packets: 0 },
+                SideTrack::Opus {
+                    stream: 1,
+                    channels: 2,
+                    bits_per_second: 160_000,
+                    resume: None,
+                    trim_samples: None,
+                    preroll_packets: 0,
+                    stream_id: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
                 copy(2, None),
             ],
         ),
@@ -175,7 +200,17 @@ fn case(name: char) -> PassSpec {
             None,
             vec![
                 copy(0, Some(600)),
-                SideTrack::Opus { stream: 1, channels: 2, bits_per_second: 160_000, resume: Some(GRID), trim_samples: Some(0), preroll_packets: 30 },
+                SideTrack::Opus {
+                    stream: 1,
+                    channels: 2,
+                    bits_per_second: 160_000,
+                    resume: Some(GRID),
+                    trim_samples: Some(0),
+                    preroll_packets: 30,
+                    stream_id: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
             ],
         ),
         _ => unreachable!(),
@@ -759,8 +794,19 @@ fn a_file_input_changes_only_the_input() {
         let spec = case(name);
         for path in ["/mnt/media/a.mkv", "-x.mkv", "/m/with space/'q\"/x:y.mkv", "/m/file:x", "C:\\Media\\x.mkv", "\\\\nas\\share\\x.mkv", "/m/ü/日本.mkv"] {
             let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
-            let Ok(link) = translate(&spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown }) else { continue };
-            let file = translate(&spec, &dialect, &PassContext { input: Input::File(path), devices: &d, filters: Filters::Unknown }).unwrap();
+            let Ok(link) = translate(
+                &spec,
+                &dialect,
+                &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders: Default::default(), encoders: Default::default() },
+            ) else {
+                continue;
+            };
+            let file = translate(
+                &spec,
+                &dialect,
+                &PassContext { input: Input::File(path), devices: &d, filters: Filters::Unknown, decoders: Default::default(), encoders: Default::default() },
+            )
+            .unwrap();
             let i = link.argv.iter().position(|a| a == URL).unwrap();
             let mut want = link.argv.clone();
             want[i - 2..=i].clone_from_slice(&["file".to_string(), "-i".to_string(), format!("file:{path}")]);
@@ -1048,7 +1094,17 @@ fn a_device_converter_is_used_only_when_the_build_lists_it() {
 #[test]
 fn a_filter_the_build_does_not_list_is_refused_by_name() {
     use VideoEncoder::*;
-    let opus = SideTrack::Opus { stream: 2, channels: 2, bits_per_second: 128_000, resume: None, trim_samples: Some(10), preroll_packets: 0 };
+    let opus = SideTrack::Opus {
+        stream: 2,
+        channels: 2,
+        bits_per_second: 128_000,
+        resume: None,
+        trim_samples: Some(10),
+        preroll_packets: 0,
+        stream_id: None,
+        title: Default::default(),
+        default: Default::default(),
+    };
     let mut trimmed = depth(X265, Decode::Software, BitDepth::Ten);
     trimmed.video.as_mut().unwrap().trim_us = Some(1_000_000);
     trimmed.tracks.push(opus);
@@ -1195,7 +1251,17 @@ fn eight_bits_is_refused_where_it_could_be_wrong() {
 /// refused.
 #[test]
 fn attachments_follow_the_side_tracks() {
-    let opus = SideTrack::Opus { stream: 2, channels: 2, bits_per_second: 128_000, resume: None, trim_samples: None, preroll_packets: 0 };
+    let opus = SideTrack::Opus {
+        stream: 2,
+        channels: 2,
+        bits_per_second: 128_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        stream_id: None,
+        title: Default::default(),
+        default: Default::default(),
+    };
     let mut s = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None), opus]);
     let plain = linux(&s).unwrap();
     assert!(!plain.attachments);
@@ -1260,7 +1326,22 @@ fn passes_that_cannot_be_written_are_refused_with_a_code() {
         pass(SourceFormat::Matroska, 0, Some(v), vec![])
     };
     let opus = |channels, bits_per_second, resume| {
-        pass(SourceFormat::Matroska, 0, None, vec![SideTrack::Opus { stream: 1, channels, bits_per_second, resume, trim_samples: None, preroll_packets: 0 }])
+        pass(
+            SourceFormat::Matroska,
+            0,
+            None,
+            vec![SideTrack::Opus {
+                stream: 1,
+                channels,
+                bits_per_second,
+                resume,
+                trim_samples: None,
+                preroll_packets: 0,
+                stream_id: None,
+                title: Default::default(),
+                default: Default::default(),
+            }],
+        )
     };
     let cases: Vec<(PassSpec, &str)> = vec![
         (pass(SourceFormat::Unknown, 0, None, vec![copy(0, None)]), codes::FORMAT),
@@ -1374,4 +1455,155 @@ fn the_video_map_skips_attached_pictures() {
     let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mov"},"video":{"encoder":"x265"}}"#).unwrap();
     assert_eq!(older.video.unwrap().stream, None);
     assert!(serde_json::to_string(&named).unwrap().contains("\"stream\":3"));
+}
+
+/// A copy of `stream` with its gap fields set by `f`.
+fn copy_with(stream: u32, f: impl FnOnce(&mut Option<u32>, &mut Option<Subtitle>, &mut Title, &mut DefaultFlag)) -> SideTrack {
+    let mut t = SideTrack::copy(stream);
+    if let SideTrack::Copy { stream_id, subtitle, title, default, .. } = &mut t {
+        f(stream_id, subtitle, title, default);
+    }
+    t
+}
+
+fn sub(stream: u32, codec: SubtitleCodec, action: SubtitleAction) -> SideTrack {
+    copy_with(stream, |_, s, _, _| *s = Some(Subtitle { codec, action }))
+}
+
+fn with_codecs(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<Command, Refusal> {
+    let d = devices();
+    let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
+    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders })
+}
+
+/// A stream named by its id maps as `0:i:<id>` in MP4/MOV and MPEG-TS, for
+/// the video and the side tracks, and wins over the index; every other
+/// source refuses it with the id named.
+#[test]
+fn streams_named_by_id_map_by_id_where_the_demuxer_sets_one() {
+    for format in [SourceFormat::Mov, SourceFormat::Mpegts] {
+        let spec = pass(
+            format,
+            0,
+            Some(VideoEncode { stream: Some(0), stream_id: Some(1), ..video(VideoEncoder::X265) }),
+            vec![copy_with(9, |id, _, _, _| *id = Some(258)), copy(2, None)],
+        );
+        let c = linux(&spec).unwrap();
+        let maps: Vec<&str> = c.argv.windows(2).filter(|w| w[0] == "-map").map(|w| w[1].as_str()).collect();
+        assert_eq!(maps, ["0:i:1", "0:i:258", "0:2"], "{format:?}");
+    }
+    for format in SourceFormat::ALL.into_iter().filter(|f| !f.addressable_by_id()) {
+        let spec = pass(format, 0, None, vec![copy(1, None), copy_with(1, |id, _, _, _| *id = Some(3))]);
+        let r = linux(&spec).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::STREAM_ID, Some(3)), "{format:?}");
+        let spec = pass(format, 0, Some(VideoEncode { stream_id: Some(5), ..video(VideoEncoder::X265) }), vec![]);
+        assert_eq!(linux(&spec).unwrap_err().stream, Some(5), "{format:?}");
+    }
+}
+
+/// A subtitle copy is refused unless Matroska holds the codec; a
+/// conversion to SRT writes `-c:<i> subrip`, and is refused unless the
+/// codec reads as text and this ffmpeg lists its decoder and the subrip
+/// encoder.
+#[test]
+fn subtitles_are_copied_when_matroska_holds_them_and_converted_when_the_build_lists_the_codecs() {
+    use SubtitleAction::{Copy, Srt};
+    use SubtitleCodec::*;
+    for codec in [Subrip, Ass, Webvtt, Text, DvdSubtitle, HdmvPgsSubtitle, HdmvTextSubtitle, DvbSubtitle, AribCaption] {
+        let c = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None), sub(2, codec, Copy)])).unwrap();
+        assert!(c.argv.windows(2).any(|w| w == ["-c:1", "copy"]), "{codec:?}");
+    }
+    for codec in [MovText, Ttml, DvbTeletext, Eia608, Unknown] {
+        let r = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None), sub(2, codec, Copy)])).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::SUBTITLE, Some(2)), "{codec:?}");
+    }
+    for codec in [Ttml, DvdSubtitle, HdmvPgsSubtitle, HdmvTextSubtitle, DvbSubtitle, AribCaption, Unknown] {
+        let r = linux(&pass(SourceFormat::Mov, 0, None, vec![sub(2, codec, Srt)])).unwrap_err();
+        assert_eq!(r.code, codes::SUBTITLE, "{codec:?}");
+    }
+    let r = linux(&pass(SourceFormat::Mov, 0, None, vec![sub(2, Subrip, SubtitleAction::Unknown)])).unwrap_err();
+    assert_eq!(r.code, codes::SUBTITLE);
+
+    let decoders = ["mov_text", "cc_dec", "aac"].map(String::from);
+    let encoders = ["subrip", "srt", "libopus"].map(String::from);
+    for (codec, decoder) in [(MovText, "mov_text"), (Eia608, "cc_dec")] {
+        let spec = pass(SourceFormat::Mov, 0, None, vec![copy(1, None), sub(2, codec, Srt)]);
+        let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+        let tail = ["-map", "0:1", "-map", "0:2", "-c:0", "copy", "-c:1", "subrip"].map(String::from);
+        assert!(c.argv.windows(tail.len()).any(|w| w == tail), "{codec:?}: {:?}", c.argv);
+        // A build without the decoder or the encoder, or whose listing was
+        // not read, refuses it.
+        let without: Vec<String> = decoders.iter().filter(|d| *d != decoder).cloned().collect();
+        let only_srt = ["srt".to_string()];
+        for (d, e) in [
+            (Codecs::Listed(&without), Codecs::Listed(&encoders[..])),
+            (Codecs::Listed(&decoders[..]), Codecs::Listed(&only_srt[..])),
+            (Codecs::Unknown, Codecs::Listed(&encoders[..])),
+            (Codecs::Listed(&decoders[..]), Codecs::Unknown),
+        ] {
+            let r = with_codecs(&spec, d, e).unwrap_err();
+            assert_eq!((r.code, r.stream), (codes::SUBTITLE, Some(2)), "{codec:?} {d:?} {e:?}");
+        }
+    }
+    // ffmpeg has no TTML decoder, and teletext needs libzvbi: no listing helps TTML.
+    let spec = pass(SourceFormat::Mov, 0, None, vec![sub(2, Ttml, Srt)]);
+    let ttml = ["ttml".to_string()];
+    assert_eq!(with_codecs(&spec, Codecs::Listed(&ttml), Codecs::Listed(&encoders)).unwrap_err().code, codes::SUBTITLE);
+}
+
+/// A title is cleared or set, and the default flag turned off or on with
+/// the relative disposition syntax, so forced and the other flags stay.
+#[test]
+fn titles_and_the_default_flag_are_written_per_side_track() {
+    let opus = SideTrack::Opus {
+        stream: 1,
+        stream_id: None,
+        channels: 2,
+        bits_per_second: 128_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        title: Title::Clear,
+        default: DefaultFlag::Off,
+    };
+    let named = copy_with(1, |_, _, t, d| {
+        *t = Title::Set { text: "Synthetic Stereo = 2.0, 'q'".into() };
+        *d = DefaultFlag::On;
+    });
+    let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![copy(2, None), opus, named])).unwrap();
+    for want in
+        [["-metadata:s:1", "title="], ["-disposition:1", "-default"], ["-metadata:s:2", "title=Synthetic Stereo = 2.0, 'q'"], ["-disposition:2", "+default"]]
+    {
+        assert!(c.argv.windows(2).any(|w| w == want), "{want:?} in {:?}", c.argv);
+    }
+    assert!(!c.argv.iter().any(|a| a == "-metadata:s:0" || a == "-disposition:0"), "a kept track writes nothing");
+
+    for bad in [String::new(), "x".repeat(MAX_TITLE + 1), "a\nb".into(), "tab\there".into()] {
+        let spec = pass(SourceFormat::Matroska, 0, None, vec![copy_with(4, |_, _, t, _| *t = Title::Set { text: bad.clone() })]);
+        let r = linux(&spec).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::TITLE, Some(4)), "{bad:?}");
+    }
+    let spec = pass(SourceFormat::Matroska, 0, None, vec![copy_with(4, |_, _, t, _| *t = Title::Set { text: "é".repeat(MAX_TITLE / 2) })]);
+    assert!(linux(&spec).is_ok());
+}
+
+/// The new fields travel in JSON only when set, and an older pass decodes
+/// with each at its default.
+#[test]
+fn the_side_track_fields_are_left_out_when_kept() {
+    let plain = serde_json::to_string(&copy(1, None)).unwrap();
+    assert_eq!(plain, r#"{"kind":"copy","stream":1,"drop_before":null}"#);
+    let set = copy_with(1, |id, s, t, d| {
+        *id = Some(3);
+        *s = Some(Subtitle { codec: SubtitleCodec::MovText, action: SubtitleAction::Srt });
+        *t = Title::Set { text: "Synthetic".into() };
+        *d = DefaultFlag::Off;
+    });
+    let json = serde_json::to_string(&set).unwrap();
+    assert!(json.contains(r#""stream_id":3"#) && json.contains(r#""subtitle":{"codec":"mov_text","action":"srt"}"#), "{json}");
+    assert!(json.contains(r#""title":{"kind":"set","text":"Synthetic"}"#) && json.contains(r#""default":"off""#), "{json}");
+    assert_eq!(serde_json::from_str::<SideTrack>(&json).unwrap(), set);
+    let newer: SideTrack = serde_json::from_str(r#"{"kind":"copy","stream":1,"subtitle":{"codec":"hologram","action":"burn"}}"#).unwrap();
+    let r = linux(&pass(SourceFormat::Matroska, 0, None, vec![newer])).unwrap_err();
+    assert_eq!(r.code, codes::SUBTITLE);
 }

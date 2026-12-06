@@ -53,7 +53,7 @@ fn spec(seek_cs: u32) -> PassSpec {
     PassSpec {
         source: Source { format: SourceFormat::Matroska, seek_cs },
         video: None,
-        tracks: vec![SideTrack::Copy { stream: 0, drop_before: None }],
+        tracks: vec![SideTrack::Copy { stream: 0, stream_id: None, drop_before: None, subtitle: None, title: Default::default(), default: Default::default() }],
         attachments: false,
     }
 }

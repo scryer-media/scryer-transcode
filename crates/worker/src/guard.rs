@@ -45,6 +45,7 @@ mod tests {
             video: Some(VideoEncode {
                 encoder,
                 stream: None,
+                stream_id: None,
                 decode,
                 rate: None,
                 preset: None,
@@ -59,7 +60,14 @@ mod tests {
                 cuts_us: vec![],
                 first_segment: 0,
             }),
-            tracks: vec![SideTrack::Copy { stream: 1, drop_before: None }],
+            tracks: vec![SideTrack::Copy {
+                stream: 1,
+                stream_id: None,
+                drop_before: None,
+                subtitle: None,
+                title: Default::default(),
+                default: Default::default(),
+            }],
             attachments: false,
         }
     }
@@ -69,7 +77,13 @@ mod tests {
         resolve_pass(
             s,
             &dialect(),
-            &PassContext { input: scryer_transcode_command::Input::Link(url), devices: &d, filters: scryer_transcode_command::Filters::Unknown },
+            &PassContext {
+                input: scryer_transcode_command::Input::Link(url),
+                devices: &d,
+                filters: scryer_transcode_command::Filters::Unknown,
+                decoders: Default::default(),
+                encoders: Default::default(),
+            },
             hardware_only,
         )
     }

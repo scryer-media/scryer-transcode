@@ -27,6 +27,8 @@ fn guarded(spec: &PassSpec) {
         input: scryer_transcode_command::Input::Link("http://127.0.0.1:1/s/0"),
         devices: &devices,
         filters: scryer_transcode_command::Filters::Unknown,
+        decoders: Default::default(),
+        encoders: Default::default(),
     };
     if let Err(e) = resolve_pass(spec, &local_dialect(), &ctx, false) {
         panic!("the worker's guard refuses a composed pass: {e:?}\n{spec:?}");

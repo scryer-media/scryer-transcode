@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, PassSpec};
+use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, Title};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -19,8 +19,17 @@ pub const ATTACHMENTS: &str = "attachments";
 /// `VideoEncode.stream`: the video stream the pass encodes, by index.
 pub const VIDEO_STREAM: &str = "video_stream";
 
+/// `stream_id` on the video or a side track.
+pub const STREAM_ID: &str = "stream_id";
+/// `SideTrack::Copy.subtitle`.
+pub const SUBTITLE: &str = "subtitle";
+/// A side track's `title` other than `keep`.
+pub const TITLE: &str = "title";
+/// A side track's `default` other than `keep`.
+pub const DEFAULT: &str = "default";
+
 /// Every field this build reads.
-pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM];
+pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT];
 
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
@@ -40,6 +49,29 @@ impl PassSpec {
         }
         if self.attachments {
             out.push(ATTACHMENTS);
+        }
+        let mut add = |f| {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        };
+        if self.video.as_ref().is_some_and(|v| v.stream_id.is_some()) {
+            add(STREAM_ID);
+        }
+        for t in &self.tracks {
+            let (SideTrack::Copy { stream_id, title, default, .. } | SideTrack::Opus { stream_id, title, default, .. }) = t else { continue };
+            if stream_id.is_some() {
+                add(STREAM_ID);
+            }
+            if *title != Title::Keep {
+                add(TITLE);
+            }
+            if *default != DefaultFlag::Keep {
+                add(DEFAULT);
+            }
+            if matches!(t, SideTrack::Copy { subtitle: Some(_), .. }) {
+                add(SUBTITLE);
+            }
         }
         out
     }
@@ -67,15 +99,23 @@ mod tests {
 
     #[test]
     fn a_pass_names_the_fields_it_sets_and_a_worker_without_the_list_reads_none() {
-        let mut p = PassSpec {
-            source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
-            video: None,
-            tracks: vec![SideTrack::Copy { stream: 1, drop_before: None }],
-            attachments: false,
-        };
+        let mut p =
+            PassSpec { source: Source { format: SourceFormat::Matroska, seek_cs: 0 }, video: None, tracks: vec![SideTrack::copy(1)], attachments: false };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
         assert_eq!(p.fields_unread::<&str>(&[]), vec![ATTACHMENTS]);
         assert!(p.fields_unread(ALL).is_empty());
+        p.tracks = vec![
+            SideTrack::Copy {
+                stream: 2,
+                stream_id: Some(3),
+                drop_before: None,
+                subtitle: Some(Subtitle { codec: SubtitleCodec::MovText, action: SubtitleAction::Srt }),
+                title: Title::Clear,
+                default: DefaultFlag::Keep,
+            },
+            SideTrack::Copy { stream: 3, stream_id: Some(4), drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Off },
+        ];
+        assert_eq!(p.fields_used(), vec![ATTACHMENTS, STREAM_ID, TITLE, SUBTITLE, DEFAULT]);
     }
 }

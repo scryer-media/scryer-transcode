@@ -19,7 +19,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use scryer_transcode_command::{
-    Command as PassCommand, Dialect, PassContext, PassSpec, RateControl, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, VideoEncoder, X265Speed,
+    Codecs, Command as PassCommand, Dialect, PassContext, PassSpec, RateControl, Refusal, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, VideoEncoder, X265Speed,
 };
 
 use crate::compose::Quality;
@@ -69,7 +69,17 @@ pub fn ffmpeg_release() -> Option<scryer_transcode_link::checkin::FfmpegRelease>
 
 /// The encoders an ffmpeg lists, by name.
 pub fn encoders(ffmpeg: &Path) -> Vec<String> {
-    let out = Command::new(ffmpeg).args(["-hide_banner", "-encoders"]).output().expect("ffmpeg -encoders");
+    listing(ffmpeg, "-encoders")
+}
+
+/// The decoders an ffmpeg lists, by name.
+pub fn decoders(ffmpeg: &Path) -> Vec<String> {
+    listing(ffmpeg, "-decoders")
+}
+
+/// `-encoders` and `-decoders` print the same table.
+fn listing(ffmpeg: &Path, which: &str) -> Vec<String> {
+    let out = Command::new(ffmpeg).args(["-hide_banner", which]).output().unwrap_or_else(|e| panic!("ffmpeg {which}: {e}"));
     crate::caps::encoder_names(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -162,13 +172,24 @@ const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
 
 /// A pass as the worker's translator writes it for the ffmpeg under test.
 pub fn translated(spec: &PassSpec) -> PassCommand {
+    translated_with(spec, Codecs::Unknown, Codecs::Unknown).unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
+}
+
+/// A pass as the worker's translator writes it, given what the ffmpeg's
+/// decoder and encoder listings hold.
+pub fn translated_with(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<PassCommand, Refusal> {
     let devices = std::collections::HashMap::new();
     scryer_transcode_command::translate(
         spec,
         &local_dialect(),
-        &PassContext { input: scryer_transcode_command::Input::Link(LOCAL_URL), devices: &devices, filters: scryer_transcode_command::Filters::Unknown },
+        &PassContext {
+            input: scryer_transcode_command::Input::Link(LOCAL_URL),
+            devices: &devices,
+            filters: scryer_transcode_command::Filters::Unknown,
+            decoders,
+            encoders,
+        },
     )
-    .unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
 }
 
 /// A composed pass as a local ffmpeg command line: the link input becomes
@@ -176,7 +197,11 @@ pub fn translated(spec: &PassSpec) -> PassCommand {
 /// The worker's own run settings (no stdin, no overwrite, the log level,
 /// the protocol list a link input needs) are left to [`run_under_test`].
 pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
-    let c = translated(spec);
+    localize(translated(spec), input, scratch, side)
+}
+
+/// A translated pass as a local ffmpeg command line, as [`local_argv`].
+pub fn localize(c: PassCommand, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
     let dialect = local_dialect();
     let mut argv = c.argv;
     assert_eq!(&argv[..2], ["-nostdin", "-n"]);

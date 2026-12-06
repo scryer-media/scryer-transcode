@@ -123,6 +123,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
         video: Some(VideoEncode {
             encoder: VideoEncoder::X265,
             stream,
+            stream_id: None,
             decode: Decode::Software,
             rate: q.rate,
             preset: q.preset,

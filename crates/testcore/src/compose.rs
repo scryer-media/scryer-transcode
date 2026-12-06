@@ -363,6 +363,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
     let video = (!shape.video_copy).then(|| VideoEncode {
         encoder: preset.encoder,
         stream: None,
+        stream_id: None,
         decode: preset.decode.clone(),
         rate: preset.quality.rate,
         preset: preset.quality.preset,
@@ -388,7 +389,11 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
             match t.kind {
                 SideKind::Copy => scryer_transcode_command::SideTrack::Copy {
                     stream,
+                    stream_id: None,
                     drop_before: r.copy_from_ms.get(oi).copied().flatten().map(|ms| ms_to_ticks(ms, t.tb_num, t.tb_den)),
+                    subtitle: None,
+                    title: Default::default(),
+                    default: Default::default(),
                 },
                 SideKind::Opus => {
                     let (resume, trim_samples, preroll) = match opus {
@@ -398,7 +403,17 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
                         }
                         _ => (None, None, 0),
                     };
-                    scryer_transcode_command::SideTrack::Opus { stream, channels: 2, bits_per_second: 160_000, resume, trim_samples, preroll_packets: preroll }
+                    scryer_transcode_command::SideTrack::Opus {
+                        stream,
+                        channels: 2,
+                        bits_per_second: 160_000,
+                        resume,
+                        trim_samples,
+                        preroll_packets: preroll,
+                        stream_id: None,
+                        title: Default::default(),
+                        default: Default::default(),
+                    }
                 }
             }
         })

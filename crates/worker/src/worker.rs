@@ -42,7 +42,7 @@ use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use scryer_transcode_command::progress::{Line, ProgressReader};
 use scryer_transcode_command::segments::{closed_segments, segment_index};
-use scryer_transcode_command::{Dialect, Filters, Input, LogLevel};
+use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
@@ -850,6 +850,7 @@ impl Worker {
             problems: vec![],
             guard: None,
             guard_filter: None,
+            guard_stream: None,
             source: None,
             attachments: None,
         };
@@ -1200,6 +1201,7 @@ impl Worker {
                 problems: vec![],
                 guard: None,
                 guard_filter: None,
+                guard_stream: None,
                 source: None,
                 attachments: None,
             };
@@ -1228,6 +1230,7 @@ impl Worker {
                 problems: vec![],
                 guard: None,
                 guard_filter: None,
+                guard_stream: None,
                 source: None,
                 attachments: None,
             },
@@ -1339,6 +1342,7 @@ impl Worker {
             problems: vec![],
             guard: None,
             guard_filter: None,
+            guard_stream: None,
             source: None,
             attachments: None,
         }
@@ -1422,23 +1426,32 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, listed) = {
+        let (devices, release, listed, decoders, encoders) = {
             let f = self.facts.locked();
-            let ffmpeg = f.probed.ffmpeg.as_ref();
-            // The filters listing, when it was read.
-            let listed = ffmpeg.filter(|x| x.found && !x.capabilities.unavailable.contains(&Listing::Filters)).map(|x| x.capabilities.filters.clone());
-            (f.probed.proven.clone(), ffmpeg.and_then(|x| x.release), listed)
+            let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
+            // Each listing, when it was read.
+            let read = |l: Listing| ffmpeg.filter(|x| !x.capabilities.unavailable.contains(&l));
+            let listed = read(Listing::Filters).map(|x| x.capabilities.filters.clone());
+            let names = |v: &[checkin::CodecEntry]| v.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+            let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
+            let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
+            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), listed, decoders, encoders)
         };
         let filters = match &listed {
             Some(l) => Filters::Listed(l),
             None => Filters::Unknown,
         };
+        fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
+            l.as_deref().map_or(Codecs::Unknown, Codecs::Listed)
+        }
+        let (decoders, encoders) = (codecs(&decoders), codecs(&encoders));
         let dialect = match Dialect::for_build(release, Platform::this_build().os) {
             Ok(d) => d,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
                 report.guard = Some(r.code.into());
                 report.guard_filter = r.filter;
+                report.guard_stream = r.stream;
                 report.detail = r.detail;
                 return;
             }
@@ -1486,12 +1499,14 @@ impl Worker {
             PassSource::Link { url, .. } => Input::Link(url),
             PassSource::Mapped(o) => Input::File(o.path()),
         };
-        let resolved = match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters }, self.cfg.hardware_only) {
+        let resolved = match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters, decoders, encoders }, self.cfg.hardware_only)
+        {
             Ok(r) => r,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
                 report.guard = Some(r.code.into());
                 report.guard_filter = r.filter;
+                report.guard_stream = r.stream;
                 report.detail = r.detail;
                 return;
             }

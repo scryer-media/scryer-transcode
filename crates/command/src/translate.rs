@@ -49,6 +49,27 @@ pub struct PassContext<'a> {
     pub devices: &'a HashMap<String, String>,
     /// The filters this ffmpeg lists.
     pub filters: Filters<'a>,
+    /// The decoders and encoders this ffmpeg lists, by name. A conversion
+    /// of a subtitle to SRT needs its decoder and [`SRT_ENCODER`] listed.
+    pub decoders: Codecs<'a>,
+    pub encoders: Codecs<'a>,
+}
+
+/// The decoder or encoder names an ffmpeg build lists (`-decoders`,
+/// `-encoders`), as far as the caller knows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codecs<'a> {
+    /// Not read: nothing that needs a listed codec is written.
+    #[default]
+    Unknown,
+    Listed(&'a [String]),
+}
+
+impl Codecs<'_> {
+    /// Whether the build is known to list `name`.
+    pub fn lists(&self, name: &str) -> bool {
+        matches!(self, Codecs::Listed(l) if l.iter().any(|c| c == name))
+    }
 }
 
 /// The filters an ffmpeg build lists (`-filters`), as far as the caller
@@ -366,6 +387,20 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         video(&mut out, v, name, &f.steps, dialect);
         segment_list = Some(SEGMENT_LIST);
     }
+    for t in &spec.tracks {
+        if let SideTrack::Copy { subtitle: Some(Subtitle { codec, action: SubtitleAction::Srt }), .. } = t {
+            let stream = t.source_stream().unwrap_or_default();
+            let decoder = codec.text_decoder().expect("validated");
+            for (listing, name, what) in [(ctx.decoders, decoder, "decoder"), (ctx.encoders, SRT_ENCODER, "encoder")] {
+                if !listing.lists(name) {
+                    let known = if listing == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
+                    return Err(
+                        Refusal::new(codes::SUBTITLE, format!("converting {codec:?} subtitles to SRT needs the {name} {what}, {known}")).with_stream(stream)
+                    );
+                }
+            }
+        }
+    }
     let stdout = !spec.tracks.is_empty();
     if stdout {
         side(&mut out, &spec.tracks, spec.attachments);
@@ -451,7 +486,12 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
 
 fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect) {
     // `V`, not `v`: an attached picture (cover art) is a video stream too.
-    out.opt("-map", v.stream.map_or_else(|| "0:V:0".to_string(), |s| format!("0:{s}")));
+    let map = match (v.stream_id, v.stream) {
+        (Some(id), _) => format!("0:i:{id}"),
+        (None, Some(s)) => format!("0:{s}"),
+        (None, None) => "0:V:0".to_string(),
+    };
+    out.opt("-map", map);
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     chain.extend_from_slice(steps);
@@ -538,8 +578,8 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
 
 fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
     for t in tracks {
-        let (SideTrack::Copy { stream, .. } | SideTrack::Opus { stream, .. }) = t else { continue };
-        out.opt("-map", format!("0:{stream}"));
+        let (SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. }) = t else { continue };
+        out.opt("-map", stream_id.map_or_else(|| format!("0:{stream}"), |id| format!("0:i:{id}")));
     }
     // After the tracks, so the side tracks keep their output indexes; `?`
     // lets a source with no attachments through.
@@ -549,8 +589,9 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
     }
     for (i, t) in tracks.iter().enumerate() {
         match t {
-            SideTrack::Copy { drop_before, .. } => {
-                out.opt(&format!("-c:{i}"), "copy");
+            SideTrack::Copy { drop_before, subtitle, .. } => {
+                let srt = matches!(subtitle, Some(Subtitle { action: SubtitleAction::Srt, .. }));
+                out.opt(&format!("-c:{i}"), if srt { SRT_ENCODER } else { "copy" });
                 if let Some(t) = drop_before {
                     out.opt(&format!("-bsf:{i}"), copy_drop(*t));
                 }
@@ -573,6 +614,18 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
                 }
             }
             SideTrack::Unknown => {}
+        }
+        let (SideTrack::Copy { title, default, .. } | SideTrack::Opus { title, default, .. }) = t else { continue };
+        match title {
+            Title::Clear => out.opt(&format!("-metadata:s:{i}"), "title="),
+            Title::Set { text } => out.opt(&format!("-metadata:s:{i}"), format!("title={text}")),
+            Title::Keep | Title::Unknown => {}
+        }
+        // Relative: only the default flag changes, forced and the others stay.
+        match default {
+            DefaultFlag::Off => out.opt(&format!("-disposition:{i}"), "-default"),
+            DefaultFlag::On => out.opt(&format!("-disposition:{i}"), "+default"),
+            DefaultFlag::Keep | DefaultFlag::Unknown => {}
         }
     }
     out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska"]);

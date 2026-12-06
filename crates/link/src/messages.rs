@@ -372,6 +372,11 @@ pub struct PassReport {
     /// needs that the worker's ffmpeg does not list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_filter: Option<String>,
+    /// With the guard codes [`guard::STREAM_ID`], [`guard::SUBTITLE`] and
+    /// [`guard::TITLE`]: the source stream as the pass names it (its id
+    /// when the pass gave one, else its index).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_stream: Option<u32>,
     /// How the pass read its source, once the worker chose; `None` from a
     /// worker that does not report it (it read over the link) and for a
     /// pass refused before the choice.
@@ -594,7 +599,14 @@ mod tests {
         let spec = PassSpec {
             source: Source { format: SourceFormat::Mov, seek_cs: 350 },
             video: None,
-            tracks: vec![SideTrack::Copy { stream: 0, drop_before: Some(-3) }],
+            tracks: vec![SideTrack::Copy {
+                stream: 0,
+                stream_id: None,
+                drop_before: Some(-3),
+                subtitle: None,
+                title: Default::default(),
+                default: Default::default(),
+            }],
             attachments: false,
         };
         let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
@@ -689,6 +701,7 @@ mod tests {
             problems: vec![],
             guard: None,
             guard_filter: None,
+            guard_stream: None,
             source: None,
             attachments: None,
         }

@@ -37,7 +37,24 @@ pub const BIT_DEPTH: &str = "GUARD_BIT_DEPTH";
 /// ([`Refusal::filter`] names it).
 pub const FILTER: &str = "GUARD_FILTER";
 
-pub const ALL: &[&str] = &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH, FILTER];
+/// A stream named by its container id in a source whose demuxer gives its
+/// streams no such id (Matroska, and every format but MP4/MOV and
+/// MPEG-TS); [`Refusal::stream`] names the id.
+pub const STREAM_ID: &str = "GUARD_STREAM_ID";
+
+/// A subtitle the pass cannot carry as asked ([`Refusal::stream`] names
+/// it): a copy of a codec Matroska does not hold, a conversion to SRT of a
+/// codec ffmpeg cannot read as text, or one whose decoder or the SRT
+/// encoder this ffmpeg does not list (or whose listing was not read), or a
+/// codec or action this build does not know.
+pub const SUBTITLE: &str = "GUARD_SUBTITLE";
+
+/// A track title that is empty, longer than the bound or holds a control
+/// character ([`Refusal::stream`] names the track's stream).
+pub const TITLE: &str = "GUARD_TITLE";
+
+pub const ALL: &[&str] =
+    &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH, FILTER, STREAM_ID, SUBTITLE, TITLE];
 
 /// A refused pass: one of this module's codes and a sentence for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,11 +63,19 @@ pub struct Refusal {
     pub detail: String,
     /// With [`FILTER`]: the filter the build does not list.
     pub filter: Option<String>,
+    /// With [`STREAM_ID`], [`SUBTITLE`] and [`TITLE`]: the source stream as
+    /// the pass names it (its id when the pass gives one, else its index).
+    pub stream: Option<u32>,
 }
 
 impl Refusal {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        Refusal { code, detail: detail.into(), filter: None }
+        Refusal { code, detail: detail.into(), filter: None, stream: None }
+    }
+
+    pub fn with_stream(mut self, stream: u32) -> Self {
+        self.stream = Some(stream);
+        self
     }
 
     pub fn with_filter(mut self, name: &str) -> Self {
