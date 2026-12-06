@@ -284,6 +284,32 @@ pub struct Hardware {
     /// `-hwaccels`: the hardware decode methods ffmpeg was built with.
     #[serde(default)]
     pub hwaccels: Vec<String>,
+    /// The bit depths each hardware encoder encoded in a probe, one entry
+    /// per encode probe that passed (on each device for families that need
+    /// one). Absent from a worker that does not probe depths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encoder_depths: Vec<EncoderDepths>,
+}
+
+/// The bit depths a hardware encoder was proven to encode. 8 comes from the
+/// encode probe in [`Hardware::probes`]. 10 comes from a second probe
+/// encode from 10-bit frames (`p010le`, uploaded to the device for
+/// families whose encoder takes device frames only), run when the 8-bit
+/// probe passed and the encoder's pixel formats include a 10-bit one or
+/// name only a hardware surface. An HEVC encoder is asked for the
+/// `main10` profile there, so one that would write 8 bits fails the probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderDepths {
+    pub encoder: String,
+    pub family: HwFamily,
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Ascending (`[8, 10]`).
+    #[serde(default)]
+    pub bit_depths: Vec<u8>,
+    /// Why the 10-bit probe failed; `None` when it passed or was not run.
+    #[serde(default)]
+    pub ten_bit_failure: Option<ProbeFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -946,6 +972,13 @@ pub(crate) mod tests {
                         failure: Some(ProbeFailure::ExitedNonZero),
                     },
                 ],
+                encoder_depths: vec![EncoderDepths {
+                    encoder: "hevc_vaapi".into(),
+                    family: HwFamily::Vaapi,
+                    device: Some("gpu0".into()),
+                    bit_depths: vec![8, 10],
+                    ten_bit_failure: None,
+                }],
             },
             hardware_only: false,
             cache_ram_cap_bytes: 1 << 30,

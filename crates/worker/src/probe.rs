@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use scryer_transcode_command::{Dialect, Hwaccel, Os};
 use scryer_transcode_link::checkin::{
-    Ffmpeg, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, MAX_DEVICES, MAX_PROBES, MediaKind, ProbeFailure, ProbeKind, VideoEncoderDetail,
+    EncoderDepths, Ffmpeg, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, MAX_DEVICES, MAX_PROBES, MediaKind, ProbeFailure, ProbeKind,
+    VideoEncoderDetail,
 };
 use scryer_transcode_link::listings::{self, Assembled, Listings, MAX_LISTING, Output, Query, Read, Unavailable, Version};
 use tokio::io::AsyncReadExt;
@@ -231,42 +232,73 @@ fn needs_node(f: HwFamily) -> bool {
 /// Device set-up arguments and the filter that puts software frames on the
 /// device, for a probe encode. Probes are composed by the worker itself and
 /// never come from the core.
-fn device_args(family: HwFamily, node: Option<&str>) -> (Vec<String>, &'static str) {
+fn device_args(family: HwFamily, node: Option<&str>, depth: ProbeDepth) -> (Vec<String>, String) {
+    let f = depth.format();
     match (family, node) {
-        (HwFamily::Vaapi, Some(dev)) => (strings(&["-init_hw_device", &format!("vaapi=hw:{dev}"), "-filter_hw_device", "hw"]), "format=nv12,hwupload"),
+        (HwFamily::Vaapi, Some(dev)) => (strings(&["-init_hw_device", &format!("vaapi=hw:{dev}"), "-filter_hw_device", "hw"]), format!("format={f},hwupload")),
         (HwFamily::Qsv, Some(dev)) => (
             strings(&["-init_hw_device", &format!("vaapi=va:{dev}"), "-init_hw_device", "qsv=hw@va", "-filter_hw_device", "hw"]),
-            "format=nv12,hwupload=extra_hw_frames=64",
+            format!("format={f},hwupload=extra_hw_frames=64"),
         ),
-        (HwFamily::Vulkan, _) => (strings(&["-init_hw_device", "vulkan=hw", "-filter_hw_device", "hw"]), "format=nv12,hwupload"),
-        _ => (vec![], "format=nv12"),
+        (HwFamily::Vulkan, _) => (strings(&["-init_hw_device", "vulkan=hw", "-filter_hw_device", "hw"]), format!("format={f},hwupload")),
+        _ => (vec![], format!("format={f}")),
     }
 }
 
-pub fn probe_encode_args(encoder: &str, family: HwFamily, node: Option<&str>, out: &Path) -> Vec<String> {
-    encode_args(PROBE_SOURCE, encoder, family, node, out)
+/// The depth of the frames a probe encode is given: `nv12` or `p010le`,
+/// the formats passes hand hardware encoders at 8 and 10 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeDepth {
+    Eight,
+    Ten,
 }
 
-fn encode_args(source: &str, encoder: &str, family: HwFamily, node: Option<&str>, out: &Path) -> Vec<String> {
-    let (dev, vf) = device_args(family, node);
+impl ProbeDepth {
+    fn format(self) -> &'static str {
+        match self {
+            Self::Eight => "nv12",
+            Self::Ten => "p010le",
+        }
+    }
+}
+
+pub fn probe_encode_args(encoder: &str, family: HwFamily, node: Option<&str>, depth: ProbeDepth, out: &Path) -> Vec<String> {
+    encode_args(PROBE_SOURCE, encoder, family, node, depth, out)
+}
+
+fn encode_args(source: &str, encoder: &str, family: HwFamily, node: Option<&str>, depth: ProbeDepth, out: &Path) -> Vec<String> {
+    let (dev, vf) = device_args(family, node, depth);
     let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y"]);
     a.extend(dev);
-    a.extend(strings(&["-filter_complex", &format!("{source},{vf}"), "-c:v", encoder, "-f", "matroska"]));
+    a.extend(strings(&["-filter_complex", &format!("{source},{vf}"), "-c:v", encoder]));
+    if depth == ProbeDepth::Ten && encoder.starts_with("hevc_") {
+        // Without it an encoder may write 8 bits from 10-bit frames
+        // (VideoToolbox does when asked for `main`); with it, it fails.
+        a.extend(strings(&["-profile:v", "main10"]));
+    }
+    a.extend(strings(&["-f", "matroska"]));
     a.push(out.to_string_lossy().into_owned());
     a
+}
+
+/// Whether an encoder may encode 10 bits by what it lists: a 10-bit pixel
+/// format, or only hardware surfaces (no depth of their own). An encoder
+/// whose detail was not read is probed.
+fn claims_ten(detail: Option<&VideoEncoderDetail>) -> bool {
+    detail.is_none_or(|d| d.bit_depths.is_empty() || d.bit_depths.contains(&10))
 }
 
 fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
-async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily, node: Option<(&str, &str)>) -> HwProbe {
-    let out = dir.join(format!("enc-{encoder}-{}.mkv", node.map_or("none", |n| n.0)));
+async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily, node: Option<(&str, &str)>, depth: ProbeDepth) -> HwProbe {
+    let out = dir.join(format!("enc-{encoder}-{}-{depth:?}.mkv", node.map_or("none", |n| n.0)));
     let _ = std::fs::remove_file(&out);
     let failure = if needs_node(family) && node.is_none() {
         Some(ProbeFailure::DeviceMissing)
     } else {
-        match run(ffmpeg, &probe_encode_args(encoder, family, node.map(|n| n.1), &out), PROBE_TIMEOUT).await {
+        match run(ffmpeg, &probe_encode_args(encoder, family, node.map(|n| n.1), depth, &out), PROBE_TIMEOUT).await {
             Err(f) => Some(f),
             Ok(r) if !r.success => Some(ProbeFailure::ExitedNonZero),
             Ok(_) if file_len(&out) == 0 => Some(ProbeFailure::NoOutput),
@@ -338,7 +370,7 @@ async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String]
         }
     }
     for (enc, family, node) in proven.iter().filter(|(e, _, _)| e.split('_').next() == Some(codec)) {
-        let a = encode_args(SAMPLE_SOURCE, enc, *family, node.as_ref().map(|n| n.1.as_str()), &path);
+        let a = encode_args(SAMPLE_SOURCE, enc, *family, node.as_ref().map(|n| n.1.as_str()), ProbeDepth::Eight, &path);
         if run(ffmpeg, &a, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&path) > 0 {
             return Some(path);
         }
@@ -361,6 +393,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     let Assembled { ffmpeg: facts, hwaccels } = read_listings(ffmpeg, source, &version, dialect.as_ref()).await;
     let listed: Vec<(MediaKind, String)> = facts.capabilities.encoders.iter().map(|e| (e.kind, e.name.clone())).collect();
     let names: Vec<String> = listed.iter().map(|(_, n)| n.clone()).collect();
+    let details: Vec<VideoEncoderDetail> = facts.capabilities.video_encoders.clone();
     p.software_video = SOFTWARE_VIDEO.iter().filter(|e| facts.encoders.iter().any(|n| n == *e)).count();
     let found = facts.found;
     p.ffmpeg = Some(facts);
@@ -390,10 +423,10 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
         }
         if needs_node(family) && !nodes.is_empty() {
             for (id, path) in &nodes {
-                probes.push(probe_encode(ffmpeg, dir, enc, family, Some((id, path))).await);
+                probes.push(probe_encode(ffmpeg, dir, enc, family, Some((id, path)), ProbeDepth::Eight).await);
             }
         } else {
-            probes.push(probe_encode(ffmpeg, dir, enc, family, None).await);
+            probes.push(probe_encode(ffmpeg, dir, enc, family, None, ProbeDepth::Eight).await);
         }
     }
     let proven: Vec<ProvenEncoder> = probes
@@ -404,6 +437,22 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             (p.name.clone(), p.family, node)
         })
         .collect();
+    // Depth probes: each encoder that passed at 8 bits and may take 10, on
+    // the device it passed on. Kept out of `probes`, which stay 8-bit.
+    let mut encoder_depths = Vec::new();
+    for (enc, family, node) in &proven {
+        let mut depths =
+            EncoderDepths { encoder: enc.clone(), family: *family, device: node.as_ref().map(|n| n.0.clone()), bit_depths: vec![8], ten_bit_failure: None };
+        if claims_ten(details.iter().find(|d| &d.name == enc)) {
+            let node = node.as_ref().map(|(id, path)| (id.as_str(), path.as_str()));
+            match probe_encode(ffmpeg, dir, enc, *family, node, ProbeDepth::Ten).await.failure {
+                None => depths.bit_depths.push(10),
+                f => depths.ten_bit_failure = f,
+            }
+        }
+        encoder_depths.push(depths);
+    }
+    encoder_depths.truncate(MAX_PROBES);
     // Decode probes: every hardware decode path of a family the worker
     // knows, spelled as passes will spell it.
     for accel in &hwaccels {
@@ -439,7 +488,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     }
     p.hardware_video = probes.iter().filter(|p| p.kind == ProbeKind::Encode && p.passed()).count();
     p.proven = nodes.into_iter().filter(|(id, _)| devices.iter().any(|d| &d.id == id && !d.families.is_empty())).collect();
-    p.hardware = Hardware { devices, probes, hwaccels };
+    p.hardware = Hardware { devices, probes, hwaccels, encoder_depths };
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let _ = std::fs::remove_file(e.path());
@@ -587,5 +636,76 @@ esac
         assert!(c.encoders.is_empty());
         assert_eq!(c.unavailable[0], Listing::Encoders);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The 10-bit probe hands each family the frames a 10-bit pass does
+    /// (`p010le`, uploaded where the encoder takes device frames only), and
+    /// asks an HEVC encoder for `main10`; the 8-bit probe is unchanged.
+    #[test]
+    fn the_ten_bit_probe_encodes_from_p010() {
+        let out = Path::new("/w/o.mkv");
+        let tail = |a: Vec<String>| a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1..].join(" ");
+        let src = PROBE_SOURCE;
+        let cases = [
+            ("hevc_vaapi", HwFamily::Vaapi, Some("/dev/dri/renderD128"), "format=p010le,hwupload -c:v hevc_vaapi -profile:v main10"),
+            ("av1_vaapi", HwFamily::Vaapi, Some("/dev/dri/renderD128"), "format=p010le,hwupload -c:v av1_vaapi"),
+            ("hevc_qsv", HwFamily::Qsv, Some("/dev/dri/renderD128"), "format=p010le,hwupload=extra_hw_frames=64 -c:v hevc_qsv -profile:v main10"),
+            ("av1_vulkan", HwFamily::Vulkan, None, "format=p010le,hwupload -c:v av1_vulkan"),
+            ("hevc_nvenc", HwFamily::Nvenc, None, "format=p010le -c:v hevc_nvenc -profile:v main10"),
+            ("hevc_videotoolbox", HwFamily::Videotoolbox, None, "format=p010le -c:v hevc_videotoolbox -profile:v main10"),
+        ];
+        for (enc, family, node, want) in cases {
+            assert_eq!(tail(probe_encode_args(enc, family, node, ProbeDepth::Ten, out)), format!("{src},{want} -f matroska /w/o.mkv"), "{enc}");
+            let eight = tail(probe_encode_args(enc, family, node, ProbeDepth::Eight, out));
+            assert!(eight.starts_with(&format!("{src},format=nv12")) && !eight.contains("-profile"), "{eight}");
+        }
+        let vaapi = probe_encode_args("hevc_vaapi", HwFamily::Vaapi, Some("/dev/dri/renderD128"), ProbeDepth::Ten, out);
+        assert_eq!(vaapi[5..9], ["-init_hw_device", "vaapi=hw:/dev/dri/renderD128", "-filter_hw_device", "hw"]);
+    }
+
+    /// An encoder is probed at 10 bits when it lists a 10-bit format, only
+    /// hardware surfaces, or was not described; not when it lists 8 bits only.
+    #[test]
+    fn ten_bits_are_probed_where_the_encoder_may_take_them() {
+        let detail = |depths: &[u8]| VideoEncoderDetail {
+            name: "x".into(),
+            encoder: VideoEncoder::Unknown,
+            hardware: true,
+            hardware_devices: vec![],
+            pixel_formats: vec![],
+            bit_depths: depths.to_vec(),
+            profiles: vec![],
+        };
+        assert!(claims_ten(None));
+        assert!(claims_ten(Some(&detail(&[]))), "a surface-only encoder");
+        assert!(claims_ten(Some(&detail(&[8, 10]))));
+        assert!(!claims_ten(Some(&detail(&[8]))));
+    }
+
+    /// A worker that probes no depths writes no `encoder_depths`, and one
+    /// that does is read by a reader that does not know the field.
+    #[test]
+    fn encoder_depths_are_optional_on_the_wire() {
+        let none = serde_json::to_value(Hardware::default()).unwrap();
+        assert!(none.get("encoder_depths").is_none());
+        let h = Hardware {
+            encoder_depths: vec![EncoderDepths {
+                encoder: "hevc_vaapi".into(),
+                family: HwFamily::Vaapi,
+                device: Some("gpu0".into()),
+                bit_depths: vec![8],
+                ten_bit_failure: Some(ProbeFailure::ExitedNonZero),
+            }],
+            ..Hardware::default()
+        };
+        let json = serde_json::to_string(&h).unwrap();
+        assert!(
+            json.contains(
+                r#""encoder_depths":[{"encoder":"hevc_vaapi","family":"vaapi","device":"gpu0","bit_depths":[8],"ten_bit_failure":"exited_non_zero"}]"#
+            ),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Hardware>(&json).unwrap(), h);
+        assert_eq!(serde_json::from_str::<Hardware>(r#"{"devices":[],"probes":[]}"#).unwrap().encoder_depths, vec![]);
     }
 }

@@ -7,10 +7,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use scryer_transcode_command::Os;
-use scryer_transcode_link::checkin::{FfmpegSource, Licence, MAX_CHECKIN, MediaKind, ProbeFailure};
+use scryer_transcode_link::checkin::{FfmpegSource, Licence, MAX_CHECKIN, MediaKind, ProbeFailure, ProbeKind};
 use scryer_transcode_link::listings::{self, Listings, Output, Query};
 use scryer_transcode_testcore::fixture::{ffmpeg_under_test, temp};
-use scryer_transcode_worker::probe::probe_all;
+use scryer_transcode_worker::probe::{ProbeDepth, probe_all, probe_encode_args, render_nodes};
 
 /// Run one query the way a caller outside the worker would: its own
 /// process, standard output only.
@@ -114,5 +114,33 @@ async fn the_local_ffmpeg_is_probed() {
     eprintln!("ffmpeg facts: {size} bytes of JSON");
     assert!(size * 16 < MAX_CHECKIN);
     assert_eq!(std::fs::read_dir(d.join("p")).unwrap().count(), 0, "probe files are removed");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Every hardware encoder whose 8-bit probe passed has a depth entry, and
+/// each depth it is reported to encode is the depth its probe encode
+/// writes, read back by mediaprobe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test: SCRYER_TX_FFMPEG, or an ffmpeg on PATH")]
+async fn reported_depths_are_the_depths_written() {
+    let ffmpeg = ffmpeg_under_test().expect("no ffmpeg under test");
+    let d = temp("probe-depths");
+    let p = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+    let passed = p.hardware.probes.iter().filter(|pr| pr.kind == ProbeKind::Encode && pr.passed()).count();
+    assert_eq!(p.hardware.encoder_depths.len(), passed, "{:?}", p.hardware.encoder_depths);
+    let nodes = render_nodes();
+    for e in &p.hardware.encoder_depths {
+        eprintln!("{} {:?} {:?}: depths {:?}, 10-bit failure {:?}", e.encoder, e.family, e.device, e.bit_depths, e.ten_bit_failure);
+        assert!(e.bit_depths.first() == Some(&8) && e.bit_depths.iter().all(|b| [8, 10].contains(b)), "{e:?}");
+        assert!(!(e.bit_depths.contains(&10) && e.ten_bit_failure.is_some()), "{e:?}");
+        let node = e.device.as_ref().map(|id| nodes.iter().find(|(n, _)| n == id).expect("a probed device").1.as_str());
+        for depth in &e.bit_depths {
+            let out = d.join(format!("{}-{depth}.mkv", e.encoder));
+            let args = probe_encode_args(&e.encoder, e.family, node, if *depth == 10 { ProbeDepth::Ten } else { ProbeDepth::Eight }, &out);
+            assert!(Command::new(&ffmpeg).args(&args).status().unwrap().success(), "{args:?}");
+            let streams = mediaprobe::probe(&out).unwrap().streams;
+            assert_eq!(streams[0].metadata.bit_depth, Some(i32::from(*depth)), "{} at {depth}: {:?}", e.encoder, streams[0].metadata);
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
