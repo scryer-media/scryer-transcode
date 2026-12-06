@@ -1654,3 +1654,24 @@ fn a_probe_bound_is_written_before_the_input() {
     let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }).unwrap();
     assert_eq!(json, r#"{"format":"mpegts","seek_cs":0}"#);
 }
+
+/// Seven Opus channels are refused; six and eight are written.
+#[test]
+fn seven_opus_channels_are_refused() {
+    let opus = |channels| SideTrack::Opus {
+        stream: 1,
+        stream_id: None,
+        channels,
+        bits_per_second: 384_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        title: Title::Keep,
+        default: DefaultFlag::Keep,
+    };
+    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(7)])).unwrap_err().code, codes::OPUS_CHANNELS);
+    for n in [1, 2, 6, 8] {
+        let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(n)])).unwrap();
+        assert!(c.argv.windows(2).any(|w| w == ["-ac:0".to_string(), n.to_string()]), "{n}");
+    }
+}
