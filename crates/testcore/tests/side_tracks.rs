@@ -217,3 +217,120 @@ fn titles_and_default_flags_keep_the_other_flags() {
     assert_eq!((flags(&got[1]).1, flags(&got[1]).2), (true, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One SCC line: a timecode in whole seconds and its byte pairs, each byte
+/// with odd parity.
+fn scc_line(second: u32, pairs: &[(u8, u8)]) -> String {
+    let parity = |b: u8| if (b & 0x7f).count_ones() % 2 == 0 { (b & 0x7f) | 0x80 } else { b & 0x7f };
+    let words: Vec<String> = pairs.iter().map(|&(h, l)| format!("{:02x}{:02x}", parity(h), parity(l))).collect();
+    format!("00:00:{second:02}:00\t{}\n\n", words.join(" "))
+}
+
+/// The pairs of a control code, sent twice as broadcasters do, then text.
+fn caption(controls: &[(u8, u8)], text: &str) -> Vec<(u8, u8)> {
+    let mut out: Vec<(u8, u8)> = controls.iter().flat_map(|&c| [c, c]).collect();
+    let mut bytes = text.as_bytes().to_vec();
+    if bytes.len() % 2 == 1 {
+        bytes.push(0);
+    }
+    out.extend(bytes.chunks(2).map(|c| (c[0], c[1])));
+    out
+}
+
+const RCL: (u8, u8) = (0x14, 0x20);
+const ENM: (u8, u8) = (0x14, 0x2E);
+const EOC: (u8, u8) = (0x14, 0x2F);
+const EDM: (u8, u8) = (0x14, 0x2C);
+const CR: (u8, u8) = (0x14, 0x2D);
+const RU2: (u8, u8) = (0x14, 0x25);
+const ROW15: (u8, u8) = (0x14, 0x70);
+
+/// A MOV holding one c608 track made from SCC lines. A line of padding
+/// closes the file, because the fixture's SCC-to-MOV mux loses the last
+/// line.
+fn c608_source(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
+    let scc = dir.join(format!("{name}.scc"));
+    let mut body = String::from("Scenarist_SCC V1.0\n\n");
+    lines.iter().for_each(|l| body.push_str(l));
+    body.push_str(&scc_line(10, &[(0x00, 0x00)]));
+    std::fs::write(&scc, body).unwrap();
+    let mov = dir.join(format!("{name}.mov"));
+    run_fixture(&s(&["-i", &scc.display().to_string(), "-c:s", "copy", &mov.display().to_string()]));
+    mov
+}
+
+/// Each converted cue as (start ms, end ms, text).
+fn cues(file: &Path) -> Vec<(i64, i64, String)> {
+    let m = scryer_transcode_testcore::mkv::Mkv::read(file).unwrap();
+    let ms = |t: i64| t * m.timescale_ns as i64 / 1_000_000;
+    m.blocks
+        .iter()
+        .map(|b| {
+            let d = b.duration.unwrap_or_else(|| panic!("a cue with no duration in {}", file.display())) as i64;
+            (ms(b.ts), ms(b.ts + d), String::from_utf8_lossy(&b.frames[0]).into_owned())
+        })
+        .collect()
+}
+
+/// EIA-608 captions converted to SRT keep their timing: a pop-on cue runs
+/// from the end-of-caption that shows it to the erase or the next
+/// end-of-caption, and a roll-up line from its carriage return to the next
+/// one or the erase. The translation sets no cc_dec option, which leaves
+/// the decoder in its buffered mode (its real_time mode writes cues with no
+/// end).
+#[test]
+#[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test")]
+fn eia_608_cues_keep_their_times_as_srt() {
+    let dir = temp("608");
+    let bin = ffmpeg_under_test().unwrap();
+    let (dec, enc) = (decoders(&bin), encoders(&bin));
+    let listed = dec.iter().any(|d| d == "cc_dec") && enc.iter().any(|e| e == SRT_ENCODER);
+    eprintln!("{}: cc_dec and subrip listed: {listed}", bin.display());
+
+    let mut pop_on = vec![];
+    for (n, (show, clear)) in [(1, 3), (4, 6), (7, 9)].into_iter().enumerate() {
+        let mut pairs = caption(&[RCL, ENM, ROW15], &format!("Cue {}", n + 1));
+        pairs.extend([EOC, EOC]);
+        pop_on.push(scc_line(show, &pairs));
+        pop_on.push(scc_line(clear, &[EDM, EDM]));
+    }
+    let mut roll_up: Vec<String> =
+        [1, 3, 5].into_iter().enumerate().map(|(n, at)| scc_line(at, &caption(&[RU2, CR, ROW15], &format!("Line {}", n + 1)))).collect();
+    roll_up.push(scc_line(8, &[EDM, EDM]));
+
+    let expected: [(&str, &[String], [(i64, i64, &str); 3]); 2] = [
+        ("pop-on", &pop_on, [(1000, 3000, "Cue 1"), (4000, 6000, "Cue 2"), (7000, 9000, "Cue 3")]),
+        ("roll-up", &roll_up, [(1000, 3000, "Line 1"), (3000, 5000, "Line 2"), (5000, 8000, "Line 3")]),
+    ];
+    for (name, lines, want) in expected {
+        let src = c608_source(&dir, name, lines);
+        let spec = side_pass(
+            SourceFormat::Mov,
+            vec![SideTrack::Copy {
+                stream: 0,
+                stream_id: None,
+                drop_before: None,
+                subtitle: Some(Subtitle { codec: SubtitleCodec::Eia608, action: SubtitleAction::Srt }),
+                title: Title::Keep,
+                default: DefaultFlag::Keep,
+            }],
+        );
+        if !listed {
+            let r = translated_with(&spec, Codecs::Listed(&dec), Codecs::Listed(&enc)).unwrap_err();
+            assert_eq!(r.code, codes::SUBTITLE);
+            continue;
+        }
+        let out = dir.join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let side = out.join("side.mkv");
+        let c = translated_with(&spec, Codecs::Listed(&dec), Codecs::Listed(&enc)).unwrap();
+        run_under_test(&localize(c, &src, &out, &side));
+        let got = cues(&side);
+        assert_eq!(got.len(), 3, "{name}: {got:?}");
+        for ((start, end, text), (ws, we, wt)) in got.iter().zip(want) {
+            assert_eq!((*start, *end), (ws, we), "{name}: {text}");
+            assert!(text.contains(wt), "{name}: {text}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
