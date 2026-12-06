@@ -43,7 +43,12 @@ fn make_source(dir: &Path, name: &str, attach: bool) -> PathBuf {
 }
 
 fn spec(attachments: bool) -> PassSpec {
-    PassSpec { source: Source { format: SourceFormat::Matroska, seek_cs: 0 }, video: None, tracks: vec![SideTrack::Copy { stream: 0, drop_before: None }], attachments }
+    PassSpec {
+        source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
+        video: None,
+        tracks: vec![SideTrack::Copy { stream: 0, drop_before: None }],
+        attachments,
+    }
 }
 
 struct Running {

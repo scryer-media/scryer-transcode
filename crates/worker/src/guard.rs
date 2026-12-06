@@ -44,6 +44,7 @@ mod tests {
             source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
             video: Some(VideoEncode {
                 encoder,
+                stream: None,
                 decode,
                 rate: None,
                 preset: None,

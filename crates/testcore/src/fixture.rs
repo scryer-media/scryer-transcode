@@ -163,8 +163,12 @@ const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
 /// A pass as the worker's translator writes it for the ffmpeg under test.
 pub fn translated(spec: &PassSpec) -> PassCommand {
     let devices = std::collections::HashMap::new();
-    scryer_transcode_command::translate(spec, &local_dialect(), &PassContext { input: scryer_transcode_command::Input::Link(LOCAL_URL), devices: &devices, filters: scryer_transcode_command::Filters::Unknown })
-        .unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
+    scryer_transcode_command::translate(
+        spec,
+        &local_dialect(),
+        &PassContext { input: scryer_transcode_command::Input::Link(LOCAL_URL), devices: &devices, filters: scryer_transcode_command::Filters::Unknown },
+    )
+    .unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
 }
 
 /// A composed pass as a local ffmpeg command line: the link input becomes

@@ -38,6 +38,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
         source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
         video: Some(VideoEncode {
             encoder,
+            stream: None,
             decode,
             rate: q.rate,
             preset,
@@ -134,7 +135,8 @@ fn a_four_two_two_source_keeps_the_chroma_its_encoder_takes() {
     let dir = temp("depth-src");
     let src = source(&dir, "422", "yuv422p");
     assert_eq!(picture(&src), (Some(8), Some("4:2:2")));
-    for (e, name, want) in [(VideoEncoder::X265, "libx265", "4:2:2"), (VideoEncoder::SvtAv1, "libsvtav1", "4:2:0"), (VideoEncoder::Aom, "libaom-av1", "4:2:2")] {
+    for (e, name, want) in [(VideoEncoder::X265, "libx265", "4:2:2"), (VideoEncoder::SvtAv1, "libsvtav1", "4:2:0"), (VideoEncoder::Aom, "libaom-av1", "4:2:2")]
+    {
         let (depth, chroma, fmt) = encoded(&src, e, Decode::Software, BitDepth::Ten);
         assert_eq!((depth, chroma), (Some(10), Some(want)), "{name} ({fmt:?})");
         let (depth, chroma, fmt) = encoded(&src, e, Decode::Software, BitDepth::Source);

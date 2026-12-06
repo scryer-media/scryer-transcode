@@ -449,7 +449,9 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
 }
 
 fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect) {
-    out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    // `V`, not `v`: an attached picture (cover art) is a video stream too.
+    out.opt("-map", v.stream.map_or_else(|| "0:V:0".to_string(), |s| format!("0:{s}")));
+    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     chain.extend_from_slice(steps);
     if !chain.is_empty() {

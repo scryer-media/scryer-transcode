@@ -39,6 +39,7 @@ fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
 fn video(encoder: VideoEncoder) -> VideoEncode {
     VideoEncode {
         encoder,
+        stream: None,
         decode: Decode::Software,
         rate: None,
         preset: None,
@@ -195,7 +196,7 @@ const OLD_A: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -266,7 +267,7 @@ const OLD_B: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -382,7 +383,7 @@ const OLD_D: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -439,7 +440,7 @@ const OLD_E: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -492,7 +493,7 @@ const OLD_F: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -549,7 +550,7 @@ const OLD_G: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -606,7 +607,7 @@ const OLD_H: &[&str] = &[
     "-i",
     "http://127.0.0.1:41234/s/3f9a0c",
     "-map",
-    "0:v:0",
+    "0:V:0",
     "-an",
     "-sn",
     "-dn",
@@ -896,7 +897,8 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
         }
         v
     };
-    let open = |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
+    let open =
+        |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
     const SW_TEN: &str = "format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le";
     const SW_EIGHT: &str = "format=pix_fmts=yuv420p|yuv422p|yuv444p";
     const P010: &str = "format=pix_fmts=p010le";
@@ -1105,7 +1107,7 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "-i",
         URL,
         "-map",
-        "0:v:0",
+        "0:V:0",
         "-an",
         "-sn",
         "-dn",
@@ -1198,12 +1200,7 @@ fn attachments_follow_the_side_tracks() {
     let c = linux(&s).unwrap();
     assert!(c.attachments && c.stdout);
     let side = c.argv.iter().position(|a| a == "0:t?").unwrap() - 1;
-    assert_eq!(
-        &c.argv[side - 4..side + 5],
-        ["-map", "0:1", "-map", "0:2", "-map", "0:t?", "-c:t", "copy", "-c:0"],
-        "{:?}",
-        c.argv
-    );
+    assert_eq!(&c.argv[side - 4..side + 5], ["-map", "0:1", "-map", "0:2", "-map", "0:t?", "-c:t", "copy", "-c:0"], "{:?}", c.argv);
     // Everything else is as the pass without attachments writes it.
     let mut without: Vec<String> = c.argv.clone();
     without.drain(side..side + 4);
@@ -1357,4 +1354,21 @@ fn kinds_a_newer_core_sends_decode_and_are_refused() {
     }
     let minimal = decode(r#"{"source":{"format":"mov"},"video":{"encoder":"hevc_vaapi","decode":{"kind":"hardware"}}}"#);
     assert_eq!(minimal.video.unwrap().decode, Decode::Hardware { device: None });
+}
+
+/// The video map names the stream the spec names, or else the first video
+/// stream that is not an attached picture; a spec without the field (an
+/// older core's) decodes to the second, and a spec with none writes none.
+#[test]
+fn the_video_map_skips_attached_pictures() {
+    let map = |c: &Command| c.argv.windows(2).find(|w| w[0] == "-map").map(|w| w[1].clone()).unwrap();
+    let named = pass(SourceFormat::Mov, 0, Some(VideoEncode { stream: Some(3), ..video(VideoEncoder::X265) }), vec![copy(1, None)]);
+    assert_eq!(map(&linux(&named).unwrap()), "0:3");
+    let first = pass(SourceFormat::Mov, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None)]);
+    assert_eq!(map(&linux(&first).unwrap()), "0:V:0");
+    let json = serde_json::to_string(&first).unwrap();
+    assert!(!json.contains("\"stream\":null"), "{json}");
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mov"},"video":{"encoder":"x265"}}"#).unwrap();
+    assert_eq!(older.video.unwrap().stream, None);
+    assert!(serde_json::to_string(&named).unwrap().contains("\"stream\":3"));
 }

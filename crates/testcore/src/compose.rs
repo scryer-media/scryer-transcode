@@ -362,6 +362,7 @@ fn micros(s: f64) -> u64 {
 pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &Restart, opus: Option<&OpusFacts>) -> PassSpec {
     let video = (!shape.video_copy).then(|| VideoEncode {
         encoder: preset.encoder,
+        stream: None,
         decode: preset.decode.clone(),
         rate: preset.quality.rate,
         preset: preset.quality.preset,

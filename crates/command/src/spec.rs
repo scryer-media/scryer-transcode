@@ -195,6 +195,11 @@ pub struct Source {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoEncode {
     pub encoder: VideoEncoder,
+    /// The source stream encoded, by its index among all the source's
+    /// streams. None: the first video stream that is not an attached
+    /// picture (cover art).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<u32>,
     #[serde(default)]
     pub decode: Decode,
     #[serde(default)]

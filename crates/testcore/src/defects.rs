@@ -23,7 +23,11 @@ fn preset() -> Preset {
 fn guarded(spec: &PassSpec) {
     use scryer_transcode_worker::guard::{PassContext, resolve_pass};
     let devices = std::collections::HashMap::new();
-    let ctx = PassContext { input: scryer_transcode_command::Input::Link("http://127.0.0.1:1/s/0"), devices: &devices, filters: scryer_transcode_command::Filters::Unknown };
+    let ctx = PassContext {
+        input: scryer_transcode_command::Input::Link("http://127.0.0.1:1/s/0"),
+        devices: &devices,
+        filters: scryer_transcode_command::Filters::Unknown,
+    };
     if let Err(e) = resolve_pass(spec, &local_dialect(), &ctx, false) {
         panic!("the worker's guard refuses a composed pass: {e:?}\n{spec:?}");
     }
