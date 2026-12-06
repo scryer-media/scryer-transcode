@@ -52,6 +52,7 @@ mod tests {
                 key_interval: None,
                 colour: None,
                 hdr: None,
+                bit_depth: BitDepth::Source,
                 trim_us: None,
                 key_frames_us: vec![],
                 cuts_us: vec![],

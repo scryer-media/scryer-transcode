@@ -46,6 +46,14 @@ pub struct Shims {
     /// The decode path of a hardware family on an OS; None where ffmpeg has
     /// none.
     pub hwaccel: fn(HwFamily, Os) -> Option<Hwaccel>,
+    /// The filter that changes the pixel format of a family's decoded
+    /// frames on its own device (`<filter>=format=<pixel format>`); None
+    /// where the family has no such conversion.
+    pub device_format: fn(HwFamily) -> Option<&'static str>,
+    /// The device type (`-init_hw_device <type>=…`) of a family whose
+    /// encoders take frames on their device only, so frames in memory are
+    /// uploaded first; None where the encoders also take frames in memory.
+    pub upload_device: fn(HwFamily) -> Option<&'static str>,
     /// The arguments that set ffmpeg's log level and put the level on each
     /// line.
     pub log_level: &'static [&'static str],
@@ -112,6 +120,38 @@ fn base_hwaccel(f: HwFamily, os: Os) -> Option<Hwaccel> {
     }
 }
 
+/// Each filter's `format` option names the pixel format of the frames it
+/// puts out, still on the device: `scale_vaapi` (`vf_scale_vaapi.c`),
+/// `vpp_qsv` (`vf_vpp_qsv.c`), `scale_cuda` (`vf_scale_cuda.c`) and
+/// `scale_d3d11` (`vf_scale_d3d11.c`, ffmpeg 8.0 on; the frames AMF's
+/// D3D11VA decode hands over). `scale_vulkan` converts only from RGB
+/// (`scale_vulkan_init`), and `scale_vt` has no format option, so Vulkan
+/// and VideoToolbox have none.
+fn base_device_format(f: HwFamily) -> Option<&'static str> {
+    match f {
+        HwFamily::Vaapi => Some("scale_vaapi"),
+        HwFamily::Qsv => Some("vpp_qsv"),
+        HwFamily::Nvenc => Some("scale_cuda"),
+        HwFamily::Amf => Some("scale_d3d11"),
+        HwFamily::Videotoolbox | HwFamily::Vulkan | HwFamily::Unknown => None,
+    }
+}
+
+/// The VAAPI and Vulkan encoders list only their device's frames
+/// (`HW_CONFIG_ENCODER_FRAMES` alone in `vaapi_encode.c` and
+/// `vulkan_encode.c`, and only that pixel format), and ffmpeg's command
+/// line uploads nothing by itself. NVENC, QSV, AMF and VideoToolbox also
+/// take frames in memory (`ff_nvenc_pix_fmts`, `qsvenc_*.c`,
+/// `ff_amf_pix_fmts`, `hevc_pix_fmts` in `videotoolboxenc.c`, each with
+/// P010).
+fn base_upload_device(f: HwFamily) -> Option<&'static str> {
+    match f {
+        HwFamily::Vaapi => Some("vaapi"),
+        HwFamily::Vulkan => Some("vulkan"),
+        _ => None,
+    }
+}
+
 /// `-loglevel level+info`: the `level` flag puts `[<level>] ` on the first
 /// line of each message (`fftools/opt_common.c` `opt_loglevel`,
 /// `libavutil/log.c` `format_line`). Without a leading `+` the flags are
@@ -166,6 +206,8 @@ pub const BASE: Shims = Shims {
     encoder_name: base_encoder_name,
     forced_idr: base_forced_idr,
     hwaccel: base_hwaccel,
+    device_format: base_device_format,
+    upload_device: base_upload_device,
     log_level: BASE_LOG_LEVEL,
     classify_log: base_classify_log,
     read_failed: base_read_failed,
@@ -223,6 +265,14 @@ impl Dialect {
 
     pub fn hwaccel(&self, f: HwFamily) -> Option<Hwaccel> {
         (self.shims.hwaccel)(f, self.os)
+    }
+
+    pub fn device_format(&self, f: HwFamily) -> Option<&'static str> {
+        (self.shims.device_format)(f)
+    }
+
+    pub fn upload_device(&self, f: HwFamily) -> Option<&'static str> {
+        (self.shims.upload_device)(f)
     }
 
     pub fn log_level(&self) -> &'static [&'static str] {

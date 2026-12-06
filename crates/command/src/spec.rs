@@ -206,6 +206,10 @@ pub struct VideoEncode {
     pub colour: Option<Colour>,
     #[serde(default)]
     pub hdr: Option<Hdr>,
+    /// The bit depth of the encoded picture. A worker that does not know
+    /// this field ignores it and encodes at the source's depth.
+    #[serde(default)]
+    pub bit_depth: BitDepth,
     /// Frames before this source time (µs) are not encoded: the segments
     /// before it are already held.
     #[serde(default)]
@@ -220,6 +224,26 @@ pub struct VideoEncode {
     /// The number of the pass's first segment.
     #[serde(default)]
     pub first_segment: u32,
+}
+
+/// The bit depth of the encoded picture. Chroma subsampling is not part of
+/// it: see the translator for what each encoder path does with a 4:2:2 or
+/// 4:4:4 source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitDepth {
+    /// The source's own depth: the pass converts nothing.
+    #[default]
+    Source,
+    /// 8 bits. Software encoders only, and only for a picture the pass
+    /// states is SDR: `colour.transfer` is BT.709 and there is no HDR
+    /// metadata. Anything else could be an HDR picture cut to 8 bits.
+    Eight,
+    /// 10 bits, from any source depth and with every encoder.
+    Ten,
+    /// A depth a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where decoding runs. Hardware decode uses the encoder's own family, on
@@ -567,6 +591,19 @@ impl VideoEncode {
                     return params("the mastering display is out of range");
                 }
             }
+        }
+        match self.bit_depth {
+            BitDepth::Source | BitDepth::Ten => {}
+            BitDepth::Eight => {
+                if !e.is_software() {
+                    return no(codes::BIT_DEPTH, "8-bit output is made by software encoders only");
+                }
+                let sdr = self.colour.and_then(|c| c.transfer) == Some(Transfer::Bt709) && self.hdr.is_none();
+                if !sdr {
+                    return no(codes::BIT_DEPTH, "8-bit output needs a picture the pass states is SDR: transfer BT.709 and no HDR metadata");
+                }
+            }
+            BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
         }
         if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
             return no(codes::BOUNDS, "the trim is past the bound");

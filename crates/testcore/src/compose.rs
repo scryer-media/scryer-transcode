@@ -370,6 +370,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         key_interval: None,
         colour: None,
         hdr: None,
+        bit_depth: scryer_transcode_command::BitDepth::Source,
         trim_us: (r.vj > 0).then(|| micros(b[r.vj - 1])),
         // Key frames are forced at source times; cut times count from the
         // first frame this pass writes (`segment_origin`).

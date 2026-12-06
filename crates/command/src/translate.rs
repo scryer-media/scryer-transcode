@@ -262,19 +262,48 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
         None => None,
     };
-    if let Some(v) = &spec.video
-        && let Decode::Hardware { device } = &v.decode
-    {
-        let family = v.encoder.family().ok_or_else(|| Refusal::new(codes::ENCODER_PARAMS, "hardware decode needs a hardware encoder"))?;
-        let accel =
-            dialect.hwaccel(family).ok_or_else(|| Refusal::new(codes::HWACCEL, format!("no {family:?} decode path in this worker's ffmpeg on this OS")))?;
-        out.opt("-hwaccel", accel.name);
-        if let Some(id) = device {
-            let path = ctx.devices.get(id).ok_or_else(|| Refusal::new(codes::DEVICE, format!("device {id:?} is not one this worker proved")))?;
-            out.push("-hwaccel_device");
-            out.hidden(path, id);
+    let frames = spec.video.as_ref().map(|v| frames(v, dialect));
+    if let (Some(v), Some(f)) = (&spec.video, &frames) {
+        let accel = match &v.decode {
+            Decode::Hardware { device } => {
+                let family = v.encoder.family().ok_or_else(|| Refusal::new(codes::ENCODER_PARAMS, "hardware decode needs a hardware encoder"))?;
+                let accel = dialect
+                    .hwaccel(family)
+                    .ok_or_else(|| Refusal::new(codes::HWACCEL, format!("no {family:?} decode path in this worker's ffmpeg on this OS")))?;
+                let device = match device {
+                    Some(id) => Some((
+                        id.as_str(),
+                        ctx.devices.get(id).ok_or_else(|| Refusal::new(codes::DEVICE, format!("device {id:?} is not one this worker proved")))?.as_str(),
+                    )),
+                    None => None,
+                };
+                Some((accel, device))
+            }
+            _ => None,
+        };
+        let decode_device = accel.and_then(|(_, d)| d);
+        if let Some(kind) = f.open {
+            // One device for decode, filters and encoder: the decoder's
+            // when it has one.
+            out.push("-init_hw_device");
+            match decode_device {
+                Some((id, path)) => out.hidden(&format!("{kind}={DEVICE_NAME}:{path}"), &format!("{kind}={DEVICE_NAME}:{id}")),
+                None => out.push(format!("{kind}={DEVICE_NAME}")),
+            }
+            out.opt("-filter_hw_device", DEVICE_NAME);
         }
-        out.opt("-hwaccel_output_format", accel.output_format);
+        if let Some((accel, _)) = accel {
+            out.opt("-hwaccel", accel.name);
+            if f.open.is_some() {
+                out.opt("-hwaccel_device", DEVICE_NAME);
+            } else if let Some((id, path)) = decode_device {
+                out.push("-hwaccel_device");
+                out.hidden(path, id);
+            }
+            if !f.download {
+                out.opt("-hwaccel_output_format", accel.output_format);
+            }
+        }
     }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
@@ -292,8 +321,8 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         }
     }
     let mut segment_list = None;
-    if let (Some(v), Some(name)) = (&spec.video, encoder) {
-        video(&mut out, v, name, dialect);
+    if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
+        video(&mut out, v, name, &f.steps, dialect);
         segment_list = Some(SEGMENT_LIST);
     }
     let stdout = !spec.tracks.is_empty();
@@ -303,10 +332,80 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list })
 }
 
-fn video(out: &mut Out, v: &VideoEncode, name: &str, dialect: &Dialect) {
+/// The name of the device a pass opens itself (`-init_hw_device`).
+pub const DEVICE_NAME: &str = "tx";
+
+/// The 10-bit semi-planar 4:2:0 format every hardware family encodes from.
+const P010: &str = "p010le";
+/// Its 8-bit counterpart.
+const NV12: &str = "nv12";
+/// What a software encoder is handed at each depth: the planar 4:2:0, 4:2:2
+/// and 4:4:4 formats. ffmpeg's negotiation keeps only those the encoder
+/// takes and, of those, picks the one closest to the source, so the chroma
+/// subsampling is chosen exactly as it is without the step and only the
+/// depth changes.
+const SOFTWARE_TEN: &[&str] = &["yuv420p10le", "yuv422p10le", "yuv444p10le"];
+const SOFTWARE_EIGHT: &[&str] = &["yuv420p", "yuv422p", "yuv444p"];
+
+/// How the decoded frames reach the encoder.
+struct Frames {
+    /// Open a device of this type as [`DEVICE_NAME`] for the filters'
+    /// upload (and the decoder, when it decodes in hardware).
+    open: Option<&'static str>,
+    /// The hardware decoder hands its frames over in memory (no
+    /// `-hwaccel_output_format`).
+    download: bool,
+    /// Filter steps after the trim.
+    steps: Vec<String>,
+}
+
+/// `format=pix_fmts=a|b`: the frames are converted to the first of the
+/// formats the next step takes that is closest to what comes in.
+fn formats(list: &[&str]) -> String {
+    filter("format", &[("pix_fmts", list.join("|"))])
+}
+
+/// The frame path of a pass's video at its bit depth. Software encoders
+/// convert in memory. A hardware family converts on its device where it
+/// can; where it cannot, its decoder hands the frames over in memory, they
+/// are converted there and uploaded again (by `hwupload`, or by the encoder
+/// itself where it takes frames in memory). VAAPI and Vulkan encoders take
+/// only frames on their device, so a pass decoding in software uploads to
+/// them at any depth. [`PassSpec::validate`] has refused 8 bits for every
+/// hardware encoder and a depth this build does not know.
+fn frames(v: &VideoEncode, dialect: &Dialect) -> Frames {
+    let plain = Frames { open: None, download: false, steps: vec![] };
+    let Some(family) = v.encoder.family() else {
+        return match v.bit_depth {
+            BitDepth::Ten => Frames { steps: vec![formats(SOFTWARE_TEN)], ..plain },
+            BitDepth::Eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
+            BitDepth::Source | BitDepth::Unknown => plain,
+        };
+    };
+    let ten = v.bit_depth == BitDepth::Ten;
+    let upload = dialect.upload_device(family);
+    match (&v.decode, upload) {
+        (Decode::Hardware { .. }, _) if !ten => plain,
+        (Decode::Hardware { .. }, _) => match dialect.device_format(family) {
+            Some(on_device) => Frames { steps: vec![filter(on_device, &[("format", P010.into())])], ..plain },
+            None => {
+                let mut steps = vec![formats(&[P010])];
+                steps.extend(upload.map(|_| "hwupload".to_string()));
+                Frames { open: upload, download: true, steps }
+            }
+        },
+        (_, Some(kind)) => Frames { open: Some(kind), steps: vec![formats(if ten { &[P010] } else { &[NV12, P010] }), "hwupload".into()], ..plain },
+        (_, None) if ten => Frames { steps: vec![formats(&[P010])], ..plain },
+        (_, None) => plain,
+    }
+}
+
+fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect) {
     out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
-    if let Some(t) = v.trim_us {
-        out.opt("-vf", filter("trim", &[("start", micros(t))]));
+    let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    chain.extend_from_slice(steps);
+    if !chain.is_empty() {
+        out.opt("-vf", chain.join(","));
     }
     out.opt("-c:v", name);
     match v.preset {

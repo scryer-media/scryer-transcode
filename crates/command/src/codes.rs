@@ -27,8 +27,13 @@ pub const HWACCEL: &str = "GUARD_HWACCEL";
 /// A part of the pass this build does not know: a newer core's video mode,
 /// decode kind or side track kind.
 pub const SPEC: &str = "GUARD_SPEC";
+/// An output bit depth the pass cannot have as asked: 8 bits from a
+/// hardware encoder, 8 bits of a picture the pass does not state is SDR
+/// (it could be an HDR source cut to 8 bits), or a depth this build does not
+/// know.
+pub const BIT_DEPTH: &str = "GUARD_BIT_DEPTH";
 
-pub const ALL: &[&str] = &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC];
+pub const ALL: &[&str] = &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH];
 
 /// A refused pass: one of this module's codes and a sentence for people.
 #[derive(Debug, Clone, PartialEq, Eq)]

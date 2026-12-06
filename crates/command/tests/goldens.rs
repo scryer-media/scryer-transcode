@@ -35,6 +35,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         key_interval: None,
         colour: None,
         hdr: None,
+        bit_depth: BitDepth::Source,
         trim_us: None,
         key_frames_us: vec![],
         cuts_us: vec![],
@@ -844,6 +845,222 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-cpu-used", "4", "-crf", "32", "-force_key_frames", "2.000000"]);
     let odd = VideoEncode { rate: Some(RateControl::Bitrate { bits_per_second: 1_500_500 }), ..video(VideoEncoder::Av1Vaapi) };
     assert_eq!(settings(odd), ["-c:v", "av1_vaapi", "-b:v", "1500500"]);
+}
+
+/// The arguments before the input's demuxer (`-f`) after the fixed prefix,
+/// and the video filter chain, of a pass's argv.
+fn frame_path(c: &Command) -> (Vec<String>, Option<String>) {
+    let from = c.argv.iter().position(|a| a == "-noaccurate_seek").unwrap() + 1;
+    let to = c.argv.iter().position(|a| a == "-f").unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").map(|i| c.argv[i + 1].clone());
+    (c.argv[from..to].to_vec(), vf)
+}
+
+fn depth(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec {
+    // 8 bits needs a picture the pass states is SDR.
+    let colour = (bit_depth == BitDepth::Eight).then_some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() });
+    pass(SourceFormat::Matroska, 0, Some(VideoEncode { decode, bit_depth, colour, ..video(encoder) }), vec![copy(1, None)])
+}
+
+/// Each encoder at each bit depth, decoding in software and in its own
+/// family's hardware: the arguments that open devices and pick the decode
+/// path, and the filter chain. Software encoders are offered every planar
+/// chroma layout at the depth; hardware families convert to P010 on their
+/// device (VAAPI, QSV, CUDA, D3D11), or take the decoder's frames in memory,
+/// convert and upload them again (Vulkan by `hwupload`, VideoToolbox by its
+/// encoder). VAAPI and Vulkan encoders take device frames only, so software
+/// decode uploads to them at every depth.
+#[test]
+fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
+    use VideoEncoder::*;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let accel = |name: &str, dev: bool, out: Option<&str>| {
+        let mut v = s(&["-hwaccel", name]);
+        if dev {
+            v.extend(s(&["-hwaccel_device", DEVICE]));
+        }
+        if let Some(o) = out {
+            v.extend(s(&["-hwaccel_output_format", o]));
+        }
+        v
+    };
+    let open = |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
+    const SW_TEN: &str = "format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le";
+    const SW_EIGHT: &str = "format=pix_fmts=yuv420p|yuv422p|yuv444p";
+    const P010: &str = "format=pix_fmts=p010le";
+    type Row = (VideoEncoder, Os, Decode, BitDepth, Vec<String>, Option<&'static str>);
+    let mut rows: Vec<Row> = vec![];
+    for e in [SvtAv1, Aom, X265] {
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(SW_TEN)));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Eight, vec![], Some(SW_EIGHT)));
+    }
+    for e in [Av1Vaapi, HevcVaapi] {
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("vaapi", true, Some("vaapi")), None));
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Ten, accel("vaapi", true, Some("vaapi")), Some("scale_vaapi=format=p010le")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, open("vaapi", None), Some("format=pix_fmts=nv12|p010le,hwupload")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, open("vaapi", None), Some("format=pix_fmts=p010le,hwupload")));
+    }
+    for e in [Av1Qsv, HevcQsv] {
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("qsv", true, Some("qsv")), None));
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Ten, accel("qsv", true, Some("qsv")), Some("vpp_qsv=format=p010le")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    }
+    for e in [Av1Nvenc, HevcNvenc] {
+        rows.push((e, Os::Linux, hw(None), BitDepth::Source, accel("cuda", false, Some("cuda")), None));
+        rows.push((e, Os::Linux, hw(None), BitDepth::Ten, accel("cuda", false, Some("cuda")), Some("scale_cuda=format=p010le")));
+        rows.push((e, Os::Windows, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Windows, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    }
+    rows.push((HevcVideotoolbox, Os::Macos, hw(None), BitDepth::Source, accel("videotoolbox", false, Some("videotoolbox_vld")), None));
+    rows.push((HevcVideotoolbox, Os::Macos, hw(None), BitDepth::Ten, accel("videotoolbox", false, None), Some(P010)));
+    rows.push((HevcVideotoolbox, Os::Macos, Decode::Software, BitDepth::Source, vec![], None));
+    rows.push((HevcVideotoolbox, Os::Macos, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    for e in [Av1Vulkan, HevcVulkan] {
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("vulkan", true, Some("vulkan")), None));
+        let mut ten = open("vulkan", Some(DEVICE));
+        ten.extend(s(&["-hwaccel", "vulkan", "-hwaccel_device", "tx"]));
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Ten, ten, Some("format=pix_fmts=p010le,hwupload")));
+        let mut ten = open("vulkan", None);
+        ten.extend(s(&["-hwaccel", "vulkan", "-hwaccel_device", "tx"]));
+        rows.push((e, Os::Windows, hw(None), BitDepth::Ten, ten, Some("format=pix_fmts=p010le,hwupload")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, open("vulkan", None), Some("format=pix_fmts=nv12|p010le,hwupload")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, open("vulkan", None), Some("format=pix_fmts=p010le,hwupload")));
+    }
+    for e in [Av1Amf, HevcAmf] {
+        rows.push((e, Os::Windows, hw(None), BitDepth::Source, accel("d3d11va", false, Some("d3d11")), None));
+        rows.push((e, Os::Windows, hw(None), BitDepth::Ten, accel("d3d11va", false, Some("d3d11")), Some("scale_d3d11=format=p010le")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    }
+    for e in VideoEncoder::ALL {
+        for d in [BitDepth::Source, BitDepth::Ten] {
+            assert!(rows.iter().any(|r| r.0 == e && r.2 == Decode::Software && r.3 == d), "{e:?} {d:?} in software decode");
+            assert!(e.is_software() || rows.iter().any(|r| r.0 == e && r.2 != Decode::Software && r.3 == d), "{e:?} {d:?} in hardware decode");
+        }
+    }
+    for (e, os, decode, bit_depth, pre, vf) in rows {
+        for release in RELEASES {
+            let c = run(&depth(e, decode.clone(), bit_depth), release, os).unwrap_or_else(|r| panic!("{e:?} {decode:?} {bit_depth:?} {os:?}: {r:?}"));
+            assert_eq!(frame_path(&c), (pre.clone(), vf.map(String::from)), "{e:?} {decode:?} {bit_depth:?} {os:?}");
+            // The source depth leaves today's argv as it was, apart from the
+            // upload VAAPI and Vulkan encoders need from software decode.
+            if bit_depth == BitDepth::Source && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan))) {
+                assert!(!c.argv.iter().any(|a| a.contains("format=") || a.contains("hw_device")), "{e:?}: {:?}", c.argv);
+            }
+        }
+    }
+}
+
+/// The whole argv of a trimmed Vulkan pass decoding on a proven device at 10
+/// bits: the decoder and the upload share the device the pass opens, the
+/// trim comes before the conversion, and logs show the device id.
+#[test]
+fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
+    let mut spec = depth(VideoEncoder::HevcVulkan, hw(Some("gpu0")), BitDepth::Ten);
+    spec.video.as_mut().unwrap().trim_us = Some(4_000_003);
+    let c = linux(&spec).unwrap();
+    let want = [
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "level+info",
+        "-copyts",
+        "-noaccurate_seek",
+        "-init_hw_device",
+        "vulkan=tx:/dev/dri/renderD128",
+        "-filter_hw_device",
+        "tx",
+        "-hwaccel",
+        "vulkan",
+        "-hwaccel_device",
+        "tx",
+        "-f",
+        "matroska",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-fps_mode",
+        "passthrough",
+        "-vf",
+        "trim=start=4.000003,format=pix_fmts=p010le,hwupload",
+        "-c:v",
+        "hevc_vulkan",
+        "-avoid_negative_ts",
+        "disabled",
+        "-f",
+        "segment",
+        "-segment_times",
+        "999999",
+        "-segment_start_number",
+        "0",
+        "-segment_format",
+        "matroska",
+        "-segment_list",
+        "v.csv",
+        "-segment_list_type",
+        "csv",
+        "v%04d.mkv",
+        "-map",
+        "0:1",
+        "-c:0",
+        "copy",
+        "-strict",
+        "experimental",
+        "-avoid_negative_ts",
+        "disabled",
+        "-f",
+        "matroska",
+        "pipe:1",
+    ];
+    assert_eq!(c.argv, want);
+    let shown: Vec<String> = want.iter().map(|a| a.replace(URL, "<source>").replace(DEVICE, "gpu0")).collect();
+    assert_eq!(c.shown, shown);
+    // A device the worker did not prove is refused before anything opens.
+    let mut other = spec.clone();
+    other.video.as_mut().unwrap().decode = hw(Some("gpu1"));
+    assert_eq!(linux(&other).unwrap_err().code, codes::DEVICE);
+}
+
+/// 8 bits only from software encoders and only of a picture the pass states
+/// is SDR; a depth a newer core sends decodes and is refused.
+#[test]
+fn eight_bits_is_refused_where_it_could_be_wrong() {
+    use VideoEncoder::*;
+    for e in VideoEncoder::ALL.into_iter().filter(|e| !e.is_software()) {
+        assert_eq!(linux(&depth(e, Decode::Software, BitDepth::Eight)).unwrap_err().code, codes::BIT_DEPTH, "{e:?}");
+    }
+    let eight = |e: VideoEncoder, colour: Option<Colour>, hdr: Option<Hdr>| {
+        let mut s = depth(e, Decode::Software, BitDepth::Eight);
+        let v = s.video.as_mut().unwrap();
+        v.colour = colour;
+        v.hdr = hdr;
+        linux(&s).map(|_| ()).map_err(|r| r.code)
+    };
+    let sdr = Some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() });
+    for e in [SvtAv1, Aom, X265] {
+        assert_eq!(eight(e, sdr, None), Ok(()), "{e:?}");
+        assert_eq!(eight(e, None, None), Err(codes::BIT_DEPTH), "{e:?}: no transfer stated");
+        assert_eq!(eight(e, Some(Colour { primaries: Some(Primaries::Bt709), ..Colour::default() }), None), Err(codes::BIT_DEPTH), "{e:?}");
+        for t in [Transfer::Smpte2084, Transfer::AribStdB67] {
+            assert_eq!(eight(e, Some(Colour { transfer: Some(t), ..Colour::default() }), None), Err(codes::BIT_DEPTH), "{e:?} {t:?}");
+        }
+    }
+    assert_eq!(eight(X265, sdr, Some(Hdr::default())), Err(codes::BIT_DEPTH), "HDR metadata");
+    let newer: PassSpec = serde_json::from_str(r#"{"source":{"format":"matroska"},"video":{"encoder":"x265","bit_depth":"twelve"}}"#).unwrap();
+    assert_eq!(newer.video.as_ref().unwrap().bit_depth, BitDepth::Unknown);
+    assert_eq!(linux(&newer).unwrap_err().code, codes::BIT_DEPTH);
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"matroska"},"video":{"encoder":"x265"}}"#).unwrap();
+    assert_eq!(older.video.unwrap().bit_depth, BitDepth::Source, "an older core's pass keeps the source depth");
+    let ten = serde_json::to_string(&depth(X265, Decode::Software, BitDepth::Ten)).unwrap();
+    assert!(ten.contains(r#""bit_depth":"ten""#), "{ten}");
 }
 
 #[test]
