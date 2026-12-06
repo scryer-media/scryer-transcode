@@ -21,7 +21,9 @@
 pub mod codes;
 pub mod dialect;
 pub mod fields;
+pub mod progress;
 pub mod release;
+pub mod segments;
 pub mod spec;
 pub mod translate;
 

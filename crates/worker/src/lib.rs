@@ -1,6 +1,5 @@
 //! The transcode worker.
 
-pub mod attachments;
 pub mod cache;
 pub mod child;
 pub mod client;

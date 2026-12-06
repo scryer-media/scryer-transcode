@@ -16,6 +16,7 @@
 
 pub mod accept;
 pub mod api;
+pub mod attachments;
 pub mod body;
 pub mod capabilities;
 pub mod checkin;
@@ -29,6 +30,7 @@ pub mod mapped;
 pub mod messages;
 pub mod metrics;
 pub mod park;
+pub mod pass;
 pub mod record;
 pub mod text;
 pub mod version;

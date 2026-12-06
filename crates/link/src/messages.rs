@@ -247,7 +247,7 @@ pub enum PassEnd {
     PassRefused,
     /// ffmpeg exited non-zero or was killed by a signal.
     PassFfmpegFailed,
-    /// No source read, output or log line for the stall limit; ffmpeg stopped.
+    /// No source read, output or progress for the stall limit; ffmpeg stopped.
     PassStalled,
     /// An upload failed; ffmpeg stopped.
     PassUploadFailed,

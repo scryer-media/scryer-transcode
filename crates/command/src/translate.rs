@@ -1,7 +1,7 @@
 //! The generic translator: a [`PassSpec`] to one ffmpeg command line.
 //!
 //! It owns the whole command: the fixed prefix (`-nostdin -n`, the log
-//! level), exactly one input behind a pinned demuxer (the worker's loopback
+//! level, the progress report on standard error), exactly one input behind a pinned demuxer (the worker's loopback
 //! URL with `-protocol_whitelist http,tcp`, or a mapped source file with
 //! `-protocol_whitelist file`; see [`Input`]), every option, the filter
 //! and bitstream filter text and its escaping, the scratch names, and
@@ -294,6 +294,7 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
     out.all(["-copyts", "-noaccurate_seek"]);
     if spec.source.seek_cs > 0 {
         out.opt("-ss", centis(spec.source.seek_cs));

@@ -40,9 +40,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
+use scryer_transcode_command::progress::{Line, ProgressReader};
+use scryer_transcode_command::segments::{closed_segments, segment_index};
 use scryer_transcode_command::{Dialect, Filters, Input, LogLevel};
 use scryer_transcode_link::Identity;
-use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SEGMENTS, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
+use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
+use scryer_transcode_link::attachments::Scanned;
 use scryer_transcode_link::checkin::{
     self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure,
     WriteTest,
@@ -57,13 +60,13 @@ use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, JobRefusal, Notice, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, SourceMode, SourceUse, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
+use scryer_transcode_link::pass::{Around, Ended, PassWatch, Stall, end_of};
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::attachments::Scanned;
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
 use crate::client::{Block, Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
@@ -1577,11 +1580,10 @@ impl Worker {
         let errors = read_stderr(stderr, &watch, &self.log, dialect, job, run);
         let main = async {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
-            let mut last = watch.activity(&h.cache);
-            let mut quiet_since = Instant::now();
+            let mut stalls = Stall::new(watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)), Instant::now(), stall);
             let out = loop {
                 tokio::select! {
-                    s = child.wait() => break Ended::Exited(s),
+                    s = child.wait() => break Ended::from_wait(&s),
                     _ = h.cancel.cancelled() => {
                         let _ = child.kill().await;
                         break Ended::Cancelled;
@@ -1591,18 +1593,14 @@ impl Worker {
                         break Ended::Aborted;
                     }
                     _ = tick.tick() => {
-                        let now = watch.activity(&h.cache);
-                        if now != last {
-                            last = now;
-                            quiet_since = Instant::now();
-                        } else if quiet_since.elapsed() >= stall {
+                        if stalls.stalled(watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)), Instant::now()) {
                             let _ = child.kill().await;
                             break Ended::Stalled;
                         }
                     }
                 }
             };
-            if !matches!(out, Ended::Exited(_)) {
+            if !matches!(out, Ended::Exited { .. }) {
                 quit.cancel();
             }
             watch.exited.store(true, Ordering::SeqCst);
@@ -1611,14 +1609,11 @@ impl Worker {
         };
         let (side_r, seg_r, tail, end) = tokio::join!(side, segments, errors, main);
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
-        report.exit_code = match &end {
-            Ended::Exited(Ok(s)) => s.code(),
-            _ => None,
-        };
-        if let Ended::Exited(Ok(s)) = &end {
-            m::ffmpeg_exits(if s.success() {
+        report.exit_code = end.exit_code();
+        if let Ended::Exited { success, code } = end {
+            m::ffmpeg_exits(if success {
                 "ok"
-            } else if s.code().is_some() {
+            } else if code.is_some() {
                 "error"
             } else {
                 "signal"
@@ -1654,28 +1649,9 @@ impl Worker {
                 failed
             }
         };
-        report.end = match &end {
-            Ended::Cancelled => PassEnd::PassCancelled,
-            Ended::Stalled => PassEnd::PassStalled,
-            _ if scratch_low => PassEnd::PassScratchLow,
-            Ended::Aborted => PassEnd::PassUploadFailed,
-            _ if side_r.is_err() || seg_r.is_err() => PassEnd::PassUploadFailed,
-            Ended::Exited(Err(_)) => PassEnd::PassWorkerError,
-            // ffmpeg was given less source than it asked for: whatever it
-            // made of that, the output is not the whole pass.
-            Ended::Exited(Ok(_)) if source_failed => PassEnd::PassSourceFailed,
-            Ended::Exited(Ok(s)) if !s.success() => PassEnd::PassFfmpegFailed,
-            Ended::Exited(Ok(_)) => PassEnd::PassDone,
-        };
-        let note = match (&end, report.end) {
-            (Ended::Stalled, _) => format!("no source read, output or log line for {}s; ffmpeg stopped\n", stall.as_secs()),
-            (_, PassEnd::PassScratchLow) => "the scratch's free space fell below its floor; ffmpeg stopped\n".into(),
-            (Ended::Aborted, _) => "an upload failed; ffmpeg stopped\n".into(),
-            (Ended::Cancelled, _) => "cancelled\n".into(),
-            (Ended::Exited(Err(e)), _) => format!("could not wait for ffmpeg: {:?}\n", e.kind()),
-            (_, PassEnd::PassSourceFailed) => "a source read failed; the output is not complete\n".into(),
-            (Ended::Exited(Ok(_)), _) => String::new(),
-        };
+        let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed };
+        let (end, note) = end_of(end, around, stall);
+        report.end = end;
         report.detail = format!("{}{note}", self.log.clean(&tail));
         if !matches!(report.end, PassEnd::PassDone | PassEnd::PassWorkerError | PassEnd::PassCancelled) {
             // The kept tail goes up as ffmpeg records even when the core
@@ -1757,44 +1733,6 @@ fn lower_priority(cmd: &mut tokio::process::Command) {
 enum PassSource {
     Link { route: crate::loopback::RouteHandle, url: String },
     Mapped(Arc<mapped::Opened>),
-}
-
-enum Ended {
-    Exited(std::io::Result<std::process::ExitStatus>),
-    Cancelled,
-    Aborted,
-    Stalled,
-}
-
-/// What a running pass has done so far (for the stall watchdog and peaks).
-#[derive(Default)]
-struct PassWatch {
-    side_bytes: AtomicU64,
-    stderr_bytes: AtomicU64,
-    stderr_unsent: AtomicU64,
-    segments_up: AtomicU64,
-    scratch_now: AtomicU64,
-    peak_scratch: AtomicU64,
-    exited: std::sync::atomic::AtomicBool,
-    /// Rung when ffmpeg exits, for the last look at its segments.
-    exit: Notify,
-    /// The scratch's free space fell below its floor and the pass stopped.
-    scratch_low: std::sync::atomic::AtomicBool,
-    /// ffmpeg logged that a read of its input failed.
-    input_read_failed: AtomicBool,
-}
-
-impl PassWatch {
-    /// Changes whenever ffmpeg read source, wrote output or logged a line.
-    fn activity(&self, cache: &JobCache) -> (u64, u64, u64, u64, u64) {
-        (
-            cache.served_bytes.load(Ordering::Relaxed),
-            self.side_bytes.load(Ordering::Relaxed),
-            self.stderr_bytes.load(Ordering::Relaxed),
-            self.segments_up.load(Ordering::Relaxed),
-            self.scratch_now.load(Ordering::Relaxed),
-        )
-    }
 }
 
 /// Splits ffmpeg's standard error into lines at `\n` or `\r` (progress
@@ -1902,24 +1840,33 @@ impl<'a> StderrForward<'a> {
 }
 
 /// Forward ffmpeg's standard error (see [`StderrForward`]) and keep its
-/// tail for the report.
+/// tail for the report. The `-progress` report lines go to `watch` only:
+/// they are neither forwarded nor kept.
 async fn read_stderr(mut stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, dialect: &Dialect, job: &str, run: u32) -> String {
     let mut keep: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 8192];
     let mut lines = Lines::default();
     let mut fwd = StderrForward::new(log, dialect, watch, job, run);
+    let mut progress = ProgressReader::default();
+    let mut each = |l: &str| match progress.line(l) {
+        Line::Field => {}
+        Line::Block(p) => watch.progress(&p),
+        Line::Log => {
+            keep.extend_from_slice(l.as_bytes());
+            keep.push(b'\n');
+            if keep.len() > 2 * STDERR_KEEP {
+                keep.drain(..keep.len() - STDERR_KEEP);
+            }
+            fwd.line(l);
+        }
+    };
     while let Ok(n) = stderr.read(&mut buf).await {
         if n == 0 {
             break;
         }
-        watch.stderr_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        keep.extend_from_slice(&buf[..n]);
-        if keep.len() > 2 * STDERR_KEEP {
-            keep.drain(..keep.len() - STDERR_KEEP);
-        }
-        lines.feed(&buf[..n], |l| fwd.line(l));
+        lines.feed(&buf[..n], &mut each);
     }
-    lines.flush(&mut |l: &str| fwd.line(l));
+    lines.flush(&mut each);
     fwd.flush();
     tail_from_line(&keep, STDERR_KEEP)
 }
@@ -1992,25 +1939,6 @@ async fn upload_side(
         oldest = if pending.is_empty() { None } else { Some(Instant::now()) };
     }
     Ok((sent, digest.finalize()))
-}
-
-/// Video segment index from its file name (`v0003.mkv` -> 3).
-pub fn segment_index(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix('v')?.strip_suffix(".mkv")?;
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().filter(|n| *n < MAX_SEGMENTS)
-}
-
-/// Complete lines of ffmpeg's segment list (csv: `name,start,end`), names
-/// only. A line still being written is left for the next look.
-pub fn closed_segments(csv: &str) -> Vec<&str> {
-    let complete = match csv.rfind('\n') {
-        Some(i) => &csv[..i],
-        None => return vec![],
-    };
-    complete.lines().filter_map(|l| l.split(',').next()).filter(|n| !n.is_empty()).collect()
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
@@ -2154,16 +2082,6 @@ mod tests {
         assert_eq!(remove_unlisted_job_dirs(&jobs2, &HashSet::new()), 0);
         assert!(jobs.join(&kept).exists());
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn segment_names_and_lists() {
-        assert_eq!(segment_index("v0003.mkv"), Some(3));
-        assert_eq!(segment_index("v.mkv"), None);
-        assert_eq!(segment_index("x0003.mkv"), None);
-        assert_eq!(segment_index("v99999999999.mkv"), None);
-        assert_eq!(closed_segments("v0000.mkv,0,6\nv0001.mkv,6,12\nv0002.mk"), vec!["v0000.mkv", "v0001.mkv"]);
-        assert!(closed_segments("v0000.mkv,0,6").is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Each pass translated for every release line and OS. The literals under
 //! `OLD_*` are the argv the string composer wrote for the same passes; the
-//! translator writes them byte for byte, with the log level added.
+//! translator writes them byte for byte, with the log level and progress report added.
 
 use std::collections::HashMap;
 
@@ -686,7 +686,8 @@ const OLD_I: &[&str] = &[
     "pipe:1",
 ];
 
-/// The old argv with the log level after `-nostdin -n`. Case e's old argv
+/// The old argv with the log level and the progress report after
+/// `-nostdin -n`. Case e's old argv
 /// also ended in an empty side output, which let ffmpeg map streams on its
 /// own; a pass with no side tracks now writes none.
 fn expected(name: char) -> Vec<String> {
@@ -703,7 +704,7 @@ fn expected(name: char) -> Vec<String> {
         _ => unreachable!(),
     };
     let mut v: Vec<String> = old.iter().map(|s| s.to_string()).collect();
-    v.splice(2..2, ["-loglevel".to_string(), "level+info".to_string()]);
+    v.splice(2..2, ["-loglevel", "level+info", "-progress", "pipe:2"].map(String::from));
     if name == 'e' {
         let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
         assert!(v.ends_with(&side.map(String::from)));
@@ -1090,6 +1091,8 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "-n",
         "-loglevel",
         "level+info",
+        "-progress",
+        "pipe:2",
         "-copyts",
         "-noaccurate_seek",
         "-init_hw_device",
