@@ -533,3 +533,104 @@ fn opus_timeline_over_a_long_pass_aac_in_mp4() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(end_ms.abs() <= 20.0 && drift.abs() <= 1, "drift: end {end_ms:+.1} ms, content {drift} samples");
 }
+
+/// Frame numbers held by each listed segment of a local run, in list order.
+/// Frame `n` of [`numbered_avi`] is a flat picture of luma `16 + n`.
+fn segment_frame_numbers(spec: &PassSpec, src: &Path) -> Vec<Vec<i64>> {
+    let run = temp("avi-run");
+    let side = run.join("side.mkv");
+    run_under_test(&local_argv(spec, src, &run, &side));
+    let list = std::fs::read_to_string(run.join(SEGMENT_LIST)).unwrap();
+    let out = list
+        .lines()
+        .map(|l| {
+            let name = l.split(',').next().unwrap();
+            let raw = std::process::Command::new(fixture_ffmpeg().unwrap())
+                .args(["-hide_banner", "-v", "error", "-i"])
+                .arg(run.join(name))
+                .args(["-map", "0:v", "-vf", "scale=8:8", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            assert!(raw.status.success());
+            // 8x8 luma, then two 4x4 chroma planes.
+            raw.stdout.chunks(96).map(|f| (f[..64].iter().map(|b| *b as f64).sum::<f64>() / 64.0 - 16.0).round() as i64).collect()
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&run);
+    out
+}
+
+/// An Xvid AVI with B-frames: 150 frames at 25 fps, key frames every 2 s.
+fn numbered_avi(dir: &Path) -> std::path::PathBuf {
+    let src = dir.join("src.avi");
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    run_fixture(
+        &[
+            s(&["-f", "lavfi", "-i", "color=c=black:size=64x64:rate=25:duration=6,format=yuv420p,geq=lum='16+N':cb=128:cr=128"]),
+            s(&["-c:v", "mpeg4", "-q:v", "2", "-bf", "2", "-g", "50", "-vtag", "XVID"]),
+            vec![src.display().to_string()],
+        ]
+        .concat(),
+    );
+    src
+}
+
+/// An AVI holds no presentation times: its packets carry the decode-order
+/// index, and B-frames make ffmpeg's decoded times run one frame late, so
+/// frame `k` is decoded at `(k + 1) / 25` s. A plan on those decoded times
+/// cuts every segment on its boundary, and a restart at segment 2 joins
+/// with the first run's segments 0 and 1 to every frame exactly once.
+///
+/// A plan on the index times (`k / 25` s) does not: the forced key frames
+/// land one frame early, before the segment muxer's cut (which counts from
+/// the first frame's decoded time), so the cuts slide to the next key frame
+/// (the first run writes frames 0-48, 49-73, 74-149), and a restart's trim
+/// keeps frames the held segments already hold.
+#[test]
+#[cfg_attr(not(all(under_test_video, fixture_has = "mpeg4")), ignore = "needs the fixture ffmpeg's mpeg4 encoder and a video encoder in the ffmpeg under test")]
+fn avi_b_frame_restarts_keep_every_frame_once_on_decoded_times() {
+    let encoder = video_encoder_under_test();
+    let dir = temp("avi-bf");
+    let src = numbered_avi(&dir);
+    let preset = Preset { quality: quality(encoder), encoder, decode: Decode::Software, audio: AudioMode::Copy, video_copy: false };
+    let shape = Shape { video_copy: false, side: vec![], input_format: SourceFormat::Avi };
+    let first = Restart::first(&shape);
+    let plan = |delay: i64| crate::facts::FrameList {
+        codec: "mpeg4".into(),
+        tb_num: 1,
+        tb_den: 25,
+        format_start_s: 0.0,
+        pts: (delay..150 + delay).collect(),
+        key_pts: vec![delay, 50 + delay, 100 + delay],
+    };
+    let all: Vec<i64> = (0..150).collect();
+    let planned: Vec<Vec<i64>> = vec![(0..25).collect(), (25..50).collect(), (50..75).collect(), (75..150).collect()];
+
+    let index = plan(0);
+    let b = boundaries(&index, 25);
+    let args = pass_args(&preset, &shape, &b, segment_origin(&index, &b, 0), &first, None);
+    let on_index = segment_frame_numbers(&args, &src);
+    eprintln!("index times: segments hold {:?}", on_index.iter().map(|s| (s[0], s.len())).collect::<Vec<_>>());
+    assert_ne!(on_index, planned, "a plan on index times cuts elsewhere on this source");
+
+    let decoded = plan(1);
+    let b = boundaries(&decoded, 25);
+    let args = pass_args(&preset, &shape, &b, segment_origin(&decoded, &b, 0), &first, None);
+    guarded(&args);
+    let one = segment_frame_numbers(&args, &src);
+    assert_eq!(one, planned, "first run");
+
+    let vj = 2;
+    let keys = decoded.key_seconds();
+    let origin = segment_origin(&decoded, &b, vj);
+    let seek = SeekFacts { start_s: 0.0, keys_s: &keys, video_from_s: origin, format: SourceFormat::Avi };
+    let r = Restart::after(&first, None, vj, &shape, None, &seek);
+    assert!(r.ss > 0.0, "the restart seeks");
+    let args = pass_args(&preset, &shape, &b, origin, &r, None);
+    guarded(&args);
+    let two = segment_frame_numbers(&args, &src);
+    assert_eq!(two, planned[vj..], "restart at segment {vj}, -ss {}", r.ss);
+    let joined: Vec<i64> = one.iter().take(vj).chain(two.iter()).flatten().copied().collect();
+    assert_eq!(joined, all);
+    let _ = std::fs::remove_dir_all(&dir);
+}
