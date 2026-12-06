@@ -9,7 +9,6 @@ pub mod discover;
 pub mod fault;
 pub mod fsx;
 pub mod guard;
-pub mod listing;
 pub mod logging;
 pub mod loopback;
 pub mod mapped;

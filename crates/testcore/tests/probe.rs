@@ -2,9 +2,69 @@
 //! `scryer_transcode_testcore::fixture`). Here rather than in the worker
 //! so the test runner lists it as ignored when there is no ffmpeg.
 
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use scryer_transcode_command::Os;
 use scryer_transcode_link::checkin::{FfmpegSource, Licence, MAX_CHECKIN, MediaKind, ProbeFailure};
+use scryer_transcode_link::listings::{self, Listings, Output, Query};
 use scryer_transcode_testcore::fixture::{ffmpeg_under_test, temp};
 use scryer_transcode_worker::probe::probe_all;
+
+/// Run one query the way a caller outside the worker would: its own
+/// process, standard output only.
+fn run_query(ffmpeg: &Path, query: Query) -> Option<(bool, Vec<u8>)> {
+    let out = Command::new(ffmpeg).args(query.args()).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    Some((out.status.success(), out.stdout))
+}
+
+fn output(ran: &Option<(bool, Vec<u8>)>) -> Option<Output<'_>> {
+    ran.as_ref().map(|(success, stdout)| Output { success: *success, stdout })
+}
+
+/// The listings read through the library alone, with no worker code.
+fn read_through_library(ffmpeg: &Path, source: FfmpegSource) -> listings::Assembled {
+    let version = listings::read_version(output(&run_query(ffmpeg, Query::Version))).expect("-version ran");
+    let ran: Vec<_> = listings::LISTINGS.iter().map(|q| run_query(ffmpeg, *q)).collect();
+    let encoders = listings::read_encoders(output(&ran[0]));
+    let dialect = version.dialect(Os::this_build());
+    let queries = encoders.as_ref().map_or_else(|_| vec![], |e| listings::encoder_help_queries(dialect.as_ref(), e));
+    let encoder_help = queries.into_iter().map(|q| listings::read_encoder_help(q, output(&run_query(ffmpeg, q)))).collect();
+    let read = Listings {
+        encoders,
+        decoders: listings::read_decoders(output(&ran[1])),
+        hwaccels: listings::read_hwaccels(output(&ran[2])),
+        demuxers: listings::read_demuxers(output(&ran[3])),
+        muxers: listings::read_muxers(output(&ran[4])),
+        filters: listings::read_filters(output(&ran[5])),
+        bitstream_filters: listings::read_bitstream_filters(output(&ran[6])),
+        protocols: listings::read_protocols(output(&ran[7])),
+        build_configuration: listings::read_build_configuration(output(&ran[8])),
+        encoder_help,
+    };
+    listings::assemble(source, &version, read)
+}
+
+/// A caller that runs each listing itself and hands the bytes to the
+/// library gets exactly the ffmpeg facts the worker reports for the same
+/// binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(under_test_found), ignore = "needs an ffmpeg under test: SCRYER_TX_FFMPEG, or an ffmpeg on PATH")]
+async fn the_library_reads_what_the_worker_reports() {
+    let ffmpeg = ffmpeg_under_test().expect("no ffmpeg under test");
+    let d = temp("probe-library");
+    let p = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+    let path = ffmpeg.clone();
+    let read = tokio::task::spawn_blocking(move || read_through_library(&path, FfmpegSource::Operator));
+    let lib = tokio::time::timeout(Duration::from_secs(600), read).await.expect("the listings finish").unwrap();
+    let worker = p.ffmpeg.unwrap();
+    assert!(worker.found && worker.capabilities.unavailable.is_empty(), "{:?}", worker.capabilities.unavailable);
+    assert!(!worker.capabilities.video_encoders.is_empty());
+    assert_eq!(lib.ffmpeg, worker);
+    assert_eq!(lib.hwaccels, p.hardware.hwaccels);
+    let _ = std::fs::remove_dir_all(&d);
+}
 
 /// The ffmpeg under test: found, able to encode video with at least one
 /// listed software encoder or one hardware encoder whose probe passed, and

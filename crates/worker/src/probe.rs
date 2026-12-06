@@ -7,9 +7,11 @@
 //! count. A failure is typed from what the worker saw of the process (spawn,
 //! exit status, time limit, output size), never from ffmpeg's log text.
 //!
-//! What the build lists is reported too (`listing`), read from all its
-//! listings in parallel. Probes and listings run at start, on the slow
-//! recheck interval and on
+//! What the build lists is reported too, read from all its listings in
+//! parallel and parsed by `scryer_transcode_link::listings`, the same
+//! reader any other program uses for an ffmpeg it runs elsewhere. The
+//! device probes here need this machine and stay in the worker. Probes and
+//! listings run at start, on the slow recheck interval and on
 //! `Push::Recheck`; never per heartbeat.
 
 use std::collections::HashMap;
@@ -17,30 +19,26 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, Hwaccel, Os, VideoEncoder};
+use scryer_transcode_command::{Dialect, Hwaccel, Os};
 use scryer_transcode_link::checkin::{
-    Ffmpeg, FfmpegBuild, FfmpegCapabilities, FfmpegRelease, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, Listing, MAX_DEVICES, MAX_ENCODERS,
-    MAX_PROBES, MAX_TEXT, MediaKind, ProbeFailure, ProbeKind, VideoEncoderDetail,
+    Ffmpeg, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, MAX_DEVICES, MAX_PROBES, MediaKind, ProbeFailure, ProbeKind, VideoEncoderDetail,
 };
+use scryer_transcode_link::listings::{self, Assembled, Listings, MAX_LISTING, Output, Query, Read, Unavailable, Version};
+use tokio::io::AsyncReadExt;
 
-use crate::listing;
+pub use scryer_transcode_link::listings::{SOFTWARE_AUDIO, SOFTWARE_VIDEO};
 use scryer_transcode_link::messages::HwFamily;
 
 /// Output codecs the core may ask for. H.264 is never an output.
 pub const OUTPUT_CODECS: &[&str] = &["av1", "hevc"];
 /// Source codecs a hardware decode path is probed with.
 pub const DECODE_CODECS: &[&str] = &["av1", "hevc", "h264"];
-/// Software encoders the worker would use: video, then audio.
-pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1"];
-pub const SOFTWARE_AUDIO: &[&str] = &["libopus"];
 /// Bound on one probe run.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on each listing (`-version`, `-encoders`, `-decoders`,
 /// `-hwaccels`, `-demuxers`, `-muxers`, `-filters`, `-bsfs`, `-protocols`,
 /// `-buildconf`, `-h encoder=<name>`).
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Largest output read from a listing.
-const MAX_LISTING: usize = 1 << 20;
 /// One second of 512x512 black, made by a source filter in the filter
 /// graph: no input device or demuxer is involved.
 const PROBE_SOURCE: &str = "color=c=black:s=512x512:r=25:d=1";
@@ -96,31 +94,43 @@ pub fn ffmpeg_command(ffmpeg: &Path) -> tokio::process::Command {
 
 pub struct Ran {
     pub success: bool,
+    /// Standard output, at most [`MAX_LISTING`]` + 1` bytes.
     pub stdout: Vec<u8>,
 }
 
+impl Ran {
+    /// What the listing reader takes.
+    pub fn output(&self) -> Output<'_> {
+        Output { success: self.success, stdout: &self.stdout }
+    }
+}
+
 /// Run ffmpeg to completion within `timeout`; standard error is discarded.
+/// At most [`MAX_LISTING`]` + 1` bytes of standard output are kept, so the
+/// listing reader can tell an oversized listing apart; the rest is read and
+/// dropped so ffmpeg is never stalled on a full pipe.
 pub async fn run(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<Ran, ProbeFailure> {
-    let child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
+    let mut child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
     // A probe is short and killed on drop; not tying it is not worth failing it.
     let _ = crate::child::after_spawn(&child);
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let mut pipe = child.stdout.take();
+    let finish = async {
+        let mut stdout = Vec::new();
+        if let Some(pipe) = pipe.as_mut() {
+            (&mut *pipe).take(MAX_LISTING as u64 + 1).read_to_end(&mut stdout).await?;
+            tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
+        }
+        Ok::<_, std::io::Error>((child.wait().await?, stdout))
+    };
+    match tokio::time::timeout(timeout, finish).await {
         Err(_) => Err(ProbeFailure::Timeout),
         Ok(Err(_)) => Err(ProbeFailure::SpawnFailed),
-        Ok(Ok(mut out)) => {
-            out.stdout.truncate(MAX_LISTING);
-            Ok(Ran { success: out.status.success(), stdout: out.stdout })
-        }
+        Ok(Ok((status, stdout))) => Ok(Ran { success: status.success(), stdout }),
     }
 }
 
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
-}
-
-/// `-hwaccels` output.
-pub fn hwaccel_list(text: &str) -> Vec<String> {
-    text.lines().skip_while(|l| !l.starts_with("Hardware acceleration methods")).skip(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
 }
 
 /// What the probes found. `devices` maps the ids given in the check-in to
@@ -135,105 +145,60 @@ pub struct Probed {
     pub hardware_video: usize,
 }
 
-/// A listing's standard output; `None` when ffmpeg did not start, exited
-/// non-zero or ran past [`LIST_TIMEOUT`].
-async fn listing(ffmpeg: &Path, args: &[&str]) -> Option<String> {
-    let mut a = strings(&["-hide_banner"]);
-    a.extend(strings(args));
-    match run(ffmpeg, &a, LIST_TIMEOUT).await {
-        Ok(r) if r.success => Some(String::from_utf8_lossy(&r.stdout).into_owned()),
-        _ => None,
-    }
+/// Run one listing; `None` when ffmpeg did not start or ran past
+/// [`LIST_TIMEOUT`].
+async fn listing(ffmpeg: &Path, query: Query) -> Option<Ran> {
+    run(ffmpeg, &query.args(), LIST_TIMEOUT).await.ok()
 }
 
-/// `-h encoder=<name>` for each video encoder a pass may name that ffmpeg
-/// lists, all at once; in [`VideoEncoder::ALL`]'s order. The flag is set
-/// when one of them could not be read.
-async fn encoder_details(ffmpeg: &Path, dialect: Option<&Dialect>, listed: &[String]) -> (Vec<VideoEncoderDetail>, bool) {
+fn output(ran: &Option<Ran>) -> Option<Output<'_>> {
+    ran.as_ref().map(Ran::output)
+}
+
+/// Each `-h encoder=<name>` query, all at once.
+async fn encoder_help(ffmpeg: &Path, queries: Vec<Query>) -> Vec<Read<Option<VideoEncoderDetail>>> {
     let mut set = tokio::task::JoinSet::new();
-    for (i, e) in VideoEncoder::ALL.into_iter().enumerate() {
-        let Some(name) = dialect.and_then(|d| d.encoder_name(e)) else { continue };
-        if !listed.iter().any(|n| n == name) {
-            continue;
-        }
+    for query in queries {
         let ffmpeg = ffmpeg.to_path_buf();
-        set.spawn(async move {
-            let text = listing(&ffmpeg, &["-h", &format!("encoder={name}")]).await;
-            (i, text.map(|t| listing::encoder_help(&t, name, e)))
-        });
+        set.spawn(async move { listings::read_encoder_help(query, output(&listing(&ffmpeg, query).await)) });
     }
-    let (mut out, mut failed) = (Vec::new(), false);
+    let mut out = Vec::new();
     while let Some(r) = set.join_next().await {
-        match r {
-            Ok((i, Some(Some(d)))) => out.push((i, d)),
-            Ok((_, Some(None))) => {}
-            _ => failed = true,
-        }
+        out.push(r.unwrap_or(Err(Unavailable::NotRun)));
     }
-    out.sort_by_key(|(i, _)| *i);
-    (out.into_iter().map(|(_, d)| d).collect(), failed)
+    out
 }
 
 /// What the build lists, read from all its listings at once, then the
-/// detail of each video encoder a pass may name, at once. The `-hwaccels`
-/// list goes into the hardware facts and is returned apart.
-async fn capabilities(ffmpeg: &Path, version_text: &str, dialect: Option<&Dialect>) -> (FfmpegCapabilities, Vec<String>) {
+/// detail of each video encoder a pass may name, at once.
+async fn read_listings(ffmpeg: &Path, source: FfmpegSource, version: &Version, dialect: Option<&Dialect>) -> Assembled {
     let (encoders, decoders, hwaccels, demuxers, muxers, filters, bsfs, protocols, buildconf) = tokio::join!(
-        listing(ffmpeg, &["-encoders"]),
-        listing(ffmpeg, &["-decoders"]),
-        listing(ffmpeg, &["-hwaccels"]),
-        listing(ffmpeg, &["-demuxers"]),
-        listing(ffmpeg, &["-muxers"]),
-        listing(ffmpeg, &["-filters"]),
-        listing(ffmpeg, &["-bsfs"]),
-        listing(ffmpeg, &["-protocols"]),
-        listing(ffmpeg, &["-buildconf"]),
+        listing(ffmpeg, Query::Encoders),
+        listing(ffmpeg, Query::Decoders),
+        listing(ffmpeg, Query::Hwaccels),
+        listing(ffmpeg, Query::Demuxers),
+        listing(ffmpeg, Query::Muxers),
+        listing(ffmpeg, Query::Filters),
+        listing(ffmpeg, Query::BitstreamFilters),
+        listing(ffmpeg, Query::Protocols),
+        listing(ffmpeg, Query::BuildConf),
     );
-    let mut unavailable = Vec::new();
-    let mut read = |text: Option<String>, what: Listing| {
-        if text.is_none() {
-            unavailable.push(what);
-        }
-        text.unwrap_or_default()
-    };
-    let encoders = listing::codec_entries(&read(encoders, Listing::Encoders));
-    let decoders = listing::codec_entries(&read(decoders, Listing::Decoders));
-    let hwaccels = hwaccel_list(&read(hwaccels, Listing::Hwaccels));
-    let demuxers = listing::format_names(&read(demuxers, Listing::Demuxers), 'D');
-    let muxers = listing::format_names(&read(muxers, Listing::Muxers), 'E');
-    let filters = listing::filter_names(&read(filters, Listing::Filters));
-    let bitstream_filters = listing::bsf_names(&read(bsfs, Listing::BitstreamFilters));
-    let (input_protocols, output_protocols) = listing::protocol_names(&read(protocols, Listing::Protocols));
-    let buildconf = buildconf.map(|t| listing::configure_flags(&t));
-    if buildconf.is_none() {
-        unavailable.push(Listing::BuildConf);
-    }
-    let names: Vec<String> = encoders.iter().map(|e| e.name.clone()).collect();
-    let (video_encoders, help_failed) = encoder_details(ffmpeg, dialect, &names).await;
-    if help_failed {
-        unavailable.push(Listing::EncoderHelp);
-    }
-    let (libraries, compiler) = listing::version_info(version_text);
-    let build = FfmpegBuild {
-        licence: buildconf.as_deref().map_or(Default::default(), listing::licence),
-        configuration: buildconf.unwrap_or_default(),
-        libraries,
-        compiler,
-    };
-    let caps = FfmpegCapabilities {
-        decoders,
+    let encoders = listings::read_encoders(output(&encoders));
+    let queries = encoders.as_ref().map_or_else(|_| Vec::new(), |e| listings::encoder_help_queries(dialect, e));
+    let encoder_help = encoder_help(ffmpeg, queries).await;
+    let read = Listings {
         encoders,
-        video_encoders,
-        demuxers,
-        muxers,
-        filters,
-        bitstream_filters,
-        input_protocols,
-        output_protocols,
-        build,
-        unavailable,
+        decoders: listings::read_decoders(output(&decoders)),
+        hwaccels: listings::read_hwaccels(output(&hwaccels)),
+        demuxers: listings::read_demuxers(output(&demuxers)),
+        muxers: listings::read_muxers(output(&muxers)),
+        filters: listings::read_filters(output(&filters)),
+        bitstream_filters: listings::read_bitstream_filters(output(&bsfs)),
+        protocols: listings::read_protocols(output(&protocols)),
+        build_configuration: listings::read_build_configuration(output(&buildconf)),
+        encoder_help,
     };
-    (caps, hwaccels)
+    listings::assemble(source, version, read)
 }
 
 /// The PCI identity and kernel driver of a render node, from sysfs. Fields
@@ -385,26 +350,21 @@ async fn make_sample(ffmpeg: &Path, dir: &Path, codec: &str, encoders: &[String]
 /// probes may write to; it is emptied afterwards.
 pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probed {
     let mut p = Probed::default();
-    let Ok(v) = run(ffmpeg, &strings(&["-hide_banner", "-version"]), LIST_TIMEOUT).await else {
+    let v = listing(ffmpeg, Query::Version).await;
+    let Ok(version) = listings::read_version(output(&v)) else {
         p.ffmpeg = Some(Ffmpeg::missing(source));
         return p;
     };
-    let version_text = String::from_utf8_lossy(&v.stdout).into_owned();
-    let mut version = version_text.lines().next().unwrap_or_default().to_string();
-    version.truncate(MAX_TEXT);
-    let release = FfmpegRelease::from_version_line(&version);
     // Passes and probes are spelled for the release; one older than the
     // floor is spelled as the floor.
-    let dialect = Dialect::for_build(Some(release.filter(|r| r.meets_floor()).unwrap_or(FFMPEG_FLOOR)), Os::this_build()).ok();
-    let (caps, hwaccels) = capabilities(ffmpeg, &version_text, dialect.as_ref()).await;
-    let listed: Vec<(MediaKind, String)> = caps.encoders.iter().map(|e| (e.kind, e.name.clone())).collect();
+    let dialect = version.dialect(Os::this_build());
+    let Assembled { ffmpeg: facts, hwaccels } = read_listings(ffmpeg, source, &version, dialect.as_ref()).await;
+    let listed: Vec<(MediaKind, String)> = facts.capabilities.encoders.iter().map(|e| (e.kind, e.name.clone())).collect();
     let names: Vec<String> = listed.iter().map(|(_, n)| n.clone()).collect();
-    let mut encoders: Vec<String> = SOFTWARE_VIDEO.iter().chain(SOFTWARE_AUDIO).filter(|e| names.iter().any(|n| n == *e)).map(|e| e.to_string()).collect();
-    encoders.truncate(MAX_ENCODERS);
-    p.software_video = SOFTWARE_VIDEO.iter().filter(|e| encoders.iter().any(|n| n == *e)).count();
-    p.ffmpeg =
-        Some(Ffmpeg { found: v.success, version: (!version.is_empty()).then_some(version), release, source, encoders: encoders.clone(), capabilities: caps });
-    if !v.success {
+    p.software_video = SOFTWARE_VIDEO.iter().filter(|e| facts.encoders.iter().any(|n| n == *e)).count();
+    let found = facts.found;
+    p.ffmpeg = Some(facts);
+    if !found {
         return p;
     }
     p.hardware.hwaccels = hwaccels.clone();
@@ -492,11 +452,8 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
 mod tests {
     use super::*;
     use crate::testutil::temp;
-
-    #[test]
-    fn listings_parse() {
-        assert_eq!(hwaccel_list("Hardware acceleration methods:\nvaapi\ncuda\n\n"), vec!["vaapi", "cuda"]);
-    }
+    use scryer_transcode_command::VideoEncoder;
+    use scryer_transcode_link::checkin::{FfmpegCapabilities, Listing};
 
     #[tokio::test]
     async fn a_missing_ffmpeg_is_reported_not_guessed() {
@@ -604,6 +561,31 @@ esac
         // The same ffmpeg reads the same: a recheck sees no change.
         let again = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
         assert_eq!(again.ffmpeg, p.ffmpeg);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A listing longer than the bound is kept only to the bound and one
+    /// byte, read to its end so ffmpeg exits, and reported unavailable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_oversized_listing_is_bounded_and_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("probe-oversized");
+        let ffmpeg = d.join("ffmpeg");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n\"-hide_banner -version\") echo 'ffmpeg version 8.1.1' ;;\n\"-hide_banner -encoders\") head -c {} /dev/zero ;;\n*) exit 1 ;;\nesac\n",
+            MAX_LISTING + 4096
+        );
+        std::fs::write(&ffmpeg, script).unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = run(&ffmpeg, &Query::Encoders.args(), LIST_TIMEOUT).await.unwrap();
+        assert!(r.success);
+        assert_eq!(r.stdout.len(), MAX_LISTING + 1);
+        assert_eq!(listings::read_encoders(Some(r.output())), Err(Unavailable::Oversized));
+        let p = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        let c = p.ffmpeg.unwrap().capabilities;
+        assert!(c.encoders.is_empty());
+        assert_eq!(c.unavailable[0], Listing::Encoders);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

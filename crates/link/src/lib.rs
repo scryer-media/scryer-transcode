@@ -6,8 +6,8 @@
 //! pushes work down one long-lived stream ([`messages`]); a pass may name its
 //! source as a file on the worker's host ([`mapped`]). The worker checks
 //! in after the handshake and sends heartbeats ([`checkin`]) and its log
-//! records ([`log`]); the protocol and worker versions are judged with
-//! [`version`].
+//! records ([`log`]); what its ffmpeg lists is read by [`listings`]; the
+//! protocol and worker versions are judged with [`version`].
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -23,6 +23,7 @@ pub mod crypto;
 pub mod enrol;
 pub mod error;
 pub mod handshake;
+pub mod listings;
 pub mod log;
 pub mod mapped;
 pub mod messages;

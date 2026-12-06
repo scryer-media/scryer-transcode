@@ -1,12 +1,373 @@
-//! Readers for ffmpeg's own listings, for the check-in's capabilities.
+//! What an ffmpeg lists, read into the check-in's [`Ffmpeg`] facts.
+//!
+//! This is the one reader of ffmpeg's listing text. The worker uses it for
+//! its own ffmpeg; any other program that can run ffmpeg somewhere (on this
+//! machine, or on another host over SSH) and hand back what it printed uses
+//! it too and gets the same facts the worker would report for that binary.
+//! Nothing here runs a process, touches the filesystem or needs a runtime.
+//!
+//! # What a caller does
+//!
+//! 1. Run [`Query::Version`] (`ffmpeg -hide_banner -version`) and read it
+//!    with [`read_version`]. When that gives an error, the facts are
+//!    [`Ffmpeg::missing`] and nothing else is run.
+//! 2. Run every query in [`LISTINGS`] (in any order, or all at once) and
+//!    read each with its own reader: [`read_encoders`], [`read_decoders`],
+//!    [`read_hwaccels`], [`read_demuxers`], [`read_muxers`],
+//!    [`read_filters`], [`read_bitstream_filters`], [`read_protocols`],
+//!    [`read_build_configuration`].
+//! 3. Run each query [`encoder_help_queries`] gives for the encoders read
+//!    in step 2 and the [`Dialect`] of the host ([`Version::dialect`] with
+//!    the host's [`Os`]), and read each with [`read_encoder_help`].
+//! 4. Put the results in a [`Listings`] and call [`assemble`].
+//!
+//! Each query's [`Query::args`] are the arguments after the program name.
+//! Only standard output is read; standard error is ffmpeg's log text, which
+//! is never classified here. A command that did not start, or ran past the
+//! caller's time limit, is passed as `None`. A caller reads at most
+//! [`MAX_LISTING`]` + 1` bytes of a command's output: anything longer is
+//! [`Unavailable::Oversized`] and is not parsed.
+//!
+//! # What it does not cover
+//!
+//! These are the build's listings: what the build was configured with, not
+//! what works on the machine. The worker also proves hardware encode and
+//! decode paths with probe runs on the machine's own devices (render
+//! nodes, GPUs, drivers) and reports them in `Hardware`; those need the
+//! local machine and are not part of this module. A remote caller gets the
+//! [`Ffmpeg`] facts and the `-hwaccels` names, and no device probes.
+//!
+//! # Rules
 //!
 //! Each reader is tolerant: a line it cannot read is skipped, never an
 //! error, and a listing with no table gives an empty list. They read the
-//! listing tables, never ffmpeg's log text.
+//! listing tables, never ffmpeg's log text. No H.264 encoder is offered:
+//! the software encoders named in [`Ffmpeg::encoders`] come from
+//! [`SOFTWARE_VIDEO`] and [`SOFTWARE_AUDIO`] only, and encoder detail is
+//! read only for the encoders a pass may name ([`VideoEncoder`] has no
+//! H.264 encoder). [`FfmpegCapabilities::encoders`] still records every
+//! encoder the build lists, as a fact about the build.
 
-use scryer_transcode_command::VideoEncoder;
-use scryer_transcode_link::checkin::{CodecEntry, LibVersion, LibraryVersion, Licence, MediaKind, VideoEncoderDetail};
-use scryer_transcode_link::messages::HwFamily;
+use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, FfmpegRelease, Os, VideoEncoder};
+
+use crate::checkin::{
+    CodecEntry, Ffmpeg, FfmpegBuild, FfmpegCapabilities, FfmpegSource, LibVersion, LibraryVersion, Licence, Listing, MAX_ENCODERS, MAX_TEXT, MediaKind,
+    VideoEncoderDetail,
+};
+use crate::messages::HwFamily;
+
+/// Software video encoders the worker would use, in order. No H.264
+/// encoder is ever one of them.
+pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1"];
+/// Software audio encoders the worker would use.
+pub const SOFTWARE_AUDIO: &[&str] = &["libopus"];
+
+/// Largest standard output read from one listing. A real build's largest
+/// listing is far below this; anything over it is
+/// [`Unavailable::Oversized`] and is not parsed.
+pub const MAX_LISTING: usize = 16 << 20;
+
+/// One ffmpeg invocation a capability read needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Query {
+    Version,
+    Encoders,
+    Decoders,
+    Hwaccels,
+    Demuxers,
+    Muxers,
+    Filters,
+    BitstreamFilters,
+    Protocols,
+    BuildConf,
+    /// `-h encoder=<name>` for a video encoder a pass may name, by the
+    /// name the host's dialect gives it.
+    EncoderHelp(VideoEncoder, &'static str),
+}
+
+/// The listings read after `-version`, in the order the worker reads them.
+pub const LISTINGS: [Query; 9] = [
+    Query::Encoders,
+    Query::Decoders,
+    Query::Hwaccels,
+    Query::Demuxers,
+    Query::Muxers,
+    Query::Filters,
+    Query::BitstreamFilters,
+    Query::Protocols,
+    Query::BuildConf,
+];
+
+impl Query {
+    /// The arguments after the program name.
+    pub fn args(&self) -> Vec<String> {
+        let flag = match self {
+            Query::Version => "-version",
+            Query::Encoders => "-encoders",
+            Query::Decoders => "-decoders",
+            Query::Hwaccels => "-hwaccels",
+            Query::Demuxers => "-demuxers",
+            Query::Muxers => "-muxers",
+            Query::Filters => "-filters",
+            Query::BitstreamFilters => "-bsfs",
+            Query::Protocols => "-protocols",
+            Query::BuildConf => "-buildconf",
+            Query::EncoderHelp(_, name) => return vec!["-hide_banner".into(), "-h".into(), format!("encoder={name}")],
+        };
+        vec!["-hide_banner".into(), flag.into()]
+    }
+}
+
+/// What one invocation printed and how it exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Output<'a> {
+    /// It exited with status zero.
+    pub success: bool,
+    /// Its standard output, up to [`MAX_LISTING`]` + 1` bytes.
+    pub stdout: &'a [u8],
+}
+
+/// Why a listing could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// It did not start, or ran past the caller's time limit.
+    NotRun,
+    /// It exited with a non-zero status.
+    Failed,
+    /// It printed more than [`MAX_LISTING`] bytes.
+    Oversized,
+}
+
+/// What a listing gives, or why it gives nothing.
+pub type Read<T> = Result<T, Unavailable>;
+
+/// The text of a listing that ran, exited zero and fits the bound.
+fn text(out: Option<Output<'_>>) -> Read<String> {
+    let out = out.ok_or(Unavailable::NotRun)?;
+    if out.stdout.len() > MAX_LISTING {
+        return Err(Unavailable::Oversized);
+    }
+    if !out.success {
+        return Err(Unavailable::Failed);
+    }
+    Ok(String::from_utf8_lossy(out.stdout).into_owned())
+}
+
+/// What `-version` printed. A non-zero exit still counts as having run:
+/// its output is read, and the facts say ffmpeg was not found working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    success: bool,
+    text: String,
+}
+
+/// `-version`: an error when it did not run or printed too much.
+pub fn read_version(out: Option<Output<'_>>) -> Read<Version> {
+    let out = out.ok_or(Unavailable::NotRun)?;
+    if out.stdout.len() > MAX_LISTING {
+        return Err(Unavailable::Oversized);
+    }
+    Ok(Version { success: out.success, text: String::from_utf8_lossy(out.stdout).into_owned() })
+}
+
+impl Version {
+    /// ffmpeg's version line, cut to at most [`MAX_TEXT`] bytes on a
+    /// character boundary.
+    fn line(&self) -> &str {
+        let line = self.text.lines().next().unwrap_or_default();
+        let mut end = line.len().min(MAX_TEXT);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        &line[..end]
+    }
+
+    /// It exited with status zero.
+    pub fn success(&self) -> bool {
+        self.success
+    }
+
+    /// The release read from the version line; `None` when unknown.
+    pub fn release(&self) -> Option<FfmpegRelease> {
+        FfmpegRelease::from_version_line(self.line())
+    }
+
+    /// How passes and encoder names are spelled for this build on `os`: a
+    /// release older than the floor, or an unknown one, is spelled as the
+    /// floor. `None` for an OS no dialect covers.
+    pub fn dialect(&self, os: Os) -> Option<Dialect> {
+        Dialect::for_build(Some(self.release().filter(|r| r.meets_floor()).unwrap_or(FFMPEG_FLOOR)), os).ok()
+    }
+}
+
+/// `-encoders`.
+pub fn read_encoders(out: Option<Output<'_>>) -> Read<Vec<CodecEntry>> {
+    text(out).map(|t| codec_entries(&t))
+}
+
+/// `-decoders`.
+pub fn read_decoders(out: Option<Output<'_>>) -> Read<Vec<CodecEntry>> {
+    text(out).map(|t| codec_entries(&t))
+}
+
+/// `-hwaccels`: the hardware decode methods the build has.
+pub fn read_hwaccels(out: Option<Output<'_>>) -> Read<Vec<String>> {
+    text(out).map(|t| hwaccel_list(&t))
+}
+
+/// `-demuxers`.
+pub fn read_demuxers(out: Option<Output<'_>>) -> Read<Vec<String>> {
+    text(out).map(|t| format_names(&t, 'D'))
+}
+
+/// `-muxers`.
+pub fn read_muxers(out: Option<Output<'_>>) -> Read<Vec<String>> {
+    text(out).map(|t| format_names(&t, 'E'))
+}
+
+/// `-filters`.
+pub fn read_filters(out: Option<Output<'_>>) -> Read<Vec<String>> {
+    text(out).map(|t| filter_names(&t))
+}
+
+/// `-bsfs`.
+pub fn read_bitstream_filters(out: Option<Output<'_>>) -> Read<Vec<String>> {
+    text(out).map(|t| bsf_names(&t))
+}
+
+/// `-protocols`: (input, output) names.
+pub fn read_protocols(out: Option<Output<'_>>) -> Read<(Vec<String>, Vec<String>)> {
+    text(out).map(|t| protocol_names(&t))
+}
+
+/// `-buildconf`: the configure flags, without those that may carry a path.
+pub fn read_build_configuration(out: Option<Output<'_>>) -> Read<Vec<String>> {
+    text(out).map(|t| configure_flags(&t))
+}
+
+/// The `-h encoder=<name>` queries: one for each video encoder a pass may
+/// name whose name `encoders` (the `-encoders` listing) holds, in
+/// [`VideoEncoder::ALL`]'s order. None without a dialect.
+pub fn encoder_help_queries(dialect: Option<&Dialect>, encoders: &[CodecEntry]) -> Vec<Query> {
+    let Some(d) = dialect else { return vec![] };
+    VideoEncoder::ALL
+        .into_iter()
+        .filter_map(|e| d.encoder_name(e).map(|n| (e, n)))
+        .filter(|(_, n)| encoders.iter().any(|c| c.name == *n))
+        .map(|(e, n)| Query::EncoderHelp(e, n))
+        .collect()
+}
+
+/// `-h encoder=<name>` for a query from [`encoder_help_queries`]:
+/// `Ok(None)` when ffmpeg printed no help for that name, or when `query`
+/// is not an encoder help query.
+pub fn read_encoder_help(query: Query, out: Option<Output<'_>>) -> Read<Option<VideoEncoderDetail>> {
+    let Query::EncoderHelp(encoder, name) = query else { return Ok(None) };
+    text(out).map(|t| encoder_help(&t, name, encoder))
+}
+
+/// What each listing read gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listings {
+    pub encoders: Read<Vec<CodecEntry>>,
+    pub decoders: Read<Vec<CodecEntry>>,
+    pub hwaccels: Read<Vec<String>>,
+    pub demuxers: Read<Vec<String>>,
+    pub muxers: Read<Vec<String>>,
+    pub filters: Read<Vec<String>>,
+    pub bitstream_filters: Read<Vec<String>>,
+    pub protocols: Read<(Vec<String>, Vec<String>)>,
+    pub build_configuration: Read<Vec<String>>,
+    /// One result per query [`encoder_help_queries`] gave, in any order.
+    pub encoder_help: Vec<Read<Option<VideoEncoderDetail>>>,
+}
+
+/// The ffmpeg facts and the `-hwaccels` names. The worker reports the
+/// names in its hardware facts, and only when `ffmpeg.found`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assembled {
+    pub ffmpeg: Ffmpeg,
+    pub hwaccels: Vec<String>,
+}
+
+/// A listing's value, or its empty default with the listing named as
+/// unavailable.
+fn or_unavailable<T: Default>(r: Read<T>, what: Listing, unavailable: &mut Vec<Listing>) -> T {
+    r.unwrap_or_else(|_| {
+        unavailable.push(what);
+        T::default()
+    })
+}
+
+/// The check-in's ffmpeg facts from what `-version` and each listing gave.
+/// A listing that could not be read leaves its section empty and is named
+/// in [`FfmpegCapabilities::unavailable`].
+pub fn assemble(source: FfmpegSource, version: &Version, listings: Listings) -> Assembled {
+    let l = listings;
+    let u = &mut Vec::new();
+    let encoders = or_unavailable(l.encoders, Listing::Encoders, u);
+    let decoders = or_unavailable(l.decoders, Listing::Decoders, u);
+    let hwaccels = or_unavailable(l.hwaccels, Listing::Hwaccels, u);
+    let demuxers = or_unavailable(l.demuxers, Listing::Demuxers, u);
+    let muxers = or_unavailable(l.muxers, Listing::Muxers, u);
+    let filters = or_unavailable(l.filters, Listing::Filters, u);
+    let bitstream_filters = or_unavailable(l.bitstream_filters, Listing::BitstreamFilters, u);
+    let (input_protocols, output_protocols) = or_unavailable(l.protocols, Listing::Protocols, u);
+    let configuration = l.build_configuration.ok();
+    if configuration.is_none() {
+        u.push(Listing::BuildConf);
+    }
+    let mut video_encoders = Vec::new();
+    let mut help_failed = false;
+    for r in l.encoder_help {
+        match r {
+            Ok(Some(d)) => video_encoders.push(d),
+            Ok(None) => {}
+            Err(_) => help_failed = true,
+        }
+    }
+    video_encoders.sort_by_key(|d| VideoEncoder::ALL.iter().position(|e| *e == d.encoder));
+    if help_failed {
+        u.push(Listing::EncoderHelp);
+    }
+    let (libraries, compiler) = version_info(&version.text);
+    let build = FfmpegBuild {
+        licence: configuration.as_deref().map_or(Default::default(), licence),
+        configuration: configuration.unwrap_or_default(),
+        libraries,
+        compiler,
+    };
+    let mut offered: Vec<String> =
+        SOFTWARE_VIDEO.iter().chain(SOFTWARE_AUDIO).filter(|e| encoders.iter().any(|c| c.name == **e)).map(|e| e.to_string()).collect();
+    offered.truncate(MAX_ENCODERS);
+    let line = version.line();
+    let ffmpeg = Ffmpeg {
+        found: version.success,
+        version: (!line.is_empty()).then(|| line.to_string()),
+        release: version.release(),
+        source,
+        encoders: offered,
+        capabilities: FfmpegCapabilities {
+            decoders,
+            encoders,
+            video_encoders,
+            demuxers,
+            muxers,
+            filters,
+            bitstream_filters,
+            input_protocols,
+            output_protocols,
+            build,
+            unavailable: std::mem::take(u),
+        },
+    };
+    Assembled { ffmpeg, hwaccels }
+}
+
+/// `-hwaccels` output.
+fn hwaccel_list(text: &str) -> Vec<String> {
+    text.lines().skip_while(|l| !l.starts_with("Hardware acceleration methods")).skip(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
 
 /// Lines after the first one that starts (after spaces) with `-`s only.
 fn after_rule(text: &str) -> impl Iterator<Item = &str> {
@@ -24,13 +385,13 @@ const HARDWARE_SUFFIXES: &[&str] =
 
 /// The hardware family of a codec name: the encoder families, and CUVID
 /// (NVIDIA's decoders) as NVENC's.
-pub fn codec_family(name: &str) -> Option<HwFamily> {
+fn codec_family(name: &str) -> Option<HwFamily> {
     HwFamily::of_encoder(name).or_else(|| name.ends_with("_cuvid").then_some(HwFamily::Nvenc))
 }
 
 /// `-decoders` and `-encoders`: lines like ` V....D libsvtav1   SVT-AV1 ...
 /// (codec av1)` after the legend.
-pub fn codec_entries(text: &str) -> Vec<CodecEntry> {
+fn codec_entries(text: &str) -> Vec<CodecEntry> {
     after_rule(text)
         .filter_map(|l| {
             let l = l.trim();
@@ -151,7 +512,7 @@ const EIGHT_BIT: &[&str] = &[
 
 /// The bit depth per component of a pixel format name; `None` for
 /// hardware surfaces, float formats and names this reader does not know.
-pub fn bit_depth(fmt: &str) -> Option<u8> {
+fn bit_depth(fmt: &str) -> Option<u8> {
     if HW_FORMATS.contains(&fmt) {
         return None;
     }
@@ -181,7 +542,7 @@ pub fn bit_depth(fmt: &str) -> Option<u8> {
 
 /// `-h encoder=<name>`: `None` when ffmpeg printed no `Encoder <name>`
 /// header (it does not know the name).
-pub fn encoder_help(text: &str, name: &str, encoder: VideoEncoder) -> Option<VideoEncoderDetail> {
+fn encoder_help(text: &str, name: &str, encoder: VideoEncoder) -> Option<VideoEncoderDetail> {
     let header = format!("Encoder {name} ");
     text.lines().find(|l| l.starts_with(&header) || l.trim_end() == format!("Encoder {name}:"))?;
     let pixel_formats: Vec<String> = words_after(text, "Supported pixel formats:").into_iter().map(str::to_string).collect();
@@ -201,7 +562,7 @@ pub fn encoder_help(text: &str, name: &str, encoder: VideoEncoder) -> Option<Vid
 
 /// `-demuxers` or `-muxers`: names whose flag column holds `want` (`D` or
 /// `E`). The flag column's width is read from the legend (` D.. = ...`).
-pub fn format_names(text: &str, want: char) -> Vec<String> {
+fn format_names(text: &str, want: char) -> Vec<String> {
     let width = text
         .lines()
         .take_while(|l| !is_rule(l))
@@ -225,7 +586,7 @@ pub fn format_names(text: &str, want: char) -> Vec<String> {
 }
 
 /// `-filters`: ` TS aap  AA->A  Apply ...`.
-pub fn filter_names(text: &str) -> Vec<String> {
+fn filter_names(text: &str) -> Vec<String> {
     after_rule(text)
         .filter_map(|l| {
             let mut t = l.split_whitespace();
@@ -236,7 +597,7 @@ pub fn filter_names(text: &str) -> Vec<String> {
 }
 
 /// `-bsfs`: one name a line after `Bitstream filters:`.
-pub fn bsf_names(text: &str) -> Vec<String> {
+fn bsf_names(text: &str) -> Vec<String> {
     text.lines()
         .skip_while(|l| !l.starts_with("Bitstream filters"))
         .skip(1)
@@ -247,7 +608,7 @@ pub fn bsf_names(text: &str) -> Vec<String> {
 }
 
 /// `-protocols`: (input, output) names.
-pub fn protocol_names(text: &str) -> (Vec<String>, Vec<String>) {
+fn protocol_names(text: &str) -> (Vec<String>, Vec<String>) {
     let (mut input, mut output) = (Vec::new(), Vec::new());
     let mut into: Option<&mut Vec<String>> = None;
     for l in text.lines() {
@@ -325,7 +686,7 @@ const DROPPED_OPTIONS: &[&str] = &[
 /// Flags that may carry a path are left out: every option in
 /// [`DROPPED_OPTIONS`], and any other `--name=value` whose value is not a
 /// plain token (letters, digits, `._+-,`). Feature flags stay.
-pub fn configure_flags(text: &str) -> Vec<String> {
+fn configure_flags(text: &str) -> Vec<String> {
     text.lines()
         .skip_while(|l| l.trim() != "configuration:")
         .skip(1)
@@ -341,7 +702,7 @@ pub fn configure_flags(text: &str) -> Vec<String> {
 }
 
 /// The licence ffmpeg's configure gives these flags.
-pub fn licence(flags: &[String]) -> Licence {
+fn licence(flags: &[String]) -> Licence {
     let has = |f: &str| flags.iter().any(|x| x == f);
     match (has("--enable-nonfree"), has("--enable-gpl"), has("--enable-version3")) {
         (true, _, _) => Licence::Nonfree,
@@ -361,7 +722,7 @@ fn lib_version(s: &str) -> Option<LibVersion> {
 
 /// `-version`: the library lines (`libavcodec 62. 28.101 / 62. 28.101`)
 /// and the `built with` line.
-pub fn version_info(text: &str) -> (Vec<LibraryVersion>, Option<String>) {
+fn version_info(text: &str) -> (Vec<LibraryVersion>, Option<String>) {
     let libraries = text
         .lines()
         .filter_map(|l| {
@@ -646,5 +1007,144 @@ libfoo         not a version
         assert_eq!(libs[1].built, Some(LibVersion { major: 62, minor: 28, micro: 101 }));
         assert_eq!(libs[1].linked, Some(LibVersion { major: 62, minor: 29, micro: 100 }));
         assert_eq!((libs[2].name.as_str(), libs[2].linked), ("libpostproc", None));
+    }
+
+    #[test]
+    fn hwaccel_listing_reads() {
+        assert_eq!(hwaccel_list("Hardware acceleration methods:\nvaapi\ncuda\n\n"), vec!["vaapi", "cuda"]);
+        let out = Output { success: true, stdout: b"Hardware acceleration methods:\nvideotoolbox\n" };
+        assert_eq!(read_hwaccels(Some(out)), Ok(vec!["videotoolbox".to_string()]));
+    }
+
+    fn ok(stdout: &[u8]) -> Option<Output<'_>> {
+        Some(Output { success: true, stdout })
+    }
+
+    const VERSION: &str = "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers
+built with gcc 14.2.0 (Debian 14.2.0-19)
+libavutil      60. 26.101 / 60. 26.101
+";
+
+    /// Every listing read, none failed.
+    fn all_read(encoders: Read<Vec<CodecEntry>>, encoder_help: Vec<Read<Option<VideoEncoderDetail>>>) -> Listings {
+        Listings {
+            encoders,
+            decoders: Ok(vec![]),
+            hwaccels: Ok(vec![]),
+            demuxers: Ok(vec![]),
+            muxers: Ok(vec![]),
+            filters: Ok(vec![]),
+            bitstream_filters: Ok(vec![]),
+            protocols: Ok((vec![], vec![])),
+            build_configuration: Ok(vec![]),
+            encoder_help,
+        }
+    }
+
+    #[test]
+    fn each_query_names_its_arguments() {
+        let args: Vec<String> = LISTINGS.iter().map(|q| q.args().join(" ")).collect();
+        assert_eq!(
+            args,
+            [
+                "-hide_banner -encoders",
+                "-hide_banner -decoders",
+                "-hide_banner -hwaccels",
+                "-hide_banner -demuxers",
+                "-hide_banner -muxers",
+                "-hide_banner -filters",
+                "-hide_banner -bsfs",
+                "-hide_banner -protocols",
+                "-hide_banner -buildconf"
+            ]
+        );
+        assert_eq!(Query::Version.args(), ["-hide_banner", "-version"]);
+        assert_eq!(Query::EncoderHelp(VideoEncoder::SvtAv1, "libsvtav1").args(), ["-hide_banner", "-h", "encoder=libsvtav1"]);
+    }
+
+    #[test]
+    fn no_h264_encoder_is_offered() {
+        let listing = "Encoders:
+ V..... = Video
+ ------
+ V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
+ V....D libx264rgb           libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 RGB (codec h264)
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)
+ V....D h264_vaapi           H.264/AVC (VAAPI) (codec h264)
+ V....D h264_qsv             H.264 / AVC (Intel Quick Sync Video acceleration) (codec h264)
+ V....D h264_videotoolbox    VideoToolbox H.264 Encoder (codec h264)
+ V....D h264_vulkan          H.264/AVC (Vulkan) (codec h264)
+ V....D h264_amf             AMD AMF H.264 Encoder (codec h264)
+ V....D libsvtav1            SVT-AV1(Scalable Video Technology for AV1) encoder (codec av1)
+";
+        let version = read_version(ok(VERSION.as_bytes())).unwrap();
+        let encoders = read_encoders(ok(listing.as_bytes())).unwrap();
+        let is_h264 = |n: &str| n.contains("264");
+        for os in [Os::Linux, Os::Macos, Os::Windows] {
+            let dialect = version.dialect(os).expect("a dialect for 8.1");
+            let queries = encoder_help_queries(Some(&dialect), &encoders);
+            assert_eq!(queries, [Query::EncoderHelp(VideoEncoder::SvtAv1, "libsvtav1")], "{os:?}");
+        }
+        // Help for an H.264 encoder never becomes encoder detail, even when a
+        // caller asks for it.
+        let help = "Encoder libx264 [libx264 H.264]:\n    Supported pixel formats: yuv420p\n";
+        assert_eq!(read_encoder_help(Query::Encoders, ok(help.as_bytes())), Ok(None));
+        let a = assemble(FfmpegSource::Operator, &version, all_read(Ok(encoders), vec![]));
+        assert_eq!(a.ffmpeg.encoders, ["libsvtav1"]);
+        assert!(a.ffmpeg.encoders.iter().all(|n| !is_h264(n)));
+        assert!(a.ffmpeg.capabilities.video_encoders.iter().all(|d| !is_h264(&d.name)));
+    }
+
+    #[test]
+    fn an_oversized_listing_is_unavailable_not_parsed() {
+        let mut big = b"Hardware acceleration methods:\n".to_vec();
+        big.resize(MAX_LISTING, b'a');
+        assert!(read_hwaccels(ok(&big)).is_ok(), "a listing at the bound is read");
+        big.push(b'\n');
+        assert_eq!(read_hwaccels(ok(&big)), Err(Unavailable::Oversized));
+        assert_eq!(read_encoders(Some(Output { success: false, stdout: &big })), Err(Unavailable::Oversized));
+        assert_eq!(read_version(ok(&big)), Err(Unavailable::Oversized));
+        assert_eq!(read_filters(None), Err(Unavailable::NotRun));
+        assert_eq!(read_filters(Some(Output { success: false, stdout: b"" })), Err(Unavailable::Failed));
+        let version = read_version(ok(VERSION.as_bytes())).unwrap();
+        let mut l = all_read(read_encoders(ok(&big)), vec![]);
+        l.filters = read_filters(None);
+        l.build_configuration = Err(Unavailable::Failed);
+        let caps = assemble(FfmpegSource::Operator, &version, l).ffmpeg.capabilities;
+        assert_eq!(caps.unavailable, [Listing::Encoders, Listing::Filters, Listing::BuildConf]);
+        assert!(caps.encoders.is_empty());
+    }
+
+    #[test]
+    fn the_version_facts_follow_the_version_listing() {
+        let v = read_version(ok(VERSION.as_bytes())).unwrap();
+        let a = assemble(FfmpegSource::Path, &v, all_read(Ok(vec![]), vec![Err(Unavailable::NotRun), Ok(None)]));
+        let f = &a.ffmpeg;
+        assert!(f.found);
+        assert_eq!(f.version.as_deref(), Some("ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers"));
+        assert_eq!(f.release, Some(FfmpegRelease { major: 8, minor: 1 }));
+        assert_eq!((f.source, f.capabilities.build.compiler.as_deref()), (FfmpegSource::Path, Some("gcc 14.2.0 (Debian 14.2.0-19)")));
+        assert_eq!(f.capabilities.unavailable, [Listing::EncoderHelp]);
+        // A non-zero exit still ran: read, but not found working.
+        let failed = read_version(Some(Output { success: false, stdout: VERSION.as_bytes() })).unwrap();
+        assert!(!assemble(FfmpegSource::Path, &failed, all_read(Ok(vec![]), vec![])).ffmpeg.found);
+        assert_eq!(read_version(None), Err(Unavailable::NotRun));
+        // A long version line is cut on a character boundary.
+        let long = format!("ffmpeg version 8.1 {}\n", "é".repeat(MAX_TEXT));
+        let v = read_version(ok(long.as_bytes())).unwrap();
+        let line = assemble(FfmpegSource::Path, &v, all_read(Ok(vec![]), vec![])).ffmpeg.version.unwrap();
+        assert!(line.len() <= MAX_TEXT && line.len() >= MAX_TEXT - 1, "{}", line.len());
+        assert_eq!(v.release(), Some(FfmpegRelease { major: 8, minor: 1 }));
+    }
+
+    #[test]
+    fn encoder_detail_keeps_the_pass_encoder_order() {
+        let version = read_version(ok(VERSION.as_bytes())).unwrap();
+        let x265 = encoder_help("Encoder libx265 [x]:\n", "libx265", VideoEncoder::X265).unwrap();
+        let svt = encoder_help("Encoder libsvtav1 [x]:\n", "libsvtav1", VideoEncoder::SvtAv1).unwrap();
+        let a = assemble(FfmpegSource::Path, &version, all_read(Ok(vec![]), vec![Ok(Some(x265)), Ok(Some(svt))]));
+        let names: Vec<&str> = a.ffmpeg.capabilities.video_encoders.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["libsvtav1", "libx265"]);
+        assert!(a.ffmpeg.capabilities.unavailable.is_empty());
     }
 }
