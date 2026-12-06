@@ -367,6 +367,14 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
             }
         }
     }
+    if spec.video.is_some() {
+        // Keep the stored orientation and carry the display matrix to the
+        // output. ffmpeg would otherwise turn the picture in software
+        // frames only: hardware frames on the device keep it and the
+        // matrix, so segments of one title would differ in shape by the
+        // decode path of the pass that made them.
+        out.push("-noautorotate");
+    }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);

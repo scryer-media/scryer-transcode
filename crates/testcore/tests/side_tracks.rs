@@ -209,7 +209,9 @@ fn titles_and_default_flags_keep_the_other_flags() {
         (*t1, *d1) = (Title::Set { text: "Synthetic Stereo".into() }, DefaultFlag::On);
     }
     let got = run_side(&side_pass(SourceFormat::Matroska, vec![cleared, named]), &src, &dir, "out", Codecs::Unknown, Codecs::Unknown);
-    let flags = |s: &StreamDetail| (s.name.clone(), s.metadata.disposition.default == Some(true), s.metadata.disposition.forced == Some(true), s.metadata.disposition.hearing_impaired);
+    let flags = |s: &StreamDetail| {
+        (s.name.clone(), s.metadata.disposition.default == Some(true), s.metadata.disposition.forced == Some(true), s.metadata.disposition.hearing_impaired)
+    };
     assert_eq!(flags(&got[0]), (None, false, false, Some(true)));
     assert_eq!(flags(&got[1]).0.as_deref(), Some("Synthetic Stereo"));
     assert_eq!((flags(&got[1]).1, flags(&got[1]).2), (true, true));

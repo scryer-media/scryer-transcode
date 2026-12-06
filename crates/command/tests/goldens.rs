@@ -740,6 +740,11 @@ fn expected(name: char) -> Vec<String> {
     };
     let mut v: Vec<String> = old.iter().map(|s| s.to_string()).collect();
     v.splice(2..2, ["-loglevel", "level+info", "-progress", "pipe:2"].map(String::from));
+    // A pass with video keeps the stored orientation, as an input option.
+    if v.iter().any(|a| a == "segment") {
+        let input = v.iter().position(|a| a == "-f").unwrap();
+        v.insert(input, "-noautorotate".into());
+    }
     if name == 'e' {
         let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
         assert!(v.ends_with(&side.map(String::from)));
@@ -913,7 +918,7 @@ fn frame_path(c: &Command) -> (Vec<String>, Option<String>) {
     let from = c.argv.iter().position(|a| a == "-noaccurate_seek").unwrap() + 1;
     let to = c.argv.iter().position(|a| a == "-f").unwrap();
     let vf = c.argv.iter().position(|a| a == "-vf").map(|i| c.argv[i + 1].clone());
-    (c.argv[from..to].to_vec(), vf)
+    (c.argv[from..to].iter().filter(|a| *a != "-noautorotate").cloned().collect(), vf)
 }
 
 fn depth(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec {
@@ -1159,6 +1164,7 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "vulkan",
         "-hwaccel_device",
         "tx",
+        "-noautorotate",
         "-f",
         "matroska",
         "-protocol_whitelist",
@@ -1606,4 +1612,19 @@ fn the_side_track_fields_are_left_out_when_kept() {
     let newer: SideTrack = serde_json::from_str(r#"{"kind":"copy","stream":1,"subtitle":{"codec":"hologram","action":"burn"}}"#).unwrap();
     let r = linux(&pass(SourceFormat::Matroska, 0, None, vec![newer])).unwrap_err();
     assert_eq!(r.code, codes::SUBTITLE);
+}
+
+/// Every pass with video keeps the stored orientation (`-noautorotate`,
+/// once, before the input); a pass with only side tracks has no picture to
+/// turn.
+#[test]
+fn a_pass_with_video_keeps_the_stored_orientation() {
+    for encoder in [VideoEncoder::X265, VideoEncoder::SvtAv1] {
+        let c = linux(&pass(SourceFormat::Mov, 0, Some(video(encoder)), vec![copy(1, None)])).unwrap();
+        let at: Vec<usize> = c.argv.iter().enumerate().filter(|(_, a)| *a == "-noautorotate").map(|(i, _)| i).collect();
+        let input = c.argv.iter().position(|a| a == "-i").unwrap();
+        assert!(at.len() == 1 && at[0] < input, "{:?}", c.argv);
+    }
+    let c = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None)])).unwrap();
+    assert!(!c.argv.iter().any(|a| a == "-noautorotate"));
 }

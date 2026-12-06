@@ -33,6 +33,13 @@ pub struct Track {
     pub bit_depth: Option<u64>,
     pub codec_delay_ns: u64,
     pub default_duration_ns: Option<u64>,
+    /// Stored picture size.
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    /// `ProjectionPoseYaw` and `ProjectionPoseRoll`, degrees: ffmpeg writes
+    /// a display matrix's rotation and flip here.
+    pub pose_yaw: Option<f64>,
+    pub pose_roll: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +115,24 @@ fn track(entry: &[u8]) -> Track {
             0x86 => t.codec_id = String::from_utf8_lossy(d).into_owned(),
             0x56AA => t.codec_delay_ns = uint(d),
             0x23E383 => t.default_duration_ns = Some(uint(d)),
+            0xE0 => {
+                for (id, d) in children(d) {
+                    match id {
+                        0xB0 => t.width = Some(uint(d)),
+                        0xBA => t.height = Some(uint(d)),
+                        0x7670 => {
+                            for (id, d) in children(d) {
+                                match id {
+                                    0x7673 => t.pose_yaw = float(d),
+                                    0x7675 => t.pose_roll = float(d),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             0xE1 => {
                 for (id, d) in children(d) {
                     match id {
