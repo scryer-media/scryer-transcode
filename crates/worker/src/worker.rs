@@ -62,6 +62,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments::Scanned;
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
 use crate::client::{Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
@@ -844,6 +845,7 @@ impl Worker {
             problems: vec![],
             guard: None,
             source: None,
+            attachments: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1192,6 +1194,7 @@ impl Worker {
                 problems: vec![],
                 guard: None,
                 source: None,
+                attachments: None,
             };
             #[cfg(feature = "fault-injection")]
             me.injected_fault(&hh.job);
@@ -1218,6 +1221,7 @@ impl Worker {
                 problems: vec![],
                 guard: None,
                 source: None,
+                attachments: None,
             },
         };
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1327,6 +1331,7 @@ impl Worker {
             problems: vec![],
             guard: None,
             source: None,
+            attachments: None,
         }
     }
 
@@ -1540,7 +1545,8 @@ impl Worker {
 
         let side = async {
             let Some(out) = stdout else { return Ok(None) };
-            let r = upload_side(&self.links, job, run, out, &watch, &quit, stall).await.map(Some);
+            let mut out = Scanned::new(out, resolved.attachments);
+            let r = upload_side(&self.links, job, run, &mut out, &watch, &quit, stall).await.map(|(size, crc)| Some((size, crc, out.count())));
             if r.is_err() {
                 abort.cancel();
             }
@@ -1674,11 +1680,12 @@ impl Worker {
             return Ok(());
         }
         // ffmpeg finished cleanly: the side stream is whole.
-        if let Ok(Some((size, crc))) = side_r
-            && let Err(e) = self.links.finish(job, Target::Side { run }, size, crc, &quit, stall).await
-        {
-            report.end = PassEnd::PassUploadFailed;
-            return Err(e.context(format!("finish r{run}-side")));
+        if let Ok(Some((size, crc, attachments))) = side_r {
+            if let Err(e) = self.links.finish(job, Target::Side { run }, size, crc, &quit, stall).await {
+                report.end = PassEnd::PassUploadFailed;
+                return Err(e.context(format!("finish r{run}-side")));
+            }
+            report.attachments = attachments;
         }
         Ok(())
     }
@@ -1924,7 +1931,7 @@ async fn upload_side(
     links: &Links,
     job: &str,
     run: u32,
-    mut out: tokio::process::ChildStdout,
+    mut out: impl tokio::io::AsyncRead + Unpin,
     watch: &PassWatch,
     stop: &CancellationToken,
     limit: Duration,

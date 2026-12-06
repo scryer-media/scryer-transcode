@@ -54,6 +54,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
             first_segment: 0,
         }),
         tracks: vec![],
+        attachments: false,
     }
 }
 

@@ -54,7 +54,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
-    PassSpec { source: Source { format, seek_cs }, video, tracks }
+    PassSpec { source: Source { format, seek_cs }, video, tracks, attachments: false }
 }
 
 fn case(name: char) -> PassSpec {
@@ -1061,6 +1061,48 @@ fn eight_bits_is_refused_where_it_could_be_wrong() {
     assert_eq!(older.video.unwrap().bit_depth, BitDepth::Source, "an older core's pass keeps the source depth");
     let ten = serde_json::to_string(&depth(X265, Decode::Software, BitDepth::Ten)).unwrap();
     assert!(ten.contains(r#""bit_depth":"ten""#), "{ten}");
+}
+
+/// Attachments follow the side tracks in the side stream, copied; a pass
+/// without them is written as before, and one with no side tracks is
+/// refused.
+#[test]
+fn attachments_follow_the_side_tracks() {
+    let opus = SideTrack::Opus { stream: 2, channels: 2, bits_per_second: 128_000, resume: None, trim_samples: None, preroll_packets: 0 };
+    let mut s = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None), opus]);
+    let plain = linux(&s).unwrap();
+    assert!(!plain.attachments);
+    s.attachments = true;
+    let c = linux(&s).unwrap();
+    assert!(c.attachments && c.stdout);
+    let side = c.argv.iter().position(|a| a == "0:t?").unwrap() - 1;
+    assert_eq!(
+        &c.argv[side - 4..side + 5],
+        ["-map", "0:1", "-map", "0:2", "-map", "0:t?", "-c:t", "copy", "-c:0"],
+        "{:?}",
+        c.argv
+    );
+    // Everything else is as the pass without attachments writes it.
+    let mut without: Vec<String> = c.argv.clone();
+    without.drain(side..side + 4);
+    assert_eq!(without, plain.argv);
+    for release in RELEASES {
+        for os in OSES {
+            let Ok(c) = run(&s, release, os) else { continue };
+            assert!(c.argv.windows(2).any(|w| w == ["-map", "0:t?"]), "{release:?} {os:?}");
+        }
+    }
+
+    s.tracks.clear();
+    assert_eq!(linux(&s).unwrap_err().code, codes::BOUNDS);
+
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"matroska"},"tracks":[{"kind":"copy","stream":1}]}"#).unwrap();
+    assert!(!older.attachments, "an older core's pass carries none");
+    let json = serde_json::to_string(&pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)])).unwrap();
+    assert!(!json.contains("attachments"), "a pass without attachments encodes as before: {json}");
+    let mut with = pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)]);
+    with.attachments = true;
+    assert!(serde_json::to_string(&with).unwrap().contains(r#""attachments":true"#));
 }
 
 #[test]

@@ -372,6 +372,13 @@ pub struct PassReport {
     /// pass refused before the choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceUse>,
+    /// With [`PassEnd::PassDone`] of a pass that carried attachments
+    /// ([`PassSpec::attachments`]): how many attached files the side stream
+    /// holds, read from its Matroska header as it went up. `None` for other
+    /// passes, from a worker that does not report it, and when the header
+    /// could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<u32>,
 }
 
 /// Where a pass read its source from.
@@ -576,6 +583,7 @@ mod tests {
             source: Source { format: SourceFormat::Mov, seek_cs: 350 },
             video: None,
             tracks: vec![SideTrack::Copy { stream: 0, drop_before: Some(-3) }],
+            attachments: false,
         };
         let p = Push::Pass { job: "j1".into(), run: 2, spec, keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();
@@ -669,6 +677,7 @@ mod tests {
             problems: vec![],
             guard: None,
             source: None,
+            attachments: None,
         }
     }
 

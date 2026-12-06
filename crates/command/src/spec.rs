@@ -174,6 +174,13 @@ pub struct PassSpec {
     pub video: Option<VideoEncode>,
     #[serde(default)]
     pub tracks: Vec<SideTrack>,
+    /// Copy the source's attachment streams (fonts and other files a
+    /// Matroska source carries) into the side stream after the side tracks.
+    /// Needs at least one side track. Pictures a demuxer exposes as attached
+    /// pictures are video streams, not attachments, and are not carried by
+    /// this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attachments: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,6 +510,9 @@ impl PassSpec {
         }
         if self.video.is_none() && self.tracks.is_empty() {
             return no(codes::BOUNDS, "the pass makes no output");
+        }
+        if self.attachments && self.tracks.is_empty() {
+            return no(codes::BOUNDS, "attachments travel in the side stream, and the pass has no side tracks");
         }
         if let Some(v) = &self.video {
             v.validate()?;

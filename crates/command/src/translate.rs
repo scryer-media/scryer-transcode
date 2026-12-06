@@ -60,6 +60,8 @@ pub struct Command {
     /// The segment list ffmpeg appends to as it closes each segment, when
     /// the pass writes segments.
     pub segment_list: Option<&'static str>,
+    /// The side stream carries the source's attachments, when it has any.
+    pub attachments: bool,
 }
 
 struct Out {
@@ -327,9 +329,9 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     }
     let stdout = !spec.tracks.is_empty();
     if stdout {
-        side(&mut out, &spec.tracks);
+        side(&mut out, &spec.tracks, spec.attachments);
     }
-    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list })
+    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && spec.attachments })
 }
 
 /// The name of the device a pass opens itself (`-init_hw_device`).
@@ -485,10 +487,16 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     out.push(SEGMENT_PATTERN);
 }
 
-fn side(out: &mut Out, tracks: &[SideTrack]) {
+fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
     for t in tracks {
         let (SideTrack::Copy { stream, .. } | SideTrack::Opus { stream, .. }) = t else { continue };
         out.opt("-map", format!("0:{stream}"));
+    }
+    // After the tracks, so the side tracks keep their output indexes; `?`
+    // lets a source with no attachments through.
+    if attachments {
+        out.opt("-map", "0:t?");
+        out.opt("-c:t", "copy");
     }
     for (i, t) in tracks.iter().enumerate() {
         match t {

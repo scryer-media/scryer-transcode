@@ -59,6 +59,7 @@ mod tests {
                 first_segment: 0,
             }),
             tracks: vec![SideTrack::Copy { stream: 1, drop_before: None }],
+            attachments: false,
         }
     }
 

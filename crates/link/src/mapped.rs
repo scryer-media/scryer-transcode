@@ -235,6 +235,7 @@ mod tests {
             source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
             video: None,
             tracks: vec![SideTrack::Copy { stream: 0, drop_before: None }],
+            attachments: false,
         };
         let mut digest = [0u8; 32];
         digest[0] = 1;

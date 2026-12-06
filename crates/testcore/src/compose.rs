@@ -402,7 +402,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
             }
         })
         .collect();
-    PassSpec { source: Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32 }, video, tracks }
+    PassSpec { source: Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32 }, video, tracks, attachments: false }
 }
 
 #[cfg(test)]
