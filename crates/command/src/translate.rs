@@ -47,6 +47,31 @@ pub struct PassContext<'a> {
     pub input: Input<'a>,
     /// Proven devices: check-in id to what ffmpeg opens.
     pub devices: &'a HashMap<String, String>,
+    /// The filters this ffmpeg lists.
+    pub filters: Filters<'a>,
+}
+
+/// The filters an ffmpeg build lists (`-filters`), as far as the caller
+/// knows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filters<'a> {
+    /// Not read: the pass takes the path that needs no device-side
+    /// converter, and no filter is refused.
+    #[default]
+    Unknown,
+    /// The names the listing holds. A filter the pass needs that is not
+    /// among them refuses the pass with [`codes::FILTER`].
+    Listed(&'a [String]),
+}
+
+impl Filters<'_> {
+    /// Whether the build has `name`; `None` when not known.
+    pub fn has(&self, name: &str) -> Option<bool> {
+        match self {
+            Filters::Unknown => None,
+            Filters::Listed(l) => Some(l.iter().any(|f| f == name)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,9 +92,22 @@ pub struct Command {
 struct Out {
     argv: Vec<String>,
     shown: Vec<String>,
+    /// The names of the filters the command uses, in order.
+    used: Vec<String>,
 }
 
 impl Out {
+    /// A filter chain option: `chain` is one filter per item.
+    fn chain(&mut self, o: &str, chain: &[String]) {
+        for f in chain {
+            let name = f.split('=').next().unwrap_or_default();
+            if !self.used.iter().any(|u| u == name) {
+                self.used.push(name.to_string());
+            }
+        }
+        self.opt(o, chain.join(","));
+    }
+
     fn push(&mut self, a: impl Into<String>) {
         let a = a.into();
         self.shown.push(a.clone());
@@ -253,7 +291,7 @@ pub fn check_scratch_name(name: &str) -> Result<(), Refusal> {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
-    let mut out = Out { argv: vec![], shown: vec![] };
+    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
     out.all(["-copyts", "-noaccurate_seek"]);
@@ -264,7 +302,7 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
         None => None,
     };
-    let frames = spec.video.as_ref().map(|v| frames(v, dialect));
+    let frames = spec.video.as_ref().map(|v| frames(v, dialect, ctx.filters));
     if let (Some(v), Some(f)) = (&spec.video, &frames) {
         let accel = match &v.decode {
             Decode::Hardware { device } => {
@@ -331,6 +369,9 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     if stdout {
         side(&mut out, &spec.tracks, spec.attachments);
     }
+    if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
+    }
     Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && spec.attachments })
 }
 
@@ -375,7 +416,12 @@ fn formats(list: &[&str]) -> String {
 /// only frames on their device, so a pass decoding in software uploads to
 /// them at any depth. [`PassSpec::validate`] has refused 8 bits for every
 /// hardware encoder and a depth this build does not know.
-fn frames(v: &VideoEncode, dialect: &Dialect) -> Frames {
+///
+/// A family's device-side converter is used only when `filters` lists it;
+/// otherwise (or when the listing is not known) the frames take the path
+/// through memory, which needs only `format` and, for families whose
+/// encoder takes device frames only, `hwupload`.
+fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
     let plain = Frames { open: None, download: false, steps: vec![] };
     let Some(family) = v.encoder.family() else {
         return match v.bit_depth {
@@ -388,7 +434,7 @@ fn frames(v: &VideoEncode, dialect: &Dialect) -> Frames {
     let upload = dialect.upload_device(family);
     match (&v.decode, upload) {
         (Decode::Hardware { .. }, _) if !ten => plain,
-        (Decode::Hardware { .. }, _) => match dialect.device_format(family) {
+        (Decode::Hardware { .. }, _) => match dialect.device_format(family).filter(|f| filters.has(f) == Some(true)) {
             Some(on_device) => Frames { steps: vec![filter(on_device, &[("format", P010.into())])], ..plain },
             None => {
                 let mut steps = vec![formats(&[P010])];
@@ -407,7 +453,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     chain.extend_from_slice(steps);
     if !chain.is_empty() {
-        out.opt("-vf", chain.join(","));
+        out.chain("-vf", &chain);
     }
     out.opt("-c:v", name);
     match v.preset {
@@ -513,7 +559,7 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
                     chain.push(filter("atrim", &[("start_pts", x.to_string())]));
                 }
                 chain.push(filter("aresample", &[("sample_rate", "48000".into())]));
-                out.opt(&format!("-filter:{i}"), chain.join(","));
+                out.chain(&format!("-filter:{i}"), &chain);
                 out.opt(&format!("-ac:{i}"), channels.to_string());
                 out.opt(&format!("-c:{i}"), "libopus");
                 out.opt(&format!("-b:{i}"), bits(*bits_per_second));

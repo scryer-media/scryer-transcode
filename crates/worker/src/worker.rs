@@ -40,11 +40,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
-use scryer_transcode_command::{Dialect, Input, LogLevel};
+use scryer_transcode_command::{Dialect, Filters, Input, LogLevel};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SEGMENTS, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{
-    self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure, WriteTest,
+    self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure,
+    WriteTest,
 };
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
@@ -844,6 +845,7 @@ impl Worker {
             cache: Default::default(),
             problems: vec![],
             guard: None,
+            guard_filter: None,
             source: None,
             attachments: None,
         };
@@ -1193,6 +1195,7 @@ impl Worker {
                 cache: Default::default(),
                 problems: vec![],
                 guard: None,
+                guard_filter: None,
                 source: None,
                 attachments: None,
             };
@@ -1220,6 +1223,7 @@ impl Worker {
                 cache: Default::default(),
                 problems: vec![],
                 guard: None,
+                guard_filter: None,
                 source: None,
                 attachments: None,
             },
@@ -1330,6 +1334,7 @@ impl Worker {
             cache: Default::default(),
             problems: vec![],
             guard: None,
+            guard_filter: None,
             source: None,
             attachments: None,
         }
@@ -1413,15 +1418,23 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release) = {
+        let (devices, release, listed) = {
             let f = self.facts.locked();
-            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release))
+            let ffmpeg = f.probed.ffmpeg.as_ref();
+            // The filters listing, when it was read.
+            let listed = ffmpeg.filter(|x| x.found && !x.capabilities.unavailable.contains(&Listing::Filters)).map(|x| x.capabilities.filters.clone());
+            (f.probed.proven.clone(), ffmpeg.and_then(|x| x.release), listed)
+        };
+        let filters = match &listed {
+            Some(l) => Filters::Listed(l),
+            None => Filters::Unknown,
         };
         let dialect = match Dialect::for_build(release, Platform::this_build().os) {
             Ok(d) => d,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
                 report.guard = Some(r.code.into());
+                report.guard_filter = r.filter;
                 report.detail = r.detail;
                 return;
             }
@@ -1469,11 +1482,12 @@ impl Worker {
             PassSource::Link { url, .. } => Input::Link(url),
             PassSource::Mapped(o) => Input::File(o.path()),
         };
-        let resolved = match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices }, self.cfg.hardware_only) {
+        let resolved = match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters }, self.cfg.hardware_only) {
             Ok(r) => r,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
                 report.guard = Some(r.code.into());
+                report.guard_filter = r.filter;
                 report.detail = r.detail;
                 return;
             }
@@ -1969,7 +1983,10 @@ async fn upload_side(
         let block = pending.split_to(n).freeze();
         digest.update(&block);
         let c = crc64(&block);
-        links.put_block(job, Target::Side { run }, Block { offset: sent, data: block, crc: c }, stop, limit).await.with_context(|| format!("side block at {sent}"))?;
+        links
+            .put_block(job, Target::Side { run }, Block { offset: sent, data: block, crc: c }, stop, limit)
+            .await
+            .with_context(|| format!("side block at {sent}"))?;
         sent += n as u64;
         oldest = if pending.is_empty() { None } else { Some(Instant::now()) };
     }

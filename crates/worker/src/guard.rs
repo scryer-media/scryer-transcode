@@ -65,7 +65,12 @@ mod tests {
 
     fn resolve(s: &PassSpec, url: &str, hardware_only: bool) -> Result<Command, Refusal> {
         let d = devices();
-        resolve_pass(s, &dialect(), &PassContext { input: scryer_transcode_command::Input::Link(url), devices: &d }, hardware_only)
+        resolve_pass(
+            s,
+            &dialect(),
+            &PassContext { input: scryer_transcode_command::Input::Link(url), devices: &d, filters: scryer_transcode_command::Filters::Unknown },
+            hardware_only,
+        )
     }
 
     fn hw(device: &str) -> Decode {

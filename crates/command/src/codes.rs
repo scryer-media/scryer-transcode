@@ -33,18 +33,29 @@ pub const SPEC: &str = "GUARD_SPEC";
 /// know.
 pub const BIT_DEPTH: &str = "GUARD_BIT_DEPTH";
 
-pub const ALL: &[&str] = &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH];
+/// A filter the pass needs that the worker's ffmpeg does not list
+/// ([`Refusal::filter`] names it).
+pub const FILTER: &str = "GUARD_FILTER";
+
+pub const ALL: &[&str] = &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH, FILTER];
 
 /// A refused pass: one of this module's codes and a sentence for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub code: &'static str,
     pub detail: String,
+    /// With [`FILTER`]: the filter the build does not list.
+    pub filter: Option<String>,
 }
 
 impl Refusal {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        Refusal { code, detail: detail.into() }
+        Refusal { code, detail: detail.into(), filter: None }
+    }
+
+    pub fn with_filter(mut self, name: &str) -> Self {
+        self.filter = Some(name.to_string());
+        self
     }
 }
 

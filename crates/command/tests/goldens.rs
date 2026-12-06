@@ -15,9 +15,21 @@ fn devices() -> HashMap<String, String> {
     HashMap::from([("gpu0".to_string(), DEVICE.to_string())])
 }
 
+/// Every filter the translator writes: a build that lists them all.
+const EVERY_FILTER: &[&str] = &["trim", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample"];
+
+fn listing(without: &[&str]) -> Vec<String> {
+    EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
+}
+
 fn run(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<Command, Refusal> {
+    let all = listing(&[]);
+    run_with(spec, release, os, Filters::Listed(&all))
+}
+
+fn run_with(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: Filters) -> Result<Command, Refusal> {
     let d = devices();
-    translate(spec, &Dialect::for_build(Some(release), os).unwrap(), &PassContext { input: Input::Link(URL), devices: &d })
+    translate(spec, &Dialect::for_build(Some(release), os).unwrap(), &PassContext { input: Input::Link(URL), devices: &d, filters })
 }
 
 fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
@@ -745,8 +757,8 @@ fn a_file_input_changes_only_the_input() {
         let spec = case(name);
         for path in ["/mnt/media/a.mkv", "-x.mkv", "/m/with space/'q\"/x:y.mkv", "/m/file:x", "C:\\Media\\x.mkv", "\\\\nas\\share\\x.mkv", "/m/ü/日本.mkv"] {
             let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
-            let Ok(link) = translate(&spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d }) else { continue };
-            let file = translate(&spec, &dialect, &PassContext { input: Input::File(path), devices: &d }).unwrap();
+            let Ok(link) = translate(&spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown }) else { continue };
+            let file = translate(&spec, &dialect, &PassContext { input: Input::File(path), devices: &d, filters: Filters::Unknown }).unwrap();
             let i = link.argv.iter().position(|a| a == URL).unwrap();
             let mut want = link.argv.clone();
             want[i - 2..=i].clone_from_slice(&["file".to_string(), "-i".to_string(), format!("file:{path}")]);
@@ -951,6 +963,116 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
             }
         }
     }
+}
+
+/// Hardware decode at 10 bits in each family that has a device-side
+/// converter, with the converter listed, not listed, and with the listing
+/// not known: without it the decoder hands its frames over in memory, they
+/// are converted there and go to the encoder in memory (QSV, NVENC, AMF) or
+/// are uploaded again (VAAPI).
+#[test]
+fn a_device_converter_is_used_only_when_the_build_lists_it() {
+    use VideoEncoder::*;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    // (encoder, OS, decode, converter, arguments before the input with it
+    // and without it, chain without it)
+    type Row = (VideoEncoder, Os, Decode, &'static str, Vec<String>, Vec<String>, &'static str);
+    let rows: Vec<Row> = vec![
+        (
+            HevcVaapi,
+            Os::Linux,
+            hw(Some("gpu0")),
+            "scale_vaapi",
+            s(&["-hwaccel", "vaapi", "-hwaccel_device", DEVICE, "-hwaccel_output_format", "vaapi"]),
+            s(&["-init_hw_device", &format!("vaapi=tx:{DEVICE}"), "-filter_hw_device", "tx", "-hwaccel", "vaapi", "-hwaccel_device", "tx"]),
+            "format=pix_fmts=p010le,hwupload",
+        ),
+        (
+            HevcQsv,
+            Os::Linux,
+            hw(Some("gpu0")),
+            "vpp_qsv",
+            s(&["-hwaccel", "qsv", "-hwaccel_device", DEVICE, "-hwaccel_output_format", "qsv"]),
+            s(&["-hwaccel", "qsv", "-hwaccel_device", DEVICE]),
+            "format=pix_fmts=p010le",
+        ),
+        (
+            HevcNvenc,
+            Os::Linux,
+            hw(None),
+            "scale_cuda",
+            s(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+            s(&["-hwaccel", "cuda"]),
+            "format=pix_fmts=p010le",
+        ),
+        (
+            Av1Nvenc,
+            Os::Windows,
+            hw(None),
+            "scale_cuda",
+            s(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+            s(&["-hwaccel", "cuda"]),
+            "format=pix_fmts=p010le",
+        ),
+        (
+            HevcAmf,
+            Os::Windows,
+            hw(None),
+            "scale_d3d11",
+            s(&["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]),
+            s(&["-hwaccel", "d3d11va"]),
+            "format=pix_fmts=p010le",
+        ),
+    ];
+    for (e, os, decode, converter, with, without, chain) in rows {
+        let spec = depth(e, decode, BitDepth::Ten);
+        for release in RELEASES {
+            let all = listing(&[]);
+            let c = run_with(&spec, release, os, Filters::Listed(&all)).unwrap();
+            assert_eq!(frame_path(&c), (with.clone(), Some(format!("{converter}=format=p010le"))), "{e:?} with {converter}");
+            let some = listing(&[converter]);
+            let c = run_with(&spec, release, os, Filters::Listed(&some)).unwrap();
+            assert_eq!(frame_path(&c), (without.clone(), Some(chain.to_string())), "{e:?} without {converter}");
+            let c = run_with(&spec, release, os, Filters::Unknown).unwrap();
+            assert_eq!(frame_path(&c), (without.clone(), Some(chain.to_string())), "{e:?} with the listing not known");
+        }
+    }
+}
+
+/// A filter the pass needs that the build does not list refuses the pass
+/// with its name; a build that lists them, or one whose listing is not
+/// known, writes it.
+#[test]
+fn a_filter_the_build_does_not_list_is_refused_by_name() {
+    use VideoEncoder::*;
+    let opus = SideTrack::Opus { stream: 2, channels: 2, bits_per_second: 128_000, resume: None, trim_samples: Some(10), preroll_packets: 0 };
+    let mut trimmed = depth(X265, Decode::Software, BitDepth::Ten);
+    trimmed.video.as_mut().unwrap().trim_us = Some(1_000_000);
+    trimmed.tracks.push(opus);
+    let cases: Vec<(PassSpec, Os, &str)> = vec![
+        (trimmed.clone(), Os::Linux, "trim"),
+        (trimmed.clone(), Os::Linux, "format"),
+        (trimmed.clone(), Os::Linux, "asetpts"),
+        (trimmed.clone(), Os::Linux, "atrim"),
+        (trimmed, Os::Linux, "aresample"),
+        // The upload VAAPI and Vulkan encoders need from software decode.
+        (depth(HevcVaapi, Decode::Software, BitDepth::Source), Os::Linux, "hwupload"),
+        (depth(HevcVulkan, Decode::Software, BitDepth::Ten), Os::Linux, "hwupload"),
+        // And the one a VAAPI pass falls back to without its converter.
+        (depth(HevcVaapi, hw(Some("gpu0")), BitDepth::Ten), Os::Linux, "hwupload"),
+        (depth(HevcNvenc, hw(None), BitDepth::Ten), Os::Linux, "format"),
+    ];
+    for (spec, os, name) in cases {
+        let fewer = listing(&[name, "scale_vaapi", "scale_cuda"]);
+        let r = run_with(&spec, RELEASES[1], os, Filters::Listed(&fewer)).unwrap_err();
+        assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(name)), "{name}: {}", r.detail);
+        assert!(run_with(&spec, RELEASES[1], os, Filters::Unknown).is_ok(), "{name}");
+        let all = listing(&[]);
+        assert!(run_with(&spec, RELEASES[1], os, Filters::Listed(&all)).is_ok(), "{name}");
+    }
+    // A pass that uses no filter needs none.
+    let plain = pass(SourceFormat::Matroska, 0, Some(video(X265)), vec![copy(1, None)]);
+    assert!(run_with(&plain, RELEASES[1], Os::Linux, Filters::Listed(&[])).is_ok());
 }
 
 /// The whole argv of a trimmed Vulkan pass decoding on a proven device at 10

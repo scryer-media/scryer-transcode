@@ -368,6 +368,10 @@ pub struct PassReport {
     /// (a newer worker may send one this build does not know).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
+    /// With the guard code [`guard::FILTER`]: the ffmpeg filter the pass
+    /// needs that the worker's ffmpeg does not list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_filter: Option<String>,
     /// How the pass read its source, once the worker chose; `None` from a
     /// worker that does not report it (it read over the link) and for a
     /// pass refused before the choice.
@@ -469,6 +473,13 @@ impl PassReport {
         }
         if self.guard.as_deref().is_some_and(|g| !is_code(g)) {
             return bad("guard code".into());
+        }
+        if self
+            .guard_filter
+            .as_deref()
+            .is_some_and(|f| f.is_empty() || f.len() > crate::checkin::MAX_NAME || !f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return bad("guard filter name".into());
         }
         if self.source.as_ref().and_then(|s| s.fallback.as_deref()).is_some_and(|c| !is_code(c)) {
             return bad("mapped source code".into());
@@ -677,9 +688,29 @@ mod tests {
             cache: CacheFacts::default(),
             problems: vec![],
             guard: None,
+            guard_filter: None,
             source: None,
             attachments: None,
         }
+    }
+
+    /// The filter a guard refusal names travels as a plain name, is checked
+    /// on arrival, and is left out when there is none.
+    #[test]
+    fn reports_carry_the_missing_filter() {
+        let mut r = report("");
+        r.end = PassEnd::PassRefused;
+        r.guard = Some(guard::FILTER.into());
+        r.guard_filter = Some("scale_cuda".into());
+        let b = r.encode().unwrap();
+        assert!(String::from_utf8_lossy(&b).contains(r#""guard_filter":"scale_cuda""#));
+        assert_eq!(PassReport::decode(&b).unwrap(), r);
+        for bad in ["", "scale=cuda", "a b", &"x".repeat(crate::checkin::MAX_NAME + 1)] {
+            r.guard_filter = Some(bad.into());
+            assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid, "{bad:?}");
+        }
+        r.guard_filter = None;
+        assert!(!String::from_utf8(r.encode().unwrap()).unwrap().contains("guard_filter"));
     }
 
     /// The source mode and its code travel and are checked like the guard
