@@ -375,6 +375,10 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         // decode path of the pass that made them.
         out.push("-noautorotate");
     }
+    if let Some(p) = spec.source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);

@@ -14,7 +14,7 @@ const H: u64 = 48;
 fn spec() -> PassSpec {
     let q = quality(VideoEncoder::X265);
     PassSpec {
-        source: Source { format: SourceFormat::Mov, seek_cs: 0 },
+        source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
         video: Some(VideoEncode {
             encoder: VideoEncoder::X265,
             stream: None,

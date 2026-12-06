@@ -28,8 +28,11 @@ pub const TITLE: &str = "title";
 /// A side track's `default` other than `keep`.
 pub const DEFAULT: &str = "default";
 
+/// `Source.probe`.
+pub const PROBE: &str = "probe";
+
 /// Every field this build reads.
-pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT];
+pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE];
 
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
@@ -55,6 +58,9 @@ impl PassSpec {
                 out.push(f);
             }
         };
+        if self.source.probe.is_some() {
+            add(PROBE);
+        }
         if self.video.as_ref().is_some_and(|v| v.stream_id.is_some()) {
             add(STREAM_ID);
         }
@@ -99,8 +105,12 @@ mod tests {
 
     #[test]
     fn a_pass_names_the_fields_it_sets_and_a_worker_without_the_list_reads_none() {
-        let mut p =
-            PassSpec { source: Source { format: SourceFormat::Matroska, seek_cs: 0 }, video: None, tracks: vec![SideTrack::copy(1)], attachments: false };
+        let mut p = PassSpec {
+            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+            video: None,
+            tracks: vec![SideTrack::copy(1)],
+            attachments: false,
+        };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
         assert_eq!(p.fields_unread::<&str>(&[]), vec![ATTACHMENTS]);

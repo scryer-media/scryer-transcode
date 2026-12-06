@@ -35,7 +35,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
         _ => q.preset,
     };
     PassSpec {
-        source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
+        source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
         video: Some(VideoEncode {
             encoder,
             stream: None,

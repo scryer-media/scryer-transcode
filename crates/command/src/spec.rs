@@ -200,7 +200,30 @@ pub struct Source {
     /// source's own timestamps are always kept (`-copyts`).
     #[serde(default)]
     pub seek_cs: u32,
+    /// How far ffmpeg reads into the source to learn its streams before
+    /// the pass starts. None: ffmpeg's own limits. A stream whose first
+    /// packet lies past them (an MPEG-TS audio PID that starts late) has no
+    /// parameters, and copying it fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Probe>,
 }
+
+/// `-analyzeduration` and `-probesize`. ffmpeg stops reading as soon as
+/// every stream has its parameters, and holds what it read in memory, so
+/// the bytes are bounded by [`MAX_PROBE_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Probe {
+    /// Media time, µs.
+    pub duration_us: u64,
+    pub bytes: u64,
+}
+
+/// An hour of media.
+pub const MAX_PROBE_US: u64 = 3_600_000_000;
+/// 256 MiB.
+pub const MAX_PROBE_BYTES: u64 = 256 << 20;
+/// ffmpeg's smallest `-probesize`.
+pub const MIN_PROBE_BYTES: u64 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoEncode {
@@ -662,6 +685,11 @@ impl PassSpec {
         }
         if self.attachments && self.tracks.is_empty() {
             return no(codes::BOUNDS, "attachments travel in the side stream, and the pass has no side tracks");
+        }
+        if let Some(p) = self.source.probe
+            && (p.duration_us == 0 || p.duration_us > MAX_PROBE_US || !(MIN_PROBE_BYTES..=MAX_PROBE_BYTES).contains(&p.bytes))
+        {
+            return no(codes::BOUNDS, format!("probe of {}µs and {} bytes is out of bounds", p.duration_us, p.bytes));
         }
         let by_id = self.source.format.addressable_by_id();
         let ids = self.video.iter().filter_map(|v| v.stream_id).chain(self.tracks.iter().filter_map(SideTrack::stream_id));

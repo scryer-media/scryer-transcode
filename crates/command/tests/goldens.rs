@@ -72,7 +72,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
-    PassSpec { source: Source { format, seek_cs }, video, tracks, attachments: false }
+    PassSpec { source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false }
 }
 
 fn case(name: char) -> PassSpec {
@@ -1627,4 +1627,30 @@ fn a_pass_with_video_keeps_the_stored_orientation() {
     }
     let c = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None)])).unwrap();
     assert!(!c.argv.iter().any(|a| a == "-noautorotate"));
+}
+
+/// A probe bound goes before the input as `-analyzeduration` and
+/// `-probesize`, and joins the fields the worker must name; out-of-range
+/// bounds are refused.
+#[test]
+fn a_probe_bound_is_written_before_the_input() {
+    let mut spec = pass(SourceFormat::Mpegts, 0, None, vec![copy(1, None)]);
+    let plain = linux(&spec).unwrap();
+    assert!(!plain.argv.iter().any(|a| a == "-analyzeduration" || a == "-probesize"));
+    spec.source.probe = Some(Probe { duration_us: 30_000_000, bytes: 50_000_000 });
+    let c = linux(&spec).unwrap();
+    let want = ["-analyzeduration", "30000000", "-probesize", "50000000", "-f", "mpegts"].map(String::from);
+    assert!(c.argv.windows(want.len()).any(|w| w == want), "{:?}", c.argv);
+    assert_eq!(spec.fields_used(), [scryer_transcode_command::fields::PROBE]);
+    for bad in [
+        Probe { duration_us: 0, bytes: 1 << 20 },
+        Probe { duration_us: MAX_PROBE_US + 1, bytes: 1 << 20 },
+        Probe { duration_us: 1, bytes: MIN_PROBE_BYTES - 1 },
+        Probe { duration_us: 1, bytes: MAX_PROBE_BYTES + 1 },
+    ] {
+        spec.source.probe = Some(bad);
+        assert_eq!(linux(&spec).unwrap_err().code, codes::BOUNDS, "{bad:?}");
+    }
+    let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }).unwrap();
+    assert_eq!(json, r#"{"format":"mpegts","seek_cs":0}"#);
 }

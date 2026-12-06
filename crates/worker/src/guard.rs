@@ -41,7 +41,7 @@ mod tests {
 
     fn spec(encoder: VideoEncoder, decode: Decode) -> PassSpec {
         PassSpec {
-            source: Source { format: SourceFormat::Matroska, seek_cs: 0 },
+            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
             video: Some(VideoEncode {
                 encoder,
                 stream: None,
