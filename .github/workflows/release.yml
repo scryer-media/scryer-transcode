@@ -72,7 +72,7 @@ jobs:
     needs: binaries
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: worker-*
           merge-multiple: true
@@ -126,7 +126,7 @@ jobs:
           case "$digest" in sha256:*) ;; *) echo "no verified digest for $FFMPEG_IMAGE:$version" >&2; exit 1 ;; esac
           echo "FFMPEG_VERSION=$version" >> "$GITHUB_ENV"
           echo "FFMPEG_DIGEST=$digest" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: worker-x86_64-unknown-linux-musl
           path: dist
@@ -138,7 +138,7 @@ jobs:
           tar -xzf "dist/scryer-transcode-worker-${version}-x86_64-unknown-linux-musl.tar.gz" -C container/bin/amd64 --strip-components=1
           cp LICENSE container/bin/LICENSE
           mkdir -p container/rootfs/var/lib/scryer-transcode/state container/rootfs/scratch
-      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
