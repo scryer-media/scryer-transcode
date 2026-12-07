@@ -94,6 +94,7 @@ fn tones(pcm: &[f32], channels: usize) -> Vec<usize> {
 
 fn opus_pass(channels: u8) -> PassSpec {
     PassSpec {
+        threads: None,
         source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
         video: None,
         tracks: vec![SideTrack::Opus {

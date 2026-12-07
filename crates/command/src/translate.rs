@@ -330,6 +330,9 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
     out.all(crate::progress::PROGRESS_ARGS);
+    if let Some(n) = spec.threads {
+        out.opt("-filter_threads", n.to_string());
+    }
     out.all(["-copyts", "-noaccurate_seek"]);
     if spec.source.seek_cs > 0 {
         out.opt("-ss", centis(spec.source.seek_cs));
@@ -393,6 +396,10 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         out.opt("-analyzeduration", p.duration_us.to_string());
         out.opt("-probesize", p.bytes.to_string());
     }
+    if let Some(n) = spec.threads {
+        // An input option: the decoders' threads.
+        out.opt("-threads", n.to_string());
+    }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
@@ -410,7 +417,7 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     }
     let mut segment_list = None;
     if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
-        video(&mut out, v, name, &f.steps, dialect);
+        video(&mut out, v, name, &f.steps, dialect, spec.threads);
         segment_list = Some(SEGMENT_LIST);
     }
     for t in &spec.tracks {
@@ -510,7 +517,7 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
     }
 }
 
-fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect) {
+fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>) {
     // `V`, not `v`: an attached picture (cover art) is a video stream too.
     let map = match (v.stream_id, v.stream) {
         (Some(id), _) => format!("0:i:{id}"),
@@ -568,6 +575,13 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
             }
         }
         VideoEncoder::X265 => {
+            // ffmpeg's wrapper would take `-threads` as the frame thread
+            // count; the pool is the bound, and the frame threads follow
+            // x265's own rule for that many cores.
+            if let Some(n) = threads {
+                params.push(format!("pools={n}"));
+                params.push(format!("frame-threads={}", x265_frame_threads(n)));
+            }
             if let Some(m) = &hdr.mastering {
                 params.push(format!("master-display={}", x265_mastering(m)));
             }
@@ -576,6 +590,11 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
             }
             if !params.is_empty() {
                 out.opt("-x265-params", params.join(":"));
+            }
+        }
+        VideoEncoder::Aom => {
+            if let Some(n) = threads {
+                out.opt("-threads", n.to_string());
             }
         }
         _ => {}
@@ -600,6 +619,17 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     out.opt("-segment_list", SEGMENT_LIST);
     out.opt("-segment_list_type", "csv");
     out.push(SEGMENT_PATTERN);
+}
+
+/// The frame threads x265 picks for itself on `cores` cores.
+fn x265_frame_threads(cores: u16) -> u16 {
+    match cores {
+        32.. => 5,
+        16..=31 => 4,
+        8..=15 => 3,
+        4..=7 => 2,
+        _ => 1,
+    }
 }
 
 fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {

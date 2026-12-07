@@ -232,6 +232,7 @@ mod tests {
         use crate::messages::{PassSpec, Push};
         use scryer_transcode_command::{SideTrack, Source, SourceFormat};
         let spec = PassSpec {
+            threads: None,
             source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
             video: None,
             tracks: vec![SideTrack::Copy {

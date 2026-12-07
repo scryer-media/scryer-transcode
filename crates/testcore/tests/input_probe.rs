@@ -6,7 +6,13 @@ use scryer_transcode_command::{PassSpec, Probe, SideTrack, Source, SourceFormat}
 use scryer_transcode_testcore::fixture::{ffmpeg_under_test, local_argv, require, run_fixture, run_under_test, temp};
 
 fn spec(probe: Option<Probe>) -> PassSpec {
-    PassSpec { source: Source { format: SourceFormat::Mpegts, seek_cs: 0, probe }, video: None, tracks: vec![SideTrack::copy(1)], attachments: false }
+    PassSpec {
+        threads: None,
+        source: Source { format: SourceFormat::Mpegts, seek_cs: 0, probe },
+        video: None,
+        tracks: vec![SideTrack::copy(1)],
+        attachments: false,
+    }
 }
 
 #[test]

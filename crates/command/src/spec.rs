@@ -26,6 +26,8 @@ pub const OPUS_BIT_RATE: std::ops::RangeInclusive<u32> = 6_000..=510_000;
 pub const MAX_FILM_GRAIN: u8 = 50;
 /// Longest track title a pass may set, in bytes.
 pub const MAX_TITLE: usize = 256;
+/// Most CPU threads a pass may be given.
+pub const MAX_THREADS: u16 = 1024;
 
 /// Hardware families the core knows how to compose a pipeline for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,6 +193,14 @@ pub struct PassSpec {
     /// this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attachments: bool,
+    /// How many CPU threads the pass's software work may use, 1 to
+    /// [`MAX_THREADS`]: decoding, filters, and a libx265 or libaom encode.
+    /// None: each library's own choice for the machine. Hardware encoders
+    /// take nothing from it, and neither does SVT-AV1, whose `lp` is a
+    /// level of parallelism, not a thread count. A worker that does not
+    /// know this field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,6 +692,11 @@ impl PassSpec {
         }
         if self.video.is_none() && self.tracks.is_empty() {
             return no(codes::BOUNDS, "the pass makes no output");
+        }
+        if let Some(n) = self.threads
+            && !(1..=MAX_THREADS).contains(&n)
+        {
+            return no(codes::BOUNDS, format!("{n} threads is out of bounds"));
         }
         if self.attachments && self.tracks.is_empty() {
             return no(codes::BOUNDS, "attachments travel in the side stream, and the pass has no side tracks");

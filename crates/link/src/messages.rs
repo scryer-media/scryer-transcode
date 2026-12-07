@@ -597,6 +597,7 @@ mod tests {
     fn push_frames_round_trip_in_pieces() {
         use scryer_transcode_command::{SideTrack, Source, SourceFormat};
         let spec = PassSpec {
+            threads: None,
             source: Source { format: SourceFormat::Mov, seek_cs: 350, probe: None },
             video: None,
             tracks: vec![SideTrack::Copy {

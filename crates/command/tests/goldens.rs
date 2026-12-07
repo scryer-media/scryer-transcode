@@ -73,7 +73,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
-    PassSpec { source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false }
+    PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false }
 }
 
 fn case(name: char) -> PassSpec {
@@ -1689,5 +1689,52 @@ fn opus_tracks_name_the_vorbis_layout() {
         assert!(!c.argv.iter().any(|a| a.starts_with("-ac")), "{n}");
         let family = c.argv.windows(2).find(|w| w[0] == "-mapping_family:0").map(|w| w[1].as_str());
         assert_eq!(family, (n > 2).then_some("1"), "{n}");
+    }
+}
+
+#[test]
+fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one() {
+    let with = |encoder: VideoEncoder, threads: Option<u16>| {
+        let mut p = pass(SourceFormat::Matroska, 0, Some(video(encoder)), vec![]);
+        p.threads = threads;
+        linux(&p)
+    };
+    let pair = |c: &Command, name: &str| c.argv.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect::<Vec<_>>();
+    let input = |c: &Command| c.argv.iter().position(|a| a == "-i").unwrap();
+
+    for encoder in [VideoEncoder::X265, VideoEncoder::Aom, VideoEncoder::SvtAv1, VideoEncoder::HevcVaapi] {
+        let unbound = with(encoder, None).unwrap();
+        assert!(pair(&unbound, "-threads").is_empty() && pair(&unbound, "-filter_threads").is_empty(), "{encoder:?}");
+        assert!(!unbound.argv.iter().any(|a| a.contains("pools=") || a.contains("lp=")), "{encoder:?}");
+
+        let bound = with(encoder, Some(6)).unwrap();
+        assert_eq!(pair(&bound, "-filter_threads"), vec!["6"], "{encoder:?}");
+        let decode = bound.argv.iter().position(|a| a == "-threads").unwrap();
+        assert!(decode < input(&bound), "the decoders' bound is an input option: {encoder:?}");
+        assert!(!bound.argv.iter().any(|a| a.contains("lp=")), "SVT-AV1's lp is not a thread count: {encoder:?}");
+        let after_input = &bound.argv[input(&bound)..];
+        let encoder_threads = after_input.windows(2).filter(|w| w[0] == "-threads").count();
+        let x265 = pair(&bound, "-x265-params");
+        match encoder {
+            VideoEncoder::X265 => {
+                assert_eq!(x265, vec!["pools=6:frame-threads=2"]);
+                assert_eq!(encoder_threads, 0, "ffmpeg's wrapper would read it as frame threads");
+            }
+            VideoEncoder::Aom => assert_eq!(encoder_threads, 1),
+            _ => {
+                assert!(x265.is_empty(), "{encoder:?}");
+                assert_eq!(encoder_threads, 0, "{encoder:?}");
+            }
+        }
+    }
+
+    // x265's own frame-thread rule for the bound, and HDR parameters kept beside it.
+    for (n, frames) in [(1, 1), (4, 2), (8, 3), (16, 4), (31, 4), (32, 5), (MAX_THREADS, 5)] {
+        let c = with(VideoEncoder::X265, Some(n)).unwrap();
+        assert_eq!(pair(&c, "-x265-params"), vec![format!("pools={n}:frame-threads={frames}")]);
+    }
+
+    for n in [0, MAX_THREADS + 1] {
+        assert_eq!(with(VideoEncoder::X265, Some(n)).unwrap_err().code, codes::BOUNDS, "{n}");
     }
 }

@@ -51,6 +51,7 @@ fn make_source(dir: &Path, name: &str) -> PathBuf {
 
 fn spec(seek_cs: u32) -> PassSpec {
     PassSpec {
+        threads: None,
         source: Source { format: SourceFormat::Matroska, seek_cs, probe: None },
         video: None,
         tracks: vec![SideTrack::Copy { stream: 0, stream_id: None, drop_before: None, subtitle: None, title: Default::default(), default: Default::default() }],
