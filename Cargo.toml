@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/command", "crates/link", "crates/worker", "crates/testcore"]
+members = ["crates/command", "crates/link", "crates/run", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -36,6 +36,7 @@ zeroize = "1.9.2"
 
 scryer-transcode-command = { path = "crates/command" }
 scryer-transcode-link = { path = "crates/link" }
+scryer-transcode-run = { path = "crates/run" }
 scryer-transcode-worker = { path = "crates/worker" }
 
 [profile.release]

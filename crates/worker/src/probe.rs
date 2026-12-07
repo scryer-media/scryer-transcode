@@ -60,38 +60,8 @@ const SAMPLE_SOURCE: &str = "testsrc2=s=256x144:r=24:d=1";
 /// ```
 const H264_SAMPLE: &[u8] = include_bytes!("../assets/probe-h264.mkv");
 
-/// Environment variables ffmpeg keeps; everything else is cleared. None of
-/// these is a secret: they locate libraries and drivers.
-pub const FFMPEG_ENV: &[&str] = &[
-    "PATH",
-    "LD_LIBRARY_PATH",
-    "LIBVA_DRIVER_NAME",
-    "LIBVA_DRIVERS_PATH",
-    "CUDA_VISIBLE_DEVICES",
-    "NVIDIA_VISIBLE_DEVICES",
-    "NVIDIA_DRIVER_CAPABILITIES",
-    "VK_ICD_FILENAMES",
-    "VK_DRIVER_FILES",
-    "OCL_ICD_VENDORS",
-    "SystemRoot",
-    "windir",
-    "TEMP",
-    "TMP",
-];
-
-/// A command for ffmpeg with the cleared environment.
-pub fn ffmpeg_command(ffmpeg: &Path) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(ffmpeg);
-    c.env_clear();
-    for k in FFMPEG_ENV {
-        if let Some(v) = std::env::var_os(k) {
-            c.env(k, v);
-        }
-    }
-    c.stdin(Stdio::null()).kill_on_drop(true);
-    crate::child::tie_to_worker(&mut c);
-    c
-}
+/// The environment ffmpeg keeps, and the command it is started with.
+pub use scryer_transcode_run::process::{FFMPEG_ENV, ffmpeg_command};
 
 pub struct Ran {
     pub success: bool,
@@ -113,7 +83,7 @@ impl Ran {
 pub async fn run(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<Ran, ProbeFailure> {
     let mut child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
     // A probe is short and killed on drop; not tying it is not worth failing it.
-    let _ = crate::child::after_spawn(&child);
+    let _ = scryer_transcode_run::child::after_spawn(&child);
     let mut pipe = child.stdout.take();
     let finish = async {
         let mut stdout = Vec::new();
