@@ -1,6 +1,6 @@
-//! ffmpeg does not outlive the worker.
+//! ffmpeg does not outlive the process that started it.
 //!
-//! A worker that stops normally kills its children (`kill_on_drop`). One that
+//! A parent that stops normally kills its children (`kill_on_drop`). One that
 //! is killed outright (SIGKILL, a crash, Task Manager) runs no code, so the
 //! OS has to do it:
 //!
@@ -9,19 +9,16 @@
 //!   *thread* that forked, so children are spawned from long-lived runtime
 //!   threads (an async task), never from a blocking-pool thread that can be
 //!   retired while the child runs.
-//! - Windows: every child is put in one job object the worker holds open,
-//!   with kill-on-close. The kernel closes the handle when the worker dies,
+//! - Windows: every child is put in one job object the parent holds open,
+//!   with kill-on-close. The kernel closes the handle when the parent dies,
 //!   ending every process in the job.
-//! - macOS has neither. An ffmpeg left behind by a killed worker loses its
-//!   source with the worker's loopback listener, so its next read fails and
-//!   it exits; until then it can still write into its run folder. The next
-//!   worker process removes run folders only at start, under the scratch
-//!   lock, and never reuses a run folder, so a late write lands in a folder
-//!   that is already unlinked or that nothing reads.
+//! - macOS has neither, and each caller says what bounds an ffmpeg left
+//!   behind there (the worker: its source goes with the worker's loopback
+//!   listener, and a run folder is never reused).
 
 /// Set up `cmd` so the child dies with this process where the OS allows it
 /// before the child runs (Linux). Call [`after_spawn`] on the child too.
-pub fn tie_to_worker(cmd: &mut tokio::process::Command) {
+pub fn tie_to_parent(cmd: &mut tokio::process::Command) {
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id() as libc::pid_t;
@@ -125,9 +122,9 @@ mod tests {
     /// Run only as the helper process of the test below: start a tied
     /// long-running child, print its pid, then wait to be killed.
     #[test]
-    #[ignore = "the helper process of a_killed_worker_takes_its_children_with_it, which runs it"]
+    #[ignore = "the helper process of a_killed_parent_takes_its_children_with_it, which runs it"]
     fn tie_helper() {
-        assert!(std::env::var_os(HELPER_ENV).is_some(), "run only by a_killed_worker_takes_its_children_with_it");
+        assert!(std::env::var_os(HELPER_ENV).is_some(), "run only by a_killed_parent_takes_its_children_with_it");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let mut cmd = if cfg!(windows) {
@@ -140,7 +137,7 @@ mod tests {
                 c
             };
             cmd.stdout(std::process::Stdio::null());
-            super::tie_to_worker(&mut cmd);
+            super::tie_to_parent(&mut cmd);
             let child = cmd.spawn().unwrap();
             super::after_spawn(&child).unwrap();
             println!("CHILD {}", child.id().unwrap());
@@ -150,7 +147,7 @@ mod tests {
 
     /// Kill the helper outright; its tied child goes with it.
     #[test]
-    fn a_killed_worker_takes_its_children_with_it() {
+    fn a_killed_parent_takes_its_children_with_it() {
         let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child::tests::tie_helper", "--ignored", "--nocapture", "--test-threads", "1"])
             .env(HELPER_ENV, "1")
@@ -166,7 +163,7 @@ mod tests {
         // Failure bound only; the condition is the child being gone.
         let deadline = Instant::now() + Duration::from_secs(60);
         while alive(pid) {
-            assert!(Instant::now() < deadline, "child {pid} outlived the killed worker");
+            assert!(Instant::now() < deadline, "child {pid} outlived the killed parent");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

@@ -40,8 +40,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
-use scryer_transcode_command::progress::{Line, ProgressReader};
-use scryer_transcode_command::segments::{closed_segments, segment_index};
 use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
@@ -61,8 +59,12 @@ use scryer_transcode_link::messages::{
     encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
-use scryer_transcode_link::pass::{Around, Ended, PassWatch, Stall, end_of};
+use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
+use scryer_transcode_run::process::{self, StartError};
+use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch_segments};
+use scryer_transcode_run::stderr::{LineCut, read_log};
+use scryer_transcode_run::supervise::{Supervision, supervise};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
@@ -83,7 +85,7 @@ use crate::state::{self, JobLedger};
 use crate::sysinfo;
 
 /// Most bytes of ffmpeg's standard error kept for a failed pass's report.
-pub const STDERR_KEEP: usize = 16 * 1024;
+pub const STDERR_KEEP: usize = scryer_transcode_run::stderr::STDERR_KEEP;
 /// Longest ffmpeg standard-error line before it is cut.
 const STDERR_LINE: usize = 4096;
 /// ffmpeg standard-error bytes forwarded as records per pass; the rest is
@@ -1545,23 +1547,30 @@ impl Worker {
         let mut cmd = probe::ffmpeg_command(&self.cfg.ffmpeg);
         cmd.args(&resolved.argv).current_dir(dir).stdout(if resolved.stdout { Stdio::piped() } else { Stdio::null() }).stderr(Stdio::piped());
         if self.cfg.nice {
-            lower_priority(&mut cmd);
+            process::lower_priority(&mut cmd);
         }
-        let mut child = match cmd.spawn() {
+        // ffmpeg dies with the worker on Linux and Windows. macOS cannot tie
+        // it: an ffmpeg left behind by a killed worker loses its source with
+        // the worker's loopback listener, so its next read fails and it
+        // exits; until then it can still write into its run folder. The next
+        // worker process removes run folders only at start, under the
+        // scratch lock, and never reuses a run folder, so a late write lands
+        // in a folder that is already unlinked or that nothing reads.
+        let mut child = match process::start(&mut cmd) {
             Ok(c) => c,
-            Err(e) => {
+            Err(StartError::Spawn(e)) => {
                 report.end = PassEnd::PassWorkerError;
                 report.detail = format!("could not start ffmpeg: {:?}", e.kind());
                 return Ok(());
             }
+            Err(StartError::Tie(e)) => {
+                // Not tied, so it was killed: a killed worker could leave
+                // this ffmpeg running.
+                report.end = PassEnd::PassWorkerError;
+                report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
+                return Ok(());
+            }
         };
-        if let Err(e) = crate::child::after_spawn(&child) {
-            // Not tied: a killed worker could leave this ffmpeg running.
-            let _ = child.start_kill();
-            report.end = PassEnd::PassWorkerError;
-            report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
-            return Ok(());
-        }
         if let (Some(pid), PassSource::Link { route, .. }) = (child.id(), source) {
             route.set_pid(pid);
         }
@@ -1575,7 +1584,6 @@ impl Worker {
         let quit = h.cancel.child_token();
         let stall = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
         let job = h.job.as_str();
-        let floor = Floor { scratch: &self.cfg.scratch, bytes: self.cfg.scratch_floor_bytes };
 
         let side = async {
             let Some(out) = stdout else { return Ok(None) };
@@ -1587,7 +1595,9 @@ impl Worker {
             r
         };
         let segments = async {
-            let r = upload_segments(&self.links, job, run, dir, list, &watch, &abort, &quit, stall, &h.cache, &floor).await;
+            let site = UploadSegments { links: &self.links, job, run, dir, stop: &quit, limit: stall, cache: &h.cache, scratch: &self.cfg.scratch };
+            let how = SegmentWatch { list, poll: SEGMENT_POLL, floor_bytes: self.cfg.scratch_floor_bytes };
+            let r = watch_segments(&site, how, &watch, &abort).await;
             if r.is_err() {
                 abort.cancel();
             }
@@ -1595,37 +1605,20 @@ impl Worker {
         };
         let errors = read_stderr(stderr, &watch, &self.log, dialect, job, run);
         let main = async {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            let mut stalls = Stall::new(watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)), Instant::now(), stall);
             let mut encoded = EncodedReport::default();
-            let out = loop {
-                tokio::select! {
-                    s = child.wait() => break Ended::from_wait(&s),
-                    _ = h.cancel.cancelled() => {
-                        let _ = child.kill().await;
-                        break Ended::Cancelled;
+            let watching = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall };
+            supervise(
+                &mut child,
+                watching,
+                || watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)),
+                || {
+                    if let Some(encoded_us) = encoded.due(watch.furthest().out_time_us, Instant::now()) {
+                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us });
                     }
-                    _ = abort.cancelled() => {
-                        let _ = child.kill().await;
-                        break Ended::Aborted;
-                    }
-                    _ = tick.tick() => {
-                        if stalls.stalled(watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)), Instant::now()) {
-                            let _ = child.kill().await;
-                            break Ended::Stalled;
-                        }
-                        if let Some(encoded_us) = encoded.due(watch.furthest().out_time_us, Instant::now()) {
-                            self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us });
-                        }
-                    }
-                }
-            };
-            if !matches!(out, Ended::Exited { .. }) {
-                quit.cancel();
-            }
-            watch.exited.store(true, Ordering::SeqCst);
-            watch.exit.notify_one();
-            out
+                    std::future::ready(())
+                },
+            )
+            .await
         };
         let (side_r, seg_r, tail, end) = tokio::join!(side, segments, errors, main);
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
@@ -1724,29 +1717,6 @@ fn push_kind(p: &Push) -> &'static str {
     }
 }
 
-/// The scratch's free-space floor a pass stops at (0: none).
-struct Floor<'a> {
-    scratch: &'a Path,
-    bytes: u64,
-}
-
-#[cfg(unix)]
-fn lower_priority(cmd: &mut tokio::process::Command) {
-    // SAFETY: setpriority is async-signal-safe and touches only the child.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
-            Ok(())
-        });
-    }
-}
-
-#[cfg(windows)]
-fn lower_priority(cmd: &mut tokio::process::Command) {
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
-}
-
 /// Where a pass's ffmpeg reads the source: the job's loopback route (with
 /// its URL), or the checked mapped file, held open for the after-pass check.
 /// The worker never writes, moves or deletes the mapped file.
@@ -1773,35 +1743,6 @@ impl EncodedReport {
             self.sent = Some((encoded, now));
             encoded
         })
-    }
-}
-
-/// Splits ffmpeg's standard error into lines at `\n` or `\r` (progress
-/// lines end in `\r`), cutting a line at `STDERR_LINE` bytes.
-#[derive(Default)]
-struct Lines {
-    buf: Vec<u8>,
-}
-
-impl Lines {
-    fn feed(&mut self, data: &[u8], mut each: impl FnMut(&str)) {
-        for &b in data {
-            if b == b'\n' || b == b'\r' {
-                self.flush(&mut each);
-            } else {
-                self.buf.push(b);
-                if self.buf.len() >= STDERR_LINE {
-                    self.flush(&mut each);
-                }
-            }
-        }
-    }
-
-    fn flush(&mut self, each: &mut impl FnMut(&str)) {
-        if !self.buf.is_empty() {
-            each(&String::from_utf8_lossy(&self.buf));
-            self.buf.clear();
-        }
     }
 }
 
@@ -1881,48 +1822,14 @@ impl<'a> StderrForward<'a> {
 }
 
 /// Forward ffmpeg's standard error (see [`StderrForward`]) and keep its
-/// tail for the report. The `-progress` report lines go to `watch` only:
-/// they are neither forwarded nor kept.
-async fn read_stderr(mut stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, dialect: &Dialect, job: &str, run: u32) -> String {
-    let mut keep: Vec<u8> = Vec::new();
-    let mut buf = vec![0u8; 8192];
-    let mut lines = Lines::default();
+/// tail for the report. Lines are cut at [`STDERR_LINE`] bytes. The
+/// `-progress` report lines go to `watch` only: they are neither forwarded
+/// nor kept.
+async fn read_stderr(stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, dialect: &Dialect, job: &str, run: u32) -> String {
     let mut fwd = StderrForward::new(log, dialect, watch, job, run);
-    let mut progress = ProgressReader::default();
-    let mut each = |l: &str| match progress.line(l) {
-        Line::Field => {}
-        Line::Block(p) => watch.progress(&p),
-        Line::Log => {
-            keep.extend_from_slice(l.as_bytes());
-            keep.push(b'\n');
-            if keep.len() > 2 * STDERR_KEEP {
-                keep.drain(..keep.len() - STDERR_KEEP);
-            }
-            fwd.line(l);
-        }
-    };
-    while let Ok(n) = stderr.read(&mut buf).await {
-        if n == 0 {
-            break;
-        }
-        lines.feed(&buf[..n], &mut each);
-    }
-    lines.flush(&mut each);
+    let (_, tail) = read_log(stderr, LineCut::Split(STDERR_LINE), watch, |l| fwd.line(l)).await;
     fwd.flush();
-    tail_from_line(&keep, STDERR_KEEP)
-}
-
-/// The last `max` bytes of `keep`, starting after the first line break in
-/// them when the cut lands inside a line, so the tail never opens with a
-/// partial line (or half a UTF-8 character).
-fn tail_from_line(keep: &[u8], max: usize) -> String {
-    let mut from = keep.len().saturating_sub(max);
-    if from > 0
-        && let Some(nl) = keep[from - 1..].iter().position(|&b| b == b'\n' || b == b'\r')
-    {
-        from += nl;
-    }
-    String::from_utf8_lossy(&keep[from..]).into_owned()
+    tail
 }
 
 /// Forward ffmpeg's standard output to the core in order, one block at a
@@ -1982,68 +1889,47 @@ async fn upload_side(
     Ok((sent, digest.finalize()))
 }
 
-fn dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
+/// The worker's run folder as a [`SegmentSite`]: each closed segment is
+/// uploaded to the core and, once the core accepted it, removed from the
+/// run folder. A segment the core says the source can be released up to
+/// moves the cache's hold byte; closed segments waiting to go up let the
+/// cache release units it holds for a stuck pass.
+struct UploadSegments<'a> {
+    links: &'a Arc<Links>,
+    job: &'a str,
+    run: u32,
+    dir: &'a Path,
+    stop: &'a CancellationToken,
+    limit: Duration,
+    cache: &'a Arc<JobCache>,
+    scratch: &'a Path,
 }
 
-/// Upload each segment ffmpeg has closed, then remove it from the run
-/// folder. Looks again every `SEGMENT_POLL` and once more when ffmpeg
-/// exited. Stops the pass (through `abort`) when the scratch's free space
-/// falls below its floor.
-#[allow(clippy::too_many_arguments)]
-async fn upload_segments(
-    links: &Arc<Links>,
-    job: &str,
-    run: u32,
-    dir: &Path,
-    list: Option<&str>,
-    watch: &PassWatch,
-    abort: &CancellationToken,
-    stop: &CancellationToken,
-    limit: Duration,
-    cache: &Arc<JobCache>,
-    floor: &Floor<'_>,
-) -> anyhow::Result<()> {
-    let mut done = 0usize;
-    loop {
-        let last = watch.exited.load(Ordering::SeqCst);
-        if let Some(list) = list {
-            let csv = tokio::fs::read_to_string(dir.join(list)).await.unwrap_or_default();
-            let closed = closed_segments(&csv);
-            cache.release_if_stuck(closed.len().saturating_sub(done));
-            for name in closed.into_iter().skip(done) {
-                guard::check_scratch_name(name).map_err(|r| anyhow!("the segment list names a file outside the run folder ({})", r.code))?;
-                let index = segment_index(name).ok_or_else(|| anyhow!("the segment list names a file that is not a segment"))?;
-                let path = dir.join(name);
-                let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-                let keep = links.upload(job, Target::Video { run, index }, &path, stop, limit).await?;
-                if keep.is_some() {
-                    cache.set_hold_byte(keep);
-                }
-                // The core accepted it: it leaves the run folder.
-                tokio::fs::remove_file(&path).await?;
-                watch.segments_up.fetch_add(size, Ordering::Relaxed);
-                m::segments_uploaded().inc();
-                done += 1;
-            }
+impl SegmentSite for UploadSegments<'_> {
+    async fn read_list(&self, list: &str) -> String {
+        tokio::fs::read_to_string(self.dir.join(list)).await.unwrap_or_default()
+    }
+
+    fn closed_waiting(&self, waiting: usize) {
+        self.cache.release_if_stuck(waiting);
+    }
+
+    async fn take(&self, index: u32, name: &str) -> anyhow::Result<u64> {
+        let path = self.dir.join(name);
+        let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+        let keep = self.links.upload(self.job, Target::Video { run: self.run, index }, &path, self.stop, self.limit).await?;
+        if keep.is_some() {
+            self.cache.set_hold_byte(keep);
         }
-        let (d, scratch, check) = (dir.to_path_buf(), floor.scratch.to_path_buf(), floor.bytes > 0 && !last);
-        let (now, free) = tokio::task::spawn_blocking(move || (dir_bytes(&d), if check { sysinfo::disk_space(&scratch).map(|s| s.1) } else { None }))
-            .await
-            .unwrap_or((0, None));
-        watch.scratch_now.store(now, Ordering::Relaxed);
-        watch.peak_scratch.fetch_max(now, Ordering::Relaxed);
-        if free.is_some_and(|f| f < floor.bytes) {
-            watch.scratch_low.store(true, Ordering::SeqCst);
-            abort.cancel();
-        }
-        if last || abort.is_cancelled() {
-            return Ok(());
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(SEGMENT_POLL) => {}
-            _ = watch.exit.notified() => {}
-        }
+        // The core accepted it: it leaves the run folder.
+        tokio::fs::remove_file(&path).await?;
+        m::segments_uploaded().inc();
+        Ok(size)
+    }
+
+    async fn measure(&self, free: bool) -> (u64, Option<u64>) {
+        let (d, scratch) = (self.dir.to_path_buf(), self.scratch.to_path_buf());
+        tokio::task::spawn_blocking(move || (dir_bytes(&d), if free { sysinfo::disk_space(&scratch).map(|s| s.1) } else { None })).await.unwrap_or((0, None))
     }
 }
 
@@ -2144,19 +2030,20 @@ mod tests {
 
     #[test]
     fn stderr_lines_split_on_both_ends_and_are_cut() {
-        let mut l = Lines::default();
+        let mut l = scryer_transcode_run::stderr::LogLines::new(LineCut::Split(STDERR_LINE));
         let mut out = Vec::new();
-        l.feed(b"one\ntwo\rthr", |s| out.push(s.to_string()));
-        l.feed(b"ee\n", |s| out.push(s.to_string()));
+        l.feed(b"one\ntwo\rthr", |s, _| out.push(s.to_string()));
+        l.feed(b"ee\n", |s, _| out.push(s.to_string()));
         assert_eq!(out, vec!["one", "two", "three"]);
         out.clear();
-        l.feed(&vec![b'a'; STDERR_LINE + 3], |s| out.push(s.to_string()));
-        l.feed(b"\n", |s| out.push(s.to_string()));
+        l.feed(&vec![b'a'; STDERR_LINE + 3], |s, _| out.push(s.to_string()));
+        l.feed(b"\n", |s, _| out.push(s.to_string()));
         assert_eq!(out.iter().map(String::len).collect::<Vec<_>>(), vec![STDERR_LINE, 3]);
     }
 
     #[test]
     fn the_stderr_tail_starts_at_a_line() {
+        use scryer_transcode_run::stderr::tail_from_line;
         assert_eq!(tail_from_line(b"first line\nsecond\nthird", 10), "third");
         assert_eq!(tail_from_line(b"first line\nsecond\nthird", 12), "second\nthird", "a cut on a line start keeps that line");
         assert_eq!(tail_from_line(b"abc\ndef", 4), "def", "a cut right after a break keeps the next line");

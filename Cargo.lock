@@ -746,6 +746,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "scryer-transcode-run"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc-turbo",
+ "libc",
+ "scryer-transcode-command",
+ "scryer-transcode-link",
+ "tokio",
+ "tokio-util",
+ "windows-sys",
+]
+
+[[package]]
 name = "scryer-transcode-testcore"
 version = "0.1.0"
 dependencies = [
@@ -777,6 +791,7 @@ dependencies = [
  "libc",
  "scryer-transcode-command",
  "scryer-transcode-link",
+ "scryer-transcode-run",
  "serde",
  "serde_json",
  "tokio",
