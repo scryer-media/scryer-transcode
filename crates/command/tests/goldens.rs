@@ -1711,17 +1711,22 @@ fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one
         assert_eq!(pair(&bound, "-filter_threads"), vec!["6"], "{encoder:?}");
         let decode = bound.argv.iter().position(|a| a == "-threads").unwrap();
         assert!(decode < input(&bound), "the decoders' bound is an input option: {encoder:?}");
-        assert!(!bound.argv.iter().any(|a| a.contains("lp=")), "SVT-AV1's lp is not a thread count: {encoder:?}");
         let after_input = &bound.argv[input(&bound)..];
         let encoder_threads = after_input.windows(2).filter(|w| w[0] == "-threads").count();
         let x265 = pair(&bound, "-x265-params");
+        let svt = pair(&bound, "-svtav1-params");
         match encoder {
             VideoEncoder::X265 => {
                 assert_eq!(x265, vec!["pools=6:frame-threads=2"]);
                 assert_eq!(encoder_threads, 0, "ffmpeg's wrapper would read it as frame threads");
             }
             VideoEncoder::Aom => assert_eq!(encoder_threads, 1),
+            VideoEncoder::SvtAv1 => {
+                assert_eq!(svt, vec!["lp=4"], "six cores are level 4");
+                assert_eq!(encoder_threads, 0);
+            }
             _ => {
+                assert!(svt.is_empty(), "{encoder:?}");
                 assert!(x265.is_empty(), "{encoder:?}");
                 assert_eq!(encoder_threads, 0, "{encoder:?}");
             }
@@ -1732,6 +1737,12 @@ fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one
     for (n, frames) in [(1, 1), (4, 2), (8, 3), (16, 4), (31, 4), (32, 5), (MAX_THREADS, 5)] {
         let c = with(VideoEncoder::X265, Some(n)).unwrap();
         assert_eq!(pair(&c, "-x265-params"), vec![format!("pools={n}:frame-threads={frames}")]);
+    }
+
+    // SVT-AV1's own core-count rule, one case on each side of every boundary.
+    for (n, level) in [(1, 1), (2, 2), (3, 3), (5, 3), (6, 4), (11, 4), (12, 5), (23, 5), (24, 6), (MAX_THREADS, 6)] {
+        let c = with(VideoEncoder::SvtAv1, Some(n)).unwrap();
+        assert_eq!(pair(&c, "-svtav1-params"), vec![format!("lp={level}")], "{n}");
     }
 
     for n in [0, MAX_THREADS + 1] {

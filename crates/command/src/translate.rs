@@ -558,6 +558,9 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     let hdr = v.hdr.unwrap_or_default();
     match v.encoder {
         VideoEncoder::SvtAv1 => {
+            if let Some(n) = threads {
+                params.push(format!("lp={}", svt_level_of_parallelism(n)));
+            }
             if let Some(Tune::SvtAv1 { metric }) = v.tune {
                 params.push(format!("tune={}", svt_tune(metric)));
             }
@@ -628,6 +631,22 @@ fn x265_frame_threads(cores: u16) -> u16 {
         16..=31 => 4,
         8..=15 => 3,
         4..=7 => 2,
+        _ => 1,
+    }
+}
+
+/// The level of parallelism SVT-AV1 picks for itself on `cores` cores
+/// (`get_default_level_of_parallelism` in SVT-AV1 4.3.0's `enc_handle.c`):
+/// up to 1, 2, 5, 11 and 23 cores take levels 1 to 5, and more take 6.
+/// Monotonic and never below 1; a count between two boundaries rounds down
+/// to the lower level.
+fn svt_level_of_parallelism(cores: u16) -> u8 {
+    match cores {
+        24.. => 6,
+        12..=23 => 5,
+        6..=11 => 4,
+        3..=5 => 3,
+        2 => 2,
         _ => 1,
     }
 }

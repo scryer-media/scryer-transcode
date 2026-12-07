@@ -194,11 +194,12 @@ pub struct PassSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attachments: bool,
     /// How many CPU threads the pass's software work may use, 1 to
-    /// [`MAX_THREADS`]: decoding, filters, and a libx265 or libaom encode.
-    /// None: each library's own choice for the machine. Hardware encoders
-    /// take nothing from it, and neither does SVT-AV1, whose `lp` is a
-    /// level of parallelism, not a thread count. A worker that does not
-    /// know this field ignores it.
+    /// [`MAX_THREADS`]: decoding, filters, and a libx265, libaom or SVT-AV1
+    /// encode. SVT-AV1 is bounded by a level of parallelism, not a thread
+    /// count: the count picks the level SVT-AV1 itself picks for that many
+    /// cores, so its bound is approximate. None: each library's own choice
+    /// for the machine. Hardware encoders take nothing from it. A worker
+    /// that does not know this field ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<u16>,
 }
