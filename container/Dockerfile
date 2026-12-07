@@ -7,13 +7,16 @@
 #
 # Scryer's ffmpeg image is built for amd64 only, so this image is too.
 
-# Scryer's ffmpeg image, and its manifest digest (`sha256:…`). The release
-# workflow requires the digest; a local build without it takes whatever the
-# tag points at.
+# The published version of Scryer's ffmpeg this image is built on: the one
+# container/ffmpeg-version names, as
+# `--build-arg FFMPEG_VERSION=$(cat container/ffmpeg-version)`. The release
+# workflow also passes the digest that version's signed release publishes; a
+# local build without it takes what the version tag points at.
 ARG FFMPEG_IMAGE=ghcr.io/scryer-media/scryer-ffmpeg
+ARG FFMPEG_VERSION
 ARG FFMPEG_DIGEST=""
 
-FROM ${FFMPEG_IMAGE}${FFMPEG_DIGEST:+@${FFMPEG_DIGEST}}
+FROM ${FFMPEG_IMAGE}:${FFMPEG_VERSION}${FFMPEG_DIGEST:+@${FFMPEG_DIGEST}}
 
 ARG TARGETARCH
 # Set by the release workflow; a local build leaves them empty.
