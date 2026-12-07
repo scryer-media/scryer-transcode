@@ -57,7 +57,8 @@ use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, clien
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
-    CrcAnswer, CrcQuery, JobRefusal, Notice, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, SourceMode, SourceUse, encode_notice,
+    CrcAnswer, CrcQuery, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, SourceMode, SourceUse,
+    encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Around, Ended, PassWatch, Stall, end_of};
@@ -1596,6 +1597,7 @@ impl Worker {
         let main = async {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let mut stalls = Stall::new(watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)), Instant::now(), stall);
+            let mut encoded = EncodedReport::default();
             let out = loop {
                 tokio::select! {
                     s = child.wait() => break Ended::from_wait(&s),
@@ -1611,6 +1613,9 @@ impl Worker {
                         if stalls.stalled(watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)), Instant::now()) {
                             let _ = child.kill().await;
                             break Ended::Stalled;
+                        }
+                        if let Some(encoded_us) = encoded.due(watch.furthest().out_time_us, Instant::now()) {
+                            self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us });
                         }
                     }
                 }
@@ -1748,6 +1753,27 @@ fn lower_priority(cmd: &mut tokio::process::Command) {
 enum PassSource {
     Link { route: crate::loopback::RouteHandle, url: String },
     Mapped(Arc<mapped::Opened>),
+}
+
+/// When a pass's encoded time goes to the core: only once it rose, and at
+/// most every [`PROGRESS_NOTICE_EVERY_SECS`].
+#[derive(Debug, Default)]
+struct EncodedReport {
+    sent: Option<(u64, Instant)>,
+}
+
+impl EncodedReport {
+    fn due(&mut self, out_time_us: Option<i64>, now: Instant) -> Option<u64> {
+        let encoded = u64::try_from(out_time_us?).ok()?;
+        let due = match self.sent {
+            None => true,
+            Some((last, at)) => encoded > last && now.duration_since(at) >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS),
+        };
+        due.then(|| {
+            self.sent = Some((encoded, now));
+            encoded
+        })
+    }
 }
 
 /// Splits ffmpeg's standard error into lines at `\n` or `\r` (progress
@@ -2067,6 +2093,23 @@ mod tests {
     /// Only key-named real folders of unlisted jobs go; listed jobs, other
     /// names, files and links (and what they point at) stay.
     #[cfg(unix)]
+    #[test]
+    fn encoded_time_is_sent_when_it_rose_and_at_a_bounded_rate() {
+        let mut r = EncodedReport::default();
+        let t0 = Instant::now();
+        let every = Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS);
+        // Nothing reported yet, or N/A: nothing to send.
+        assert_eq!(r.due(None, t0), None);
+        assert_eq!(r.due(Some(-5), t0), None);
+        assert_eq!(r.due(Some(1_000_000), t0), Some(1_000_000));
+        // Too soon, however far it rose.
+        assert_eq!(r.due(Some(9_000_000), t0 + every / 2), None);
+        // Due, but it did not rise.
+        assert_eq!(r.due(Some(1_000_000), t0 + every), None);
+        assert_eq!(r.due(Some(3_000_000), t0 + every), Some(3_000_000));
+        assert_eq!(r.due(Some(2_000_000), t0 + every * 3), None);
+    }
+
     #[test]
     fn retain_removes_only_unlisted_job_folders() {
         let d = crate::testutil::temp("retain-jobs");

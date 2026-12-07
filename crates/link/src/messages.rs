@@ -89,10 +89,18 @@ pub enum Notice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         held: Option<String>,
     },
+    /// How far a running pass has encoded: the output time ffmpeg reports
+    /// (`out_time_us`, counted from the pass's first output timestamp), in
+    /// µs. Sent at most every [`PROGRESS_NOTICE_EVERY_SECS`] and only when it
+    /// rose. A core that does not know it ignores it.
+    PassProgress { job: String, run: u32, encoded_us: u64 },
     /// A notice a newer worker sends that this build does not know.
     #[serde(other)]
     Unknown,
 }
+
+/// The least time between two [`Notice::PassProgress`] of one pass.
+pub const PROGRESS_NOTICE_EVERY_SECS: u64 = 2;
 
 /// Why a worker did not take a pushed job. A released code is never renamed
 /// or reused.
@@ -121,6 +129,12 @@ impl Notice {
                 }
                 if held.as_deref().is_some_and(|h| !crate::api::valid_id(h)) {
                     return bad("held job id");
+                }
+                Ok(())
+            }
+            Self::PassProgress { job, .. } => {
+                if !crate::api::valid_id(job) {
+                    return bad("job id");
                 }
                 Ok(())
             }
@@ -638,6 +652,15 @@ mod tests {
         r.feed(b"{}");
         r.feed(&0u32.to_be_bytes());
         assert_eq!(r.next_push().unwrap_err().kind(), ErrorKind::PushMalformed);
+    }
+
+    #[test]
+    fn pass_progress_round_trips() {
+        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000 };
+        let f = encode_notice(&n).unwrap();
+        let mut r = NoticeReader::default();
+        r.feed(&f);
+        assert_eq!(r.next_notice().unwrap(), Some(n));
     }
 
     #[test]
