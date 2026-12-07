@@ -34,6 +34,7 @@ fn spec() -> PassSpec {
             key_frames_us: vec![],
             cuts_us: vec![],
             first_segment: 0,
+            pad_even: false,
         }),
         tracks: vec![],
         attachments: false,

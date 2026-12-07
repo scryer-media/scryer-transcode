@@ -34,9 +34,11 @@ pub const PROBE: &str = "probe";
 pub const THREADS: &str = "threads";
 /// `VideoEncode.cap`.
 pub const RATE_CAP: &str = "rate_cap";
+/// `VideoEncode.pad_even`.
+pub const PAD_EVEN: &str = "pad_even";
 
 /// Every field this build reads.
-pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS, RATE_CAP];
+pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS, RATE_CAP, PAD_EVEN];
 
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
@@ -73,6 +75,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.cap.is_some()) {
             add(RATE_CAP);
+        }
+        if self.video.as_ref().is_some_and(|v| v.pad_even) {
+            add(PAD_EVEN);
         }
         for t in &self.tracks {
             let (SideTrack::Copy { stream_id, title, default, .. } | SideTrack::Opus { stream_id, title, default, .. }) = t else { continue };
@@ -162,6 +167,7 @@ mod tests {
             key_frames_us: vec![],
             cuts_us: vec![],
             first_segment: 0,
+            pad_even: false,
         };
         let pass = |video: &VideoEncode| PassSpec {
             threads: None,

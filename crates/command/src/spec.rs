@@ -287,6 +287,11 @@ pub struct VideoEncode {
     /// The number of the pass's first segment.
     #[serde(default)]
     pub first_segment: u32,
+    /// Pad the picture to an even width and height before the encoder, one
+    /// row or column of the edge colour where the source's is odd: x265
+    /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pad_even: bool,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -786,6 +791,11 @@ impl VideoEncode {
                 }
             }
             Decode::Unknown => return no(codes::SPEC, "a decode kind this worker does not know"),
+        }
+        if self.pad_even && !e.is_software() {
+            // Padding runs on frames in memory, which only a software
+            // encoder takes.
+            return params("padding to an even size needs a software encoder");
         }
         match self.rate {
             None => {}

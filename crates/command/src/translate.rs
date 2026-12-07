@@ -527,6 +527,11 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     out.opt("-map", map);
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    if v.pad_even {
+        // Before the format conversion, on the decoded picture; a no-op
+        // where both sides are already even.
+        chain.push(filter("pad", &[("width", "ceil(iw/2)*2".into()), ("height", "ceil(ih/2)*2".into())]));
+    }
     chain.extend_from_slice(steps);
     if !chain.is_empty() {
         out.chain("-vf", &chain);

@@ -17,7 +17,7 @@ fn devices() -> HashMap<String, String> {
 
 /// Every filter the translator writes: a build that lists them all.
 const EVERY_FILTER: &[&str] =
-    &["trim", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample", "aformat"];
+    &["trim", "pad", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample", "aformat"];
 
 fn listing(without: &[&str]) -> Vec<String> {
     EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
@@ -60,6 +60,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         key_frames_us: vec![],
         cuts_us: vec![],
         first_segment: 0,
+        pad_even: false,
     }
 }
 
@@ -946,6 +947,36 @@ fn a_rate_cap_is_written_in_each_encoders_rate_control() {
         settings(capped(VideoEncoder::HevcNvenc, Some(RateControl::Cq { value: 24 }), 20_000, None)),
         ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k"]
     );
+}
+
+#[test]
+fn an_odd_picture_is_padded_to_an_even_size_before_x265() {
+    let v = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        bit_depth: BitDepth::Ten,
+        trim_us: Some(4_000_003),
+        pad_even: true,
+        ..video(VideoEncoder::X265)
+    };
+    let spec = pass(SourceFormat::Matroska, 0, Some(v.clone()), vec![]);
+    let c = linux(&spec).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
+    assert_eq!(
+        c.argv[vf..vf + 4],
+        ["-vf", "trim=start=4.000003,pad=width=ceil(iw/2)*2:height=ceil(ih/2)*2,format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le", "-c:v", "libx265"]
+    );
+    assert!(spec.fields_used().contains(&fields::PAD_EVEN));
+    // Without it, no pad.
+    let plain = pass(SourceFormat::Matroska, 0, Some(VideoEncode { pad_even: false, ..v.clone() }), vec![]);
+    assert!(!linux(&plain).unwrap().argv.iter().any(|a| a.contains("pad=")));
+    assert!(!plain.fields_used().contains(&fields::PAD_EVEN));
+    // A build whose listing lacks the filter refuses the pass with a code.
+    let fewer = listing(&["pad"]);
+    let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&fewer)).unwrap_err();
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("pad")));
+    // Frames on a device cannot be padded in memory.
+    let hw = pass(SourceFormat::Matroska, 0, Some(VideoEncode { pad_even: true, ..video(VideoEncoder::HevcVaapi) }), vec![]);
+    assert_eq!(linux(&hw).map_err(|e| e.code), Err(codes::ENCODER_PARAMS));
 }
 
 #[test]

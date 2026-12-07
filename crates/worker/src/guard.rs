@@ -61,6 +61,7 @@ mod tests {
                 key_frames_us: vec![],
                 cuts_us: vec![],
                 first_segment: 0,
+                pad_even: false,
             }),
             tracks: vec![SideTrack::Copy {
                 stream: 1,

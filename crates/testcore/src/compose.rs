@@ -380,6 +380,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         key_frames_us: b.iter().map(|x| micros(*x)).collect(),
         cuts_us: b[r.vj.min(b.len())..].iter().map(|x| micros(*x - origin_s)).collect(),
         first_segment: r.vj as u32,
+        pad_even: false,
     });
     let tracks = shape
         .side
