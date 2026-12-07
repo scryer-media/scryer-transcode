@@ -12,6 +12,7 @@ fn spec(probe: Option<Probe>) -> PassSpec {
         video: None,
         tracks: vec![SideTrack::copy(1)],
         attachments: false,
+        covers: false,
     }
 }
 

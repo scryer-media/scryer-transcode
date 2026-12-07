@@ -109,6 +109,7 @@ fn opus_pass(channels: u8) -> PassSpec {
             default: DefaultFlag::Keep,
         }],
         attachments: false,
+        covers: false,
     }
 }
 

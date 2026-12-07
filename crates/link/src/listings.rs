@@ -48,7 +48,7 @@
 //! H.264 encoder). [`FfmpegCapabilities::encoders`] still records every
 //! encoder the build lists, as a fact about the build.
 
-use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, FfmpegRelease, Os, VideoEncoder};
+use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os, VideoEncoder};
 
 use crate::checkin::{
     CodecEntry, Ffmpeg, FfmpegBuild, FfmpegCapabilities, FfmpegSource, LibVersion, LibraryVersion, Licence, Listing, MAX_ENCODERS, MAX_TEXT, MediaKind,
@@ -190,6 +190,12 @@ impl Version {
     /// The release read from the version line; `None` when unknown.
     pub fn release(&self) -> Option<FfmpegRelease> {
         FfmpegRelease::from_version_line(self.line())
+    }
+
+    /// The fix level read from the version line when the build is
+    /// Scryer's own; `None` otherwise.
+    pub fn fork(&self) -> Option<ForkLevel> {
+        ForkLevel::from_version_line(self.line())
     }
 
     /// How passes and encoder names are spelled for this build on `os`: a
@@ -345,6 +351,7 @@ pub fn assemble(source: FfmpegSource, version: &Version, listings: Listings) -> 
         found: version.success,
         version: (!line.is_empty()).then(|| line.to_string()),
         release: version.release(),
+        fork: version.fork(),
         source,
         encoders: offered,
         capabilities: FfmpegCapabilities {
@@ -1123,6 +1130,10 @@ libavutil      60. 26.101 / 60. 26.101
         assert!(f.found);
         assert_eq!(f.version.as_deref(), Some("ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers"));
         assert_eq!(f.release, Some(FfmpegRelease { major: 8, minor: 1 }));
+        assert_eq!(f.fork, None, "a stock build has no fix level");
+        let fork = read_version(ok(b"ffmpeg version n9.1-scryer.2-scryer Copyright (c) 2000-2026 the FFmpeg developers\n")).unwrap();
+        let ff = assemble(FfmpegSource::Bundled, &fork, all_read(Ok(vec![]), vec![])).ffmpeg;
+        assert_eq!((ff.release, ff.fork), (Some(FfmpegRelease { major: 9, minor: 1 }), Some(ForkLevel(2))));
         assert_eq!((f.source, f.capabilities.build.compiler.as_deref()), (FfmpegSource::Path, Some("gcc 14.2.0 (Debian 14.2.0-19)")));
         assert_eq!(f.capabilities.unavailable, [Listing::EncoderHelp]);
         // A non-zero exit still ran: read, but not found working.

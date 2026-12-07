@@ -244,6 +244,7 @@ mod tests {
                 default: Default::default(),
             }],
             attachments: false,
+            covers: false,
         };
         let mut digest = [0u8; 32];
         digest[0] = 1;

@@ -53,8 +53,29 @@ pub const SUBTITLE: &str = "GUARD_SUBTITLE";
 /// character ([`Refusal::stream`] names the track's stream).
 pub const TITLE: &str = "GUARD_TITLE";
 
-pub const ALL: &[&str] =
-    &[FORMAT, OUTPUT, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY, ENCODER, DIALECT, HWACCEL, SPEC, BIT_DEPTH, FILTER, STREAM_ID, SUBTITLE, TITLE];
+/// A part of the pass only Scryer's own ffmpeg build at a fix level does
+/// (see [`crate::ForkLevel`]), on a worker whose ffmpeg is not that build:
+/// carried cover pictures, or HDR metadata on `hevc_videotoolbox`.
+pub const FFMPEG_BUILD: &str = "GUARD_FFMPEG_BUILD";
+
+pub const ALL: &[&str] = &[
+    FORMAT,
+    OUTPUT,
+    ENCODER_PARAMS,
+    DEVICE,
+    BOUNDS,
+    HARDWARE_ONLY,
+    ENCODER,
+    DIALECT,
+    HWACCEL,
+    SPEC,
+    BIT_DEPTH,
+    FILTER,
+    STREAM_ID,
+    SUBTITLE,
+    TITLE,
+    FFMPEG_BUILD,
+];
 
 /// A refused pass: one of this module's codes and a sentence for people.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -38,6 +38,7 @@ fn spec() -> PassSpec {
         }),
         tracks: vec![],
         attachments: false,
+        covers: false,
     }
 }
 
