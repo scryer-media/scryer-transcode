@@ -15,6 +15,10 @@ use scryer_transcode_command::translate::check_scratch_name;
 use scryer_transcode_link::pass::PassWatch;
 use tokio_util::sync::CancellationToken;
 
+/// Why a segment could not be taken, and the result of taking one, for a
+/// [`SegmentSite`] outside this workspace.
+pub use anyhow::{Error as TakeError, Result as TakeResult};
+
 /// Where a pass's ffmpeg writes its segments, and what taking one means.
 pub trait SegmentSite: Sync {
     /// The segment list's text as it stands; empty while there is none.
