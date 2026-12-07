@@ -5,3 +5,6 @@
 /fuzz/coverage
 /.worktrees
 /container/bin
+/container/ffmpeg
+/container/rootfs
+/container/src
