@@ -143,6 +143,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
         }),
         tracks: vec![],
         attachments: false,
+        covers: false,
     }
 }
 

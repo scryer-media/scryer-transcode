@@ -33,7 +33,7 @@ fn run_with(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: Filters) -
     translate(
         spec,
         &Dialect::for_build(Some(release), os).unwrap(),
-        &PassContext { input: Input::Link(URL), devices: &d, filters, decoders: Default::default(), encoders: Default::default() },
+        &PassContext { input: Input::Link(URL), devices: &d, filters, decoders: Default::default(), encoders: Default::default(), fork: None },
     )
 }
 
@@ -75,7 +75,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
-    PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false }
+    PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false, covers: false }
 }
 
 fn case(name: char) -> PassSpec {
@@ -814,14 +814,28 @@ fn a_file_input_changes_only_the_input() {
             let Ok(link) = translate(
                 &spec,
                 &dialect,
-                &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders: Default::default(), encoders: Default::default() },
+                &PassContext {
+                    input: Input::Link(URL),
+                    devices: &d,
+                    filters: Filters::Unknown,
+                    decoders: Default::default(),
+                    encoders: Default::default(),
+                    fork: None,
+                },
             ) else {
                 continue;
             };
             let file = translate(
                 &spec,
                 &dialect,
-                &PassContext { input: Input::File(path), devices: &d, filters: Filters::Unknown, decoders: Default::default(), encoders: Default::default() },
+                &PassContext {
+                    input: Input::File(path),
+                    devices: &d,
+                    filters: Filters::Unknown,
+                    decoders: Default::default(),
+                    encoders: Default::default(),
+                    fork: None,
+                },
             )
             .unwrap();
             let i = link.argv.iter().position(|a| a == URL).unwrap();
@@ -1392,6 +1406,100 @@ fn attachments_follow_the_side_tracks() {
     assert!(serde_json::to_string(&with).unwrap().contains(r#""attachments":true"#));
 }
 
+fn on_build(spec: &PassSpec, fork: Option<ForkLevel>) -> Result<Command, Refusal> {
+    let d = devices();
+    let all = listing(&[]);
+    translate(
+        spec,
+        &Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap(),
+        &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Listed(&all), decoders: Default::default(), encoders: Default::default(), fork },
+    )
+}
+
+/// Cover pictures follow the side tracks (and the attachments) as copied
+/// attached-picture streams, only on Scryer's build at fix level 2; a pass
+/// without them is written as before, and one with no side tracks is
+/// refused.
+#[test]
+fn covers_follow_the_side_tracks_on_scryers_build_only() {
+    let mut s = pass(SourceFormat::Mov, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None)]);
+    let plain = on_build(&s, Some(ForkLevel(2))).unwrap();
+    assert!(!plain.attachments);
+    assert_eq!(plain.argv, linux(&s).unwrap().argv, "the fork level alone changes nothing");
+    s.covers = true;
+    let c = on_build(&s, Some(ForkLevel(2))).unwrap();
+    assert!(c.attachments && c.stdout, "the side stream's attachments are counted");
+    let at = c.argv.iter().position(|a| a == "0:disp:attached_pic?").unwrap() - 1;
+    assert_eq!(&c.argv[at - 2..at + 6], ["-map", "0:1", "-map", "0:disp:attached_pic?", "-c:v", "copy", "-c:0", "copy"], "{:?}", c.argv);
+    let mut without = c.argv.clone();
+    without.drain(at..at + 4);
+    assert_eq!(without, plain.argv);
+    assert_eq!(on_build(&s, Some(ForkLevel(3))).unwrap().argv, c.argv);
+
+    // With attachments too, the covers come after `0:t?`.
+    s.attachments = true;
+    let both = on_build(&s, Some(ForkLevel(2))).unwrap();
+    let t = both.argv.iter().position(|a| a == "0:t?").unwrap() - 1;
+    assert_eq!(&both.argv[t..t + 8], ["-map", "0:t?", "-c:t", "copy", "-map", "0:disp:attached_pic?", "-c:v", "copy"], "{:?}", both.argv);
+    s.attachments = false;
+
+    for fork in [None, Some(ForkLevel(1))] {
+        assert_eq!(on_build(&s, fork).unwrap_err().code, codes::FFMPEG_BUILD, "{fork:?}");
+    }
+    s.tracks.clear();
+    assert_eq!(on_build(&s, Some(ForkLevel(2))).unwrap_err().code, codes::BOUNDS);
+
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mov"},"tracks":[{"kind":"copy","stream":1}]}"#).unwrap();
+    assert!(!older.covers, "an older core's pass carries none");
+    let json = serde_json::to_string(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None)])).unwrap();
+    assert!(!json.contains("covers"), "a pass without covers encodes as before: {json}");
+    let mut with = pass(SourceFormat::Mov, 0, None, vec![copy(1, None)]);
+    with.covers = true;
+    assert!(serde_json::to_string(&with).unwrap().contains(r#""covers":true"#));
+}
+
+/// hevc_videotoolbox takes the source's HDR metadata only on Scryer's build
+/// at fix level 2. It reads the metadata from the decoded frames, so the
+/// pass's values write no option and the argv is the one without them.
+#[test]
+fn videotoolbox_hdr_needs_scryers_build_and_writes_no_option() {
+    let hdr = Hdr {
+        mastering: Some(MasteringDisplay {
+            red: [34_000, 16_000],
+            green: [13_250, 34_500],
+            blue: [7_500, 3_000],
+            white: [15_635, 16_450],
+            max_luminance: 10_000_000,
+            min_luminance: 50,
+        }),
+        content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }),
+    };
+    let os_mac = |spec: &PassSpec, fork| {
+        let d = devices();
+        let all = listing(&[]);
+        translate(
+            spec,
+            &Dialect::for_build(Some(RELEASES[1]), Os::Macos).unwrap(),
+            &PassContext {
+                input: Input::Link(URL),
+                devices: &d,
+                filters: Filters::Listed(&all),
+                decoders: Default::default(),
+                encoders: Default::default(),
+                fork,
+            },
+        )
+    };
+    let plain = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::HevcVideotoolbox)), vec![copy(1, None)]);
+    let with = pass(SourceFormat::Matroska, 0, Some(VideoEncode { hdr: Some(hdr), ..video(VideoEncoder::HevcVideotoolbox) }), vec![copy(1, None)]);
+    for fork in [None, Some(ForkLevel(1))] {
+        assert_eq!(os_mac(&with, fork).unwrap_err().code, codes::FFMPEG_BUILD, "{fork:?}");
+        assert!(os_mac(&plain, fork).is_ok(), "{fork:?}: no HDR, no build needed");
+    }
+    assert_eq!(os_mac(&with, Some(ForkLevel(2))).unwrap().argv, os_mac(&plain, Some(ForkLevel(2))).unwrap().argv);
+    assert_eq!(os_mac(&plain, Some(ForkLevel(2))).unwrap().argv, os_mac(&plain, None).unwrap().argv);
+}
+
 #[test]
 fn no_pass_names_an_h264_encoder() {
     let mut specs: Vec<PassSpec> = CASES.map(case).into();
@@ -1572,7 +1680,7 @@ fn sub(stream: u32, codec: SubtitleCodec, action: SubtitleAction) -> SideTrack {
 fn with_codecs(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<Command, Refusal> {
     let d = devices();
     let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
-    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders })
+    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders, fork: None })
 }
 
 /// A stream named by its id maps as `0:i:<id>` in MP4/MOV and MPEG-TS, for

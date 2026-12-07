@@ -29,6 +29,6 @@ pub mod translate;
 
 pub use codes::Refusal;
 pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
-pub use release::{FFMPEG_FLOOR, FfmpegRelease, Os};
+pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
 pub use spec::*;
 pub use translate::{Codecs, Command, Filters, Input, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, check_scratch_name, translate};

@@ -84,7 +84,7 @@ fn run_side(spec: &PassSpec, src: &Path, dir: &Path, name: &str, decoders: Codec
 }
 
 fn side_pass(format: SourceFormat, tracks: Vec<SideTrack>) -> PassSpec {
-    PassSpec { threads: None, source: Source { format, seek_cs: 0, probe: None }, video: None, tracks, attachments: false }
+    PassSpec { threads: None, source: Source { format, seek_cs: 0, probe: None }, video: None, tracks, attachments: false, covers: false }
 }
 
 #[test]

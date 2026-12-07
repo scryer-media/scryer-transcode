@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, Title};
+use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, Title, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -36,9 +36,14 @@ pub const THREADS: &str = "threads";
 pub const RATE_CAP: &str = "rate_cap";
 /// `VideoEncode.pad_even`.
 pub const PAD_EVEN: &str = "pad_even";
+/// `PassSpec.covers`.
+pub const COVERS: &str = "covers";
+/// `VideoEncode.hdr` on `hevc_videotoolbox`.
+pub const VIDEOTOOLBOX_HDR: &str = "videotoolbox_hdr";
 
 /// Every field this build reads.
-pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS, RATE_CAP, PAD_EVEN];
+pub const ALL: &[&str] =
+    &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS, RATE_CAP, PAD_EVEN, COVERS, VIDEOTOOLBOX_HDR];
 
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
@@ -78,6 +83,12 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.pad_even) {
             add(PAD_EVEN);
+        }
+        if self.covers {
+            add(COVERS);
+        }
+        if self.video.as_ref().is_some_and(|v| v.encoder == VideoEncoder::HevcVideotoolbox && v.hdr.is_some()) {
+            add(VIDEOTOOLBOX_HDR);
         }
         for t in &self.tracks {
             let (SideTrack::Copy { stream_id, title, default, .. } | SideTrack::Opus { stream_id, title, default, .. }) = t else { continue };
@@ -126,6 +137,7 @@ mod tests {
             video: None,
             tracks: vec![SideTrack::copy(1)],
             attachments: false,
+            covers: false,
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -175,9 +187,49 @@ mod tests {
             video: Some(video.clone()),
             tracks: vec![],
             attachments: false,
+            covers: false,
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
         assert_eq!(pass(&video).fields_used(), vec![RATE_CAP]);
+    }
+
+    #[test]
+    fn covers_and_videotoolbox_hdr_are_named_and_hdr_elsewhere_is_not() {
+        let mut p = PassSpec {
+            threads: None,
+            source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
+            video: None,
+            tracks: vec![SideTrack::copy(1)],
+            attachments: false,
+            covers: true,
+        };
+        assert_eq!(p.fields_used(), vec![COVERS]);
+        assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);
+        p.covers = false;
+        let hdr = Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
+        for (encoder, named) in [(VideoEncoder::HevcVideotoolbox, vec![VIDEOTOOLBOX_HDR]), (VideoEncoder::X265, vec![]), (VideoEncoder::SvtAv1, vec![])] {
+            p.video = Some(VideoEncode {
+                encoder,
+                stream: None,
+                stream_id: None,
+                decode: Decode::Software,
+                rate: None,
+                cap: None,
+                preset: None,
+                tune: None,
+                film_grain: None,
+                key_interval: None,
+                colour: None,
+                hdr: Some(hdr),
+                bit_depth: BitDepth::Source,
+                trim_us: None,
+                key_frames_us: vec![],
+                cuts_us: vec![],
+                first_segment: 0,
+                pad_even: false,
+            });
+            assert_eq!(p.fields_used(), named, "{encoder:?}");
+        }
     }
 }

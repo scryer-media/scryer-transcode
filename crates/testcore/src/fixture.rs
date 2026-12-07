@@ -188,6 +188,7 @@ pub fn translated_with(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> R
             filters: scryer_transcode_command::Filters::Unknown,
             decoders,
             encoders,
+            fork: None,
         },
     )
 }

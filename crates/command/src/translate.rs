@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use crate::codes::{self, Refusal, no};
 use crate::dialect::Dialect;
+use crate::release::ForkLevel;
 use crate::spec::*;
 
 /// The segment list and segment file names in the run's scratch folder.
@@ -53,6 +54,10 @@ pub struct PassContext<'a> {
     /// of a subtitle to SRT needs its decoder and [`SRT_ENCODER`] listed.
     pub decoders: Codecs<'a>,
     pub encoders: Codecs<'a>,
+    /// The fix level of this ffmpeg when it is Scryer's own build; None for
+    /// a stock build or one not known. Carried cover pictures and HDR
+    /// metadata on `hevc_videotoolbox` need a level.
+    pub fork: Option<ForkLevel>,
 }
 
 /// The decoder or encoder names an ffmpeg build lists (`-decoders`,
@@ -326,6 +331,14 @@ pub fn check_scratch_name(name: &str) -> Result<(), Refusal> {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
+    if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
+        // A stock ffmpeg writes a copied cover as a one-frame video track.
+        return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
+    }
+    if spec.video.as_ref().is_some_and(|v| v.encoder == VideoEncoder::HevcVideotoolbox && v.hdr.is_some()) && !ForkLevel::VIDEOTOOLBOX_HDR.reached_by(ctx.fork)
+    {
+        return no(codes::FFMPEG_BUILD, format!("HDR metadata on hevc_videotoolbox needs Scryer's ffmpeg at fix level {}", ForkLevel::VIDEOTOOLBOX_HDR));
+    }
     let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
@@ -436,12 +449,12 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     }
     let stdout = !spec.tracks.is_empty();
     if stdout {
-        side(&mut out, &spec.tracks, spec.attachments);
+        side(&mut out, &spec.tracks, spec.attachments, spec.covers);
     }
     if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
         return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
     }
-    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && spec.attachments })
+    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && (spec.attachments || spec.covers) })
 }
 
 /// The name of the device a pass opens itself (`-init_hw_device`).
@@ -666,7 +679,7 @@ fn svt_level_of_parallelism(cores: u16) -> u8 {
     }
 }
 
-fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
+fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
     for t in tracks {
         let (SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. }) = t else { continue };
         out.opt("-map", stream_id.map_or_else(|| format!("0:{stream}"), |id| format!("0:i:{id}")));
@@ -676,6 +689,14 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool) {
     if attachments {
         out.opt("-map", "0:t?");
         out.opt("-c:t", "copy");
+    }
+    if covers {
+        // ffmpeg's demuxers give covers as attached-picture video streams,
+        // never as attachments, so `0:t` takes none. Copied (the `copy`
+        // video codec: every other side video is copied too), Scryer's
+        // build writes each one as a Matroska attachment in the header.
+        out.opt("-map", "0:disp:attached_pic?");
+        out.opt("-c:v", "copy");
     }
     for (i, t) in tracks.iter().enumerate() {
         match t {

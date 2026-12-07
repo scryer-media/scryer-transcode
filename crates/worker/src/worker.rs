@@ -1427,7 +1427,7 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, listed, decoders, encoders) = {
+        let (devices, release, fork, listed, decoders, encoders) = {
             let f = self.facts.locked();
             let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
             // Each listing, when it was read.
@@ -1436,7 +1436,7 @@ impl Worker {
             let names = |v: &[checkin::CodecEntry]| v.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
             let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
-            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), listed, decoders, encoders)
+            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), ffmpeg.and_then(|x| x.fork), listed, decoders, encoders)
         };
         let filters = match &listed {
             Some(l) => Filters::Listed(l),
@@ -1500,18 +1500,18 @@ impl Worker {
             PassSource::Link { url, .. } => Input::Link(url),
             PassSource::Mapped(o) => Input::File(o.path()),
         };
-        let resolved = match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters, decoders, encoders }, self.cfg.hardware_only)
-        {
-            Ok(r) => r,
-            Err(r) => {
-                report.end = PassEnd::PassRefused;
-                report.guard = Some(r.code.into());
-                report.guard_filter = r.filter;
-                report.guard_stream = r.stream;
-                report.detail = r.detail;
-                return;
-            }
-        };
+        let resolved =
+            match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters, decoders, encoders, fork }, self.cfg.hardware_only) {
+                Ok(r) => r,
+                Err(r) => {
+                    report.end = PassEnd::PassRefused;
+                    report.guard = Some(r.code.into());
+                    report.guard_filter = r.filter;
+                    report.guard_stream = r.stream;
+                    report.detail = r.detail;
+                    return;
+                }
+            };
         // The route id is not a credential (the loopback serves only this
         // pass's ffmpeg), but it never goes into a log either.
         if let PassSource::Link { url, .. } = &source {

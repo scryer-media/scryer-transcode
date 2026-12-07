@@ -72,6 +72,7 @@ mod tests {
                 default: Default::default(),
             }],
             attachments: false,
+            covers: false,
         }
     }
 
@@ -86,6 +87,7 @@ mod tests {
                 filters: scryer_transcode_command::Filters::Unknown,
                 decoders: Default::default(),
                 encoders: Default::default(),
+                fork: None,
             },
             hardware_only,
         )

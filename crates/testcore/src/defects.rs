@@ -29,6 +29,7 @@ fn guarded(spec: &PassSpec) {
         filters: scryer_transcode_command::Filters::Unknown,
         decoders: Default::default(),
         encoders: Default::default(),
+        fork: None,
     };
     if let Err(e) = resolve_pass(spec, &local_dialect(), &ctx, false) {
         panic!("the worker's guard refuses a composed pass: {e:?}\n{spec:?}");

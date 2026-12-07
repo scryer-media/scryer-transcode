@@ -193,6 +193,18 @@ pub struct PassSpec {
     /// this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attachments: bool,
+    /// Copy the source's cover pictures (the streams ffmpeg's demuxer marks
+    /// as attached pictures: an MP4 `covr` picture, a Matroska attachment
+    /// whose media type is an image) into the side stream after the side
+    /// tracks and attachments. Needs at least one side track, and Scryer's
+    /// ffmpeg build at [`crate::ForkLevel::COVER_ATTACHMENTS`] or above,
+    /// which writes a PNG, JPEG, GIF or TIFF cover as a Matroska
+    /// attachment; a stock ffmpeg would write it as a one-frame video
+    /// track, so the translator refuses the pass there. A cover of another
+    /// picture codec stays a video track even on that build: the core asks
+    /// for covers only when it knows none is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub covers: bool,
     /// How many CPU threads the pass's software work may use, 1 to
     /// [`MAX_THREADS`]: decoding, filters, and a libx265, libaom or SVT-AV1
     /// encode. SVT-AV1 is bounded by a level of parallelism, not a thread
@@ -493,7 +505,12 @@ pub enum Range {
     Unknown,
 }
 
-/// HDR10 static metadata (software encoders only).
+/// HDR10 static metadata: SVT-AV1 and x265 are given these values. On
+/// `hevc_videotoolbox` it says the output keeps the source's own: that
+/// encoder takes no option for them and writes the mastering display and
+/// content light level its frames carry from the source, which only
+/// Scryer's ffmpeg build at [`crate::ForkLevel::VIDEOTOOLBOX_HDR`] or
+/// above does; the translator refuses it on another build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Hdr {
     #[serde(default)]
@@ -728,6 +745,9 @@ impl PassSpec {
         if self.attachments && self.tracks.is_empty() {
             return no(codes::BOUNDS, "attachments travel in the side stream, and the pass has no side tracks");
         }
+        if self.covers && self.tracks.is_empty() {
+            return no(codes::BOUNDS, "cover pictures travel in the side stream, and the pass has no side tracks");
+        }
         if let Some(p) = self.source.probe
             && (p.duration_us == 0 || p.duration_us > MAX_PROBE_US || !(MIN_PROBE_BYTES..=MAX_PROBE_BYTES).contains(&p.bytes))
         {
@@ -853,8 +873,8 @@ impl VideoEncode {
             return params("a colour value this worker does not know");
         }
         if let Some(h) = self.hdr {
-            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::X265) {
-                return params("HDR metadata is set on SVT-AV1 and x265 only");
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::X265 | VideoEncoder::HevcVideotoolbox) {
+                return params("HDR metadata is set on SVT-AV1, x265 and hevc_videotoolbox only");
             }
             if let Some(m) = h.mastering {
                 let chroma = [m.red, m.green, m.blue, m.white].iter().flatten().all(|c| *c <= 50000);

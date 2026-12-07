@@ -132,7 +132,7 @@ pub enum FfmpegSource {
 
 /// An ffmpeg release and the floor a worker needs; below it, or when the
 /// release is unknown, the worker reports [`ProblemCode::FfmpegTooOld`].
-pub use scryer_transcode_command::{FFMPEG_FLOOR, FfmpegRelease};
+pub use scryer_transcode_command::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ffmpeg {
@@ -144,6 +144,11 @@ pub struct Ffmpeg {
     /// build from git, or no ffmpeg). This is what is compared.
     #[serde(default)]
     pub release: Option<FfmpegRelease>,
+    /// The fix level read from the version line when this ffmpeg is
+    /// Scryer's own build; `None` for any other build, and from an older
+    /// worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkLevel>,
     pub source: FfmpegSource,
     /// Software encoders the worker would use that this ffmpeg has.
     #[serde(default)]
@@ -156,7 +161,7 @@ pub struct Ffmpeg {
 impl Ffmpeg {
     /// No ffmpeg, or one that did not run.
     pub fn missing(source: FfmpegSource) -> Self {
-        Self { found: false, version: None, release: None, source, encoders: vec![], capabilities: FfmpegCapabilities::default() }
+        Self { found: false, version: None, release: None, fork: None, source, encoders: vec![], capabilities: FfmpegCapabilities::default() }
     }
 }
 
@@ -946,6 +951,7 @@ pub(crate) mod tests {
                 found: true,
                 version: Some("ffmpeg version n8.1".into()),
                 release: Some(FfmpegRelease { major: 8, minor: 1 }),
+                fork: None,
                 source: FfmpegSource::Bundled,
                 encoders: vec!["libsvtav1".into(), "libopus".into()],
                 capabilities: FfmpegCapabilities::default(),

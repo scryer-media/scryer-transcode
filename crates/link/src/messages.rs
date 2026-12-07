@@ -623,6 +623,7 @@ mod tests {
                 default: Default::default(),
             }],
             attachments: false,
+            covers: false,
         };
         let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();
