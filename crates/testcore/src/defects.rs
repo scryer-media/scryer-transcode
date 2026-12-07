@@ -634,3 +634,25 @@ fn avi_b_frame_restarts_keep_every_frame_once_on_decoded_times() {
     assert_eq!(joined, all);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The pass Scryer sends today plans no cut, forced key frame, trim or seek:
+/// it encodes the source from its start into one segment. On a B-frame AVI,
+/// where decoded times run a frame behind the index, that segment holds every
+/// frame once, in order, so nothing in the pass depends on either time base.
+#[test]
+#[cfg_attr(not(all(under_test_video, fixture_has = "mpeg4")), ignore = "needs the fixture ffmpeg's mpeg4 encoder and a video encoder in the ffmpeg under test")]
+fn avi_b_frame_source_from_its_start_writes_every_frame_once() {
+    let encoder = video_encoder_under_test();
+    let dir = temp("avi-bf-whole");
+    let src = numbered_avi(&dir);
+    let preset = Preset { quality: quality(encoder), encoder, decode: Decode::Software, audio: AudioMode::Copy, video_copy: false };
+    let shape = Shape { video_copy: false, side: vec![], input_format: SourceFormat::Avi };
+    let first = Restart::first(&shape);
+    let args = pass_args(&preset, &shape, &[], 0.0, &first, None);
+    let video = args.video.as_ref().unwrap();
+    assert_eq!((video.trim_us, video.key_frames_us.len(), video.cuts_us.len(), args.source.seek_cs), (None, 0, 0, 0));
+    guarded(&args);
+    let segments = segment_frame_numbers(&args, &src);
+    assert_eq!(segments, vec![(0..150).collect::<Vec<i64>>()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
