@@ -98,7 +98,19 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # What the image is built from. The job refuses to build while the
+      # base digest or the jellyfin-ffmpeg version is empty.
+      DEBIAN_DIGEST: ""
+      JELLYFIN_FFMPEG_VERSION: ""
+      INTEL_VA_DRIVER_VERSION: ""
+      MESA_VA_DRIVERS_VERSION: ""
     steps:
+      - name: The image's inputs are pinned
+        run: |
+          set -eu
+          case "$DEBIAN_DIGEST" in sha256:*) ;; *) echo "DEBIAN_DIGEST is not set" >&2; exit 1 ;; esac
+          [ -n "$JELLYFIN_FFMPEG_VERSION" ] || { echo "JELLYFIN_FFMPEG_VERSION is not set" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -145,3 +157,7 @@ jobs:
           build-args: |
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
             REVISION=${{ github.sha }}
+            DEBIAN_DIGEST=${{ env.DEBIAN_DIGEST }}
+            JELLYFIN_FFMPEG_VERSION=${{ env.JELLYFIN_FFMPEG_VERSION }}
+            INTEL_VA_DRIVER_VERSION=${{ env.INTEL_VA_DRIVER_VERSION }}
+            MESA_VA_DRIVERS_VERSION=${{ env.MESA_VA_DRIVERS_VERSION }}

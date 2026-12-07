@@ -20,7 +20,7 @@ ml-dsa = { workspace = true }
 ml-kem = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "time", "net", "sync", "rt"] }
+tokio = { workspace = true, features = ["io-util", "time", "net", "sync", "rt", "macros"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]

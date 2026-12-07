@@ -31,6 +31,31 @@ pub fn ffprobe() -> Option<PathBuf> {
     on_path("ffprobe")
 }
 
+/// The `major.minor` release of the ffmpeg on `PATH`, read from the first
+/// line of `ffmpeg -version` (`ffmpeg version 8.1.1`, `n9.1-10-g…`,
+/// `8.0.1-3ubuntu2`). `None` without ffmpeg or for a build from git.
+pub fn ffmpeg_release() -> Option<(u32, u32)> {
+    let out = Command::new(ffmpeg()?).args(["-hide_banner", "-version"]).output().ok()?;
+    parse_release(String::from_utf8_lossy(&out.stdout).lines().next()?)
+}
+
+fn parse_release(line: &str) -> Option<(u32, u32)> {
+    let v = line.strip_prefix("ffmpeg version ")?.trim_start_matches('n');
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+#[cfg(test)]
+#[test]
+fn releases_parse_from_common_version_lines() {
+    assert_eq!(parse_release("ffmpeg version 8.1.1 Copyright (c) 2000-2026"), Some((8, 1)));
+    assert_eq!(parse_release("ffmpeg version n9.1-10-g918444b930-20261204 Copyright"), Some((9, 1)));
+    assert_eq!(parse_release("ffmpeg version 8.0.1-3ubuntu2 Copyright"), Some((8, 0)));
+    assert_eq!(parse_release("ffmpeg version N-120000-gabcdef Copyright"), None);
+}
+
 /// Run ffmpeg; panics with its log on failure.
 pub fn run_ffmpeg(args: &[String]) {
     let out = Command::new(ffmpeg().expect("ffmpeg")).args(["-hide_banner", "-nostdin", "-y", "-v", "error"]).args(args).output().unwrap();
