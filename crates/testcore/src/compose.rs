@@ -366,6 +366,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         stream_id: None,
         decode: preset.decode.clone(),
         rate: preset.quality.rate,
+        cap: None,
         preset: preset.quality.preset,
         tune: None,
         film_grain: None,

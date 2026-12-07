@@ -127,6 +127,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
             stream_id: None,
             decode: Decode::Software,
             rate: q.rate,
+            cap: None,
             preset: q.preset,
             tune: None,
             film_grain: None,

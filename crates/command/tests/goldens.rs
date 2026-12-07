@@ -48,6 +48,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         stream_id: None,
         decode: Decode::Software,
         rate: None,
+        cap: None,
         preset: None,
         tune: None,
         film_grain: None,
@@ -920,6 +921,56 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-cpu-used", "4", "-crf", "32", "-force_key_frames", "2.000000"]);
     let odd = VideoEncode { rate: Some(RateControl::Bitrate { bits_per_second: 1_500_500 }), ..video(VideoEncoder::Av1Vaapi) };
     assert_eq!(settings(odd), ["-c:v", "av1_vaapi", "-b:v", "1500500"]);
+}
+
+#[test]
+fn a_rate_cap_is_written_in_each_encoders_rate_control() {
+    let settings = |v: VideoEncode| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap();
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    let crf = |value| Some(RateControl::Crf { value });
+    let capped = |encoder, rate, max_kbps, buffer_kbits| VideoEncode { rate, cap: Some(RateCap { max_kbps, buffer_kbits }), ..video(encoder) };
+    // x265 keeps the cap as its VBV.
+    assert_eq!(
+        settings(capped(VideoEncoder::X265, crf(20), 12_000, Some(24_000))),
+        ["-c:v", "libx265", "-crf", "20", "-maxrate", "12000k", "-bufsize", "24000k"]
+    );
+    // SVT-AV1: a capped CRF.
+    assert_eq!(settings(capped(VideoEncoder::SvtAv1, crf(30), 8_000, None)), ["-c:v", "libsvtav1", "-crf", "30", "-maxrate", "8000k"]);
+    // libaom: the target rate is the ceiling in constrained quality mode.
+    assert_eq!(settings(capped(VideoEncoder::Aom, crf(32), 6_000, Some(12_000))), ["-c:v", "libaom-av1", "-crf", "32", "-b:v", "6000k", "-bufsize", "12000k"]);
+    assert_eq!(
+        settings(capped(VideoEncoder::HevcNvenc, Some(RateControl::Cq { value: 24 }), 20_000, None)),
+        ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k"]
+    );
+}
+
+#[test]
+fn a_rate_cap_an_encoder_cannot_keep_is_refused() {
+    let crf = |value| Some(RateControl::Crf { value });
+    let capped = |encoder, rate, max_kbps, buffer_kbits| {
+        pass(SourceFormat::Matroska, 0, Some(VideoEncode { rate, cap: Some(RateCap { max_kbps, buffer_kbits }), ..video(encoder) }), vec![])
+    };
+    let cases = [
+        (capped(VideoEncoder::X265, crf(20), 0, Some(1)), codes::BOUNDS),
+        (capped(VideoEncoder::X265, crf(20), MAX_RATE_CAP_KBPS + 1, Some(1)), codes::BOUNDS),
+        (capped(VideoEncoder::X265, crf(20), 1_000, Some(MAX_RATE_BUFFER_KBITS + 1)), codes::BOUNDS),
+        (capped(VideoEncoder::X265, crf(20), 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::SvtAv1, crf(30), 1_000, Some(2_000)), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::SvtAv1, None, 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::Aom, Some(RateControl::Bitrate { bits_per_second: 500_000 }), 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::HevcVaapi, None, 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::HevcNvenc, Some(RateControl::Bitrate { bits_per_second: 1_000_001 }), 1_000, None), codes::ENCODER_PARAMS),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
+    }
+    // The edges translate.
+    assert!(linux(&capped(VideoEncoder::X265, crf(20), MAX_RATE_CAP_KBPS, Some(MAX_RATE_BUFFER_KBITS))).is_ok());
+    assert!(linux(&capped(VideoEncoder::HevcNvenc, Some(RateControl::Bitrate { bits_per_second: 1_000_000 }), 1_000, None)).is_ok());
 }
 
 /// The arguments before the input's demuxer (`-f`) after the fixed prefix,

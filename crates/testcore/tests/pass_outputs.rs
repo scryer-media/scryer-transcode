@@ -43,6 +43,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
             stream_id: None,
             decode,
             rate: q.rate,
+            cap: None,
             preset,
             tune: None,
             film_grain: None,

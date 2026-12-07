@@ -32,9 +32,11 @@ pub const DEFAULT: &str = "default";
 pub const PROBE: &str = "probe";
 /// `PassSpec.threads`.
 pub const THREADS: &str = "threads";
+/// `VideoEncode.cap`.
+pub const RATE_CAP: &str = "rate_cap";
 
 /// Every field this build reads.
-pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS];
+pub const ALL: &[&str] = &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS, RATE_CAP];
 
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
@@ -68,6 +70,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.stream_id.is_some()) {
             add(STREAM_ID);
+        }
+        if self.video.as_ref().is_some_and(|v| v.cap.is_some()) {
+            add(RATE_CAP);
         }
         for t in &self.tracks {
             let (SideTrack::Copy { stream_id, title, default, .. } | SideTrack::Opus { stream_id, title, default, .. }) = t else { continue };
@@ -135,5 +140,38 @@ mod tests {
         assert_eq!(p.fields_used(), vec![ATTACHMENTS, STREAM_ID, TITLE, SUBTITLE, DEFAULT]);
         p.threads = Some(4);
         assert_eq!(p.fields_unread(&[ATTACHMENTS, STREAM_ID, TITLE, SUBTITLE, DEFAULT]), vec![THREADS]);
+    }
+
+    #[test]
+    fn a_capped_pass_names_the_rate_cap() {
+        let mut video = VideoEncode {
+            encoder: VideoEncoder::X265,
+            stream: None,
+            stream_id: None,
+            decode: Decode::Software,
+            rate: Some(RateControl::Crf { value: 20 }),
+            cap: None,
+            preset: None,
+            tune: None,
+            film_grain: None,
+            key_interval: None,
+            colour: None,
+            hdr: None,
+            bit_depth: BitDepth::Source,
+            trim_us: None,
+            key_frames_us: vec![],
+            cuts_us: vec![],
+            first_segment: 0,
+        };
+        let pass = |video: &VideoEncode| PassSpec {
+            threads: None,
+            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+            video: Some(video.clone()),
+            tracks: vec![],
+            attachments: false,
+        };
+        assert!(pass(&video).fields_used().is_empty());
+        video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
+        assert_eq!(pass(&video).fields_used(), vec![RATE_CAP]);
     }
 }

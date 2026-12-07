@@ -49,6 +49,7 @@ mod tests {
                 stream_id: None,
                 decode,
                 rate: None,
+                cap: None,
                 preset: None,
                 tune: None,
                 film_grain: None,

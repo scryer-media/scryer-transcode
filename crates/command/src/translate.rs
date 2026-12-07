@@ -545,6 +545,16 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         Some(RateControl::Bitrate { bits_per_second }) => out.opt("-b:v", bits(bits_per_second)),
         Some(RateControl::Unknown) | None => {}
     }
+    if let Some(cap) = v.cap {
+        // libaom reads its target rate as the ceiling in constrained
+        // quality mode; the others take ffmpeg's maximum rate (x265 as its
+        // VBV, SVT-AV1 as a capped CRF).
+        let rate = if v.encoder == VideoEncoder::Aom { "-b:v" } else { "-maxrate" };
+        out.opt(rate, format!("{}k", cap.max_kbps));
+        if let Some(b) = cap.buffer_kbits {
+            out.opt("-bufsize", format!("{b}k"));
+        }
+    }
     if let Some(Tune::X265 { tune }) = v.tune {
         out.opt("-tune", x265_tune(tune));
     }

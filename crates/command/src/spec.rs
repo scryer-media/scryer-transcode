@@ -252,6 +252,9 @@ pub struct VideoEncode {
     pub decode: Decode,
     #[serde(default)]
     pub rate: Option<RateControl>,
+    /// A ceiling on the encoded bit rate, over `rate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<RateCap>,
     #[serde(default)]
     pub preset: Option<Preset>,
     #[serde(default)]
@@ -335,6 +338,24 @@ pub enum RateControl {
     Bitrate { bits_per_second: u32 },
     #[serde(other)]
     Unknown,
+}
+
+/// Highest [`RateCap::max_kbps`].
+pub const MAX_RATE_CAP_KBPS: u32 = 1_000_000;
+/// Highest [`RateCap::buffer_kbits`].
+pub const MAX_RATE_BUFFER_KBITS: u32 = 4_000_000;
+
+/// A ceiling on a video pass's bit rate, kept by the encoder's own rate
+/// control: x265's VBV, SVT-AV1's capped CRF, libaom's constrained quality
+/// and NVENC's maximum rate. Other encoders cannot keep one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateCap {
+    /// The highest bit rate, kilobits per second.
+    pub max_kbps: u32,
+    /// The rate-control buffer, kilobits. x265 needs one; SVT-AV1 has
+    /// none for a capped CRF. None: the encoder's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_kbits: Option<u32>,
 }
 
 /// A speed preset in the encoder's own scale; each kind fits one encoder.
@@ -724,6 +745,33 @@ impl PassSpec {
     }
 }
 
+impl RateCap {
+    fn validate(self, e: VideoEncoder, rate: Option<RateControl>) -> Result<(), Refusal> {
+        if !(1..=MAX_RATE_CAP_KBPS).contains(&self.max_kbps) || self.buffer_kbits.is_some_and(|b| !(1..=MAX_RATE_BUFFER_KBITS).contains(&b)) {
+            return no(codes::BOUNDS, format!("a rate cap of {} kbps with a {:?} kbit buffer is out of bounds", self.max_kbps, self.buffer_kbits));
+        }
+        let crf = matches!(rate, Some(RateControl::Crf { .. }));
+        match e {
+            VideoEncoder::X265 if self.buffer_kbits.is_none() => return params("x265 keeps a rate cap only with a buffer"),
+            VideoEncoder::X265 => {}
+            VideoEncoder::SvtAv1 if !crf => return params("SVT-AV1 caps a constant rate factor only"),
+            VideoEncoder::SvtAv1 if self.buffer_kbits.is_some() => return params("SVT-AV1 has no buffer for a capped constant rate factor"),
+            VideoEncoder::SvtAv1 => {}
+            // The cap is libaom's target rate in constrained quality mode.
+            VideoEncoder::Aom if !crf => return params("libaom caps a constant rate factor only"),
+            VideoEncoder::Aom => {}
+            _ if e.family() == Some(HwFamily::Nvenc) => {}
+            _ => return params("the encoder cannot keep a rate cap"),
+        }
+        if let Some(RateControl::Bitrate { bits_per_second }) = rate
+            && u64::from(bits_per_second) > u64::from(self.max_kbps) * 1000
+        {
+            return params("the target bit rate is above the rate cap");
+        }
+        Ok(())
+    }
+}
+
 impl VideoEncode {
     fn validate(&self) -> Result<(), Refusal> {
         let e = self.encoder;
@@ -763,6 +811,9 @@ impl VideoEncode {
                 }
             }
             Some(RateControl::Unknown) => return params("a rate control this worker does not know"),
+        }
+        if let Some(cap) = self.cap {
+            cap.validate(e, self.rate)?;
         }
         match self.preset {
             None => {}
