@@ -92,7 +92,7 @@ pub struct WorkerConfig {
     pub ffmpeg: PathBuf,
     pub ffmpeg_source: FfmpegSource,
     pub distribution: Distribution,
-    /// Set by the all-in-one image's launcher.
+    /// Set by the all-in-one image's entry point.
     pub launcher_image: bool,
     /// The core address; when unset, the one saved at enrolment.
     pub core: Option<String>,
@@ -137,7 +137,7 @@ impl WorkerConfig {
         }
     }
 
-    /// The all-in-one image: its launcher passes `--image`.
+    /// The all-in-one image: its entry point passes `--image`.
     pub fn image(mut self) -> Self {
         self.launcher_image = true;
         self.distribution = Distribution::Container;

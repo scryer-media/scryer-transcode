@@ -5,8 +5,8 @@
 //! a user, a path or an address.
 //!
 //! Container detection, per platform, and what it proves:
-//! - all platforms: the all-in-one image's launcher passes `--image`, which
-//!   is reliable for that image and says nothing about any other.
+//! - all platforms: the all-in-one image's entry point passes `--image`,
+//!   which is reliable for that image and says nothing about any other.
 //! - Linux: `/.dockerenv` (Docker) and `/run/.containerenv` (Podman) are
 //!   created by those runtimes in every container. Their absence proves
 //!   nothing (containerd, Kubernetes and LXC create neither), so the answer
@@ -14,8 +14,8 @@
 //! - macOS: no container runtime runs macOS programs, so a macOS build runs
 //!   natively.
 //! - Windows: Windows containers leave no marker the worker can read
-//!   without extra privileges, so the answer is `Unknown` unless the
-//!   launcher said so.
+//!   without extra privileges, so the answer is `Unknown` unless
+//!   `--image` said so.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -40,7 +40,7 @@ fn cut(mut s: String) -> Option<String> {
 }
 
 /// Whether this process runs in a container. `launcher_image` is set by the
-/// all-in-one image's launcher.
+/// all-in-one image's entry point.
 pub fn runtime(launcher_image: bool) -> Runtime {
     if launcher_image {
         return Runtime { kind: RuntimeKind::Container, evidence: RuntimeEvidence::ContainerImage };

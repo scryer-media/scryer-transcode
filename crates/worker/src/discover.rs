@@ -3,7 +3,7 @@
 //! The order:
 //!
 //! 1. A path given with `--ffmpeg` (by the operator, or by the image's
-//!    launcher) always wins; nothing is searched.
+//!    entry point) always wins; nothing is searched.
 //! 2. `ffmpeg` on the worker's `PATH`, when its release meets the floor.
 //! 3. jellyfin-ffmpeg at its documented install location, when its release
 //!    meets the floor.

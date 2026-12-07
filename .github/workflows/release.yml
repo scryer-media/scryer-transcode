@@ -99,37 +99,30 @@ jobs:
       contents: read
       packages: write
     env:
-      # What the image is built from. The job refuses to build while the
-      # base digest or the jellyfin-ffmpeg version is empty.
-      DEBIAN_DIGEST: ""
-      JELLYFIN_FFMPEG_VERSION: ""
-      INTEL_VA_DRIVER_VERSION: ""
-      MESA_VA_DRIVERS_VERSION: ""
+      # Scryer's ffmpeg image the worker image is built on. The job refuses
+      # to build while the digest is empty.
+      FFMPEG_IMAGE: ghcr.io/scryer-media/scryer-ffmpeg
+      FFMPEG_DIGEST: ""
     steps:
-      - name: The image's inputs are pinned
+      - name: The image's base is pinned
         run: |
           set -eu
-          case "$DEBIAN_DIGEST" in sha256:*) ;; *) echo "DEBIAN_DIGEST is not set" >&2; exit 1 ;; esac
-          [ -n "$JELLYFIN_FFMPEG_VERSION" ] || { echo "JELLYFIN_FFMPEG_VERSION is not set" >&2; exit 1; }
+          case "$FFMPEG_DIGEST" in sha256:*) ;; *) echo "FFMPEG_DIGEST is not set" >&2; exit 1 ;; esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: worker-*-linux-musl
-          merge-multiple: true
+          name: worker-x86_64-unknown-linux-musl
           path: dist
-      - name: Stage the binaries by image architecture
+      - name: Stage the binary and the image's folders
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
-          for pair in amd64:x86_64 arm64:aarch64; do
-            arch="${pair%%:*}"; triple="${pair##*:}-unknown-linux-musl"
-            mkdir -p "container/bin/$arch"
-            tar -xzf "dist/scryer-transcode-worker-${version}-${triple}.tar.gz" -C "container/bin/$arch" --strip-components=1
-          done
+          mkdir -p container/bin/amd64
+          tar -xzf "dist/scryer-transcode-worker-${version}-x86_64-unknown-linux-musl.tar.gz" -C container/bin/amd64 --strip-components=1
           cp LICENSE container/bin/LICENSE
-      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+          mkdir -p container/rootfs/var/lib/scryer-transcode/state container/rootfs/scratch
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -150,14 +143,12 @@ jobs:
       - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: container
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
             REVISION=${{ github.sha }}
-            DEBIAN_DIGEST=${{ env.DEBIAN_DIGEST }}
-            JELLYFIN_FFMPEG_VERSION=${{ env.JELLYFIN_FFMPEG_VERSION }}
-            INTEL_VA_DRIVER_VERSION=${{ env.INTEL_VA_DRIVER_VERSION }}
-            MESA_VA_DRIVERS_VERSION=${{ env.MESA_VA_DRIVERS_VERSION }}
+            FFMPEG_IMAGE=${{ env.FFMPEG_IMAGE }}
+            FFMPEG_DIGEST=${{ env.FFMPEG_DIGEST }}
