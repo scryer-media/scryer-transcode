@@ -124,7 +124,9 @@ pub enum FfmpegSource {
     Operator,
     /// `ffmpeg` found on the worker's `PATH`.
     Path,
-    /// A jellyfin-ffmpeg install the worker found in its usual location.
+    /// A jellyfin-ffmpeg install found by an older worker. Kept so check-ins
+    /// from those workers still read; current workers never search for it
+    /// or report it.
     Jellyfin,
     #[serde(other)]
     Unknown,

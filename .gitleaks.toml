@@ -19,9 +19,3 @@ regexes = [
   '''s3cret-route-0123456789''',
   '''^0123456789abcdef0123456789abcdef$''',
 ]
-
-[[allowlists]]
-description = "the public fingerprint of the Jellyfin repository signing key"
-condition = "AND"
-paths = ['''^container/Dockerfile$''']
-regexes = ['''^4918AABC486CA052358D778D49023CD01DE21A7B$''']
