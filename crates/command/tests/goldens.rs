@@ -1071,10 +1071,10 @@ fn svt_av1_tuning_is_written_as_its_parameters() {
         v.rate = Some(RateControl::Crf { value: 28 });
         v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
         v.hdr = Some(Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) });
-        svt(SvtAv1Tuning { sharpness: Some(2), ..Default::default() })(v);
+        svt(SvtAv1Tuning { noise_norm: Some(2), ..Default::default() })(v);
     });
     spec.threads = Some(6);
-    assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec!["lp=4:tune=4:sharpness=2:content-light=1000,400".into()]));
+    assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec!["lp=4:tune=4:noise-norm-strength=2:content-light=1000,400".into()]));
     // Settings that need a tune, a depth or a transfer.
     let cases: Vec<(PassSpec, &str)> = vec![
         (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning::default()), "tune=6"),
@@ -1240,11 +1240,12 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
         (svt_with(None, BitDepth::Eight, Some(Transfer::Bt709), SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), p),
         (svt_with(None, BitDepth::Source, Some(Transfer::Smpte2084), vb(None, None, Some(VarianceCurve::Default))), p),
         (svt_with(None, BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() }), p),
-        (svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(2), ..Default::default() }), p),
-        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(2), ..Default::default() }), p),
-        (svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, vb(Some(2), None, None)), p),
-        (svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, vb(None, None, Some(VarianceCurve::Default))), p),
-        (svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, sharpness: Some(1), ..Default::default() }), p),
+        // The MS-SSIM tune sets sharpness, variance boost strength and
+        // curve, and the quantisation matrices.
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(2), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, vb(Some(2), None, None)), p),
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, vb(None, None, Some(VarianceCurve::Default))), p),
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, SvtAv1Tuning { quant_matrices: Some(qm(6, 10, None)), ..Default::default() }), p),
         (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { ac_bias_tenths: Some(20), ..Default::default() }), p),
         (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { tx_bias: Some(TxBias::Off), ..Default::default() }), p),
         (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { complex_hvs: Some(false), ..Default::default() }), p),
@@ -1319,8 +1320,43 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
             None,
             SvtAv1Tuning { ten_bit_decisions: true, qp_scale_compress_hundredths: Some(200), ..Default::default() },
         ),
-        svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, vb(None, Some(4), None)),
         svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(3), ..Default::default() }),
+        // Only the MS-SSIM tune (and IQ, not offered) overrides these: the
+        // visual quality, film grain and alternative SSIM paths keep them.
+        svt_with(
+            Some(SvtAv1Tune::VisualQuality),
+            BitDepth::Source,
+            None,
+            SvtAv1Tuning {
+                sharpness: Some(2),
+                variance_boost: Some(VarianceBoost { strength: Some(1), octile: Some(4), curve: Some(VarianceCurve::Default) }),
+                quant_matrices: Some(qm(4, 12, None)),
+                ..Default::default()
+            },
+        ),
+        svt_with(
+            Some(SvtAv1Tune::FilmGrain),
+            BitDepth::Source,
+            None,
+            SvtAv1Tuning {
+                sharpness: Some(2),
+                variance_boost: Some(VarianceBoost { strength: Some(2), octile: None, curve: Some(VarianceCurve::LowMediumContrast) }),
+                quant_matrices: Some(qm(6, 10, None)),
+                ..Default::default()
+            },
+        ),
+        svt_with(
+            Some(SvtAv1Tune::Ssim),
+            BitDepth::Source,
+            None,
+            SvtAv1Tuning {
+                alt_ssim: true,
+                sharpness: Some(1),
+                variance_boost: Some(VarianceBoost { strength: Some(3), octile: None, curve: None }),
+                ..Default::default()
+            },
+        ),
+        svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, vb(None, Some(6), None)),
     ];
     for (i, spec) in edges.iter().enumerate() {
         assert!(linux(spec).is_ok(), "edge {i}: {spec:?}");
@@ -1332,14 +1368,15 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
 /// value decodes to `Unknown` and is refused.
 #[test]
 fn tuning_names_its_fields_and_round_trips_through_json() {
-    let t = SvtAv1Tuning { sharpness: Some(-1), ac_bias_tenths: Some(10), ..Default::default() };
+    let t = SvtAv1Tuning { ac_bias_tenths: Some(10), noise_norm: Some(2), ..Default::default() };
     let spec = tuned(VideoEncoder::SvtAv1, |v| {
         v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
         svt(t)(v);
     });
-    assert_eq!(spec.fields_used(), vec![fields::MS_SSIM_TUNE, fields::SHARPNESS, fields::AC_BIAS]);
+    assert_eq!(spec.fields_used(), vec![fields::MS_SSIM_TUNE, fields::AC_BIAS, fields::NOISE_NORM]);
+    assert!(linux(&spec).is_ok());
     let json = serde_json::to_string(&spec).unwrap();
-    assert!(json.contains(r#""tuning":{"kind":"svt_av1","sharpness":-1,"ac_bias_tenths":10}"#), "{json}");
+    assert!(json.contains(r#""tuning":{"kind":"svt_av1","ac_bias_tenths":10,"noise_norm":2}"#), "{json}");
     assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
 
     // Every SVT-AV1-HDR setting names its own field; a new value of an

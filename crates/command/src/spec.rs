@@ -435,14 +435,15 @@ pub enum Tune {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SvtAv1Tune {
-    /// Subjective quality. Sets the sharpness, variance boost strength and
-    /// curve itself.
+    /// Subjective quality.
     VisualQuality,
     /// The encoder's tune when the pass names none.
     Psnr,
     /// Constant rate factor only.
     Ssim,
-    /// Tuned for MS-SSIM and SSIMULACRA2; constant rate factor only.
+    /// Tuned for MS-SSIM and SSIMULACRA2; constant rate factor only. Sets
+    /// sharpness, variance boost strength and curve, and the quantisation
+    /// matrices itself.
     MsSsim,
     /// Film grain retention: visual quality, with temporal filtering, CDEF
     /// and loop restoration off, the complex visual model, transform bias
@@ -453,10 +454,11 @@ pub enum SvtAv1Tune {
 }
 
 impl SvtAv1Tune {
-    /// The tunes that set sharpness, variance boost strength and curve
-    /// themselves, over any value the pass gives.
+    /// The tunes that set sharpness, variance boost strength and curve,
+    /// and the quantisation matrices, themselves, over any value the pass
+    /// gives.
     fn sets_sharpness(self) -> bool {
-        matches!(self, Self::VisualQuality | Self::FilmGrain)
+        self == Self::MsSsim
     }
 }
 
@@ -513,7 +515,8 @@ pub struct SvtAv1Tuning {
     /// Variance boost: more quality for flat, low-contrast blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variance_boost: Option<VarianceBoost>,
-    /// Quantisation matrices on, between these levels.
+    /// Quantisation matrices on, between these levels. Not with a tune
+    /// that sets them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant_matrices: Option<QuantMatrices>,
     /// `ac-bias` in tenths, to [`MAX_SVT_AC_BIAS_TENTHS`]: how far the
@@ -584,8 +587,7 @@ pub struct SvtAv1Tuning {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_tx_32: bool,
     /// `alt-ssim-tuning`: the SSIM tune with the visual quality tune's
-    /// psychovisual settings. Only with the SSIM tune; then sharpness and
-    /// variance boost strength and curve are the tune's.
+    /// psychovisual settings. Only with the SSIM tune.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alt_ssim: bool,
     /// Grain synthesised from a generated noise table (`noise`), in place
@@ -1147,7 +1149,7 @@ impl SvtAv1Tuning {
         if self.alt_ssim && tune != SvtAv1Tune::Ssim {
             return params("alternative SSIM tuning acts only with the SSIM tune");
         }
-        let sets_sharpness = tune.sets_sharpness() || self.alt_ssim;
+        let sets_sharpness = tune.sets_sharpness();
         if self.film_grain_denoise.is_some() && v.film_grain.is_none() {
             return params("film grain denoise needs film grain");
         }
@@ -1178,6 +1180,9 @@ impl SvtAv1Tuning {
             }
         }
         if let Some(q) = self.quant_matrices {
+            if sets_sharpness {
+                return params("the SVT-AV1 tune sets the quantisation matrices itself");
+            }
             let luma = QmLevels { min: q.min, max: q.max };
             if !luma.valid() || q.chroma.is_some_and(|c| !c.valid()) {
                 return params("quantisation matrix levels are 0 to 15, the lowest first");
