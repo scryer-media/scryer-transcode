@@ -2021,6 +2021,7 @@ mod tests {
         let outside = d.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep"), b"x").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, jobs.join("0123456789ab")).unwrap();
 
         let keep: HashSet<String> = [kept.clone()].into();
@@ -2029,13 +2030,17 @@ mod tests {
         assert!(jobs.join(&kept).join("run-1").join("v0000.mkv").exists());
         assert!(jobs.join("not-a-key").exists());
         assert!(jobs.join("abcdefabcdef").exists());
-        assert!(std::fs::symlink_metadata(jobs.join("0123456789ab")).is_ok());
         assert!(outside.join("keep").exists());
-        // A `jobs` that is a link is not entered at all.
-        let jobs2 = d.join("jobs2");
-        std::os::unix::fs::symlink(&jobs, &jobs2).unwrap();
-        assert_eq!(remove_unlisted_job_dirs(&jobs2, &HashSet::new()), 0);
-        assert!(jobs.join(&kept).exists());
+        // A link named like a job is left alone, and a `jobs` that is a
+        // link is not entered at all.
+        #[cfg(unix)]
+        {
+            assert!(std::fs::symlink_metadata(jobs.join("0123456789ab")).is_ok());
+            let jobs2 = d.join("jobs2");
+            std::os::unix::fs::symlink(&jobs, &jobs2).unwrap();
+            assert_eq!(remove_unlisted_job_dirs(&jobs2, &HashSet::new()), 0);
+            assert!(jobs.join(&kept).exists());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
