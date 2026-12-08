@@ -67,9 +67,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: ffmpeg for the end-to-end tests
+      # Linux tests make their sources with the distribution's ffmpeg and run
+      # the passes on Scryer's ffmpeg, at the released version
+      # container/ffmpeg-version names: its signature and checksums are
+      # verified before it is used.
+      - name: ffmpeg that makes the test sources, and the libraries Scryer's ffmpeg loads
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg zstd jq libva2 libva-drm2 libdrm2 libvpl2 libvulkan1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: runner.os == 'Linux'
+        with:
+          cosign-release: v3.1.3
+      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+        if: runner.os == 'Linux'
+        with:
+          tool: b3sum
+      - name: Scryer's ffmpeg for the end-to-end tests
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sh container/ffmpeg.sh --out "$RUNNER_TEMP/scryer-ffmpeg"
+          "$RUNNER_TEMP/scryer-ffmpeg/ffmpeg" -hide_banner -version
+          echo "SCRYER_TX_FFMPEG=$RUNNER_TEMP/scryer-ffmpeg/ffmpeg" >> "$GITHUB_ENV"
+          echo "SCRYER_TX_FIXTURE_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:
