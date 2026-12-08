@@ -257,39 +257,127 @@ fn svt_tune(t: SvtAv1Tune) -> u8 {
         SvtAv1Tune::Psnr => 1,
         SvtAv1Tune::Ssim => 2,
         SvtAv1Tune::MsSsim => 4,
+        SvtAv1Tune::FilmGrain => 6,
     }
 }
 
 fn svt_tuning(params: &mut Vec<String>, t: &SvtAv1Tuning) {
+    let mut set = |name: &str, value: String| params.push(format!("{name}={value}"));
     if let Some(d) = t.film_grain_denoise {
-        params.push(format!("film-grain-denoise={}", u8::from(d)));
+        set("film-grain-denoise", u8::from(d).to_string());
     }
     if let Some(s) = t.sharpness {
-        params.push(format!("sharpness={s}"));
+        set("sharpness", s.to_string());
     }
     if let Some(b) = t.variance_boost {
-        params.push("enable-variance-boost=1".into());
+        set("enable-variance-boost", "1".into());
         if let Some(s) = b.strength {
-            params.push(format!("variance-boost-strength={s}"));
+            set("variance-boost-strength", s.to_string());
         }
         if let Some(o) = b.octile {
-            params.push(format!("variance-octile={o}"));
+            set("variance-octile", o.to_string());
         }
         if let Some(c) = b.curve {
             let n = match c {
                 VarianceCurve::Default | VarianceCurve::Unknown => 0,
                 VarianceCurve::LowMediumContrast => 1,
+                VarianceCurve::Pq => 3,
             };
-            params.push(format!("variance-boost-curve={n}"));
+            set("variance-boost-curve", n.to_string());
         }
     }
     if let Some(q) = t.quant_matrices {
-        params.push("enable-qm=1".into());
-        params.push(format!("qm-min={}", q.min));
-        params.push(format!("qm-max={}", q.max));
+        set("enable-qm", "1".into());
+        set("qm-min", q.min.to_string());
+        set("qm-max", q.max.to_string());
+        if let Some(c) = q.chroma {
+            set("chroma-qm-min", c.min.to_string());
+            set("chroma-qm-max", c.max.to_string());
+        }
     }
     if let Some(a) = t.ac_bias_tenths {
-        params.push(format!("ac-bias={}", decimal(a.into(), 10, 1)));
+        set("ac-bias", decimal(a.into(), 10, 1));
+    }
+    if let Some(q) = t.qp_scale_compress_hundredths {
+        set("qp-scale-compress-strength", decimal(q.into(), 100, 2));
+    }
+    if let Some(n) = t.noise_norm {
+        set("noise-norm-strength", n.to_string());
+    }
+    if let Some(s) = t.sharp_tx {
+        set("sharp-tx", u8::from(s).to_string());
+    }
+    if let Some(b) = t.tx_bias {
+        let n = match b {
+            TxBias::Off | TxBias::Unknown => 0,
+            TxBias::Full => 1,
+            TxBias::SizeOnly => 2,
+            TxBias::InterpolationOnly => 3,
+        };
+        set("tx-bias", n.to_string());
+    }
+    if let Some(c) = t.complex_hvs {
+        set("complex-hvs", u8::from(c).to_string());
+    }
+    if t.ten_bit_decisions {
+        set("hbd-mds", "1".into());
+    }
+    if let Some(f) = t.temporal_filter {
+        let n = match f {
+            TemporalFilter::Off => 0,
+            TemporalFilter::On | TemporalFilter::Unknown => 1,
+            TemporalFilter::Adaptive => 2,
+        };
+        set("enable-tf", n.to_string());
+    }
+    if let Some(s) = t.tf_strength {
+        set("tf-strength", s.to_string());
+    }
+    if let Some(s) = t.kf_tf_strength {
+        set("kf-tf-strength", s.to_string());
+    }
+    if let Some(q) = t.qm_psnr {
+        set("enable-qmpsnr", u8::from(q).to_string());
+    }
+    if let Some(f) = t.noise_adaptive_filtering {
+        let n = match f {
+            NoiseAdaptiveFiltering::Off => 0,
+            NoiseAdaptiveFiltering::CdefAndRestoration => 1,
+            NoiseAdaptiveFiltering::Unknown => 2,
+            NoiseAdaptiveFiltering::CdefOnly => 3,
+            NoiseAdaptiveFiltering::RestorationOnly => 4,
+        };
+        set("noise-adaptive-filtering", n.to_string());
+    }
+    if t.cdef_off {
+        set("enable-cdef", "0".into());
+    }
+    if let Some(s) = t.cdef_scaling {
+        set("cdef-scaling", s.to_string());
+    }
+    if t.restoration_off {
+        set("enable-restoration", "0".into());
+    }
+    if let Some(l) = t.luminance_qp_bias {
+        set("luminance-qp-bias", l.to_string());
+    }
+    if t.max_tx_32 {
+        set("max-tx-size", "32".into());
+    }
+    if t.alt_ssim {
+        set("alt-ssim-tuning", "1".into());
+    }
+    if let Some(n) = t.noise {
+        set("noise", n.strength.to_string());
+        if let Some(c) = n.chroma {
+            set("noise-chroma", c.to_string());
+        }
+        if n.chroma_from_luma {
+            set("noise-chroma-from-luma", "1".into());
+        }
+        if let Some(s) = n.size {
+            set("noise-size", s.to_string());
+        }
     }
 }
 

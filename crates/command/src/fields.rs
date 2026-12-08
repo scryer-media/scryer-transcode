@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VideoEncoder};
+use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -66,6 +66,49 @@ pub const DEBLOCK: &str = "deblock";
 /// `X265Tuning.bframes`.
 pub const BFRAMES: &str = "bframes";
 
+/// SVT-AV1's `film_grain` tune.
+pub const FILM_GRAIN_TUNE: &str = "film_grain_tune";
+/// The `pq` variance boost curve.
+pub const PQ_VARIANCE_CURVE: &str = "pq_variance_curve";
+/// `QuantMatrices.chroma`.
+pub const CHROMA_QUANT_MATRICES: &str = "chroma_quant_matrices";
+/// `SvtAv1Tuning.qp_scale_compress_hundredths`.
+pub const QP_SCALE_COMPRESS: &str = "qp_scale_compress";
+/// `SvtAv1Tuning.noise_norm`.
+pub const NOISE_NORM: &str = "noise_norm";
+/// `SvtAv1Tuning.sharp_tx`.
+pub const SHARP_TX: &str = "sharp_tx";
+/// `SvtAv1Tuning.tx_bias`.
+pub const TX_BIAS: &str = "tx_bias";
+/// `SvtAv1Tuning.complex_hvs`.
+pub const COMPLEX_HVS: &str = "complex_hvs";
+/// `SvtAv1Tuning.ten_bit_decisions`.
+pub const TEN_BIT_DECISIONS: &str = "ten_bit_decisions";
+/// `SvtAv1Tuning.temporal_filter`.
+pub const TEMPORAL_FILTER: &str = "temporal_filter";
+/// `SvtAv1Tuning.tf_strength`.
+pub const TF_STRENGTH: &str = "tf_strength";
+/// `SvtAv1Tuning.kf_tf_strength`.
+pub const KF_TF_STRENGTH: &str = "kf_tf_strength";
+/// `SvtAv1Tuning.qm_psnr`.
+pub const QM_PSNR: &str = "qm_psnr";
+/// `SvtAv1Tuning.noise_adaptive_filtering`.
+pub const NOISE_ADAPTIVE_FILTERING: &str = "noise_adaptive_filtering";
+/// `SvtAv1Tuning.cdef_scaling`.
+pub const CDEF_SCALING: &str = "cdef_scaling";
+/// `SvtAv1Tuning.cdef_off`.
+pub const CDEF_OFF: &str = "cdef_off";
+/// `SvtAv1Tuning.restoration_off`.
+pub const RESTORATION_OFF: &str = "restoration_off";
+/// `SvtAv1Tuning.luminance_qp_bias`.
+pub const LUMINANCE_QP_BIAS: &str = "luminance_qp_bias";
+/// `SvtAv1Tuning.max_tx_32`.
+pub const MAX_TX_32: &str = "max_tx_thirty_two";
+/// `SvtAv1Tuning.alt_ssim`.
+pub const ALT_SSIM: &str = "alt_ssim";
+/// `SvtAv1Tuning.noise`.
+pub const NOISE_SYNTHESIS: &str = "noise_synthesis";
+
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
     BIT_DEPTH,
@@ -93,6 +136,27 @@ pub const ALL: &[&str] = &[
     AQ_STRENGTH,
     DEBLOCK,
     BFRAMES,
+    FILM_GRAIN_TUNE,
+    PQ_VARIANCE_CURVE,
+    CHROMA_QUANT_MATRICES,
+    QP_SCALE_COMPRESS,
+    NOISE_NORM,
+    SHARP_TX,
+    TX_BIAS,
+    COMPLEX_HVS,
+    TEN_BIT_DECISIONS,
+    TEMPORAL_FILTER,
+    TF_STRENGTH,
+    KF_TF_STRENGTH,
+    QM_PSNR,
+    NOISE_ADAPTIVE_FILTERING,
+    CDEF_SCALING,
+    CDEF_OFF,
+    RESTORATION_OFF,
+    LUMINANCE_QP_BIAS,
+    MAX_TX_32,
+    ALT_SSIM,
+    NOISE_SYNTHESIS,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -144,6 +208,9 @@ impl PassSpec {
             if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
                 add(MS_SSIM_TUNE);
             }
+            if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain }) {
+                add(FILM_GRAIN_TUNE);
+            }
             match &v.tuning {
                 Some(Tuning::SvtAv1(t)) => {
                     let set = [
@@ -152,6 +219,26 @@ impl PassSpec {
                         (t.variance_boost.is_some(), VARIANCE_BOOST),
                         (t.quant_matrices.is_some(), QUANT_MATRICES),
                         (t.ac_bias_tenths.is_some(), AC_BIAS),
+                        (t.variance_boost.is_some_and(|b| b.curve == Some(VarianceCurve::Pq)), PQ_VARIANCE_CURVE),
+                        (t.quant_matrices.is_some_and(|q| q.chroma.is_some()), CHROMA_QUANT_MATRICES),
+                        (t.qp_scale_compress_hundredths.is_some(), QP_SCALE_COMPRESS),
+                        (t.noise_norm.is_some(), NOISE_NORM),
+                        (t.sharp_tx.is_some(), SHARP_TX),
+                        (t.tx_bias.is_some(), TX_BIAS),
+                        (t.complex_hvs.is_some(), COMPLEX_HVS),
+                        (t.ten_bit_decisions, TEN_BIT_DECISIONS),
+                        (t.temporal_filter.is_some(), TEMPORAL_FILTER),
+                        (t.tf_strength.is_some(), TF_STRENGTH),
+                        (t.kf_tf_strength.is_some(), KF_TF_STRENGTH),
+                        (t.qm_psnr.is_some(), QM_PSNR),
+                        (t.noise_adaptive_filtering.is_some(), NOISE_ADAPTIVE_FILTERING),
+                        (t.cdef_scaling.is_some(), CDEF_SCALING),
+                        (t.cdef_off, CDEF_OFF),
+                        (t.restoration_off, RESTORATION_OFF),
+                        (t.luminance_qp_bias.is_some(), LUMINANCE_QP_BIAS),
+                        (t.max_tx_32, MAX_TX_32),
+                        (t.alt_ssim, ALT_SSIM),
+                        (t.noise.is_some(), NOISE_SYNTHESIS),
                     ];
                     set.into_iter().filter(|(on, _)| *on).for_each(|(_, f)| add(f));
                 }

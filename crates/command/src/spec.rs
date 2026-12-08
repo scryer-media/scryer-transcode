@@ -435,14 +435,29 @@ pub enum Tune {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SvtAv1Tune {
+    /// Subjective quality. Sets the sharpness, variance boost strength and
+    /// curve itself.
     VisualQuality,
+    /// The encoder's tune when the pass names none.
     Psnr,
     /// Constant rate factor only.
     Ssim,
     /// Tuned for MS-SSIM and SSIMULACRA2; constant rate factor only.
     MsSsim,
+    /// Film grain retention: visual quality, with temporal filtering, CDEF
+    /// and loop restoration off, the complex visual model, transform bias
+    /// and AC bias 4.0, all set by the tune.
+    FilmGrain,
     #[serde(other)]
     Unknown,
+}
+
+impl SvtAv1Tune {
+    /// The tunes that set sharpness, variance boost strength and curve
+    /// themselves, over any value the pass gives.
+    fn sets_sharpness(self) -> bool {
+        matches!(self, Self::VisualQuality | Self::FilmGrain)
+    }
 }
 
 /// Encoder settings that fit a kind of content, beside the rate, preset
@@ -463,7 +478,28 @@ pub const MAX_SVT_SHARPNESS: i8 = 7;
 pub const MAX_SVT_AC_BIAS_TENTHS: u8 = 80;
 /// Highest SVT-AV1 quantisation matrix level (the flattest).
 pub const MAX_SVT_QM_LEVEL: u8 = 15;
+/// Highest SVT-AV1 `qp-scale-compress-strength`, in hundredths (8.0).
+pub const MAX_SVT_QP_SCALE_COMPRESS_HUNDREDTHS: u16 = 800;
+/// Highest SVT-AV1 `noise-norm-strength`.
+pub const MAX_SVT_NOISE_NORM: u8 = 4;
+/// Highest SVT-AV1 `tf-strength` and `kf-tf-strength`.
+pub const MAX_SVT_TF_STRENGTH: u8 = 4;
+/// SVT-AV1 `cdef-scaling` bounds; 15 is 1x.
+pub const MIN_SVT_CDEF_SCALING: u8 = 1;
+pub const MAX_SVT_CDEF_SCALING: u8 = 30;
+/// Highest SVT-AV1 `luminance-qp-bias`.
+pub const MAX_SVT_LUMINANCE_QP_BIAS: u8 = 100;
+/// Highest SVT-AV1 synthetic noise strength, luma and chroma.
+pub const MAX_SVT_NOISE: u8 = 200;
+/// Highest SVT-AV1 synthetic noise grain size.
+pub const MAX_SVT_NOISE_SIZE: u8 = 13;
 
+/// SVT-AV1 (SVT-AV1-HDR) settings. Its own defaults hold for any left
+/// out: sharpness 1, variance boost on (strength 2, octile 5, curve 0, or
+/// the PQ curve for a PQ transfer), quantisation matrices on (6 to 10,
+/// chroma 8 to 15), AC bias 1.0, sharp transforms on, noise normalisation
+/// 1, QP scale compression 1.0, temporal filtering on at strength 1 (key
+/// frames 1), CDEF scaling 15.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SvtAv1Tuning {
     /// `film-grain-denoise`: with film grain set, encode the denoised
@@ -471,19 +507,145 @@ pub struct SvtAv1Tuning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub film_grain_denoise: Option<bool>,
     /// `sharpness`: below 0 smoother, above 0 sharper, to
-    /// [`MAX_SVT_SHARPNESS`] either way.
+    /// [`MAX_SVT_SHARPNESS`] either way. Not with a tune that sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharpness: Option<i8>,
-    /// Variance boost on: more quality for flat, low-contrast blocks.
+    /// Variance boost: more quality for flat, low-contrast blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variance_boost: Option<VarianceBoost>,
     /// Quantisation matrices on, between these levels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant_matrices: Option<QuantMatrices>,
     /// `ac-bias` in tenths, to [`MAX_SVT_AC_BIAS_TENTHS`]: how far the
-    /// rate-distortion choice favours keeping high-frequency detail.
+    /// rate-distortion choice favours keeping high-frequency detail. Not
+    /// with the film grain tune, which sets 4.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ac_bias_tenths: Option<u8>,
+    /// `qp-scale-compress-strength` in hundredths, to
+    /// [`MAX_SVT_QP_SCALE_COMPRESS_HUNDREDTHS`]: a narrower spread of
+    /// quality across a mini-GOP's layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qp_scale_compress_hundredths: Option<u16>,
+    /// `noise-norm-strength`, 0 to [`MAX_SVT_NOISE_NORM`]: boosts AC
+    /// coefficients to keep fine texture beside flat areas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_norm: Option<u8>,
+    /// `sharp-tx`: the sharp transform optimisations that work with AC
+    /// bias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp_tx: Option<bool>,
+    /// `tx-bias`: bias transform choice toward sharpness. Not with the
+    /// film grain tune, which sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bias: Option<TxBias>,
+    /// `complex-hvs`: the most complex visual model. Not with the film
+    /// grain tune, which turns it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complex_hvs: Option<bool>,
+    /// `hbd-mds=1`: every mode decision at 10 bits. Needs a 10-bit
+    /// encode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ten_bit_decisions: bool,
+    /// `enable-tf`. Not with the film grain tune, which turns it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_filter: Option<TemporalFilter>,
+    /// `tf-strength`, 0 to [`MAX_SVT_TF_STRENGTH`], each step twice as
+    /// strong. Needs temporal filtering on, not adaptive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tf_strength: Option<u8>,
+    /// `kf-tf-strength`, as `tf_strength` for key frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kf_tf_strength: Option<u8>,
+    /// `enable-qmpsnr`: weight the rate-distortion error by the
+    /// quantisation matrices. Left out: on for the IQ tune only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qm_psnr: Option<bool>,
+    /// `noise-adaptive-filtering`: which loop filters noise detection may
+    /// turn off. Left out: the tune's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_adaptive_filtering: Option<NoiseAdaptiveFiltering>,
+    /// `cdef-scaling`, [`MIN_SVT_CDEF_SCALING`] to
+    /// [`MAX_SVT_CDEF_SCALING`]; 15 is the encoder's strength, lower is
+    /// sharper. Needs CDEF on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdef_scaling: Option<u8>,
+    /// `enable-cdef=0`. Not with the film grain tune, which does this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cdef_off: bool,
+    /// `enable-restoration=0`. Not with the film grain tune, which does
+    /// this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restoration_off: bool,
+    /// `luminance-qp-bias`, 0 to [`MAX_SVT_LUMINANCE_QP_BIAS`]: more
+    /// quality for dark frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luminance_qp_bias: Option<u8>,
+    /// `max-tx-size=32`: no 64-point transforms, which blur fine texture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_tx_32: bool,
+    /// `alt-ssim-tuning`: the SSIM tune with the visual quality tune's
+    /// psychovisual settings. Only with the SSIM tune; then sharpness and
+    /// variance boost strength and curve are the tune's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt_ssim: bool,
+    /// Grain synthesised from a generated noise table (`noise`), in place
+    /// of the film grain level's analysis. Not with film grain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<NoiseSynthesis>,
+}
+
+/// `tx-bias`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxBias {
+    Off,
+    Full,
+    SizeOnly,
+    InterpolationOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `enable-tf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalFilter {
+    Off,
+    On,
+    /// Strength from each block's error, in place of `tf_strength` and
+    /// `kf_tf_strength`.
+    Adaptive,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `noise-adaptive-filtering`, other than the tune's own (2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseAdaptiveFiltering {
+    Off,
+    CdefAndRestoration,
+    CdefOnly,
+    RestorationOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `noise`, `noise-chroma`, `noise-chroma-from-luma` and `noise-size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseSynthesis {
+    /// 1 to [`MAX_SVT_NOISE`]; 50 is about film grain level 50.
+    pub strength: u8,
+    /// 0 to [`MAX_SVT_NOISE`]. Left out: about 60% of `strength`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<u8>,
+    /// Chroma noise follows the luma plane, so grey pictures get it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chroma_from_luma: bool,
+    /// Grain size, 0 to [`MAX_SVT_NOISE_SIZE`]. Left out: from the
+    /// resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -495,6 +657,8 @@ pub struct VarianceBoost {
     /// be flat for it to be boosted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub octile: Option<u8>,
+    /// Not with a tune that sets it, nor other than `pq` for a PQ
+    /// transfer, where the encoder picks the PQ curve itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<VarianceCurve>,
 }
@@ -504,7 +668,10 @@ pub struct VarianceBoost {
 #[serde(rename_all = "snake_case")]
 pub enum VarianceCurve {
     Default,
+    /// SVT-AV1's alternative curve.
     LowMediumContrast,
+    /// The curve for a PQ (HDR) transfer.
+    Pq,
     #[serde(other)]
     Unknown,
 }
@@ -515,6 +682,22 @@ pub enum VarianceCurve {
 pub struct QuantMatrices {
     pub min: u8,
     pub max: u8,
+    /// `chroma-qm-min` and `chroma-qm-max`, the same way. Left out: 8 to
+    /// 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<QmLevels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmLevels {
+    pub min: u8,
+    pub max: u8,
+}
+
+impl QmLevels {
+    fn valid(self) -> bool {
+        self.max <= MAX_SVT_QM_LEVEL && self.min <= self.max
+    }
 }
 
 /// Highest x265 `psy-rd`, in hundredths (5.0).
@@ -953,12 +1136,28 @@ impl RateCap {
 }
 
 impl SvtAv1Tuning {
-    fn validate(self, film_grain: Option<u8>) -> Result<(), Refusal> {
-        if self.film_grain_denoise.is_some() && film_grain.is_none() {
+    /// Refuses values out of SVT-AV1-HDR's bounds, and values a tune or
+    /// another setting would override without a word.
+    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+        let tune = match v.tune {
+            Some(Tune::SvtAv1 { metric }) => metric,
+            _ => SvtAv1Tune::Psnr,
+        };
+        let grain_tune = tune == SvtAv1Tune::FilmGrain;
+        if self.alt_ssim && tune != SvtAv1Tune::Ssim {
+            return params("alternative SSIM tuning acts only with the SSIM tune");
+        }
+        let sets_sharpness = tune.sets_sharpness() || self.alt_ssim;
+        if self.film_grain_denoise.is_some() && v.film_grain.is_none() {
             return params("film grain denoise needs film grain");
         }
-        if self.sharpness.is_some_and(|s| !(-MAX_SVT_SHARPNESS..=MAX_SVT_SHARPNESS).contains(&s)) {
-            return params("SVT-AV1 sharpness is -7 to 7");
+        if let Some(s) = self.sharpness {
+            if !(-MAX_SVT_SHARPNESS..=MAX_SVT_SHARPNESS).contains(&s) {
+                return params("SVT-AV1 sharpness is -7 to 7");
+            }
+            if sets_sharpness {
+                return params("the SVT-AV1 tune sets sharpness itself");
+            }
         }
         if let Some(b) = self.variance_boost {
             if b.strength.is_some_and(|s| !(1..=4).contains(&s)) {
@@ -970,14 +1169,98 @@ impl SvtAv1Tuning {
             if b.curve == Some(VarianceCurve::Unknown) {
                 return params("a variance boost curve this worker does not know");
             }
+            if sets_sharpness && (b.strength.is_some() || b.curve.is_some()) {
+                return params("the SVT-AV1 tune sets variance boost strength and curve itself");
+            }
+            let pq = v.colour.and_then(|c| c.transfer) == Some(Transfer::Smpte2084);
+            if pq && b.curve.is_some_and(|c| c != VarianceCurve::Pq) {
+                return params("SVT-AV1 uses the PQ variance boost curve for a PQ transfer");
+            }
         }
-        if let Some(q) = self.quant_matrices
-            && (q.max > MAX_SVT_QM_LEVEL || q.min > q.max)
-        {
-            return params("quantisation matrix levels are 0 to 15, the lowest first");
+        if let Some(q) = self.quant_matrices {
+            let luma = QmLevels { min: q.min, max: q.max };
+            if !luma.valid() || q.chroma.is_some_and(|c| !c.valid()) {
+                return params("quantisation matrix levels are 0 to 15, the lowest first");
+            }
+            let flat = QmLevels { min: MAX_SVT_QM_LEVEL, max: MAX_SVT_QM_LEVEL };
+            if luma == flat && q.chroma == Some(flat) {
+                return params("quantisation matrices all at level 15 turn them off");
+            }
         }
-        if self.ac_bias_tenths.is_some_and(|a| a > MAX_SVT_AC_BIAS_TENTHS) {
-            return params("SVT-AV1 AC bias is 0.0 to 8.0");
+        if let Some(a) = self.ac_bias_tenths {
+            if a > MAX_SVT_AC_BIAS_TENTHS {
+                return params("SVT-AV1 AC bias is 0.0 to 8.0");
+            }
+            if grain_tune {
+                return params("the film grain tune sets AC bias itself");
+            }
+        }
+        if self.qp_scale_compress_hundredths.is_some_and(|q| q > MAX_SVT_QP_SCALE_COMPRESS_HUNDREDTHS) {
+            return params("SVT-AV1 QP scale compression is 0.00 to 8.00");
+        }
+        if self.noise_norm.is_some_and(|n| n > MAX_SVT_NOISE_NORM) {
+            return params("SVT-AV1 noise normalisation is 0 to 4");
+        }
+        if let Some(t) = self.tx_bias {
+            if t == TxBias::Unknown {
+                return params("a transform bias this worker does not know");
+            }
+            if grain_tune {
+                return params("the film grain tune sets transform bias itself");
+            }
+        }
+        if self.complex_hvs.is_some() && grain_tune {
+            return params("the film grain tune sets the visual model itself");
+        }
+        if self.ten_bit_decisions && v.bit_depth != BitDepth::Ten {
+            // SVT-AV1 refuses 10-bit mode decision for an 8-bit encode.
+            return params("10-bit mode decision needs a 10-bit encode");
+        }
+        let filter = self.temporal_filter.unwrap_or(TemporalFilter::On);
+        if filter == TemporalFilter::Unknown {
+            return params("a temporal filter mode this worker does not know");
+        }
+        if grain_tune && self.temporal_filter.is_some() {
+            return params("the film grain tune turns temporal filtering off itself");
+        }
+        let strengths = [self.tf_strength, self.kf_tf_strength];
+        if strengths.iter().flatten().any(|&s| s > MAX_SVT_TF_STRENGTH) {
+            return params("SVT-AV1 temporal filter strength is 0 to 4");
+        }
+        if strengths.iter().any(Option::is_some) && (grain_tune || filter != TemporalFilter::On) {
+            return params("temporal filter strength needs temporal filtering on, not adaptive");
+        }
+        if self.noise_adaptive_filtering == Some(NoiseAdaptiveFiltering::Unknown) {
+            return params("a noise-adaptive filtering mode this worker does not know");
+        }
+        if let Some(s) = self.cdef_scaling {
+            if !(MIN_SVT_CDEF_SCALING..=MAX_SVT_CDEF_SCALING).contains(&s) {
+                return params("SVT-AV1 CDEF scaling is 1 to 30");
+            }
+            if self.cdef_off || grain_tune {
+                return params("CDEF scaling needs CDEF on");
+            }
+        }
+        if (self.cdef_off || self.restoration_off) && grain_tune {
+            return params("the film grain tune turns CDEF and loop restoration off itself");
+        }
+        if self.luminance_qp_bias.is_some_and(|l| l > MAX_SVT_LUMINANCE_QP_BIAS) {
+            return params("SVT-AV1 luminance QP bias is 0 to 100");
+        }
+        if let Some(n) = self.noise {
+            if n.strength == 0 || n.strength > MAX_SVT_NOISE || n.chroma.is_some_and(|c| c > MAX_SVT_NOISE) {
+                return params("SVT-AV1 noise strength is 1 to 200, chroma 0 to 200");
+            }
+            if n.size.is_some_and(|s| s > MAX_SVT_NOISE_SIZE) {
+                return params("SVT-AV1 noise size is 0 to 13");
+            }
+            if n.chroma_from_luma && n.chroma == Some(0) {
+                return params("chroma noise from luma with no chroma noise");
+            }
+            if v.film_grain.is_some() {
+                // The encoder drops the film grain level for the noise.
+                return params("synthetic noise replaces film grain; set one");
+            }
         }
         Ok(())
     }
@@ -1116,7 +1399,7 @@ impl VideoEncode {
         }
         match self.tuning {
             None => {}
-            Some(Tuning::SvtAv1(t)) if e == VideoEncoder::SvtAv1 => t.validate(self.film_grain)?,
+            Some(Tuning::SvtAv1(t)) if e == VideoEncoder::SvtAv1 => t.validate(self)?,
             Some(Tuning::X265(t)) if e == VideoEncoder::X265 => t.validate(self.preset, self.tune)?,
             Some(_) => return params("a tuning the encoder does not take"),
         }

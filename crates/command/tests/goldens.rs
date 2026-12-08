@@ -955,6 +955,14 @@ fn svt(t: SvtAv1Tuning) -> impl FnOnce(&mut VideoEncode) {
     move |v| v.tuning = Some(Tuning::SvtAv1(t))
 }
 
+fn qm(min: u8, max: u8, chroma: Option<QmLevels>) -> QuantMatrices {
+    QuantMatrices { min, max, chroma }
+}
+
+fn noise(strength: u8, chroma: Option<u8>, chroma_from_luma: bool, size: Option<u8>) -> NoiseSynthesis {
+    NoiseSynthesis { strength, chroma, chroma_from_luma, size }
+}
+
 fn x265(t: X265Tuning) -> impl FnOnce(&mut VideoEncode) {
     move |v| v.tuning = Some(Tuning::X265(t))
 }
@@ -980,8 +988,8 @@ fn svt_av1_tuning_is_written_as_its_parameters() {
             None,
             "enable-variance-boost=1:variance-boost-strength=4:variance-octile=1:variance-boost-curve=1",
         ),
-        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 15 }), ..Default::default() }, None, "enable-qm=1:qm-min=0:qm-max=15"),
-        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 8, max: 8 }), ..Default::default() }, None, "enable-qm=1:qm-min=8:qm-max=8"),
+        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 15, chroma: None }), ..Default::default() }, None, "enable-qm=1:qm-min=0:qm-max=15"),
+        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 8, max: 8, chroma: None }), ..Default::default() }, None, "enable-qm=1:qm-min=8:qm-max=8"),
         (SvtAv1Tuning { ac_bias_tenths: Some(0), ..Default::default() }, None, "ac-bias=0.0"),
         (SvtAv1Tuning { ac_bias_tenths: Some(5), ..Default::default() }, None, "ac-bias=0.5"),
         (SvtAv1Tuning { ac_bias_tenths: Some(80), ..Default::default() }, None, "ac-bias=8.0"),
@@ -990,11 +998,64 @@ fn svt_av1_tuning_is_written_as_its_parameters() {
                 film_grain_denoise: Some(false),
                 sharpness: Some(1),
                 variance_boost: vb(Some(2), Some(6), None),
-                quant_matrices: Some(QuantMatrices { min: 5, max: 15 }),
+                quant_matrices: Some(QuantMatrices { min: 5, max: 15, chroma: None }),
                 ac_bias_tenths: Some(12),
+                ..Default::default()
             },
             Some(8),
             "film-grain=8:film-grain-denoise=0:sharpness=1:enable-variance-boost=1:variance-boost-strength=2:variance-octile=6:enable-qm=1:qm-min=5:qm-max=15:ac-bias=1.2",
+        ),
+        (
+            SvtAv1Tuning { variance_boost: vb(None, None, Some(VarianceCurve::Pq)), ..Default::default() },
+            None,
+            "enable-variance-boost=1:variance-boost-curve=3",
+        ),
+        (
+            SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 4, max: 10, chroma: Some(QmLevels { min: 0, max: 15 }) }), ..Default::default() },
+            None,
+            "enable-qm=1:qm-min=4:qm-max=10:chroma-qm-min=0:chroma-qm-max=15",
+        ),
+        (
+            SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 15, max: 15, chroma: Some(QmLevels { min: 14, max: 15 }) }), ..Default::default() },
+            None,
+            "enable-qm=1:qm-min=15:qm-max=15:chroma-qm-min=14:chroma-qm-max=15",
+        ),
+        (SvtAv1Tuning { qp_scale_compress_hundredths: Some(0), ..Default::default() }, None, "qp-scale-compress-strength=0.00"),
+        (SvtAv1Tuning { qp_scale_compress_hundredths: Some(125), ..Default::default() }, None, "qp-scale-compress-strength=1.25"),
+        (SvtAv1Tuning { qp_scale_compress_hundredths: Some(800), ..Default::default() }, None, "qp-scale-compress-strength=8.00"),
+        (SvtAv1Tuning { noise_norm: Some(0), ..Default::default() }, None, "noise-norm-strength=0"),
+        (SvtAv1Tuning { noise_norm: Some(4), ..Default::default() }, None, "noise-norm-strength=4"),
+        (SvtAv1Tuning { sharp_tx: Some(false), ..Default::default() }, None, "sharp-tx=0"),
+        (SvtAv1Tuning { sharp_tx: Some(true), ..Default::default() }, None, "sharp-tx=1"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::Off), ..Default::default() }, None, "tx-bias=0"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::Full), ..Default::default() }, None, "tx-bias=1"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::SizeOnly), ..Default::default() }, None, "tx-bias=2"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::InterpolationOnly), ..Default::default() }, None, "tx-bias=3"),
+        (SvtAv1Tuning { complex_hvs: Some(false), ..Default::default() }, None, "complex-hvs=0"),
+        (SvtAv1Tuning { complex_hvs: Some(true), ..Default::default() }, None, "complex-hvs=1"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Off), ..Default::default() }, None, "enable-tf=0"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::On), ..Default::default() }, None, "enable-tf=1"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Adaptive), ..Default::default() }, None, "enable-tf=2"),
+        (SvtAv1Tuning { tf_strength: Some(0), kf_tf_strength: Some(4), ..Default::default() }, None, "tf-strength=0:kf-tf-strength=4"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::On), tf_strength: Some(4), ..Default::default() }, None, "enable-tf=1:tf-strength=4"),
+        (SvtAv1Tuning { qm_psnr: Some(false), ..Default::default() }, None, "enable-qmpsnr=0"),
+        (SvtAv1Tuning { qm_psnr: Some(true), ..Default::default() }, None, "enable-qmpsnr=1"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::Off), ..Default::default() }, None, "noise-adaptive-filtering=0"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::CdefAndRestoration), ..Default::default() }, None, "noise-adaptive-filtering=1"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::CdefOnly), ..Default::default() }, None, "noise-adaptive-filtering=3"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::RestorationOnly), ..Default::default() }, None, "noise-adaptive-filtering=4"),
+        (SvtAv1Tuning { cdef_scaling: Some(1), ..Default::default() }, None, "cdef-scaling=1"),
+        (SvtAv1Tuning { cdef_scaling: Some(30), ..Default::default() }, None, "cdef-scaling=30"),
+        (SvtAv1Tuning { cdef_off: true, restoration_off: true, ..Default::default() }, None, "enable-cdef=0:enable-restoration=0"),
+        (SvtAv1Tuning { luminance_qp_bias: Some(0), ..Default::default() }, None, "luminance-qp-bias=0"),
+        (SvtAv1Tuning { luminance_qp_bias: Some(100), ..Default::default() }, None, "luminance-qp-bias=100"),
+        (SvtAv1Tuning { max_tx_32: true, ..Default::default() }, None, "max-tx-size=32"),
+        (SvtAv1Tuning { noise: Some(noise(1, None, false, None)), ..Default::default() }, None, "noise=1"),
+        (SvtAv1Tuning { noise: Some(noise(200, Some(0), false, Some(0))), ..Default::default() }, None, "noise=200:noise-chroma=0:noise-size=0"),
+        (
+            SvtAv1Tuning { noise: Some(noise(50, Some(200), true, Some(13))), ..Default::default() },
+            None,
+            "noise=50:noise-chroma=200:noise-chroma-from-luma=1:noise-size=13",
         ),
     ];
     for (t, grain, want) in cases {
@@ -1014,6 +1075,43 @@ fn svt_av1_tuning_is_written_as_its_parameters() {
     });
     spec.threads = Some(6);
     assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec!["lp=4:tune=4:sharpness=2:content-light=1000,400".into()]));
+    // Settings that need a tune, a depth or a transfer.
+    let cases: Vec<(PassSpec, &str)> = vec![
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning::default()), "tune=6"),
+        (
+            svt_with(
+                Some(SvtAv1Tune::FilmGrain),
+                BitDepth::Source,
+                None,
+                SvtAv1Tuning { variance_boost: Some(VarianceBoost { strength: None, octile: Some(6), curve: None }), ..Default::default() },
+            ),
+            "tune=6:enable-variance-boost=1:variance-octile=6",
+        ),
+        (svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() }), "tune=2:alt-ssim-tuning=1"),
+        (svt_with(None, BitDepth::Ten, None, SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), "hbd-mds=1"),
+        (
+            svt_with(
+                None,
+                BitDepth::Source,
+                Some(Transfer::Smpte2084),
+                SvtAv1Tuning { variance_boost: Some(VarianceBoost { strength: Some(3), octile: None, curve: Some(VarianceCurve::Pq) }), ..Default::default() },
+            ),
+            "enable-variance-boost=1:variance-boost-strength=3:variance-boost-curve=3",
+        ),
+    ];
+    for (spec, want) in cases {
+        assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec![want.into()]), "{spec:?}");
+    }
+}
+
+/// An SVT-AV1 pass with a tune, a depth and a transfer.
+fn svt_with(metric: Option<SvtAv1Tune>, depth: BitDepth, transfer: Option<Transfer>, t: SvtAv1Tuning) -> PassSpec {
+    tuned(VideoEncoder::SvtAv1, |v| {
+        v.tune = metric.map(|metric| Tune::SvtAv1 { metric });
+        v.bit_depth = depth;
+        v.colour = transfer.map(|transfer| Colour { primaries: None, transfer: Some(transfer), matrix: None, range: None });
+        svt(t)(v);
+    })
 }
 
 #[test]
@@ -1102,9 +1200,60 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
         (tuned(SvtAv1, svt(vb(None, Some(0), None))), p),
         (tuned(SvtAv1, svt(vb(None, Some(9), None))), p),
         (tuned(SvtAv1, svt(vb(None, None, Some(VarianceCurve::Unknown)))), p),
-        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 9, max: 8 }), ..Default::default() })), p),
-        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 16 }), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 9, max: 8, chroma: None }), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 16, chroma: None }), ..Default::default() })), p),
         (tuned(SvtAv1, svt(SvtAv1Tuning { ac_bias_tenths: Some(81), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(qm(0, 15, Some(QmLevels { min: 9, max: 8 }))), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(qm(0, 15, Some(QmLevels { min: 0, max: 16 }))), ..Default::default() })), p),
+        // All levels 15 would turn the matrices off.
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(qm(15, 15, Some(QmLevels { min: 15, max: 15 }))), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { qp_scale_compress_hundredths: Some(801), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise_norm: Some(5), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { tx_bias: Some(TxBias::Unknown), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Unknown), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { tf_strength: Some(5), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { kf_tf_strength: Some(5), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::Unknown), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { cdef_scaling: Some(0), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { cdef_scaling: Some(31), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { luminance_qp_bias: Some(101), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(0, None, false, None)), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(201, None, false, None)), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(50, Some(201), false, None)), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(50, None, false, Some(14))), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(50, Some(0), true, None)), ..Default::default() })), p),
+        // SVT-AV1 settings another setting would override without a word.
+        (
+            tuned(
+                SvtAv1,
+                both(
+                    Box::new(|v: &mut VideoEncode| v.film_grain = Some(8)),
+                    svt_t(SvtAv1Tuning { noise: Some(noise(50, None, false, None)), ..Default::default() }),
+                ),
+            ),
+            p,
+        ),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { cdef_off: true, cdef_scaling: Some(10), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Off), tf_strength: Some(1), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Adaptive), kf_tf_strength: Some(1), ..Default::default() })), p),
+        (svt_with(None, BitDepth::Source, None, SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), p),
+        (svt_with(None, BitDepth::Eight, Some(Transfer::Bt709), SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), p),
+        (svt_with(None, BitDepth::Source, Some(Transfer::Smpte2084), vb(None, None, Some(VarianceCurve::Default))), p),
+        (svt_with(None, BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(2), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(2), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, vb(Some(2), None, None)), p),
+        (svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, vb(None, None, Some(VarianceCurve::Default))), p),
+        (svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, sharpness: Some(1), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { ac_bias_tenths: Some(20), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { tx_bias: Some(TxBias::Off), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { complex_hvs: Some(false), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { temporal_filter: Some(TemporalFilter::On), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { tf_strength: Some(1), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { cdef_off: true, ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { restoration_off: true, ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { cdef_scaling: Some(10), ..Default::default() }), p),
+        (tuned(X265, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain })), p),
         // SVT-AV1's SSIM tunes need a constant rate factor.
         (
             tuned(SvtAv1, |v| {
@@ -1158,6 +1307,20 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
         ),
         tuned(SvtAv1, svt_t(vb(Some(4), Some(8), Some(VarianceCurve::LowMediumContrast)))),
         tuned(SvtAv1, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim })),
+        // The film grain tune works in a bit rate mode.
+        tuned(SvtAv1, |v| {
+            v.rate = Some(RateControl::Bitrate { bits_per_second: 4_000_000 });
+            v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain });
+        }),
+        tuned(SvtAv1, svt_t(SvtAv1Tuning { quant_matrices: Some(qm(15, 15, None)), ..Default::default() })),
+        svt_with(
+            Some(SvtAv1Tune::FilmGrain),
+            BitDepth::Ten,
+            None,
+            SvtAv1Tuning { ten_bit_decisions: true, qp_scale_compress_hundredths: Some(200), ..Default::default() },
+        ),
+        svt_with(Some(SvtAv1Tune::VisualQuality), BitDepth::Source, None, vb(None, Some(4), None)),
+        svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(3), ..Default::default() }),
     ];
     for (i, spec) in edges.iter().enumerate() {
         assert!(linux(spec).is_ok(), "edge {i}: {spec:?}");
@@ -1178,6 +1341,66 @@ fn tuning_names_its_fields_and_round_trips_through_json() {
     let json = serde_json::to_string(&spec).unwrap();
     assert!(json.contains(r#""tuning":{"kind":"svt_av1","sharpness":-1,"ac_bias_tenths":10}"#), "{json}");
     assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+
+    // Every SVT-AV1-HDR setting names its own field; a new value of an
+    // older field (the PQ curve, chroma levels) does too.
+    let t = SvtAv1Tuning {
+        variance_boost: Some(VarianceBoost { strength: None, octile: None, curve: Some(VarianceCurve::Pq) }),
+        quant_matrices: Some(qm(6, 10, Some(QmLevels { min: 8, max: 12 }))),
+        qp_scale_compress_hundredths: Some(100),
+        noise_norm: Some(1),
+        sharp_tx: Some(true),
+        tx_bias: Some(TxBias::Off),
+        complex_hvs: Some(true),
+        ten_bit_decisions: true,
+        temporal_filter: Some(TemporalFilter::On),
+        tf_strength: Some(1),
+        kf_tf_strength: Some(1),
+        qm_psnr: Some(true),
+        noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::CdefOnly),
+        cdef_scaling: Some(12),
+        restoration_off: true,
+        luminance_qp_bias: Some(10),
+        max_tx_32: true,
+        noise: Some(noise(10, None, false, None)),
+        ..Default::default()
+    };
+    let spec = svt_with(None, BitDepth::Ten, None, t);
+    let want = [
+        fields::BIT_DEPTH,
+        fields::VARIANCE_BOOST,
+        fields::QUANT_MATRICES,
+        fields::PQ_VARIANCE_CURVE,
+        fields::CHROMA_QUANT_MATRICES,
+        fields::QP_SCALE_COMPRESS,
+        fields::NOISE_NORM,
+        fields::SHARP_TX,
+        fields::TX_BIAS,
+        fields::COMPLEX_HVS,
+        fields::TEN_BIT_DECISIONS,
+        fields::TEMPORAL_FILTER,
+        fields::TF_STRENGTH,
+        fields::KF_TF_STRENGTH,
+        fields::QM_PSNR,
+        fields::NOISE_ADAPTIVE_FILTERING,
+        fields::CDEF_SCALING,
+        fields::RESTORATION_OFF,
+        fields::LUMINANCE_QP_BIAS,
+        fields::MAX_TX_32,
+        fields::NOISE_SYNTHESIS,
+    ];
+    assert_eq!(spec.fields_used(), want);
+    assert!(want.iter().all(|f| fields::ALL.contains(f)));
+    let json = serde_json::to_string(&spec).unwrap();
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+    let grain = svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { cdef_off: false, ..Default::default() });
+    assert_eq!(grain.fields_used(), vec![fields::FILM_GRAIN_TUNE]);
+    let alt = svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() });
+    assert_eq!(alt.fields_used(), vec![fields::ALT_SSIM]);
+    let off = tuned(VideoEncoder::SvtAv1, svt(SvtAv1Tuning { cdef_off: true, ..Default::default() }));
+    assert_eq!(off.fields_used(), vec![fields::CDEF_OFF]);
+    let film = serde_json::from_str::<Tune>(r#"{"kind":"svt_av1","metric":"film_grain"}"#).unwrap();
+    assert_eq!(film, Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain });
 
     let x = X265Tuning {
         psy_rd_hundredths: Some(100),
@@ -1207,7 +1430,7 @@ fn tuning_names_its_fields_and_round_trips_through_json() {
     assert_eq!(linux(&kind).unwrap_err().code, codes::ENCODER_PARAMS);
     let curve = newer(r#"{"kind":"svt_av1","variance_boost":{"curve":"still_picture"}}"#);
     assert_eq!(linux(&curve).unwrap_err().code, codes::ENCODER_PARAMS);
-    let field = newer(r#"{"kind":"svt_av1","sharpness":1,"luminance_qp_bias":10}"#);
+    let field = newer(r#"{"kind":"svt_av1","sharpness":1,"future_knob":10}"#);
     assert_eq!(params_of(&field, "-svtav1-params"), Ok(vec!["sharpness=1".into()]));
     let mut aq = serde_json::to_value(tuned(VideoEncoder::X265, |_| {})).unwrap();
     aq["video"]["tuning"] = serde_json::json!({"kind": "x265", "aq_mode": "newer"});
