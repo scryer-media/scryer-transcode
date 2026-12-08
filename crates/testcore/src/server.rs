@@ -385,8 +385,11 @@ impl Handler for Shared {
     }
 
     fn parked(&self, who: &Accepted, report: ParkReport) -> Result<(), scryer_transcode_link::LinkError> {
+        // Decided before the event goes out: a test that turns refusals off
+        // once it sees the event does not change this answer.
+        let refuse = self.refuse_parks.load(Ordering::Relaxed);
         let _ = self.events.try_send(Event::Parked { worker: who.worker_id.clone(), report });
-        if self.refuse_parks.load(Ordering::Relaxed) {
+        if refuse {
             return Err(scryer_transcode_link::LinkError::new(ErrorKind::Busy, "park reports refused"));
         }
         Ok(())
@@ -663,8 +666,12 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
         Authorized::Report { pass } => match PassReport::decode(&read_body(&mut body, MAX_REPORT).await?) {
             Ok(r) => {
                 let end = r.end;
+                // Decided before the event goes out: a test that turns
+                // refusals off once it sees the event does not change this
+                // answer, nor end the job behind its back.
+                let refuse = s.refuse_reports.load(Ordering::Relaxed);
                 let _ = s.events.send(Event::Report { job: pass.job().to_string(), run: pass.run(), report: Box::new(r) }).await;
-                if s.refuse_reports.load(Ordering::Relaxed) {
+                if refuse {
                     return status(&mut respond, 503, Some("TESTCORE_REPORT_REFUSED"));
                 }
                 // A done pass ends the job here (this core runs one pass per

@@ -225,8 +225,12 @@ async fn spill_outlives_the_link_and_the_process() {
     core.drop_link();
     stop.cancel();
     drop(w);
-    core.refuse_reports(false);
     let (_w, stop) = start_worker(&core, &state, &scratch, false, 2).await;
+    // Only now, with the old process gone (the new one holds the scratch
+    // lock), may a report end the job: a report of the first run still being
+    // sent would otherwise end it, and the core would forget the CRCs that
+    // vouch for the spill.
+    core.refuse_reports(false);
     core.push(&job, &att).await.unwrap();
     let crcs = core.wait_for(LIMIT, |e| if let Event::Crcs { asked, known, .. } = e { Some((asked, known)) } else { None }).await;
     let (asked, known) = crcs.expect("a CRC exchange");
