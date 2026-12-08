@@ -536,7 +536,8 @@ fn opus_timeline_over_a_long_pass_aac_in_mp4() {
 }
 
 /// Frame numbers held by each listed segment of a local run, in list order.
-/// Frame `n` of [`numbered_avi`] is a flat picture of luma `16 + n`.
+/// Frame `n` of [`numbered_avi`] carries `n` in binary as eight bars, read
+/// back by each bar's mean luma.
 fn segment_frame_numbers(spec: &PassSpec, src: &Path) -> Vec<Vec<i64>> {
     let run = temp("avi-run");
     let side = run.join("side.mkv");
@@ -549,12 +550,12 @@ fn segment_frame_numbers(spec: &PassSpec, src: &Path) -> Vec<Vec<i64>> {
             let raw = std::process::Command::new(fixture_ffmpeg().unwrap())
                 .args(["-hide_banner", "-v", "error", "-i"])
                 .arg(run.join(name))
-                .args(["-map", "0:v", "-vf", "scale=8:8", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+                .args(["-map", "0:v", "-vf", "scale=8:1:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
                 .output()
                 .unwrap();
             assert!(raw.status.success());
-            // 8x8 luma, then two 4x4 chroma planes.
-            raw.stdout.chunks(96).map(|f| (f[..64].iter().map(|b| *b as f64).sum::<f64>() / 64.0 - 16.0).round() as i64).collect()
+            // One byte per bar, lowest bit first.
+            raw.stdout.chunks(8).map(|f| f.iter().enumerate().map(|(bit, y)| i64::from(*y > 125) << bit).sum()).collect()
         })
         .collect();
     let _ = std::fs::remove_dir_all(&run);
@@ -562,12 +563,21 @@ fn segment_frame_numbers(spec: &PassSpec, src: &Path) -> Vec<Vec<i64>> {
 }
 
 /// An Xvid AVI with B-frames: 150 frames at 25 fps, key frames every 2 s.
+/// Frame `n` shows `n` as eight vertical bars, 8 pixels wide, lowest bit on
+/// the left: black (16) for 0, white (235) for 1. A lossy pass moves a
+/// flat picture's luma by a level or more, so the number is not a luma
+/// level.
 fn numbered_avi(dir: &Path) -> std::path::PathBuf {
     let src = dir.join("src.avi");
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     run_fixture(
         &[
-            s(&["-f", "lavfi", "-i", "color=c=black:size=64x64:rate=25:duration=6,format=yuv420p,geq=lum='16+N':cb=128:cr=128"]),
+            s(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=64x64:rate=25:duration=6,format=yuv420p,geq=lum='16+219*mod(floor(N/pow(2,floor(X/8))),2)':cb=128:cr=128",
+            ]),
             s(&["-c:v", "mpeg4", "-q:v", "2", "-bf", "2", "-g", "50", "-vtag", "XVID"]),
             vec![src.display().to_string()],
         ]
