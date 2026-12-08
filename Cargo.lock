@@ -719,7 +719,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "scryer-transcode-command"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-link"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-run"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crc-turbo",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-testcore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",

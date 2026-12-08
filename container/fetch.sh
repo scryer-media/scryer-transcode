@@ -36,7 +36,20 @@ grep -v '^[[:space:]]*\(#\|$\)' "$here/sources.txt" | while read -r name url tag
     case ",$arches," in *",all,"*|*",$arch,"*) ;; *) continue ;; esac
     dir="$src_dir/$name"
     if [ ! -d "$dir/.git" ]; then
-        git -c advice.detachedHead=false clone --quiet --depth 1 --no-recurse-submodules --branch "$tag" "$url" "$dir"
+        # A transfer that stalls is given up on after a minute under 1 kB/s,
+        # and a clone is tried three times before the fetch fails: a stalled
+        # upstream must not hold the build until its runner's time limit.
+        tries=0
+        until git -c advice.detachedHead=false -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+            clone --quiet --depth 1 --no-recurse-submodules --branch "$tag" "$url" "$dir"; do
+            tries=$((tries + 1))
+            rm -rf "$dir"
+            if [ "$tries" -ge 3 ]; then
+                echo "$name: could not clone $url at $tag" >&2
+                exit 1
+            fi
+            echo "$name: clone failed, trying again" >&2
+        done
     fi
     got=$(git -C "$dir" rev-parse HEAD)
     if [ "$got" != "$commit" ]; then
