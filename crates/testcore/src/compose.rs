@@ -370,6 +370,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         preset: preset.quality.preset,
         tune: None,
         film_grain: None,
+        tuning: None,
         key_interval: None,
         colour: None,
         hdr: None,

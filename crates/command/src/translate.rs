@@ -256,6 +256,69 @@ fn svt_tune(t: SvtAv1Tune) -> u8 {
         SvtAv1Tune::VisualQuality | SvtAv1Tune::Unknown => 0,
         SvtAv1Tune::Psnr => 1,
         SvtAv1Tune::Ssim => 2,
+        SvtAv1Tune::MsSsim => 4,
+    }
+}
+
+fn svt_tuning(params: &mut Vec<String>, t: &SvtAv1Tuning) {
+    if let Some(d) = t.film_grain_denoise {
+        params.push(format!("film-grain-denoise={}", u8::from(d)));
+    }
+    if let Some(s) = t.sharpness {
+        params.push(format!("sharpness={s}"));
+    }
+    if let Some(b) = t.variance_boost {
+        params.push("enable-variance-boost=1".into());
+        if let Some(s) = b.strength {
+            params.push(format!("variance-boost-strength={s}"));
+        }
+        if let Some(o) = b.octile {
+            params.push(format!("variance-octile={o}"));
+        }
+        if let Some(c) = b.curve {
+            let n = match c {
+                VarianceCurve::Default | VarianceCurve::Unknown => 0,
+                VarianceCurve::LowMediumContrast => 1,
+            };
+            params.push(format!("variance-boost-curve={n}"));
+        }
+    }
+    if let Some(q) = t.quant_matrices {
+        params.push("enable-qm=1".into());
+        params.push(format!("qm-min={}", q.min));
+        params.push(format!("qm-max={}", q.max));
+    }
+    if let Some(a) = t.ac_bias_tenths {
+        params.push(format!("ac-bias={}", decimal(a.into(), 10, 1)));
+    }
+}
+
+fn x265_tuning(params: &mut Vec<String>, t: &X265Tuning) {
+    if let Some(p) = t.psy_rd_hundredths {
+        params.push(format!("psy-rd={}", decimal(p.into(), 100, 2)));
+    }
+    if let Some(p) = t.psy_rdoq_hundredths {
+        params.push(format!("psy-rdoq={}", decimal(p.into(), 100, 2)));
+    }
+    if let Some(m) = t.aq_mode {
+        let n = match m {
+            X265AqMode::Off => 0,
+            X265AqMode::Variance => 1,
+            X265AqMode::AutoVariance | X265AqMode::Unknown => 2,
+            X265AqMode::AutoVarianceDarkBias => 3,
+            X265AqMode::AutoVarianceEdge => 4,
+        };
+        params.push(format!("aq-mode={n}"));
+    }
+    if let Some(s) = t.aq_strength_hundredths {
+        params.push(format!("aq-strength={}", decimal(s.into(), 100, 2)));
+    }
+    // The comma form: a colon would end the parameter.
+    if let Some(d) = t.deblock {
+        params.push(format!("deblock={},{}", d.tc, d.beta));
+    }
+    if let Some(b) = t.bframes {
+        params.push(format!("bframes={b}"));
     }
 }
 
@@ -595,6 +658,9 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
             if let Some(g) = v.film_grain {
                 params.push(format!("film-grain={g}"));
             }
+            if let Some(Tuning::SvtAv1(t)) = &v.tuning {
+                svt_tuning(&mut params, t);
+            }
             if let Some(m) = &hdr.mastering {
                 params.push(format!("mastering-display={}", svt_mastering(m)));
             }
@@ -612,6 +678,9 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
             if let Some(n) = threads {
                 params.push(format!("pools={n}"));
                 params.push(format!("frame-threads={}", x265_frame_threads(n)));
+            }
+            if let Some(Tuning::X265(t)) = &v.tuning {
+                x265_tuning(&mut params, t);
             }
             if let Some(m) = &hdr.mastering {
                 params.push(format!("master-display={}", x265_mastering(m)));

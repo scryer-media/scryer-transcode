@@ -52,6 +52,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         preset: None,
         tune: None,
         film_grain: None,
+        tuning: None,
         key_interval: None,
         colour: None,
         hdr: None,
@@ -870,6 +871,7 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
         preset: Some(Preset::SvtAv1 { level: 6 }),
         tune: Some(Tune::SvtAv1 { metric: SvtAv1Tune::Ssim }),
         film_grain: Some(8),
+        tuning: None,
         key_interval: Some(240),
         colour: Some(colour),
         hdr: Some(hdr),
@@ -936,6 +938,283 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-cpu-used", "4", "-crf", "32", "-force_key_frames", "2.000000"]);
     let odd = VideoEncode { rate: Some(RateControl::Bitrate { bits_per_second: 1_500_500 }), ..video(VideoEncoder::Av1Vaapi) };
     assert_eq!(settings(odd), ["-c:v", "av1_vaapi", "-b:v", "1500500"]);
+}
+
+fn tuned(encoder: VideoEncoder, f: impl FnOnce(&mut VideoEncode)) -> PassSpec {
+    let mut v = video(encoder);
+    f(&mut v);
+    pass(SourceFormat::Matroska, 0, Some(v), vec![])
+}
+
+fn params_of(spec: &PassSpec, name: &str) -> Result<Vec<String>, &'static str> {
+    let c = linux(spec).map_err(|e| e.code)?;
+    Ok(c.argv.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect())
+}
+
+fn svt(t: SvtAv1Tuning) -> impl FnOnce(&mut VideoEncode) {
+    move |v| v.tuning = Some(Tuning::SvtAv1(t))
+}
+
+fn x265(t: X265Tuning) -> impl FnOnce(&mut VideoEncode) {
+    move |v| v.tuning = Some(Tuning::X265(t))
+}
+
+#[test]
+fn svt_av1_tuning_is_written_as_its_parameters() {
+    let vb = |strength, octile, curve| Some(VarianceBoost { strength, octile, curve });
+    let cases: Vec<(SvtAv1Tuning, Option<u8>, &str)> = vec![
+        (SvtAv1Tuning::default(), None, ""),
+        (SvtAv1Tuning { sharpness: Some(-7), ..Default::default() }, None, "sharpness=-7"),
+        (SvtAv1Tuning { sharpness: Some(7), ..Default::default() }, None, "sharpness=7"),
+        (SvtAv1Tuning { sharpness: Some(0), ..Default::default() }, None, "sharpness=0"),
+        (SvtAv1Tuning { film_grain_denoise: Some(false), ..Default::default() }, Some(10), "film-grain=10:film-grain-denoise=0"),
+        (SvtAv1Tuning { film_grain_denoise: Some(true), ..Default::default() }, Some(10), "film-grain=10:film-grain-denoise=1"),
+        (SvtAv1Tuning { variance_boost: vb(None, None, None), ..Default::default() }, None, "enable-variance-boost=1"),
+        (
+            SvtAv1Tuning { variance_boost: vb(Some(1), Some(8), Some(VarianceCurve::Default)), ..Default::default() },
+            None,
+            "enable-variance-boost=1:variance-boost-strength=1:variance-octile=8:variance-boost-curve=0",
+        ),
+        (
+            SvtAv1Tuning { variance_boost: vb(Some(4), Some(1), Some(VarianceCurve::LowMediumContrast)), ..Default::default() },
+            None,
+            "enable-variance-boost=1:variance-boost-strength=4:variance-octile=1:variance-boost-curve=1",
+        ),
+        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 15 }), ..Default::default() }, None, "enable-qm=1:qm-min=0:qm-max=15"),
+        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 8, max: 8 }), ..Default::default() }, None, "enable-qm=1:qm-min=8:qm-max=8"),
+        (SvtAv1Tuning { ac_bias_tenths: Some(0), ..Default::default() }, None, "ac-bias=0.0"),
+        (SvtAv1Tuning { ac_bias_tenths: Some(5), ..Default::default() }, None, "ac-bias=0.5"),
+        (SvtAv1Tuning { ac_bias_tenths: Some(80), ..Default::default() }, None, "ac-bias=8.0"),
+        (
+            SvtAv1Tuning {
+                film_grain_denoise: Some(false),
+                sharpness: Some(1),
+                variance_boost: vb(Some(2), Some(6), None),
+                quant_matrices: Some(QuantMatrices { min: 5, max: 15 }),
+                ac_bias_tenths: Some(12),
+            },
+            Some(8),
+            "film-grain=8:film-grain-denoise=0:sharpness=1:enable-variance-boost=1:variance-boost-strength=2:variance-octile=6:enable-qm=1:qm-min=5:qm-max=15:ac-bias=1.2",
+        ),
+    ];
+    for (t, grain, want) in cases {
+        let spec = tuned(VideoEncoder::SvtAv1, |v| {
+            v.film_grain = grain;
+            svt(t)(v);
+        });
+        let want: Vec<String> = if want.is_empty() { vec![] } else { vec![want.into()] };
+        assert_eq!(params_of(&spec, "-svtav1-params"), Ok(want), "{t:?}");
+    }
+    // Tuning follows the thread bound and tune, and comes before HDR.
+    let mut spec = tuned(VideoEncoder::SvtAv1, |v| {
+        v.rate = Some(RateControl::Crf { value: 28 });
+        v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
+        v.hdr = Some(Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) });
+        svt(SvtAv1Tuning { sharpness: Some(2), ..Default::default() })(v);
+    });
+    spec.threads = Some(6);
+    assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec!["lp=4:tune=4:sharpness=2:content-light=1000,400".into()]));
+}
+
+#[test]
+fn x265_tuning_is_written_as_its_parameters() {
+    use X265AqMode::*;
+    let slow = |v: &mut VideoEncode| v.preset = Some(Preset::X265 { speed: X265Speed::Slow });
+    let cases: Vec<(X265Tuning, &str)> = vec![
+        (X265Tuning::default(), ""),
+        (X265Tuning { psy_rd_hundredths: Some(0), ..Default::default() }, "psy-rd=0.00"),
+        (X265Tuning { psy_rd_hundredths: Some(150), ..Default::default() }, "psy-rd=1.50"),
+        (X265Tuning { psy_rd_hundredths: Some(500), ..Default::default() }, "psy-rd=5.00"),
+        (X265Tuning { psy_rdoq_hundredths: Some(5), ..Default::default() }, "psy-rdoq=0.05"),
+        (X265Tuning { psy_rdoq_hundredths: Some(5000), ..Default::default() }, "psy-rdoq=50.00"),
+        (X265Tuning { aq_mode: Some(Off), ..Default::default() }, "aq-mode=0"),
+        (X265Tuning { aq_mode: Some(Variance), ..Default::default() }, "aq-mode=1"),
+        (X265Tuning { aq_mode: Some(AutoVariance), ..Default::default() }, "aq-mode=2"),
+        (X265Tuning { aq_mode: Some(AutoVarianceDarkBias), ..Default::default() }, "aq-mode=3"),
+        (X265Tuning { aq_mode: Some(AutoVarianceEdge), ..Default::default() }, "aq-mode=4"),
+        (X265Tuning { aq_strength_hundredths: Some(0), ..Default::default() }, "aq-strength=0.00"),
+        (X265Tuning { aq_strength_hundredths: Some(300), ..Default::default() }, "aq-strength=3.00"),
+        (X265Tuning { deblock: Some(Deblock { tc: -6, beta: 6 }), ..Default::default() }, "deblock=-6,6"),
+        (X265Tuning { deblock: Some(Deblock { tc: 1, beta: -1 }), ..Default::default() }, "deblock=1,-1"),
+        (X265Tuning { bframes: Some(0), ..Default::default() }, "bframes=0"),
+        (X265Tuning { bframes: Some(16), ..Default::default() }, "bframes=16"),
+        (
+            X265Tuning {
+                psy_rd_hundredths: Some(200),
+                psy_rdoq_hundredths: Some(100),
+                aq_mode: Some(AutoVarianceDarkBias),
+                aq_strength_hundredths: Some(80),
+                deblock: Some(Deblock { tc: -1, beta: -1 }),
+                bframes: Some(8),
+            },
+            "psy-rd=2.00:psy-rdoq=1.00:aq-mode=3:aq-strength=0.80:deblock=-1,-1:bframes=8",
+        ),
+    ];
+    for (t, want) in cases {
+        let spec = tuned(VideoEncoder::X265, |v| {
+            slow(v);
+            x265(t)(v);
+        });
+        let want: Vec<String> = if want.is_empty() { vec![] } else { vec![want.into()] };
+        assert_eq!(params_of(&spec, "-x265-params"), Ok(want), "{t:?}");
+    }
+    // The tune stays its own option; tuning follows the thread bound and
+    // comes before HDR.
+    let mut spec = tuned(VideoEncoder::X265, |v| {
+        v.tune = Some(Tune::X265 { tune: X265Tune::Animation });
+        v.hdr = Some(Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) });
+        x265(X265Tuning { aq_mode: Some(AutoVarianceEdge), ..Default::default() })(v);
+    });
+    spec.threads = Some(4);
+    assert_eq!(params_of(&spec, "-tune"), Ok(vec!["animation".into()]));
+    assert_eq!(params_of(&spec, "-x265-params"), Ok(vec!["pools=4:frame-threads=2:aq-mode=4:max-cll=1000,400".into()]));
+}
+
+#[test]
+fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
+    use VideoEncoder::*;
+    let p = codes::ENCODER_PARAMS;
+    let preset = |speed| move |v: &mut VideoEncode| v.preset = Some(Preset::X265 { speed });
+    let tune = |tune| move |v: &mut VideoEncode| v.tune = Some(Tune::X265 { tune });
+    let both = |a: Box<dyn FnOnce(&mut VideoEncode)>, b: Box<dyn FnOnce(&mut VideoEncode)>| {
+        move |v: &mut VideoEncode| {
+            a(v);
+            b(v);
+        }
+    };
+    let svt_t = |t| Box::new(svt(t)) as Box<dyn FnOnce(&mut VideoEncode)>;
+    let x_t = |t| Box::new(x265(t)) as Box<dyn FnOnce(&mut VideoEncode)>;
+    let vb = |strength, octile, curve| SvtAv1Tuning { variance_boost: Some(VarianceBoost { strength, octile, curve }), ..Default::default() };
+    let cases: Vec<(PassSpec, &str)> = vec![
+        // Each kind fits one encoder; no tuning on anything else.
+        (tuned(X265, svt(SvtAv1Tuning::default())), p),
+        (tuned(SvtAv1, x265(X265Tuning::default())), p),
+        (tuned(Aom, svt(SvtAv1Tuning::default())), p),
+        (tuned(HevcNvenc, x265(X265Tuning::default())), p),
+        (tuned(HevcVaapi, x265(X265Tuning::default())), p),
+        (tuned(SvtAv1, |v| v.tuning = Some(Tuning::Unknown)), p),
+        // SVT-AV1 bounds.
+        (tuned(SvtAv1, svt(SvtAv1Tuning { sharpness: Some(8), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { sharpness: Some(-8), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { film_grain_denoise: Some(true), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(vb(Some(0), None, None))), p),
+        (tuned(SvtAv1, svt(vb(Some(5), None, None))), p),
+        (tuned(SvtAv1, svt(vb(None, Some(0), None))), p),
+        (tuned(SvtAv1, svt(vb(None, Some(9), None))), p),
+        (tuned(SvtAv1, svt(vb(None, None, Some(VarianceCurve::Unknown)))), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 9, max: 8 }), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 16 }), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { ac_bias_tenths: Some(81), ..Default::default() })), p),
+        // SVT-AV1's SSIM tunes need a constant rate factor.
+        (
+            tuned(SvtAv1, |v| {
+                v.rate = Some(RateControl::Bitrate { bits_per_second: 4_000_000 });
+                v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
+            }),
+            p,
+        ),
+        (
+            tuned(SvtAv1, |v| {
+                v.rate = Some(RateControl::Bitrate { bits_per_second: 4_000_000 });
+                v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::Ssim });
+            }),
+            p,
+        ),
+        (tuned(X265, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim })), p),
+        // x265 bounds.
+        (tuned(X265, x265(X265Tuning { psy_rd_hundredths: Some(501), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Slow)), x_t(X265Tuning { psy_rdoq_hundredths: Some(5001), ..Default::default() }))), p),
+        (tuned(X265, x265(X265Tuning { aq_strength_hundredths: Some(301), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { aq_mode: Some(X265AqMode::Unknown), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { aq_mode: Some(X265AqMode::Off), aq_strength_hundredths: Some(100), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { deblock: Some(Deblock { tc: 7, beta: 0 }), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { deblock: Some(Deblock { tc: 0, beta: -7 }), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Placebo)), x_t(X265Tuning { bframes: Some(17), ..Default::default() }))), p),
+        // psy-rdoq acts only where the preset turns on rdoq-level.
+        (tuned(X265, x265(X265Tuning { psy_rdoq_hundredths: Some(100), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Fast)), x_t(X265Tuning { psy_rdoq_hundredths: Some(100), ..Default::default() }))), p),
+        // B-frames stay below the preset's lookahead.
+        (tuned(X265, x265(X265Tuning { bframes: Some(20), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Ultrafast)), x_t(X265Tuning { bframes: Some(5), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Zerolatency)), x_t(X265Tuning { bframes: Some(1), ..Default::default() }))), p),
+        // Tunes that set psy or aq themselves.
+        (tuned(X265, both(Box::new(tune(X265Tune::Psnr)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Ssim)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_mode: Some(X265AqMode::Variance), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_strength_hundredths: Some(50), ..Default::default() }))), p),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
+    }
+    // The edges themselves translate.
+    let edges = [
+        tuned(X265, both(Box::new(preset(X265Speed::Ultrafast)), x_t(X265Tuning { bframes: Some(4), ..Default::default() }))),
+        tuned(X265, both(Box::new(tune(X265Tune::Zerolatency)), x_t(X265Tuning { bframes: Some(0), ..Default::default() }))),
+        tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { deblock: Some(Deblock { tc: -2, beta: -2 }), ..Default::default() }))),
+        tuned(
+            X265,
+            both(Box::new(tune(X265Tune::Animation)), x_t(X265Tuning { psy_rd_hundredths: Some(40), aq_strength_hundredths: Some(40), ..Default::default() })),
+        ),
+        tuned(SvtAv1, svt_t(vb(Some(4), Some(8), Some(VarianceCurve::LowMediumContrast)))),
+        tuned(SvtAv1, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim })),
+    ];
+    for (i, spec) in edges.iter().enumerate() {
+        assert!(linux(spec).is_ok(), "edge {i}: {spec:?}");
+    }
+}
+
+/// A tuning field a newer core adds is skipped by this build, so the
+/// fields list keeps it off workers that do not name it; a newer kind or
+/// value decodes to `Unknown` and is refused.
+#[test]
+fn tuning_names_its_fields_and_round_trips_through_json() {
+    let t = SvtAv1Tuning { sharpness: Some(-1), ac_bias_tenths: Some(10), ..Default::default() };
+    let spec = tuned(VideoEncoder::SvtAv1, |v| {
+        v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
+        svt(t)(v);
+    });
+    assert_eq!(spec.fields_used(), vec![fields::MS_SSIM_TUNE, fields::SHARPNESS, fields::AC_BIAS]);
+    let json = serde_json::to_string(&spec).unwrap();
+    assert!(json.contains(r#""tuning":{"kind":"svt_av1","sharpness":-1,"ac_bias_tenths":10}"#), "{json}");
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+
+    let x = X265Tuning {
+        psy_rd_hundredths: Some(100),
+        psy_rdoq_hundredths: Some(100),
+        aq_mode: Some(X265AqMode::AutoVariance),
+        aq_strength_hundredths: Some(100),
+        deblock: Some(Deblock { tc: 0, beta: 0 }),
+        bframes: Some(4),
+    };
+    let spec = tuned(VideoEncoder::X265, |v| {
+        v.preset = Some(Preset::X265 { speed: X265Speed::Slower });
+        x265(x)(v);
+    });
+    assert_eq!(spec.fields_used(), vec![fields::PSY_RD, fields::PSY_RDOQ, fields::AQ_MODE, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
+    assert_eq!(spec.fields_unread(&[fields::PSY_RD, fields::AQ_MODE]), vec![fields::PSY_RDOQ, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
+    let json = serde_json::to_string(&spec).unwrap();
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+
+    // A newer core's kind, curve, aq mode or field.
+    let newer = |tuning: &str| {
+        let mut v = serde_json::to_value(tuned(VideoEncoder::SvtAv1, |_| {})).unwrap();
+        v["video"]["tuning"] = serde_json::from_str(tuning).unwrap();
+        serde_json::from_value::<PassSpec>(v).unwrap()
+    };
+    let kind = newer(r#"{"kind":"vvenc","x":1}"#);
+    assert_eq!(kind.video.as_ref().unwrap().tuning, Some(Tuning::Unknown));
+    assert_eq!(linux(&kind).unwrap_err().code, codes::ENCODER_PARAMS);
+    let curve = newer(r#"{"kind":"svt_av1","variance_boost":{"curve":"still_picture"}}"#);
+    assert_eq!(linux(&curve).unwrap_err().code, codes::ENCODER_PARAMS);
+    let field = newer(r#"{"kind":"svt_av1","sharpness":1,"luminance_qp_bias":10}"#);
+    assert_eq!(params_of(&field, "-svtav1-params"), Ok(vec!["sharpness=1".into()]));
+    let mut aq = serde_json::to_value(tuned(VideoEncoder::X265, |_| {})).unwrap();
+    aq["video"]["tuning"] = serde_json::json!({"kind": "x265", "aq_mode": "newer"});
+    let aq = serde_json::from_value::<PassSpec>(aq).unwrap();
+    assert_eq!(linux(&aq).unwrap_err().code, codes::ENCODER_PARAMS);
+    let tune = serde_json::from_str::<Tune>(r#"{"kind":"svt_av1","metric":"vmaf"}"#).unwrap();
+    assert_eq!(tune, Tune::SvtAv1 { metric: SvtAv1Tune::Unknown });
 }
 
 #[test]

@@ -47,6 +47,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
             preset,
             tune: None,
             film_grain: None,
+            tuning: None,
             key_interval: None,
             // 8 bits is made only of a picture the pass states is SDR.
             colour: (bit_depth == BitDepth::Eight).then_some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() }),

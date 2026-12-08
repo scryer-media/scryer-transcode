@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, Title, VideoEncoder};
+use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -41,9 +41,59 @@ pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
 pub const VIDEOTOOLBOX_HDR: &str = "videotoolbox_hdr";
 
+/// SVT-AV1's `ms_ssim` tune.
+pub const MS_SSIM_TUNE: &str = "ms_ssim_tune";
+/// `SvtAv1Tuning.film_grain_denoise`.
+pub const FILM_GRAIN_DENOISE: &str = "film_grain_denoise";
+/// `SvtAv1Tuning.sharpness`.
+pub const SHARPNESS: &str = "sharpness";
+/// `SvtAv1Tuning.variance_boost`.
+pub const VARIANCE_BOOST: &str = "variance_boost";
+/// `SvtAv1Tuning.quant_matrices`.
+pub const QUANT_MATRICES: &str = "quant_matrices";
+/// `SvtAv1Tuning.ac_bias_tenths`.
+pub const AC_BIAS: &str = "ac_bias";
+/// `X265Tuning.psy_rd_hundredths`.
+pub const PSY_RD: &str = "psy_rd";
+/// `X265Tuning.psy_rdoq_hundredths`.
+pub const PSY_RDOQ: &str = "psy_rdoq";
+/// `X265Tuning.aq_mode`.
+pub const AQ_MODE: &str = "aq_mode";
+/// `X265Tuning.aq_strength_hundredths`.
+pub const AQ_STRENGTH: &str = "aq_strength";
+/// `X265Tuning.deblock`.
+pub const DEBLOCK: &str = "deblock";
+/// `X265Tuning.bframes`.
+pub const BFRAMES: &str = "bframes";
+
 /// Every field this build reads.
-pub const ALL: &[&str] =
-    &[BIT_DEPTH, ATTACHMENTS, VIDEO_STREAM, STREAM_ID, SUBTITLE, TITLE, DEFAULT, PROBE, THREADS, RATE_CAP, PAD_EVEN, COVERS, VIDEOTOOLBOX_HDR];
+pub const ALL: &[&str] = &[
+    BIT_DEPTH,
+    ATTACHMENTS,
+    VIDEO_STREAM,
+    STREAM_ID,
+    SUBTITLE,
+    TITLE,
+    DEFAULT,
+    PROBE,
+    THREADS,
+    RATE_CAP,
+    PAD_EVEN,
+    COVERS,
+    VIDEOTOOLBOX_HDR,
+    MS_SSIM_TUNE,
+    FILM_GRAIN_DENOISE,
+    SHARPNESS,
+    VARIANCE_BOOST,
+    QUANT_MATRICES,
+    AC_BIAS,
+    PSY_RD,
+    PSY_RDOQ,
+    AQ_MODE,
+    AQ_STRENGTH,
+    DEBLOCK,
+    BFRAMES,
+];
 
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
@@ -89,6 +139,35 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.encoder == VideoEncoder::HevcVideotoolbox && v.hdr.is_some()) {
             add(VIDEOTOOLBOX_HDR);
+        }
+        if let Some(v) = &self.video {
+            if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
+                add(MS_SSIM_TUNE);
+            }
+            match &v.tuning {
+                Some(Tuning::SvtAv1(t)) => {
+                    let set = [
+                        (t.film_grain_denoise.is_some(), FILM_GRAIN_DENOISE),
+                        (t.sharpness.is_some(), SHARPNESS),
+                        (t.variance_boost.is_some(), VARIANCE_BOOST),
+                        (t.quant_matrices.is_some(), QUANT_MATRICES),
+                        (t.ac_bias_tenths.is_some(), AC_BIAS),
+                    ];
+                    set.into_iter().filter(|(on, _)| *on).for_each(|(_, f)| add(f));
+                }
+                Some(Tuning::X265(t)) => {
+                    let set = [
+                        (t.psy_rd_hundredths.is_some(), PSY_RD),
+                        (t.psy_rdoq_hundredths.is_some(), PSY_RDOQ),
+                        (t.aq_mode.is_some(), AQ_MODE),
+                        (t.aq_strength_hundredths.is_some(), AQ_STRENGTH),
+                        (t.deblock.is_some(), DEBLOCK),
+                        (t.bframes.is_some(), BFRAMES),
+                    ];
+                    set.into_iter().filter(|(on, _)| *on).for_each(|(_, f)| add(f));
+                }
+                None | Some(Tuning::Unknown) => {}
+            }
         }
         for t in &self.tracks {
             let (SideTrack::Copy { stream_id, title, default, .. } | SideTrack::Opus { stream_id, title, default, .. }) = t else { continue };
@@ -171,6 +250,7 @@ mod tests {
             preset: None,
             tune: None,
             film_grain: None,
+            tuning: None,
             key_interval: None,
             colour: None,
             hdr: None,
@@ -219,6 +299,7 @@ mod tests {
                 preset: None,
                 tune: None,
                 film_grain: None,
+                tuning: None,
                 key_interval: None,
                 colour: None,
                 hdr: Some(hdr),

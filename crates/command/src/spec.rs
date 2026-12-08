@@ -274,6 +274,10 @@ pub struct VideoEncode {
     /// SVT-AV1 film grain synthesis level, 1 to [`MAX_FILM_GRAIN`].
     #[serde(default)]
     pub film_grain: Option<u8>,
+    /// Content tuning in the encoder's own terms; the kind fits one
+    /// encoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<Tuning>,
     /// Most frames between key frames.
     #[serde(default)]
     pub key_interval: Option<u32>,
@@ -433,9 +437,160 @@ pub enum Tune {
 pub enum SvtAv1Tune {
     VisualQuality,
     Psnr,
+    /// Constant rate factor only.
     Ssim,
+    /// Tuned for MS-SSIM and SSIMULACRA2; constant rate factor only.
+    MsSsim,
     #[serde(other)]
     Unknown,
+}
+
+/// Encoder settings that fit a kind of content, beside the rate, preset
+/// and tune. Each kind fits one encoder; a value left out keeps the
+/// encoder's own (or its preset's and tune's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Tuning {
+    SvtAv1(SvtAv1Tuning),
+    X265(X265Tuning),
+    #[serde(other)]
+    Unknown,
+}
+
+/// Highest SVT-AV1 `sharpness`, either way.
+pub const MAX_SVT_SHARPNESS: i8 = 7;
+/// Highest SVT-AV1 `ac-bias`, in tenths (8.0).
+pub const MAX_SVT_AC_BIAS_TENTHS: u8 = 80;
+/// Highest SVT-AV1 quantisation matrix level (the flattest).
+pub const MAX_SVT_QM_LEVEL: u8 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SvtAv1Tuning {
+    /// `film-grain-denoise`: with film grain set, encode the denoised
+    /// picture (true) or the source as it is (false, SVT-AV1's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_grain_denoise: Option<bool>,
+    /// `sharpness`: below 0 smoother, above 0 sharper, to
+    /// [`MAX_SVT_SHARPNESS`] either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<i8>,
+    /// Variance boost on: more quality for flat, low-contrast blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_boost: Option<VarianceBoost>,
+    /// Quantisation matrices on, between these levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant_matrices: Option<QuantMatrices>,
+    /// `ac-bias` in tenths, to [`MAX_SVT_AC_BIAS_TENTHS`]: how far the
+    /// rate-distortion choice favours keeping high-frequency detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac_bias_tenths: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VarianceBoost {
+    /// `variance-boost-strength`, 1 (mild) to 4 (aggressive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<u8>,
+    /// `variance-octile`, 1 to 8: which share of a block's 8x8 parts must
+    /// be flat for it to be boosted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub octile: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<VarianceCurve>,
+}
+
+/// `variance-boost-curve`. The still-picture curve is not offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VarianceCurve {
+    Default,
+    LowMediumContrast,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `qm-min` and `qm-max`, 0 to [`MAX_SVT_QM_LEVEL`], `min` no higher than
+/// `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantMatrices {
+    pub min: u8,
+    pub max: u8,
+}
+
+/// Highest x265 `psy-rd`, in hundredths (5.0).
+pub const MAX_X265_PSY_RD_HUNDREDTHS: u16 = 500;
+/// Highest x265 `psy-rdoq`, in hundredths (50.0).
+pub const MAX_X265_PSY_RDOQ_HUNDREDTHS: u16 = 5000;
+/// Highest x265 `aq-strength`, in hundredths (3.0).
+pub const MAX_X265_AQ_STRENGTH_HUNDREDTHS: u16 = 300;
+/// Highest x265 deblocking offset, either way.
+pub const MAX_X265_DEBLOCK: i8 = 6;
+/// Most consecutive x265 B-frames.
+pub const MAX_X265_BFRAMES: u8 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct X265Tuning {
+    /// `psy-rd` in hundredths, to [`MAX_X265_PSY_RD_HUNDREDTHS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psy_rd_hundredths: Option<u16>,
+    /// `psy-rdoq` in hundredths, to [`MAX_X265_PSY_RDOQ_HUNDREDTHS`].
+    /// x265 reads it only at the presets that turn on `rdoq-level` (slow
+    /// and slower ones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psy_rdoq_hundredths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aq_mode: Option<X265AqMode>,
+    /// `aq-strength` in hundredths, to [`MAX_X265_AQ_STRENGTH_HUNDREDTHS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aq_strength_hundredths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deblock: Option<Deblock>,
+    /// `bframes`, to [`MAX_X265_BFRAMES`] and below the preset's lookahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bframes: Option<u8>,
+}
+
+/// x265 `aq-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X265AqMode {
+    Off,
+    Variance,
+    AutoVariance,
+    /// Auto-variance with a bias to dark scenes.
+    AutoVarianceDarkBias,
+    /// Variance weighted by edge density.
+    AutoVarianceEdge,
+    #[serde(other)]
+    Unknown,
+}
+
+/// x265 deblocking offsets, -[`MAX_X265_DEBLOCK`] to [`MAX_X265_DEBLOCK`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deblock {
+    pub tc: i8,
+    pub beta: i8,
+}
+
+impl X265Speed {
+    /// x265's lookahead depth at this preset; B-frame runs stay below it.
+    pub fn lookahead(self) -> u8 {
+        use X265Speed::*;
+        match self {
+            Ultrafast => 5,
+            Superfast => 10,
+            Veryfast | Faster | Fast => 15,
+            Medium | Unknown => 20,
+            Slow => 25,
+            Slower | Veryslow => 40,
+            Placebo => 60,
+        }
+    }
+
+    /// Whether the preset turns on `rdoq-level`, which `psy-rdoq` needs.
+    pub fn rdoq(self) -> bool {
+        matches!(self, X265Speed::Slow | X265Speed::Slower | X265Speed::Veryslow | X265Speed::Placebo)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -797,6 +952,95 @@ impl RateCap {
     }
 }
 
+impl SvtAv1Tuning {
+    fn validate(self, film_grain: Option<u8>) -> Result<(), Refusal> {
+        if self.film_grain_denoise.is_some() && film_grain.is_none() {
+            return params("film grain denoise needs film grain");
+        }
+        if self.sharpness.is_some_and(|s| !(-MAX_SVT_SHARPNESS..=MAX_SVT_SHARPNESS).contains(&s)) {
+            return params("SVT-AV1 sharpness is -7 to 7");
+        }
+        if let Some(b) = self.variance_boost {
+            if b.strength.is_some_and(|s| !(1..=4).contains(&s)) {
+                return params("variance boost strength is 1 to 4");
+            }
+            if b.octile.is_some_and(|o| !(1..=8).contains(&o)) {
+                return params("variance octile is 1 to 8");
+            }
+            if b.curve == Some(VarianceCurve::Unknown) {
+                return params("a variance boost curve this worker does not know");
+            }
+        }
+        if let Some(q) = self.quant_matrices
+            && (q.max > MAX_SVT_QM_LEVEL || q.min > q.max)
+        {
+            return params("quantisation matrix levels are 0 to 15, the lowest first");
+        }
+        if self.ac_bias_tenths.is_some_and(|a| a > MAX_SVT_AC_BIAS_TENTHS) {
+            return params("SVT-AV1 AC bias is 0.0 to 8.0");
+        }
+        Ok(())
+    }
+}
+
+impl X265Tuning {
+    fn validate(self, preset: Option<Preset>, tune: Option<Tune>) -> Result<(), Refusal> {
+        let tune = match tune {
+            Some(Tune::X265 { tune }) => Some(tune),
+            _ => None,
+        };
+        let speed = match preset {
+            Some(Preset::X265 { speed }) => speed,
+            _ => X265Speed::Medium,
+        };
+        let psy = self.psy_rd_hundredths.is_some() || self.psy_rdoq_hundredths.is_some();
+        let aq = self.aq_mode.is_some() || self.aq_strength_hundredths.is_some();
+        if self.psy_rd_hundredths.is_some_and(|p| p > MAX_X265_PSY_RD_HUNDREDTHS) {
+            return params("x265 psy-rd is 0.00 to 5.00");
+        }
+        if let Some(p) = self.psy_rdoq_hundredths {
+            if p > MAX_X265_PSY_RDOQ_HUNDREDTHS {
+                return params("x265 psy-rdoq is 0.00 to 50.00");
+            }
+            if !speed.rdoq() {
+                return params("x265 psy-rdoq acts only at the slow presets and slower");
+            }
+        }
+        // The psnr and ssim tunes turn psy off; the grain tune sets its own
+        // psy and aq, and its guide warns that changing them strobes grain.
+        if psy && matches!(tune, Some(X265Tune::Psnr | X265Tune::Ssim | X265Tune::Grain)) {
+            return params("x265's psnr, ssim and grain tunes set psy themselves");
+        }
+        if aq && tune == Some(X265Tune::Grain) {
+            return params("x265's grain tune sets adaptive quantisation itself");
+        }
+        if self.aq_mode == Some(X265AqMode::Unknown) {
+            return params("an x265 aq mode this worker does not know");
+        }
+        if let Some(s) = self.aq_strength_hundredths {
+            if s > MAX_X265_AQ_STRENGTH_HUNDREDTHS {
+                return params("x265 aq-strength is 0.00 to 3.00");
+            }
+            if self.aq_mode == Some(X265AqMode::Off) {
+                return params("x265 aq-strength with adaptive quantisation off");
+            }
+        }
+        if let Some(d) = self.deblock
+            && (!(-MAX_X265_DEBLOCK..=MAX_X265_DEBLOCK).contains(&d.tc) || !(-MAX_X265_DEBLOCK..=MAX_X265_DEBLOCK).contains(&d.beta))
+        {
+            return params("x265 deblocking offsets are -6 to 6");
+        }
+        if let Some(b) = self.bframes {
+            // The zerolatency tune has no lookahead.
+            let lookahead = if tune == Some(X265Tune::Zerolatency) { 0 } else { speed.lookahead() };
+            if b > MAX_X265_BFRAMES || (b > 0 && b >= lookahead) {
+                return params("x265 B-frames are 0 to 16 and below the preset's lookahead");
+            }
+        }
+        Ok(())
+    }
+}
+
 impl VideoEncode {
     fn validate(&self) -> Result<(), Refusal> {
         let e = self.encoder;
@@ -855,6 +1099,12 @@ impl VideoEncode {
         }
         match self.tune {
             None => {}
+            // SVT-AV1 refuses its SSIM tunes in a bit rate mode.
+            Some(Tune::SvtAv1 { metric: SvtAv1Tune::Ssim | SvtAv1Tune::MsSsim })
+                if e == VideoEncoder::SvtAv1 && matches!(self.rate, Some(RateControl::Bitrate { .. })) =>
+            {
+                return params("SVT-AV1's SSIM tunes need a constant rate factor");
+            }
             Some(Tune::SvtAv1 { metric }) if e == VideoEncoder::SvtAv1 && metric != SvtAv1Tune::Unknown => {}
             Some(Tune::X265 { tune }) if e == VideoEncoder::X265 && tune != X265Tune::Unknown => {}
             Some(_) => return params("a tune the encoder does not take"),
@@ -863,6 +1113,12 @@ impl VideoEncode {
             && (e != VideoEncoder::SvtAv1 || g == 0 || g > MAX_FILM_GRAIN)
         {
             return params("film grain is SVT-AV1's, 1 to 50");
+        }
+        match self.tuning {
+            None => {}
+            Some(Tuning::SvtAv1(t)) if e == VideoEncoder::SvtAv1 => t.validate(self.film_grain)?,
+            Some(Tuning::X265(t)) if e == VideoEncoder::X265 => t.validate(self.preset, self.tune)?,
+            Some(_) => return params("a tuning the encoder does not take"),
         }
         if let Some(c) = self.colour
             && (c.primaries == Some(Primaries::Unknown)

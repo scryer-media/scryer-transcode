@@ -26,6 +26,7 @@ fn spec() -> PassSpec {
             preset: q.preset,
             tune: None,
             film_grain: None,
+            tuning: None,
             key_interval: None,
             colour: None,
             hdr: None,
