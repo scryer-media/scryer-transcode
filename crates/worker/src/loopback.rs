@@ -446,7 +446,10 @@ mod tests {
         assert!(get(lb.port, "/s/00").await.starts_with("HTTP/1.1 404"));
         drop(route);
         assert_eq!(get(lb.port, &path).await, "", "a dropped route serves no one");
-        assert_eq!(lb.open.available_permits(), MAX_CONNECTIONS);
+        // A slot comes back when its connection task ends, which can be
+        // after the client has read the close: wait for every slot.
+        let all = tokio::time::timeout(Duration::from_secs(60), lb.open.acquire_many(MAX_CONNECTIONS as u32)).await;
+        drop(all.expect("every slot is released").unwrap());
         cache.close(true);
         shutdown.cancel();
         let _ = std::fs::remove_dir_all(&d);
