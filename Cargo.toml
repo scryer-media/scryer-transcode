@@ -6,7 +6,7 @@ exclude = ["fuzz"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.89"
-version = "0.1.0"
+version = "0.1.1"
 publish = false
 license = "GPL-3.0-or-later"
 repository = "https://github.com/scryer-media/scryer-transcode"
