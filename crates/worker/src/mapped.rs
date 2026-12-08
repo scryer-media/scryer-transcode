@@ -129,6 +129,12 @@ pub fn open(m: &MappedSource, job_size: u64, scratch_roots: &[PathBuf]) -> Resul
     // O_NONBLOCK the open returns and the type check below refuses it.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NONBLOCK | libc::O_NOCTTY);
+    // Windows refuses to open a folder without this flag, with the same
+    // error as a file the worker may not read; with it the open succeeds and
+    // the type check below refuses the folder. It grants no access the
+    // worker's token does not already have enabled.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
     let mut file = match o.open(&m.path) {
         Ok(f) => f,
         Err(e) => return no(open_error(e.kind()), format!("the file could not be opened ({:?})", e.kind())),
@@ -264,7 +270,9 @@ mod tests {
         let p = d.join("src.mkv");
         std::fs::write(&p, data(5000)).unwrap();
         let o = open(&describe(&p), 5000, &[]).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&p).unwrap().set_len(4000).unwrap();
+        // Opened to write, not to append: on Windows a handle opened to
+        // append may not change the file's length.
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(4000).unwrap();
         assert_eq!(o.still_whole().unwrap_err().code, codes::READ_FAILED);
         #[cfg(unix)]
         {
