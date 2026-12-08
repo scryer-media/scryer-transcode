@@ -55,8 +55,8 @@ use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, clien
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
-    CrcAnswer, CrcQuery, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, SourceMode, SourceUse,
-    encode_notice,
+    CrcAnswer, CrcQuery, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, Ran,
+    SourceMode, SourceUse, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
@@ -856,6 +856,7 @@ impl Worker {
             guard_stream: None,
             source: None,
             attachments: None,
+            ran: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1207,6 +1208,7 @@ impl Worker {
                 guard_stream: None,
                 source: None,
                 attachments: None,
+                ran: None,
             };
             #[cfg(feature = "fault-injection")]
             me.injected_fault(&hh.job);
@@ -1236,6 +1238,7 @@ impl Worker {
                 guard_stream: None,
                 source: None,
                 attachments: None,
+                ran: None,
             },
         };
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1348,6 +1351,7 @@ impl Worker {
             guard_stream: None,
             source: None,
             attachments: None,
+            ran: None,
         }
     }
 
@@ -1429,8 +1433,13 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, fork, listed, decoders, encoders) = {
+        let (devices, release, fork, listed, decoders, encoders, identity) = {
             let f = self.facts.locked();
+            // The ffmpeg this pass runs, as the check-in shows it.
+            let identity = match &f.probed.ffmpeg {
+                Some(x) => FfmpegIdentity::of(x),
+                None => FfmpegIdentity::of(&Ffmpeg::missing(self.cfg.ffmpeg_source)),
+            };
             let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
             // Each listing, when it was read.
             let read = |l: Listing| ffmpeg.filter(|x| !x.capabilities.unavailable.contains(&l));
@@ -1438,7 +1447,7 @@ impl Worker {
             let names = |v: &[checkin::CodecEntry]| v.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
             let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
-            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), ffmpeg.and_then(|x| x.fork), listed, decoders, encoders)
+            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), ffmpeg.and_then(|x| x.fork), listed, decoders, encoders, identity)
         };
         let filters = match &listed {
             Some(l) => Filters::Listed(l),
@@ -1519,7 +1528,7 @@ impl Worker {
         if let PassSource::Link { url, .. } = &source {
             self.log.add_secret(url);
         }
-        let r = self.spawn_pass(h, run, &resolved, &dialect, dir, &source, report).await;
+        let r = self.spawn_pass(h, run, &resolved, identity, &dialect, dir, &source, report).await;
         if let PassSource::Link { url, .. } = &source {
             self.log.forget_secret(url);
         }
@@ -1536,6 +1545,7 @@ impl Worker {
         h: &Arc<HeldJob>,
         run: u32,
         resolved: &guard::Command,
+        identity: FfmpegIdentity,
         dialect: &Dialect,
         dir: &Path,
         source: &PassSource,
@@ -1574,6 +1584,7 @@ impl Worker {
         if let (Some(pid), PassSource::Link { route, .. }) = (child.id(), source) {
             route.set_pid(pid);
         }
+        report.ran = Some(Ran::new(&resolved.shown, identity));
         let list = resolved.segment_list;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take().expect("piped");

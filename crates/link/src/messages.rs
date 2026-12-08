@@ -403,6 +403,109 @@ pub struct PassReport {
     /// could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<u32>,
+    /// What ffmpeg ran, once it started; `None` for a pass refused or
+    /// failed before ffmpeg started, and from a worker that does not report
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<Ran>,
+}
+
+/// Most arguments [`Ran::argv`] holds.
+pub const MAX_RAN_ARGS: usize = 4096;
+/// Longest argument in [`Ran::argv`], in bytes.
+pub const MAX_RAN_ARG: usize = 64 * 1024;
+/// Most bytes of all of [`Ran::argv`]'s arguments together.
+pub const MAX_RAN_ARGV_BYTES: usize = 256 * 1024;
+
+/// The ffmpeg command a pass ran, and the ffmpeg that ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ran {
+    /// The arguments after the program, as the worker shows them: the
+    /// source is `<source>`, a device is its check-in id, and every other
+    /// path is a fixed name in the run's folder. No path of the worker's
+    /// own appears.
+    pub argv: Vec<String>,
+    /// The arguments past the bounds were cut: an argument longer than
+    /// [`MAX_RAN_ARG`] keeps its first bytes, and arguments past
+    /// [`MAX_RAN_ARGS`] or [`MAX_RAN_ARGV_BYTES`] are left out. The ones
+    /// kept are exact otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    pub ffmpeg: FfmpegIdentity,
+}
+
+/// Which ffmpeg ran a pass, from the worker's own probe of it (the one its
+/// check-in carries).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfmpegIdentity {
+    /// ffmpeg's version line, for people, at most
+    /// [`crate::checkin::MAX_TEXT`] bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The release read from the version line; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::checkin::FfmpegRelease>,
+    /// The fix level when this ffmpeg is Scryer's own build; `None` for any
+    /// other build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<crate::checkin::ForkLevel>,
+    pub source: crate::checkin::FfmpegSource,
+}
+
+impl FfmpegIdentity {
+    /// The identity of the ffmpeg a check-in describes, its version line
+    /// scrubbed and cut to the bound.
+    pub fn of(ffmpeg: &crate::checkin::Ffmpeg) -> Self {
+        let mut version = ffmpeg.version.clone();
+        if let Some(v) = &mut version {
+            crate::text::scrub(v);
+            crate::text::cut(v, crate::checkin::MAX_TEXT);
+        }
+        Self { version, release: ffmpeg.release, fork: ffmpeg.fork, source: ffmpeg.source }
+    }
+}
+
+impl Ran {
+    /// What a worker reports for `shown` run by `ffmpeg`, scrubbed and cut
+    /// to the bounds.
+    pub fn new(shown: &[String], ffmpeg: FfmpegIdentity) -> Self {
+        let mut cut = false;
+        let mut total = 0;
+        let mut argv = Vec::with_capacity(shown.len().min(MAX_RAN_ARGS));
+        for a in shown {
+            let mut a = a.clone();
+            crate::text::scrub(&mut a);
+            if a.len() > MAX_RAN_ARG {
+                crate::text::cut(&mut a, MAX_RAN_ARG);
+                cut = true;
+            }
+            if argv.len() == MAX_RAN_ARGS || total + a.len() > MAX_RAN_ARGV_BYTES {
+                cut = true;
+                break;
+            }
+            total += a.len();
+            argv.push(a);
+        }
+        Self { argv, cut, ffmpeg }
+    }
+
+    fn validate(&self) -> Result<(), LinkError> {
+        let bad = |what: String| Err(LinkError::new(ErrorKind::ReportInvalid, what));
+        if self.argv.len() > MAX_RAN_ARGS {
+            return bad(format!("more than {MAX_RAN_ARGS} ffmpeg arguments"));
+        }
+        if self.argv.iter().any(|a| a.len() > MAX_RAN_ARG) || self.argv.iter().map(String::len).sum::<usize>() > MAX_RAN_ARGV_BYTES {
+            return bad("ffmpeg arguments past their bounds".into());
+        }
+        if !self.argv.iter().all(|a| crate::text::is_clean(a)) {
+            return Err(LinkError::new(ErrorKind::TextUnprintable, "ffmpeg arguments"));
+        }
+        match &self.ffmpeg.version {
+            Some(v) if v.len() > crate::checkin::MAX_TEXT => bad("ffmpeg version line too long".into()),
+            Some(v) if !crate::text::is_clean(v) => Err(LinkError::new(ErrorKind::TextUnprintable, "ffmpeg version line")),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Where a pass read its source from.
@@ -441,9 +544,9 @@ fn is_code(c: &str) -> bool {
 
 /// Longest [`PassReport::detail`], in bytes.
 pub const MAX_DETAIL: usize = 32 * 1024;
-/// Largest encoded [`PassReport`]: room for a detail of quotes and
-/// backslashes (each escaped to two bytes) and the problems.
-pub const MAX_REPORT: usize = 128 * 1024;
+/// Largest encoded [`PassReport`]: room for a detail and an argument list
+/// of quotes and backslashes (each escaped to two bytes), and the problems.
+pub const MAX_REPORT: usize = 1024 * 1024;
 
 impl PassReport {
     /// Make `detail` fit [`PassReport::validate`]: `\r\n` and lone `\r`
@@ -502,6 +605,9 @@ impl PassReport {
         }
         if self.source.as_ref().and_then(|s| s.fallback.as_deref()).is_some_and(|c| !is_code(c)) {
             return bad("mapped source code".into());
+        }
+        if let Some(r) = &self.ran {
+            r.validate()?;
         }
         Ok(())
     }
@@ -729,6 +835,111 @@ mod tests {
             guard_stream: None,
             source: None,
             attachments: None,
+            ran: None,
+        }
+    }
+
+    fn scryer_ffmpeg() -> crate::checkin::Ffmpeg {
+        crate::checkin::Ffmpeg {
+            found: true,
+            version: Some("ffmpeg version n8.1-scryer.2 Copyright (c) 2000-2026 the FFmpeg developers".into()),
+            release: Some(crate::checkin::FfmpegRelease { major: 8, minor: 1 }),
+            fork: Some(crate::checkin::ForkLevel(2)),
+            ..crate::checkin::Ffmpeg::missing(crate::checkin::FfmpegSource::Bundled)
+        }
+    }
+
+    /// The command and the ffmpeg identity travel whole within the bounds,
+    /// and are left out when ffmpeg did not start.
+    #[test]
+    fn reports_carry_what_ffmpeg_ran() {
+        let shown: Vec<String> =
+            ["-nostdin", "-i", "<source>", "-c:v", "libx265", "-x265-params", "aq-mode=3:deblock=-1,-1", "pipe:1"].map(String::from).into();
+        let mut r = report("");
+        r.end = PassEnd::PassDone;
+        r.ran = Some(Ran::new(&shown, FfmpegIdentity::of(&scryer_ffmpeg())));
+        let b = r.encode().unwrap();
+        let json = String::from_utf8_lossy(&b).into_owned();
+        assert!(
+            json.contains(r#""ffmpeg":{"version":"ffmpeg version n8.1-scryer.2 Copyright (c) 2000-2026 the FFmpeg developers","release":{"major":8,"minor":1},"fork":2,"source":"bundled"}"#),
+            "{json}"
+        );
+        assert!(!json.contains("\"cut\""), "{json}");
+        let back = PassReport::decode(&b).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.ran.unwrap().argv, shown);
+
+        // Another build: no fork level, no release.
+        let other = crate::checkin::Ffmpeg {
+            version: Some("ffmpeg version N-1234-gabcdef".into()),
+            release: None,
+            fork: None,
+            ..crate::checkin::Ffmpeg::missing(crate::checkin::FfmpegSource::Path)
+        };
+        r.ran = Some(Ran::new(&shown, FfmpegIdentity::of(&other)));
+        let json = String::from_utf8(r.encode().unwrap()).unwrap();
+        assert!(json.contains(r#""ffmpeg":{"version":"ffmpeg version N-1234-gabcdef","source":"path"}"#), "{json}");
+
+        r.ran = None;
+        assert!(!String::from_utf8(r.encode().unwrap()).unwrap().contains("ran"));
+        // An older worker's report has none.
+        let older = String::from_utf8(report("").encode().unwrap()).unwrap();
+        assert_eq!(PassReport::decode(older.as_bytes()).unwrap().ran, None);
+    }
+
+    /// Arguments are scrubbed and cut to the bounds on send, and refused
+    /// past them on arrival; the largest list still fits a report.
+    #[test]
+    fn what_ffmpeg_ran_is_scrubbed_and_bounded() {
+        let ffmpeg = crate::checkin::Ffmpeg { version: Some(format!("ffmpeg\u{202E}{}", "v".repeat(400))), ..scryer_ffmpeg() };
+        let ran = Ran::new(&["-metadata".into(), "title=a\u{202E}b".into()], FfmpegIdentity::of(&ffmpeg));
+        assert_eq!(ran.argv, ["-metadata", "title=a\u{FFFD}b"]);
+        assert!(!ran.cut);
+        let v = ran.ffmpeg.version.as_deref().unwrap();
+        assert!(v.len() <= crate::checkin::MAX_TEXT && v.starts_with("ffmpeg\u{FFFD}v"), "{v}");
+
+        // One long argument keeps its first bytes.
+        let ran = Ran::new(&["-segment_times".into(), "1".repeat(MAX_RAN_ARG + 5)], FfmpegIdentity::of(&ffmpeg));
+        assert!(ran.cut);
+        assert_eq!(ran.argv[1].len(), MAX_RAN_ARG);
+        // Too many arguments, or too many bytes: the list ends early.
+        let many = vec!["-y".to_string(); MAX_RAN_ARGS + 1];
+        let ran = Ran::new(&many, FfmpegIdentity::of(&ffmpeg));
+        assert!(ran.cut && ran.argv.len() == MAX_RAN_ARGS);
+        let big = vec!["x".repeat(MAX_RAN_ARG); 5];
+        let ran = Ran::new(&big, FfmpegIdentity::of(&ffmpeg));
+        assert!(ran.cut && ran.argv.len() == MAX_RAN_ARGV_BYTES / MAX_RAN_ARG);
+
+        // The worst case: every byte escaped, the longest detail beside it.
+        let quotes = vec!["\"\\".repeat(MAX_RAN_ARG / 2); 8];
+        let mut r = report(&"\"".repeat(MAX_DETAIL));
+        r.ran = Some(Ran::new(&quotes, FfmpegIdentity::of(&ffmpeg)));
+        assert_eq!(r.ran.as_ref().unwrap().argv.iter().map(String::len).sum::<usize>(), MAX_RAN_ARGV_BYTES);
+        assert!(PassReport::decode(&r.encode().unwrap()).is_ok());
+        let mut r = report("");
+        r.ran = Some(Ran::new(&vec!["\"".to_string(); MAX_RAN_ARGS], FfmpegIdentity::of(&ffmpeg)));
+        assert!(PassReport::decode(&r.encode().unwrap()).is_ok());
+
+        // Past the bounds, or unclean, on arrival.
+        let ok = Ran::new(&["-y".into()], FfmpegIdentity::of(&scryer_ffmpeg()));
+        let bad = [
+            Ran { argv: vec!["-y".into(); MAX_RAN_ARGS + 1], ..ok.clone() },
+            Ran { argv: vec!["x".repeat(MAX_RAN_ARG + 1)], ..ok.clone() },
+            Ran { argv: vec!["x".repeat(MAX_RAN_ARG); 5], ..ok.clone() },
+            Ran { ffmpeg: FfmpegIdentity { version: Some("v".repeat(crate::checkin::MAX_TEXT + 1)), ..ok.ffmpeg.clone() }, ..ok.clone() },
+        ];
+        for (i, ran) in bad.into_iter().enumerate() {
+            let mut r = report("");
+            r.ran = Some(ran);
+            assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid, "case {i}");
+        }
+        for ran in [
+            Ran { argv: vec!["a\u{1b}[31m".into()], ..ok.clone() },
+            Ran { ffmpeg: FfmpegIdentity { version: Some("a\u{202E}".into()), ..ok.ffmpeg.clone() }, ..ok.clone() },
+        ] {
+            let mut r = report("");
+            r.ran = Some(ran);
+            assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::TextUnprintable);
         }
     }
 
