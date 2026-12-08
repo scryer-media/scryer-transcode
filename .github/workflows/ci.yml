@@ -70,12 +70,17 @@ jobs:
       # Linux tests make their sources with the distribution's ffmpeg and run
       # the passes on Scryer's ffmpeg, at the released version
       # container/ffmpeg-version names: its signature and checksums are
-      # verified before it is used.
+      # verified before it is used. Quick Sync (libvpl) is in the x86_64
+      # build only; the aarch64 build has none, and Ubuntu ships no arm64
+      # libvpl2.
       - name: ffmpeg that makes the test sources, and the libraries Scryer's ffmpeg loads
         if: runner.os == 'Linux'
         run: |
+          set -eu
+          libs="libva2 libva-drm2 libdrm2 libvulkan1"
+          if [ "$(uname -m)" = x86_64 ]; then libs="$libs libvpl2"; fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg zstd jq libva2 libva-drm2 libdrm2 libvpl2 libvulkan1
+          sudo apt-get install -y --no-install-recommends ffmpeg zstd jq $libs
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: runner.os == 'Linux'
         with:
