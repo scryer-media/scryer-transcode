@@ -68,11 +68,11 @@ fn a_turned_source_keeps_its_stored_picture_and_its_turn() {
     assert_eq!(shape(&out), (Some(W), Some(H), Some(90.0)));
 
     // Without it ffmpeg turns the pixels and drops the turn: the source is
-    // the case.
+    // the case. The fixture ffmpeg shows it, losslessly: a pass never runs
+    // without -noautorotate, so the ffmpeg under test is not asked to.
     let turned = dir.join("autorotate");
     std::fs::create_dir_all(&turned).unwrap();
-    let argv: Vec<String> = local_argv(&spec(), &src, &turned, &turned.join("side.mkv")).into_iter().filter(|a| a != "-noautorotate").collect();
-    run_under_test(&argv);
+    run_fixture(&["-i", &src.display().to_string(), "-map", "0:V:0", "-c:v", "ffv1", &turned.join("v0000.mkv").display().to_string()].map(String::from));
     assert_eq!(shape(&turned), (Some(H), Some(W), None));
     let _ = std::fs::remove_dir_all(&dir);
 }
