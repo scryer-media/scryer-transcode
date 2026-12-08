@@ -3,124 +3,9 @@
 use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
+pub use scryer_transcode_command::{HwFamily, PassSpec};
+
 use crate::error::{ErrorKind, LinkError};
-
-/// Hardware families the core knows how to compose a pipeline for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HwFamily {
-    Vaapi,
-    Qsv,
-    Nvenc,
-    Videotoolbox,
-    Vulkan,
-    Amf,
-    /// A family a newer worker knows and this build does not.
-    #[serde(other)]
-    Unknown,
-}
-
-impl HwFamily {
-    pub fn of_encoder(name: &str) -> Option<Self> {
-        Some(match name.rsplit('_').next()? {
-            "vaapi" => Self::Vaapi,
-            "qsv" => Self::Qsv,
-            "nvenc" => Self::Nvenc,
-            "videotoolbox" => Self::Videotoolbox,
-            "vulkan" => Self::Vulkan,
-            "amf" => Self::Amf,
-            _ => return None,
-        })
-    }
-
-    /// The `-hwaccel` name and `-hwaccel_output_format` for decode.
-    pub fn hwaccel(self) -> Option<(&'static str, &'static str)> {
-        Some(match self {
-            Self::Vaapi => ("vaapi", "vaapi"),
-            Self::Qsv => ("qsv", "qsv"),
-            Self::Nvenc => ("cuda", "cuda"),
-            Self::Videotoolbox => ("videotoolbox", "videotoolbox_vld"),
-            Self::Vulkan => ("vulkan", "vulkan"),
-            Self::Amf => ("d3d11va", "d3d11"),
-            Self::Unknown => return None,
-        })
-    }
-}
-
-/// One ffmpeg argument. Only `Lit` is free text, and the worker's guard
-/// vets it; everything that names a file or a location is typed, so the
-/// worker resolves it and can bound it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Arg {
-    Lit(String),
-    /// A plain file name inside the run's own scratch folder.
-    Scratch(String),
-    /// A hardware device by the id the worker's check-in gave it. The worker
-    /// resolves it to the device and accepts only a device one of its own
-    /// probes proved; device paths never travel on the link.
-    Device(String),
-    /// The job's source as the worker serves it to its own ffmpeg. Only
-    /// valid as an input, right after `-f <one of SOURCE_FORMATS>`.
-    LinkInput,
-    /// ffmpeg's standard output (`pipe:1`): the pass's side stream. Only
-    /// valid as the last argument.
-    Stdout,
-    /// A filter chain (after `-vf`, `-af`, `-filter`) or a bitstream filter
-    /// list (after `-bsf`). The worker checks each filter and option against
-    /// its lists and writes the text ffmpeg parses itself: values never
-    /// carry ffmpeg's quoting or escapes.
-    Filters(Vec<Filter>),
-}
-
-/// One filter or bitstream filter and its options, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Filter {
-    pub name: String,
-    #[serde(default)]
-    pub options: Vec<FilterOption>,
-}
-
-/// `key=value`. Options are always named: positional values are not sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilterOption {
-    pub key: String,
-    pub value: String,
-}
-
-/// The text ffmpeg parses for a filter chain or bitstream filter list:
-/// `name=key=value:key=value,name...`, with each `,` inside a value escaped
-/// once for the list level. This is exact only for values that hold none of
-/// ffmpeg's other special characters (`\ ' : = ; [ ]` and spaces), which is
-/// what the worker's guard accepts.
-pub fn render_filters(fs: &[Filter]) -> String {
-    let mut out = String::new();
-    for (i, f) in fs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&f.name);
-        for (j, o) in f.options.iter().enumerate() {
-            out.push(if j == 0 { '=' } else { ':' });
-            out.push_str(&o.key);
-            out.push('=');
-            out.push_str(&o.value.replace(',', "\\,"));
-        }
-    }
-    out
-}
-
-impl Filter {
-    pub fn new(name: &str) -> Self {
-        Filter { name: name.into(), options: vec![] }
-    }
-
-    /// Adds `key=value`.
-    pub fn opt(mut self, key: &str, value: impl Into<String>) -> Self {
-        self.options.push(FilterOption { key: key.into(), value: value.into() });
-        self
-    }
-}
 
 /// One pre-fetched unit of the source (index in `UNIT`s).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,22 +31,30 @@ pub enum Push {
         slice_units: Option<u32>,
     },
     /// Run one pass of the job: one ffmpeg that reads the source once from
-    /// where its arguments seek to. Each video segment named in
-    /// `segment_list` (a scratch file ffmpeg appends to when it closes a
-    /// segment) goes up as `r<run>-v<n>` and leaves the scratch once the
-    /// core accepts it; ffmpeg's standard output goes up as `r<run>-side`
-    /// as it is produced.
+    /// the spec's seek on. The worker translates the spec into its own
+    /// ffmpeg's command line. Each encoded video segment goes up as
+    /// `r<run>-v<n>` and leaves the scratch once the core accepts it; the
+    /// side tracks go up as `r<run>-side` as ffmpeg produces them.
     ///
     /// `keep_from`: the source byte a restart of this run would read from;
     /// the worker keeps the source from there on. Each accepted segment's
     /// finish answers with the next one (`x-keep-from`).
+    ///
+    /// `mapped`: the source as a file on the worker's host. When the
+    /// worker confirms it is the job's source, ffmpeg reads the file and
+    /// the pass makes no source reads over the link; otherwise the pass
+    /// reads over the link and its report says why
+    /// ([`PassReport::source`]). A worker that does not know the field
+    /// ignores it.
     Pass {
         job: String,
         run: u32,
-        args: Vec<Arg>,
-        segment_list: Option<String>,
+        /// Boxed only to keep `Push` small; encoded as the spec itself.
+        spec: Box<PassSpec>,
         #[serde(default)]
         keep_from: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mapped: Option<crate::mapped::MappedSource>,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -173,9 +66,132 @@ pub enum Push {
     Recheck,
     /// The least severe log level the worker sends from now on.
     LogLevel { level: crate::log::Level },
+    /// The operator released a job this worker parked: the worker forgets
+    /// its strikes and stops reporting it, and takes it again when pushed.
+    ReleaseParked { job: String },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
+}
+
+/// What the worker sends up the control stream (the request body of
+/// `POST /v1/control`), framed by [`encode_notice`] and read with
+/// [`NoticeReader`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice", rename_all = "snake_case")]
+pub enum Notice {
+    /// The worker did not take a pushed job; nothing of it runs and any
+    /// pass of it ends `PASS_NOT_HELD`. `held` names the job the worker
+    /// holds when that is the reason; that job is not affected.
+    JobRefused {
+        job: String,
+        reason: JobRefusal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<String>,
+    },
+    /// How far a running pass has encoded: the output time ffmpeg reports
+    /// (`out_time_us`, counted from the pass's first output timestamp), in
+    /// µs. Sent at most every [`PROGRESS_NOTICE_EVERY_SECS`] and only when it
+    /// rose. A core that does not know it ignores it.
+    PassProgress { job: String, run: u32, encoded_us: u64 },
+    /// A notice a newer worker sends that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The least time between two [`Notice::PassProgress`] of one pass.
+pub const PROGRESS_NOTICE_EVERY_SECS: u64 = 2;
+
+/// Why a worker did not take a pushed job. A released code is never renamed
+/// or reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JobRefusal {
+    /// The worker holds another job; a worker holds one at a time.
+    #[serde(rename = "JOB_WORKER_HOLDS_ANOTHER")]
+    WorkerHoldsAnother,
+    /// The job's source size is outside what a worker takes.
+    #[serde(rename = "JOB_SOURCE_SIZE_OUT_OF_RANGE")]
+    SourceSizeOutOfRange,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Largest notice JSON.
+pub const MAX_NOTICE: usize = 4096;
+
+impl Notice {
+    pub fn validate(&self) -> Result<(), LinkError> {
+        let bad = |what: &str| Err(LinkError::new(ErrorKind::NoticeInvalid, what.to_string()));
+        match self {
+            Self::JobRefused { job, held, .. } => {
+                if !crate::api::valid_id(job) {
+                    return bad("job id");
+                }
+                if held.as_deref().is_some_and(|h| !crate::api::valid_id(h)) {
+                    return bad("held job id");
+                }
+                Ok(())
+            }
+            Self::PassProgress { job, .. } => {
+                if !crate::api::valid_id(job) {
+                    return bad("job id");
+                }
+                Ok(())
+            }
+            Self::Unknown => Ok(()),
+        }
+    }
+}
+
+/// `u32 json length || json`, checked against [`Notice::validate`] and
+/// [`MAX_NOTICE`].
+pub fn encode_notice(n: &Notice) -> Result<Bytes, LinkError> {
+    n.validate()?;
+    let json = serde_json::to_vec(n).map_err(|e| LinkError::new(ErrorKind::NoticeInvalid, e.to_string()))?;
+    if json.len() > MAX_NOTICE {
+        return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("{} bytes", json.len())));
+    }
+    let mut b = BytesMut::with_capacity(4 + json.len());
+    b.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    b.extend_from_slice(&json);
+    Ok(b.freeze())
+}
+
+/// Splits the worker's side of the control stream into notices. The length
+/// is checked as soon as its four bytes are in, before anything is buffered
+/// toward it; every notice is validated.
+#[derive(Default)]
+pub struct NoticeReader {
+    buf: BytesMut,
+}
+
+impl NoticeReader {
+    pub fn feed(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// Bytes buffered toward the next notice.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn next_notice(&mut self) -> Result<Option<Notice>, LinkError> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let jl = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if jl > MAX_NOTICE {
+            return Err(LinkError::new(ErrorKind::BodyTooLarge, format!("notice of {jl} bytes")));
+        }
+        if self.buf.len() < 4 + jl {
+            return Ok(None);
+        }
+        self.buf.advance(4);
+        let json = self.buf.split_to(jl);
+        let n: Notice = serde_json::from_slice(&json).map_err(|e| LinkError::new(ErrorKind::NoticeInvalid, e.to_string()))?;
+        n.validate()?;
+        Ok(Some(n))
+    }
 }
 
 /// `POST /v1/crcs/{handle}` after a worker restart: the units the worker
@@ -245,12 +261,26 @@ pub enum PassEnd {
     PassRefused,
     /// ffmpeg exited non-zero or was killed by a signal.
     PassFfmpegFailed,
-    /// No source read, output or log line for the stall limit; ffmpeg stopped.
+    /// No source read, output or progress for the stall limit; ffmpeg stopped.
     PassStalled,
     /// An upload failed; ffmpeg stopped.
     PassUploadFailed,
     /// The worker could not start or watch ffmpeg.
     PassWorkerError,
+    /// ffmpeg exited 0, but a source read it asked for failed, so what it
+    /// wrote may be cut short. Nothing of the pass is finished. Reading a
+    /// mapped source, also: the file failed or went away during the pass,
+    /// whatever ffmpeg's exit ([`crate::mapped::codes::READ_FAILED`]).
+    PassSourceFailed,
+    /// The scratch fell below its floor while the pass ran; ffmpeg stopped
+    /// before the disk filled.
+    PassScratchLow,
+    /// The core cancelled the job or the worker is shutting down; ffmpeg
+    /// stopped.
+    PassCancelled,
+    /// The worker itself failed (a panic) while running the pass. Repeated,
+    /// it parks the job.
+    PassWorkerPanicked,
     /// The worker does not hold this job (it holds another one, or none),
     /// or a pass of the job is already running; nothing ran. A job pushed
     /// while another is held is not taken, so its passes end this way.
@@ -258,6 +288,42 @@ pub enum PassEnd {
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
+}
+
+impl PassEnd {
+    /// Every end this build knows, `Unknown` last.
+    pub const ALL: &[PassEnd] = &[
+        PassEnd::PassDone,
+        PassEnd::PassRefused,
+        PassEnd::PassFfmpegFailed,
+        PassEnd::PassStalled,
+        PassEnd::PassUploadFailed,
+        PassEnd::PassWorkerError,
+        PassEnd::PassSourceFailed,
+        PassEnd::PassScratchLow,
+        PassEnd::PassCancelled,
+        PassEnd::PassWorkerPanicked,
+        PassEnd::PassNotHeld,
+        PassEnd::Unknown,
+    ];
+
+    /// The stable code, as it travels on the wire.
+    pub fn code(self) -> &'static str {
+        match self {
+            PassEnd::PassDone => "PASS_DONE",
+            PassEnd::PassRefused => "PASS_REFUSED",
+            PassEnd::PassFfmpegFailed => "PASS_FFMPEG_FAILED",
+            PassEnd::PassStalled => "PASS_STALLED",
+            PassEnd::PassUploadFailed => "PASS_UPLOAD_FAILED",
+            PassEnd::PassWorkerError => "PASS_WORKER_ERROR",
+            PassEnd::PassSourceFailed => "PASS_SOURCE_FAILED",
+            PassEnd::PassScratchLow => "PASS_SCRATCH_LOW",
+            PassEnd::PassCancelled => "PASS_CANCELLED",
+            PassEnd::PassWorkerPanicked => "PASS_WORKER_PANICKED",
+            PassEnd::PassNotHeld => "PASS_NOT_HELD",
+            PassEnd::Unknown => "UNKNOWN",
+        }
+    }
 }
 
 /// What a worker's source cache did, counted since the cache was made or
@@ -316,13 +382,171 @@ pub struct PassReport {
     /// (a newer worker may send one this build does not know).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
+    /// With the guard code [`guard::FILTER`]: the ffmpeg filter the pass
+    /// needs that the worker's ffmpeg does not list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_filter: Option<String>,
+    /// With the guard codes [`guard::STREAM_ID`], [`guard::SUBTITLE`] and
+    /// [`guard::TITLE`]: the source stream as the pass names it (its id
+    /// when the pass gave one, else its index).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_stream: Option<u32>,
+    /// How the pass read its source, once the worker chose; `None` from a
+    /// worker that does not report it (it read over the link) and for a
+    /// pass refused before the choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceUse>,
+    /// With [`PassEnd::PassDone`] of a pass that carried attachments
+    /// ([`PassSpec::attachments`]): how many attached files the side stream
+    /// holds, read from its Matroska header as it went up. `None` for other
+    /// passes, from a worker that does not report it, and when the header
+    /// could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<u32>,
+    /// What ffmpeg ran, once it started; `None` for a pass refused or
+    /// failed before ffmpeg started, and from a worker that does not report
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<Ran>,
+}
+
+/// Most arguments [`Ran::argv`] holds.
+pub const MAX_RAN_ARGS: usize = 4096;
+/// Longest argument in [`Ran::argv`], in bytes.
+pub const MAX_RAN_ARG: usize = 64 * 1024;
+/// Most bytes of all of [`Ran::argv`]'s arguments together.
+pub const MAX_RAN_ARGV_BYTES: usize = 256 * 1024;
+
+/// The ffmpeg command a pass ran, and the ffmpeg that ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ran {
+    /// The arguments after the program, as the worker shows them: the
+    /// source is `<source>`, a device is its check-in id, and every other
+    /// path is a fixed name in the run's folder. No path of the worker's
+    /// own appears.
+    pub argv: Vec<String>,
+    /// The arguments past the bounds were cut: an argument longer than
+    /// [`MAX_RAN_ARG`] keeps its first bytes, and arguments past
+    /// [`MAX_RAN_ARGS`] or [`MAX_RAN_ARGV_BYTES`] are left out. The ones
+    /// kept are exact otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    pub ffmpeg: FfmpegIdentity,
+}
+
+/// Which ffmpeg ran a pass, from the worker's own probe of it (the one its
+/// check-in carries).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfmpegIdentity {
+    /// ffmpeg's version line, for people, at most
+    /// [`crate::checkin::MAX_TEXT`] bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The release read from the version line; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<crate::checkin::FfmpegRelease>,
+    /// The fix level when this ffmpeg is Scryer's own build; `None` for any
+    /// other build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<crate::checkin::ForkLevel>,
+    pub source: crate::checkin::FfmpegSource,
+}
+
+impl FfmpegIdentity {
+    /// The identity of the ffmpeg a check-in describes, its version line
+    /// scrubbed and cut to the bound.
+    pub fn of(ffmpeg: &crate::checkin::Ffmpeg) -> Self {
+        let mut version = ffmpeg.version.clone();
+        if let Some(v) = &mut version {
+            crate::text::scrub(v);
+            crate::text::cut(v, crate::checkin::MAX_TEXT);
+        }
+        Self { version, release: ffmpeg.release, fork: ffmpeg.fork, source: ffmpeg.source }
+    }
+}
+
+impl Ran {
+    /// What a worker reports for `shown` run by `ffmpeg`, scrubbed and cut
+    /// to the bounds.
+    pub fn new(shown: &[String], ffmpeg: FfmpegIdentity) -> Self {
+        let mut cut = false;
+        let mut total = 0;
+        let mut argv = Vec::with_capacity(shown.len().min(MAX_RAN_ARGS));
+        for a in shown {
+            let mut a = a.clone();
+            crate::text::scrub(&mut a);
+            if a.len() > MAX_RAN_ARG {
+                crate::text::cut(&mut a, MAX_RAN_ARG);
+                cut = true;
+            }
+            if argv.len() == MAX_RAN_ARGS || total + a.len() > MAX_RAN_ARGV_BYTES {
+                cut = true;
+                break;
+            }
+            total += a.len();
+            argv.push(a);
+        }
+        Self { argv, cut, ffmpeg }
+    }
+
+    fn validate(&self) -> Result<(), LinkError> {
+        let bad = |what: String| Err(LinkError::new(ErrorKind::ReportInvalid, what));
+        if self.argv.len() > MAX_RAN_ARGS {
+            return bad(format!("more than {MAX_RAN_ARGS} ffmpeg arguments"));
+        }
+        if self.argv.iter().any(|a| a.len() > MAX_RAN_ARG) || self.argv.iter().map(String::len).sum::<usize>() > MAX_RAN_ARGV_BYTES {
+            return bad("ffmpeg arguments past their bounds".into());
+        }
+        if !self.argv.iter().all(|a| crate::text::is_clean(a)) {
+            return Err(LinkError::new(ErrorKind::TextUnprintable, "ffmpeg arguments"));
+        }
+        match &self.ffmpeg.version {
+            Some(v) if v.len() > crate::checkin::MAX_TEXT => bad("ffmpeg version line too long".into()),
+            Some(v) if !crate::text::is_clean(v) => Err(LinkError::new(ErrorKind::TextUnprintable, "ffmpeg version line")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Where a pass read its source from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceMode {
+    /// Over the link (`READ`s through the worker's cache and loopback).
+    Link,
+    /// The mapped file, opened by ffmpeg directly.
+    Mapped,
+    /// A mode a newer worker reports that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a pass read its source, and why it did not use, or stopped using,
+/// the mapped source the pass named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceUse {
+    pub mode: SourceMode,
+    /// One of [`crate::mapped::codes`] (a newer worker may send one this
+    /// build does not know). With [`SourceMode::Link`]: why the mapped
+    /// source was not used. With [`SourceMode::Mapped`]:
+    /// [`crate::mapped::codes::READ_FAILED`], the mapped read failed during
+    /// the pass. `None` when the pass named no mapped source or used it
+    /// without a problem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// A code as reports carry one: uppercase ASCII, digits and `_`, at most
+/// [`crate::checkin::MAX_NAME`] bytes.
+fn is_code(c: &str) -> bool {
+    !c.is_empty() && c.len() <= crate::checkin::MAX_NAME && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Longest [`PassReport::detail`], in bytes.
 pub const MAX_DETAIL: usize = 32 * 1024;
-/// Largest encoded [`PassReport`]: room for a detail of quotes and
-/// backslashes (each escaped to two bytes) and the problems.
-pub const MAX_REPORT: usize = 128 * 1024;
+/// Largest encoded [`PassReport`]: room for a detail and an argument list
+/// of quotes and backslashes (each escaped to two bytes), and the problems.
+pub const MAX_REPORT: usize = 1024 * 1024;
 
 impl PassReport {
     /// Make `detail` fit [`PassReport::validate`]: `\r\n` and lone `\r`
@@ -369,10 +593,21 @@ impl PassReport {
         if self.problems.len() > crate::checkin::MAX_PROBLEMS {
             return bad(format!("more than {} problems", crate::checkin::MAX_PROBLEMS));
         }
-        if let Some(g) = &self.guard
-            && (g.is_empty() || g.len() > crate::checkin::MAX_NAME || !g.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
-        {
+        if self.guard.as_deref().is_some_and(|g| !is_code(g)) {
             return bad("guard code".into());
+        }
+        if self
+            .guard_filter
+            .as_deref()
+            .is_some_and(|f| f.is_empty() || f.len() > crate::checkin::MAX_NAME || !f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return bad("guard filter name".into());
+        }
+        if self.source.as_ref().and_then(|s| s.fallback.as_deref()).is_some_and(|c| !is_code(c)) {
+            return bad("mapped source code".into());
+        }
+        if let Some(r) = &self.ran {
+            r.validate()?;
         }
         Ok(())
     }
@@ -396,34 +631,8 @@ impl PassReport {
     }
 }
 
-/// Why the worker's guard refused a pass's arguments.
-pub mod guard {
-    /// An option the worker does not run, or one it reserves for itself.
-    pub const OPTION: &str = "GUARD_OPTION";
-    /// A container format other than the source formats, matroska or segment.
-    pub const FORMAT: &str = "GUARD_FORMAT";
-    /// A literal that names a file, a URL or a protocol.
-    pub const LOCATION: &str = "GUARD_LOCATION";
-    /// The input is not exactly one link input after a source format.
-    pub const INPUT: &str = "GUARD_INPUT";
-    /// An output that is not a scratch name, the segment pattern or standard
-    /// output last.
-    pub const OUTPUT: &str = "GUARD_OUTPUT";
-    /// A filter not on the list, or one that opens files or channels.
-    pub const FILTER: &str = "GUARD_FILTER";
-    /// A bitstream filter or its expression is not on the list.
-    pub const BSF: &str = "GUARD_BSF";
-    /// An encoder parameter key or value not on the list.
-    pub const ENCODER_PARAMS: &str = "GUARD_ENCODER_PARAMS";
-    /// A device id this worker did not prove.
-    pub const DEVICE: &str = "GUARD_DEVICE";
-    /// More arguments or longer ones than the bounds.
-    pub const BOUNDS: &str = "GUARD_BOUNDS";
-    /// The worker is hardware-only and the pass names a software video
-    /// encoder.
-    pub const HARDWARE_ONLY: &str = "GUARD_HARDWARE_ONLY";
-    pub const ALL: &[&str] = &[OPTION, FORMAT, LOCATION, INPUT, OUTPUT, FILTER, BSF, ENCODER_PARAMS, DEVICE, BOUNDS, HARDWARE_ONLY];
-}
+/// Why the worker refused a pass before running it.
+pub use scryer_transcode_command::codes as guard;
 
 /// Largest push JSON and attachment the worker accepts.
 pub const MAX_PUSH_JSON: usize = 16 << 20;
@@ -506,13 +715,23 @@ mod tests {
 
     #[test]
     fn push_frames_round_trip_in_pieces() {
-        let p = Push::Pass {
-            job: "j1".into(),
-            run: 2,
-            args: vec![Arg::Lit("-y".into()), Arg::LinkInput, Arg::Stdout],
-            segment_list: Some("v.csv".into()),
-            keep_from: Some(9),
+        use scryer_transcode_command::{SideTrack, Source, SourceFormat};
+        let spec = PassSpec {
+            threads: None,
+            source: Source { format: SourceFormat::Mov, seek_cs: 350, probe: None },
+            video: None,
+            tracks: vec![SideTrack::Copy {
+                stream: 0,
+                stream_id: None,
+                drop_before: Some(-3),
+                subtitle: None,
+                title: Default::default(),
+                default: Default::default(),
+            }],
+            attachments: false,
+            covers: false,
         };
+        let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -543,6 +762,57 @@ mod tests {
     }
 
     #[test]
+    fn pass_progress_round_trips() {
+        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000 };
+        let f = encode_notice(&n).unwrap();
+        let mut r = NoticeReader::default();
+        r.feed(&f);
+        assert_eq!(r.next_notice().unwrap(), Some(n));
+    }
+
+    #[test]
+    fn notices_round_trip_in_pieces_and_are_checked() {
+        let n = Notice::JobRefused { job: "job-2".into(), reason: JobRefusal::WorkerHoldsAnother, held: Some("job-1".into()) };
+        let mut f = encode_notice(&n).unwrap().to_vec();
+        f.extend_from_slice(&encode_notice(&Notice::JobRefused { job: "j3".into(), reason: JobRefusal::SourceSizeOutOfRange, held: None }).unwrap());
+        let mut r = NoticeReader::default();
+        let mut got = vec![];
+        for b in &f {
+            r.feed(&[*b]);
+            while let Some(x) = r.next_notice().unwrap() {
+                got.push(x);
+            }
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], n);
+        assert_eq!(r.buffered(), 0);
+        let json = serde_json::to_string(&n).unwrap();
+        assert!(json.contains("\"JOB_WORKER_HOLDS_ANOTHER\""), "{json}");
+
+        let mut r = NoticeReader::default();
+        r.feed(&((MAX_NOTICE + 1) as u32).to_be_bytes());
+        assert_eq!(r.next_notice().unwrap_err().kind(), ErrorKind::BodyTooLarge, "refused before the body arrives");
+        let frame = |j: &str| {
+            let mut v = (j.len() as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(j.as_bytes());
+            v
+        };
+        let mut r = NoticeReader::default();
+        r.feed(&frame(r#"{"notice":"job_refused","job":"../x","reason":"JOB_WORKER_HOLDS_ANOTHER"}"#));
+        assert_eq!(r.next_notice().unwrap_err().kind(), ErrorKind::NoticeInvalid);
+        assert!(encode_notice(&Notice::JobRefused { job: "j".into(), reason: JobRefusal::WorkerHoldsAnother, held: Some("a/b".into()) }).is_err());
+        let mut r = NoticeReader::default();
+        r.feed(&frame("{"));
+        assert_eq!(r.next_notice().unwrap_err().kind(), ErrorKind::NoticeInvalid);
+        // A newer worker's notice and reason decode.
+        let mut r = NoticeReader::default();
+        r.feed(&frame(r#"{"notice":"draining","until":5}"#));
+        r.feed(&frame(r#"{"notice":"job_refused","job":"j","reason":"JOB_GPU_TOO_HOT"}"#));
+        assert_eq!(r.next_notice().unwrap(), Some(Notice::Unknown));
+        assert_eq!(r.next_notice().unwrap(), Some(Notice::JobRefused { job: "j".into(), reason: JobRefusal::Unknown, held: None }));
+    }
+
+    #[test]
     fn crc_queries_are_checked() {
         assert_eq!(CrcQuery { runs: vec![(0, 4), (9, 11)] }.count(11), Some(6));
         assert_eq!(CrcQuery { runs: vec![(0, 4), (9, 12)] }.count(11), None);
@@ -561,7 +831,157 @@ mod tests {
             cache: CacheFacts::default(),
             problems: vec![],
             guard: None,
+            guard_filter: None,
+            guard_stream: None,
+            source: None,
+            attachments: None,
+            ran: None,
         }
+    }
+
+    fn scryer_ffmpeg() -> crate::checkin::Ffmpeg {
+        crate::checkin::Ffmpeg {
+            found: true,
+            version: Some("ffmpeg version n8.1-scryer.2 Copyright (c) 2000-2026 the FFmpeg developers".into()),
+            release: Some(crate::checkin::FfmpegRelease { major: 8, minor: 1 }),
+            fork: Some(crate::checkin::ForkLevel(2)),
+            ..crate::checkin::Ffmpeg::missing(crate::checkin::FfmpegSource::Bundled)
+        }
+    }
+
+    /// The command and the ffmpeg identity travel whole within the bounds,
+    /// and are left out when ffmpeg did not start.
+    #[test]
+    fn reports_carry_what_ffmpeg_ran() {
+        let shown: Vec<String> =
+            ["-nostdin", "-i", "<source>", "-c:v", "libx265", "-x265-params", "aq-mode=3:deblock=-1,-1", "pipe:1"].map(String::from).into();
+        let mut r = report("");
+        r.end = PassEnd::PassDone;
+        r.ran = Some(Ran::new(&shown, FfmpegIdentity::of(&scryer_ffmpeg())));
+        let b = r.encode().unwrap();
+        let json = String::from_utf8_lossy(&b).into_owned();
+        assert!(
+            json.contains(r#""ffmpeg":{"version":"ffmpeg version n8.1-scryer.2 Copyright (c) 2000-2026 the FFmpeg developers","release":{"major":8,"minor":1},"fork":2,"source":"bundled"}"#),
+            "{json}"
+        );
+        assert!(!json.contains("\"cut\""), "{json}");
+        let back = PassReport::decode(&b).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.ran.unwrap().argv, shown);
+
+        // Another build: no fork level, no release.
+        let other = crate::checkin::Ffmpeg {
+            version: Some("ffmpeg version N-1234-gabcdef".into()),
+            release: None,
+            fork: None,
+            ..crate::checkin::Ffmpeg::missing(crate::checkin::FfmpegSource::Path)
+        };
+        r.ran = Some(Ran::new(&shown, FfmpegIdentity::of(&other)));
+        let json = String::from_utf8(r.encode().unwrap()).unwrap();
+        assert!(json.contains(r#""ffmpeg":{"version":"ffmpeg version N-1234-gabcdef","source":"path"}"#), "{json}");
+
+        r.ran = None;
+        assert!(!String::from_utf8(r.encode().unwrap()).unwrap().contains("ran"));
+        // An older worker's report has none.
+        let older = String::from_utf8(report("").encode().unwrap()).unwrap();
+        assert_eq!(PassReport::decode(older.as_bytes()).unwrap().ran, None);
+    }
+
+    /// Arguments are scrubbed and cut to the bounds on send, and refused
+    /// past them on arrival; the largest list still fits a report.
+    #[test]
+    fn what_ffmpeg_ran_is_scrubbed_and_bounded() {
+        let ffmpeg = crate::checkin::Ffmpeg { version: Some(format!("ffmpeg\u{202E}{}", "v".repeat(400))), ..scryer_ffmpeg() };
+        let ran = Ran::new(&["-metadata".into(), "title=a\u{202E}b".into()], FfmpegIdentity::of(&ffmpeg));
+        assert_eq!(ran.argv, ["-metadata", "title=a\u{FFFD}b"]);
+        assert!(!ran.cut);
+        let v = ran.ffmpeg.version.as_deref().unwrap();
+        assert!(v.len() <= crate::checkin::MAX_TEXT && v.starts_with("ffmpeg\u{FFFD}v"), "{v}");
+
+        // One long argument keeps its first bytes.
+        let ran = Ran::new(&["-segment_times".into(), "1".repeat(MAX_RAN_ARG + 5)], FfmpegIdentity::of(&ffmpeg));
+        assert!(ran.cut);
+        assert_eq!(ran.argv[1].len(), MAX_RAN_ARG);
+        // Too many arguments, or too many bytes: the list ends early.
+        let many = vec!["-y".to_string(); MAX_RAN_ARGS + 1];
+        let ran = Ran::new(&many, FfmpegIdentity::of(&ffmpeg));
+        assert!(ran.cut && ran.argv.len() == MAX_RAN_ARGS);
+        let big = vec!["x".repeat(MAX_RAN_ARG); 5];
+        let ran = Ran::new(&big, FfmpegIdentity::of(&ffmpeg));
+        assert!(ran.cut && ran.argv.len() == MAX_RAN_ARGV_BYTES / MAX_RAN_ARG);
+
+        // The worst case: every byte escaped, the longest detail beside it.
+        let quotes = vec!["\"\\".repeat(MAX_RAN_ARG / 2); 8];
+        let mut r = report(&"\"".repeat(MAX_DETAIL));
+        r.ran = Some(Ran::new(&quotes, FfmpegIdentity::of(&ffmpeg)));
+        assert_eq!(r.ran.as_ref().unwrap().argv.iter().map(String::len).sum::<usize>(), MAX_RAN_ARGV_BYTES);
+        assert!(PassReport::decode(&r.encode().unwrap()).is_ok());
+        let mut r = report("");
+        r.ran = Some(Ran::new(&vec!["\"".to_string(); MAX_RAN_ARGS], FfmpegIdentity::of(&ffmpeg)));
+        assert!(PassReport::decode(&r.encode().unwrap()).is_ok());
+
+        // Past the bounds, or unclean, on arrival.
+        let ok = Ran::new(&["-y".into()], FfmpegIdentity::of(&scryer_ffmpeg()));
+        let bad = [
+            Ran { argv: vec!["-y".into(); MAX_RAN_ARGS + 1], ..ok.clone() },
+            Ran { argv: vec!["x".repeat(MAX_RAN_ARG + 1)], ..ok.clone() },
+            Ran { argv: vec!["x".repeat(MAX_RAN_ARG); 5], ..ok.clone() },
+            Ran { ffmpeg: FfmpegIdentity { version: Some("v".repeat(crate::checkin::MAX_TEXT + 1)), ..ok.ffmpeg.clone() }, ..ok.clone() },
+        ];
+        for (i, ran) in bad.into_iter().enumerate() {
+            let mut r = report("");
+            r.ran = Some(ran);
+            assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid, "case {i}");
+        }
+        for ran in [
+            Ran { argv: vec!["a\u{1b}[31m".into()], ..ok.clone() },
+            Ran { ffmpeg: FfmpegIdentity { version: Some("a\u{202E}".into()), ..ok.ffmpeg.clone() }, ..ok.clone() },
+        ] {
+            let mut r = report("");
+            r.ran = Some(ran);
+            assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::TextUnprintable);
+        }
+    }
+
+    /// The filter a guard refusal names travels as a plain name, is checked
+    /// on arrival, and is left out when there is none.
+    #[test]
+    fn reports_carry_the_missing_filter() {
+        let mut r = report("");
+        r.end = PassEnd::PassRefused;
+        r.guard = Some(guard::FILTER.into());
+        r.guard_filter = Some("scale_cuda".into());
+        let b = r.encode().unwrap();
+        assert!(String::from_utf8_lossy(&b).contains(r#""guard_filter":"scale_cuda""#));
+        assert_eq!(PassReport::decode(&b).unwrap(), r);
+        for bad in ["", "scale=cuda", "a b", &"x".repeat(crate::checkin::MAX_NAME + 1)] {
+            r.guard_filter = Some(bad.into());
+            assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid, "{bad:?}");
+        }
+        r.guard_filter = None;
+        assert!(!String::from_utf8(r.encode().unwrap()).unwrap().contains("guard_filter"));
+    }
+
+    /// The source mode and its code travel and are checked like the guard
+    /// code; a newer worker's mode decodes as unknown; an older worker's
+    /// report has none.
+    #[test]
+    fn reports_carry_the_source_mode() {
+        let mut r = report("");
+        r.source = Some(SourceUse { mode: SourceMode::Link, fallback: Some(crate::mapped::codes::SIZE_DIFFERS.into()) });
+        let b = r.encode().unwrap();
+        let json = String::from_utf8_lossy(&b).into_owned();
+        assert!(json.contains(r#""source":{"mode":"link","fallback":"MAPPED_SIZE_DIFFERS"}"#), "{json}");
+        assert_eq!(PassReport::decode(&b).unwrap(), r);
+        r.source = Some(SourceUse { mode: SourceMode::Mapped, fallback: None });
+        assert!(String::from_utf8(r.encode().unwrap()).unwrap().contains(r#""source":{"mode":"mapped"}"#));
+        r.source = Some(SourceUse { mode: SourceMode::Mapped, fallback: Some("mapped read".into()) });
+        assert_eq!(PassReport::decode(&serde_json::to_vec(&r).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
+        let newer =
+            String::from_utf8(report("").encode().unwrap()).unwrap().replacen('{', r#"{"source":{"mode":"remote_cache","fallback":"MAPPED_NEW","x":1},"#, 1);
+        assert_eq!(PassReport::decode(newer.as_bytes()).unwrap().source, Some(SourceUse { mode: SourceMode::Unknown, fallback: Some("MAPPED_NEW".into()) }));
+        r.source = None;
+        assert!(!String::from_utf8(r.encode().unwrap()).unwrap().contains("source"));
     }
 
     /// ffmpeg's progress lines and escape codes are cleaned before sending;
@@ -583,7 +1003,7 @@ mod tests {
         let mut g = report("");
         g.guard = Some("GUARD_option".into());
         assert_eq!(PassReport::decode(&serde_json::to_vec(&g).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
-        g.guard = Some(guard::OPTION.into());
+        g.guard = Some(guard::FORMAT.into());
         g.problems = vec![crate::checkin::Problem::new(crate::checkin::ProblemCode::FfmpegMissing); crate::checkin::MAX_PROBLEMS + 1];
         assert_eq!(PassReport::decode(&serde_json::to_vec(&g).unwrap()).unwrap_err().kind(), ErrorKind::ReportInvalid);
         assert_eq!(PassReport::decode(&vec![b' '; MAX_REPORT + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);
@@ -601,5 +1021,18 @@ mod tests {
     #[test]
     fn pass_end_codes_are_stable() {
         assert_eq!(serde_json::to_string(&PassEnd::PassStalled).unwrap(), "\"PASS_STALLED\"");
+        for (e, code) in [
+            (PassEnd::PassSourceFailed, "PASS_SOURCE_FAILED"),
+            (PassEnd::PassScratchLow, "PASS_SCRATCH_LOW"),
+            (PassEnd::PassCancelled, "PASS_CANCELLED"),
+            (PassEnd::PassWorkerPanicked, "PASS_WORKER_PANICKED"),
+        ] {
+            assert_eq!(serde_json::to_string(&e).unwrap(), format!("\"{code}\""));
+        }
+        for e in PassEnd::ALL.iter().filter(|e| **e != PassEnd::Unknown) {
+            assert_eq!(serde_json::to_string(e).unwrap(), format!("\"{}\"", e.code()), "code() is the wire form");
+        }
+        let p: Push = serde_json::from_str(r#"{"push":"release_parked","job":"j1"}"#).unwrap();
+        assert_eq!(p, Push::ReleaseParked { job: "j1".into() });
     }
 }

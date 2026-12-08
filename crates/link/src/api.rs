@@ -12,9 +12,15 @@
 //! POST /v1/up/{job}/{target}/finish   UploadFinish                    -> 204 [x-keep-from]
 //! POST /v1/crcs/{handle}              CrcQuery                        -> 200 CrcAnswer, x-crc64-nvme
 //! POST /v1/report/{job}/{run}         PassReport                      -> 204
+//! POST /v1/park/{job}                 park::ParkReport                -> 204
+//! POST /v1/metrics                    metrics::MetricsSnapshot        -> 204
 //! ```
 //!
-//! A refusal carries a stable reason code in `x-reason`.
+//! A refusal carries a stable reason code in `x-reason`. A block refused
+//! because it starts below what the target has already received
+//! (`LINK_UPLOAD_OFFSET`) also carries `x-received`: the bytes the target
+//! holds in order, so a worker resending after a lost answer or a
+//! reconnect goes on from there.
 
 use crate::error::{ErrorKind, LinkError};
 
@@ -31,8 +37,8 @@ pub const MAX_UPLOAD_BLOCK: usize = 4 << 20;
 pub const MAX_OUTPUT_BYTES: u64 = 1 << 44;
 /// Largest source the link describes (1 PiB).
 pub const MAX_SOURCE_BYTES: u64 = 1 << 50;
-/// Largest video segment index and run number in a target name.
-pub const MAX_SEGMENTS: u32 = 1 << 20;
+/// Largest video segment index (below) and run number in a target name.
+pub use scryer_transcode_command::spec::MAX_SEGMENTS;
 pub const MAX_RUNS: u32 = 1 << 16;
 /// Largest job id or handle in a path.
 pub const MAX_ID: usize = 128;
@@ -41,12 +47,12 @@ pub const H2_WINDOW: u32 = 16 << 20;
 /// Largest JSON body of a request or answer other than a push or a READ.
 pub const MAX_JSON_BODY: usize = 16 << 20;
 
-/// Demuxers a pass may pin its source to (`-f` before the link input). The
-/// core takes the name from the source's probe (`format_name`, first entry)
-/// and refuses anything else; the worker's guard accepts no other input
-/// format, so ffmpeg never probes the source into a demuxer that opens other
-/// files or URLs (hls, dash, concat, image2, ...).
-pub const SOURCE_FORMATS: &[&str] = &["matroska", "mov", "mpegts", "avi", "flv", "asf", "ogg", "mxf", "mpeg"];
+/// Demuxers a pass may pin its source to. The core takes the name from the
+/// source's probe (`format_name`, first entry) and refuses anything else; a
+/// pass names one as a [`scryer_transcode_command::SourceFormat`], so ffmpeg
+/// never probes the source into a demuxer that opens other files or URLs
+/// (hls, dash, concat, image2, ...).
+pub use scryer_transcode_command::spec::SOURCE_FORMATS;
 
 /// Header carrying a block's CRC64-NVMe (16 lower-case hex digits).
 pub const CRC_HEADER: &str = "x-crc64-nvme";
@@ -54,6 +60,8 @@ pub const CRC_HEADER: &str = "x-crc64-nvme";
 pub const KEEP_FROM_HEADER: &str = "x-keep-from";
 /// Header carrying a refusal's reason code.
 pub const REASON_HEADER: &str = "x-reason";
+/// Header on a refused upload block: the bytes the target received in order.
+pub const RECEIVED_HEADER: &str = "x-received";
 
 pub fn crc_header_value(crc: u64) -> String {
     format!("{crc:016x}")
@@ -65,6 +73,11 @@ pub fn parse_crc_header(v: &[u8]) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(std::str::from_utf8(v).ok()?, 16).ok()
+}
+
+/// A decimal byte count within [`MAX_OUTPUT_BYTES`].
+pub fn parse_received_header(v: &[u8]) -> Option<u64> {
+    parse_u64(std::str::from_utf8(v).ok()?).filter(|b| *b <= MAX_OUTPUT_BYTES)
 }
 
 /// A decimal byte offset within [`MAX_SOURCE_BYTES`].
@@ -142,11 +155,34 @@ pub enum Route {
     Heartbeat,
     Log,
     Control,
-    Read { handle: String, offset: u64, length: u64 },
-    UploadBlock { job: String, target: Target, offset: u64 },
-    UploadFinish { job: String, target: Target },
-    Crcs { handle: String },
-    Report { job: String, run: u32 },
+    Read {
+        handle: String,
+        offset: u64,
+        length: u64,
+    },
+    UploadBlock {
+        job: String,
+        target: Target,
+        offset: u64,
+    },
+    UploadFinish {
+        job: String,
+        target: Target,
+    },
+    Crcs {
+        handle: String,
+    },
+    Report {
+        job: String,
+        run: u32,
+    },
+    /// A parked job ([`crate::park::ParkReport`]). Needs no lease: a parked
+    /// job is one the worker no longer holds.
+    Park {
+        job: String,
+    },
+    /// A metrics snapshot ([`crate::metrics::MetricsSnapshot`]).
+    Metrics,
 }
 
 impl Route {
@@ -162,6 +198,8 @@ impl Route {
             Self::UploadFinish { job, target } => format!("/v1/up/{job}/{}/finish", target.name()),
             Self::Crcs { handle } => format!("/v1/crcs/{handle}"),
             Self::Report { job, run } => format!("/v1/report/{job}/{run}"),
+            Self::Park { job } => format!("/v1/park/{job}"),
+            Self::Metrics => "/v1/metrics".into(),
         }
     }
 
@@ -216,6 +254,8 @@ impl Route {
             ("POST", ["up", j, t, "finish"], None) => Self::UploadFinish { job: id(j)?, target: target(t)? },
             ("POST", ["crcs", h], None) => Self::Crcs { handle: id(h)? },
             ("POST", ["report", j, r], None) => Self::Report { job: id(j)?, run: small(r, MAX_RUNS).ok_or_else(bad)? },
+            ("POST", ["park", j], None) => Self::Park { job: id(j)? },
+            ("POST", ["metrics"], None) => Self::Metrics,
             _ => return Err(bad()),
         };
         Ok(route)
@@ -242,6 +282,8 @@ mod tests {
             Route::UploadFinish { job: "job_1".into(), target: Target::Side { run: 0 } },
             Route::Crcs { handle: "h".into() },
             Route::Report { job: "job_1".into(), run: 3 },
+            Route::Park { job: "job_1".into() },
+            Route::Metrics,
         ];
         for r in all {
             assert_eq!(Route::parse(r.method(), &r.path()).unwrap(), r);
@@ -273,6 +315,10 @@ mod tests {
             ("POST", "/v1/report/j/00"),
             ("POST", &format!("/v1/report/{}/1", "a".repeat(MAX_ID + 1))),
             ("POST", "/v2/heartbeat"),
+            ("GET", "/v1/metrics"),
+            ("POST", "/v1/metrics?x=1"),
+            ("POST", "/v1/park/"),
+            ("POST", "/v1/park/a/b"),
         ] {
             assert!(Route::parse(m, p).is_err(), "{m} {p}");
         }
@@ -288,5 +334,8 @@ mod tests {
         assert_eq!(parse_keep_from_header(format!("{}", MAX_SOURCE_BYTES + 1).as_bytes()), None);
         assert_eq!(parse_reason_header(b"TRANSCODE_LEASE_GONE"), Some("TRANSCODE_LEASE_GONE"));
         assert_eq!(parse_reason_header(b"lower"), None);
+        assert_eq!(parse_received_header(b"1048576"), Some(1 << 20));
+        assert_eq!(parse_received_header(b"01"), None);
+        assert_eq!(parse_received_header(format!("{}", MAX_OUTPUT_BYTES + 1).as_bytes()), None);
     }
 }

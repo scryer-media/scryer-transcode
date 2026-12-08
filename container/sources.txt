@@ -1,0 +1,28 @@
+# External sources of the worker image's GPU user space, pinned.
+#
+#   <name> <url> <tag> <commit> <arches> <reason>
+#
+# fetch.sh clones each at its tag and fails unless the tree's commit is the
+# one recorded here. Submodules are never fetched. <arches> is all, or the
+# machine names (uname -m) the source is built for. Only these upstreams are
+# used; there is no mirror and no package manager.
+#
+# libva, libdrm, libvpl and the Vulkan headers are the versions Scryer's
+# ffmpeg (ffmpeg-version) is built against. Intel's three are one quarterly
+# release set (26.3.5, which names gmmlib 22.10.2, libva 2.24.1 and libvpl
+# 2.17.0).
+
+libdrm https://gitlab.freedesktop.org/mesa/drm.git libdrm-2.4.134 e984d448b8b17aab853369e6c203e53719f46de1 all DRM render nodes under VA-API, and libdrm_amdgpu for Mesa's AMD drivers
+libva https://github.com/intel/libva.git 2.24.1 710eb465c6277ee2cac3e6948767b01eebe7e77a all VA-API (libva.so.2, libva-drm.so.2), which ffmpeg loads
+vulkan-headers https://github.com/KhronosGroup/Vulkan-Headers.git v1.4.369 d277a0a3cda9c682708c93279f0c72cd6b0ae3f3 all headers the Vulkan loader builds against; nothing of it is shipped
+vulkan-loader https://github.com/KhronosGroup/Vulkan-Loader.git v1.4.369 bdeb6dc40fe4330a7dda0aa630a5b80c65c5f8f3 all Vulkan loader (libvulkan.so.1) ffmpeg opens at run time; it finds RADV, and NVIDIA's driver injected by its container toolkit. Same version as vulkan-headers
+directx-headers https://github.com/microsoft/DirectX-Headers.git v1.721.2 6064ae312901a77e8700e84a2341470d050fcbca all Direct3D 12 headers and GUID archive Mesa's d3d12 VA driver builds against; nothing of it is shipped
+mesa https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1 fec8830e9c94b1d67f3d8469467d5529fb2978cd all AMD radeonsi VA-API driver and RADV Vulkan driver: VA-API and Vulkan video on AMD GPUs; d3d12 VA driver: VA-API under WSL2
+libvpl https://github.com/intel/libvpl.git v2.17.0 d77f9195cf495b937631607333288fd917ae8939 x86_64 Quick Sync API headers the GPU runtime builds against; nothing of it is shipped
+gmmlib https://github.com/intel/gmmlib.git intel-gmmlib-22.10.2 733c91a19baa65c40f4b1cf95a3991cc8c84d866 x86_64 Intel graphics memory management library the iHD driver and the Quick Sync runtime link
+media-driver https://github.com/intel/media-driver.git intel-media-26.3.5 1b5e6626308a50878b2cd593f7fddc63902597bd x86_64 Intel iHD VA-API driver: VA-API encode and decode on Intel GPUs, and the layer Quick Sync runs on
+vpl-gpu-rt https://github.com/intel/vpl-gpu-rt.git intel-onevpl-26.3.5 6fccf7601d036ccf0e93048d9e0ff1c5e5d63027 x86_64 Intel Quick Sync GPU runtime (libmfx-gen) the dispatcher in ffmpeg loads
+
+# --- Build tool, run from the checkout and never installed -------------------
+
+meson https://github.com/mesonbuild/meson.git 1.12.1 70598bb7825f0f804fb31ec2795de5e79e7692a0 all build tool for libdrm, libva, the DirectX headers and Mesa; run as python3 meson.py

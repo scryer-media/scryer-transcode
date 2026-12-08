@@ -1,0 +1,34 @@
+//! A transcode pass in Scryer's own terms, and its translation to ffmpeg.
+//!
+//! The core never speaks ffmpeg. It sends a [`PassSpec`]: typed fields for
+//! the source, the video (copied, or encoded with one of a closed set of AV1
+//! and HEVC encoders and typed settings) and the side tracks. No field holds
+//! an ffmpeg option name, expression text or free text.
+//!
+//! The worker turns the spec into a command line with [`translate`]. The
+//! generic translator owns the whole command: its fixed prefix, the one
+//! input (the loopback, or a mapped source file), every option, the filter
+//! and bitstream filter text and its escaping, the scratch names and
+//! standard output as the last output.
+//! Where ffmpeg releases or operating systems spell something differently,
+//! the translator asks the [`Dialect`] for the spelling; a dialect is the
+//! base spelling plus named shims (see [`dialect`]). Supporting a new ffmpeg
+//! release means adding one shim entry, never a change to the spec or to the
+//! translator.
+//!
+//! Pure: no IO and no runtime.
+
+pub mod codes;
+pub mod dialect;
+pub mod fields;
+pub mod progress;
+pub mod release;
+pub mod segments;
+pub mod spec;
+pub mod translate;
+
+pub use codes::Refusal;
+pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
+pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
+pub use spec::*;
+pub use translate::{Codecs, Command, Filters, Input, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, check_scratch_name, translate};

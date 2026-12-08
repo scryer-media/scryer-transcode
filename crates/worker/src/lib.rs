@@ -1,18 +1,61 @@
 //! The transcode worker.
 
 pub mod cache;
-pub mod child;
 pub mod client;
 pub mod config;
+pub mod discover;
+#[cfg(feature = "fault-injection")]
+pub mod fault;
 pub mod fsx;
 pub mod guard;
 pub mod logging;
 pub mod loopback;
+pub mod mapped;
+pub mod metrics;
+pub mod panicguard;
 pub mod peer;
 pub mod probe;
 pub mod state;
 pub mod sysinfo;
 pub mod worker;
+
+/// Locks that never pass a panic on. State that outlives a job (the
+/// worker's job table, the logger, the loopback's routes, the panic record)
+/// is only ever changed in steps that leave it whole, so a panic elsewhere
+/// while one of its locks was held leaves it usable; state a panicking pass
+/// may have left half-changed (its cache, its route) is dropped with the
+/// job instead of being read again.
+pub(crate) trait LockExt<T: ?Sized> {
+    type Guard<'a>
+    where
+        Self: 'a;
+    fn locked(&self) -> Self::Guard<'_>;
+}
+
+impl<T: ?Sized> LockExt<T> for std::sync::Mutex<T> {
+    type Guard<'a>
+        = std::sync::MutexGuard<'a, T>
+    where
+        Self: 'a;
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// [`LockExt`] for a reader-writer lock.
+pub(crate) trait RwLockExt<T: ?Sized> {
+    fn read_locked(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn write_locked(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+
+impl<T: ?Sized> RwLockExt<T> for std::sync::RwLock<T> {
+    fn read_locked(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write_locked(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod testutil {
@@ -26,12 +69,5 @@ pub(crate) mod testutil {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    /// The ffmpeg on `PATH`, for tests that run a real one; `None` skips them.
-    pub fn ffmpeg() -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
     }
 }

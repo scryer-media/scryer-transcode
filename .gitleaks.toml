@@ -21,7 +21,9 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "the public fingerprint of the Jellyfin repository signing key"
+description = "OpenPGP fingerprint of the Jellyfin repository's public signing key, pinned in an earlier worker image"
 condition = "AND"
+targetRules = ["generic-api-key"]
+commits = ["a9623e7291b975f8c80b6c67af65a1bd1fc34fd0"]
 paths = ['''^container/Dockerfile$''']
 regexes = ['''^4918AABC486CA052358D778D49023CD01DE21A7B$''']

@@ -439,6 +439,7 @@ impl Ring {
 /// through [`Redactor::clean`].
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
+    /// Longest first, so a secret containing another is replaced whole.
     secrets: Vec<String>,
     /// Spellings of the scratch folder, longest first.
     scratch_roots: Vec<String>,
@@ -454,6 +455,7 @@ impl Redactor {
     pub fn add_secret(&mut self, s: &str) {
         if s.len() >= 8 && !self.secrets.iter().any(|x| x == s) {
             self.secrets.push(s.to_string());
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         }
     }
 
@@ -478,10 +480,7 @@ impl Redactor {
 
     pub fn clean(&self, text: &str) -> String {
         let mut out = text.to_string();
-        // Longest first, so a secret containing another is replaced whole.
-        let mut secrets: Vec<&String> = self.secrets.iter().collect();
-        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for s in secrets {
+        for s in &self.secrets {
             if out.contains(s.as_str()) {
                 out = out.replace(s.as_str(), REDACTED);
             }
@@ -494,10 +493,14 @@ impl Redactor {
         out
     }
 
-    /// A record with its message and field values cleaned.
+    /// A record with its message, job id and field values cleaned.
     pub fn record(&self, mut r: Record) -> Record {
         r.message = self.clean(&r.message);
         crate::text::scrub(&mut r.message);
+        if let Some(j) = &mut r.job {
+            *j = self.clean(j);
+            crate::text::scrub(j);
+        }
         for (_, v) in &mut r.fields {
             *v = self.clean(v);
             crate::text::scrub(v);
@@ -703,6 +706,33 @@ mod tests {
         assert!(r.clean("a short word").contains("short"), "secrets under 8 bytes are not registered");
         r.forget_secret(route);
         assert!(r.clean(route).contains(route));
+    }
+
+    /// A secret inside a longer one is replaced with it whole, whichever
+    /// was registered first.
+    #[test]
+    fn longer_secrets_win_whatever_the_order_they_came_in() {
+        let (short, long) = ("route-0123456789", "route-0123456789-and-more");
+        for order in [[short, long], [long, short]] {
+            let mut r = Redactor::default();
+            for s in order {
+                r.add_secret(s);
+            }
+            assert_eq!(r.clean(&format!("a {long} b {short} c")), format!("a {REDACTED} b {REDACTED} c"));
+            r.forget_secret(long);
+            assert_eq!(r.clean(long), format!("{REDACTED}-and-more"));
+        }
+    }
+
+    /// A job id cannot carry a line break, a control character or a secret.
+    #[test]
+    fn job_ids_are_cleaned() {
+        let long = "route-0123456789-and-more";
+        let mut r = Redactor::default();
+        r.add_secret(long);
+        let rec = r.record(Record { job: Some(format!("job-1\n1700000000000 Error worker: forged\x1b[2J {long}")), ..rec(0) });
+        let job = rec.job.unwrap();
+        assert!(crate::text::is_clean(&job) && !job.contains('\n') && !job.contains(long), "{job:?}");
     }
 
     #[test]

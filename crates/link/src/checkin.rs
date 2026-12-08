@@ -26,14 +26,19 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::capabilities::{CodecEntry, FfmpegBuild, FfmpegCapabilities, LibVersion, LibraryVersion, Licence, Listing, MediaKind, VideoEncoderDetail};
 use crate::error::{ErrorKind, LinkError};
 use crate::handshake::ClockReading;
 use crate::messages::HwFamily;
 use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
 
-/// Largest encoded check-in and heartbeat.
-pub const MAX_CHECKIN: usize = 64 * 1024;
-pub const MAX_HEARTBEAT: usize = 8 * 1024;
+/// Largest encoded check-in and heartbeat. A check-in carries the whole of
+/// what the worker's ffmpeg lists ([`FfmpegCapabilities`]): a full
+/// distribution build comes to a few hundred KiB, far under this.
+pub const MAX_CHECKIN: usize = 16 << 20;
+pub const MAX_HEARTBEAT: usize = 64 * 1024;
+/// Most parked jobs a status lists; a worker parks no more than this.
+pub const MAX_PARKED_JOBS: usize = 64;
 /// Longest free-text field (versions for people, OS and CPU names).
 pub const MAX_TEXT: usize = 256;
 /// Longest name, label, encoder name or device id.
@@ -43,6 +48,8 @@ pub const MAX_ENCODERS: usize = 128;
 pub const MAX_DEVICES: usize = 16;
 pub const MAX_PROBES: usize = 128;
 pub const MAX_PROBLEMS: usize = 32;
+/// Most pass field names a check-in lists.
+pub const MAX_PASS_FIELDS: usize = 256;
 /// Clocks further apart than this (after allowing for the handshake's
 /// round trip) are a [`ProblemCode::ClockSkew`].
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
@@ -107,16 +114,27 @@ pub struct System {
     pub memory_limit_bytes: Option<u64>,
 }
 
+/// Where the worker's ffmpeg came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FfmpegSource {
     /// The ffmpeg shipped in the all-in-one image.
     Bundled,
-    /// An ffmpeg the operator provides.
+    /// The path the operator configured.
     Operator,
+    /// `ffmpeg` found on the worker's `PATH`.
+    Path,
+    /// A jellyfin-ffmpeg install found by an older worker. Kept so check-ins
+    /// from those workers still read; current workers never search for it
+    /// or report it.
+    Jellyfin,
     #[serde(other)]
     Unknown,
 }
+
+/// An ffmpeg release and the floor a worker needs; below it, or when the
+/// release is unknown, the worker reports [`ProblemCode::FfmpegTooOld`].
+pub use scryer_transcode_command::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ffmpeg {
@@ -124,20 +142,93 @@ pub struct Ffmpeg {
     /// ffmpeg's own version line, for people. Never compared.
     #[serde(default)]
     pub version: Option<String>,
+    /// The release read from the version line; `None` when unknown (a
+    /// build from git, or no ffmpeg). This is what is compared.
+    #[serde(default)]
+    pub release: Option<FfmpegRelease>,
+    /// The fix level read from the version line when this ffmpeg is
+    /// Scryer's own build; `None` for any other build, and from an older
+    /// worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkLevel>,
     pub source: FfmpegSource,
     /// Software encoders the worker would use that this ffmpeg has.
     #[serde(default)]
     pub encoders: Vec<String>,
+    /// Everything this ffmpeg lists: codecs, formats, filters, build.
+    #[serde(default)]
+    pub capabilities: FfmpegCapabilities,
+}
+
+impl Ffmpeg {
+    /// No ffmpeg, or one that did not run.
+    pub fn missing(source: FfmpegSource) -> Self {
+        Self { found: false, version: None, release: None, fork: None, source, encoders: vec![], capabilities: FfmpegCapabilities::default() }
+    }
+}
+
+/// A GPU's maker, from its PCI vendor id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Intel,
+    Amd,
+    Nvidia,
+    Apple,
+    Qualcomm,
+    Arm,
+    /// A virtual GPU (virtio).
+    Virtio,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl GpuVendor {
+    pub fn from_pci(id: u16) -> Self {
+        match id {
+            0x8086 => Self::Intel,
+            0x1002 | 0x1022 => Self::Amd,
+            0x10de => Self::Nvidia,
+            0x106b => Self::Apple,
+            0x5143 => Self::Qualcomm,
+            0x13b5 => Self::Arm,
+            0x1af4 => Self::Virtio,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// A GPU device the worker found, by the id it gave it (`gpu0`).
-/// [`crate::messages::Arg::Device`] names devices by this id.
+/// A pass names a hardware decode device by this id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuDevice {
     pub id: String,
     /// Families whose probes ran on this device.
     #[serde(default)]
     pub families: Vec<HwFamily>,
+    /// Read from the device's PCI identity, when the system shows it.
+    #[serde(default)]
+    pub vendor: GpuVendor,
+    #[serde(default)]
+    pub vendor_id: Option<u16>,
+    #[serde(default)]
+    pub device_id: Option<u16>,
+    /// The kernel driver bound to it (`i915`, `xe`, `amdgpu`, `nvidia`).
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Hardware encoders whose encode probe passed on this device.
+    #[serde(default)]
+    pub encoders: Vec<String>,
+    /// Codecs whose hardware decode probe passed on this device.
+    #[serde(default)]
+    pub decoders: Vec<String>,
+}
+
+impl GpuDevice {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into(), families: vec![], vendor: GpuVendor::Unknown, vendor_id: None, device_id: None, driver: None, encoders: vec![], decoders: vec![] }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +284,39 @@ impl HwProbe {
 pub struct Hardware {
     #[serde(default)]
     pub devices: Vec<GpuDevice>,
+    /// Every probe, passed or not. Families that need no render node
+    /// (NVENC, VideoToolbox, Vulkan) probe with no device.
     #[serde(default)]
     pub probes: Vec<HwProbe>,
+    /// `-hwaccels`: the hardware decode methods ffmpeg was built with.
+    #[serde(default)]
+    pub hwaccels: Vec<String>,
+    /// The bit depths each hardware encoder encoded in a probe, one entry
+    /// per encode probe that passed (on each device for families that need
+    /// one). Absent from a worker that does not probe depths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encoder_depths: Vec<EncoderDepths>,
+}
+
+/// The bit depths a hardware encoder was proven to encode. 8 comes from the
+/// encode probe in [`Hardware::probes`]. 10 comes from a second probe
+/// encode from 10-bit frames (`p010le`, uploaded to the device for
+/// families whose encoder takes device frames only), run when the 8-bit
+/// probe passed and the encoder's pixel formats include a 10-bit one or
+/// name only a hardware surface. An HEVC encoder is asked for the
+/// `main10` profile there, so one that would write 8 bits fails the probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderDepths {
+    pub encoder: String,
+    pub family: HwFamily,
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Ascending (`[8, 10]`).
+    #[serde(default)]
+    pub bit_depths: Vec<u8>,
+    /// Why the 10-bit probe failed; `None` when it passed or was not run.
+    #[serde(default)]
+    pub ten_bit_failure: Option<ProbeFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +429,7 @@ pub enum ProblemCode {
     HardwareOnlyWithoutHardware,
     ClockSkew,
     SourceGuardUnavailable,
+    FfmpegTooOld,
     Other(String),
 }
 
@@ -327,8 +450,18 @@ pub mod codes {
     /// The check that only ffmpeg started by this worker may read a source
     /// over the loopback failed its self-test on this system.
     pub const SOURCE_GUARD_UNAVAILABLE: &str = "WORKER_SOURCE_GUARD_UNAVAILABLE";
-    pub const ALL: &[&str] =
-        &[SCRATCH_NOT_WRITABLE, SCRATCH_BELOW_FLOOR, FFMPEG_MISSING, NO_USABLE_ENCODER, HARDWARE_ONLY_WITHOUT_HARDWARE, CLOCK_SKEW, SOURCE_GUARD_UNAVAILABLE];
+    /// ffmpeg runs, but its release is below the floor or cannot be read.
+    pub const FFMPEG_TOO_OLD: &str = "WORKER_FFMPEG_TOO_OLD";
+    pub const ALL: &[&str] = &[
+        SCRATCH_NOT_WRITABLE,
+        SCRATCH_BELOW_FLOOR,
+        FFMPEG_MISSING,
+        NO_USABLE_ENCODER,
+        HARDWARE_ONLY_WITHOUT_HARDWARE,
+        CLOCK_SKEW,
+        SOURCE_GUARD_UNAVAILABLE,
+        FFMPEG_TOO_OLD,
+    ];
 }
 
 impl ProblemCode {
@@ -340,6 +473,7 @@ impl ProblemCode {
         Self::HardwareOnlyWithoutHardware,
         Self::ClockSkew,
         Self::SourceGuardUnavailable,
+        Self::FfmpegTooOld,
     ];
 
     pub fn code(&self) -> &str {
@@ -351,6 +485,7 @@ impl ProblemCode {
             Self::HardwareOnlyWithoutHardware => codes::HARDWARE_ONLY_WITHOUT_HARDWARE,
             Self::ClockSkew => codes::CLOCK_SKEW,
             Self::SourceGuardUnavailable => codes::SOURCE_GUARD_UNAVAILABLE,
+            Self::FfmpegTooOld => codes::FFMPEG_TOO_OLD,
             Self::Other(c) => c,
         }
     }
@@ -405,11 +540,17 @@ pub struct Problem {
     pub skew_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_ms: Option<u64>,
+    /// The ffmpeg release the worker found (absent when unknown) and the
+    /// floor it is below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_release: Option<FfmpegRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_floor: Option<FfmpegRelease>,
 }
 
 impl Problem {
     pub fn new(code: ProblemCode) -> Self {
-        Self { code, write_failure: None, free_bytes: None, floor_bytes: None, skew_ms: None, bound_ms: None }
+        Self { code, write_failure: None, free_bytes: None, floor_bytes: None, skew_ms: None, bound_ms: None, ffmpeg_release: None, ffmpeg_floor: None }
     }
 }
 
@@ -417,6 +558,8 @@ impl Problem {
 #[derive(Debug, Clone, Default)]
 pub struct HealthInputs {
     pub ffmpeg_found: bool,
+    /// The found ffmpeg's release; `None` when it cannot be read.
+    pub ffmpeg_release: Option<FfmpegRelease>,
     /// Software encoders the worker would use that ffmpeg offers.
     pub software_encoders: usize,
     /// Hardware encoders that passed a probe.
@@ -444,6 +587,9 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
         && free < i.floor_bytes
     {
         out.push(Problem { free_bytes: Some(free), floor_bytes: Some(i.floor_bytes), ..Problem::new(ProblemCode::ScratchBelowFloor) });
+    }
+    if i.ffmpeg_found && !i.ffmpeg_release.is_some_and(FfmpegRelease::meets_floor) {
+        out.push(Problem { ffmpeg_release: i.ffmpeg_release, ffmpeg_floor: Some(FFMPEG_FLOOR), ..Problem::new(ProblemCode::FfmpegTooOld) });
     }
     if !i.ffmpeg_found {
         out.push(Problem::new(ProblemCode::FfmpegMissing));
@@ -484,6 +630,13 @@ pub struct Status {
     pub job: JobState,
     #[serde(default)]
     pub health: Vec<Problem>,
+    /// Jobs this worker parked and holds no more ([`crate::park`]), until
+    /// the core releases them (`Push::ReleaseParked`).
+    #[serde(default)]
+    pub parked_jobs: Vec<String>,
+    /// Jobs this worker parked since its state folder was made.
+    #[serde(default)]
+    pub parked_total: u64,
 }
 
 /// `POST /v1/checkin`.
@@ -509,6 +662,12 @@ pub struct CheckIn {
     pub cache_ram_cap_bytes: u64,
     pub scratch: ScratchConfig,
     pub status: Status,
+    /// The pass fields this worker reads, by their names in
+    /// [`scryer_transcode_command::fields`]. A field a worker does not read
+    /// it ignores without a word, so the core gives a pass that sets one
+    /// only to a worker that names it. Absent (an older worker): none.
+    #[serde(default)]
+    pub pass_fields: Vec<String>,
 }
 
 /// `POST /v1/heartbeat`.
@@ -569,6 +728,10 @@ fn encode<T: Serialize>(v: &T, max: usize) -> Result<Vec<u8>, LinkError> {
 impl Status {
     pub fn validate(&self) -> Result<(), LinkError> {
         count(&self.health, MAX_PROBLEMS, "problems")?;
+        count(&self.parked_jobs, MAX_PARKED_JOBS, "parked jobs")?;
+        if !self.parked_jobs.iter().all(|j| crate::api::valid_id(j)) {
+            return Err(bad("parked job id"));
+        }
         if let JobState::Running { job, .. } = &self.job
             && !crate::api::valid_id(job)
         {
@@ -592,6 +755,13 @@ impl CheckIn {
             scrub_text(t, MAX_TEXT);
         }
         scrub_text(&mut self.ffmpeg.version, MAX_TEXT);
+        self.ffmpeg.capabilities.scrub();
+        for d in &mut self.hardware.devices {
+            if let Some(dr) = &mut d.driver {
+                crate::text::scrub(dr);
+            }
+        }
+        self.hardware.hwaccels.iter_mut().for_each(crate::text::scrub);
     }
 
     pub fn validate(&self) -> Result<(), LinkError> {
@@ -628,6 +798,8 @@ impl CheckIn {
         if let Some(l) = &self.scratch.label {
             name(l, "scratch label")?;
         }
+        count(&self.pass_fields, MAX_PASS_FIELDS, "pass fields")?;
+        self.pass_fields.iter().try_for_each(|f| name(f, "pass field"))?;
         if self.status.checkin_rev != self.rev {
             return Err(bad("status of another check-in revision"));
         }
@@ -718,6 +890,21 @@ pub(crate) mod tests {
         assert!(CheckIn::decode(&c.encode().unwrap()).is_ok());
     }
 
+    /// A check-in names the pass fields its worker reads; one from an older
+    /// worker, without the list, reads none.
+    #[test]
+    fn pass_fields_travel_and_an_older_check_in_reads_none() {
+        let c = sample();
+        let back = CheckIn::decode(&c.encode().unwrap()).unwrap();
+        assert_eq!(back.pass_fields, scryer_transcode_command::fields::ALL);
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("pass_fields");
+        assert!(CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap().pass_fields.is_empty());
+        let mut bad = sample();
+        bad.pass_fields.push("bit depth".into());
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err().kind(), ErrorKind::CheckinInvalid);
+    }
+
     /// The handshake's signed facts decide; a check-in that repeats them
     /// differently is refused.
     #[test]
@@ -764,12 +951,25 @@ pub(crate) mod tests {
             },
             ffmpeg: Ffmpeg {
                 found: true,
-                version: Some("ffmpeg version n8.0".into()),
+                version: Some("ffmpeg version n8.1".into()),
+                release: Some(FfmpegRelease { major: 8, minor: 1 }),
+                fork: None,
                 source: FfmpegSource::Bundled,
                 encoders: vec!["libsvtav1".into(), "libopus".into()],
+                capabilities: FfmpegCapabilities::default(),
             },
             hardware: Hardware {
-                devices: vec![GpuDevice { id: "gpu0".into(), families: vec![HwFamily::Vaapi] }],
+                hwaccels: vec!["vaapi".into()],
+                devices: vec![GpuDevice {
+                    families: vec![HwFamily::Vaapi],
+                    vendor: GpuVendor::Intel,
+                    vendor_id: Some(0x8086),
+                    device_id: Some(0x56a0),
+                    driver: Some("i915".into()),
+                    encoders: vec!["hevc_vaapi".into()],
+                    decoders: vec![],
+                    ..GpuDevice::new("gpu0")
+                }],
                 probes: vec![
                     HwProbe { kind: ProbeKind::Encode, name: "hevc_vaapi".into(), family: HwFamily::Vaapi, device: Some("gpu0".into()), failure: None },
                     HwProbe {
@@ -780,10 +980,18 @@ pub(crate) mod tests {
                         failure: Some(ProbeFailure::ExitedNonZero),
                     },
                 ],
+                encoder_depths: vec![EncoderDepths {
+                    encoder: "hevc_vaapi".into(),
+                    family: HwFamily::Vaapi,
+                    device: Some("gpu0".into()),
+                    bit_depths: vec![8, 10],
+                    ten_bit_failure: None,
+                }],
             },
             hardware_only: false,
             cache_ram_cap_bytes: 1 << 30,
             scratch: ScratchConfig { label: Some("fast-ssd".into()), floor_bytes: 10 << 30 },
+            pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             status: Status {
                 checkin_rev: 1,
                 uptime_s: 3,
@@ -798,8 +1006,114 @@ pub(crate) mod tests {
                 probes_age_s: Some(3),
                 job: JobState::Idle,
                 health: vec![],
+                parked_jobs: vec![],
+                parked_total: 0,
             },
         }
+    }
+
+    /// What a full distribution ffmpeg lists, rounded up: counts and text
+    /// lengths above those of a stock 8.x build with every library enabled.
+    fn full_capabilities() -> FfmpegCapabilities {
+        let codec = |i: usize, kind| CodecEntry {
+            name: format!("codec_name_{i:04}_vaapi"),
+            kind,
+            frame_threads: true,
+            slice_threads: i.is_multiple_of(2),
+            experimental: i.is_multiple_of(7),
+            hardware: i.is_multiple_of(5),
+            family: i.is_multiple_of(5).then_some(HwFamily::Vaapi),
+            codec: Some(format!("codec{i}")),
+            description: format!("A long codec description for people, number {i}, as ffmpeg prints it (codec codec{i})"),
+        };
+        let names = |n: usize, what: &str| (0..n).map(|i| format!("{what}_{i:04}_name")).collect::<Vec<_>>();
+        let detail = |e: scryer_transcode_command::VideoEncoder| VideoEncoderDetail {
+            name: format!("{e:?}").to_lowercase(),
+            encoder: e,
+            hardware: e.family().is_some(),
+            hardware_devices: vec!["vaapi".into(), "cuda".into()],
+            pixel_formats: names(40, "yuv420p10le"),
+            bit_depths: vec![8, 10, 12],
+            profiles: names(8, "main10"),
+        };
+        FfmpegCapabilities {
+            decoders: (0..800).map(|i| codec(i, MediaKind::Video)).collect(),
+            encoders: (0..400).map(|i| codec(i, MediaKind::Audio)).collect(),
+            video_encoders: scryer_transcode_command::VideoEncoder::ALL.into_iter().map(detail).collect(),
+            demuxers: names(600, "demuxer"),
+            muxers: names(300, "muxer"),
+            filters: names(800, "filter"),
+            bitstream_filters: names(100, "bsf"),
+            input_protocols: names(80, "in"),
+            output_protocols: names(80, "out"),
+            build: FfmpegBuild {
+                configuration: names(300, "--enable-feature"),
+                libraries: (0..8)
+                    .map(|i| LibraryVersion { name: format!("libav{i}"), built: Some(LibVersion { major: 62, minor: 28, micro: 101 }), linked: None })
+                    .collect(),
+                licence: Licence::Gpl3OrLater,
+                compiler: Some("gcc 14.2.0 (Debian 14.2.0-19)".into()),
+            },
+            unavailable: vec![Listing::EncoderHelp],
+        }
+    }
+
+    /// A full listing fits the check-in bound many times over, and the
+    /// heartbeat carries none of it.
+    #[test]
+    fn a_full_ffmpeg_listing_fits_the_check_in_many_times_over() {
+        let mut c = sample();
+        c.ffmpeg.capabilities = full_capabilities();
+        let b = c.encode().unwrap();
+        assert!(b.len() * 16 < MAX_CHECKIN, "{} bytes", b.len());
+        assert_eq!(CheckIn::decode(&b).unwrap(), c);
+        let h = Heartbeat { seq: 1, status: c.status.clone() };
+        assert!(h.encode().unwrap().len() < 1024);
+    }
+
+    /// Capabilities from an older worker (none) or a newer one (values
+    /// this build does not know) decode.
+    #[test]
+    fn capabilities_decode_across_versions() {
+        let mut old = serde_json::to_value(sample()).unwrap();
+        old["ffmpeg"].as_object_mut().unwrap().remove("capabilities");
+        old["hardware"].as_object_mut().unwrap().remove("hwaccels");
+        old["hardware"]["devices"] = serde_json::json!([{"id": "gpu0", "families": ["vaapi"]}]);
+        let c = CheckIn::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(c.ffmpeg.capabilities, FfmpegCapabilities::default());
+        assert_eq!(c.hardware.devices[0], GpuDevice { families: vec![HwFamily::Vaapi], ..GpuDevice::new("gpu0") });
+        let mut new = sample();
+        new.ffmpeg.capabilities = full_capabilities();
+        let mut v = serde_json::to_value(new).unwrap();
+        let caps = &mut v["ffmpeg"]["capabilities"];
+        caps["decoders"][0]["kind"] = "hologram".into();
+        caps["decoders"][0]["family"] = "npu".into();
+        caps["decoders"][1] = serde_json::json!({"name": "minimal"});
+        caps["video_encoders"][0]["encoder"] = "vvc_npu".into();
+        caps["video_encoders"][1] = serde_json::json!({});
+        caps["build"]["licence"] = "gpl4".into();
+        caps["unavailable"] = serde_json::json!(["teleport"]);
+        caps["field_from_the_future"] = 1.into();
+        v["hardware"]["devices"][0]["vendor"] = "newco".into();
+        let c = CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let caps = &c.ffmpeg.capabilities;
+        assert_eq!((caps.decoders[0].kind, caps.decoders[0].family), (MediaKind::Unknown, Some(HwFamily::Unknown)));
+        assert_eq!(caps.decoders[1], CodecEntry { name: "minimal".into(), ..Default::default() });
+        assert_eq!(caps.video_encoders[0].encoder, scryer_transcode_command::VideoEncoder::Unknown);
+        assert_eq!(caps.video_encoders[1].encoder, scryer_transcode_command::VideoEncoder::Unknown);
+        assert_eq!(caps.build.licence, Licence::Unknown);
+        assert_eq!(caps.unavailable, [Listing::Unknown]);
+        assert_eq!(c.hardware.devices[0].vendor, GpuVendor::Unknown);
+    }
+
+    #[test]
+    fn listed_text_is_scrubbed_before_sending() {
+        let mut c = sample();
+        c.ffmpeg.capabilities.decoders.push(CodecEntry { name: "x".into(), description: "bad\u{202E}text".into(), ..Default::default() });
+        c.scrub();
+        assert!(crate::text::is_clean(&c.ffmpeg.capabilities.decoders[0].description));
+        assert_eq!(GpuVendor::from_pci(0x10de), GpuVendor::Nvidia);
+        assert_eq!(GpuVendor::from_pci(0x1234), GpuVendor::Unknown);
     }
 
     #[test]
@@ -848,6 +1162,26 @@ pub(crate) mod tests {
         assert_eq!(Heartbeat::decode(&vec![b' '; MAX_HEARTBEAT + 1]).unwrap_err().kind(), ErrorKind::BodyTooLarge);
     }
 
+    /// The most parked jobs, each with the longest id, fit a heartbeat and a
+    /// check-in; one more, or an id that is not one, is refused.
+    #[test]
+    fn parked_jobs_fit_and_are_checked() {
+        let ids: Vec<String> = (0..MAX_PARKED_JOBS).map(|i| format!("{i:0>width$}", width = crate::api::MAX_ID)).collect();
+        let mut h = Heartbeat { seq: 1, status: sample().status };
+        h.status.parked_jobs = ids.clone();
+        h.status.parked_total = 70;
+        assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
+        let mut c = sample();
+        c.status.parked_jobs = ids;
+        assert_eq!(CheckIn::decode(&c.encode().unwrap()).unwrap(), c);
+        let mut more = h.clone();
+        more.status.parked_jobs.push("one_more".into());
+        assert_eq!(more.encode().unwrap_err().kind(), ErrorKind::CheckinInvalid);
+        let mut bad = h;
+        bad.status.parked_jobs = vec!["../x".into()];
+        assert!(Heartbeat::decode(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+
     #[test]
     fn messages_from_a_newer_worker_decode() {
         let mut v = serde_json::to_value(sample()).unwrap();
@@ -862,6 +1196,9 @@ pub(crate) mod tests {
         let c = CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(c.runtime, Runtime { kind: RuntimeKind::Unknown, evidence: RuntimeEvidence::Unknown });
         assert_eq!(c.ffmpeg.source, FfmpegSource::Unknown);
+        let mut no_release = serde_json::to_value(sample()).unwrap();
+        no_release["ffmpeg"].as_object_mut().unwrap().remove("release");
+        assert_eq!(CheckIn::decode(&serde_json::to_vec(&no_release).unwrap()).unwrap().ffmpeg.release, None, "an older worker sends no release");
         assert_eq!(c.hardware.probes[0].family, HwFamily::Unknown);
         assert_eq!(c.hardware.probes[1].failure, Some(ProbeFailure::Unknown));
         assert_eq!(c.status.job, JobState::Unknown);
@@ -880,7 +1217,48 @@ pub(crate) mod tests {
     }
 
     fn healthy() -> HealthInputs {
-        HealthInputs { ffmpeg_found: true, software_encoders: 2, hardware_encoders: 0, floor_bytes: 100, free_bytes: Some(1000), ..Default::default() }
+        HealthInputs {
+            ffmpeg_found: true,
+            ffmpeg_release: Some(FFMPEG_FLOOR),
+            software_encoders: 2,
+            hardware_encoders: 0,
+            floor_bytes: 100,
+            free_bytes: Some(1000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ffmpeg_releases_parse_from_version_lines() {
+        let r = |l: &str| FfmpegRelease::from_version_line(l);
+        assert_eq!(r("ffmpeg version 8.1.1 Copyright (c) 2000-2026"), Some(FfmpegRelease { major: 8, minor: 1 }));
+        assert_eq!(r("ffmpeg version n9.1-10-g918444b930-20261204 Copyright"), Some(FfmpegRelease { major: 9, minor: 1 }));
+        assert_eq!(r("ffmpeg version 8.0.1-3ubuntu2 Copyright"), Some(FfmpegRelease { major: 8, minor: 0 }));
+        assert_eq!(r("ffmpeg version 7.1.2-Jellyfin Copyright"), Some(FfmpegRelease { major: 7, minor: 1 }));
+        assert_eq!(r("ffmpeg version N-120000-g0123456789-20261204 Copyright"), None, "a git build has no release");
+        assert_eq!(r("ffmpeg version 8 Copyright"), None);
+        assert_eq!(r("ffplay version 8.1"), None);
+        assert!(FfmpegRelease { major: 10, minor: 0 }.meets_floor());
+        assert!(FfmpegRelease { major: 8, minor: 1 }.meets_floor());
+        assert!(!FfmpegRelease { major: 8, minor: 0 }.meets_floor());
+        assert!(!FfmpegRelease { major: 7, minor: 9 }.meets_floor());
+    }
+
+    #[test]
+    fn ffmpeg_too_old() {
+        let old = FfmpegRelease { major: 8, minor: 0 };
+        let p = assess(&HealthInputs { ffmpeg_release: Some(old), ..healthy() });
+        assert_eq!(p[0].code.code(), codes::FFMPEG_TOO_OLD);
+        assert_eq!((p[0].ffmpeg_release, p[0].ffmpeg_floor), (Some(old), Some(FFMPEG_FLOOR)));
+        assert!(p[0].code.blocks_jobs());
+        let unknown = assess(&HealthInputs { ffmpeg_release: None, ..healthy() });
+        assert_eq!((unknown[0].code.clone(), unknown[0].ffmpeg_release), (ProblemCode::FfmpegTooOld, None), "an unknown release is too old");
+        assert!(assess(&HealthInputs { ffmpeg_release: Some(FfmpegRelease { major: 9, minor: 1 }), ..healthy() }).is_empty());
+        assert_eq!(
+            codes_of(&HealthInputs { ffmpeg_found: false, ffmpeg_release: None, ..healthy() }),
+            [ProblemCode::FfmpegMissing],
+            "missing is not also too old"
+        );
     }
 
     fn codes_of(i: &HealthInputs) -> Vec<ProblemCode> {

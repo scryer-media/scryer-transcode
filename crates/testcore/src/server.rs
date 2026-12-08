@@ -19,16 +19,21 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::SendResponse;
-use scryer_transcode_link::accept::{Authorized, BoxFuture, Closer, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve};
+use scryer_transcode_link::accept::{Authorized, BoxFuture, Closer, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve, take_worker_report};
 use scryer_transcode_link::api::{
-    CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
+    CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
 };
 use scryer_transcode_link::body::{read_body, send_all};
 use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTBEAT};
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
-use scryer_transcode_link::messages::{CrcAnswer, CrcQuery, MAX_REPORT, MAX_UPLOAD_FINISH, PassEnd, PassReport, Push, UploadFinish, encode_push};
+use scryer_transcode_link::mapped::{MappedSource, read_sample};
+use scryer_transcode_link::messages::{
+    CrcAnswer, CrcQuery, MAX_REPORT, MAX_UPLOAD_FINISH, Notice, NoticeReader, PassEnd, PassReport, Push, UploadFinish, encode_push,
+};
+use scryer_transcode_link::metrics::MetricsSnapshot;
+use scryer_transcode_link::park::ParkReport;
 use scryer_transcode_link::{ErrorKind, Identity, crc64, worker_id};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
@@ -72,7 +77,37 @@ pub enum Event {
         asked: u64,
         known: bool,
     },
+    /// A notice the worker sent up the control stream.
+    Notice(Notice),
+    /// The worker parked a job.
+    Parked {
+        worker: String,
+        report: ParkReport,
+    },
+    /// A metrics snapshot from the worker.
+    Metrics {
+        worker: String,
+        snapshot: Box<MetricsSnapshot>,
+    },
+    /// An upload block arrived while blocks are held
+    /// ([`TestCore::hold_blocks`]); it is answered once they are released.
+    BlockHeld {
+        job: String,
+        target: Target,
+        offset: u64,
+    },
     Closed,
+}
+
+/// The mapped source of the file at `path` as a core sends it: the path,
+/// and the quick identity proof the worker checks, computed with the link
+/// crate's function.
+pub fn mapped_source(path: &std::path::Path) -> std::io::Result<MappedSource> {
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let (sample_bytes, sample_blake3) = read_sample(&mut f, size, &mut vec![0u8; 256 * 1024])?;
+    let path = path.to_str().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a path that is not UTF-8"))?.to_string();
+    Ok(MappedSource { path, size_bytes: size, sample_bytes, sample_blake3 })
 }
 
 #[derive(Default)]
@@ -138,6 +173,14 @@ struct Shared {
     reads: AtomicU64,
     /// Answer pass reports with 503, so the worker keeps holding the job.
     refuse_reports: AtomicBool,
+    /// Answer park reports with 503, so the worker sends them again.
+    refuse_parks: AtomicBool,
+    /// Drop the connection after this many more upload blocks are written
+    /// and before they are answered, as a link lost mid-upload would.
+    drop_after_blocks: Mutex<Option<u64>>,
+    /// While true, each upload block waits unanswered (after an
+    /// [`Event::BlockHeld`]); the worker, and so its ffmpeg, waits with it.
+    hold_blocks: tokio::sync::watch::Sender<bool>,
 }
 
 pub struct TestCore {
@@ -171,6 +214,9 @@ impl TestCore {
             closer: Default::default(),
             reads: Default::default(),
             refuse_reports: Default::default(),
+            refuse_parks: Default::default(),
+            drop_after_blocks: Default::default(),
+            hold_blocks: tokio::sync::watch::channel(false).0,
         });
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
         tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
@@ -200,6 +246,24 @@ impl TestCore {
     /// worker then keeps the job, its cache and its spill.
     pub fn refuse_reports(&self, on: bool) {
         self.shared.refuse_reports.store(on, Ordering::Relaxed);
+    }
+
+    /// Answer park reports with 503 (the report is still an event).
+    pub fn refuse_parks(&self, on: bool) {
+        self.shared.refuse_parks.store(on, Ordering::Relaxed);
+    }
+
+    /// After `n` more upload blocks are written, drop the connection before
+    /// answering the last one: the core keeps the block, the worker never
+    /// hears it was taken.
+    pub fn drop_link_after_blocks(&self, n: u64) {
+        *self.shared.drop_after_blocks.lock().unwrap() = Some(n);
+    }
+
+    /// Hold every upload block unanswered from now on (each is announced
+    /// as an [`Event::BlockHeld`]), or release them.
+    pub fn hold_blocks(&self, on: bool) {
+        self.shared.hold_blocks.send_replace(on);
     }
 
     /// Source reads served so far.
@@ -320,6 +384,22 @@ impl Handler for Shared {
         })
     }
 
+    fn parked(&self, who: &Accepted, report: ParkReport) -> Result<(), scryer_transcode_link::LinkError> {
+        // Decided before the event goes out: a test that turns refusals off
+        // once it sees the event does not change this answer.
+        let refuse = self.refuse_parks.load(Ordering::Relaxed);
+        let _ = self.events.try_send(Event::Parked { worker: who.worker_id.clone(), report });
+        if refuse {
+            return Err(scryer_transcode_link::LinkError::new(ErrorKind::Busy, "park reports refused"));
+        }
+        Ok(())
+    }
+
+    fn metrics(&self, who: &Accepted, snapshot: MetricsSnapshot) -> Result<(), scryer_transcode_link::LinkError> {
+        let _ = self.events.try_send(Event::Metrics { worker: who.worker_id.clone(), snapshot: Box::new(snapshot) });
+        Ok(())
+    }
+
     fn closed(&self, accepted: &Accepted) {
         // Only this connection's: a new one may already have opened.
         let id = conn_id(accepted);
@@ -360,8 +440,8 @@ fn refuse(respond: &mut SendResponse<Bytes>, e: &scryer_transcode_link::LinkErro
     let code = match e.kind() {
         ErrorKind::LeaseUnknown => 404,
         ErrorKind::BodyTooLarge | ErrorKind::UploadQuota | ErrorKind::LogQuota => 413,
-        ErrorKind::UploadOffset | ErrorKind::UploadMismatch => 409,
-        ErrorKind::LogRate => 429,
+        ErrorKind::UploadOffset | ErrorKind::UploadMismatch | ErrorKind::UploadCommitted => 409,
+        ErrorKind::LogRate | ErrorKind::Busy => 429,
         _ => 400,
     };
     status(respond, code, Some(e.code()))
@@ -396,6 +476,12 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
     };
     let crc = req.headers().get(CRC_HEADER).and_then(|v| parse_crc_header(v.as_bytes()));
     let mut body = req.into_body();
+    if let Some(r) = take_worker_report(&*s, &who, &authorized, &mut body).await {
+        return match r {
+            Ok(()) => status(&mut respond, 204, None),
+            Err(e) => refuse(&mut respond, &e),
+        };
+    }
     match authorized {
         Authorized::CheckIn => match CheckIn::decode_for(&read_body(&mut body, MAX_CHECKIN).await?, &who) {
             Ok(c) => {
@@ -429,17 +515,36 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             ptx.send(encode_push(&Push::Retain { jobs }, &[])?).await?;
             *s.control.lock().unwrap() = Some((conn_id(&who), ptx));
             s.control_ready.notify_waiters();
-            while let Some(frame) = prx.recv().await {
-                send_all(&mut tx, frame, false).await?;
+            // Pushes go down; notices come up the request body. A notice
+            // that breaks its bounds ends the stream.
+            let mut notices = NoticeReader::default();
+            let mut up = true;
+            loop {
+                tokio::select! {
+                    frame = prx.recv() => match frame {
+                        Some(frame) => send_all(&mut tx, frame, false).await?,
+                        None => return Ok(()),
+                    },
+                    chunk = body.data(), if up => match chunk {
+                        Some(chunk) => {
+                            let chunk = chunk?;
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            notices.feed(&chunk);
+                            while let Some(n) = notices.next_notice()? {
+                                let _ = s.events.send(Event::Notice(n)).await;
+                            }
+                        }
+                        None => up = false,
+                    },
+                }
             }
-            Ok(())
         }
         Authorized::Read { source, offset, length } => {
             let src = s.sources.lock().unwrap().get(source.handle()).cloned();
             let Some(src) = src.filter(|b| b.len() as u64 == source.size()) else { return status(&mut respond, 404, Some("TESTCORE_NO_SOURCE")) };
             // The lease bounded the range by the source's size.
             let data = src.slice(offset as usize..(offset + length) as usize);
-            if offset % UNIT == 0 {
+            if offset.is_multiple_of(UNIT) {
                 let mut served = s.served.lock().unwrap();
                 let m = served.entry(source.handle().to_string()).or_default();
                 for (i, chunk) in data.chunks(UNIT as usize).enumerate() {
@@ -475,8 +580,20 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             if crc != Some(crc64(&data)) {
                 return status(&mut respond, 400, Some("TESTCORE_BLOCK_CRC"));
             }
+            if *s.hold_blocks.borrow() {
+                let _ = s.events.send(Event::BlockHeld { job: upload.job().to_string(), target: upload.target(), offset }).await;
+                let _ = s.hold_blocks.subscribe().wait_for(|held| !*held).await;
+            }
             let block = match s.leases.admit(&upload, offset, data.len() as u64) {
                 Ok(b) => b,
+                // The bytes held in order go back beside the refusal, so a
+                // worker resending after a lost answer goes on from there.
+                Err(e) if e.kind() == ErrorKind::UploadOffset && s.leases.received(&upload).is_some() => {
+                    let r = s.leases.received(&upload).unwrap_or(0);
+                    let b = http::Response::builder().status(409).header(REASON_HEADER, e.code()).header(RECEIVED_HEADER, r.to_string());
+                    respond.send_response(b.body(())?, true)?;
+                    return Ok(());
+                }
                 Err(e) => return refuse(&mut respond, &e),
             };
             {
@@ -492,6 +609,28 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
                 buf[offset as usize..end].copy_from_slice(&data);
             }
             block.written();
+            let drop_now = {
+                let mut d = s.drop_after_blocks.lock().unwrap();
+                match d.as_mut() {
+                    Some(0) | None => false,
+                    Some(n) => {
+                        *n -= 1;
+                        if *n == 0 {
+                            *d = None;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
+            if drop_now {
+                *s.control.lock().unwrap() = None;
+                if let Some((_, c)) = s.closer.lock().unwrap().take() {
+                    c.close();
+                }
+                return Ok(());
+            }
             status(&mut respond, 204, None)
         }
         Authorized::UploadFinish { upload } => {
@@ -523,11 +662,16 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             respond.send_response(b.body(())?, true)?;
             Ok(())
         }
+        Authorized::Park { .. } | Authorized::Metrics => unreachable!("taken above"),
         Authorized::Report { pass } => match PassReport::decode(&read_body(&mut body, MAX_REPORT).await?) {
             Ok(r) => {
                 let end = r.end;
+                // Decided before the event goes out: a test that turns
+                // refusals off once it sees the event does not change this
+                // answer, nor end the job behind its back.
+                let refuse = s.refuse_reports.load(Ordering::Relaxed);
                 let _ = s.events.send(Event::Report { job: pass.job().to_string(), run: pass.run(), report: Box::new(r) }).await;
-                if s.refuse_reports.load(Ordering::Relaxed) {
+                if refuse {
                     return status(&mut respond, 503, Some("TESTCORE_REPORT_REFUSED"));
                 }
                 // A done pass ends the job here (this core runs one pass per

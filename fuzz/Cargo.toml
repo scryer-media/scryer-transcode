@@ -3,7 +3,7 @@ name = "scryer-transcode-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 
 [package.metadata]
 cargo-fuzz = true
@@ -56,6 +56,13 @@ bench = false
 [[bin]]
 name = "push_stream"
 path = "fuzz_targets/push_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "notice_stream"
+path = "fuzz_targets/notice_stream.rs"
 test = false
 doc = false
 bench = false
@@ -117,8 +124,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "guard"
-path = "fuzz_targets/guard.rs"
+name = "upload_leases"
+path = "fuzz_targets/upload_leases.rs"
 test = false
 doc = false
 bench = false

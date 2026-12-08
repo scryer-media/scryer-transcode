@@ -1,12 +1,28 @@
-//! Test sources and a way to run a composed pass against a local file with
-//! the ffmpeg on `PATH`. Tests that need ffmpeg skip when there is none.
+//! Test sources and a way to run a composed pass against a local file.
+//!
+//! Two ffmpeg binaries take part. The fixture ffmpeg makes test sources and
+//! needs encoders and muxers a production build leaves out (libx264, the
+//! audio encoders, the MP4 muxer, the lavfi input device):
+//! `SCRYER_TX_FIXTURE_FFMPEG`, else the `ffmpeg` on `PATH`. The ffmpeg under
+//! test runs the passes and the worker: `SCRYER_TX_FFMPEG`, else the fixture
+//! one.
+//!
+//! A test that needs an encoder or a binary that is missing is not run: the
+//! build script (`build.rs`) reads both binaries and sets the cfgs a test's
+//! `ignore` condition names, so the test runner lists it as ignored with
+//! what it needs. At run time [`require`] checks the same needs again and
+//! fails the test, rather than letting it pass without running, when the
+//! binaries changed after the build.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use scryer_transcode_link::messages::Arg;
-use serde_json::Value;
+use scryer_transcode_command::{
+    Codecs, Command as PassCommand, Dialect, PassContext, PassSpec, RateControl, Refusal, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, VideoEncoder, X265Speed,
+};
+
+use crate::compose::Quality;
 
 /// A fresh, empty folder under the system temporary folder.
 pub fn temp(tag: &str) -> PathBuf {
@@ -23,79 +39,200 @@ fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(&name)).find(|p| p.is_file())
 }
 
-pub fn ffmpeg() -> Option<PathBuf> {
-    on_path("ffmpeg")
+/// The binary a variable names; a name that is not a file is a mistake in
+/// the test set-up, not a reason to skip.
+fn from_env(var: &str) -> Option<PathBuf> {
+    let v = std::env::var_os(var).filter(|v| !v.is_empty())?;
+    let p = PathBuf::from(v);
+    assert!(p.is_file(), "{var} names no file: {}", p.display());
+    Some(p)
 }
 
-pub fn ffprobe() -> Option<PathBuf> {
-    on_path("ffprobe")
+/// The ffmpeg that makes test sources: `SCRYER_TX_FIXTURE_FFMPEG`, else the
+/// `ffmpeg` on `PATH`.
+pub fn fixture_ffmpeg() -> Option<PathBuf> {
+    from_env("SCRYER_TX_FIXTURE_FFMPEG").or_else(|| on_path("ffmpeg"))
 }
 
-/// The `major.minor` release of the ffmpeg on `PATH`, read from the first
-/// line of `ffmpeg -version` (`ffmpeg version 8.1.1`, `n9.1-10-g…`,
-/// `8.0.1-3ubuntu2`). `None` without ffmpeg or for a build from git.
-pub fn ffmpeg_release() -> Option<(u32, u32)> {
-    let out = Command::new(ffmpeg()?).args(["-hide_banner", "-version"]).output().ok()?;
-    parse_release(String::from_utf8_lossy(&out.stdout).lines().next()?)
+/// The ffmpeg under test, which runs passes and the worker:
+/// `SCRYER_TX_FFMPEG`, else the fixture ffmpeg.
+pub fn ffmpeg_under_test() -> Option<PathBuf> {
+    from_env("SCRYER_TX_FFMPEG").or_else(fixture_ffmpeg)
 }
 
-fn parse_release(line: &str) -> Option<(u32, u32)> {
-    let v = line.strip_prefix("ffmpeg version ")?.trim_start_matches('n');
-    let mut parts = v.split(|c: char| !c.is_ascii_digit());
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    Some((major, minor))
+/// The release of the ffmpeg under test, read as the worker reads it.
+/// `None` without one or for a build from git.
+pub fn ffmpeg_release() -> Option<scryer_transcode_link::checkin::FfmpegRelease> {
+    let out = Command::new(ffmpeg_under_test()?).args(["-hide_banner", "-version"]).output().ok()?;
+    scryer_transcode_link::checkin::FfmpegRelease::from_version_line(String::from_utf8_lossy(&out.stdout).lines().next()?)
 }
 
-#[cfg(test)]
-#[test]
-fn releases_parse_from_common_version_lines() {
-    assert_eq!(parse_release("ffmpeg version 8.1.1 Copyright (c) 2000-2026"), Some((8, 1)));
-    assert_eq!(parse_release("ffmpeg version n9.1-10-g918444b930-20261204 Copyright"), Some((9, 1)));
-    assert_eq!(parse_release("ffmpeg version 8.0.1-3ubuntu2 Copyright"), Some((8, 0)));
-    assert_eq!(parse_release("ffmpeg version N-120000-gabcdef Copyright"), None);
+/// The encoders an ffmpeg lists, by name.
+pub fn encoders(ffmpeg: &Path) -> Vec<String> {
+    listing(ffmpeg, "-encoders")
 }
 
-/// Run ffmpeg; panics with its log on failure.
-pub fn run_ffmpeg(args: &[String]) {
-    let out = Command::new(ffmpeg().expect("ffmpeg")).args(["-hide_banner", "-nostdin", "-y", "-v", "error"]).args(args).output().unwrap();
-    assert!(out.status.success(), "ffmpeg {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+/// The decoders an ffmpeg lists, by name.
+pub fn decoders(ffmpeg: &Path) -> Vec<String> {
+    listing(ffmpeg, "-decoders")
 }
 
-pub fn probe(args: &[&str], file: &Path) -> Value {
-    let out = Command::new(ffprobe().expect("ffprobe")).args(args).arg(file).output().unwrap();
-    assert!(out.status.success(), "ffprobe: {}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_slice(&out.stdout).unwrap()
+/// `-encoders` and `-decoders` print the same table.
+fn listing(ffmpeg: &Path, which: &str) -> Vec<String> {
+    let out = Command::new(ffmpeg).args(["-hide_banner", which]).output().unwrap_or_else(|e| panic!("ffmpeg {which}: {e}"));
+    crate::caps::encoder_names(&String::from_utf8_lossy(&out.stdout))
 }
 
-pub fn probe_text(args: &[&str], file: &Path) -> String {
-    probe(args, file).to_string()
+/// Which of `wanted` the fixture ffmpeg and the ffmpeg under test lack,
+/// one line per binary naming its missing encoders; empty when both have
+/// every one. Either binary missing altogether is reported as such.
+pub fn missing(fixture: &[&str], under_test: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    for (role, bin, wanted) in [("fixture", fixture_ffmpeg(), fixture), ("under test", ffmpeg_under_test(), under_test)] {
+        let Some(bin) = bin else {
+            out.push(format!("no {role} ffmpeg"));
+            continue;
+        };
+        let have = encoders(&bin);
+        let lack: Vec<&str> = wanted.iter().copied().filter(|e| !have.iter().any(|h| h == e)).collect();
+        if !lack.is_empty() {
+            out.push(format!("the {role} ffmpeg ({}) has no {} encoder", bin.display(), lack.join(", ")));
+        }
+    }
+    out
+}
+
+/// Fails the test when either binary lacks an encoder it needs. The test's
+/// `ignore` condition names the same needs; this catches binaries that
+/// changed after the build script read them.
+pub fn require(fixture: &[&str], under_test: &[&str]) {
+    let m = missing(fixture, under_test);
+    assert!(m.is_empty(), "the test cannot run: {}", m.join("; "));
+}
+
+/// Speed and rate for a pass's video encoder.
+pub fn quality(encoder: VideoEncoder) -> Quality {
+    use scryer_transcode_command::Preset as Speed;
+    let (preset, rate) = match encoder {
+        VideoEncoder::X265 => (Some(Speed::X265 { speed: X265Speed::Veryfast }), RateControl::Crf { value: 30 }),
+        VideoEncoder::SvtAv1 => (Some(Speed::SvtAv1 { level: 10 }), RateControl::Crf { value: 35 }),
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => (Some(Speed::Nvenc { level: 4 }), RateControl::Cq { value: 30 }),
+        _ => (None, RateControl::Bitrate { bits_per_second: 2_000_000 }),
+    };
+    Quality { preset, rate: Some(rate) }
+}
+
+/// How the ffmpeg under test spells a pass: its release's dialect, or the
+/// floor's for a build from git or an older one, on this OS.
+pub fn local_dialect() -> Dialect {
+    let release = ffmpeg_release().filter(|r| r.meets_floor()).unwrap_or(scryer_transcode_command::FFMPEG_FLOOR);
+    Dialect::for_build(Some(release), scryer_transcode_command::Os::this_build()).expect("a dialect for this OS")
+}
+
+/// The video encoder passes under test use: `SCRYER_TX_E2E_ENCODER` when
+/// set, else the first of [`crate::caps::VIDEO_ENCODERS`] the ffmpeg under
+/// test lists. Fails the test when there is none.
+pub fn video_encoder_under_test() -> VideoEncoder {
+    let name = video_encoder_name_under_test();
+    local_dialect().encoder_by_name(&name).unwrap_or_else(|| panic!("{name} is not an encoder a pass can name"))
+}
+
+fn video_encoder_name_under_test() -> String {
+    let bin = ffmpeg_under_test().expect("no ffmpeg under test");
+    let have = encoders(&bin);
+    let pick =
+        match std::env::var("SCRYER_TX_E2E_ENCODER") {
+            Ok(e) if !e.is_empty() => e,
+            _ => crate::caps::VIDEO_ENCODERS.iter().find(|e| have.iter().any(|h| h == *e)).map(|e| e.to_string()).unwrap_or_else(|| {
+                panic!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), crate::caps::VIDEO_ENCODERS.join(", "))
+            }),
+        };
+    assert!(have.contains(&pick), "the ffmpeg under test ({}) has no {pick} encoder", bin.display());
+    pick
+}
+
+fn run_with(bin: Option<PathBuf>, role: &str, args: &[String]) {
+    let bin = bin.unwrap_or_else(|| panic!("no {role} ffmpeg"));
+    let out = Command::new(&bin).args(["-hide_banner", "-nostdin", "-y", "-v", "error"]).args(args).output().unwrap();
+    assert!(out.status.success(), "{role} ffmpeg {} {args:?}: {}", bin.display(), String::from_utf8_lossy(&out.stderr));
+}
+
+/// Run the fixture ffmpeg; panics with its log on failure.
+pub fn run_fixture(args: &[String]) {
+    run_with(fixture_ffmpeg(), "fixture", args)
+}
+
+/// Run the ffmpeg under test; panics with its log on failure.
+pub fn run_under_test(args: &[String]) {
+    run_with(ffmpeg_under_test(), "under test", args)
+}
+
+/// The loopback route a local translation names; replaced by the file.
+const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
+
+/// A pass as the worker's translator writes it for the ffmpeg under test.
+pub fn translated(spec: &PassSpec) -> PassCommand {
+    translated_with(spec, Codecs::Unknown, Codecs::Unknown).unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
+}
+
+/// A pass as the worker's translator writes it, given what the ffmpeg's
+/// decoder and encoder listings hold.
+pub fn translated_with(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<PassCommand, Refusal> {
+    let devices = std::collections::HashMap::new();
+    scryer_transcode_command::translate(
+        spec,
+        &local_dialect(),
+        &PassContext {
+            input: scryer_transcode_command::Input::Link(LOCAL_URL),
+            devices: &devices,
+            filters: scryer_transcode_command::Filters::Unknown,
+            decoders,
+            encoders,
+            fork: None,
+        },
+    )
 }
 
 /// A composed pass as a local ffmpeg command line: the link input becomes
 /// `input`, scratch names land in `scratch`, standard output in `side`.
-pub fn local_argv(args: &[Arg], input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
-    args.iter()
-        .map(|a| match a {
-            Arg::Lit(s) => s.clone(),
-            Arg::Scratch(n) => scratch.join(n).display().to_string(),
-            Arg::LinkInput => input.display().to_string(),
-            Arg::Stdout => side.display().to_string(),
-            Arg::Device(d) => panic!("no device {d} in local runs"),
-            Arg::Filters(fs) => scryer_transcode_link::messages::render_filters(fs),
+/// The worker's own run settings (no stdin, no overwrite, the log level,
+/// the protocol list a link input needs) are left to [`run_under_test`].
+pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
+    localize(translated(spec), input, scratch, side)
+}
+
+/// A translated pass as a local ffmpeg command line, as [`local_argv`].
+pub fn localize(c: PassCommand, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
+    let dialect = local_dialect();
+    let mut argv = c.argv;
+    assert_eq!(&argv[..2], ["-nostdin", "-n"]);
+    argv.drain(..2);
+    let level = dialect.log_level();
+    assert_eq!(&argv[..level.len()], level);
+    argv.drain(..level.len());
+    let w = argv.iter().position(|a| a == "-protocol_whitelist").unwrap();
+    argv.drain(w..w + 2);
+    assert!(!argv.iter().any(|a| a == "-hwaccel_device"), "no device in local runs");
+    argv.into_iter()
+        .map(|a| match a.as_str() {
+            LOCAL_URL => input.display().to_string(),
+            SEGMENT_LIST | SEGMENT_PATTERN => scratch.join(&a).display().to_string(),
+            STDOUT => side.display().to_string(),
+            _ => a,
         })
         .collect()
 }
 
-/// Packets of one stream: (pts, dts) with `None` for N/A.
-pub fn packets(file: &Path, stream: usize) -> Vec<(Option<i64>, Option<i64>)> {
-    let v = probe(&["-v", "error", "-select_streams", &stream.to_string(), "-show_entries", "packet=pts,dts", "-of", "json"], file);
-    v["packets"].as_array().unwrap().iter().map(|p| (p["pts"].as_i64(), p["dts"].as_i64())).collect()
+/// The packets of the stream at ffmpeg index `stream` of a Matroska file,
+/// as the demuxer gives them.
+pub fn packets(file: &Path, stream: usize) -> Vec<crate::facts::Packet> {
+    let m = crate::mkv::Mkv::read(file).unwrap();
+    let number = m.track_at(stream).unwrap().number;
+    m.packets(number)
 }
 
-/// The blocks of a Matroska file, read without any codec parser (ffprobe's
-/// parsers drop TrueHD units before the first major sync, for one):
-/// (track, timestamp in ms, frames in the block).
+/// The blocks of a Matroska file, read without any codec parser: (track,
+/// timestamp in ms, frames in the block).
 pub fn mkv_blocks(file: &Path) -> Vec<(u64, i64, usize)> {
     fn vint(b: &[u8], strip: bool) -> Option<(u64, usize)> {
         let first = *b.first()?;
@@ -206,13 +343,13 @@ pub fn laced_mkv(out: &Path, codec_id: &str, sample_rate: f64, channels: u64, fr
 
 /// An H.264 + AAC MP4 cut by stream copy at a point between key frames: the
 /// MP4 muxer keeps the frames from the key frame before the cut and writes
-/// an edit list that discards them (ffprobe flags them `D`), so the
+/// an edit list that discards them (the demuxer flags them discarded), so the
 /// earliest pts is negative while the first frame shown is at 0.
 pub fn edit_list_mp4(dir: &Path) -> PathBuf {
     let src = dir.join("src.mp4");
     let cut = dir.join("cut.mp4");
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    run_ffmpeg(
+    run_fixture(
         &[
             s(&["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=12", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=12"]),
             s(&["-c:v", "libx264", "-preset", "veryfast", "-g", "50", "-bf", "2", "-c:a", "aac", "-shortest"]),
@@ -220,7 +357,7 @@ pub fn edit_list_mp4(dir: &Path) -> PathBuf {
         ]
         .concat(),
     );
-    run_ffmpeg(&[s(&["-ss", "3.5", "-i"]), vec![src.display().to_string()], s(&["-c", "copy"]), vec![cut.display().to_string()]].concat());
+    run_fixture(&[s(&["-ss", "3.5", "-i"]), vec![src.display().to_string()], s(&["-c", "copy"]), vec![cut.display().to_string()]].concat());
     cut
 }
 
@@ -241,7 +378,7 @@ pub fn av_source_secs(dir: &Path, name: &str, audio: &[&str], sample_rate: u32, 
     } else {
         format!("aevalsrc=exprs=sin(2*PI*(200+40*mod(t\\,10))*mod(t\\,10))|0.5*sin(2*PI*(300+20*mod(t\\,10))*mod(t\\,10)):s={sample_rate}:d={secs}")
     };
-    run_ffmpeg(
+    run_fixture(
         &[
             vec!["-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=size=160x90:rate=25:duration={secs}"), "-f".into(), "lavfi".into(), "-i".into()],
             vec![chirp],
@@ -254,24 +391,52 @@ pub fn av_source_secs(dir: &Path, name: &str, audio: &[&str], sample_rate: u32, 
     out
 }
 
-/// One audio stream of a file, decoded to 48 kHz stereo, first channel.
-pub fn decode_first_channel(file: &Path, stream: usize) -> Vec<i16> {
-    let raw = file.with_extension("s16");
-    run_ffmpeg(&[
-        "-i".into(),
-        file.display().to_string(),
-        "-map".into(),
-        format!("0:{stream}"),
-        "-ar".into(),
-        "48000".into(),
-        "-ac".into(),
-        "2".into(),
-        "-f".into(),
-        "s16le".into(),
-        raw.display().to_string(),
-    ]);
-    let b = std::fs::read(&raw).unwrap();
-    b.as_chunks::<4>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+/// An Opus track of a pass's output, decoded by the test core's own decoder
+/// (`opus1`, a Rust port of libopus; not ffmpeg) from its first packet on.
+pub struct OpusDecoded {
+    /// The first channel, as the decoder puts it out: the pre-skip
+    /// (Matroska `CodecDelay`) is not removed. Only the samples inside the
+    /// windows asked for are kept, one vector per window.
+    pub windows: Vec<Vec<i16>>,
+    /// Samples the decoder put out, per channel.
+    pub samples: usize,
+    /// Pre-skip in samples at 48 kHz.
+    pub pre_skip: i64,
+    /// Each packet's block timestamp (ms, as stored) and decoded length in
+    /// samples, in file order.
+    pub packets: Vec<(i64, usize)>,
+}
+
+/// Decodes the Opus track at ffmpeg index `stream` of a Matroska file,
+/// keeping the first channel's samples in `windows` (start, length; in
+/// decoder output samples, pre-skip included).
+pub fn opus_decode(file: &Path, stream: usize, windows: &[(usize, usize)]) -> OpusDecoded {
+    let m = crate::mkv::Mkv::read(file).unwrap();
+    let t = m.track_at(stream).unwrap();
+    assert_eq!(t.codec_id, "A_OPUS", "stream {stream} of {}", file.display());
+    let ch = t.channels.unwrap_or(2) as usize;
+    let channels = if ch == 1 { opus1::Channels::Mono } else { opus1::Channels::Stereo };
+    let mut dec = opus1::OpusDecoder::new(opus1::SampleRate::Hz48000, channels).unwrap();
+    // 120 ms, the longest Opus packet.
+    let max = 5760;
+    let mut pcm = vec![0i16; max * ch];
+    let mut out: Vec<Vec<i16>> = windows.iter().map(|_| vec![]).collect();
+    let (mut at, mut packets) = (0usize, vec![]);
+    for b in m.blocks.iter().filter(|b| b.track == t.number) {
+        for f in &b.frames {
+            let n = dec.decode_i16(f, max, &mut pcm).unwrap_or_else(|e| panic!("opus packet at {} ms: {e}", b.ts));
+            packets.push((b.ts, n));
+            for (w, (start, len)) in out.iter_mut().zip(windows) {
+                let (lo, hi) = (at.max(*start), (at + n).min(start.saturating_add(*len)));
+                if lo < hi {
+                    w.extend(pcm[(lo - at) * ch..(hi - at) * ch].iter().step_by(ch));
+                }
+            }
+            at += n;
+        }
+    }
+    let pre_skip = ((t.codec_delay_ns as i128 * 48_000 + 500_000_000) / 1_000_000_000) as i64;
+    OpusDecoded { windows: out, samples: at, pre_skip, packets }
 }
 
 /// The offset `d` (samples) at which `part` best matches `whole[start + d..]`,
@@ -296,7 +461,7 @@ pub fn best_offset(whole: &[i16], part: &[i16], start: usize, skip: usize, len: 
 /// first two bytes carry its length in 16-bit words (low 12 bits).
 pub fn truehd_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
     let raw = dir.join("tone.thd");
-    run_ffmpeg(&[
+    run_fixture(&[
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
@@ -329,7 +494,7 @@ pub fn truehd_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
 /// size (constant bit rate).
 pub fn ac3_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
     let raw = dir.join("tone.ac3");
-    run_ffmpeg(&[
+    run_fixture(&[
         "-f".into(),
         "lavfi".into(),
         "-i".into(),

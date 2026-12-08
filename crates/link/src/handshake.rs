@@ -28,6 +28,7 @@
 //! `LINK_PROTOCOL_TOO_OLD` or `LINK_PROTOCOL_TOO_NEW`; neither stops the
 //! worker for good, since upgrading either side resolves it.
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem1024, TryKeyInit};
@@ -177,6 +178,15 @@ pub struct ClockReading {
 }
 
 impl ClockReading {
+    /// The reading for a reply stamped `core_time_ms`, to a hello sent at
+    /// `sent_wall_ms` (worker clock) that took `rtt_ms` to answer. An
+    /// offset past what an `i64` holds saturates.
+    pub fn new(core_time_ms: u64, sent_wall_ms: u64, rtt_ms: u64) -> Self {
+        let midpoint = i128::from(sent_wall_ms) + i128::from(rtt_ms / 2);
+        let offset = (i128::from(core_time_ms) - midpoint).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+        Self { offset_ms: offset as i64, uncertainty_ms: rtt_ms.div_ceil(2) }
+    }
+
     /// The least the clocks can be apart, given the uncertainty.
     pub fn least_skew_ms(self) -> u64 {
         self.offset_ms.unsigned_abs().saturating_sub(self.uncertainty_ms)
@@ -322,7 +332,6 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let reply_bytes = read_frame(&mut io).await?;
     let rtt_ms = sent_at.elapsed().as_millis() as u64;
     let reply = parse_reply(&reply_bytes)?;
-    let clock = ClockReading { offset_ms: reply.core_time_ms as i64 - (sent_wall + rtt_ms / 2) as i64, uncertainty_ms: rtt_ms.div_ceil(2) };
     let pinned = match pin {
         CorePin::Fingerprint(fp) => fingerprint(reply.core_public).eq_ignore_ascii_case(fp.trim()),
         CorePin::Key(k) => k.as_slice() == reply.core_public,
@@ -352,6 +361,8 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     if !verify(reply.core_public, &[b"reply", &hello, reply.signed], reply.sig) {
         return Err(LinkError::new(ErrorKind::Signature, "core reply signature"));
     }
+    // The core's time is read only once the pinned core's signature covers it.
+    let clock = ClockReading::new(reply.core_time_ms, sent_wall, rtt_ms);
     if reply.ct.len() != CT_LEN {
         return Err(proto_err("ciphertext size"));
     }
@@ -397,12 +408,13 @@ pub enum WorkerRecord {
 /// The core's decisions about workers and tokens.
 pub trait ServerPolicy: Send + Sync {
     /// Whether to spend work on this hello at all, asked before any
-    /// signature check, key encapsulation or store lookup. `enrol` is true
-    /// for an enrolling worker (nothing about it is known yet). The core
-    /// rate-limits here, per source address and overall; a `false` is
-    /// answered with the retryable `LINK_BUSY`.
-    fn admit(&self, enrol: bool) -> bool {
-        let _ = enrol;
+    /// signature check, key encapsulation or store lookup. `peer` is the
+    /// address the connection came from; `enrol` is true for an enrolling
+    /// worker (nothing about it is known yet). The core rate-limits here,
+    /// per source address and overall; a `false` is answered with the
+    /// retryable `LINK_BUSY`.
+    fn admit(&self, peer: SocketAddr, enrol: bool) -> bool {
+        let _ = (peer, enrol);
         true
     }
     fn lookup(&self, worker_id: &str) -> WorkerRecord;
@@ -436,22 +448,43 @@ fn decoy_key() -> &'static [u8] {
     DECOY.get_or_init(|| Identity::from_seed([0x5a; 32]).public().to_vec())
 }
 
-/// Core side. The whole exchange is bounded by `limit`. The core caps how
-/// many of these run at once and answers the rest with [`refuse_busy`].
+/// Deadlines on the core's side of a handshake, which runs before the
+/// worker is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeDeadlines {
+    /// Each frame the worker sends (its hello, then its finish) must arrive
+    /// whole within this, so a peer that trickles bytes gives its
+    /// handshake slot back long before `total`.
+    pub frame: Duration,
+    /// The whole exchange.
+    pub total: Duration,
+}
+
+/// Read one frame of the worker's within `limit`.
+async fn read_frame_within<S: AsyncRead + Unpin>(io: &mut S, limit: Duration, what: &str) -> Result<Vec<u8>, LinkError> {
+    match tokio::time::timeout(limit, read_frame(io)).await {
+        Ok(r) => r,
+        Err(_) => Err(LinkError::new(ErrorKind::Timeout, format!("the worker's {what} did not arrive within {limit:?}"))),
+    }
+}
+
+/// Core side, for a connection from `peer`. The core caps how many of these
+/// run at once and answers the rest with [`refuse_busy`].
 pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
+    peer: SocketAddr,
     me: &Identity,
     policy: &dyn ServerPolicy,
-    limit: Duration,
+    deadlines: HandshakeDeadlines,
 ) -> Result<(SecureStream<S>, Accepted), LinkError> {
-    timed(limit, server_inner(io, me, policy, ProtocolRange::OURS)).await
+    timed(deadlines.total, server_inner(io, peer, me, policy, deadlines.frame, ProtocolRange::OURS)).await
 }
 
 /// Read a hello and answer it with a signed `LINK_BUSY` refusal: the worker
 /// dials again later.
-pub async fn refuse_busy<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, me: &Identity, limit: Duration) -> Result<(), LinkError> {
-    timed(limit, async {
-        let hello = read_frame(&mut io).await?;
+pub async fn refuse_busy<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, me: &Identity, deadlines: HandshakeDeadlines) -> Result<(), LinkError> {
+    timed(deadlines.total, async {
+        let hello = read_frame_within(&mut io, deadlines.frame, "hello").await?;
         parse_head(&hello)?;
         write_frame(&mut io, &refusal_frame(me, &hello, ErrorKind::Busy)).await?;
         Ok(())
@@ -461,11 +494,13 @@ pub async fn refuse_busy<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, me: &Iden
 
 async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
+    peer: SocketAddr,
     me: &Identity,
     policy: &dyn ServerPolicy,
+    frame: Duration,
     ours: ProtocolRange,
 ) -> Result<(SecureStream<S>, Accepted), LinkError> {
-    let hello_bytes = read_frame(&mut io).await?;
+    let hello_bytes = read_frame_within(&mut io, frame, "hello").await?;
     let refuse = |kind: ErrorKind| refusal_frame_with(me, &hello_bytes, kind, ours);
     // The head alone decides whether the rest can be read at all.
     let worker_range = parse_head(&hello_bytes)?;
@@ -477,7 +512,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let hello = parse_hello(&hello_bytes)?;
-    if !policy.admit(hello.enrol) {
+    if !policy.admit(peer, hello.enrol) {
         write_frame(&mut io, &refuse(ErrorKind::Busy)).await?;
         return Err(LinkError::new(ErrorKind::Busy, "not admitted"));
     }
@@ -523,7 +558,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let th: [u8; 32] = *blake3::hash(&[hello_bytes.as_slice(), reply.as_slice()].concat()).as_bytes();
     let (w2c, c2w) = keys(&shared, &th);
     let mut stream = SecureStream::new(io, *c2w, Direction::CoreToWorker, *w2c);
-    let fin_bytes = read_frame(&mut stream).await?;
+    let fin_bytes = read_frame_within(&mut stream, frame, "finish").await?;
     let fin = parse_finish(&fin_bytes)?;
     let name = match std::str::from_utf8(fin.name) {
         Ok(n) if crate::text::is_clean_name(n) => n.to_string(),
@@ -561,6 +596,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const T: Duration = Duration::from_secs(10);
+    const D: HandshakeDeadlines = HandshakeDeadlines { frame: T, total: T };
+    const PEER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7)), 40_000);
 
     #[derive(Default)]
     struct Policy {
@@ -569,9 +606,11 @@ mod tests {
         store_down: Mutex<bool>,
         refuse_enrol: Mutex<bool>,
         lookups: Mutex<u32>,
+        admitted_from: Mutex<Vec<SocketAddr>>,
     }
     impl ServerPolicy for Policy {
-        fn admit(&self, enrol: bool) -> bool {
+        fn admit(&self, peer: SocketAddr, enrol: bool) -> bool {
+            self.admitted_from.lock().unwrap().push(peer);
             !(enrol && *self.refuse_enrol.lock().unwrap())
         }
         fn lookup(&self, id: &str) -> WorkerRecord {
@@ -621,7 +660,7 @@ mod tests {
     ) -> (Result<ClientLink<tokio::io::DuplexStream>, LinkError>, Result<Accepted, LinkError>) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (c, p) = (core.clone(), policy.clone());
-        let server = tokio::spawn(async move { timed(T, server_inner(b, &c, p.as_ref(), core_range)).await.map(|(_, acc)| acc) });
+        let server = tokio::spawn(async move { timed(T, server_inner(b, PEER, &c, p.as_ref(), T, core_range)).await.map(|(_, acc)| acc) });
         let client = dial(a, worker, &pin, token, worker_range).await;
         (client, server.await.unwrap())
     }
@@ -644,7 +683,7 @@ mod tests {
         for (pin, token) in [(CorePin::Fingerprint(core.fingerprint()), Some("good")), (CorePin::Key(core.public().to_vec()), None)] {
             let (a, b) = tokio::io::duplex(1 << 16);
             let (c, p) = (core.clone(), policy.clone());
-            let server = tokio::spawn(async move { server_handshake(b, &c, p.as_ref(), T).await });
+            let server = tokio::spawn(async move { server_handshake(b, PEER, &c, p.as_ref(), D).await });
             let f = facts();
             let mut client = client_handshake(a, &worker, &pin, ClientHello { token, name: "Fixture Worker", facts: &f }, T).await.unwrap();
             let (mut s, acc) = server.await.unwrap().unwrap();
@@ -664,6 +703,63 @@ mod tests {
             s.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"ping");
         }
+        assert_eq!(*policy.admitted_from.lock().unwrap(), [PEER, PEER], "the policy is asked with the connection's address");
+    }
+
+    /// A peer that sends nothing, or only part of its hello, gives its
+    /// handshake slot back at the frame deadline, long before the whole
+    /// handshake's; the same holds for a busy answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickled_hello_times_out_at_the_frame_deadline() {
+        let core = Identity::generate();
+        let policy = Policy::default();
+        let d = HandshakeDeadlines { frame: Duration::from_secs(5), total: Duration::from_secs(3600) };
+        for sent in [&[][..], &[0, 0][..], &[0, 0, 1, 0, b'x'][..]] {
+            let (mut a, b) = tokio::io::duplex(1 << 16);
+            a.write_all(sent).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let e = server_handshake(b, PEER, &core, &policy, d).await.err().unwrap();
+            assert_eq!(e.kind(), ErrorKind::Timeout, "{sent:?}");
+            assert!(start.elapsed() >= d.frame && start.elapsed() < d.total, "{sent:?} {:?}", start.elapsed());
+
+            let (mut a2, b2) = tokio::io::duplex(1 << 16);
+            a2.write_all(sent).await.unwrap();
+            let start = tokio::time::Instant::now();
+            assert_eq!(refuse_busy(b2, &core, d).await.unwrap_err().kind(), ErrorKind::Timeout, "{sent:?}");
+            assert!(start.elapsed() >= d.frame && start.elapsed() < d.total, "{sent:?} {:?}", start.elapsed());
+            drop((a, a2));
+        }
+        assert!(policy.admitted_from.lock().unwrap().is_empty());
+    }
+
+    /// An enrolling peer that sends a good hello and then holds back its
+    /// finish also loses its slot at the frame deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_withheld_finish_times_out_at_the_frame_deadline() {
+        let core = Arc::new(Identity::generate());
+        let policy = Arc::new(Policy::default());
+        let d = HandshakeDeadlines { frame: Duration::from_secs(5), total: Duration::from_secs(3600) };
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        let (c, p) = (core.clone(), policy.clone());
+        let server = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let r = server_handshake(b, PEER, &c, p.as_ref(), d).await.map(|_| ());
+            (r, start.elapsed())
+        });
+        let worker = Identity::generate();
+        let (_, ek) = MlKem1024::generate_keypair();
+        let body = tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), &facts().encode(), b"enrol", b"", &ek.to_bytes(), &random::<32>()]);
+        let sig = worker.sign(&[b"hello", &body]);
+        let mut hello = body;
+        hello.extend_from_slice(&tlv(&[&sig]));
+        write_frame(&mut a, &hello).await.unwrap();
+        let reply = read_frame(&mut a).await.unwrap();
+        assert_eq!(parse_reply(&reply).unwrap().status, b"ok");
+        let (r, took) = server.await.unwrap();
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Timeout);
+        assert!(took >= d.frame && took < d.total, "{took:?}");
+        assert_eq!(*policy.admitted_from.lock().unwrap(), [PEER]);
+        assert!(policy.worker.lock().unwrap().is_none());
     }
 
     /// A worker whose protocols do not overlap the core's is
@@ -741,7 +837,7 @@ mod tests {
         for bad in ["Evil\nWorker", "x\u{202E}y", "\x1b[2J"] {
             let (a, b) = tokio::io::duplex(1 << 16);
             let (cc, p) = (core.clone(), fresh.clone());
-            let server = tokio::spawn(async move { server_handshake(b, &cc, p.as_ref(), T).await.map(|_| ()) });
+            let server = tokio::spawn(async move { server_handshake(b, PEER, &cc, p.as_ref(), D).await.map(|_| ()) });
             let f = facts();
             let pin = CorePin::Fingerprint(core.fingerprint());
             let _ = client_handshake(a, &Identity::generate(), &pin, ClientHello { token: Some("good"), name: bad, facts: &f }, T).await;
@@ -772,7 +868,7 @@ mod tests {
         // signature.
         let (mut a, b) = tokio::io::duplex(1 << 16);
         let (cc, p) = (core.clone(), policy.clone());
-        let server = tokio::spawn(async move { server_handshake(b, &cc, p.as_ref(), T).await.map(|_| ()) });
+        let server = tokio::spawn(async move { server_handshake(b, PEER, &cc, p.as_ref(), D).await.map(|_| ()) });
         let (_, ek) = MlKem1024::generate_keypair();
         let body = tlv(&[
             PROTO.as_bytes(),
@@ -842,7 +938,7 @@ mod tests {
         let core = Arc::new(Identity::generate());
         let (a, b) = tokio::io::duplex(1 << 16);
         let c = core.clone();
-        let server = tokio::spawn(async move { refuse_busy(b, &c, T).await });
+        let server = tokio::spawn(async move { refuse_busy(b, &c, D).await });
         let e = dial(a, &Identity::generate(), &CorePin::Key(core.public().to_vec()), None, ProtocolRange::OURS).await.err().unwrap();
         assert_eq!(e.kind(), ErrorKind::Busy);
         server.await.unwrap().unwrap();
@@ -865,6 +961,35 @@ mod tests {
         assert_eq!(ClockReading { offset_ms: 400_000, uncertainty_ms: 50 }.least_skew_ms(), 399_950);
         assert_eq!(ClockReading { offset_ms: -40, uncertainty_ms: 50 }.least_skew_ms(), 0);
         assert_eq!(ClockReading { offset_ms: i64::MIN, uncertainty_ms: 0 }.least_skew_ms(), 1 << 63);
+        assert_eq!(ClockReading::new(1_000_500, 1_000_000, 100), ClockReading { offset_ms: 450, uncertainty_ms: 50 });
+        assert_eq!(ClockReading::new(1_000, 1_000_000, 101), ClockReading { offset_ms: -999_050, uncertainty_ms: 51 });
+        // Times no real clock gives saturate instead of overflowing.
+        assert_eq!(ClockReading::new(u64::MAX, 0, 0).offset_ms, i64::MAX);
+        assert_eq!(ClockReading::new(0, u64::MAX, u64::MAX).offset_ms, i64::MIN);
+        assert_eq!(ClockReading::new(u64::MAX, u64::MAX, 0).offset_ms, 0);
+    }
+
+    /// A reply carrying a core time no clock gives is refused like any
+    /// other reply that is not the pinned core's, and the time is never
+    /// read before the signature check.
+    #[tokio::test]
+    async fn an_unsigned_reply_with_an_extreme_core_time_is_refused() {
+        let core = Arc::new(Identity::generate());
+        for time in [u64::MAX, 1 << 63, 0] {
+            let pin = CorePin::Key(core.public().to_vec());
+            let c = core.clone();
+            let e = refused_with(
+                move |_| {
+                    let body = tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), b"ok", &[0; CT_LEN], c.public(), &[0; 32], &time.to_be_bytes()]);
+                    let mut out = body;
+                    out.extend_from_slice(&tlv(&[b"not a signature"]));
+                    out
+                },
+                pin,
+            )
+            .await;
+            assert_eq!(e.kind(), ErrorKind::Signature, "{time}");
+        }
     }
 
     #[test]

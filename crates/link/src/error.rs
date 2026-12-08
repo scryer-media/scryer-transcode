@@ -65,16 +65,22 @@ pub mod codes {
     /// received so far, or overlaps bytes already received.
     pub const UPLOAD_OFFSET: &str = "LINK_UPLOAD_OFFSET";
     /// An upload would pass the bytes allowed for its target, job
-    /// or worker.
+    /// or worker, or the blocks or targets a job may hold.
     pub const UPLOAD_QUOTA: &str = "LINK_UPLOAD_QUOTA";
     /// An upload's finish does not match what was received: a gap,
     /// another size, or another CRC64-NVMe.
     pub const UPLOAD_MISMATCH: &str = "LINK_UPLOAD_MISMATCH";
+    /// A finish for a target already committed at the same size: the
+    /// worker resent it after its answer was lost. The output stands.
+    pub const UPLOAD_COMMITTED: &str = "LINK_UPLOAD_COMMITTED";
     /// The core holds as many log bytes for this worker as it keeps.
     pub const LOG_QUOTA: &str = "LINK_LOG_QUOTA";
     /// A check-in claims a worker version or protocol range other
     /// than the one its handshake proved.
     pub const CHECKIN_MISMATCH: &str = "LINK_CHECKIN_MISMATCH";
+    /// A notice the worker sent up the control stream did not decode or
+    /// breaks one of its bounds.
+    pub const NOTICE_INVALID: &str = "LINK_NOTICE_INVALID";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -106,8 +112,10 @@ pub mod codes {
         UPLOAD_OFFSET,
         UPLOAD_QUOTA,
         UPLOAD_MISMATCH,
+        UPLOAD_COMMITTED,
         LOG_QUOTA,
         CHECKIN_MISMATCH,
+        NOTICE_INVALID,
     ];
 }
 
@@ -143,8 +151,10 @@ pub enum ErrorKind {
     UploadOffset,
     UploadQuota,
     UploadMismatch,
+    UploadCommitted,
     LogQuota,
     CheckinMismatch,
+    NoticeInvalid,
 }
 
 impl ErrorKind {
@@ -178,8 +188,10 @@ impl ErrorKind {
         Self::UploadOffset,
         Self::UploadQuota,
         Self::UploadMismatch,
+        Self::UploadCommitted,
         Self::LogQuota,
         Self::CheckinMismatch,
+        Self::NoticeInvalid,
     ];
 
     pub fn code(self) -> &'static str {
@@ -214,8 +226,10 @@ impl ErrorKind {
             Self::UploadOffset => UPLOAD_OFFSET,
             Self::UploadQuota => UPLOAD_QUOTA,
             Self::UploadMismatch => UPLOAD_MISMATCH,
+            Self::UploadCommitted => UPLOAD_COMMITTED,
             Self::LogQuota => LOG_QUOTA,
             Self::CheckinMismatch => CHECKIN_MISMATCH,
+            Self::NoticeInvalid => NOTICE_INVALID,
         }
     }
 

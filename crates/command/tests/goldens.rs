@@ -1,0 +1,2480 @@
+//! Each pass translated for every release line and OS. The literals under
+//! `OLD_*` are the argv the string composer wrote for the same passes; the
+//! translator writes them byte for byte, with the log level and progress report added.
+
+use std::collections::HashMap;
+
+use scryer_transcode_command::*;
+
+const URL: &str = "http://127.0.0.1:41234/s/3f9a0c";
+const DEVICE: &str = "/dev/dri/renderD128";
+const RELEASES: [FfmpegRelease; 2] = [FfmpegRelease { major: 8, minor: 1 }, FfmpegRelease { major: 9, minor: 1 }];
+const OSES: [Os; 3] = [Os::Linux, Os::Macos, Os::Windows];
+
+fn devices() -> HashMap<String, String> {
+    HashMap::from([("gpu0".to_string(), DEVICE.to_string())])
+}
+
+/// Every filter the translator writes: a build that lists them all.
+const EVERY_FILTER: &[&str] =
+    &["trim", "pad", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample", "aformat"];
+
+fn listing(without: &[&str]) -> Vec<String> {
+    EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
+}
+
+fn run(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<Command, Refusal> {
+    let all = listing(&[]);
+    run_with(spec, release, os, Filters::Listed(&all))
+}
+
+fn run_with(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: Filters) -> Result<Command, Refusal> {
+    let d = devices();
+    translate(
+        spec,
+        &Dialect::for_build(Some(release), os).unwrap(),
+        &PassContext { input: Input::Link(URL), devices: &d, filters, decoders: Default::default(), encoders: Default::default(), fork: None },
+    )
+}
+
+fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
+    run(spec, RELEASES[1], Os::Linux)
+}
+
+fn video(encoder: VideoEncoder) -> VideoEncode {
+    VideoEncode {
+        encoder,
+        stream: None,
+        stream_id: None,
+        decode: Decode::Software,
+        rate: None,
+        cap: None,
+        preset: None,
+        tune: None,
+        film_grain: None,
+        tuning: None,
+        key_interval: None,
+        colour: None,
+        hdr: None,
+        bit_depth: BitDepth::Source,
+        trim_us: None,
+        key_frames_us: vec![],
+        cuts_us: vec![],
+        first_segment: 0,
+        pad_even: false,
+    }
+}
+
+fn hw(device: Option<&str>) -> Decode {
+    Decode::Hardware { device: device.map(str::to_string) }
+}
+
+fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
+    SideTrack::Copy { stream, stream_id: None, drop_before, subtitle: None, title: Default::default(), default: Default::default() }
+}
+
+const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
+
+fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
+    PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false, covers: false }
+}
+
+fn case(name: char) -> PassSpec {
+    use VideoEncoder::*;
+    match name {
+        'a' => pass(
+            SourceFormat::Matroska,
+            0,
+            Some(VideoEncode {
+                rate: Some(RateControl::Crf { value: 30 }),
+                preset: Some(Preset::X265 { speed: X265Speed::Veryfast }),
+                key_frames_us: vec![2_000_003, 4_000_003, 6_000_003],
+                cuts_us: vec![1_960_003, 3_960_003, 5_960_003],
+                ..video(X265)
+            }),
+            vec![copy(1, None), copy(2, None), copy(3, None)],
+        ),
+        'b' => pass(
+            SourceFormat::Mov,
+            350,
+            Some(VideoEncode {
+                decode: hw(Some("gpu0")),
+                rate: Some(RateControl::Bitrate { bits_per_second: 2_000_000 }),
+                trim_us: Some(4_000_003),
+                key_frames_us: vec![2_000_003, 4_000_003, 6_000_003, 8_000_003],
+                cuts_us: vec![2_040_003, 4_040_003],
+                first_segment: 2,
+                ..video(HevcVaapi)
+            }),
+            vec![
+                copy(1, Some(3968)),
+                SideTrack::Opus {
+                    stream: 1,
+                    channels: 2,
+                    bits_per_second: 160_000,
+                    resume: Some(GRID),
+                    trim_samples: Some(67200),
+                    preroll_packets: 50,
+                    stream_id: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
+                copy(3, Some(4000)),
+            ],
+        ),
+        'c' => pass(
+            SourceFormat::Mpegts,
+            0,
+            None,
+            vec![
+                copy(0, None),
+                SideTrack::Opus {
+                    stream: 1,
+                    channels: 2,
+                    bits_per_second: 160_000,
+                    resume: None,
+                    trim_samples: None,
+                    preroll_packets: 0,
+                    stream_id: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
+                copy(2, None),
+            ],
+        ),
+        'd' => pass(
+            SourceFormat::Matroska,
+            100,
+            Some(VideoEncode {
+                decode: hw(None),
+                rate: Some(RateControl::Cq { value: 30 }),
+                preset: Some(Preset::Nvenc { level: 4 }),
+                trim_us: Some(2_000_003),
+                key_frames_us: vec![2_000_003],
+                first_segment: 1,
+                ..video(HevcNvenc)
+            }),
+            vec![copy(1, None)],
+        ),
+        'e' => pass(
+            SourceFormat::Matroska,
+            0,
+            Some(VideoEncode { rate: Some(RateControl::Crf { value: 35 }), preset: Some(Preset::SvtAv1 { level: 10 }), ..video(SvtAv1) }),
+            vec![],
+        ),
+        'f' => pass(
+            SourceFormat::Matroska,
+            0,
+            Some(VideoEncode {
+                decode: hw(Some("gpu0")),
+                rate: Some(RateControl::Bitrate { bits_per_second: 4_000_000 }),
+                key_frames_us: vec![1_500_000],
+                cuts_us: vec![1_500_000],
+                ..video(HevcQsv)
+            }),
+            vec![copy(1, None)],
+        ),
+        'g' => pass(
+            SourceFormat::Matroska,
+            0,
+            Some(VideoEncode {
+                decode: hw(None),
+                rate: Some(RateControl::Bitrate { bits_per_second: 6_000_000 }),
+                key_frames_us: vec![2_000_000],
+                cuts_us: vec![2_000_000],
+                ..video(HevcAmf)
+            }),
+            vec![copy(1, None)],
+        ),
+        'h' => pass(
+            SourceFormat::Matroska,
+            0,
+            Some(VideoEncode {
+                decode: hw(None),
+                rate: Some(RateControl::Bitrate { bits_per_second: 2_000_000 }),
+                key_frames_us: vec![2_000_003, 4_000_003],
+                cuts_us: vec![2_000_003, 4_000_003],
+                ..video(HevcVideotoolbox)
+            }),
+            vec![copy(1, None)],
+        ),
+        'i' => pass(
+            SourceFormat::Matroska,
+            40,
+            None,
+            vec![
+                copy(0, Some(600)),
+                SideTrack::Opus {
+                    stream: 1,
+                    channels: 2,
+                    bits_per_second: 160_000,
+                    resume: Some(GRID),
+                    trim_samples: Some(0),
+                    preroll_packets: 30,
+                    stream_id: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
+            ],
+        ),
+        _ => unreachable!(),
+    }
+}
+
+const CASES: [char; 9] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'];
+
+const OLD_A: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "libx265",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "30",
+    "-force_key_frames",
+    "2.000003,4.000003,6.000003",
+    "-forced-idr",
+    "1",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "1.960003,3.960003,5.960003",
+    "-segment_start_number",
+    "0",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-map",
+    "0:1",
+    "-map",
+    "0:2",
+    "-map",
+    "0:3",
+    "-c:0",
+    "copy",
+    "-c:1",
+    "copy",
+    "-c:2",
+    "copy",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_B: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-ss",
+    "3.50",
+    "-hwaccel",
+    "vaapi",
+    "-hwaccel_device",
+    "/dev/dri/renderD128",
+    "-hwaccel_output_format",
+    "vaapi",
+    "-f",
+    "mov",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-vf",
+    "trim=start=4.000003",
+    "-c:v",
+    "hevc_vaapi",
+    "-b:v",
+    "2M",
+    "-force_key_frames",
+    "2.000003,4.000003,6.000003,8.000003",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "2.040003,4.040003",
+    "-segment_start_number",
+    "2",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-map",
+    "0:1",
+    "-map",
+    "0:1",
+    "-map",
+    "0:3",
+    "-c:0",
+    "copy",
+    "-bsf:0",
+    "noise=drop=if(eq(pts\\,nopts)\\,lt(dts\\,3968)\\,lt(pts\\,3968))",
+    "-filter:1",
+    "asetpts=expr=st(0\\,if(eq(N\\,0)\\,1536*round((PTS+S-1536-(-256))/1536)+(-256)+1536-S-(0)\\,ld(0)))+N,atrim=start_pts=67200,aresample=sample_rate=48000",
+    "-ac:1",
+    "2",
+    "-c:1",
+    "libopus",
+    "-b:1",
+    "160k",
+    "-bsf:1",
+    "noise=drop=lt(n\\,50)",
+    "-c:2",
+    "copy",
+    "-bsf:2",
+    "noise=drop=if(eq(pts\\,nopts)\\,lt(dts\\,4000)\\,lt(pts\\,4000))",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_C: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-f",
+    "mpegts",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:0",
+    "-map",
+    "0:1",
+    "-map",
+    "0:2",
+    "-c:0",
+    "copy",
+    "-filter:1",
+    "asetpts=expr=0+N,aresample=sample_rate=48000",
+    "-ac:1",
+    "2",
+    "-c:1",
+    "libopus",
+    "-b:1",
+    "160k",
+    "-c:2",
+    "copy",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_D: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-ss",
+    "1.00",
+    "-hwaccel",
+    "cuda",
+    "-hwaccel_output_format",
+    "cuda",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-vf",
+    "trim=start=2.000003",
+    "-c:v",
+    "hevc_nvenc",
+    "-preset",
+    "p4",
+    "-cq",
+    "30",
+    "-force_key_frames",
+    "2.000003",
+    "-forced-idr",
+    "1",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "999999",
+    "-segment_start_number",
+    "1",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-map",
+    "0:1",
+    "-c:0",
+    "copy",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_E: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "libsvtav1",
+    "-preset",
+    "10",
+    "-crf",
+    "35",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "999999",
+    "-segment_start_number",
+    "0",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_F: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-hwaccel",
+    "qsv",
+    "-hwaccel_device",
+    "/dev/dri/renderD128",
+    "-hwaccel_output_format",
+    "qsv",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "hevc_qsv",
+    "-b:v",
+    "4M",
+    "-force_key_frames",
+    "1.500000",
+    "-forced_idr",
+    "1",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "1.500000",
+    "-segment_start_number",
+    "0",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-map",
+    "0:1",
+    "-c:0",
+    "copy",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_G: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-hwaccel",
+    "d3d11va",
+    "-hwaccel_output_format",
+    "d3d11",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "hevc_amf",
+    "-b:v",
+    "6M",
+    "-force_key_frames",
+    "2.000000",
+    "-forced_idr",
+    "1",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "2.000000",
+    "-segment_start_number",
+    "0",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-map",
+    "0:1",
+    "-c:0",
+    "copy",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_H: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-hwaccel",
+    "videotoolbox",
+    "-hwaccel_output_format",
+    "videotoolbox_vld",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:V:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-c:v",
+    "hevc_videotoolbox",
+    "-b:v",
+    "2M",
+    "-force_key_frames",
+    "2.000003,4.000003",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "segment",
+    "-segment_times",
+    "2.000003,4.000003",
+    "-segment_start_number",
+    "0",
+    "-segment_format",
+    "matroska",
+    "-segment_list",
+    "v.csv",
+    "-segment_list_type",
+    "csv",
+    "v%04d.mkv",
+    "-map",
+    "0:1",
+    "-c:0",
+    "copy",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+const OLD_I: &[&str] = &[
+    "-nostdin",
+    "-n",
+    "-copyts",
+    "-noaccurate_seek",
+    "-ss",
+    "0.40",
+    "-f",
+    "matroska",
+    "-protocol_whitelist",
+    "http,tcp",
+    "-i",
+    "http://127.0.0.1:41234/s/3f9a0c",
+    "-map",
+    "0:0",
+    "-map",
+    "0:1",
+    "-c:0",
+    "copy",
+    "-bsf:0",
+    "noise=drop=if(eq(pts\\,nopts)\\,lt(dts\\,600)\\,lt(pts\\,600))",
+    "-filter:1",
+    "asetpts=expr=st(0\\,if(eq(N\\,0)\\,1536*round((PTS+S-1536-(-256))/1536)+(-256)+1536-S-(0)\\,ld(0)))+N,atrim=start_pts=0,aresample=sample_rate=48000",
+    "-ac:1",
+    "2",
+    "-c:1",
+    "libopus",
+    "-b:1",
+    "160k",
+    "-bsf:1",
+    "noise=drop=lt(n\\,30)",
+    "-strict",
+    "experimental",
+    "-avoid_negative_ts",
+    "disabled",
+    "-f",
+    "matroska",
+    "pipe:1",
+];
+
+/// The old argv with the log level and the progress report after
+/// `-nostdin -n`. Case e's old argv
+/// also ended in an empty side output, which let ffmpeg map streams on its
+/// own; a pass with no side tracks now writes none.
+fn expected(name: char) -> Vec<String> {
+    let old = match name {
+        'a' => OLD_A,
+        'b' => OLD_B,
+        'c' => OLD_C,
+        'd' => OLD_D,
+        'e' => OLD_E,
+        'f' => OLD_F,
+        'g' => OLD_G,
+        'h' => OLD_H,
+        'i' => OLD_I,
+        _ => unreachable!(),
+    };
+    let mut v: Vec<String> = old.iter().map(|s| s.to_string()).collect();
+    v.splice(2..2, ["-loglevel", "level+info", "-progress", "pipe:2"].map(String::from));
+    // A pass with video keeps the stored orientation, as an input option.
+    if v.iter().any(|a| a == "segment") {
+        let input = v.iter().position(|a| a == "-f").unwrap();
+        v.insert(input, "-noautorotate".into());
+    }
+    // An Opus track names its Vorbis layout in the filter chain instead of
+    // `-ac` (these old passes are all stereo).
+    while let Some(at) = v.iter().position(|a| a.starts_with("-ac:")) {
+        let i = v[at][4..].to_string();
+        assert_eq!(v[at + 1], "2");
+        let chain = v.iter().position(|a| *a == format!("-filter:{i}")).unwrap() + 1;
+        v[chain].push_str(",aformat=channel_layouts=stereo");
+        v.drain(at..at + 2);
+    }
+    if name == 'e' {
+        let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
+        assert!(v.ends_with(&side.map(String::from)));
+        v.truncate(v.len() - side.len());
+    }
+    v
+}
+
+#[test]
+fn every_pass_matches_the_old_composer_on_every_release_and_os() {
+    for release in RELEASES {
+        for os in OSES {
+            for name in CASES {
+                let spec = case(name);
+                let r = run(&spec, release, os);
+                // AMF decodes through D3D11VA (Windows); VideoToolbox is macOS.
+                if (name == 'g' && os != Os::Windows) || (name == 'h' && os != Os::Macos) {
+                    assert_eq!(r.unwrap_err().code, codes::HWACCEL, "{name} {release} {os:?}");
+                    continue;
+                }
+                let c = r.unwrap_or_else(|e| panic!("{name} {release} {os:?}: {e:?}"));
+                assert_eq!(c.argv, expected(name), "{name} {release} {os:?}");
+                let shown: Vec<String> = c
+                    .argv
+                    .iter()
+                    .map(|a| {
+                        if a == URL {
+                            "<source>".into()
+                        } else if a == DEVICE {
+                            "gpu0".into()
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect();
+                assert_eq!(c.shown, shown, "{name}");
+                assert_eq!(c.stdout, name != 'e', "{name}");
+                assert_eq!(c.segment_list, spec.video.as_ref().map(|_| SEGMENT_LIST), "{name}");
+            }
+        }
+    }
+}
+
+/// A mapped source file replaces only the input: the file protocol alone
+/// is allowed, the path goes in whole behind an explicit `file:` as the
+/// value of `-i` and logs show `<source>`; everything else is the link
+/// pass's argv.
+#[test]
+fn a_file_input_changes_only_the_input() {
+    let d = devices();
+    for name in CASES {
+        let spec = case(name);
+        for path in ["/mnt/media/a.mkv", "-x.mkv", "/m/with space/'q\"/x:y.mkv", "/m/file:x", "C:\\Media\\x.mkv", "\\\\nas\\share\\x.mkv", "/m/ü/日本.mkv"] {
+            let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
+            let Ok(link) = translate(
+                &spec,
+                &dialect,
+                &PassContext {
+                    input: Input::Link(URL),
+                    devices: &d,
+                    filters: Filters::Unknown,
+                    decoders: Default::default(),
+                    encoders: Default::default(),
+                    fork: None,
+                },
+            ) else {
+                continue;
+            };
+            let file = translate(
+                &spec,
+                &dialect,
+                &PassContext {
+                    input: Input::File(path),
+                    devices: &d,
+                    filters: Filters::Unknown,
+                    decoders: Default::default(),
+                    encoders: Default::default(),
+                    fork: None,
+                },
+            )
+            .unwrap();
+            let i = link.argv.iter().position(|a| a == URL).unwrap();
+            let mut want = link.argv.clone();
+            want[i - 2..=i].clone_from_slice(&["file".to_string(), "-i".to_string(), format!("file:{path}")]);
+            assert_eq!(file.argv, want, "{name} {path}");
+            assert_eq!(file.argv.iter().filter(|a| a.contains(path)).count(), 1, "the path is one argument and nowhere else");
+            let mut shown = link.shown.clone();
+            shown[i - 2] = "file".into();
+            assert_eq!(file.shown, shown, "{name}");
+            assert!(!file.shown.iter().any(|a| a.contains(path)));
+        }
+    }
+}
+
+/// The settings the old composer never wrote: tune, film grain, key
+/// interval, colour and HDR metadata, libaom's speed.
+#[test]
+fn encoder_settings_are_written_in_each_encoders_spelling() {
+    let mastering =
+        MasteringDisplay { red: [35400, 14600], green: [8500, 39850], blue: [6550, 2300], white: [15635, 16450], max_luminance: 10_000_000, min_luminance: 50 };
+    let hdr = Hdr { mastering: Some(mastering), content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
+    let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
+    let settings = |v: VideoEncode| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap();
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    let svt = VideoEncode {
+        rate: Some(RateControl::Crf { value: 30 }),
+        preset: Some(Preset::SvtAv1 { level: 6 }),
+        tune: Some(Tune::SvtAv1 { metric: SvtAv1Tune::Ssim }),
+        film_grain: Some(8),
+        tuning: None,
+        key_interval: Some(240),
+        colour: Some(colour),
+        hdr: Some(hdr),
+        key_frames_us: vec![1_000_000],
+        ..video(VideoEncoder::SvtAv1)
+    };
+    assert_eq!(
+        settings(svt),
+        [
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "6",
+            "-crf",
+            "30",
+            "-g",
+            "240",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-svtav1-params",
+            "tune=2:film-grain=8:mastering-display=G(0.17000,0.79700)B(0.13100,0.04600)R(0.70800,0.29200)WP(0.31270,0.32900)L(1000.0000,0.0050):content-light=1000,400",
+            "-force_key_frames",
+            "1.000000",
+        ]
+    );
+    let x265 = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        preset: Some(Preset::X265 { speed: X265Speed::Slow }),
+        tune: Some(Tune::X265 { tune: X265Tune::Grain }),
+        colour: Some(Colour { primaries: Some(Primaries::Bt709), ..Colour::default() }),
+        hdr: Some(hdr),
+        ..video(VideoEncoder::X265)
+    };
+    assert_eq!(
+        settings(x265),
+        [
+            "-c:v",
+            "libx265",
+            "-preset",
+            "slow",
+            "-crf",
+            "20",
+            "-tune",
+            "grain",
+            "-color_primaries",
+            "bt709",
+            "-x265-params",
+            "master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,400",
+        ]
+    );
+    let aom = VideoEncode {
+        rate: Some(RateControl::Crf { value: 32 }),
+        preset: Some(Preset::Aom { cpu_used: 4 }),
+        key_frames_us: vec![2_000_000],
+        ..video(VideoEncoder::Aom)
+    };
+    // libaom makes every forced key frame a key frame: no IDR option.
+    assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-cpu-used", "4", "-crf", "32", "-force_key_frames", "2.000000"]);
+    let odd = VideoEncode { rate: Some(RateControl::Bitrate { bits_per_second: 1_500_500 }), ..video(VideoEncoder::Av1Vaapi) };
+    assert_eq!(settings(odd), ["-c:v", "av1_vaapi", "-b:v", "1500500"]);
+}
+
+fn tuned(encoder: VideoEncoder, f: impl FnOnce(&mut VideoEncode)) -> PassSpec {
+    let mut v = video(encoder);
+    f(&mut v);
+    pass(SourceFormat::Matroska, 0, Some(v), vec![])
+}
+
+fn params_of(spec: &PassSpec, name: &str) -> Result<Vec<String>, &'static str> {
+    let c = linux(spec).map_err(|e| e.code)?;
+    Ok(c.argv.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect())
+}
+
+fn svt(t: SvtAv1Tuning) -> impl FnOnce(&mut VideoEncode) {
+    move |v| v.tuning = Some(Tuning::SvtAv1(t))
+}
+
+fn qm(min: u8, max: u8, chroma: Option<QmLevels>) -> QuantMatrices {
+    QuantMatrices { min, max, chroma }
+}
+
+fn noise(strength: u8, chroma: Option<u8>, chroma_from_luma: bool, size: Option<u8>) -> NoiseSynthesis {
+    NoiseSynthesis { strength, chroma, chroma_from_luma, size }
+}
+
+fn x265(t: X265Tuning) -> impl FnOnce(&mut VideoEncode) {
+    move |v| v.tuning = Some(Tuning::X265(t))
+}
+
+#[test]
+fn svt_av1_tuning_is_written_as_its_parameters() {
+    let vb = |strength, octile, curve| Some(VarianceBoost { strength, octile, curve });
+    let cases: Vec<(SvtAv1Tuning, Option<u8>, &str)> = vec![
+        (SvtAv1Tuning::default(), None, ""),
+        (SvtAv1Tuning { sharpness: Some(-7), ..Default::default() }, None, "sharpness=-7"),
+        (SvtAv1Tuning { sharpness: Some(7), ..Default::default() }, None, "sharpness=7"),
+        (SvtAv1Tuning { sharpness: Some(0), ..Default::default() }, None, "sharpness=0"),
+        (SvtAv1Tuning { film_grain_denoise: Some(false), ..Default::default() }, Some(10), "film-grain=10:film-grain-denoise=0"),
+        (SvtAv1Tuning { film_grain_denoise: Some(true), ..Default::default() }, Some(10), "film-grain=10:film-grain-denoise=1"),
+        (SvtAv1Tuning { variance_boost: vb(None, None, None), ..Default::default() }, None, "enable-variance-boost=1"),
+        (
+            SvtAv1Tuning { variance_boost: vb(Some(1), Some(8), Some(VarianceCurve::Default)), ..Default::default() },
+            None,
+            "enable-variance-boost=1:variance-boost-strength=1:variance-octile=8:variance-boost-curve=0",
+        ),
+        (
+            SvtAv1Tuning { variance_boost: vb(Some(4), Some(1), Some(VarianceCurve::LowMediumContrast)), ..Default::default() },
+            None,
+            "enable-variance-boost=1:variance-boost-strength=4:variance-octile=1:variance-boost-curve=1",
+        ),
+        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 15, chroma: None }), ..Default::default() }, None, "enable-qm=1:qm-min=0:qm-max=15"),
+        (SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 8, max: 8, chroma: None }), ..Default::default() }, None, "enable-qm=1:qm-min=8:qm-max=8"),
+        (SvtAv1Tuning { ac_bias_tenths: Some(0), ..Default::default() }, None, "ac-bias=0.0"),
+        (SvtAv1Tuning { ac_bias_tenths: Some(5), ..Default::default() }, None, "ac-bias=0.5"),
+        (SvtAv1Tuning { ac_bias_tenths: Some(80), ..Default::default() }, None, "ac-bias=8.0"),
+        (
+            SvtAv1Tuning {
+                film_grain_denoise: Some(false),
+                sharpness: Some(1),
+                variance_boost: vb(Some(2), Some(6), None),
+                quant_matrices: Some(QuantMatrices { min: 5, max: 15, chroma: None }),
+                ac_bias_tenths: Some(12),
+                ..Default::default()
+            },
+            Some(8),
+            "film-grain=8:film-grain-denoise=0:sharpness=1:enable-variance-boost=1:variance-boost-strength=2:variance-octile=6:enable-qm=1:qm-min=5:qm-max=15:ac-bias=1.2",
+        ),
+        (
+            SvtAv1Tuning { variance_boost: vb(None, None, Some(VarianceCurve::Pq)), ..Default::default() },
+            None,
+            "enable-variance-boost=1:variance-boost-curve=3",
+        ),
+        (
+            SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 4, max: 10, chroma: Some(QmLevels { min: 0, max: 15 }) }), ..Default::default() },
+            None,
+            "enable-qm=1:qm-min=4:qm-max=10:chroma-qm-min=0:chroma-qm-max=15",
+        ),
+        (
+            SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 15, max: 15, chroma: Some(QmLevels { min: 14, max: 15 }) }), ..Default::default() },
+            None,
+            "enable-qm=1:qm-min=15:qm-max=15:chroma-qm-min=14:chroma-qm-max=15",
+        ),
+        (SvtAv1Tuning { qp_scale_compress_hundredths: Some(0), ..Default::default() }, None, "qp-scale-compress-strength=0.00"),
+        (SvtAv1Tuning { qp_scale_compress_hundredths: Some(125), ..Default::default() }, None, "qp-scale-compress-strength=1.25"),
+        (SvtAv1Tuning { qp_scale_compress_hundredths: Some(800), ..Default::default() }, None, "qp-scale-compress-strength=8.00"),
+        (SvtAv1Tuning { noise_norm: Some(0), ..Default::default() }, None, "noise-norm-strength=0"),
+        (SvtAv1Tuning { noise_norm: Some(4), ..Default::default() }, None, "noise-norm-strength=4"),
+        (SvtAv1Tuning { sharp_tx: Some(false), ..Default::default() }, None, "sharp-tx=0"),
+        (SvtAv1Tuning { sharp_tx: Some(true), ..Default::default() }, None, "sharp-tx=1"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::Off), ..Default::default() }, None, "tx-bias=0"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::Full), ..Default::default() }, None, "tx-bias=1"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::SizeOnly), ..Default::default() }, None, "tx-bias=2"),
+        (SvtAv1Tuning { tx_bias: Some(TxBias::InterpolationOnly), ..Default::default() }, None, "tx-bias=3"),
+        (SvtAv1Tuning { complex_hvs: Some(false), ..Default::default() }, None, "complex-hvs=0"),
+        (SvtAv1Tuning { complex_hvs: Some(true), ..Default::default() }, None, "complex-hvs=1"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Off), ..Default::default() }, None, "enable-tf=0"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::On), ..Default::default() }, None, "enable-tf=1"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Adaptive), ..Default::default() }, None, "enable-tf=2"),
+        (SvtAv1Tuning { tf_strength: Some(0), kf_tf_strength: Some(4), ..Default::default() }, None, "tf-strength=0:kf-tf-strength=4"),
+        (SvtAv1Tuning { temporal_filter: Some(TemporalFilter::On), tf_strength: Some(4), ..Default::default() }, None, "enable-tf=1:tf-strength=4"),
+        (SvtAv1Tuning { qm_psnr: Some(false), ..Default::default() }, None, "enable-qmpsnr=0"),
+        (SvtAv1Tuning { qm_psnr: Some(true), ..Default::default() }, None, "enable-qmpsnr=1"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::Off), ..Default::default() }, None, "noise-adaptive-filtering=0"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::CdefAndRestoration), ..Default::default() }, None, "noise-adaptive-filtering=1"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::CdefOnly), ..Default::default() }, None, "noise-adaptive-filtering=3"),
+        (SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::RestorationOnly), ..Default::default() }, None, "noise-adaptive-filtering=4"),
+        (SvtAv1Tuning { cdef_scaling: Some(1), ..Default::default() }, None, "cdef-scaling=1"),
+        (SvtAv1Tuning { cdef_scaling: Some(30), ..Default::default() }, None, "cdef-scaling=30"),
+        (SvtAv1Tuning { cdef_off: true, restoration_off: true, ..Default::default() }, None, "enable-cdef=0:enable-restoration=0"),
+        (SvtAv1Tuning { luminance_qp_bias: Some(0), ..Default::default() }, None, "luminance-qp-bias=0"),
+        (SvtAv1Tuning { luminance_qp_bias: Some(100), ..Default::default() }, None, "luminance-qp-bias=100"),
+        (SvtAv1Tuning { max_tx_32: true, ..Default::default() }, None, "max-tx-size=32"),
+        (SvtAv1Tuning { noise: Some(noise(1, None, false, None)), ..Default::default() }, None, "noise=1"),
+        (SvtAv1Tuning { noise: Some(noise(200, Some(0), false, Some(0))), ..Default::default() }, None, "noise=200:noise-chroma=0:noise-size=0"),
+        (
+            SvtAv1Tuning { noise: Some(noise(50, Some(200), true, Some(13))), ..Default::default() },
+            None,
+            "noise=50:noise-chroma=200:noise-chroma-from-luma=1:noise-size=13",
+        ),
+    ];
+    for (t, grain, want) in cases {
+        let spec = tuned(VideoEncoder::SvtAv1, |v| {
+            v.film_grain = grain;
+            svt(t)(v);
+        });
+        let want: Vec<String> = if want.is_empty() { vec![] } else { vec![want.into()] };
+        assert_eq!(params_of(&spec, "-svtav1-params"), Ok(want), "{t:?}");
+    }
+    // Tuning follows the thread bound and tune, and comes before HDR.
+    let mut spec = tuned(VideoEncoder::SvtAv1, |v| {
+        v.rate = Some(RateControl::Crf { value: 28 });
+        v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
+        v.hdr = Some(Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) });
+        svt(SvtAv1Tuning { noise_norm: Some(2), ..Default::default() })(v);
+    });
+    spec.threads = Some(6);
+    assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec!["lp=4:tune=4:noise-norm-strength=2:content-light=1000,400".into()]));
+    // Settings that need a tune, a depth or a transfer.
+    let cases: Vec<(PassSpec, &str)> = vec![
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning::default()), "tune=6"),
+        (
+            svt_with(
+                Some(SvtAv1Tune::FilmGrain),
+                BitDepth::Source,
+                None,
+                SvtAv1Tuning { variance_boost: Some(VarianceBoost { strength: None, octile: Some(6), curve: None }), ..Default::default() },
+            ),
+            "tune=6:enable-variance-boost=1:variance-octile=6",
+        ),
+        (svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() }), "tune=2:alt-ssim-tuning=1"),
+        (svt_with(None, BitDepth::Ten, None, SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), "hbd-mds=1"),
+        (
+            svt_with(
+                None,
+                BitDepth::Source,
+                Some(Transfer::Smpte2084),
+                SvtAv1Tuning { variance_boost: Some(VarianceBoost { strength: Some(3), octile: None, curve: Some(VarianceCurve::Pq) }), ..Default::default() },
+            ),
+            "enable-variance-boost=1:variance-boost-strength=3:variance-boost-curve=3",
+        ),
+    ];
+    for (spec, want) in cases {
+        assert_eq!(params_of(&spec, "-svtav1-params"), Ok(vec![want.into()]), "{spec:?}");
+    }
+}
+
+/// An SVT-AV1 pass with a tune, a depth and a transfer.
+fn svt_with(metric: Option<SvtAv1Tune>, depth: BitDepth, transfer: Option<Transfer>, t: SvtAv1Tuning) -> PassSpec {
+    tuned(VideoEncoder::SvtAv1, |v| {
+        v.tune = metric.map(|metric| Tune::SvtAv1 { metric });
+        v.bit_depth = depth;
+        v.colour = transfer.map(|transfer| Colour { primaries: None, transfer: Some(transfer), matrix: None, range: None });
+        svt(t)(v);
+    })
+}
+
+#[test]
+fn x265_tuning_is_written_as_its_parameters() {
+    use X265AqMode::*;
+    let slow = |v: &mut VideoEncode| v.preset = Some(Preset::X265 { speed: X265Speed::Slow });
+    let cases: Vec<(X265Tuning, &str)> = vec![
+        (X265Tuning::default(), ""),
+        (X265Tuning { psy_rd_hundredths: Some(0), ..Default::default() }, "psy-rd=0.00"),
+        (X265Tuning { psy_rd_hundredths: Some(150), ..Default::default() }, "psy-rd=1.50"),
+        (X265Tuning { psy_rd_hundredths: Some(500), ..Default::default() }, "psy-rd=5.00"),
+        (X265Tuning { psy_rdoq_hundredths: Some(5), ..Default::default() }, "psy-rdoq=0.05"),
+        (X265Tuning { psy_rdoq_hundredths: Some(5000), ..Default::default() }, "psy-rdoq=50.00"),
+        (X265Tuning { aq_mode: Some(Off), ..Default::default() }, "aq-mode=0"),
+        (X265Tuning { aq_mode: Some(Variance), ..Default::default() }, "aq-mode=1"),
+        (X265Tuning { aq_mode: Some(AutoVariance), ..Default::default() }, "aq-mode=2"),
+        (X265Tuning { aq_mode: Some(AutoVarianceDarkBias), ..Default::default() }, "aq-mode=3"),
+        (X265Tuning { aq_mode: Some(AutoVarianceEdge), ..Default::default() }, "aq-mode=4"),
+        (X265Tuning { aq_strength_hundredths: Some(0), ..Default::default() }, "aq-strength=0.00"),
+        (X265Tuning { aq_strength_hundredths: Some(300), ..Default::default() }, "aq-strength=3.00"),
+        (X265Tuning { deblock: Some(Deblock { tc: -6, beta: 6 }), ..Default::default() }, "deblock=-6,6"),
+        (X265Tuning { deblock: Some(Deblock { tc: 1, beta: -1 }), ..Default::default() }, "deblock=1,-1"),
+        (X265Tuning { bframes: Some(0), ..Default::default() }, "bframes=0"),
+        (X265Tuning { bframes: Some(16), ..Default::default() }, "bframes=16"),
+        (
+            X265Tuning {
+                psy_rd_hundredths: Some(200),
+                psy_rdoq_hundredths: Some(100),
+                aq_mode: Some(AutoVarianceDarkBias),
+                aq_strength_hundredths: Some(80),
+                deblock: Some(Deblock { tc: -1, beta: -1 }),
+                bframes: Some(8),
+            },
+            "psy-rd=2.00:psy-rdoq=1.00:aq-mode=3:aq-strength=0.80:deblock=-1,-1:bframes=8",
+        ),
+    ];
+    for (t, want) in cases {
+        let spec = tuned(VideoEncoder::X265, |v| {
+            slow(v);
+            x265(t)(v);
+        });
+        let want: Vec<String> = if want.is_empty() { vec![] } else { vec![want.into()] };
+        assert_eq!(params_of(&spec, "-x265-params"), Ok(want), "{t:?}");
+    }
+    // The tune stays its own option; tuning follows the thread bound and
+    // comes before HDR.
+    let mut spec = tuned(VideoEncoder::X265, |v| {
+        v.tune = Some(Tune::X265 { tune: X265Tune::Animation });
+        v.hdr = Some(Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) });
+        x265(X265Tuning { aq_mode: Some(AutoVarianceEdge), ..Default::default() })(v);
+    });
+    spec.threads = Some(4);
+    assert_eq!(params_of(&spec, "-tune"), Ok(vec!["animation".into()]));
+    assert_eq!(params_of(&spec, "-x265-params"), Ok(vec!["pools=4:frame-threads=2:aq-mode=4:max-cll=1000,400".into()]));
+}
+
+#[test]
+fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
+    use VideoEncoder::*;
+    let p = codes::ENCODER_PARAMS;
+    let preset = |speed| move |v: &mut VideoEncode| v.preset = Some(Preset::X265 { speed });
+    let tune = |tune| move |v: &mut VideoEncode| v.tune = Some(Tune::X265 { tune });
+    let both = |a: Box<dyn FnOnce(&mut VideoEncode)>, b: Box<dyn FnOnce(&mut VideoEncode)>| {
+        move |v: &mut VideoEncode| {
+            a(v);
+            b(v);
+        }
+    };
+    let svt_t = |t| Box::new(svt(t)) as Box<dyn FnOnce(&mut VideoEncode)>;
+    let x_t = |t| Box::new(x265(t)) as Box<dyn FnOnce(&mut VideoEncode)>;
+    let vb = |strength, octile, curve| SvtAv1Tuning { variance_boost: Some(VarianceBoost { strength, octile, curve }), ..Default::default() };
+    let cases: Vec<(PassSpec, &str)> = vec![
+        // Each kind fits one encoder; no tuning on anything else.
+        (tuned(X265, svt(SvtAv1Tuning::default())), p),
+        (tuned(SvtAv1, x265(X265Tuning::default())), p),
+        (tuned(Aom, svt(SvtAv1Tuning::default())), p),
+        (tuned(HevcNvenc, x265(X265Tuning::default())), p),
+        (tuned(HevcVaapi, x265(X265Tuning::default())), p),
+        (tuned(SvtAv1, |v| v.tuning = Some(Tuning::Unknown)), p),
+        // SVT-AV1 bounds.
+        (tuned(SvtAv1, svt(SvtAv1Tuning { sharpness: Some(8), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { sharpness: Some(-8), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { film_grain_denoise: Some(true), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(vb(Some(0), None, None))), p),
+        (tuned(SvtAv1, svt(vb(Some(5), None, None))), p),
+        (tuned(SvtAv1, svt(vb(None, Some(0), None))), p),
+        (tuned(SvtAv1, svt(vb(None, Some(9), None))), p),
+        (tuned(SvtAv1, svt(vb(None, None, Some(VarianceCurve::Unknown)))), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 9, max: 8, chroma: None }), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(QuantMatrices { min: 0, max: 16, chroma: None }), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { ac_bias_tenths: Some(81), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(qm(0, 15, Some(QmLevels { min: 9, max: 8 }))), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(qm(0, 15, Some(QmLevels { min: 0, max: 16 }))), ..Default::default() })), p),
+        // All levels 15 would turn the matrices off.
+        (tuned(SvtAv1, svt(SvtAv1Tuning { quant_matrices: Some(qm(15, 15, Some(QmLevels { min: 15, max: 15 }))), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { qp_scale_compress_hundredths: Some(801), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise_norm: Some(5), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { tx_bias: Some(TxBias::Unknown), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Unknown), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { tf_strength: Some(5), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { kf_tf_strength: Some(5), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::Unknown), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { cdef_scaling: Some(0), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { cdef_scaling: Some(31), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { luminance_qp_bias: Some(101), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(0, None, false, None)), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(201, None, false, None)), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(50, Some(201), false, None)), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(50, None, false, Some(14))), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { noise: Some(noise(50, Some(0), true, None)), ..Default::default() })), p),
+        // SVT-AV1 settings another setting would override without a word.
+        (
+            tuned(
+                SvtAv1,
+                both(
+                    Box::new(|v: &mut VideoEncode| v.film_grain = Some(8)),
+                    svt_t(SvtAv1Tuning { noise: Some(noise(50, None, false, None)), ..Default::default() }),
+                ),
+            ),
+            p,
+        ),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { cdef_off: true, cdef_scaling: Some(10), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Off), tf_strength: Some(1), ..Default::default() })), p),
+        (tuned(SvtAv1, svt(SvtAv1Tuning { temporal_filter: Some(TemporalFilter::Adaptive), kf_tf_strength: Some(1), ..Default::default() })), p),
+        (svt_with(None, BitDepth::Source, None, SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), p),
+        (svt_with(None, BitDepth::Eight, Some(Transfer::Bt709), SvtAv1Tuning { ten_bit_decisions: true, ..Default::default() }), p),
+        (svt_with(None, BitDepth::Source, Some(Transfer::Smpte2084), vb(None, None, Some(VarianceCurve::Default))), p),
+        (svt_with(None, BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() }), p),
+        // The MS-SSIM tune sets sharpness, variance boost strength and
+        // curve, and the quantisation matrices.
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(2), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, vb(Some(2), None, None)), p),
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, vb(None, None, Some(VarianceCurve::Default))), p),
+        (svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, SvtAv1Tuning { quant_matrices: Some(qm(6, 10, None)), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { ac_bias_tenths: Some(20), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { tx_bias: Some(TxBias::Off), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { complex_hvs: Some(false), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { temporal_filter: Some(TemporalFilter::On), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { tf_strength: Some(1), ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { cdef_off: true, ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { restoration_off: true, ..Default::default() }), p),
+        (svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { cdef_scaling: Some(10), ..Default::default() }), p),
+        (tuned(X265, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain })), p),
+        // SVT-AV1's SSIM tunes need a constant rate factor.
+        (
+            tuned(SvtAv1, |v| {
+                v.rate = Some(RateControl::Bitrate { bits_per_second: 4_000_000 });
+                v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
+            }),
+            p,
+        ),
+        (
+            tuned(SvtAv1, |v| {
+                v.rate = Some(RateControl::Bitrate { bits_per_second: 4_000_000 });
+                v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::Ssim });
+            }),
+            p,
+        ),
+        (tuned(X265, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim })), p),
+        // x265 bounds.
+        (tuned(X265, x265(X265Tuning { psy_rd_hundredths: Some(501), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Slow)), x_t(X265Tuning { psy_rdoq_hundredths: Some(5001), ..Default::default() }))), p),
+        (tuned(X265, x265(X265Tuning { aq_strength_hundredths: Some(301), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { aq_mode: Some(X265AqMode::Unknown), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { aq_mode: Some(X265AqMode::Off), aq_strength_hundredths: Some(100), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { deblock: Some(Deblock { tc: 7, beta: 0 }), ..Default::default() })), p),
+        (tuned(X265, x265(X265Tuning { deblock: Some(Deblock { tc: 0, beta: -7 }), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Placebo)), x_t(X265Tuning { bframes: Some(17), ..Default::default() }))), p),
+        // psy-rdoq acts only where the preset turns on rdoq-level.
+        (tuned(X265, x265(X265Tuning { psy_rdoq_hundredths: Some(100), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Fast)), x_t(X265Tuning { psy_rdoq_hundredths: Some(100), ..Default::default() }))), p),
+        // B-frames stay below the preset's lookahead.
+        (tuned(X265, x265(X265Tuning { bframes: Some(20), ..Default::default() })), p),
+        (tuned(X265, both(Box::new(preset(X265Speed::Ultrafast)), x_t(X265Tuning { bframes: Some(5), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Zerolatency)), x_t(X265Tuning { bframes: Some(1), ..Default::default() }))), p),
+        // Tunes that set psy or aq themselves.
+        (tuned(X265, both(Box::new(tune(X265Tune::Psnr)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Ssim)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_mode: Some(X265AqMode::Variance), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_strength_hundredths: Some(50), ..Default::default() }))), p),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
+    }
+    // The edges themselves translate.
+    let edges = [
+        tuned(X265, both(Box::new(preset(X265Speed::Ultrafast)), x_t(X265Tuning { bframes: Some(4), ..Default::default() }))),
+        tuned(X265, both(Box::new(tune(X265Tune::Zerolatency)), x_t(X265Tuning { bframes: Some(0), ..Default::default() }))),
+        tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { deblock: Some(Deblock { tc: -2, beta: -2 }), ..Default::default() }))),
+        tuned(
+            X265,
+            both(Box::new(tune(X265Tune::Animation)), x_t(X265Tuning { psy_rd_hundredths: Some(40), aq_strength_hundredths: Some(40), ..Default::default() })),
+        ),
+        tuned(SvtAv1, svt_t(vb(Some(4), Some(8), Some(VarianceCurve::LowMediumContrast)))),
+        tuned(SvtAv1, |v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim })),
+        // The film grain tune works in a bit rate mode.
+        tuned(SvtAv1, |v| {
+            v.rate = Some(RateControl::Bitrate { bits_per_second: 4_000_000 });
+            v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain });
+        }),
+        tuned(SvtAv1, svt_t(SvtAv1Tuning { quant_matrices: Some(qm(15, 15, None)), ..Default::default() })),
+        svt_with(
+            Some(SvtAv1Tune::FilmGrain),
+            BitDepth::Ten,
+            None,
+            SvtAv1Tuning { ten_bit_decisions: true, qp_scale_compress_hundredths: Some(200), ..Default::default() },
+        ),
+        svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { sharpness: Some(3), ..Default::default() }),
+        // Only the MS-SSIM tune (and IQ, not offered) overrides these: the
+        // visual quality, film grain and alternative SSIM paths keep them.
+        svt_with(
+            Some(SvtAv1Tune::VisualQuality),
+            BitDepth::Source,
+            None,
+            SvtAv1Tuning {
+                sharpness: Some(2),
+                variance_boost: Some(VarianceBoost { strength: Some(1), octile: Some(4), curve: Some(VarianceCurve::Default) }),
+                quant_matrices: Some(qm(4, 12, None)),
+                ..Default::default()
+            },
+        ),
+        svt_with(
+            Some(SvtAv1Tune::FilmGrain),
+            BitDepth::Source,
+            None,
+            SvtAv1Tuning {
+                sharpness: Some(2),
+                variance_boost: Some(VarianceBoost { strength: Some(2), octile: None, curve: Some(VarianceCurve::LowMediumContrast) }),
+                quant_matrices: Some(qm(6, 10, None)),
+                ..Default::default()
+            },
+        ),
+        svt_with(
+            Some(SvtAv1Tune::Ssim),
+            BitDepth::Source,
+            None,
+            SvtAv1Tuning {
+                alt_ssim: true,
+                sharpness: Some(1),
+                variance_boost: Some(VarianceBoost { strength: Some(3), octile: None, curve: None }),
+                ..Default::default()
+            },
+        ),
+        svt_with(Some(SvtAv1Tune::MsSsim), BitDepth::Source, None, vb(None, Some(6), None)),
+    ];
+    for (i, spec) in edges.iter().enumerate() {
+        assert!(linux(spec).is_ok(), "edge {i}: {spec:?}");
+    }
+}
+
+/// A tuning field a newer core adds is skipped by this build, so the
+/// fields list keeps it off workers that do not name it; a newer kind or
+/// value decodes to `Unknown` and is refused.
+#[test]
+fn tuning_names_its_fields_and_round_trips_through_json() {
+    let t = SvtAv1Tuning { ac_bias_tenths: Some(10), noise_norm: Some(2), ..Default::default() };
+    let spec = tuned(VideoEncoder::SvtAv1, |v| {
+        v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim });
+        svt(t)(v);
+    });
+    assert_eq!(spec.fields_used(), vec![fields::MS_SSIM_TUNE, fields::AC_BIAS, fields::NOISE_NORM]);
+    assert!(linux(&spec).is_ok());
+    let json = serde_json::to_string(&spec).unwrap();
+    assert!(json.contains(r#""tuning":{"kind":"svt_av1","ac_bias_tenths":10,"noise_norm":2}"#), "{json}");
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+
+    // Every SVT-AV1-HDR setting names its own field; a new value of an
+    // older field (the PQ curve, chroma levels) does too.
+    let t = SvtAv1Tuning {
+        variance_boost: Some(VarianceBoost { strength: None, octile: None, curve: Some(VarianceCurve::Pq) }),
+        quant_matrices: Some(qm(6, 10, Some(QmLevels { min: 8, max: 12 }))),
+        qp_scale_compress_hundredths: Some(100),
+        noise_norm: Some(1),
+        sharp_tx: Some(true),
+        tx_bias: Some(TxBias::Off),
+        complex_hvs: Some(true),
+        ten_bit_decisions: true,
+        temporal_filter: Some(TemporalFilter::On),
+        tf_strength: Some(1),
+        kf_tf_strength: Some(1),
+        qm_psnr: Some(true),
+        noise_adaptive_filtering: Some(NoiseAdaptiveFiltering::CdefOnly),
+        cdef_scaling: Some(12),
+        restoration_off: true,
+        luminance_qp_bias: Some(10),
+        max_tx_32: true,
+        noise: Some(noise(10, None, false, None)),
+        ..Default::default()
+    };
+    let spec = svt_with(None, BitDepth::Ten, None, t);
+    let want = [
+        fields::BIT_DEPTH,
+        fields::VARIANCE_BOOST,
+        fields::QUANT_MATRICES,
+        fields::PQ_VARIANCE_CURVE,
+        fields::CHROMA_QUANT_MATRICES,
+        fields::QP_SCALE_COMPRESS,
+        fields::NOISE_NORM,
+        fields::SHARP_TX,
+        fields::TX_BIAS,
+        fields::COMPLEX_HVS,
+        fields::TEN_BIT_DECISIONS,
+        fields::TEMPORAL_FILTER,
+        fields::TF_STRENGTH,
+        fields::KF_TF_STRENGTH,
+        fields::QM_PSNR,
+        fields::NOISE_ADAPTIVE_FILTERING,
+        fields::CDEF_SCALING,
+        fields::RESTORATION_OFF,
+        fields::LUMINANCE_QP_BIAS,
+        fields::MAX_TX_32,
+        fields::NOISE_SYNTHESIS,
+    ];
+    assert_eq!(spec.fields_used(), want);
+    assert!(want.iter().all(|f| fields::ALL.contains(f)));
+    let json = serde_json::to_string(&spec).unwrap();
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+    let grain = svt_with(Some(SvtAv1Tune::FilmGrain), BitDepth::Source, None, SvtAv1Tuning { cdef_off: false, ..Default::default() });
+    assert_eq!(grain.fields_used(), vec![fields::FILM_GRAIN_TUNE]);
+    let alt = svt_with(Some(SvtAv1Tune::Ssim), BitDepth::Source, None, SvtAv1Tuning { alt_ssim: true, ..Default::default() });
+    assert_eq!(alt.fields_used(), vec![fields::ALT_SSIM]);
+    let off = tuned(VideoEncoder::SvtAv1, svt(SvtAv1Tuning { cdef_off: true, ..Default::default() }));
+    assert_eq!(off.fields_used(), vec![fields::CDEF_OFF]);
+    let film = serde_json::from_str::<Tune>(r#"{"kind":"svt_av1","metric":"film_grain"}"#).unwrap();
+    assert_eq!(film, Tune::SvtAv1 { metric: SvtAv1Tune::FilmGrain });
+
+    let x = X265Tuning {
+        psy_rd_hundredths: Some(100),
+        psy_rdoq_hundredths: Some(100),
+        aq_mode: Some(X265AqMode::AutoVariance),
+        aq_strength_hundredths: Some(100),
+        deblock: Some(Deblock { tc: 0, beta: 0 }),
+        bframes: Some(4),
+    };
+    let spec = tuned(VideoEncoder::X265, |v| {
+        v.preset = Some(Preset::X265 { speed: X265Speed::Slower });
+        x265(x)(v);
+    });
+    assert_eq!(spec.fields_used(), vec![fields::PSY_RD, fields::PSY_RDOQ, fields::AQ_MODE, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
+    assert_eq!(spec.fields_unread(&[fields::PSY_RD, fields::AQ_MODE]), vec![fields::PSY_RDOQ, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
+    let json = serde_json::to_string(&spec).unwrap();
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+
+    // A newer core's kind, curve, aq mode or field.
+    let newer = |tuning: &str| {
+        let mut v = serde_json::to_value(tuned(VideoEncoder::SvtAv1, |_| {})).unwrap();
+        v["video"]["tuning"] = serde_json::from_str(tuning).unwrap();
+        serde_json::from_value::<PassSpec>(v).unwrap()
+    };
+    let kind = newer(r#"{"kind":"vvenc","x":1}"#);
+    assert_eq!(kind.video.as_ref().unwrap().tuning, Some(Tuning::Unknown));
+    assert_eq!(linux(&kind).unwrap_err().code, codes::ENCODER_PARAMS);
+    let curve = newer(r#"{"kind":"svt_av1","variance_boost":{"curve":"still_picture"}}"#);
+    assert_eq!(linux(&curve).unwrap_err().code, codes::ENCODER_PARAMS);
+    let field = newer(r#"{"kind":"svt_av1","sharpness":1,"future_knob":10}"#);
+    assert_eq!(params_of(&field, "-svtav1-params"), Ok(vec!["sharpness=1".into()]));
+    let mut aq = serde_json::to_value(tuned(VideoEncoder::X265, |_| {})).unwrap();
+    aq["video"]["tuning"] = serde_json::json!({"kind": "x265", "aq_mode": "newer"});
+    let aq = serde_json::from_value::<PassSpec>(aq).unwrap();
+    assert_eq!(linux(&aq).unwrap_err().code, codes::ENCODER_PARAMS);
+    let tune = serde_json::from_str::<Tune>(r#"{"kind":"svt_av1","metric":"vmaf"}"#).unwrap();
+    assert_eq!(tune, Tune::SvtAv1 { metric: SvtAv1Tune::Unknown });
+}
+
+#[test]
+fn a_rate_cap_is_written_in_each_encoders_rate_control() {
+    let settings = |v: VideoEncode| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap();
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    let crf = |value| Some(RateControl::Crf { value });
+    let capped = |encoder, rate, max_kbps, buffer_kbits| VideoEncode { rate, cap: Some(RateCap { max_kbps, buffer_kbits }), ..video(encoder) };
+    // x265 keeps the cap as its VBV.
+    assert_eq!(
+        settings(capped(VideoEncoder::X265, crf(20), 12_000, Some(24_000))),
+        ["-c:v", "libx265", "-crf", "20", "-maxrate", "12000k", "-bufsize", "24000k"]
+    );
+    // SVT-AV1: a capped CRF.
+    assert_eq!(settings(capped(VideoEncoder::SvtAv1, crf(30), 8_000, None)), ["-c:v", "libsvtav1", "-crf", "30", "-maxrate", "8000k"]);
+    // libaom: the target rate is the ceiling in constrained quality mode.
+    assert_eq!(settings(capped(VideoEncoder::Aom, crf(32), 6_000, Some(12_000))), ["-c:v", "libaom-av1", "-crf", "32", "-b:v", "6000k", "-bufsize", "12000k"]);
+    assert_eq!(
+        settings(capped(VideoEncoder::HevcNvenc, Some(RateControl::Cq { value: 24 }), 20_000, None)),
+        ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k"]
+    );
+}
+
+#[test]
+fn an_odd_picture_is_padded_to_an_even_size_before_x265() {
+    let v = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        bit_depth: BitDepth::Ten,
+        trim_us: Some(4_000_003),
+        pad_even: true,
+        ..video(VideoEncoder::X265)
+    };
+    let spec = pass(SourceFormat::Matroska, 0, Some(v.clone()), vec![]);
+    let c = linux(&spec).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
+    assert_eq!(
+        c.argv[vf..vf + 4],
+        ["-vf", "trim=start=4.000003,pad=width=ceil(iw/2)*2:height=ceil(ih/2)*2,format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le", "-c:v", "libx265"]
+    );
+    assert!(spec.fields_used().contains(&fields::PAD_EVEN));
+    // Without it, no pad.
+    let plain = pass(SourceFormat::Matroska, 0, Some(VideoEncode { pad_even: false, ..v.clone() }), vec![]);
+    assert!(!linux(&plain).unwrap().argv.iter().any(|a| a.contains("pad=")));
+    assert!(!plain.fields_used().contains(&fields::PAD_EVEN));
+    // A build whose listing lacks the filter refuses the pass with a code.
+    let fewer = listing(&["pad"]);
+    let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&fewer)).unwrap_err();
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("pad")));
+    // Frames on a device cannot be padded in memory.
+    let hw = pass(SourceFormat::Matroska, 0, Some(VideoEncode { pad_even: true, ..video(VideoEncoder::HevcVaapi) }), vec![]);
+    assert_eq!(linux(&hw).map_err(|e| e.code), Err(codes::ENCODER_PARAMS));
+}
+
+#[test]
+fn a_rate_cap_an_encoder_cannot_keep_is_refused() {
+    let crf = |value| Some(RateControl::Crf { value });
+    let capped = |encoder, rate, max_kbps, buffer_kbits| {
+        pass(SourceFormat::Matroska, 0, Some(VideoEncode { rate, cap: Some(RateCap { max_kbps, buffer_kbits }), ..video(encoder) }), vec![])
+    };
+    let cases = [
+        (capped(VideoEncoder::X265, crf(20), 0, Some(1)), codes::BOUNDS),
+        (capped(VideoEncoder::X265, crf(20), MAX_RATE_CAP_KBPS + 1, Some(1)), codes::BOUNDS),
+        (capped(VideoEncoder::X265, crf(20), 1_000, Some(MAX_RATE_BUFFER_KBITS + 1)), codes::BOUNDS),
+        (capped(VideoEncoder::X265, crf(20), 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::SvtAv1, crf(30), 1_000, Some(2_000)), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::SvtAv1, None, 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::Aom, Some(RateControl::Bitrate { bits_per_second: 500_000 }), 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::HevcVaapi, None, 1_000, None), codes::ENCODER_PARAMS),
+        (capped(VideoEncoder::HevcNvenc, Some(RateControl::Bitrate { bits_per_second: 1_000_001 }), 1_000, None), codes::ENCODER_PARAMS),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
+    }
+    // The edges translate.
+    assert!(linux(&capped(VideoEncoder::X265, crf(20), MAX_RATE_CAP_KBPS, Some(MAX_RATE_BUFFER_KBITS))).is_ok());
+    assert!(linux(&capped(VideoEncoder::HevcNvenc, Some(RateControl::Bitrate { bits_per_second: 1_000_000 }), 1_000, None)).is_ok());
+}
+
+/// The arguments before the input's demuxer (`-f`) after the fixed prefix,
+/// and the video filter chain, of a pass's argv.
+fn frame_path(c: &Command) -> (Vec<String>, Option<String>) {
+    let from = c.argv.iter().position(|a| a == "-noaccurate_seek").unwrap() + 1;
+    let to = c.argv.iter().position(|a| a == "-f").unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").map(|i| c.argv[i + 1].clone());
+    (c.argv[from..to].iter().filter(|a| *a != "-noautorotate").cloned().collect(), vf)
+}
+
+fn depth(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec {
+    // 8 bits needs a picture the pass states is SDR.
+    let colour = (bit_depth == BitDepth::Eight).then_some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() });
+    pass(SourceFormat::Matroska, 0, Some(VideoEncode { decode, bit_depth, colour, ..video(encoder) }), vec![copy(1, None)])
+}
+
+/// Each encoder at each bit depth, decoding in software and in its own
+/// family's hardware: the arguments that open devices and pick the decode
+/// path, and the filter chain. Software encoders are offered every planar
+/// chroma layout at the depth; hardware families convert to P010 on their
+/// device (VAAPI, QSV, CUDA, D3D11), or take the decoder's frames in memory,
+/// convert and upload them again (Vulkan by `hwupload`, VideoToolbox by its
+/// encoder). VAAPI and Vulkan encoders take device frames only, so software
+/// decode uploads to them at every depth.
+#[test]
+fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
+    use VideoEncoder::*;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let accel = |name: &str, dev: bool, out: Option<&str>| {
+        let mut v = s(&["-hwaccel", name]);
+        if dev {
+            v.extend(s(&["-hwaccel_device", DEVICE]));
+        }
+        if let Some(o) = out {
+            v.extend(s(&["-hwaccel_output_format", o]));
+        }
+        v
+    };
+    let open =
+        |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
+    const SW_TEN: &str = "format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le";
+    const SW_EIGHT: &str = "format=pix_fmts=yuv420p|yuv422p|yuv444p";
+    const P010: &str = "format=pix_fmts=p010le";
+    type Row = (VideoEncoder, Os, Decode, BitDepth, Vec<String>, Option<&'static str>);
+    let mut rows: Vec<Row> = vec![];
+    for e in [SvtAv1, Aom, X265] {
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(SW_TEN)));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Eight, vec![], Some(SW_EIGHT)));
+    }
+    for e in [Av1Vaapi, HevcVaapi] {
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("vaapi", true, Some("vaapi")), None));
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Ten, accel("vaapi", true, Some("vaapi")), Some("scale_vaapi=format=p010le")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, open("vaapi", None), Some("format=pix_fmts=nv12|p010le,hwupload")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, open("vaapi", None), Some("format=pix_fmts=p010le,hwupload")));
+    }
+    for e in [Av1Qsv, HevcQsv] {
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("qsv", true, Some("qsv")), None));
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Ten, accel("qsv", true, Some("qsv")), Some("vpp_qsv=format=p010le")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    }
+    for e in [Av1Nvenc, HevcNvenc] {
+        rows.push((e, Os::Linux, hw(None), BitDepth::Source, accel("cuda", false, Some("cuda")), None));
+        rows.push((e, Os::Linux, hw(None), BitDepth::Ten, accel("cuda", false, Some("cuda")), Some("scale_cuda=format=p010le")));
+        rows.push((e, Os::Windows, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Windows, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    }
+    rows.push((HevcVideotoolbox, Os::Macos, hw(None), BitDepth::Source, accel("videotoolbox", false, Some("videotoolbox_vld")), None));
+    rows.push((HevcVideotoolbox, Os::Macos, hw(None), BitDepth::Ten, accel("videotoolbox", false, None), Some(P010)));
+    rows.push((HevcVideotoolbox, Os::Macos, Decode::Software, BitDepth::Source, vec![], None));
+    rows.push((HevcVideotoolbox, Os::Macos, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    for e in [Av1Vulkan, HevcVulkan] {
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("vulkan", true, Some("vulkan")), None));
+        let mut ten = open("vulkan", Some(DEVICE));
+        ten.extend(s(&["-hwaccel", "vulkan", "-hwaccel_device", "tx"]));
+        rows.push((e, Os::Linux, hw(Some("gpu0")), BitDepth::Ten, ten, Some("format=pix_fmts=p010le,hwupload")));
+        let mut ten = open("vulkan", None);
+        ten.extend(s(&["-hwaccel", "vulkan", "-hwaccel_device", "tx"]));
+        rows.push((e, Os::Windows, hw(None), BitDepth::Ten, ten, Some("format=pix_fmts=p010le,hwupload")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, open("vulkan", None), Some("format=pix_fmts=nv12|p010le,hwupload")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, open("vulkan", None), Some("format=pix_fmts=p010le,hwupload")));
+    }
+    for e in [Av1Amf, HevcAmf] {
+        rows.push((e, Os::Windows, hw(None), BitDepth::Source, accel("d3d11va", false, Some("d3d11")), None));
+        rows.push((e, Os::Windows, hw(None), BitDepth::Ten, accel("d3d11va", false, Some("d3d11")), Some("scale_d3d11=format=p010le")));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
+    }
+    for e in VideoEncoder::ALL {
+        for d in [BitDepth::Source, BitDepth::Ten] {
+            assert!(rows.iter().any(|r| r.0 == e && r.2 == Decode::Software && r.3 == d), "{e:?} {d:?} in software decode");
+            assert!(e.is_software() || rows.iter().any(|r| r.0 == e && r.2 != Decode::Software && r.3 == d), "{e:?} {d:?} in hardware decode");
+        }
+    }
+    for (e, os, decode, bit_depth, pre, vf) in rows {
+        for release in RELEASES {
+            let c = run(&depth(e, decode.clone(), bit_depth), release, os).unwrap_or_else(|r| panic!("{e:?} {decode:?} {bit_depth:?} {os:?}: {r:?}"));
+            assert_eq!(frame_path(&c), (pre.clone(), vf.map(String::from)), "{e:?} {decode:?} {bit_depth:?} {os:?}");
+            // The source depth leaves today's argv as it was, apart from the
+            // upload VAAPI and Vulkan encoders need from software decode.
+            if bit_depth == BitDepth::Source && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan))) {
+                assert!(!c.argv.iter().any(|a| a.contains("format=") || a.contains("hw_device")), "{e:?}: {:?}", c.argv);
+            }
+        }
+    }
+}
+
+/// Hardware decode at 10 bits in each family that has a device-side
+/// converter, with the converter listed, not listed, and with the listing
+/// not known: without it the decoder hands its frames over in memory, they
+/// are converted there and go to the encoder in memory (QSV, NVENC, AMF) or
+/// are uploaded again (VAAPI).
+#[test]
+fn a_device_converter_is_used_only_when_the_build_lists_it() {
+    use VideoEncoder::*;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    // (encoder, OS, decode, converter, arguments before the input with it
+    // and without it, chain without it)
+    type Row = (VideoEncoder, Os, Decode, &'static str, Vec<String>, Vec<String>, &'static str);
+    let rows: Vec<Row> = vec![
+        (
+            HevcVaapi,
+            Os::Linux,
+            hw(Some("gpu0")),
+            "scale_vaapi",
+            s(&["-hwaccel", "vaapi", "-hwaccel_device", DEVICE, "-hwaccel_output_format", "vaapi"]),
+            s(&["-init_hw_device", &format!("vaapi=tx:{DEVICE}"), "-filter_hw_device", "tx", "-hwaccel", "vaapi", "-hwaccel_device", "tx"]),
+            "format=pix_fmts=p010le,hwupload",
+        ),
+        (
+            HevcQsv,
+            Os::Linux,
+            hw(Some("gpu0")),
+            "vpp_qsv",
+            s(&["-hwaccel", "qsv", "-hwaccel_device", DEVICE, "-hwaccel_output_format", "qsv"]),
+            s(&["-hwaccel", "qsv", "-hwaccel_device", DEVICE]),
+            "format=pix_fmts=p010le",
+        ),
+        (
+            HevcNvenc,
+            Os::Linux,
+            hw(None),
+            "scale_cuda",
+            s(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+            s(&["-hwaccel", "cuda"]),
+            "format=pix_fmts=p010le",
+        ),
+        (
+            Av1Nvenc,
+            Os::Windows,
+            hw(None),
+            "scale_cuda",
+            s(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]),
+            s(&["-hwaccel", "cuda"]),
+            "format=pix_fmts=p010le",
+        ),
+        (
+            HevcAmf,
+            Os::Windows,
+            hw(None),
+            "scale_d3d11",
+            s(&["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]),
+            s(&["-hwaccel", "d3d11va"]),
+            "format=pix_fmts=p010le",
+        ),
+    ];
+    for (e, os, decode, converter, with, without, chain) in rows {
+        let spec = depth(e, decode, BitDepth::Ten);
+        for release in RELEASES {
+            let all = listing(&[]);
+            let c = run_with(&spec, release, os, Filters::Listed(&all)).unwrap();
+            assert_eq!(frame_path(&c), (with.clone(), Some(format!("{converter}=format=p010le"))), "{e:?} with {converter}");
+            let some = listing(&[converter]);
+            let c = run_with(&spec, release, os, Filters::Listed(&some)).unwrap();
+            assert_eq!(frame_path(&c), (without.clone(), Some(chain.to_string())), "{e:?} without {converter}");
+            let c = run_with(&spec, release, os, Filters::Unknown).unwrap();
+            assert_eq!(frame_path(&c), (without.clone(), Some(chain.to_string())), "{e:?} with the listing not known");
+        }
+    }
+}
+
+/// A filter the pass needs that the build does not list refuses the pass
+/// with its name; a build that lists them, or one whose listing is not
+/// known, writes it.
+#[test]
+fn a_filter_the_build_does_not_list_is_refused_by_name() {
+    use VideoEncoder::*;
+    let opus = SideTrack::Opus {
+        stream: 2,
+        channels: 2,
+        bits_per_second: 128_000,
+        resume: None,
+        trim_samples: Some(10),
+        preroll_packets: 0,
+        stream_id: None,
+        title: Default::default(),
+        default: Default::default(),
+    };
+    let mut trimmed = depth(X265, Decode::Software, BitDepth::Ten);
+    trimmed.video.as_mut().unwrap().trim_us = Some(1_000_000);
+    trimmed.tracks.push(opus);
+    let cases: Vec<(PassSpec, Os, &str)> = vec![
+        (trimmed.clone(), Os::Linux, "trim"),
+        (trimmed.clone(), Os::Linux, "format"),
+        (trimmed.clone(), Os::Linux, "asetpts"),
+        (trimmed.clone(), Os::Linux, "atrim"),
+        (trimmed.clone(), Os::Linux, "aresample"),
+        (trimmed, Os::Linux, "aformat"),
+        // The upload VAAPI and Vulkan encoders need from software decode.
+        (depth(HevcVaapi, Decode::Software, BitDepth::Source), Os::Linux, "hwupload"),
+        (depth(HevcVulkan, Decode::Software, BitDepth::Ten), Os::Linux, "hwupload"),
+        // And the one a VAAPI pass falls back to without its converter.
+        (depth(HevcVaapi, hw(Some("gpu0")), BitDepth::Ten), Os::Linux, "hwupload"),
+        (depth(HevcNvenc, hw(None), BitDepth::Ten), Os::Linux, "format"),
+    ];
+    for (spec, os, name) in cases {
+        let fewer = listing(&[name, "scale_vaapi", "scale_cuda"]);
+        let r = run_with(&spec, RELEASES[1], os, Filters::Listed(&fewer)).unwrap_err();
+        assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(name)), "{name}: {}", r.detail);
+        assert!(run_with(&spec, RELEASES[1], os, Filters::Unknown).is_ok(), "{name}");
+        let all = listing(&[]);
+        assert!(run_with(&spec, RELEASES[1], os, Filters::Listed(&all)).is_ok(), "{name}");
+    }
+    // A pass that uses no filter needs none.
+    let plain = pass(SourceFormat::Matroska, 0, Some(video(X265)), vec![copy(1, None)]);
+    assert!(run_with(&plain, RELEASES[1], Os::Linux, Filters::Listed(&[])).is_ok());
+}
+
+/// The whole argv of a trimmed Vulkan pass decoding on a proven device at 10
+/// bits: the decoder and the upload share the device the pass opens, the
+/// trim comes before the conversion, and logs show the device id.
+#[test]
+fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
+    let mut spec = depth(VideoEncoder::HevcVulkan, hw(Some("gpu0")), BitDepth::Ten);
+    spec.video.as_mut().unwrap().trim_us = Some(4_000_003);
+    let c = linux(&spec).unwrap();
+    let want = [
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "level+info",
+        "-progress",
+        "pipe:2",
+        "-copyts",
+        "-noaccurate_seek",
+        "-init_hw_device",
+        "vulkan=tx:/dev/dri/renderD128",
+        "-filter_hw_device",
+        "tx",
+        "-hwaccel",
+        "vulkan",
+        "-hwaccel_device",
+        "tx",
+        "-noautorotate",
+        "-f",
+        "matroska",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+        "-map",
+        "0:V:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-fps_mode",
+        "passthrough",
+        "-vf",
+        "trim=start=4.000003,format=pix_fmts=p010le,hwupload",
+        "-c:v",
+        "hevc_vulkan",
+        "-avoid_negative_ts",
+        "disabled",
+        "-f",
+        "segment",
+        "-segment_times",
+        "999999",
+        "-segment_start_number",
+        "0",
+        "-segment_format",
+        "matroska",
+        "-segment_list",
+        "v.csv",
+        "-segment_list_type",
+        "csv",
+        "v%04d.mkv",
+        "-map",
+        "0:1",
+        "-c:0",
+        "copy",
+        "-strict",
+        "experimental",
+        "-avoid_negative_ts",
+        "disabled",
+        "-f",
+        "matroska",
+        "pipe:1",
+    ];
+    assert_eq!(c.argv, want);
+    let shown: Vec<String> = want.iter().map(|a| a.replace(URL, "<source>").replace(DEVICE, "gpu0")).collect();
+    assert_eq!(c.shown, shown);
+    // A device the worker did not prove is refused before anything opens.
+    let mut other = spec.clone();
+    other.video.as_mut().unwrap().decode = hw(Some("gpu1"));
+    assert_eq!(linux(&other).unwrap_err().code, codes::DEVICE);
+}
+
+/// 8 bits only from software encoders and only of a picture the pass states
+/// is SDR; a depth a newer core sends decodes and is refused.
+#[test]
+fn eight_bits_is_refused_where_it_could_be_wrong() {
+    use VideoEncoder::*;
+    for e in VideoEncoder::ALL.into_iter().filter(|e| !e.is_software()) {
+        assert_eq!(linux(&depth(e, Decode::Software, BitDepth::Eight)).unwrap_err().code, codes::BIT_DEPTH, "{e:?}");
+    }
+    let eight = |e: VideoEncoder, colour: Option<Colour>, hdr: Option<Hdr>| {
+        let mut s = depth(e, Decode::Software, BitDepth::Eight);
+        let v = s.video.as_mut().unwrap();
+        v.colour = colour;
+        v.hdr = hdr;
+        linux(&s).map(|_| ()).map_err(|r| r.code)
+    };
+    let sdr = Some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() });
+    for e in [SvtAv1, Aom, X265] {
+        assert_eq!(eight(e, sdr, None), Ok(()), "{e:?}");
+        assert_eq!(eight(e, None, None), Err(codes::BIT_DEPTH), "{e:?}: no transfer stated");
+        assert_eq!(eight(e, Some(Colour { primaries: Some(Primaries::Bt709), ..Colour::default() }), None), Err(codes::BIT_DEPTH), "{e:?}");
+        for t in [Transfer::Smpte2084, Transfer::AribStdB67] {
+            assert_eq!(eight(e, Some(Colour { transfer: Some(t), ..Colour::default() }), None), Err(codes::BIT_DEPTH), "{e:?} {t:?}");
+        }
+    }
+    assert_eq!(eight(X265, sdr, Some(Hdr::default())), Err(codes::BIT_DEPTH), "HDR metadata");
+    let newer: PassSpec = serde_json::from_str(r#"{"source":{"format":"matroska"},"video":{"encoder":"x265","bit_depth":"twelve"}}"#).unwrap();
+    assert_eq!(newer.video.as_ref().unwrap().bit_depth, BitDepth::Unknown);
+    assert_eq!(linux(&newer).unwrap_err().code, codes::BIT_DEPTH);
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"matroska"},"video":{"encoder":"x265"}}"#).unwrap();
+    assert_eq!(older.video.unwrap().bit_depth, BitDepth::Source, "an older core's pass keeps the source depth");
+    let ten = serde_json::to_string(&depth(X265, Decode::Software, BitDepth::Ten)).unwrap();
+    assert!(ten.contains(r#""bit_depth":"ten""#), "{ten}");
+}
+
+/// Attachments follow the side tracks in the side stream, copied; a pass
+/// without them is written as before, and one with no side tracks is
+/// refused.
+#[test]
+fn attachments_follow_the_side_tracks() {
+    let opus = SideTrack::Opus {
+        stream: 2,
+        channels: 2,
+        bits_per_second: 128_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        stream_id: None,
+        title: Default::default(),
+        default: Default::default(),
+    };
+    let mut s = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None), opus]);
+    let plain = linux(&s).unwrap();
+    assert!(!plain.attachments);
+    s.attachments = true;
+    let c = linux(&s).unwrap();
+    assert!(c.attachments && c.stdout);
+    let side = c.argv.iter().position(|a| a == "0:t?").unwrap() - 1;
+    assert_eq!(&c.argv[side - 4..side + 5], ["-map", "0:1", "-map", "0:2", "-map", "0:t?", "-c:t", "copy", "-c:0"], "{:?}", c.argv);
+    // Everything else is as the pass without attachments writes it.
+    let mut without: Vec<String> = c.argv.clone();
+    without.drain(side..side + 4);
+    assert_eq!(without, plain.argv);
+    for release in RELEASES {
+        for os in OSES {
+            let Ok(c) = run(&s, release, os) else { continue };
+            assert!(c.argv.windows(2).any(|w| w == ["-map", "0:t?"]), "{release:?} {os:?}");
+        }
+    }
+
+    s.tracks.clear();
+    assert_eq!(linux(&s).unwrap_err().code, codes::BOUNDS);
+
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"matroska"},"tracks":[{"kind":"copy","stream":1}]}"#).unwrap();
+    assert!(!older.attachments, "an older core's pass carries none");
+    let json = serde_json::to_string(&pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)])).unwrap();
+    assert!(!json.contains("attachments"), "a pass without attachments encodes as before: {json}");
+    let mut with = pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)]);
+    with.attachments = true;
+    assert!(serde_json::to_string(&with).unwrap().contains(r#""attachments":true"#));
+}
+
+fn on_build(spec: &PassSpec, fork: Option<ForkLevel>) -> Result<Command, Refusal> {
+    let d = devices();
+    let all = listing(&[]);
+    translate(
+        spec,
+        &Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap(),
+        &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Listed(&all), decoders: Default::default(), encoders: Default::default(), fork },
+    )
+}
+
+/// Cover pictures follow the side tracks (and the attachments) as copied
+/// attached-picture streams, only on Scryer's build at fix level 2; a pass
+/// without them is written as before, and one with no side tracks is
+/// refused.
+#[test]
+fn covers_follow_the_side_tracks_on_scryers_build_only() {
+    let mut s = pass(SourceFormat::Mov, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None)]);
+    let plain = on_build(&s, Some(ForkLevel(2))).unwrap();
+    assert!(!plain.attachments);
+    assert_eq!(plain.argv, linux(&s).unwrap().argv, "the fork level alone changes nothing");
+    s.covers = true;
+    let c = on_build(&s, Some(ForkLevel(2))).unwrap();
+    assert!(c.attachments && c.stdout, "the side stream's attachments are counted");
+    let at = c.argv.iter().position(|a| a == "0:disp:attached_pic?").unwrap() - 1;
+    assert_eq!(&c.argv[at - 2..at + 6], ["-map", "0:1", "-map", "0:disp:attached_pic?", "-c:v", "copy", "-c:0", "copy"], "{:?}", c.argv);
+    let mut without = c.argv.clone();
+    without.drain(at..at + 4);
+    assert_eq!(without, plain.argv);
+    assert_eq!(on_build(&s, Some(ForkLevel(3))).unwrap().argv, c.argv);
+
+    // With attachments too, the covers come after `0:t?`.
+    s.attachments = true;
+    let both = on_build(&s, Some(ForkLevel(2))).unwrap();
+    let t = both.argv.iter().position(|a| a == "0:t?").unwrap() - 1;
+    assert_eq!(&both.argv[t..t + 8], ["-map", "0:t?", "-c:t", "copy", "-map", "0:disp:attached_pic?", "-c:v", "copy"], "{:?}", both.argv);
+    s.attachments = false;
+
+    for fork in [None, Some(ForkLevel(1))] {
+        assert_eq!(on_build(&s, fork).unwrap_err().code, codes::FFMPEG_BUILD, "{fork:?}");
+    }
+    s.tracks.clear();
+    assert_eq!(on_build(&s, Some(ForkLevel(2))).unwrap_err().code, codes::BOUNDS);
+
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mov"},"tracks":[{"kind":"copy","stream":1}]}"#).unwrap();
+    assert!(!older.covers, "an older core's pass carries none");
+    let json = serde_json::to_string(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None)])).unwrap();
+    assert!(!json.contains("covers"), "a pass without covers encodes as before: {json}");
+    let mut with = pass(SourceFormat::Mov, 0, None, vec![copy(1, None)]);
+    with.covers = true;
+    assert!(serde_json::to_string(&with).unwrap().contains(r#""covers":true"#));
+}
+
+/// hevc_videotoolbox takes the source's HDR metadata only on Scryer's build
+/// at fix level 2. It reads the metadata from the decoded frames, so the
+/// pass's values write no option and the argv is the one without them.
+#[test]
+fn videotoolbox_hdr_needs_scryers_build_and_writes_no_option() {
+    let hdr = Hdr {
+        mastering: Some(MasteringDisplay {
+            red: [34_000, 16_000],
+            green: [13_250, 34_500],
+            blue: [7_500, 3_000],
+            white: [15_635, 16_450],
+            max_luminance: 10_000_000,
+            min_luminance: 50,
+        }),
+        content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }),
+    };
+    let os_mac = |spec: &PassSpec, fork| {
+        let d = devices();
+        let all = listing(&[]);
+        translate(
+            spec,
+            &Dialect::for_build(Some(RELEASES[1]), Os::Macos).unwrap(),
+            &PassContext {
+                input: Input::Link(URL),
+                devices: &d,
+                filters: Filters::Listed(&all),
+                decoders: Default::default(),
+                encoders: Default::default(),
+                fork,
+            },
+        )
+    };
+    let plain = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::HevcVideotoolbox)), vec![copy(1, None)]);
+    let with = pass(SourceFormat::Matroska, 0, Some(VideoEncode { hdr: Some(hdr), ..video(VideoEncoder::HevcVideotoolbox) }), vec![copy(1, None)]);
+    for fork in [None, Some(ForkLevel(1))] {
+        assert_eq!(os_mac(&with, fork).unwrap_err().code, codes::FFMPEG_BUILD, "{fork:?}");
+        assert!(os_mac(&plain, fork).is_ok(), "{fork:?}: no HDR, no build needed");
+    }
+    assert_eq!(os_mac(&with, Some(ForkLevel(2))).unwrap().argv, os_mac(&plain, Some(ForkLevel(2))).unwrap().argv);
+    assert_eq!(os_mac(&plain, Some(ForkLevel(2))).unwrap().argv, os_mac(&plain, None).unwrap().argv);
+}
+
+#[test]
+fn no_pass_names_an_h264_encoder() {
+    let mut specs: Vec<PassSpec> = CASES.map(case).into();
+    for e in VideoEncoder::ALL {
+        specs.push(pass(SourceFormat::Matroska, 0, Some(video(e)), vec![copy(1, None)]));
+    }
+    for release in RELEASES {
+        for os in OSES {
+            for s in &specs {
+                if let Ok(c) = run(s, release, os) {
+                    assert!(!c.argv.iter().any(|a| a.contains("264")), "{:?}", c.argv);
+                }
+            }
+        }
+    }
+}
+
+/// Where the translator cannot write the pass as meant, it refuses with a
+/// code.
+#[test]
+fn passes_that_cannot_be_written_are_refused_with_a_code() {
+    use VideoEncoder::*;
+    let x265 = |f: fn(&mut VideoEncode)| {
+        let mut v = video(X265);
+        f(&mut v);
+        pass(SourceFormat::Matroska, 0, Some(v), vec![])
+    };
+    let enc = |e: VideoEncoder, f: fn(&mut VideoEncode)| {
+        let mut v = video(e);
+        f(&mut v);
+        pass(SourceFormat::Matroska, 0, Some(v), vec![])
+    };
+    let opus = |channels, bits_per_second, resume| {
+        pass(
+            SourceFormat::Matroska,
+            0,
+            None,
+            vec![SideTrack::Opus {
+                stream: 1,
+                channels,
+                bits_per_second,
+                resume,
+                trim_samples: None,
+                preroll_packets: 0,
+                stream_id: None,
+                title: Default::default(),
+                default: Default::default(),
+            }],
+        )
+    };
+    let cases: Vec<(PassSpec, &str)> = vec![
+        (pass(SourceFormat::Unknown, 0, None, vec![copy(0, None)]), codes::FORMAT),
+        (pass(SourceFormat::Matroska, 0, None, vec![]), codes::BOUNDS),
+        (enc(Unknown, |_| {}), codes::ENCODER),
+        (x265(|v| v.decode = Decode::Unknown), codes::SPEC),
+        (x265(|v| v.decode = hw(None)), codes::ENCODER_PARAMS),
+        (x265(|v| v.rate = Some(RateControl::Crf { value: 52 })), codes::ENCODER_PARAMS),
+        (enc(SvtAv1, |v| v.rate = Some(RateControl::Crf { value: 64 })), codes::ENCODER_PARAMS),
+        (enc(HevcVaapi, |v| v.rate = Some(RateControl::Crf { value: 20 })), codes::ENCODER_PARAMS),
+        (x265(|v| v.rate = Some(RateControl::Cq { value: 20 })), codes::ENCODER_PARAMS),
+        (enc(HevcNvenc, |v| v.rate = Some(RateControl::Cq { value: 64 })), codes::ENCODER_PARAMS),
+        (x265(|v| v.rate = Some(RateControl::Bitrate { bits_per_second: 0 })), codes::ENCODER_PARAMS),
+        (x265(|v| v.rate = Some(RateControl::Unknown)), codes::ENCODER_PARAMS),
+        (x265(|v| v.preset = Some(Preset::SvtAv1 { level: 4 })), codes::ENCODER_PARAMS),
+        (enc(SvtAv1, |v| v.preset = Some(Preset::SvtAv1 { level: 14 })), codes::ENCODER_PARAMS),
+        (enc(Aom, |v| v.preset = Some(Preset::Aom { cpu_used: 9 })), codes::ENCODER_PARAMS),
+        (enc(HevcNvenc, |v| v.preset = Some(Preset::Nvenc { level: 0 })), codes::ENCODER_PARAMS),
+        (x265(|v| v.preset = Some(Preset::X265 { speed: X265Speed::Unknown })), codes::ENCODER_PARAMS),
+        (x265(|v| v.tune = Some(Tune::SvtAv1 { metric: SvtAv1Tune::Psnr })), codes::ENCODER_PARAMS),
+        (x265(|v| v.film_grain = Some(4)), codes::ENCODER_PARAMS),
+        (enc(SvtAv1, |v| v.film_grain = Some(51)), codes::ENCODER_PARAMS),
+        (x265(|v| v.colour = Some(Colour { range: Some(Range::Unknown), ..Colour::default() })), codes::ENCODER_PARAMS),
+        (enc(HevcVaapi, |v| v.hdr = Some(Hdr::default())), codes::ENCODER_PARAMS),
+        (
+            x265(|v| {
+                v.hdr = Some(Hdr {
+                    mastering: Some(MasteringDisplay { red: [0; 2], green: [0; 2], blue: [0; 2], white: [0; 2], max_luminance: 50, min_luminance: 50 }),
+                    content_light: None,
+                })
+            }),
+            codes::ENCODER_PARAMS,
+        ),
+        (x265(|v| v.trim_us = Some(MAX_TIME_US)), codes::BOUNDS),
+        (x265(|v| v.key_frames_us = vec![2, 2]), codes::BOUNDS),
+        (x265(|v| v.cuts_us = vec![3, 1]), codes::BOUNDS),
+        (x265(|v| v.cuts_us = vec![MAX_TIME_US]), codes::BOUNDS),
+        (x265(|v| v.first_segment = MAX_SEGMENTS), codes::BOUNDS),
+        (
+            x265(|v| {
+                v.first_segment = MAX_SEGMENTS - 2;
+                v.cuts_us = vec![1, 2];
+            }),
+            codes::BOUNDS,
+        ),
+        (enc(HevcVaapi, |v| v.decode = hw(Some("gpu1"))), codes::DEVICE),
+        (opus(0, 160_000, None), codes::ENCODER_PARAMS),
+        (opus(9, 160_000, None), codes::ENCODER_PARAMS),
+        (opus(2, 5_999, None), codes::ENCODER_PARAMS),
+        (opus(2, 510_001, None), codes::ENCODER_PARAMS),
+        (opus(2, 160_000, Some(ResumeGrid { spacing: 0, ..GRID })), codes::BOUNDS),
+        (opus(2, 160_000, Some(ResumeGrid { frame: 0, ..GRID })), codes::BOUNDS),
+        (pass(SourceFormat::Matroska, 0, None, vec![SideTrack::Unknown]), codes::SPEC),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
+    }
+    // The edges themselves translate.
+    let edge = x265(|v| {
+        v.first_segment = MAX_SEGMENTS - 3;
+        v.cuts_us = vec![1, MAX_TIME_US - 1];
+        v.trim_us = Some(MAX_TIME_US - 1);
+    });
+    assert!(linux(&edge).is_ok());
+    assert!(linux(&opus(8, 510_000, Some(GRID))).is_ok() && linux(&opus(1, 6_000, None)).is_ok());
+}
+
+#[test]
+fn passes_round_trip_through_json() {
+    for name in CASES {
+        let s = case(name);
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), s, "{json}");
+    }
+}
+
+/// A kind a newer core sends decodes to `Unknown`, so the pass is refused
+/// with a code instead of failing to decode.
+#[test]
+fn kinds_a_newer_core_sends_decode_and_are_refused() {
+    let decode = |j: &str| serde_json::from_str::<PassSpec>(j).unwrap_or_else(|e| panic!("{j}: {e}"));
+    let video = |inner: &str| format!(r#"{{"source":{{"format":"matroska"}},"video":{{"encoder":"x265",{inner}}}}}"#);
+    for (json, code) in [
+        (r#"{"source":{"format":"webm"},"tracks":[{"kind":"copy","stream":0}]}"#.to_string(), codes::FORMAT),
+        (r#"{"source":{"format":"matroska"},"video":{"encoder":"libx264"}}"#.to_string(), codes::ENCODER),
+        (video(r#""decode":{"kind":"opencl"}"#), codes::SPEC),
+        (video(r#""rate":{"kind":"vbr","value":3}"#), codes::ENCODER_PARAMS),
+        (video(r#""preset":{"kind":"rav1e","speed":4}"#), codes::ENCODER_PARAMS),
+        (video(r#""tune":{"kind":"x265","tune":"cinema"}"#), codes::ENCODER_PARAMS),
+        (video(r#""colour":{"primaries":"p3"}"#), codes::ENCODER_PARAMS),
+        (r#"{"source":{"format":"matroska"},"tracks":[{"kind":"burn_in","stream":2}]}"#.to_string(), codes::SPEC),
+    ] {
+        assert_eq!(linux(&decode(&json)).unwrap_err().code, code, "{json}");
+    }
+    let minimal = decode(r#"{"source":{"format":"mov"},"video":{"encoder":"hevc_vaapi","decode":{"kind":"hardware"}}}"#);
+    assert_eq!(minimal.video.unwrap().decode, Decode::Hardware { device: None });
+}
+
+/// The video map names the stream the spec names, or else the first video
+/// stream that is not an attached picture; a spec without the field (an
+/// older core's) decodes to the second, and a spec with none writes none.
+#[test]
+fn the_video_map_skips_attached_pictures() {
+    let map = |c: &Command| c.argv.windows(2).find(|w| w[0] == "-map").map(|w| w[1].clone()).unwrap();
+    let named = pass(SourceFormat::Mov, 0, Some(VideoEncode { stream: Some(3), ..video(VideoEncoder::X265) }), vec![copy(1, None)]);
+    assert_eq!(map(&linux(&named).unwrap()), "0:3");
+    let first = pass(SourceFormat::Mov, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None)]);
+    assert_eq!(map(&linux(&first).unwrap()), "0:V:0");
+    let json = serde_json::to_string(&first).unwrap();
+    assert!(!json.contains("\"stream\":null"), "{json}");
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mov"},"video":{"encoder":"x265"}}"#).unwrap();
+    assert_eq!(older.video.unwrap().stream, None);
+    assert!(serde_json::to_string(&named).unwrap().contains("\"stream\":3"));
+}
+
+/// A copy of `stream` with its gap fields set by `f`.
+fn copy_with(stream: u32, f: impl FnOnce(&mut Option<u32>, &mut Option<Subtitle>, &mut Title, &mut DefaultFlag)) -> SideTrack {
+    let mut t = SideTrack::copy(stream);
+    if let SideTrack::Copy { stream_id, subtitle, title, default, .. } = &mut t {
+        f(stream_id, subtitle, title, default);
+    }
+    t
+}
+
+fn sub(stream: u32, codec: SubtitleCodec, action: SubtitleAction) -> SideTrack {
+    copy_with(stream, |_, s, _, _| *s = Some(Subtitle { codec, action }))
+}
+
+fn with_codecs(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<Command, Refusal> {
+    let d = devices();
+    let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
+    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders, fork: None })
+}
+
+/// A stream named by its id maps as `0:i:<id>` in MP4/MOV and MPEG-TS, for
+/// the video and the side tracks, and wins over the index; every other
+/// source refuses it with the id named.
+#[test]
+fn streams_named_by_id_map_by_id_where_the_demuxer_sets_one() {
+    for format in [SourceFormat::Mov, SourceFormat::Mpegts] {
+        let spec = pass(
+            format,
+            0,
+            Some(VideoEncode { stream: Some(0), stream_id: Some(1), ..video(VideoEncoder::X265) }),
+            vec![copy_with(9, |id, _, _, _| *id = Some(258)), copy(2, None)],
+        );
+        let c = linux(&spec).unwrap();
+        let maps: Vec<&str> = c.argv.windows(2).filter(|w| w[0] == "-map").map(|w| w[1].as_str()).collect();
+        assert_eq!(maps, ["0:i:1", "0:i:258", "0:2"], "{format:?}");
+    }
+    for format in SourceFormat::ALL.into_iter().filter(|f| !f.addressable_by_id()) {
+        let spec = pass(format, 0, None, vec![copy(1, None), copy_with(1, |id, _, _, _| *id = Some(3))]);
+        let r = linux(&spec).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::STREAM_ID, Some(3)), "{format:?}");
+        let spec = pass(format, 0, Some(VideoEncode { stream_id: Some(5), ..video(VideoEncoder::X265) }), vec![]);
+        assert_eq!(linux(&spec).unwrap_err().stream, Some(5), "{format:?}");
+    }
+}
+
+/// A subtitle copy is refused unless Matroska holds the codec; a
+/// conversion to SRT writes `-c:<i> subrip`, and is refused unless the
+/// codec reads as text and this ffmpeg lists its decoder and the subrip
+/// encoder.
+#[test]
+fn subtitles_are_copied_when_matroska_holds_them_and_converted_when_the_build_lists_the_codecs() {
+    use SubtitleAction::{Copy, Srt};
+    use SubtitleCodec::*;
+    for codec in [Subrip, Ass, Webvtt, Text, DvdSubtitle, HdmvPgsSubtitle, HdmvTextSubtitle, DvbSubtitle, AribCaption] {
+        let c = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None), sub(2, codec, Copy)])).unwrap();
+        assert!(c.argv.windows(2).any(|w| w == ["-c:1", "copy"]), "{codec:?}");
+    }
+    for codec in [MovText, Ttml, DvbTeletext, Eia608, Unknown] {
+        let r = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None), sub(2, codec, Copy)])).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::SUBTITLE, Some(2)), "{codec:?}");
+    }
+    for codec in [Ttml, DvdSubtitle, HdmvPgsSubtitle, HdmvTextSubtitle, DvbSubtitle, AribCaption, Unknown] {
+        let r = linux(&pass(SourceFormat::Mov, 0, None, vec![sub(2, codec, Srt)])).unwrap_err();
+        assert_eq!(r.code, codes::SUBTITLE, "{codec:?}");
+    }
+    let r = linux(&pass(SourceFormat::Mov, 0, None, vec![sub(2, Subrip, SubtitleAction::Unknown)])).unwrap_err();
+    assert_eq!(r.code, codes::SUBTITLE);
+
+    let decoders = ["mov_text", "cc_dec", "aac"].map(String::from);
+    let encoders = ["subrip", "srt", "libopus"].map(String::from);
+    for (codec, decoder) in [(MovText, "mov_text"), (Eia608, "cc_dec")] {
+        let spec = pass(SourceFormat::Mov, 0, None, vec![copy(1, None), sub(2, codec, Srt)]);
+        let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+        let tail = ["-map", "0:1", "-map", "0:2", "-c:0", "copy", "-c:1", "subrip"].map(String::from);
+        assert!(c.argv.windows(tail.len()).any(|w| w == tail), "{codec:?}: {:?}", c.argv);
+        // A build without the decoder or the encoder, or whose listing was
+        // not read, refuses it.
+        let without: Vec<String> = decoders.iter().filter(|d| *d != decoder).cloned().collect();
+        let only_srt = ["srt".to_string()];
+        for (d, e) in [
+            (Codecs::Listed(&without), Codecs::Listed(&encoders[..])),
+            (Codecs::Listed(&decoders[..]), Codecs::Listed(&only_srt[..])),
+            (Codecs::Unknown, Codecs::Listed(&encoders[..])),
+            (Codecs::Listed(&decoders[..]), Codecs::Unknown),
+        ] {
+            let r = with_codecs(&spec, d, e).unwrap_err();
+            assert_eq!((r.code, r.stream), (codes::SUBTITLE, Some(2)), "{codec:?} {d:?} {e:?}");
+        }
+    }
+    // ffmpeg has no TTML decoder, and teletext needs libzvbi: no listing helps TTML.
+    let spec = pass(SourceFormat::Mov, 0, None, vec![sub(2, Ttml, Srt)]);
+    let ttml = ["ttml".to_string()];
+    assert_eq!(with_codecs(&spec, Codecs::Listed(&ttml), Codecs::Listed(&encoders)).unwrap_err().code, codes::SUBTITLE);
+}
+
+/// A title is cleared or set, and the default flag turned off or on with
+/// the relative disposition syntax, so forced and the other flags stay.
+#[test]
+fn titles_and_the_default_flag_are_written_per_side_track() {
+    let opus = SideTrack::Opus {
+        stream: 1,
+        stream_id: None,
+        channels: 2,
+        bits_per_second: 128_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        title: Title::Clear,
+        default: DefaultFlag::Off,
+    };
+    let named = copy_with(1, |_, _, t, d| {
+        *t = Title::Set { text: "Synthetic Stereo = 2.0, 'q'".into() };
+        *d = DefaultFlag::On;
+    });
+    let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![copy(2, None), opus, named])).unwrap();
+    for want in
+        [["-metadata:s:1", "title="], ["-disposition:1", "-default"], ["-metadata:s:2", "title=Synthetic Stereo = 2.0, 'q'"], ["-disposition:2", "+default"]]
+    {
+        assert!(c.argv.windows(2).any(|w| w == want), "{want:?} in {:?}", c.argv);
+    }
+    assert!(!c.argv.iter().any(|a| a == "-metadata:s:0" || a == "-disposition:0"), "a kept track writes nothing");
+
+    for bad in [String::new(), "x".repeat(MAX_TITLE + 1), "a\nb".into(), "tab\there".into()] {
+        let spec = pass(SourceFormat::Matroska, 0, None, vec![copy_with(4, |_, _, t, _| *t = Title::Set { text: bad.clone() })]);
+        let r = linux(&spec).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::TITLE, Some(4)), "{bad:?}");
+    }
+    let spec = pass(SourceFormat::Matroska, 0, None, vec![copy_with(4, |_, _, t, _| *t = Title::Set { text: "é".repeat(MAX_TITLE / 2) })]);
+    assert!(linux(&spec).is_ok());
+}
+
+/// The new fields travel in JSON only when set, and an older pass decodes
+/// with each at its default.
+#[test]
+fn the_side_track_fields_are_left_out_when_kept() {
+    let plain = serde_json::to_string(&copy(1, None)).unwrap();
+    assert_eq!(plain, r#"{"kind":"copy","stream":1,"drop_before":null}"#);
+    let set = copy_with(1, |id, s, t, d| {
+        *id = Some(3);
+        *s = Some(Subtitle { codec: SubtitleCodec::MovText, action: SubtitleAction::Srt });
+        *t = Title::Set { text: "Synthetic".into() };
+        *d = DefaultFlag::Off;
+    });
+    let json = serde_json::to_string(&set).unwrap();
+    assert!(json.contains(r#""stream_id":3"#) && json.contains(r#""subtitle":{"codec":"mov_text","action":"srt"}"#), "{json}");
+    assert!(json.contains(r#""title":{"kind":"set","text":"Synthetic"}"#) && json.contains(r#""default":"off""#), "{json}");
+    assert_eq!(serde_json::from_str::<SideTrack>(&json).unwrap(), set);
+    let newer: SideTrack = serde_json::from_str(r#"{"kind":"copy","stream":1,"subtitle":{"codec":"hologram","action":"burn"}}"#).unwrap();
+    let r = linux(&pass(SourceFormat::Matroska, 0, None, vec![newer])).unwrap_err();
+    assert_eq!(r.code, codes::SUBTITLE);
+}
+
+/// Every pass with video keeps the stored orientation (`-noautorotate`,
+/// once, before the input); a pass with only side tracks has no picture to
+/// turn.
+#[test]
+fn a_pass_with_video_keeps_the_stored_orientation() {
+    for encoder in [VideoEncoder::X265, VideoEncoder::SvtAv1] {
+        let c = linux(&pass(SourceFormat::Mov, 0, Some(video(encoder)), vec![copy(1, None)])).unwrap();
+        let at: Vec<usize> = c.argv.iter().enumerate().filter(|(_, a)| *a == "-noautorotate").map(|(i, _)| i).collect();
+        let input = c.argv.iter().position(|a| a == "-i").unwrap();
+        assert!(at.len() == 1 && at[0] < input, "{:?}", c.argv);
+    }
+    let c = linux(&pass(SourceFormat::Mov, 0, None, vec![copy(1, None)])).unwrap();
+    assert!(!c.argv.iter().any(|a| a == "-noautorotate"));
+}
+
+/// A probe bound goes before the input as `-analyzeduration` and
+/// `-probesize`, and joins the fields the worker must name; out-of-range
+/// bounds are refused.
+#[test]
+fn a_probe_bound_is_written_before_the_input() {
+    let mut spec = pass(SourceFormat::Mpegts, 0, None, vec![copy(1, None)]);
+    let plain = linux(&spec).unwrap();
+    assert!(!plain.argv.iter().any(|a| a == "-analyzeduration" || a == "-probesize"));
+    spec.source.probe = Some(Probe { duration_us: 30_000_000, bytes: 50_000_000 });
+    let c = linux(&spec).unwrap();
+    let want = ["-analyzeduration", "30000000", "-probesize", "50000000", "-f", "mpegts"].map(String::from);
+    assert!(c.argv.windows(want.len()).any(|w| w == want), "{:?}", c.argv);
+    assert_eq!(spec.fields_used(), [scryer_transcode_command::fields::PROBE]);
+    for bad in [
+        Probe { duration_us: 0, bytes: 1 << 20 },
+        Probe { duration_us: MAX_PROBE_US + 1, bytes: 1 << 20 },
+        Probe { duration_us: 1, bytes: MIN_PROBE_BYTES - 1 },
+        Probe { duration_us: 1, bytes: MAX_PROBE_BYTES + 1 },
+    ] {
+        spec.source.probe = Some(bad);
+        assert_eq!(linux(&spec).unwrap_err().code, codes::BOUNDS, "{bad:?}");
+    }
+    let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }).unwrap();
+    assert_eq!(json, r#"{"format":"mpegts","seek_cs":0}"#);
+}
+
+/// Every Opus count gets its Vorbis layout by name, and above two channels
+/// mapping family 1, which places five and seven channels correctly.
+#[test]
+fn opus_tracks_name_the_vorbis_layout() {
+    let opus = |channels| SideTrack::Opus {
+        stream: 1,
+        stream_id: None,
+        channels,
+        bits_per_second: 384_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        title: Title::Keep,
+        default: DefaultFlag::Keep,
+    };
+    let layouts = ["mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1", "7.1"];
+    for (n, layout) in (1..=8u8).zip(layouts) {
+        let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(n)])).unwrap();
+        let chain = c.argv.windows(2).find(|w| w[0] == "-filter:0").map(|w| w[1].clone()).unwrap();
+        assert!(chain.ends_with(&format!(",aresample=sample_rate=48000,aformat=channel_layouts={layout}")), "{n}: {chain}");
+        assert!(!c.argv.iter().any(|a| a.starts_with("-ac")), "{n}");
+        let family = c.argv.windows(2).find(|w| w[0] == "-mapping_family:0").map(|w| w[1].as_str());
+        assert_eq!(family, (n > 2).then_some("1"), "{n}");
+    }
+}
+
+#[test]
+fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one() {
+    let with = |encoder: VideoEncoder, threads: Option<u16>| {
+        let mut p = pass(SourceFormat::Matroska, 0, Some(video(encoder)), vec![]);
+        p.threads = threads;
+        linux(&p)
+    };
+    let pair = |c: &Command, name: &str| c.argv.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect::<Vec<_>>();
+    let input = |c: &Command| c.argv.iter().position(|a| a == "-i").unwrap();
+
+    for encoder in [VideoEncoder::X265, VideoEncoder::Aom, VideoEncoder::SvtAv1, VideoEncoder::HevcVaapi] {
+        let unbound = with(encoder, None).unwrap();
+        assert!(pair(&unbound, "-threads").is_empty() && pair(&unbound, "-filter_threads").is_empty(), "{encoder:?}");
+        assert!(!unbound.argv.iter().any(|a| a.contains("pools=") || a.contains("lp=")), "{encoder:?}");
+
+        let bound = with(encoder, Some(6)).unwrap();
+        assert_eq!(pair(&bound, "-filter_threads"), vec!["6"], "{encoder:?}");
+        let decode = bound.argv.iter().position(|a| a == "-threads").unwrap();
+        assert!(decode < input(&bound), "the decoders' bound is an input option: {encoder:?}");
+        let after_input = &bound.argv[input(&bound)..];
+        let encoder_threads = after_input.windows(2).filter(|w| w[0] == "-threads").count();
+        let x265 = pair(&bound, "-x265-params");
+        let svt = pair(&bound, "-svtav1-params");
+        match encoder {
+            VideoEncoder::X265 => {
+                assert_eq!(x265, vec!["pools=6:frame-threads=2"]);
+                assert_eq!(encoder_threads, 0, "ffmpeg's wrapper would read it as frame threads");
+            }
+            VideoEncoder::Aom => assert_eq!(encoder_threads, 1),
+            VideoEncoder::SvtAv1 => {
+                assert_eq!(svt, vec!["lp=4"], "six cores are level 4");
+                assert_eq!(encoder_threads, 0);
+            }
+            _ => {
+                assert!(svt.is_empty(), "{encoder:?}");
+                assert!(x265.is_empty(), "{encoder:?}");
+                assert_eq!(encoder_threads, 0, "{encoder:?}");
+            }
+        }
+    }
+
+    // x265's own frame-thread rule for the bound, and HDR parameters kept beside it.
+    for (n, frames) in [(1, 1), (4, 2), (8, 3), (16, 4), (31, 4), (32, 5), (MAX_THREADS, 5)] {
+        let c = with(VideoEncoder::X265, Some(n)).unwrap();
+        assert_eq!(pair(&c, "-x265-params"), vec![format!("pools={n}:frame-threads={frames}")]);
+    }
+
+    // SVT-AV1's own core-count rule, one case on each side of every boundary.
+    for (n, level) in [(1, 1), (2, 2), (3, 3), (5, 3), (6, 4), (11, 4), (12, 5), (23, 5), (24, 6), (MAX_THREADS, 6)] {
+        let c = with(VideoEncoder::SvtAv1, Some(n)).unwrap();
+        assert_eq!(pair(&c, "-svtav1-params"), vec![format!("lp={level}")], "{n}");
+    }
+
+    for n in [0, MAX_THREADS + 1] {
+        assert_eq!(with(VideoEncoder::X265, Some(n)).unwrap_err().code, codes::BOUNDS, "{n}");
+    }
+}

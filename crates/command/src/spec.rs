@@ -1,0 +1,1538 @@
+//! A pass as the core asks for it: typed fields only. Nothing here is an
+//! ffmpeg option name, expression or free text; the translator writes all
+//! of that. Every enum a newer core may extend has an `Unknown` variant, so
+//! an older worker decodes the pass and refuses it with a code instead of
+//! failing the push.
+
+use serde::{Deserialize, Serialize};
+
+use crate::codes::{self, Refusal, no};
+
+/// The container formats a pass may pin its input to (`-f`), by ffmpeg's
+/// demuxer names. Pinned, so ffmpeg never probes the source into a
+/// demuxer that opens other files or devices.
+pub const SOURCE_FORMATS: &[&str] = &["matroska", "mov", "mpegts", "avi", "flv", "asf", "ogg", "mxf", "mpeg"];
+
+/// Segments a job may have: the link's upload routes name segment numbers
+/// below this.
+pub const MAX_SEGMENTS: u32 = 1 << 20;
+/// Every time (trim, key frame, cut) stays below this many microseconds:
+/// 999998 s, under the one-segment-to-the-end cut of 999999 s.
+pub const MAX_TIME_US: u64 = 999_998_000_000;
+/// What libopus takes: channels and bit rate (bits per second).
+pub const OPUS_CHANNELS: std::ops::RangeInclusive<u8> = 1..=8;
+pub const OPUS_BIT_RATE: std::ops::RangeInclusive<u32> = 6_000..=510_000;
+/// SVT-AV1's film grain levels.
+pub const MAX_FILM_GRAIN: u8 = 50;
+/// Longest track title a pass may set, in bytes.
+pub const MAX_TITLE: usize = 256;
+/// Most CPU threads a pass may be given.
+pub const MAX_THREADS: u16 = 1024;
+
+/// Hardware families the core knows how to compose a pipeline for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwFamily {
+    Vaapi,
+    Qsv,
+    Nvenc,
+    Videotoolbox,
+    Vulkan,
+    Amf,
+    /// A family a newer worker knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+impl HwFamily {
+    pub const ALL: [HwFamily; 6] = [Self::Vaapi, Self::Qsv, Self::Nvenc, Self::Videotoolbox, Self::Vulkan, Self::Amf];
+
+    /// The family of an ffmpeg hardware encoder name (`hevc_vaapi`).
+    pub fn of_encoder(name: &str) -> Option<Self> {
+        Some(match name.rsplit('_').next()? {
+            "vaapi" => Self::Vaapi,
+            "qsv" => Self::Qsv,
+            "nvenc" => Self::Nvenc,
+            "videotoolbox" => Self::Videotoolbox,
+            "vulkan" => Self::Vulkan,
+            "amf" => Self::Amf,
+            _ => return None,
+        })
+    }
+}
+
+/// A source container, by the demuxer a pass pins its input to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceFormat {
+    Matroska,
+    Mov,
+    Mpegts,
+    Avi,
+    Flv,
+    Asf,
+    Ogg,
+    Mxf,
+    Mpeg,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SourceFormat {
+    /// Whether a stream of this container can be named by its id
+    /// (`-map 0:i:<id>`): ffmpeg's demuxer sets the id from the container
+    /// (the MP4/MOV track ID, the MPEG-TS PID), and it is the id mediaprobe
+    /// reports. Matroska's demuxer sets none.
+    pub fn addressable_by_id(self) -> bool {
+        matches!(self, Self::Mov | Self::Mpegts)
+    }
+
+    pub const ALL: [SourceFormat; 9] = [Self::Matroska, Self::Mov, Self::Mpegts, Self::Avi, Self::Flv, Self::Asf, Self::Ogg, Self::Mxf, Self::Mpeg];
+
+    /// ffmpeg's demuxer name; None for `Unknown`.
+    pub fn demuxer(self) -> Option<&'static str> {
+        Self::ALL.iter().position(|f| *f == self).map(|i| SOURCE_FORMATS[i])
+    }
+
+    pub fn from_demuxer(name: &str) -> Option<Self> {
+        SOURCE_FORMATS.iter().position(|f| *f == name).map(|i| Self::ALL[i])
+    }
+}
+
+/// The video encoders a pass may name: AV1 and HEVC only. There is no
+/// H.264 encoder here, so no pass can ask for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoEncoder {
+    SvtAv1,
+    Aom,
+    X265,
+    Av1Vaapi,
+    HevcVaapi,
+    Av1Qsv,
+    HevcQsv,
+    Av1Nvenc,
+    HevcNvenc,
+    HevcVideotoolbox,
+    Av1Vulkan,
+    HevcVulkan,
+    Av1Amf,
+    HevcAmf,
+    /// An encoder a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    Av1,
+    Hevc,
+}
+
+impl VideoEncoder {
+    pub const ALL: [VideoEncoder; 14] = [
+        Self::SvtAv1,
+        Self::Aom,
+        Self::X265,
+        Self::Av1Vaapi,
+        Self::HevcVaapi,
+        Self::Av1Qsv,
+        Self::HevcQsv,
+        Self::Av1Nvenc,
+        Self::HevcNvenc,
+        Self::HevcVideotoolbox,
+        Self::Av1Vulkan,
+        Self::HevcVulkan,
+        Self::Av1Amf,
+        Self::HevcAmf,
+    ];
+
+    /// The hardware family; None for a software encoder (and `Unknown`).
+    pub fn family(self) -> Option<HwFamily> {
+        use VideoEncoder::*;
+        Some(match self {
+            Av1Vaapi | HevcVaapi => HwFamily::Vaapi,
+            Av1Qsv | HevcQsv => HwFamily::Qsv,
+            Av1Nvenc | HevcNvenc => HwFamily::Nvenc,
+            HevcVideotoolbox => HwFamily::Videotoolbox,
+            Av1Vulkan | HevcVulkan => HwFamily::Vulkan,
+            Av1Amf | HevcAmf => HwFamily::Amf,
+            SvtAv1 | Aom | X265 | Unknown => return None,
+        })
+    }
+
+    pub fn is_software(self) -> bool {
+        matches!(self, Self::SvtAv1 | Self::Aom | Self::X265)
+    }
+
+    pub fn codec(self) -> Option<Codec> {
+        use VideoEncoder::*;
+        match self {
+            SvtAv1 | Aom | Av1Vaapi | Av1Qsv | Av1Nvenc | Av1Vulkan | Av1Amf => Some(Codec::Av1),
+            X265 | HevcVaapi | HevcQsv | HevcNvenc | HevcVideotoolbox | HevcVulkan | HevcAmf => Some(Codec::Hevc),
+            Unknown => None,
+        }
+    }
+}
+
+/// The whole pass: one ffmpeg reads the source once, from the seek on. An
+/// encoded video goes into Matroska segments in the run's scratch; the side
+/// tracks, in order, go into one Matroska stream on standard output. A video
+/// that is copied, not encoded, travels as a side track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassSpec {
+    pub source: Source,
+    #[serde(default)]
+    pub video: Option<VideoEncode>,
+    #[serde(default)]
+    pub tracks: Vec<SideTrack>,
+    /// Copy the source's attachment streams (fonts and other files a
+    /// Matroska source carries) into the side stream after the side tracks.
+    /// Needs at least one side track. Pictures a demuxer exposes as attached
+    /// pictures are video streams, not attachments, and are not carried by
+    /// this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attachments: bool,
+    /// Copy the source's cover pictures (the streams ffmpeg's demuxer marks
+    /// as attached pictures: an MP4 `covr` picture, a Matroska attachment
+    /// whose media type is an image) into the side stream after the side
+    /// tracks and attachments. Needs at least one side track, and Scryer's
+    /// ffmpeg build at [`crate::ForkLevel::COVER_ATTACHMENTS`] or above,
+    /// which writes a PNG, JPEG, GIF or TIFF cover as a Matroska
+    /// attachment; a stock ffmpeg would write it as a one-frame video
+    /// track, so the translator refuses the pass there. A cover of another
+    /// picture codec stays a video track even on that build: the core asks
+    /// for covers only when it knows none is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub covers: bool,
+    /// How many CPU threads the pass's software work may use, 1 to
+    /// [`MAX_THREADS`]: decoding, filters, and a libx265, libaom or SVT-AV1
+    /// encode. SVT-AV1 is bounded by a level of parallelism, not a thread
+    /// count: the count picks the level SVT-AV1 itself picks for that many
+    /// cores, so its bound is approximate. None: each library's own choice
+    /// for the machine. Hardware encoders take nothing from it. A worker
+    /// that does not know this field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub format: SourceFormat,
+    /// Input seek (`-ss`) in centiseconds; 0 reads from the start. The
+    /// source's own timestamps are always kept (`-copyts`).
+    #[serde(default)]
+    pub seek_cs: u32,
+    /// How far ffmpeg reads into the source to learn its streams before
+    /// the pass starts. None: ffmpeg's own limits. A stream whose first
+    /// packet lies past them (an MPEG-TS audio PID that starts late) has no
+    /// parameters, and copying it fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Probe>,
+}
+
+/// `-analyzeduration` and `-probesize`. ffmpeg stops reading as soon as
+/// every stream has its parameters, and holds what it read in memory, so
+/// the bytes are bounded by [`MAX_PROBE_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Probe {
+    /// Media time, µs.
+    pub duration_us: u64,
+    pub bytes: u64,
+}
+
+/// An hour of media.
+pub const MAX_PROBE_US: u64 = 3_600_000_000;
+/// 256 MiB.
+pub const MAX_PROBE_BYTES: u64 = 256 << 20;
+/// ffmpeg's smallest `-probesize`.
+pub const MIN_PROBE_BYTES: u64 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoEncode {
+    pub encoder: VideoEncoder,
+    /// The source stream encoded, by its index among all the source's
+    /// streams. None: the first video stream that is not an attached
+    /// picture (cover art).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<u32>,
+    /// The source stream encoded, by its container id (see
+    /// [`SourceFormat::addressable_by_id`]). Wins over `stream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<u32>,
+    #[serde(default)]
+    pub decode: Decode,
+    #[serde(default)]
+    pub rate: Option<RateControl>,
+    /// A ceiling on the encoded bit rate, over `rate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<RateCap>,
+    #[serde(default)]
+    pub preset: Option<Preset>,
+    #[serde(default)]
+    pub tune: Option<Tune>,
+    /// SVT-AV1 film grain synthesis level, 1 to [`MAX_FILM_GRAIN`].
+    #[serde(default)]
+    pub film_grain: Option<u8>,
+    /// Content tuning in the encoder's own terms; the kind fits one
+    /// encoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<Tuning>,
+    /// Most frames between key frames.
+    #[serde(default)]
+    pub key_interval: Option<u32>,
+    #[serde(default)]
+    pub colour: Option<Colour>,
+    #[serde(default)]
+    pub hdr: Option<Hdr>,
+    /// The bit depth of the encoded picture. A worker that does not know
+    /// this field ignores it and encodes at the source's depth.
+    #[serde(default)]
+    pub bit_depth: BitDepth,
+    /// Frames before this source time (µs) are not encoded: the segments
+    /// before it are already held.
+    #[serde(default)]
+    pub trim_us: Option<u64>,
+    /// Source times (µs) forced to be key frames, rising.
+    #[serde(default)]
+    pub key_frames_us: Vec<u64>,
+    /// Segment cut times (µs), counted from the first frame the pass
+    /// writes, rising. Empty: one segment to the end.
+    #[serde(default)]
+    pub cuts_us: Vec<u64>,
+    /// The number of the pass's first segment.
+    #[serde(default)]
+    pub first_segment: u32,
+    /// Pad the picture to an even width and height before the encoder, one
+    /// row or column of the edge colour where the source's is odd: x265
+    /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pad_even: bool,
+}
+
+/// The bit depth of the encoded picture. Chroma subsampling is not part of
+/// it: see the translator for what each encoder path does with a 4:2:2 or
+/// 4:4:4 source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitDepth {
+    /// The source's own depth: the pass converts nothing.
+    #[default]
+    Source,
+    /// 8 bits. Software encoders only, and only for a picture the pass
+    /// states is SDR: `colour.transfer` is BT.709 and there is no HDR
+    /// metadata. Anything else could be an HDR picture cut to 8 bits.
+    Eight,
+    /// 10 bits, from any source depth and with every encoder.
+    Ten,
+    /// A depth a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where decoding runs. Hardware decode uses the encoder's own family, on
+/// the encoder's device.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Decode {
+    #[default]
+    Software,
+    Hardware {
+        /// A device id from the worker's check-in; None lets the family pick
+        /// its default device.
+        #[serde(default)]
+        device: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RateControl {
+    /// Constant rate factor (software encoders): x265 0..=51, SVT-AV1 and
+    /// libaom 0..=63.
+    Crf { value: u8 },
+    /// NVENC constant quality, 0..=63.
+    Cq { value: u8 },
+    /// Target bit rate, bits per second.
+    Bitrate { bits_per_second: u32 },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Highest [`RateCap::max_kbps`].
+pub const MAX_RATE_CAP_KBPS: u32 = 1_000_000;
+/// Highest [`RateCap::buffer_kbits`].
+pub const MAX_RATE_BUFFER_KBITS: u32 = 4_000_000;
+
+/// A ceiling on a video pass's bit rate, kept by the encoder's own rate
+/// control: x265's VBV, SVT-AV1's capped CRF, libaom's constrained quality
+/// and NVENC's maximum rate. Other encoders cannot keep one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateCap {
+    /// The highest bit rate, kilobits per second.
+    pub max_kbps: u32,
+    /// The rate-control buffer, kilobits. x265 needs one; SVT-AV1 has
+    /// none for a capped CRF. None: the encoder's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_kbits: Option<u32>,
+}
+
+/// A speed preset in the encoder's own scale; each kind fits one encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Preset {
+    /// SVT-AV1 preset, 0 (slowest) to 13.
+    SvtAv1 {
+        level: u8,
+    },
+    /// libaom `cpu-used`, 0 (slowest) to 8.
+    Aom {
+        cpu_used: u8,
+    },
+    X265 {
+        speed: X265Speed,
+    },
+    /// NVENC `p1` (fastest) to `p7`.
+    Nvenc {
+        level: u8,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X265Speed {
+    Ultrafast,
+    Superfast,
+    Veryfast,
+    Faster,
+    Fast,
+    Medium,
+    Slow,
+    Slower,
+    Veryslow,
+    Placebo,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Tune {
+    SvtAv1 {
+        metric: SvtAv1Tune,
+    },
+    X265 {
+        tune: X265Tune,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SvtAv1Tune {
+    /// Subjective quality.
+    VisualQuality,
+    /// The encoder's tune when the pass names none.
+    Psnr,
+    /// Constant rate factor only.
+    Ssim,
+    /// Tuned for MS-SSIM and SSIMULACRA2; constant rate factor only. Sets
+    /// sharpness, variance boost strength and curve, and the quantisation
+    /// matrices itself.
+    MsSsim,
+    /// Film grain retention: visual quality, with temporal filtering, CDEF
+    /// and loop restoration off, the complex visual model, transform bias
+    /// and AC bias 4.0, all set by the tune.
+    FilmGrain,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SvtAv1Tune {
+    /// The tunes that set sharpness, variance boost strength and curve,
+    /// and the quantisation matrices, themselves, over any value the pass
+    /// gives.
+    fn sets_sharpness(self) -> bool {
+        self == Self::MsSsim
+    }
+}
+
+/// Encoder settings that fit a kind of content, beside the rate, preset
+/// and tune. Each kind fits one encoder; a value left out keeps the
+/// encoder's own (or its preset's and tune's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Tuning {
+    SvtAv1(SvtAv1Tuning),
+    X265(X265Tuning),
+    #[serde(other)]
+    Unknown,
+}
+
+/// Highest SVT-AV1 `sharpness`, either way.
+pub const MAX_SVT_SHARPNESS: i8 = 7;
+/// Highest SVT-AV1 `ac-bias`, in tenths (8.0).
+pub const MAX_SVT_AC_BIAS_TENTHS: u8 = 80;
+/// Highest SVT-AV1 quantisation matrix level (the flattest).
+pub const MAX_SVT_QM_LEVEL: u8 = 15;
+/// Highest SVT-AV1 `qp-scale-compress-strength`, in hundredths (8.0).
+pub const MAX_SVT_QP_SCALE_COMPRESS_HUNDREDTHS: u16 = 800;
+/// Highest SVT-AV1 `noise-norm-strength`.
+pub const MAX_SVT_NOISE_NORM: u8 = 4;
+/// Highest SVT-AV1 `tf-strength` and `kf-tf-strength`.
+pub const MAX_SVT_TF_STRENGTH: u8 = 4;
+/// SVT-AV1 `cdef-scaling` bounds; 15 is 1x.
+pub const MIN_SVT_CDEF_SCALING: u8 = 1;
+pub const MAX_SVT_CDEF_SCALING: u8 = 30;
+/// Highest SVT-AV1 `luminance-qp-bias`.
+pub const MAX_SVT_LUMINANCE_QP_BIAS: u8 = 100;
+/// Highest SVT-AV1 synthetic noise strength, luma and chroma.
+pub const MAX_SVT_NOISE: u8 = 200;
+/// Highest SVT-AV1 synthetic noise grain size.
+pub const MAX_SVT_NOISE_SIZE: u8 = 13;
+
+/// SVT-AV1 (SVT-AV1-HDR) settings. Its own defaults hold for any left
+/// out: sharpness 1, variance boost on (strength 2, octile 5, curve 0, or
+/// the PQ curve for a PQ transfer), quantisation matrices on (6 to 10,
+/// chroma 8 to 15), AC bias 1.0, sharp transforms on, noise normalisation
+/// 1, QP scale compression 1.0, temporal filtering on at strength 1 (key
+/// frames 1), CDEF scaling 15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SvtAv1Tuning {
+    /// `film-grain-denoise`: with film grain set, encode the denoised
+    /// picture (true) or the source as it is (false, SVT-AV1's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_grain_denoise: Option<bool>,
+    /// `sharpness`: below 0 smoother, above 0 sharper, to
+    /// [`MAX_SVT_SHARPNESS`] either way. Not with a tune that sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<i8>,
+    /// Variance boost: more quality for flat, low-contrast blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_boost: Option<VarianceBoost>,
+    /// Quantisation matrices on, between these levels. Not with a tune
+    /// that sets them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant_matrices: Option<QuantMatrices>,
+    /// `ac-bias` in tenths, to [`MAX_SVT_AC_BIAS_TENTHS`]: how far the
+    /// rate-distortion choice favours keeping high-frequency detail. Not
+    /// with the film grain tune, which sets 4.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac_bias_tenths: Option<u8>,
+    /// `qp-scale-compress-strength` in hundredths, to
+    /// [`MAX_SVT_QP_SCALE_COMPRESS_HUNDREDTHS`]: a narrower spread of
+    /// quality across a mini-GOP's layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qp_scale_compress_hundredths: Option<u16>,
+    /// `noise-norm-strength`, 0 to [`MAX_SVT_NOISE_NORM`]: boosts AC
+    /// coefficients to keep fine texture beside flat areas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_norm: Option<u8>,
+    /// `sharp-tx`: the sharp transform optimisations that work with AC
+    /// bias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp_tx: Option<bool>,
+    /// `tx-bias`: bias transform choice toward sharpness. Not with the
+    /// film grain tune, which sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bias: Option<TxBias>,
+    /// `complex-hvs`: the most complex visual model. Not with the film
+    /// grain tune, which turns it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complex_hvs: Option<bool>,
+    /// `hbd-mds=1`: every mode decision at 10 bits. Needs a 10-bit
+    /// encode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ten_bit_decisions: bool,
+    /// `enable-tf`. Not with the film grain tune, which turns it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_filter: Option<TemporalFilter>,
+    /// `tf-strength`, 0 to [`MAX_SVT_TF_STRENGTH`], each step twice as
+    /// strong. Needs temporal filtering on, not adaptive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tf_strength: Option<u8>,
+    /// `kf-tf-strength`, as `tf_strength` for key frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kf_tf_strength: Option<u8>,
+    /// `enable-qmpsnr`: weight the rate-distortion error by the
+    /// quantisation matrices. Left out: on for the IQ tune only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qm_psnr: Option<bool>,
+    /// `noise-adaptive-filtering`: which loop filters noise detection may
+    /// turn off. Left out: the tune's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_adaptive_filtering: Option<NoiseAdaptiveFiltering>,
+    /// `cdef-scaling`, [`MIN_SVT_CDEF_SCALING`] to
+    /// [`MAX_SVT_CDEF_SCALING`]; 15 is the encoder's strength, lower is
+    /// sharper. Needs CDEF on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdef_scaling: Option<u8>,
+    /// `enable-cdef=0`. Not with the film grain tune, which does this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cdef_off: bool,
+    /// `enable-restoration=0`. Not with the film grain tune, which does
+    /// this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restoration_off: bool,
+    /// `luminance-qp-bias`, 0 to [`MAX_SVT_LUMINANCE_QP_BIAS`]: more
+    /// quality for dark frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luminance_qp_bias: Option<u8>,
+    /// `max-tx-size=32`: no 64-point transforms, which blur fine texture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_tx_32: bool,
+    /// `alt-ssim-tuning`: the SSIM tune with the visual quality tune's
+    /// psychovisual settings. Only with the SSIM tune.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt_ssim: bool,
+    /// Grain synthesised from a generated noise table (`noise`), in place
+    /// of the film grain level's analysis. Not with film grain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<NoiseSynthesis>,
+}
+
+/// `tx-bias`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxBias {
+    Off,
+    Full,
+    SizeOnly,
+    InterpolationOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `enable-tf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalFilter {
+    Off,
+    On,
+    /// Strength from each block's error, in place of `tf_strength` and
+    /// `kf_tf_strength`.
+    Adaptive,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `noise-adaptive-filtering`, other than the tune's own (2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseAdaptiveFiltering {
+    Off,
+    CdefAndRestoration,
+    CdefOnly,
+    RestorationOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `noise`, `noise-chroma`, `noise-chroma-from-luma` and `noise-size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseSynthesis {
+    /// 1 to [`MAX_SVT_NOISE`]; 50 is about film grain level 50.
+    pub strength: u8,
+    /// 0 to [`MAX_SVT_NOISE`]. Left out: about 60% of `strength`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<u8>,
+    /// Chroma noise follows the luma plane, so grey pictures get it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chroma_from_luma: bool,
+    /// Grain size, 0 to [`MAX_SVT_NOISE_SIZE`]. Left out: from the
+    /// resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VarianceBoost {
+    /// `variance-boost-strength`, 1 (mild) to 4 (aggressive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<u8>,
+    /// `variance-octile`, 1 to 8: which share of a block's 8x8 parts must
+    /// be flat for it to be boosted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub octile: Option<u8>,
+    /// Not with a tune that sets it, nor other than `pq` for a PQ
+    /// transfer, where the encoder picks the PQ curve itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<VarianceCurve>,
+}
+
+/// `variance-boost-curve`. The still-picture curve is not offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VarianceCurve {
+    Default,
+    /// SVT-AV1's alternative curve.
+    LowMediumContrast,
+    /// The curve for a PQ (HDR) transfer.
+    Pq,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `qm-min` and `qm-max`, 0 to [`MAX_SVT_QM_LEVEL`], `min` no higher than
+/// `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantMatrices {
+    pub min: u8,
+    pub max: u8,
+    /// `chroma-qm-min` and `chroma-qm-max`, the same way. Left out: 8 to
+    /// 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<QmLevels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmLevels {
+    pub min: u8,
+    pub max: u8,
+}
+
+impl QmLevels {
+    fn valid(self) -> bool {
+        self.max <= MAX_SVT_QM_LEVEL && self.min <= self.max
+    }
+}
+
+/// Highest x265 `psy-rd`, in hundredths (5.0).
+pub const MAX_X265_PSY_RD_HUNDREDTHS: u16 = 500;
+/// Highest x265 `psy-rdoq`, in hundredths (50.0).
+pub const MAX_X265_PSY_RDOQ_HUNDREDTHS: u16 = 5000;
+/// Highest x265 `aq-strength`, in hundredths (3.0).
+pub const MAX_X265_AQ_STRENGTH_HUNDREDTHS: u16 = 300;
+/// Highest x265 deblocking offset, either way.
+pub const MAX_X265_DEBLOCK: i8 = 6;
+/// Most consecutive x265 B-frames.
+pub const MAX_X265_BFRAMES: u8 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct X265Tuning {
+    /// `psy-rd` in hundredths, to [`MAX_X265_PSY_RD_HUNDREDTHS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psy_rd_hundredths: Option<u16>,
+    /// `psy-rdoq` in hundredths, to [`MAX_X265_PSY_RDOQ_HUNDREDTHS`].
+    /// x265 reads it only at the presets that turn on `rdoq-level` (slow
+    /// and slower ones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psy_rdoq_hundredths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aq_mode: Option<X265AqMode>,
+    /// `aq-strength` in hundredths, to [`MAX_X265_AQ_STRENGTH_HUNDREDTHS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aq_strength_hundredths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deblock: Option<Deblock>,
+    /// `bframes`, to [`MAX_X265_BFRAMES`] and below the preset's lookahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bframes: Option<u8>,
+}
+
+/// x265 `aq-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X265AqMode {
+    Off,
+    Variance,
+    AutoVariance,
+    /// Auto-variance with a bias to dark scenes.
+    AutoVarianceDarkBias,
+    /// Variance weighted by edge density.
+    AutoVarianceEdge,
+    #[serde(other)]
+    Unknown,
+}
+
+/// x265 deblocking offsets, -[`MAX_X265_DEBLOCK`] to [`MAX_X265_DEBLOCK`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deblock {
+    pub tc: i8,
+    pub beta: i8,
+}
+
+impl X265Speed {
+    /// x265's lookahead depth at this preset; B-frame runs stay below it.
+    pub fn lookahead(self) -> u8 {
+        use X265Speed::*;
+        match self {
+            Ultrafast => 5,
+            Superfast => 10,
+            Veryfast | Faster | Fast => 15,
+            Medium | Unknown => 20,
+            Slow => 25,
+            Slower | Veryslow => 40,
+            Placebo => 60,
+        }
+    }
+
+    /// Whether the preset turns on `rdoq-level`, which `psy-rdoq` needs.
+    pub fn rdoq(self) -> bool {
+        matches!(self, X265Speed::Slow | X265Speed::Slower | X265Speed::Veryslow | X265Speed::Placebo)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X265Tune {
+    Psnr,
+    Ssim,
+    Grain,
+    Fastdecode,
+    Zerolatency,
+    Animation,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Colour description written into the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Colour {
+    #[serde(default)]
+    pub primaries: Option<Primaries>,
+    #[serde(default)]
+    pub transfer: Option<Transfer>,
+    #[serde(default)]
+    pub matrix: Option<Matrix>,
+    #[serde(default)]
+    pub range: Option<Range>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Primaries {
+    Bt709,
+    Bt2020,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transfer {
+    Bt709,
+    /// PQ.
+    Smpte2084,
+    /// HLG.
+    AribStdB67,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Matrix {
+    Bt709,
+    Bt2020Nc,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Range {
+    /// Limited.
+    Tv,
+    /// Full.
+    Pc,
+    #[serde(other)]
+    Unknown,
+}
+
+/// HDR10 static metadata: SVT-AV1 and x265 are given these values. On
+/// `hevc_videotoolbox` it says the output keeps the source's own: that
+/// encoder takes no option for them and writes the mastering display and
+/// content light level its frames carry from the source, which only
+/// Scryer's ffmpeg build at [`crate::ForkLevel::VIDEOTOOLBOX_HDR`] or
+/// above does; the translator refuses it on another build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Hdr {
+    #[serde(default)]
+    pub mastering: Option<MasteringDisplay>,
+    #[serde(default)]
+    pub content_light: Option<ContentLight>,
+}
+
+/// Chromaticities in 1/50000, luminance in 1/10000 cd/m² (the units of the
+/// HEVC and AV1 metadata).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasteringDisplay {
+    pub red: [u16; 2],
+    pub green: [u16; 2],
+    pub blue: [u16; 2],
+    pub white: [u16; 2],
+    pub max_luminance: u32,
+    pub min_luminance: u32,
+}
+
+/// cd/m².
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentLight {
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SideTrack {
+    /// A source stream copied as is.
+    Copy {
+        /// The source stream, by its index among all the source's streams.
+        stream: u32,
+        /// The source stream by its container id; wins over `stream`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u32>,
+        /// Packets before this tick of the stream's time base are left
+        /// out: a restart's earlier runs already delivered them.
+        #[serde(default)]
+        drop_before: Option<i64>,
+        /// The stream is a subtitle: its codec, and whether it is copied
+        /// or converted to SRT.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<Subtitle>,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
+    /// A source audio stream encoded to Opus at 48 kHz.
+    Opus {
+        stream: u32,
+        /// The source stream by its container id; wins over `stream`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u32>,
+        channels: u8,
+        bits_per_second: u32,
+        /// Where a decoder can start after a seek; with it the first frame
+        /// is placed at its true sample, without it the track starts at 0.
+        #[serde(default)]
+        resume: Option<ResumeGrid>,
+        /// Samples before this (on the resumed timeline) are not encoded.
+        #[serde(default)]
+        trim_samples: Option<i64>,
+        /// Encoded packets dropped first (the encoder's warm-up after a
+        /// restart).
+        #[serde(default)]
+        preroll_packets: u32,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// A side track's title in the output.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Title {
+    /// The source stream's title, if it has one.
+    #[default]
+    Keep,
+    /// No title.
+    Clear,
+    /// This title: 1 to [`MAX_TITLE`] bytes, no control characters.
+    Set { text: String },
+    #[serde(other)]
+    Unknown,
+}
+
+impl Title {
+    pub fn is_keep(&self) -> bool {
+        *self == Title::Keep
+    }
+}
+
+/// A side track's default flag in the output. Only the default flag
+/// changes; forced, hearing-impaired and the other flags stay the source's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultFlag {
+    /// The source stream's flag.
+    #[default]
+    Keep,
+    Off,
+    On,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DefaultFlag {
+    pub fn is_keep(&self) -> bool {
+        *self == DefaultFlag::Keep
+    }
+}
+
+/// A subtitle side track: what the source stream holds and what the pass
+/// does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtitle {
+    pub codec: SubtitleCodec,
+    pub action: SubtitleAction,
+}
+
+/// Subtitle codecs, by mediaprobe's names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleCodec {
+    Subrip,
+    Ass,
+    Webvtt,
+    MovText,
+    Ttml,
+    Text,
+    DvdSubtitle,
+    HdmvPgsSubtitle,
+    HdmvTextSubtitle,
+    DvbSubtitle,
+    DvbTeletext,
+    Eia608,
+    AribCaption,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SubtitleCodec {
+    /// Whether ffmpeg's Matroska muxer takes the codec as it is
+    /// (`ff_mkv_codec_tags` and `mkv_write_track` in libavformat): every
+    /// other codec is refused when the header is written.
+    pub fn matroska_holds(self) -> bool {
+        use SubtitleCodec::*;
+        matches!(self, Subrip | Ass | Webvtt | Text | DvdSubtitle | HdmvPgsSubtitle | HdmvTextSubtitle | DvbSubtitle | AribCaption)
+    }
+
+    /// The ffmpeg decoder that reads the codec as text, for a conversion
+    /// to SRT; None where ffmpeg has none (TTML), or the codec is a
+    /// picture (DVD, PGS, DVB) or not one a conversion is written for.
+    pub fn text_decoder(self) -> Option<&'static str> {
+        use SubtitleCodec::*;
+        Some(match self {
+            Subrip => "subrip",
+            Ass => "ass",
+            Webvtt => "webvtt",
+            MovText => "mov_text",
+            Text => "text",
+            Eia608 => "cc_dec",
+            DvbTeletext => "libzvbi_teletext",
+            Ttml | DvdSubtitle | HdmvPgsSubtitle | HdmvTextSubtitle | DvbSubtitle | AribCaption | Unknown => return None,
+        })
+    }
+}
+
+/// The ffmpeg encoder a conversion to SRT uses.
+pub const SRT_ENCODER: &str = "subrip";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleAction {
+    /// Copied as it is: the codec must be one Matroska holds.
+    Copy,
+    /// Decoded and written as SRT.
+    Srt,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The resume grid of an audio stream, in samples: key packets lie at
+/// `spacing*k + key_offset`, packets are `frame` samples long, and
+/// `first_sample` is sample 0 of the Opus track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeGrid {
+    pub spacing: i64,
+    pub frame: i64,
+    pub key_offset: i64,
+    pub first_sample: i64,
+}
+
+/// The segment muxer and forced key frames take rising times, and a time
+/// at or past the one-segment-to-the-end cut would end the last segment.
+fn rising(v: &[u64], what: &str) -> Result<(), Refusal> {
+    if v.windows(2).any(|w| w[0] >= w[1]) || v.last().is_some_and(|t| *t >= MAX_TIME_US) {
+        return no(codes::BOUNDS, format!("{what} must rise and stay below {MAX_TIME_US} µs"));
+    }
+    Ok(())
+}
+
+fn params(what: &str) -> Result<(), Refusal> {
+    no(codes::ENCODER_PARAMS, what.to_string())
+}
+
+impl PassSpec {
+    /// What the translator cannot write correctly: kinds this worker does
+    /// not know, settings the encoder does not take, contradictory fields,
+    /// and values ffmpeg would read differently than the spec means. A pass
+    /// that passes this translates for every dialect that has its encoder
+    /// and decode path.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        if self.source.format.demuxer().is_none() {
+            return no(codes::FORMAT, "a source format this worker does not know");
+        }
+        if self.video.is_none() && self.tracks.is_empty() {
+            return no(codes::BOUNDS, "the pass makes no output");
+        }
+        if let Some(n) = self.threads
+            && !(1..=MAX_THREADS).contains(&n)
+        {
+            return no(codes::BOUNDS, format!("{n} threads is out of bounds"));
+        }
+        if self.attachments && self.tracks.is_empty() {
+            return no(codes::BOUNDS, "attachments travel in the side stream, and the pass has no side tracks");
+        }
+        if self.covers && self.tracks.is_empty() {
+            return no(codes::BOUNDS, "cover pictures travel in the side stream, and the pass has no side tracks");
+        }
+        if let Some(p) = self.source.probe
+            && (p.duration_us == 0 || p.duration_us > MAX_PROBE_US || !(MIN_PROBE_BYTES..=MAX_PROBE_BYTES).contains(&p.bytes))
+        {
+            return no(codes::BOUNDS, format!("probe of {}µs and {} bytes is out of bounds", p.duration_us, p.bytes));
+        }
+        let by_id = self.source.format.addressable_by_id();
+        let ids = self.video.iter().filter_map(|v| v.stream_id).chain(self.tracks.iter().filter_map(SideTrack::stream_id));
+        if !by_id && let Some(id) = ids.into_iter().next() {
+            return Err(
+                Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", self.source.format)).with_stream(id)
+            );
+        }
+        if let Some(v) = &self.video {
+            v.validate()?;
+        }
+        for t in &self.tracks {
+            t.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl RateCap {
+    fn validate(self, e: VideoEncoder, rate: Option<RateControl>) -> Result<(), Refusal> {
+        if !(1..=MAX_RATE_CAP_KBPS).contains(&self.max_kbps) || self.buffer_kbits.is_some_and(|b| !(1..=MAX_RATE_BUFFER_KBITS).contains(&b)) {
+            return no(codes::BOUNDS, format!("a rate cap of {} kbps with a {:?} kbit buffer is out of bounds", self.max_kbps, self.buffer_kbits));
+        }
+        let crf = matches!(rate, Some(RateControl::Crf { .. }));
+        match e {
+            VideoEncoder::X265 if self.buffer_kbits.is_none() => return params("x265 keeps a rate cap only with a buffer"),
+            VideoEncoder::X265 => {}
+            VideoEncoder::SvtAv1 if !crf => return params("SVT-AV1 caps a constant rate factor only"),
+            VideoEncoder::SvtAv1 if self.buffer_kbits.is_some() => return params("SVT-AV1 has no buffer for a capped constant rate factor"),
+            VideoEncoder::SvtAv1 => {}
+            // The cap is libaom's target rate in constrained quality mode.
+            VideoEncoder::Aom if !crf => return params("libaom caps a constant rate factor only"),
+            VideoEncoder::Aom => {}
+            _ if e.family() == Some(HwFamily::Nvenc) => {}
+            _ => return params("the encoder cannot keep a rate cap"),
+        }
+        if let Some(RateControl::Bitrate { bits_per_second }) = rate
+            && u64::from(bits_per_second) > u64::from(self.max_kbps) * 1000
+        {
+            return params("the target bit rate is above the rate cap");
+        }
+        Ok(())
+    }
+}
+
+impl SvtAv1Tuning {
+    /// Refuses values out of SVT-AV1-HDR's bounds, and values a tune or
+    /// another setting would override without a word.
+    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+        let tune = match v.tune {
+            Some(Tune::SvtAv1 { metric }) => metric,
+            _ => SvtAv1Tune::Psnr,
+        };
+        let grain_tune = tune == SvtAv1Tune::FilmGrain;
+        if self.alt_ssim && tune != SvtAv1Tune::Ssim {
+            return params("alternative SSIM tuning acts only with the SSIM tune");
+        }
+        let sets_sharpness = tune.sets_sharpness();
+        if self.film_grain_denoise.is_some() && v.film_grain.is_none() {
+            return params("film grain denoise needs film grain");
+        }
+        if let Some(s) = self.sharpness {
+            if !(-MAX_SVT_SHARPNESS..=MAX_SVT_SHARPNESS).contains(&s) {
+                return params("SVT-AV1 sharpness is -7 to 7");
+            }
+            if sets_sharpness {
+                return params("the SVT-AV1 tune sets sharpness itself");
+            }
+        }
+        if let Some(b) = self.variance_boost {
+            if b.strength.is_some_and(|s| !(1..=4).contains(&s)) {
+                return params("variance boost strength is 1 to 4");
+            }
+            if b.octile.is_some_and(|o| !(1..=8).contains(&o)) {
+                return params("variance octile is 1 to 8");
+            }
+            if b.curve == Some(VarianceCurve::Unknown) {
+                return params("a variance boost curve this worker does not know");
+            }
+            if sets_sharpness && (b.strength.is_some() || b.curve.is_some()) {
+                return params("the SVT-AV1 tune sets variance boost strength and curve itself");
+            }
+            let pq = v.colour.and_then(|c| c.transfer) == Some(Transfer::Smpte2084);
+            if pq && b.curve.is_some_and(|c| c != VarianceCurve::Pq) {
+                return params("SVT-AV1 uses the PQ variance boost curve for a PQ transfer");
+            }
+        }
+        if let Some(q) = self.quant_matrices {
+            if sets_sharpness {
+                return params("the SVT-AV1 tune sets the quantisation matrices itself");
+            }
+            let luma = QmLevels { min: q.min, max: q.max };
+            if !luma.valid() || q.chroma.is_some_and(|c| !c.valid()) {
+                return params("quantisation matrix levels are 0 to 15, the lowest first");
+            }
+            let flat = QmLevels { min: MAX_SVT_QM_LEVEL, max: MAX_SVT_QM_LEVEL };
+            if luma == flat && q.chroma == Some(flat) {
+                return params("quantisation matrices all at level 15 turn them off");
+            }
+        }
+        if let Some(a) = self.ac_bias_tenths {
+            if a > MAX_SVT_AC_BIAS_TENTHS {
+                return params("SVT-AV1 AC bias is 0.0 to 8.0");
+            }
+            if grain_tune {
+                return params("the film grain tune sets AC bias itself");
+            }
+        }
+        if self.qp_scale_compress_hundredths.is_some_and(|q| q > MAX_SVT_QP_SCALE_COMPRESS_HUNDREDTHS) {
+            return params("SVT-AV1 QP scale compression is 0.00 to 8.00");
+        }
+        if self.noise_norm.is_some_and(|n| n > MAX_SVT_NOISE_NORM) {
+            return params("SVT-AV1 noise normalisation is 0 to 4");
+        }
+        if let Some(t) = self.tx_bias {
+            if t == TxBias::Unknown {
+                return params("a transform bias this worker does not know");
+            }
+            if grain_tune {
+                return params("the film grain tune sets transform bias itself");
+            }
+        }
+        if self.complex_hvs.is_some() && grain_tune {
+            return params("the film grain tune sets the visual model itself");
+        }
+        if self.ten_bit_decisions && v.bit_depth != BitDepth::Ten {
+            // SVT-AV1 refuses 10-bit mode decision for an 8-bit encode.
+            return params("10-bit mode decision needs a 10-bit encode");
+        }
+        let filter = self.temporal_filter.unwrap_or(TemporalFilter::On);
+        if filter == TemporalFilter::Unknown {
+            return params("a temporal filter mode this worker does not know");
+        }
+        if grain_tune && self.temporal_filter.is_some() {
+            return params("the film grain tune turns temporal filtering off itself");
+        }
+        let strengths = [self.tf_strength, self.kf_tf_strength];
+        if strengths.iter().flatten().any(|&s| s > MAX_SVT_TF_STRENGTH) {
+            return params("SVT-AV1 temporal filter strength is 0 to 4");
+        }
+        if strengths.iter().any(Option::is_some) && (grain_tune || filter != TemporalFilter::On) {
+            return params("temporal filter strength needs temporal filtering on, not adaptive");
+        }
+        if self.noise_adaptive_filtering == Some(NoiseAdaptiveFiltering::Unknown) {
+            return params("a noise-adaptive filtering mode this worker does not know");
+        }
+        if let Some(s) = self.cdef_scaling {
+            if !(MIN_SVT_CDEF_SCALING..=MAX_SVT_CDEF_SCALING).contains(&s) {
+                return params("SVT-AV1 CDEF scaling is 1 to 30");
+            }
+            if self.cdef_off || grain_tune {
+                return params("CDEF scaling needs CDEF on");
+            }
+        }
+        if (self.cdef_off || self.restoration_off) && grain_tune {
+            return params("the film grain tune turns CDEF and loop restoration off itself");
+        }
+        if self.luminance_qp_bias.is_some_and(|l| l > MAX_SVT_LUMINANCE_QP_BIAS) {
+            return params("SVT-AV1 luminance QP bias is 0 to 100");
+        }
+        if let Some(n) = self.noise {
+            if n.strength == 0 || n.strength > MAX_SVT_NOISE || n.chroma.is_some_and(|c| c > MAX_SVT_NOISE) {
+                return params("SVT-AV1 noise strength is 1 to 200, chroma 0 to 200");
+            }
+            if n.size.is_some_and(|s| s > MAX_SVT_NOISE_SIZE) {
+                return params("SVT-AV1 noise size is 0 to 13");
+            }
+            if n.chroma_from_luma && n.chroma == Some(0) {
+                return params("chroma noise from luma with no chroma noise");
+            }
+            if v.film_grain.is_some() {
+                // The encoder drops the film grain level for the noise.
+                return params("synthetic noise replaces film grain; set one");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl X265Tuning {
+    fn validate(self, preset: Option<Preset>, tune: Option<Tune>) -> Result<(), Refusal> {
+        let tune = match tune {
+            Some(Tune::X265 { tune }) => Some(tune),
+            _ => None,
+        };
+        let speed = match preset {
+            Some(Preset::X265 { speed }) => speed,
+            _ => X265Speed::Medium,
+        };
+        let psy = self.psy_rd_hundredths.is_some() || self.psy_rdoq_hundredths.is_some();
+        let aq = self.aq_mode.is_some() || self.aq_strength_hundredths.is_some();
+        if self.psy_rd_hundredths.is_some_and(|p| p > MAX_X265_PSY_RD_HUNDREDTHS) {
+            return params("x265 psy-rd is 0.00 to 5.00");
+        }
+        if let Some(p) = self.psy_rdoq_hundredths {
+            if p > MAX_X265_PSY_RDOQ_HUNDREDTHS {
+                return params("x265 psy-rdoq is 0.00 to 50.00");
+            }
+            if !speed.rdoq() {
+                return params("x265 psy-rdoq acts only at the slow presets and slower");
+            }
+        }
+        // The psnr and ssim tunes turn psy off; the grain tune sets its own
+        // psy and aq, and its guide warns that changing them strobes grain.
+        if psy && matches!(tune, Some(X265Tune::Psnr | X265Tune::Ssim | X265Tune::Grain)) {
+            return params("x265's psnr, ssim and grain tunes set psy themselves");
+        }
+        if aq && tune == Some(X265Tune::Grain) {
+            return params("x265's grain tune sets adaptive quantisation itself");
+        }
+        if self.aq_mode == Some(X265AqMode::Unknown) {
+            return params("an x265 aq mode this worker does not know");
+        }
+        if let Some(s) = self.aq_strength_hundredths {
+            if s > MAX_X265_AQ_STRENGTH_HUNDREDTHS {
+                return params("x265 aq-strength is 0.00 to 3.00");
+            }
+            if self.aq_mode == Some(X265AqMode::Off) {
+                return params("x265 aq-strength with adaptive quantisation off");
+            }
+        }
+        if let Some(d) = self.deblock
+            && (!(-MAX_X265_DEBLOCK..=MAX_X265_DEBLOCK).contains(&d.tc) || !(-MAX_X265_DEBLOCK..=MAX_X265_DEBLOCK).contains(&d.beta))
+        {
+            return params("x265 deblocking offsets are -6 to 6");
+        }
+        if let Some(b) = self.bframes {
+            // The zerolatency tune has no lookahead.
+            let lookahead = if tune == Some(X265Tune::Zerolatency) { 0 } else { speed.lookahead() };
+            if b > MAX_X265_BFRAMES || (b > 0 && b >= lookahead) {
+                return params("x265 B-frames are 0 to 16 and below the preset's lookahead");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VideoEncode {
+    fn validate(&self) -> Result<(), Refusal> {
+        let e = self.encoder;
+        if e == VideoEncoder::Unknown {
+            return no(codes::ENCODER, "a video encoder this worker does not know");
+        }
+        match &self.decode {
+            Decode::Software => {}
+            Decode::Hardware { .. } => {
+                if e.is_software() {
+                    return params("hardware decode needs a hardware encoder");
+                }
+            }
+            Decode::Unknown => return no(codes::SPEC, "a decode kind this worker does not know"),
+        }
+        if self.pad_even && !e.is_software() {
+            // Padding runs on frames in memory, which only a software
+            // encoder takes.
+            return params("padding to an even size needs a software encoder");
+        }
+        match self.rate {
+            None => {}
+            Some(RateControl::Crf { value }) => {
+                let max = match e {
+                    VideoEncoder::X265 => 51,
+                    VideoEncoder::SvtAv1 | VideoEncoder::Aom => 63,
+                    _ => return params("a constant rate factor needs a software encoder"),
+                };
+                if value > max {
+                    return params("the constant rate factor is out of range");
+                }
+            }
+            Some(RateControl::Cq { value }) => {
+                if e.family() != Some(HwFamily::Nvenc) || value > 63 {
+                    return params("constant quality is NVENC's, 0 to 63");
+                }
+            }
+            Some(RateControl::Bitrate { bits_per_second }) => {
+                // ffmpeg reads 0 as "the encoder's default", not a rate.
+                if bits_per_second == 0 {
+                    return params("a video bit rate of 0");
+                }
+            }
+            Some(RateControl::Unknown) => return params("a rate control this worker does not know"),
+        }
+        if let Some(cap) = self.cap {
+            cap.validate(e, self.rate)?;
+        }
+        match self.preset {
+            None => {}
+            Some(Preset::SvtAv1 { level }) if e == VideoEncoder::SvtAv1 && level <= 13 => {}
+            Some(Preset::Aom { cpu_used }) if e == VideoEncoder::Aom && cpu_used <= 8 => {}
+            Some(Preset::X265 { speed }) if e == VideoEncoder::X265 && speed != X265Speed::Unknown => {}
+            Some(Preset::Nvenc { level }) if e.family() == Some(HwFamily::Nvenc) && (1..=7).contains(&level) => {}
+            Some(_) => return params("a preset the encoder does not take"),
+        }
+        match self.tune {
+            None => {}
+            // SVT-AV1 refuses its SSIM tunes in a bit rate mode.
+            Some(Tune::SvtAv1 { metric: SvtAv1Tune::Ssim | SvtAv1Tune::MsSsim })
+                if e == VideoEncoder::SvtAv1 && matches!(self.rate, Some(RateControl::Bitrate { .. })) =>
+            {
+                return params("SVT-AV1's SSIM tunes need a constant rate factor");
+            }
+            Some(Tune::SvtAv1 { metric }) if e == VideoEncoder::SvtAv1 && metric != SvtAv1Tune::Unknown => {}
+            Some(Tune::X265 { tune }) if e == VideoEncoder::X265 && tune != X265Tune::Unknown => {}
+            Some(_) => return params("a tune the encoder does not take"),
+        }
+        if let Some(g) = self.film_grain
+            && (e != VideoEncoder::SvtAv1 || g == 0 || g > MAX_FILM_GRAIN)
+        {
+            return params("film grain is SVT-AV1's, 1 to 50");
+        }
+        match self.tuning {
+            None => {}
+            Some(Tuning::SvtAv1(t)) if e == VideoEncoder::SvtAv1 => t.validate(self)?,
+            Some(Tuning::X265(t)) if e == VideoEncoder::X265 => t.validate(self.preset, self.tune)?,
+            Some(_) => return params("a tuning the encoder does not take"),
+        }
+        if let Some(c) = self.colour
+            && (c.primaries == Some(Primaries::Unknown)
+                || c.transfer == Some(Transfer::Unknown)
+                || c.matrix == Some(Matrix::Unknown)
+                || c.range == Some(Range::Unknown))
+        {
+            return params("a colour value this worker does not know");
+        }
+        if let Some(h) = self.hdr {
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::X265 | VideoEncoder::HevcVideotoolbox) {
+                return params("HDR metadata is set on SVT-AV1, x265 and hevc_videotoolbox only");
+            }
+            if let Some(m) = h.mastering {
+                let chroma = [m.red, m.green, m.blue, m.white].iter().flatten().all(|c| *c <= 50000);
+                if !chroma || m.max_luminance == 0 || m.max_luminance > 100_000_000 || m.min_luminance >= m.max_luminance {
+                    return params("the mastering display is out of range");
+                }
+            }
+        }
+        match self.bit_depth {
+            BitDepth::Source | BitDepth::Ten => {}
+            BitDepth::Eight => {
+                if !e.is_software() {
+                    return no(codes::BIT_DEPTH, "8-bit output is made by software encoders only");
+                }
+                let sdr = self.colour.and_then(|c| c.transfer) == Some(Transfer::Bt709) && self.hdr.is_none();
+                if !sdr {
+                    return no(codes::BIT_DEPTH, "8-bit output needs a picture the pass states is SDR: transfer BT.709 and no HDR metadata");
+                }
+            }
+            BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
+        }
+        if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
+            return no(codes::BOUNDS, "the trim is past the bound");
+        }
+        rising(&self.key_frames_us, "key frame times")?;
+        rising(&self.cuts_us, "cut times")?;
+        if self.first_segment >= MAX_SEGMENTS || self.first_segment as u64 + self.cuts_us.len() as u64 >= MAX_SEGMENTS as u64 {
+            return no(codes::BOUNDS, "segment numbers past the bound");
+        }
+        Ok(())
+    }
+}
+
+fn check_title(t: &Title, stream: u32) -> Result<(), Refusal> {
+    let bad = match t {
+        Title::Keep | Title::Clear => return Ok(()),
+        Title::Set { text } => text.is_empty() || text.len() > MAX_TITLE || text.chars().any(char::is_control),
+        Title::Unknown => true,
+    };
+    if bad {
+        return Err(Refusal::new(codes::TITLE, format!("a track title must be 1 to {MAX_TITLE} bytes with no control characters")).with_stream(stream));
+    }
+    Ok(())
+}
+
+impl SideTrack {
+    /// A plain copy of stream `stream`: no id, drop, subtitle handling,
+    /// title or flag change.
+    pub fn copy(stream: u32) -> Self {
+        SideTrack::Copy { stream, stream_id: None, drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep }
+    }
+
+    /// The source stream as the pass names it: its id when it has one,
+    /// else its index. None for `Unknown`.
+    pub fn source_stream(&self) -> Option<u32> {
+        match self {
+            SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. } => Some(stream_id.unwrap_or(*stream)),
+            SideTrack::Unknown => None,
+        }
+    }
+
+    pub fn stream_id(&self) -> Option<u32> {
+        match self {
+            SideTrack::Copy { stream_id, .. } | SideTrack::Opus { stream_id, .. } => *stream_id,
+            SideTrack::Unknown => None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), Refusal> {
+        let named = self.source_stream().unwrap_or_default();
+        match self {
+            SideTrack::Copy { subtitle, title, default, .. } => {
+                check_title(title, named)?;
+                if *default == DefaultFlag::Unknown {
+                    return no(codes::SPEC, "a default flag this worker does not know");
+                }
+                if let Some(s) = subtitle {
+                    s.validate(named)?;
+                }
+            }
+            SideTrack::Opus { channels, bits_per_second, resume, title, default, .. } => {
+                check_title(title, named)?;
+                if *default == DefaultFlag::Unknown {
+                    return no(codes::SPEC, "a default flag this worker does not know");
+                }
+                if !OPUS_CHANNELS.contains(channels) || !OPUS_BIT_RATE.contains(bits_per_second) {
+                    return params("channels or a bit rate libopus does not take");
+                }
+                // The snap divides by the spacing and steps by the frame.
+                if resume.is_some_and(|g| g.spacing <= 0 || g.frame <= 0) {
+                    return no(codes::BOUNDS, "an Opus resume grid with no spacing or frame");
+                }
+            }
+            SideTrack::Unknown => return no(codes::SPEC, "a side track kind this worker does not know"),
+        }
+        Ok(())
+    }
+}
+
+impl Subtitle {
+    /// What needs no listing: a copy Matroska holds, or a conversion from a
+    /// codec ffmpeg can read as text. Whether this ffmpeg lists the decoder
+    /// and the SRT encoder is the translator's to check.
+    fn validate(&self, stream: u32) -> Result<(), Refusal> {
+        let refuse = |why: String| Err(Refusal::new(codes::SUBTITLE, why).with_stream(stream));
+        if self.codec == SubtitleCodec::Unknown {
+            return refuse("a subtitle codec this worker does not know".into());
+        }
+        match self.action {
+            SubtitleAction::Copy if !self.codec.matroska_holds() => refuse(format!("Matroska cannot hold {:?} subtitles as they are", self.codec)),
+            SubtitleAction::Copy => Ok(()),
+            SubtitleAction::Srt if self.codec.text_decoder().is_none() => refuse(format!("{:?} subtitles cannot be read as text", self.codec)),
+            SubtitleAction::Srt => Ok(()),
+            SubtitleAction::Unknown => refuse("a subtitle action this worker does not know".into()),
+        }
+    }
+}

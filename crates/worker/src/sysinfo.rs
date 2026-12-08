@@ -5,8 +5,8 @@
 //! a user, a path or an address.
 //!
 //! Container detection, per platform, and what it proves:
-//! - all platforms: the all-in-one image's launcher passes `--image`, which
-//!   is reliable for that image and says nothing about any other.
+//! - all platforms: the all-in-one image's entry point passes `--image`,
+//!   which is reliable for that image and says nothing about any other.
 //! - Linux: `/.dockerenv` (Docker) and `/run/.containerenv` (Podman) are
 //!   created by those runtimes in every container. Their absence proves
 //!   nothing (containerd, Kubernetes and LXC create neither), so the answer
@@ -14,8 +14,8 @@
 //! - macOS: no container runtime runs macOS programs, so a macOS build runs
 //!   natively.
 //! - Windows: Windows containers leave no marker the worker can read
-//!   without extra privileges, so the answer is `Unknown` unless the
-//!   launcher said so.
+//!   without extra privileges, so the answer is `Unknown` unless
+//!   `--image` said so.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -40,7 +40,7 @@ fn cut(mut s: String) -> Option<String> {
 }
 
 /// Whether this process runs in a container. `launcher_image` is set by the
-/// all-in-one image's launcher.
+/// all-in-one image's entry point.
 pub fn runtime(launcher_image: bool) -> Runtime {
     if launcher_image {
         return Runtime { kind: RuntimeKind::Container, evidence: RuntimeEvidence::ContainerImage };
@@ -93,15 +93,34 @@ pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     crate::fsx::volume_space(dir).ok()
 }
 
+/// The write test's file name in the scratch folder for this process.
+fn write_test_name() -> String {
+    format!(".write-test-{}", std::process::id())
+}
+
+/// Remove this process's own write-test file left in `dir` by a start that
+/// was stopped mid-test (in a container the worker's pid is the same on
+/// every start). Only the exact name, and only a regular file: a link or a
+/// folder under that name is left alone, and the test then fails to create
+/// its file.
+fn remove_leftover(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The scratch write test: create, write, fsync, read back and delete a
 /// small file in `dir`. Run at start, on the slow recheck interval and on
 /// demand; never per heartbeat.
 pub fn write_test(dir: &Path) -> Result<(), WriteFailure> {
     let fail = |stage| move |e: std::io::Error| WriteFailure { stage, io: IoKind::from(e.kind()) };
-    let path = dir.join(format!(".write-test-{}", std::process::id()));
+    let path = dir.join(write_test_name());
+    remove_leftover(&path);
     let payload: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    // Only a file this call created is removed afterwards.
+    let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(fail(WriteStage::Create));
+    let Ok(mut f) = created else { return created.map(drop) };
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(fail(WriteStage::Create))?;
         f.write_all(&payload).map_err(fail(WriteStage::Write))?;
         f.sync_all().map_err(fail(WriteStage::Sync))?;
         drop(f);
@@ -318,6 +337,41 @@ mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let (total, free) = disk_space(&d).unwrap();
         assert!(total > 0 && free <= total);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file left under this process's own test name by a stopped start
+    /// does not fail later tests; other files, and a link under that name
+    /// with its target, are left alone.
+    #[test]
+    fn the_write_test_survives_its_own_leftover_and_touches_nothing_else() {
+        let d = temp("write-test-leftover");
+        let mine = d.join(write_test_name());
+        std::fs::write(&mine, b"left by a stopped start").unwrap();
+        let others = [d.join(".write-test-other"), d.join(format!("{}.keep", write_test_name())), d.join("data.mkv")];
+        for o in &others {
+            std::fs::write(o, b"not the test's").unwrap();
+        }
+        write_test(&d).unwrap();
+        assert!(!mine.exists(), "the test removes its own file when done");
+        for o in &others {
+            assert_eq!(std::fs::read(o).unwrap(), b"not the test's", "{o:?} untouched");
+        }
+        #[cfg(unix)]
+        {
+            let target = d.join("target");
+            std::fs::write(&target, b"the link's target").unwrap();
+            std::os::unix::fs::symlink(&target, &mine).unwrap();
+            assert_eq!(write_test(&d).unwrap_err(), WriteFailure { stage: WriteStage::Create, io: IoKind::from(std::io::ErrorKind::AlreadyExists) });
+            assert!(std::fs::symlink_metadata(&mine).unwrap().file_type().is_symlink(), "the link stays");
+            assert_eq!(std::fs::read(&target).unwrap(), b"the link's target");
+        }
+        // A folder under the name stays too.
+        let _ = std::fs::remove_file(&mine);
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::write(mine.join("inner"), b"x").unwrap();
+        assert!(write_test(&d).is_err());
+        assert!(mine.join("inner").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

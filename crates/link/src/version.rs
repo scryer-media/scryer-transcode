@@ -183,15 +183,7 @@ impl<'de> Deserialize<'de> for Semver {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Os {
-    Linux,
-    Macos,
-    Windows,
-    #[serde(other)]
-    Unknown,
-}
+pub use scryer_transcode_command::Os;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,12 +203,7 @@ pub struct Platform {
 impl Platform {
     /// The platform this build was compiled for.
     pub fn this_build() -> Self {
-        let os = match std::env::consts::OS {
-            "linux" => Os::Linux,
-            "macos" => Os::Macos,
-            "windows" => Os::Windows,
-            _ => Os::Unknown,
-        };
+        let os = Os::this_build();
         let arch = match std::env::consts::ARCH {
             "x86_64" => Arch::X86_64,
             "aarch64" => Arch::Aarch64,

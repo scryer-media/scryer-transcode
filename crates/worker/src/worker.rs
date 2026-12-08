@@ -5,7 +5,8 @@
 //! What goes where on the link:
 //! - check-in (`POST /v1/checkin`): at every connect and whenever a fact in
 //!   it changes (after a recheck). Static facts: versions, platform,
-//!   distribution, runtime, system, ffmpeg, hardware probes, settings.
+//!   distribution, runtime, system, ffmpeg and what it lists (codecs,
+//!   formats, filters, build), hardware probes and devices, settings.
 //! - heartbeat (`POST /v1/heartbeat`, every `Intervals::heartbeat`): the
 //!   [`Status`] only (uptime, free memory, scratch space, spill bytes, ages
 //!   of the last write test and probes, job state, health). Gathering it
@@ -13,48 +14,78 @@
 //!   nothing.
 //! - log batches (`POST /v1/log`): from the ring, every
 //!   `Intervals::log_batch` while records wait.
+//! - park reports (`POST /v1/park/<job>`): at every connect, until the core
+//!   acknowledged each one ([`state::JobLedger`]).
+//! - metrics snapshots (`POST /v1/metrics`): at every connect and then every
+//!   [`crate::client::METRICS_EVERY`].
+//!
+//! A job and its pass outlive the connection they came on: what a pass
+//! reads and uploads goes on whichever link is up ([`Links`]), waits while
+//! none is, and is sent again where the core's answer was lost. The pass's
+//! stall bound ends a pass that cannot go on.
+//!
+//! Each pass runs as its own task ([`panicguard`]): a panic in it ends that
+//! pass only. The worker reports it, drops the job's cache and route (a
+//! later push builds them again), and counts it against the job; at
+//! [`state::PARK_STRIKES`] failures in a row the job is parked for the
+//! operator and the worker takes the next job.
 
+use crate::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel};
 use scryer_transcode_link::Identity;
-use scryer_transcode_link::api::{CRC_HEADER, MAX_JSON_BODY, MAX_SEGMENTS, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK, crc_header_value};
+use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
+use scryer_transcode_link::attachments::Scanned;
 use scryer_transcode_link::checkin::{
-    self, CheckIn, Ffmpeg, HealthInputs, Heartbeat, JobState, Problem, ScratchConfig, ScratchStatus, Status, WriteFailure, WriteTest,
+    self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure,
+    WriteTest,
 };
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::log::{Level, RateGate};
+use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
-    Arg, CrcAnswer, CrcQuery, HwFamily, PassEnd, PassReport, PrefetchUnit, Push, PushReader, UploadFinish, guard as guard_code,
+    CrcAnswer, CrcQuery, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, Ran,
+    SourceMode, SourceUse, encode_notice,
 };
+use scryer_transcode_link::park::ParkReason;
+use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
+use scryer_transcode_run::process::{self, StartError};
+use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch_segments};
+use scryer_transcode_run::stderr::{LineCut, read_log};
+use scryer_transcode_run::supervise::{Supervision, supervise};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
-use crate::client::Link;
+use crate::client::{Block, Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
 use crate::fsx::{check_owned_dir, check_private_dir, private_dir, work_dir, write_private};
 use crate::guard::{self, PassContext};
 use crate::logging::Logger;
 use crate::loopback::Loopback;
+use crate::mapped;
+use crate::metrics::m;
+use crate::panicguard::{self, Outcome, PanicInfo};
 use crate::probe::{self, Probed};
-use crate::state;
+use crate::state::{self, JobLedger};
 use crate::sysinfo;
 
 /// Most bytes of ffmpeg's standard error kept for a failed pass's report.
-pub const STDERR_KEEP: usize = 16 * 1024;
+pub const STDERR_KEEP: usize = scryer_transcode_run::stderr::STDERR_KEEP;
 /// Longest ffmpeg standard-error line before it is cut.
 const STDERR_LINE: usize = 4096;
 /// ffmpeg standard-error bytes forwarded as records per pass; the rest is
@@ -66,10 +97,16 @@ pub const FAILURE_TAIL_LINES: usize = 40;
 /// the most a received byte waits.
 const SIDE_FLUSH: Duration = Duration::from_millis(500);
 const SIDE_MAX_AGE: Duration = Duration::from_secs(1);
-/// How often the segment list and the run folder's size are looked at.
+/// How often the segment list, the run folder's size and the scratch's free
+/// space are looked at while ffmpeg runs (ffmpeg says nothing when it closes
+/// a segment); once more at once when it exits.
 const SEGMENT_POLL: Duration = Duration::from_millis(250);
+/// Pushes waiting for the job queue. Far more than a core ever sends at once.
+const JOB_QUEUE: usize = 1024;
 /// Largest answer to a request that carries no data back.
 const SMALL_ANSWER: usize = 4096;
+/// Notices waiting for the control stream.
+const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
@@ -86,8 +123,15 @@ struct Facts {
 struct HeldJob {
     job: String,
     cache: Arc<JobCache>,
+    /// Cancelled when the job is dropped or the worker shuts down; a
+    /// dropped connection does not end it.
     cancel: CancellationToken,
     run: Mutex<Option<u32>>,
+    /// True while no ffmpeg of the job runs and no pass touches its folders.
+    idle: watch::Sender<bool>,
+    /// A mapped read failed in a pass of this job: later passes read over
+    /// the link.
+    mapped_failed: AtomicBool,
 }
 
 pub struct Worker {
@@ -106,7 +150,23 @@ pub struct Worker {
     recheck_now: Notify,
     /// A recheck changed the check-in: the session sends it again.
     facts_changed: Notify,
+    /// Framed notices for the control stream's request body, while a
+    /// session is up.
+    notices: Mutex<Option<mpsc::Sender<Bytes>>>,
+    /// The link that is up, for everything that outlives a connection.
+    links: Arc<Links>,
+    /// Passes under way and the jobs parked; saved in the state folder.
+    ledger: Mutex<JobLedger>,
+    /// Job, pass, cancel, retain and release pushes, in order, for the job
+    /// queue: the control stream only reads and hands them on.
+    queue: mpsc::Sender<(Push, Bytes)>,
+    queue_rx: Mutex<Option<mpsc::Receiver<(Push, Bytes)>>>,
+    /// Pass tasks still running (their report included).
+    passes: watch::Sender<usize>,
     shutdown: CancellationToken,
+    /// The spellings of the operator's scratch root; a mapped source inside
+    /// it is never read.
+    scratch_roots: Vec<PathBuf>,
     _scratch_lock: std::fs::File,
 }
 
@@ -144,7 +204,20 @@ impl Worker {
     /// root ([`work_dir`]); `cfg.scratch` is that folder from here on.
     pub async fn new(mut cfg: WorkerConfig, log: Logger, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
         let root = cfg.scratch.clone();
+        let operator_root = root.clone();
         cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context("scratch folder")?;
+        // Every spelling of the operator's scratch root, which holds the
+        // worker's folder: a mapped source inside it is refused.
+        let mut scratch_roots = Vec::new();
+        if let Ok(abs) = std::path::absolute(&operator_root) {
+            scratch_roots.push(abs);
+        }
+        if let Ok(canon) = std::fs::canonicalize(&operator_root) {
+            if let Some(plain) = canon.to_str().and_then(|c| c.strip_prefix(r"\\?\")) {
+                scratch_roots.push(PathBuf::from(plain));
+            }
+            scratch_roots.push(canon);
+        }
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.scratch.join(".lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -183,6 +256,20 @@ impl Worker {
             }
         }
         let loopback = Loopback::start(shutdown.clone(), log.clone()).await?;
+        // A pass the ledger still marks as under way stopped with the
+        // previous process: one failure of its job. A ledger that cannot be
+        // read is started again, and says so.
+        let mut ledger = JobLedger::load(&cfg.state).unwrap_or_else(|e| {
+            log.error("worker::state", format!("the job ledger could not be read and starts empty: {e:#}"));
+            JobLedger::default()
+        });
+        match ledger.recover(&cfg.state, crate::logging::now_ms()) {
+            Ok(Some(r)) => log.job(Level::Warn, "worker::job", &r.job, Some(r.run), format!("parked: {} ({})", r.reason.code(), r.error)),
+            Ok(None) => {}
+            Err(e) => log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
+        }
+        m::parked_jobs().set((ledger.parked.len() + ledger.unlisted.len()) as i64);
+        let (queue, queue_rx) = mpsc::channel(JOB_QUEUE);
         let now = Instant::now();
         let facts = Facts {
             system: sysinfo::system(),
@@ -205,7 +292,14 @@ impl Worker {
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
+            notices: Mutex::new(None),
+            links: Arc::new(Links::default()),
+            ledger: Mutex::new(ledger),
+            queue,
+            queue_rx: Mutex::new(Some(queue_rx)),
+            passes: watch::channel(0).0,
             shutdown,
+            scratch_roots,
             _scratch_lock: lock,
         });
         me.recheck().await;
@@ -226,7 +320,7 @@ impl Worker {
         let probed = probe::probe_all(&self.cfg.ffmpeg, self.cfg.ffmpeg_source, &self.cfg.scratch.join("probe")).await;
         let system = sysinfo::system();
         let now = Instant::now();
-        let mut f = self.facts.lock().unwrap();
+        let mut f = self.facts.locked();
         let changed = f.probed.ffmpeg != probed.ffmpeg || f.probed.hardware != probed.hardware || f.system != system;
         f.write_failure = write.err();
         f.write_at = now;
@@ -249,16 +343,17 @@ impl Worker {
     }
 
     fn health_inputs(&self, free: Option<u64>) -> HealthInputs {
-        let f = self.facts.lock().unwrap();
+        let f = self.facts.locked();
         HealthInputs {
             ffmpeg_found: f.probed.ffmpeg.as_ref().is_some_and(|x| x.found),
+            ffmpeg_release: f.probed.ffmpeg.as_ref().and_then(|x| x.release),
             software_encoders: f.probed.software_video,
             hardware_encoders: f.probed.hardware_video,
             hardware_only: self.cfg.hardware_only,
             write_failure: f.write_failure,
             free_bytes: free,
             floor_bytes: self.cfg.scratch_floor_bytes,
-            clock: *self.clock.lock().unwrap(),
+            clock: *self.clock.locked(),
             source_guard_failed: !self.loopback.guard_ok(),
         }
     }
@@ -270,15 +365,23 @@ impl Worker {
         let scratch = self.cfg.scratch.clone();
         let (space, memory) = tokio::task::spawn_blocking(move || (sysinfo::disk_space(&scratch), sysinfo::memory_available())).await.unwrap_or((None, None));
         let free = space.map(|s| s.1);
+        if let Some((total, free)) = space {
+            m::scratch_used_bytes().set(total.saturating_sub(free).min(i64::MAX as u64) as i64);
+            m::scratch_free_bytes().set(free.min(i64::MAX as u64) as i64);
+        }
         let health = checkin::assess(&self.health_inputs(free));
-        let f = self.facts.lock().unwrap();
+        let f = self.facts.locked();
         let write_test = Some(WriteTest { age_s: f.write_at.elapsed().as_secs(), failure: f.write_failure });
         let probes_age_s = Some(f.probed_at.elapsed().as_secs());
         drop(f);
-        let spill_bytes = self.caches.lock().unwrap().values().map(|c| c.spill_bytes()).sum();
-        let job = match self.held.lock().unwrap().as_ref() {
+        let spill_bytes = self.caches.locked().values().map(|c| c.spill_bytes()).sum();
+        let job = match self.held.locked().as_ref() {
             None => JobState::Idle,
-            Some(h) => JobState::Running { job: h.job.clone(), run: *h.run.lock().unwrap() },
+            Some(h) => JobState::Running { job: h.job.clone(), run: *h.run.locked() },
+        };
+        let (parked_jobs, parked_total) = {
+            let l = self.ledger.locked();
+            (l.parked_jobs(), l.parked_total)
         };
         Status {
             checkin_rev: self.rev.load(Ordering::SeqCst),
@@ -294,12 +397,14 @@ impl Worker {
             probes_age_s,
             job,
             health: health.into_iter().take(checkin::MAX_PROBLEMS).collect(),
+            parked_jobs,
+            parked_total,
         }
     }
 
     pub async fn checkin(&self) -> CheckIn {
         let status = self.status().await;
-        let f = self.facts.lock().unwrap();
+        let f = self.facts.locked();
         let mut c = CheckIn {
             rev: status.checkin_rev,
             worker_name: self.cfg.name.clone(),
@@ -308,12 +413,13 @@ impl Worker {
             distribution: self.cfg.distribution,
             runtime: f.runtime,
             system: f.system.clone(),
-            ffmpeg: f.probed.ffmpeg.clone().unwrap_or(Ffmpeg { found: false, version: None, source: self.cfg.ffmpeg_source, encoders: vec![] }),
+            ffmpeg: f.probed.ffmpeg.clone().unwrap_or_else(|| Ffmpeg::missing(self.cfg.ffmpeg_source)),
             hardware: f.probed.hardware.clone(),
             hardware_only: self.cfg.hardware_only,
             cache_ram_cap_bytes: self.cfg.cache_units as u64 * UNIT,
             scratch: ScratchConfig { label: self.cfg.scratch_label.clone(), floor_bytes: self.cfg.scratch_floor_bytes },
             status,
+            pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
         };
         c.scrub();
         c
@@ -330,66 +436,96 @@ impl Worker {
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let rechecks = self.clone();
         tokio::spawn(async move { rechecks.recheck_loop().await });
-        let saved = state::load(&self.cfg.state)?;
-        let enrolled = saved.as_ref().is_some_and(|s| s.core.is_some());
-        let mut pending = match (enrolled, &self.cfg.enrol) {
-            (true, Some(_)) => bail!("this worker already holds an enrolment; the enrolment string is not needed"),
-            (false, None) => bail!("not enrolled: give the enrolment string from the core"),
-            (false, Some(s)) => Some(Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?),
-            (true, None) => None,
-        };
-        if let Some(e) = &pending {
-            self.log.add_secret(&e.token);
+        if let Some(rx) = self.queue_rx.locked().take() {
+            let jobs = self.clone();
+            tokio::spawn(async move { jobs.job_queue(rx).await });
         }
+        let saved = state::load(&self.cfg.state).context("state folder")?;
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
-        let (id, mut core) = match saved {
-            Some(s) => (s.id, s.core),
+        let (id, mut core, saved_mac) = match saved {
+            Some(s) => (s.id, s.core, s.enrol_mac),
             None => {
                 let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id)?;
-                (id, None)
+                state::save_key(&self.cfg.state, &id).context("state folder")?;
+                (id, None, None)
             }
         };
+        // A fixed start command can name the enrolment file on every start:
+        // the string this worker enrolled with is recognised by its keyed
+        // hash and ignored, and a different one is a new enrolment. A new
+        // string replaces the saved enrolment only by enrolling: until it
+        // does, the worker dials with it alone, and a refusal stops the
+        // worker with the saved enrolment left as it was.
+        let given = self.cfg.enrol.as_ref().map(|s| (s, state::enrol_mac(&id, s)));
+        let mut pending = match (&core, given) {
+            (None, None) => bail!("not enrolled: give the enrolment string from the core"),
+            (Some(_), None) => None,
+            (Some(_), Some((_, mac))) if saved_mac.as_deref().is_none_or(|m| scryer_transcode_link::crypto::secret_eq(m.as_bytes(), mac.as_bytes())) => {
+                self.log.info("worker::link", "already enrolled with this enrolment string: it is ignored");
+                None
+            }
+            (_, Some((s, mac))) => {
+                if core.is_some() {
+                    self.log.info("worker::link", "a new enrolment string was given: enrolling again");
+                }
+                Some((Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?, mac))
+            }
+        };
+        if let Some((e, _)) = &pending {
+            self.log.add_secret(&e.token);
+        }
         let mut backoff = self.cfg.intervals.backoff_min;
         let mut attempt = 0u64;
+        let mut dialled = false;
         loop {
             if self.shutdown.is_cancelled() {
+                self.stopping().await;
                 return Ok(());
             }
+            if dialled {
+                m::link_reconnects().inc();
+            }
+            dialled = true;
             attempt += 1;
-            let r = match (&core, &pending) {
-                (Some((public, addr)), _) => {
+            let r = match (&pending, &core) {
+                (Some((e, mac)), _) => {
+                    let addr = self.cfg.core.clone().unwrap_or_else(|| e.address.clone());
+                    self.dial(&addr, &id, &CorePin::Fingerprint(e.fingerprint.clone()), Some((&e.token, mac))).await
+                }
+                (None, Some((public, addr))) => {
                     let addr = self.cfg.core.clone().unwrap_or_else(|| addr.clone());
                     self.dial(&addr, &id, &CorePin::Key(public.clone()), None).await
                 }
-                (None, Some(e)) => {
-                    let addr = self.cfg.core.clone().unwrap_or_else(|| e.address.clone());
-                    self.dial(&addr, &id, &CorePin::Fingerprint(e.fingerprint.clone()), Some(&e.token)).await
-                }
                 (None, None) => unreachable!("checked above"),
             };
-            if core.is_none()
-                && let Some(s) = state::load(&self.cfg.state)?
+            if let Some((_, mac)) = &pending
+                && let Some(s) = state::load(&self.cfg.state).context("state folder")?
                 && s.core.is_some()
+                && s.enrolled_with(mac)
             {
                 core = s.core;
-                if let Some(e) = pending.take() {
+                if let Some((e, _)) = pending.take() {
                     self.log.forget_secret(&e.token);
                 }
             }
             if self.shutdown.is_cancelled() {
+                self.stopping().await;
                 return Ok(());
             }
             let mut wait = backoff;
             match r {
-                Ok(true) => {
-                    backoff = self.cfg.intervals.backoff_min;
-                    attempt = 0;
+                Ok(Some(up_for)) => {
+                    // A connection that stayed up starts the backoff over; one
+                    // that keeps dropping at once keeps growing it.
+                    if up_for >= self.cfg.intervals.backoff_max {
+                        backoff = self.cfg.intervals.backoff_min;
+                        attempt = 0;
+                    }
                     wait = backoff;
                     self.log.warn("worker::link", "the link to the core closed; redialling");
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(e) => {
                     let le = e.downcast_ref::<LinkError>().cloned();
                     let fields =
@@ -397,6 +533,7 @@ impl Worker {
                     match le {
                         Some(le) if le.is_final() => {
                             self.log.with(Level::Error, "worker::link", format!("the core refused this worker: {}", le.detail()), fields);
+                            self.stopping().await;
                             return Err(e);
                         }
                         Some(le) if matches!(le.kind(), ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew) => {
@@ -413,11 +550,21 @@ impl Worker {
                 }
             }
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.shutdown.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(jitter(wait)) => {}
+                _ = self.shutdown.cancelled() => {
+                    self.stopping().await;
+                    return Ok(());
+                }
             }
             backoff = (backoff * 2).min(self.cfg.intervals.backoff_max);
         }
+    }
+
+    /// At shutdown with no connection up: let the passes end (each reports
+    /// itself cancelled if a link comes up meanwhile).
+    async fn stopping(&self) {
+        let mut passes = self.passes.subscribe();
+        let _ = tokio::time::timeout(self.cfg.timeouts.request, passes.wait_for(|n| *n == 0)).await;
     }
 
     /// Rechecks at the slow interval and on demand, only while no job is held.
@@ -437,17 +584,20 @@ impl Worker {
         }
     }
 
-    /// One connection. `Ok(true)` when a session ran and ended.
-    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, token: Option<&str>) -> anyhow::Result<bool> {
+    /// One connection. `Ok(Some(up))` when a session ran, with how long the
+    /// connection was up; `Ok(None)` when the dial ended at shutdown.
+    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, enrol: Option<(&str, &str)>) -> anyhow::Result<Option<Duration>> {
         let t = &self.cfg.timeouts;
         let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
         let _ = tcp.set_nodelay(true);
         let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: self.cfg.distribution };
         let name = self.cfg.name.as_deref().unwrap_or("");
-        let link = client_handshake(tcp, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await?;
-        *self.clock.lock().unwrap() = Some(link.clock);
-        if token.is_some() {
-            state::save_core(&self.cfg.state, &link.core_public, addr)?;
+        let link = client_handshake(tcp, id, pin, ClientHello { token: enrol.map(|e| e.0), name, facts: &facts }, t.handshake)
+            .await
+            .inspect_err(|_| m::handshake_failures().inc())?;
+        *self.clock.locked() = Some(link.clock);
+        if let Some((_, mac)) = enrol {
+            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context("state folder")?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));
@@ -455,7 +605,10 @@ impl Worker {
         // No server push, small header blocks: what the core can make this
         // side hold is its flow-control windows and one push frame.
         let (send, mut conn) = scryer_transcode_link::accept::h2_client_builder().handshake::<_, Bytes>(link.stream).await?;
-        let session = self.shutdown.child_token();
+        // Not a child of the shutdown token: at shutdown the session stays
+        // up until the passes have reported and the logs have gone.
+        let session = CancellationToken::new();
+        let up = Instant::now();
         let mut pp = conn.ping_pong().expect("ping_pong taken once");
         let s = session.clone();
         tokio::spawn(async move {
@@ -479,15 +632,21 @@ impl Worker {
                 }
             }
         });
-        let link = Link::new(send);
+        let link = Link::with_request_timeout(send, t.request).ending_with(session.clone());
         let r = self.session(&link, &session).await;
         session.cancel();
-        r.map(|()| true)
+        if self.shutdown.is_cancelled() {
+            return Ok(None);
+        }
+        if let Err(e) = r {
+            self.log.warn("worker::link", format!("session ended: {e:#}"));
+        }
+        Ok(Some(up.elapsed()))
     }
 
     async fn send_checkin(&self, link: &Link) -> anyhow::Result<()> {
         let body = self.checkin().await.encode()?;
-        let a = tokio::time::timeout(self.cfg.timeouts.request, link.post(&Route::CheckIn, body)).await.map_err(|_| anyhow!("check-in timed out"))??;
+        let a = link.post(&Route::CheckIn, body).await?;
         if a.status != 204 {
             bail!("check-in refused: {} {}", a.status, a.reason.unwrap_or_default());
         }
@@ -496,42 +655,90 @@ impl Worker {
 
     async fn session(self: &Arc<Self>, link: &Link, session: &CancellationToken) -> anyhow::Result<()> {
         self.send_checkin(link).await?;
+        let r = self.session_up(link, session).await;
+        *self.notices.locked() = None;
+        // The held job and its pass stay: what they send waits for the next
+        // link, and the pass's stall bound ends a pass that cannot go on.
+        self.links.set(None);
+        r
+    }
+
+    async fn session_up(self: &Arc<Self>, link: &Link, session: &CancellationToken) -> anyhow::Result<()> {
+        self.links.set(Some(link.clone()));
         let me = self.clone();
         let (l, s) = (link.clone(), session.clone());
         tokio::spawn(async move { me.heartbeats(&l, &s).await });
+        let logs_stop = session.child_token();
+        let me = self.clone();
+        let (l, s) = (link.clone(), logs_stop.clone());
+        let logs = tokio::spawn(async move { me.send_logs(&l, &s).await });
         let me = self.clone();
         let (l, s) = (link.clone(), session.clone());
-        tokio::spawn(async move { me.send_logs(&l, &s).await });
+        tokio::spawn(async move {
+            if let Err(e) = l.send_parks(&me.ledger, &me.cfg.state, &s).await
+                && !s.is_cancelled()
+            {
+                me.log.warn("worker::job", format!("park reports not sent: {e:#}"));
+            }
+        });
+        let (l, s) = (link.clone(), session.clone());
+        tokio::spawn(async move { l.send_metrics(crate::metrics::global(), METRICS_EVERY, &s).await });
 
         let mut send = link.sender().ready().await?;
         let req = http::Request::builder().method("POST").uri(format!("https://core{}", Route::Control.path())).body(())?;
-        let (resp, _tx) = send.send_request(req, false)?;
-        let resp = resp.await?;
+        let (resp, mut tx) = send.send_request(req, false)?;
+        let resp = tokio::time::timeout(self.cfg.timeouts.request, resp).await.map_err(|_| anyhow!("control stream timed out"))??;
         if resp.status() != 200 {
             bail!("control stream refused: {}", resp.status());
         }
+        // Notices go up the same stream. The queue is small and senders
+        // never wait on it: a notice that does not fit is dropped, and the
+        // log line beside it still says what happened.
+        let (ntx, mut nrx) = mpsc::channel::<Bytes>(NOTICE_QUEUE);
+        *self.notices.locked() = Some(ntx);
+        let s = session.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    f = nrx.recv() => f,
+                    _ = s.cancelled() => None,
+                };
+                let Some(frame) = frame else { return };
+                if scryer_transcode_link::body::send_all(&mut tx, frame, false).await.is_err() {
+                    return;
+                }
+            }
+        });
         let mut body = resp.into_body();
         let mut reader = PushReader::default();
         loop {
             let chunk = tokio::select! {
                 c = body.data() => c,
                 _ = session.cancelled() => None,
+                _ = self.shutdown.cancelled() => {
+                    self.wind_down(link, &logs_stop, logs).await;
+                    return Ok(());
+                }
             };
             let Some(chunk) = chunk else { break };
             let chunk = chunk?;
             let _ = body.flow_control().release_capacity(chunk.len());
             reader.feed(&chunk);
             while let Some((push, att)) = reader.next_push()? {
-                self.on_push(link, session, push, att).await;
+                self.on_push(push, att);
             }
         }
-        // The job's pass dies with the connection; its cache (and spill)
-        // stays for the core to give back.
-        if let Some(h) = self.held.lock().unwrap().take() {
-            h.cancel.cancel();
-        }
-        let _ = self.busy.send(false);
-        if self.shutdown.is_cancelled() { Ok(()) } else { Err(anyhow!("control stream ended")) }
+        Err(anyhow!("control stream ended"))
+    }
+
+    /// Shutdown with the link up: the passes end and report themselves
+    /// cancelled, then the log records still waiting go up. Each step is
+    /// bounded by the request timeout.
+    async fn wind_down(&self, link: &Link, logs_stop: &CancellationToken, logs: tokio::task::JoinHandle<()>) {
+        self.stopping().await;
+        logs_stop.cancel();
+        let _ = logs.await;
+        let _ = tokio::time::timeout(self.cfg.timeouts.request, self.flush_logs(link)).await;
     }
 
     async fn heartbeats(&self, link: &Link, session: &CancellationToken) {
@@ -551,16 +758,23 @@ impl Worker {
                 seq += 1;
                 let hb = Heartbeat { seq, status: self.status().await };
                 match hb.encode() {
-                    Ok(b) => match tokio::time::timeout(self.cfg.timeouts.request, link.post(&Route::Heartbeat, b)).await {
-                        Ok(Ok(a)) if a.status == 204 => Ok(()),
-                        Ok(Ok(a)) => Err(anyhow!("heartbeat refused: {} {}", a.status, a.reason.unwrap_or_default())),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err(anyhow!("heartbeat timed out")),
-                    },
+                    Ok(b) => {
+                        let sent = Instant::now();
+                        match link.post(&Route::Heartbeat, b).await {
+                            Ok(a) if a.status == 204 => {
+                                m::heartbeat_seconds().observe(sent.elapsed().as_secs_f64());
+                                Ok(())
+                            }
+                            Ok(a) => Err(anyhow!("heartbeat refused: {} {}", a.status, a.reason.unwrap_or_default())),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Err(e) => Err(e.into()),
                 }
             };
-            if let Err(e) = r {
+            if let Err(e) = r
+                && !session.is_cancelled()
+            {
                 self.log.warn("worker::link", format!("{e:#}"));
             }
         }
@@ -590,27 +804,45 @@ impl Worker {
                     self.log.shed(&batch);
                     break;
                 }
-                let body = match batch.encode() {
-                    Ok(b) => b,
-                    Err(_) => {
-                        self.log.shed(&batch);
-                        continue;
-                    }
-                };
-                match tokio::time::timeout(self.cfg.timeouts.request, link.post(&Route::Log, body)).await {
-                    Ok(Ok(a)) if a.status == 204 => self.log.sent(&batch),
-                    // Refused for a bound: these records will not go.
-                    Ok(Ok(a)) if (400..500).contains(&a.status) => self.log.shed(&batch),
-                    // The link is in trouble; the ring keeps them.
-                    _ => return,
+                if !self.send_batch(link, batch).await {
+                    return;
                 }
+            }
+        }
+    }
+
+    /// Send one batch; false when the link is in trouble (the ring keeps
+    /// the records).
+    async fn send_batch(&self, link: &Link, batch: scryer_transcode_link::log::Batch) -> bool {
+        let body = match batch.encode() {
+            Ok(b) => b,
+            Err(_) => {
+                self.log.shed(&batch);
+                return true;
+            }
+        };
+        match link.post(&Route::Log, body).await {
+            Ok(a) if a.status == 204 => self.log.sent(&batch),
+            // Refused for a bound: these records will not go.
+            Ok(a) if (400..500).contains(&a.status) => self.log.shed(&batch),
+            _ => return false,
+        }
+        true
+    }
+
+    /// At shutdown: send what the ring holds, without the rate gate.
+    async fn flush_logs(&self, link: &Link) {
+        loop {
+            let batch = self.log.peek_batch();
+            if batch.records.is_empty() || !self.send_batch(link, batch).await {
+                return;
             }
         }
     }
 
     /// Tell the core at once that a pass did not run, rather than leaving it
     /// to wait for the pass's timeout.
-    fn not_held(self: &Arc<Self>, link: &Link, job: String, run: u32) {
+    fn not_held(&self, job: String, run: u32) {
         let report = PassReport {
             end: PassEnd::PassNotHeld,
             detail: String::new(),
@@ -620,11 +852,28 @@ impl Worker {
             cache: Default::default(),
             problems: vec![],
             guard: None,
+            guard_filter: None,
+            guard_stream: None,
+            source: None,
+            attachments: None,
+            ran: None,
         };
-        let link = link.clone();
+        let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
             let _ = link.post_json(&Route::Report { job, run }, &report, SMALL_ANSWER).await;
         });
+    }
+
+    /// Queue a notice for the control stream. Never waits.
+    fn notify(&self, n: Notice) {
+        let frame = match encode_notice(&n) {
+            Ok(f) => f,
+            Err(e) => return self.log.warn("worker::link", format!("notice not sent: {e}")),
+        };
+        let sent = self.notices.locked().as_ref().is_some_and(|q| q.try_send(frame).is_ok());
+        if !sent {
+            self.log.warn("worker::link", "notice not sent: the control stream is down or its queue is full");
+        }
     }
 
     fn job_dir(&self, job: &str) -> PathBuf {
@@ -635,78 +884,133 @@ impl Worker {
         self.cfg.scratch.join(SPILL_ROOT).join(spill_key(job))
     }
 
-    async fn on_push(self: &Arc<Self>, link: &Link, session: &CancellationToken, push: Push, att: Bytes) {
+    fn set_busy(&self, busy: bool) {
+        let _ = self.busy.send(busy);
+        m::jobs_held().set(i64::from(busy));
+    }
+
+    /// The control stream only reads: pushes that touch jobs, files or the
+    /// network go to the job queue, in order.
+    fn on_push(&self, push: Push, att: Bytes) {
+        m::control_pushes(push_kind(&push)).inc();
         match push {
-            Push::Job { job, handle, size, prefetch, slice_units } => self.take_job(link, session, job, handle, size, &prefetch, slice_units, &att).await,
-            Push::Pass { job, run, args, segment_list, keep_from } => {
-                let held = self.held.lock().unwrap().clone();
-                let Some(h) = held.filter(|h| h.job == job) else {
-                    self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
-                    return self.not_held(link, job, run);
-                };
-                if h.run.lock().unwrap().is_some() {
-                    self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
-                    return self.not_held(link, job, run);
-                }
-                *h.run.lock().unwrap() = Some(run);
-                h.cache.set_hold_byte(keep_from);
-                let me = self.clone();
-                let link = link.clone();
-                tokio::spawn(async move { me.pass(&link, &h, run, &args, segment_list.as_deref()).await });
-            }
-            Push::Cancel { job } => {
-                let gone = {
-                    let mut held = self.held.lock().unwrap();
-                    if held.as_ref().is_some_and(|h| h.job == job) { held.take() } else { None }
-                };
-                if let Some(h) = gone {
-                    h.cancel.cancel();
-                    let _ = self.busy.send(false);
-                }
-                if let Some(c) = self.caches.lock().unwrap().remove(&job) {
-                    c.close(false);
-                }
-                let _ = tokio::fs::remove_dir_all(self.spill_dir(&job)).await;
-                let _ = tokio::fs::remove_dir_all(self.job_dir(&job)).await;
-                self.log.job(Level::Info, "worker::job", &job, None, "cancelled by the core");
-            }
-            Push::Retain { jobs } => self.retain(jobs).await,
             Push::Recheck => self.recheck_now.notify_one(),
             Push::LogLevel { level } => self.log.set_core_level(level),
             Push::Unknown => self.log.debug("worker::link", "a push this build does not know; ignored"),
+            other => {
+                if self.queue.try_send((other, att)).is_err() {
+                    self.log.error("worker::link", "the job queue is full; a push was dropped");
+                }
+            }
         }
     }
 
+    async fn job_queue(self: Arc<Self>, mut rx: mpsc::Receiver<(Push, Bytes)>) {
+        loop {
+            let next = tokio::select! {
+                n = rx.recv() => n,
+                _ = self.shutdown.cancelled() => None,
+            };
+            let Some((push, att)) = next else { return };
+            self.on_job_push(push, att).await;
+        }
+    }
+
+    async fn on_job_push(self: &Arc<Self>, push: Push, att: Bytes) {
+        match push {
+            Push::Job { job, handle, size, prefetch, slice_units } => self.take_job(job, handle, size, &prefetch, slice_units, &att).await,
+            Push::Pass { job, run, spec, keep_from, mapped } => {
+                let held = self.held.locked().clone();
+                let Some(h) = held.filter(|h| h.job == job) else {
+                    self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
+                    return self.not_held(job, run);
+                };
+                {
+                    let mut r = h.run.locked();
+                    if r.is_some() {
+                        drop(r);
+                        self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
+                        return self.not_held(job, run);
+                    }
+                    *r = Some(run);
+                }
+                h.idle.send_replace(false);
+                h.cache.set_hold_byte(keep_from);
+                self.passes.send_modify(|n| *n += 1);
+                let me = self.clone();
+                tokio::spawn(async move { me.pass(h, run, *spec, mapped).await });
+            }
+            Push::Cancel { job } => {
+                self.drop_job(&job).await;
+                if let Err(e) = self.ledger.locked().release(&self.cfg.state, &job) {
+                    self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
+                }
+                self.log.job(Level::Info, "worker::job", &job, None, "cancelled by the core");
+            }
+            Push::Retain { jobs } => self.retain(jobs).await,
+            Push::ReleaseParked { job } => match self.ledger.locked().release(&self.cfg.state, &job) {
+                Ok(true) => self.log.job(Level::Info, "worker::job", &job, None, "released by the operator; taken again when pushed"),
+                Ok(false) => self.log.job(Level::Debug, "worker::job", &job, None, "a release for a job this worker has not parked"),
+                Err(e) => self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
+            },
+            Push::Recheck | Push::LogLevel { .. } | Push::Unknown => {}
+        }
+    }
+
+    /// Stop the job's ffmpeg, wait for its pass to let go of its folders and
+    /// for the cache's spill writers, then delete its spill and run folders.
+    async fn drop_job(&self, job: &str) {
+        let gone = {
+            let mut held = self.held.locked();
+            if held.as_ref().is_some_and(|h| h.job == job) { held.take() } else { None }
+        };
+        if let Some(h) = gone {
+            h.cancel.cancel();
+            self.set_busy(false);
+            let mut idle = h.idle.subscribe();
+            if tokio::time::timeout(self.cfg.timeouts.request, idle.wait_for(|i| *i)).await.is_err() {
+                self.log.job(Level::Warn, "worker::job", job, None, "the pass did not stop in time; its folders are kept");
+                return;
+            }
+        }
+        let cache = self.caches.locked().remove(job);
+        if let Some(c) = cache {
+            let _ = c.close_settled().await;
+        }
+        let _ = tokio::fs::remove_dir_all(self.spill_dir(job)).await;
+        let _ = tokio::fs::remove_dir_all(self.job_dir(job)).await;
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn take_job(
-        self: &Arc<Self>,
-        link: &Link,
-        session: &CancellationToken,
-        job: String,
-        handle: String,
-        size: u64,
-        prefetch: &[PrefetchUnit],
-        slice_units: Option<u32>,
-        att: &Bytes,
-    ) {
-        if let Some(h) = self.held.lock().unwrap().as_ref()
-            && h.job != job
-        {
-            return self.log.job(Level::Warn, "worker::job", &job, None, "a job while another is held; ignored (one job per worker)");
+    async fn take_job(self: &Arc<Self>, job: String, handle: String, size: u64, prefetch: &[PrefetchUnit], slice_units: Option<u32>, att: &Bytes) {
+        if self.ledger.locked().is_parked(&job) {
+            self.log.job(Level::Warn, "worker::job", &job, None, "this job is parked on this worker until the operator releases it; push ignored");
+            return;
+        }
+        let now = self.held.locked().clone();
+        if let Some(h) = now.as_ref().filter(|h| h.job != job) {
+            let held = h.job.clone();
+            self.log.job(Level::Warn, "worker::job", &job, None, format!("job refused: this worker holds {held} (one job per worker)"));
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::WorkerHoldsAnother, held: Some(held) });
         }
         if !source_size_ok(size) {
-            return self.log.job(Level::Warn, "worker::job", &job, None, format!("source size {size} is outside 1..={MAX_SOURCE_BYTES} bytes; job refused"));
+            self.log.job(Level::Warn, "worker::job", &job, None, format!("source size {size} is outside 1..={MAX_SOURCE_BYTES} bytes; job refused"));
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::SourceSizeOutOfRange, held: None });
         }
         let bounds = CacheBounds {
             cap_units: self.cfg.cache_units,
             slice_units: slice_units.map_or(DEFAULT_SLICE_UNITS, u64::from).max(1),
             data_wait: self.cfg.timeouts.data_wait,
         };
-        let source: Arc<dyn SourceRead> = Arc::new(link.clone());
-        let live = self.caches.lock().unwrap().get(&job).cloned();
+        let source: Arc<dyn SourceRead> = self.links.clone();
+        let live = self.caches.locked().get(&job).cloned();
         let cache = match live {
             Some(c) if c.handle() == handle && c.size() == size && !c.is_closed() => {
-                c.take_over(source);
+                // A pass under way keeps its counts; otherwise the next pass
+                // counts what was kept.
+                if now.as_ref().is_none_or(|h| h.run.locked().is_none()) {
+                    c.take_over(source);
+                }
                 c
             }
             other => {
@@ -715,11 +1019,11 @@ impl Worker {
                 }
                 let c = JobCache::new(&job, &handle, size, bounds, self.spill_dir(&job), source, self.log.clone());
                 let pre: HashSet<u64> = prefetch.iter().map(|p| p.index).collect();
-                self.adopt_spill(link, &job, &c, &pre).await;
+                self.adopt_spill(&job, &c, &pre).await;
                 c
             }
         };
-        self.caches.lock().unwrap().insert(job.clone(), cache.clone());
+        self.caches.locked().insert(job.clone(), cache.clone());
         let kept = cache.add_prefetch(prefetch, att);
         cache.persist_pinned();
         self.log.job(
@@ -729,22 +1033,44 @@ impl Worker {
             None,
             format!("{size} bytes; pre-fetch {kept}/{} units; RAM cap {} units", prefetch.len(), self.cfg.cache_units),
         );
-        let held = Arc::new(HeldJob { job: job.clone(), cache, cancel: session.child_token(), run: Mutex::new(None) });
-        if let Some(old) = self.held.lock().unwrap().replace(held) {
+        // The job again on a new connection: the held job, and any pass of
+        // it, go on.
+        if now.as_ref().is_some_and(|h| Arc::ptr_eq(&h.cache, &cache)) {
+            self.set_busy(true);
+            return;
+        }
+        let held = Arc::new(HeldJob {
+            job: job.clone(),
+            cache,
+            cancel: self.shutdown.child_token(),
+            run: Mutex::new(None),
+            idle: watch::channel(true).0,
+            mapped_failed: AtomicBool::new(false),
+        });
+        if let Some(old) = self.held.locked().replace(held) {
             old.cancel.cancel();
         }
-        let _ = self.busy.send(true);
+        self.set_busy(true);
     }
 
     async fn retain(&self, listed: Vec<String>) {
-        let listed: HashSet<String> = listed.into_iter().collect();
+        let mut listed: HashSet<String> = listed.into_iter().collect();
+        // The core will not give the held job back: it is dropped like a
+        // cancelled one.
+        let unlisted = self.held.locked().as_ref().map(|h| h.job.clone()).filter(|j| !listed.contains(j));
+        if let Some(j) = unlisted {
+            self.drop_job(&j).await;
+            self.log.job(Level::Info, "worker::job", &j, None, "dropped: the core no longer lists it");
+        }
+        // A parked job keeps its scratch until the operator releases it.
+        listed.extend(self.ledger.locked().parked_jobs());
         let gone: Vec<Arc<JobCache>> = {
-            let mut caches = self.caches.lock().unwrap();
+            let mut caches = self.caches.locked();
             let ids: Vec<String> = caches.keys().filter(|k| !listed.contains(*k)).cloned().collect();
             ids.iter().filter_map(|k| caches.remove(k)).collect()
         };
         for c in gone {
-            c.close(false);
+            let _ = c.close_settled().await;
         }
         let listed_keys: HashSet<String> = listed.iter().map(|j| spill_key(j)).collect();
         let root = self.cfg.scratch.join(SPILL_ROOT);
@@ -768,7 +1094,7 @@ impl Worker {
         .await
         .unwrap_or(0);
         let mut keep: HashSet<String> = listed_keys;
-        if let Some(h) = self.held.lock().unwrap().as_ref() {
+        if let Some(h) = self.held.locked().as_ref() {
             keep.insert(spill_key(&h.job));
         }
         let jobs = self.cfg.scratch.join("jobs");
@@ -784,7 +1110,7 @@ impl Worker {
     /// A new cache for `job`: reuse what its spill folder holds when the
     /// folder is bound to this job and the core vouches for the units with
     /// the CRCs it served; anything else is deleted.
-    async fn adopt_spill(&self, link: &Link, job: &str, cache: &Arc<JobCache>, prefetch: &HashSet<u64>) {
+    async fn adopt_spill(&self, job: &str, cache: &Arc<JobCache>, prefetch: &HashSet<u64>) {
         let dir = cache.spill_dir().to_path_buf();
         let (d, j, n) = (dir.clone(), job.to_string(), cache.units());
         let listing = tokio::task::spawn_blocking(move || list_spill(&d, &j, n)).await.unwrap_or(SpillListing::Refused);
@@ -804,7 +1130,12 @@ impl Worker {
             } else {
                 let query = serde_json::to_vec(&CrcQuery { runs: unit_runs(&units) }).unwrap_or_default();
                 let qlen = query.len();
-                match link.call(&Route::Crcs { handle: cache.handle().to_string() }, &[], Bytes::from(query), MAX_CRC_ANSWER).await {
+                // Bounded by the link's request timeout.
+                let asked = match self.links.current() {
+                    Some(link) => link.call(&Route::Crcs { handle: cache.handle().to_string() }, &[], Bytes::from(query), MAX_CRC_ANSWER).await,
+                    None => Err(anyhow!("no link")),
+                };
+                match asked {
                     Ok(a) if a.status == 200 && a.crc == Some(crc64(&a.body)) => {
                         cache.crc_exchange_bytes.store((qlen + a.body.len()) as u64, Ordering::Relaxed);
                         serde_json::from_slice::<CrcAnswer>(&a.body).ok().filter(|a| !a.known || a.crcs.len() == units.len())
@@ -852,22 +1183,64 @@ impl Worker {
     }
 
     /// Run one pass and report it. A pass the core accepted as done ends
-    /// the job on this worker.
-    async fn pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, args: &[Arg], list: Option<&str>) {
+    /// the job on this worker. The pass runs as its own task: a panic in it
+    /// is reported, counted against the job, and drops the job (see
+    /// [`Self::panicked`]). Called with the pass counted in `passes`.
+    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec, mapped: Option<MappedSource>) {
+        if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
+            self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
+        }
         let jd = self.job_dir(&h.job);
         let dir = jd.join(format!("run-{run}"));
         let started = Instant::now();
-        let mut report = PassReport {
-            end: PassEnd::PassWorkerError,
-            detail: String::new(),
-            exit_code: None,
-            wall_ms: 0,
-            peak_scratch_bytes: 0,
-            cache: Default::default(),
-            problems: vec![],
-            guard: None,
+        let (me, hh, d) = (self.clone(), h.clone(), dir.clone());
+        let outcome = panicguard::run(async move {
+            let mut report = PassReport {
+                end: PassEnd::PassWorkerError,
+                detail: String::new(),
+                exit_code: None,
+                wall_ms: 0,
+                peak_scratch_bytes: 0,
+                cache: Default::default(),
+                problems: vec![],
+                guard: None,
+                guard_filter: None,
+                guard_stream: None,
+                source: None,
+                attachments: None,
+                ran: None,
+            };
+            #[cfg(feature = "fault-injection")]
+            me.injected_fault(&hh.job);
+            me.run_pass(&hh, run, &spec, mapped, &d, &mut report).await;
+            report
+        })
+        .await;
+        let cancelled = h.cancel.is_cancelled();
+        let mut report = match outcome {
+            Outcome::Done(r) => {
+                if let Err(e) = self.ledger.locked().end(&self.cfg.state, &h.job) {
+                    self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
+                }
+                r
+            }
+            Outcome::Panicked(p) => self.panicked(&h, run, &p),
+            Outcome::Cancelled => PassReport {
+                end: PassEnd::PassWorkerError,
+                detail: "the pass task was stopped".into(),
+                exit_code: None,
+                wall_ms: 0,
+                peak_scratch_bytes: 0,
+                cache: Default::default(),
+                problems: vec![],
+                guard: None,
+                guard_filter: None,
+                guard_stream: None,
+                source: None,
+                attachments: None,
+                ran: None,
+            },
         };
-        self.run_pass(link, h, run, args, list, &dir, &mut report).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         report.wall_ms = started.elapsed().as_millis() as u64;
         report.cache = h.cache.facts();
@@ -875,13 +1248,12 @@ impl Worker {
         // make the text fit the report's bounds.
         report.detail = self.log.clean(&report.detail);
         report.scrub();
-        *h.run.lock().unwrap() = None;
-        if h.cancel.is_cancelled() {
-            return;
-        }
+        *h.run.locked() = None;
+        h.idle.send_replace(true);
+        m::passes(report.end.code()).inc();
         let done = report.end == PassEnd::PassDone;
         let fields = vec![
-            ("end".into(), format!("{:?}", report.end)),
+            ("end".into(), report.end.code().to_string()),
             ("wall_ms".into(), report.wall_ms.to_string()),
             ("read_bytes".into(), report.cache.read_bytes.to_string()),
         ];
@@ -897,29 +1269,118 @@ impl Worker {
             fields,
         });
         let accepted = match report.encode() {
-            Ok(body) => matches!(link.post(&Route::Report { job: h.job.clone(), run }, body).await, Ok(ref a) if a.status == 204),
+            // A cancelled pass is reported once, on the link that is up.
+            Ok(body) if cancelled => match self.links.current() {
+                Some(link) => link.call(&Route::Report { job: h.job.clone(), run }, &[], Bytes::from(body), SMALL_ANSWER).await.is_ok_and(|a| a.ok()),
+                None => false,
+            },
+            // Otherwise sent again until the core answers it, or the job
+            // is dropped (a panicked pass's job already is: until shutdown).
+            Ok(body) => {
+                let stop = if h.cancel.is_cancelled() { self.shutdown.clone() } else { h.cancel.clone() };
+                self.links.report(&h.job, run, Bytes::from(body), &stop).await.unwrap_or(false)
+            }
             Err(e) => {
                 self.log.job(Level::Error, "worker::pass", &h.job, Some(run), format!("report not sendable: {}", e.code()));
                 false
             }
         };
         if done && accepted {
-            self.forget(h);
+            self.forget(&h);
             let _ = tokio::fs::remove_dir_all(&jd).await;
+        }
+        self.passes.send_modify(|n| *n = n.saturating_sub(1));
+    }
+
+    /// The pass panicked. Its cache and route may have been left half
+    /// changed, so the job is dropped (a later push builds them again) and
+    /// its scratch kept; the failure counts against the job, and at
+    /// [`state::PARK_STRIKES`] in a row the job is parked and reported.
+    fn panicked(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, p: &PanicInfo) -> PassReport {
+        let error = self.log.clean(&p.describe());
+        self.log.job(Level::Error, "worker::pass", &h.job, Some(run), format!("the pass failed: {error}"));
+        let parked = self.ledger.locked().strike(&self.cfg.state, &h.job, run, ParkReason::PanicLoop, &error, crate::logging::now_ms());
+        {
+            let mut held = self.held.locked();
+            if held.as_ref().is_some_and(|x| Arc::ptr_eq(x, h)) {
+                held.take();
+            }
+        }
+        h.cancel.cancel();
+        {
+            let mut caches = self.caches.locked();
+            if caches.get(&h.job).is_some_and(|c| Arc::ptr_eq(c, &h.cache)) {
+                caches.remove(&h.job);
+            }
+        }
+        h.cache.close(false);
+        self.set_busy(false);
+        match parked {
+            Ok(Some(r)) => {
+                self.log.job(
+                    Level::Warn,
+                    "worker::job",
+                    &h.job,
+                    Some(run),
+                    format!("parked after {} failed passes in a row; taking the next job: {error}", r.strikes),
+                );
+                if let Some(link) = self.links.current() {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        let stop = me.shutdown.clone();
+                        let _ = link.send_parks(&me.ledger, &me.cfg.state, &stop).await;
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
+        }
+        // The check-in goes again at once: the worker is free.
+        self.rev.fetch_add(1, Ordering::SeqCst);
+        self.facts_changed.notify_one();
+        PassReport {
+            end: PassEnd::PassWorkerPanicked,
+            detail: error,
+            exit_code: None,
+            wall_ms: 0,
+            peak_scratch_bytes: 0,
+            cache: Default::default(),
+            problems: vec![],
+            guard: None,
+            guard_filter: None,
+            guard_stream: None,
+            source: None,
+            attachments: None,
+            ran: None,
+        }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn injected_fault(&self, job: &str) {
+        match crate::fault::take(job) {
+            Some(crate::fault::Fault::Panic) => panic!("injected fault"),
+            Some(crate::fault::Fault::PanicHoldingLocks) => {
+                let _caches = self.caches.locked();
+                let _held = self.held.locked();
+                let _ledger = self.ledger.locked();
+                let _notices = self.notices.locked();
+                panic!("injected fault while holding the worker's locks");
+            }
+            None => {}
         }
     }
 
     /// Drop a job the worker is done with (only if it is still this job).
     fn forget(&self, h: &Arc<HeldJob>) {
         {
-            let mut held = self.held.lock().unwrap();
+            let mut held = self.held.locked();
             if held.as_ref().is_some_and(|x| Arc::ptr_eq(x, h)) {
                 held.take();
-                let _ = self.busy.send(false);
+                self.set_busy(false);
             }
         }
         h.cancel.cancel();
-        let mut caches = self.caches.lock().unwrap();
+        let mut caches = self.caches.locked();
         if caches.get(&h.job).is_some_and(|c| Arc::ptr_eq(c, &h.cache)) {
             caches.remove(&h.job);
         }
@@ -927,49 +1388,151 @@ impl Worker {
         h.cache.close(true);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_pass(&self, link: &Link, h: &Arc<HeldJob>, run: u32, args: &[Arg], list: Option<&str>, dir: &Path, report: &mut PassReport) {
+    /// Open and check the pass's mapped source off the async runtime,
+    /// within the stall bound. `None`: the job was cancelled meanwhile.
+    async fn check_mapped(&self, h: &HeldJob, m: MappedSource) -> Option<Result<mapped::Opened, mapped::Refused>> {
+        let roots = self.scratch_roots.clone();
+        let size = h.cache.size();
+        let check = tokio::task::spawn_blocking(move || mapped::open(&m, size, &roots));
+        let bound = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        let refused = |code, detail: &str| Some(Err(mapped::Refused { code, detail: detail.into() }));
+        tokio::select! {
+            r = tokio::time::timeout(bound, check) => match r {
+                Ok(Ok(r)) => Some(r),
+                Ok(Err(_)) => refused(codes::IO_ERROR, "the check stopped"),
+                Err(_) => refused(codes::TIMED_OUT, "the file did not answer within the stall bound"),
+            },
+            _ = h.cancel.cancelled() => None,
+        }
+    }
+
+    /// The checked mapped source was removed, changed size or stopped
+    /// answering during the pass (asked of the open handle, off the async
+    /// runtime, within the stall bound).
+    async fn mapped_changed(&self, o: &Arc<mapped::Opened>) -> bool {
+        let o = o.clone();
+        let bound = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        !matches!(tokio::time::timeout(bound, tokio::task::spawn_blocking(move || o.still_whole())).await, Ok(Ok(Ok(()))))
+    }
+
+    async fn run_pass(&self, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, mapped: Option<MappedSource>, dir: &Path, report: &mut PassReport) {
         let problems = self.blocking_problems().await;
         if !problems.is_empty() {
+            if let Some(p) = problems.iter().find(|p| p.code == ProblemCode::FfmpegTooOld) {
+                let found = p.ffmpeg_release.map_or_else(|| "an unknown release".to_string(), |r| format!("ffmpeg {r}"));
+                self.log.job(
+                    Level::Error,
+                    "worker::pass",
+                    &h.job,
+                    Some(run),
+                    format!("pass refused: this worker needs ffmpeg {FFMPEG_FLOOR} or later and found {found}"),
+                );
+            }
             report.end = PassEnd::PassRefused;
             report.detail = format!("health: {}", problems.iter().map(|p| p.code.code().to_string()).collect::<Vec<_>>().join(", "));
             report.problems = problems;
             return;
         }
-        if let Some(l) = list
-            && let Err(r) = guard::check_scratch_name(l)
-        {
-            report.end = PassEnd::PassRefused;
-            report.guard = Some(r.code.into());
-            report.detail = format!("segment list: {}", r.detail);
-            return;
+        let (devices, release, fork, listed, decoders, encoders, identity) = {
+            let f = self.facts.locked();
+            // The ffmpeg this pass runs, as the check-in shows it.
+            let identity = match &f.probed.ffmpeg {
+                Some(x) => FfmpegIdentity::of(x),
+                None => FfmpegIdentity::of(&Ffmpeg::missing(self.cfg.ffmpeg_source)),
+            };
+            let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
+            // Each listing, when it was read.
+            let read = |l: Listing| ffmpeg.filter(|x| !x.capabilities.unavailable.contains(&l));
+            let listed = read(Listing::Filters).map(|x| x.capabilities.filters.clone());
+            let names = |v: &[checkin::CodecEntry]| v.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+            let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
+            let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
+            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), ffmpeg.and_then(|x| x.fork), listed, decoders, encoders, identity)
+        };
+        let filters = match &listed {
+            Some(l) => Filters::Listed(l),
+            None => Filters::Unknown,
+        };
+        fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
+            l.as_deref().map_or(Codecs::Unknown, Codecs::Listed)
         }
-        if self.cfg.hardware_only
-            && let Some(enc) = software_video_encoder(args)
-        {
-            report.end = PassEnd::PassRefused;
-            report.guard = Some(guard_code::HARDWARE_ONLY.into());
-            report.detail = format!("hardware-only worker; the pass names the software encoder {enc}");
-            return;
-        }
-        let route = self.loopback.register(h.cache.clone());
-        let url = route.url();
-        let devices = self.facts.lock().unwrap().probed.proven.clone();
-        let resolved = match guard::resolve_pass(args, &PassContext { link_url: &url, devices: &devices, segment_list: list }) {
-            Ok(r) => r,
+        let (decoders, encoders) = (codecs(&decoders), codecs(&encoders));
+        let dialect = match Dialect::for_build(release, Platform::this_build().os) {
+            Ok(d) => d,
             Err(r) => {
                 report.end = PassEnd::PassRefused;
                 report.guard = Some(r.code.into());
+                report.guard_filter = r.filter;
+                report.guard_stream = r.stream;
                 report.detail = r.detail;
                 return;
             }
         };
+        let (opened, fallback) = match mapped {
+            None => (None, None),
+            Some(_) if h.mapped_failed.load(Ordering::SeqCst) => (None, Some(codes::FAILED_EARLIER)),
+            Some(m) => match self.check_mapped(h, m).await {
+                Some(Ok(o)) => (Some(o), None),
+                Some(Err(refused)) => {
+                    self.log.job(
+                        Level::Warn,
+                        "worker::pass",
+                        &h.job,
+                        Some(run),
+                        format!("the mapped source is not used ({}): {}; reading over the link", refused.code, refused.detail),
+                    );
+                    (None, Some(refused.code))
+                }
+                None => {
+                    report.end = PassEnd::PassCancelled;
+                    report.detail = "cancelled\n".into();
+                    return;
+                }
+            },
+        };
+        let source = match opened {
+            Some(o) => PassSource::Mapped(Arc::new(o)),
+            None => {
+                let route = self.loopback.register(h.cache.clone());
+                let url = route.url();
+                PassSource::Link { route, url }
+            }
+        };
+        let mode = match &source {
+            PassSource::Link { .. } => SourceMode::Link,
+            PassSource::Mapped(_) => SourceMode::Mapped,
+        };
+        m::pass_sources(if mode == SourceMode::Mapped { "mapped" } else { "link" }).inc();
+        if let Some(code) = fallback {
+            m::mapped_fallbacks(code).inc();
+        }
+        report.source = Some(SourceUse { mode, fallback: fallback.map(String::from) });
+        let input = match &source {
+            PassSource::Link { url, .. } => Input::Link(url),
+            PassSource::Mapped(o) => Input::File(o.path()),
+        };
+        let resolved =
+            match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters, decoders, encoders, fork }, self.cfg.hardware_only) {
+                Ok(r) => r,
+                Err(r) => {
+                    report.end = PassEnd::PassRefused;
+                    report.guard = Some(r.code.into());
+                    report.guard_filter = r.filter;
+                    report.guard_stream = r.stream;
+                    report.detail = r.detail;
+                    return;
+                }
+            };
         // The route id is not a credential (the loopback serves only this
         // pass's ffmpeg), but it never goes into a log either.
-        self.log.add_secret(&url);
-        let r = self.spawn_pass(link, h, run, &resolved, list, dir, &route, report).await;
-        self.log.forget_secret(&url);
-        drop(route);
+        if let PassSource::Link { url, .. } = &source {
+            self.log.add_secret(url);
+        }
+        let r = self.spawn_pass(h, run, &resolved, identity, &dialect, dir, &source, report).await;
+        if let PassSource::Link { url, .. } = &source {
+            self.log.forget_secret(url);
+        }
+        drop(source);
         if let Err(e) = r {
             report.end = if report.end == PassEnd::PassDone { PassEnd::PassUploadFailed } else { report.end };
             report.detail = format!("{}{e:#}", report.detail);
@@ -979,13 +1542,13 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     async fn spawn_pass(
         &self,
-        link: &Link,
         h: &Arc<HeldJob>,
         run: u32,
-        resolved: &guard::Resolved,
-        list: Option<&str>,
+        resolved: &guard::Command,
+        identity: FfmpegIdentity,
+        dialect: &Dialect,
         dir: &Path,
-        route: &crate::loopback::RouteHandle,
+        source: &PassSource,
         report: &mut PassReport,
     ) -> anyhow::Result<()> {
         let d = dir.to_path_buf();
@@ -994,112 +1557,132 @@ impl Worker {
         let mut cmd = probe::ffmpeg_command(&self.cfg.ffmpeg);
         cmd.args(&resolved.argv).current_dir(dir).stdout(if resolved.stdout { Stdio::piped() } else { Stdio::null() }).stderr(Stdio::piped());
         if self.cfg.nice {
-            lower_priority(&mut cmd);
+            process::lower_priority(&mut cmd);
         }
-        let mut child = match cmd.spawn() {
+        // ffmpeg dies with the worker on Linux and Windows. macOS cannot tie
+        // it: an ffmpeg left behind by a killed worker loses its source with
+        // the worker's loopback listener, so its next read fails and it
+        // exits; until then it can still write into its run folder. The next
+        // worker process removes run folders only at start, under the
+        // scratch lock, and never reuses a run folder, so a late write lands
+        // in a folder that is already unlinked or that nothing reads.
+        let mut child = match process::start(&mut cmd) {
             Ok(c) => c,
-            Err(e) => {
+            Err(StartError::Spawn(e)) => {
                 report.end = PassEnd::PassWorkerError;
                 report.detail = format!("could not start ffmpeg: {:?}", e.kind());
                 return Ok(());
             }
+            Err(StartError::Tie(e)) => {
+                // Not tied, so it was killed: a killed worker could leave
+                // this ffmpeg running.
+                report.end = PassEnd::PassWorkerError;
+                report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
+                return Ok(());
+            }
         };
-        if let Err(e) = crate::child::after_spawn(&child) {
-            // Not tied: a killed worker could leave this ffmpeg running.
-            let _ = child.start_kill();
-            report.end = PassEnd::PassWorkerError;
-            report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
-            return Ok(());
-        }
-        if let Some(pid) = child.id() {
+        if let (Some(pid), PassSource::Link { route, .. }) = (child.id(), source) {
             route.set_pid(pid);
         }
+        report.ran = Some(Ran::new(&resolved.shown, identity));
+        let list = resolved.segment_list;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take().expect("piped");
         let watch = PassWatch::default();
         let abort = CancellationToken::new();
+        // Uploads stop when ffmpeg was stopped: what is left of the run is
+        // not wanted.
+        let quit = h.cancel.child_token();
         let stall = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
         let job = h.job.as_str();
 
         let side = async {
             let Some(out) = stdout else { return Ok(None) };
-            let r = upload_side(link, job, run, out, &watch).await.map(Some);
+            let mut out = Scanned::new(out, resolved.attachments);
+            let r = upload_side(&self.links, job, run, &mut out, &watch, &quit, stall).await.map(|(size, crc)| Some((size, crc, out.count())));
             if r.is_err() {
                 abort.cancel();
             }
             r
         };
         let segments = async {
-            let r = upload_segments(link, job, run, dir, list, &watch, &abort, &h.cache).await;
+            let site = UploadSegments { links: &self.links, job, run, dir, stop: &quit, limit: stall, cache: &h.cache, scratch: &self.cfg.scratch };
+            let how = SegmentWatch { list, poll: SEGMENT_POLL, floor_bytes: self.cfg.scratch_floor_bytes };
+            let r = watch_segments(&site, how, &watch, &abort).await;
             if r.is_err() {
                 abort.cancel();
             }
             r
         };
-        let errors = read_stderr(stderr, &watch, &self.log, job, run);
+        let errors = read_stderr(stderr, &watch, &self.log, dialect, job, run);
         let main = async {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            let mut last = watch.activity(&h.cache);
-            let mut quiet_since = Instant::now();
-            let out = loop {
-                tokio::select! {
-                    s = child.wait() => break Ended::Exited(s),
-                    _ = h.cancel.cancelled() => {
-                        let _ = child.kill().await;
-                        break Ended::Cancelled;
+            let mut encoded = EncodedReport::default();
+            let watching = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall };
+            supervise(
+                &mut child,
+                watching,
+                || watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)),
+                || {
+                    if let Some(encoded_us) = encoded.due(watch.furthest().out_time_us, Instant::now()) {
+                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us });
                     }
-                    _ = abort.cancelled() => {
-                        let _ = child.kill().await;
-                        break Ended::Aborted;
-                    }
-                    _ = tick.tick() => {
-                        let now = watch.activity(&h.cache);
-                        if now != last {
-                            last = now;
-                            quiet_since = Instant::now();
-                        } else if quiet_since.elapsed() >= stall {
-                            let _ = child.kill().await;
-                            break Ended::Stalled;
-                        }
-                    }
-                }
-            };
-            watch.exited.store(true, Ordering::SeqCst);
-            out
+                    std::future::ready(())
+                },
+            )
+            .await
         };
         let (side_r, seg_r, tail, end) = tokio::join!(side, segments, errors, main);
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
-        report.exit_code = match &end {
-            Ended::Exited(Ok(s)) => s.code(),
-            _ => None,
-        };
+        report.exit_code = end.exit_code();
+        if let Ended::Exited { success, code } = end {
+            m::ffmpeg_exits(if success {
+                "ok"
+            } else if code.is_some() {
+                "error"
+            } else {
+                "signal"
+            })
+            .inc();
+        }
         let dropped = watch.stderr_unsent.load(Ordering::Relaxed);
         if dropped > 0 {
             self.log.job(Level::Info, "worker::pass", job, Some(run), format!("{dropped} bytes of ffmpeg output past the per-pass bound were not forwarded"));
         }
-        let ok_exit = matches!(&end, Ended::Exited(Ok(s)) if s.success());
-        report.end = match (&end, &side_r, &seg_r) {
-            (Ended::Cancelled, _, _) => PassEnd::PassWorkerError,
-            (Ended::Stalled, _, _) => PassEnd::PassStalled,
-            (_, Err(_), _) | (_, _, Err(_)) | (Ended::Aborted, _, _) => PassEnd::PassUploadFailed,
-            (Ended::Exited(Err(_)), _, _) => PassEnd::PassWorkerError,
-            (Ended::Exited(Ok(_)), _, _) if !ok_exit => PassEnd::PassFfmpegFailed,
-            _ => PassEnd::PassDone,
+        let scratch_low = watch.scratch_low.load(Ordering::SeqCst);
+        let source_failed = match source {
+            PassSource::Link { route, .. } => route.source_failed(),
+            PassSource::Mapped(o) => {
+                // ffmpeg logged a failed read (it may still exit 0 with a
+                // short output), the pass stalled, or the file was removed
+                // or changed size: the mapped read failed.
+                let failed = watch.input_read_failed.load(Ordering::SeqCst) || matches!(end, Ended::Stalled) || self.mapped_changed(o).await;
+                if failed {
+                    h.mapped_failed.store(true, Ordering::SeqCst);
+                    m::mapped_fallbacks(codes::READ_FAILED).inc();
+                    if let Some(s) = &mut report.source {
+                        s.fallback = Some(codes::READ_FAILED.into());
+                    }
+                    self.log.job(
+                        Level::Warn,
+                        "worker::pass",
+                        job,
+                        Some(run),
+                        format!("the mapped source failed during the pass ({}); the job's later passes read over the link", codes::READ_FAILED),
+                    );
+                }
+                failed
+            }
         };
-        let note = match &end {
-            Ended::Stalled => format!("no source read, output or log line for {}s; ffmpeg stopped\n", stall.as_secs()),
-            Ended::Aborted => "an upload failed; ffmpeg stopped\n".into(),
-            Ended::Cancelled => "cancelled\n".into(),
-            Ended::Exited(Err(e)) => format!("could not wait for ffmpeg: {:?}\n", e.kind()),
-            Ended::Exited(Ok(_)) => String::new(),
-        };
+        let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed };
+        let (end, note) = end_of(end, around, stall);
+        report.end = end;
         report.detail = format!("{}{note}", self.log.clean(&tail));
-        if report.end != PassEnd::PassDone && report.end != PassEnd::PassWorkerError {
+        if !matches!(report.end, PassEnd::PassDone | PassEnd::PassWorkerError | PassEnd::PassCancelled) {
             // The kept tail goes up as ffmpeg records even when the core
             // asked for less than debug.
             let lines: Vec<&str> = tail.lines().collect();
             for l in &lines[lines.len().saturating_sub(FAILURE_TAIL_LINES)..] {
-                self.log.ffmpeg(Level::Warn, job, run, l);
+                self.log.ffmpeg(Level::Warn, job, run, l, 0);
             }
         }
         if let Err(e) = &seg_r {
@@ -1112,156 +1695,171 @@ impl Worker {
             return Ok(());
         }
         // ffmpeg finished cleanly: the side stream is whole.
-        if let Ok(Some((size, crc))) = side_r {
-            let a = link.post_json(&Route::UploadFinish { job: job.into(), target: Target::Side { run } }, &UploadFinish { size, crc }, SMALL_ANSWER).await?;
-            if a.status != 204 {
+        if let Ok(Some((size, crc, attachments))) = side_r {
+            if let Err(e) = self.links.finish(job, Target::Side { run }, size, crc, &quit, stall).await {
                 report.end = PassEnd::PassUploadFailed;
-                bail!("finish r{run}-side: {} {}", a.status, a.reason.unwrap_or_default());
+                return Err(e.context(format!("finish r{run}-side")));
             }
+            report.attachments = attachments;
         }
         Ok(())
     }
 }
 
-/// A video encoder in `-c:v`/`-codec:v`/`-vcodec` that is not hardware.
-fn software_video_encoder(args: &[Arg]) -> Option<String> {
-    let lits: Vec<&str> = args.iter().map(|a| if let Arg::Lit(s) = a { s.as_str() } else { "" }).collect();
-    lits.windows(2).find_map(|w| {
-        let opt = w[0];
-        let is_video = opt == "-vcodec" || opt == "-c:v" || opt == "-codec:v" || opt.starts_with("-c:v:") || opt.starts_with("-codec:v:");
-        (is_video && w[1] != "copy" && HwFamily::of_encoder(w[1]).is_none()).then(|| w[1].to_string())
-    })
+/// `d` cut to a random point in its upper half, so workers that lost the
+/// core together do not redial together.
+fn jitter(d: Duration) -> Duration {
+    let r = u64::from_le_bytes(scryer_transcode_link::crypto::random::<8>()) % 1001;
+    let half = d / 2;
+    half + half.mul_f64(r as f64 / 1000.0)
 }
 
-#[cfg(unix)]
-fn lower_priority(cmd: &mut tokio::process::Command) {
-    // SAFETY: setpriority is async-signal-safe and touches only the child.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
-            Ok(())
-        });
+/// A push's kind for the control-push counter.
+fn push_kind(p: &Push) -> &'static str {
+    match p {
+        Push::Job { .. } => "job",
+        Push::Pass { .. } => "pass",
+        Push::Cancel { .. } => "cancel",
+        Push::Retain { .. } => "retain",
+        Push::Recheck => "recheck",
+        Push::LogLevel { .. } => "log_level",
+        Push::ReleaseParked { .. } => "release_parked",
+        Push::Unknown => "unknown",
     }
 }
 
-#[cfg(windows)]
-fn lower_priority(cmd: &mut tokio::process::Command) {
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+/// Where a pass's ffmpeg reads the source: the job's loopback route (with
+/// its URL), or the checked mapped file, held open for the after-pass check.
+/// The worker never writes, moves or deletes the mapped file.
+enum PassSource {
+    Link { route: crate::loopback::RouteHandle, url: String },
+    Mapped(Arc<mapped::Opened>),
 }
 
-enum Ended {
-    Exited(std::io::Result<std::process::ExitStatus>),
-    Cancelled,
-    Aborted,
-    Stalled,
+/// When a pass's encoded time goes to the core: only once it rose, and at
+/// most every [`PROGRESS_NOTICE_EVERY_SECS`].
+#[derive(Debug, Default)]
+struct EncodedReport {
+    sent: Option<(u64, Instant)>,
 }
 
-/// What a running pass has done so far (for the stall watchdog and peaks).
-#[derive(Default)]
-struct PassWatch {
-    side_bytes: AtomicU64,
-    stderr_bytes: AtomicU64,
-    stderr_unsent: AtomicU64,
-    segments_up: AtomicU64,
-    scratch_now: AtomicU64,
-    peak_scratch: AtomicU64,
-    exited: std::sync::atomic::AtomicBool,
-}
-
-impl PassWatch {
-    /// Changes whenever ffmpeg read source, wrote output or logged a line.
-    fn activity(&self, cache: &JobCache) -> (u64, u64, u64, u64, u64) {
-        (
-            cache.served_bytes.load(Ordering::Relaxed),
-            self.side_bytes.load(Ordering::Relaxed),
-            self.stderr_bytes.load(Ordering::Relaxed),
-            self.segments_up.load(Ordering::Relaxed),
-            self.scratch_now.load(Ordering::Relaxed),
-        )
+impl EncodedReport {
+    fn due(&mut self, out_time_us: Option<i64>, now: Instant) -> Option<u64> {
+        let encoded = u64::try_from(out_time_us?).ok()?;
+        let due = match self.sent {
+            None => true,
+            Some((last, at)) => encoded > last && now.duration_since(at) >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS),
+        };
+        due.then(|| {
+            self.sent = Some((encoded, now));
+            encoded
+        })
     }
 }
 
-/// Splits ffmpeg's standard error into lines at `\n` or `\r` (progress
-/// lines end in `\r`), cutting a line at `STDERR_LINE` bytes.
-#[derive(Default)]
-struct Lines {
-    buf: Vec<u8>,
+/// Sends ffmpeg's standard-error lines up as records: errors and warnings
+/// at their own level whenever that level is wanted, everything else at
+/// debug. The dialect classifies each line once; nothing here reads
+/// ffmpeg's text. A line goes up when it arrives; the same line repeated
+/// back to back goes up once more, with the number of repeats, when a
+/// different line (or the end) follows. At most [`FFMPEG_LOG_PER_PASS`]
+/// bytes go up per pass; what is past it is counted.
+struct StderrForward<'a> {
+    log: &'a Logger,
+    dialect: &'a Dialect,
+    watch: &'a PassWatch,
+    job: &'a str,
+    run: u32,
+    forwarded: u64,
+    cap: u64,
+    /// The last line sent, its level and how many times it came again since.
+    last: Option<(Level, String, u64)>,
 }
 
-impl Lines {
-    fn feed(&mut self, data: &[u8], mut each: impl FnMut(&str)) {
-        for &b in data {
-            if b == b'\n' || b == b'\r' {
-                self.flush(&mut each);
-            } else {
-                self.buf.push(b);
-                if self.buf.len() >= STDERR_LINE {
-                    self.flush(&mut each);
-                }
-            }
+impl<'a> StderrForward<'a> {
+    fn new(log: &'a Logger, dialect: &'a Dialect, watch: &'a PassWatch, job: &'a str, run: u32) -> Self {
+        Self { log, dialect, watch, job, run, forwarded: 0, cap: FFMPEG_LOG_PER_PASS, last: None }
+    }
+
+    fn line(&mut self, l: &str) {
+        let (level, text) = self.dialect.classify_log(l);
+        // Whatever level the core asked for: ffmpeg says a read of its
+        // input failed, which it otherwise only shows as a short output.
+        if self.dialect.read_failed(level, &text) {
+            self.watch.input_read_failed.store(true, Ordering::SeqCst);
+        }
+        let level = match level {
+            LogLevel::Error => Level::Error,
+            LogLevel::Warn => Level::Warn,
+            LogLevel::Debug => Level::Debug,
+        };
+        if !self.log.enabled(level) {
+            return;
+        }
+        if let Some((ll, lt, n)) = &mut self.last
+            && *ll == level
+            && *lt == text
+        {
+            *n += 1;
+            return;
+        }
+        self.flush();
+        self.send(level, &text, 0);
+        self.last = Some((level, text, 0));
+    }
+
+    /// Sends the repeats of the last line, if it came again.
+    fn flush(&mut self) {
+        if let Some((level, text, n)) = self.last.take()
+            && n > 0
+        {
+            self.send(level, &text, n);
         }
     }
 
-    fn flush(&mut self, each: &mut impl FnMut(&str)) {
-        if !self.buf.is_empty() {
-            each(&String::from_utf8_lossy(&self.buf));
-            self.buf.clear();
+    fn send(&mut self, level: Level, text: &str, repeats: u64) {
+        if self.forwarded + text.len() as u64 > self.cap {
+            self.watch.stderr_unsent.fetch_add(text.len() as u64 * repeats.max(1), Ordering::Relaxed);
+            return;
         }
+        self.forwarded += text.len() as u64;
+        match level {
+            Level::Error => m::ffmpeg_lines("error").inc(),
+            Level::Warn => m::ffmpeg_lines("warn").inc(),
+            _ => {}
+        }
+        self.log.ffmpeg(level, self.job, self.run, text, repeats);
     }
 }
 
-/// Forward ffmpeg's standard error as debug records (bounded per pass) and
-/// keep its tail for the report.
-async fn read_stderr(mut stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, job: &str, run: u32) -> String {
-    let mut keep: Vec<u8> = Vec::new();
-    let mut buf = vec![0u8; 8192];
-    let mut lines = Lines::default();
-    let mut forwarded = 0u64;
-    let forward = log.enabled(Level::Debug);
-    while let Ok(n) = stderr.read(&mut buf).await {
-        if n == 0 {
-            break;
-        }
-        watch.stderr_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        keep.extend_from_slice(&buf[..n]);
-        if keep.len() > 2 * STDERR_KEEP {
-            keep.drain(..keep.len() - STDERR_KEEP);
-        }
-        if forward {
-            lines.feed(&buf[..n], |l| {
-                if forwarded + l.len() as u64 <= FFMPEG_LOG_PER_PASS {
-                    forwarded += l.len() as u64;
-                    log.ffmpeg(Level::Debug, job, run, l);
-                } else {
-                    watch.stderr_unsent.fetch_add(l.len() as u64, Ordering::Relaxed);
-                }
-            });
-        }
-    }
-    tail_from_line(&keep, STDERR_KEEP)
-}
-
-/// The last `max` bytes of `keep`, starting after the first line break in
-/// them when the cut lands inside a line, so the tail never opens with a
-/// partial line (or half a UTF-8 character).
-fn tail_from_line(keep: &[u8], max: usize) -> String {
-    let mut from = keep.len().saturating_sub(max);
-    if from > 0
-        && let Some(nl) = keep[from - 1..].iter().position(|&b| b == b'\n' || b == b'\r')
-    {
-        from += nl;
-    }
-    String::from_utf8_lossy(&keep[from..]).into_owned()
+/// Forward ffmpeg's standard error (see [`StderrForward`]) and keep its
+/// tail for the report. Lines are cut at [`STDERR_LINE`] bytes. The
+/// `-progress` report lines go to `watch` only: they are neither forwarded
+/// nor kept.
+async fn read_stderr(stderr: tokio::process::ChildStderr, watch: &PassWatch, log: &Logger, dialect: &Dialect, job: &str, run: u32) -> String {
+    let mut fwd = StderrForward::new(log, dialect, watch, job, run);
+    let (_, tail) = read_log(stderr, LineCut::Split(STDERR_LINE), watch, |l| fwd.line(l)).await;
+    fwd.flush();
+    tail
 }
 
 /// Forward ffmpeg's standard output to the core in order, one block at a
-/// time (the core keeps it as a prefix). Returns the bytes sent and their
-/// CRC64-NVMe; the caller finishes the upload only when ffmpeg succeeded.
-async fn upload_side(link: &Link, job: &str, run: u32, mut out: tokio::process::ChildStdout, watch: &PassWatch) -> anyhow::Result<(u64, u64)> {
+/// time (the core keeps it as a prefix). At most one block and one read
+/// are held. Returns the bytes sent and their CRC64-NVMe; the caller
+/// finishes the upload only when ffmpeg succeeded. A block whose connection
+/// failed is sent again on the next link ([`Links::put_block`]).
+async fn upload_side(
+    links: &Links,
+    job: &str,
+    run: u32,
+    mut out: impl tokio::io::AsyncRead + Unpin,
+    watch: &PassWatch,
+    stop: &CancellationToken,
+    limit: Duration,
+) -> anyhow::Result<(u64, u64)> {
     let mut digest = crc_turbo::Digest::new(crc_turbo::CrcAlgorithm::Crc64Nvme);
     let mut sent = 0u64;
-    let mut pending: Vec<u8> = Vec::with_capacity(UPLOAD_BLOCK);
+    let mut pending = BytesMut::with_capacity(UPLOAD_BLOCK + UNIT as usize);
     let mut chunk = vec![0u8; UNIT as usize];
     let mut eof = false;
     // A steady low-rate stream is sent within SIDE_MAX_AGE, not held until a
@@ -1289,93 +1887,66 @@ async fn upload_side(link: &Link, job: &str, run: u32, mut out: tokio::process::
             continue;
         }
         let n = pending.len().min(UPLOAD_BLOCK);
-        let block = Bytes::copy_from_slice(&pending[..n]);
-        pending.drain(..n);
+        let block = pending.split_to(n).freeze();
         digest.update(&block);
         let c = crc64(&block);
-        let route = Route::UploadBlock { job: job.into(), target: Target::Side { run }, offset: sent };
-        let a = link.call(&route, &[(CRC_HEADER, crc_header_value(c))], block, SMALL_ANSWER).await?;
-        if a.status != 204 {
-            bail!("side block at {sent}: {} {}", a.status, a.reason.unwrap_or_default());
-        }
+        links
+            .put_block(job, Target::Side { run }, Block { offset: sent, data: block, crc: c }, stop, limit)
+            .await
+            .with_context(|| format!("side block at {sent}"))?;
         sent += n as u64;
         oldest = if pending.is_empty() { None } else { Some(Instant::now()) };
     }
     Ok((sent, digest.finalize()))
 }
 
-/// Video segment index from its file name (`v0003.mkv` -> 3).
-pub fn segment_index(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix('v')?.strip_suffix(".mkv")?;
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().filter(|n| *n < MAX_SEGMENTS)
-}
-
-/// Complete lines of ffmpeg's segment list (csv: `name,start,end`), names
-/// only. A line still being written is left for the next look.
-pub fn closed_segments(csv: &str) -> Vec<&str> {
-    let complete = match csv.rfind('\n') {
-        Some(i) => &csv[..i],
-        None => return vec![],
-    };
-    complete.lines().filter_map(|l| l.split(',').next()).filter(|n| !n.is_empty()).collect()
-}
-
-fn dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
-}
-
-/// Upload each segment ffmpeg has closed, then remove it from the run
-/// folder. Looks again every `SEGMENT_POLL` and once more after ffmpeg
-/// exited.
-#[allow(clippy::too_many_arguments)]
-async fn upload_segments(
-    link: &Link,
-    job: &str,
+/// The worker's run folder as a [`SegmentSite`]: each closed segment is
+/// uploaded to the core and, once the core accepted it, removed from the
+/// run folder. A segment the core says the source can be released up to
+/// moves the cache's hold byte; closed segments waiting to go up let the
+/// cache release units it holds for a stuck pass.
+struct UploadSegments<'a> {
+    links: &'a Arc<Links>,
+    job: &'a str,
     run: u32,
-    dir: &Path,
-    list: Option<&str>,
-    watch: &PassWatch,
-    abort: &CancellationToken,
-    cache: &Arc<JobCache>,
-) -> anyhow::Result<()> {
-    let mut done = 0usize;
-    loop {
-        let last = watch.exited.load(Ordering::SeqCst);
-        if let Some(list) = list {
-            let csv = tokio::fs::read_to_string(dir.join(list)).await.unwrap_or_default();
-            let closed = closed_segments(&csv);
-            cache.release_if_stuck(closed.len().saturating_sub(done));
-            for name in closed.into_iter().skip(done) {
-                guard::check_scratch_name(name).map_err(|r| anyhow!("the segment list names a file outside the run folder ({})", r.code))?;
-                let index = segment_index(name).ok_or_else(|| anyhow!("the segment list names a file that is not a segment"))?;
-                let path = dir.join(name);
-                let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-                let keep = link.upload(job, Target::Video { run, index }, &path).await?;
-                if keep.is_some() {
-                    cache.set_hold_byte(keep);
-                }
-                // The core accepted it: it leaves the run folder.
-                tokio::fs::remove_file(&path).await?;
-                watch.segments_up.fetch_add(size, Ordering::Relaxed);
-                done += 1;
-            }
+    dir: &'a Path,
+    stop: &'a CancellationToken,
+    limit: Duration,
+    cache: &'a Arc<JobCache>,
+    scratch: &'a Path,
+}
+
+impl SegmentSite for UploadSegments<'_> {
+    async fn read_list(&self, list: &str) -> String {
+        tokio::fs::read_to_string(self.dir.join(list)).await.unwrap_or_default()
+    }
+
+    fn closed_waiting(&self, waiting: usize) {
+        self.cache.release_if_stuck(waiting);
+    }
+
+    async fn take(&self, index: u32, name: &str) -> anyhow::Result<u64> {
+        let path = self.dir.join(name);
+        let size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+        let keep = self.links.upload(self.job, Target::Video { run: self.run, index }, &path, self.stop, self.limit).await?;
+        if keep.is_some() {
+            self.cache.set_hold_byte(keep);
         }
-        let d = dir.to_path_buf();
-        let now = tokio::task::spawn_blocking(move || dir_bytes(&d)).await.unwrap_or(0);
-        watch.scratch_now.store(now, Ordering::Relaxed);
-        watch.peak_scratch.fetch_max(now, Ordering::Relaxed);
-        if last || abort.is_cancelled() {
-            return Ok(());
-        }
-        tokio::time::sleep(SEGMENT_POLL).await;
+        // The core accepted it: it leaves the run folder.
+        tokio::fs::remove_file(&path).await?;
+        m::segments_uploaded().inc();
+        Ok(size)
+    }
+
+    async fn measure(&self, free: bool) -> (u64, Option<u64>) {
+        let (d, scratch) = (self.dir.to_path_buf(), self.scratch.to_path_buf());
+        tokio::task::spawn_blocking(move || (dir_bytes(&d), if free { sysinfo::disk_space(&scratch).map(|s| s.1) } else { None })).await.unwrap_or((0, None))
     }
 }
 
-/// Cancel `token` on SIGTERM or Ctrl-C, so running ffmpeg children are
-/// stopped (kill_on_drop) before the process exits.
+/// Cancel `token` on SIGTERM, Ctrl-C, or (on Windows) the console's close,
+/// log-off, shutdown and break events. The worker then stops taking work,
+/// stops ffmpeg, reports the pass cancelled and sends its logs.
 pub fn cancel_on_signal(token: CancellationToken) {
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -1386,7 +1957,25 @@ pub fn cancel_on_signal(token: CancellationToken) {
                 _ = tokio::signal::ctrl_c() => {}
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows;
+            match (windows::ctrl_close(), windows::ctrl_shutdown(), windows::ctrl_logoff(), windows::ctrl_break()) {
+                (Ok(mut close), Ok(mut shutdown), Ok(mut logoff), Ok(mut brk)) => {
+                    tokio::select! {
+                        _ = close.recv() => {}
+                        _ = shutdown.recv() => {}
+                        _ = logoff.recv() => {}
+                        _ = brk.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                }
+                _ => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = tokio::signal::ctrl_c().await;
         }
@@ -1402,6 +1991,23 @@ mod tests {
     /// names, files and links (and what they point at) stay.
     #[cfg(unix)]
     #[test]
+    fn encoded_time_is_sent_when_it_rose_and_at_a_bounded_rate() {
+        let mut r = EncodedReport::default();
+        let t0 = Instant::now();
+        let every = Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS);
+        // Nothing reported yet, or N/A: nothing to send.
+        assert_eq!(r.due(None, t0), None);
+        assert_eq!(r.due(Some(-5), t0), None);
+        assert_eq!(r.due(Some(1_000_000), t0), Some(1_000_000));
+        // Too soon, however far it rose.
+        assert_eq!(r.due(Some(9_000_000), t0 + every / 2), None);
+        // Due, but it did not rise.
+        assert_eq!(r.due(Some(1_000_000), t0 + every), None);
+        assert_eq!(r.due(Some(3_000_000), t0 + every), Some(3_000_000));
+        assert_eq!(r.due(Some(2_000_000), t0 + every * 3), None);
+    }
+
+    #[test]
     fn retain_removes_only_unlisted_job_folders() {
         let d = crate::testutil::temp("retain-jobs");
         let jobs = d.join("jobs");
@@ -1415,6 +2021,7 @@ mod tests {
         let outside = d.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep"), b"x").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, jobs.join("0123456789ab")).unwrap();
 
         let keep: HashSet<String> = [kept.clone()].into();
@@ -1423,41 +2030,36 @@ mod tests {
         assert!(jobs.join(&kept).join("run-1").join("v0000.mkv").exists());
         assert!(jobs.join("not-a-key").exists());
         assert!(jobs.join("abcdefabcdef").exists());
-        assert!(std::fs::symlink_metadata(jobs.join("0123456789ab")).is_ok());
         assert!(outside.join("keep").exists());
-        // A `jobs` that is a link is not entered at all.
-        let jobs2 = d.join("jobs2");
-        std::os::unix::fs::symlink(&jobs, &jobs2).unwrap();
-        assert_eq!(remove_unlisted_job_dirs(&jobs2, &HashSet::new()), 0);
-        assert!(jobs.join(&kept).exists());
+        // A link named like a job is left alone, and a `jobs` that is a
+        // link is not entered at all.
+        #[cfg(unix)]
+        {
+            assert!(std::fs::symlink_metadata(jobs.join("0123456789ab")).is_ok());
+            let jobs2 = d.join("jobs2");
+            std::os::unix::fs::symlink(&jobs, &jobs2).unwrap();
+            assert_eq!(remove_unlisted_job_dirs(&jobs2, &HashSet::new()), 0);
+            assert!(jobs.join(&kept).exists());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn segment_names_and_lists() {
-        assert_eq!(segment_index("v0003.mkv"), Some(3));
-        assert_eq!(segment_index("v.mkv"), None);
-        assert_eq!(segment_index("x0003.mkv"), None);
-        assert_eq!(segment_index("v99999999999.mkv"), None);
-        assert_eq!(closed_segments("v0000.mkv,0,6\nv0001.mkv,6,12\nv0002.mk"), vec!["v0000.mkv", "v0001.mkv"]);
-        assert!(closed_segments("v0000.mkv,0,6").is_empty());
-    }
-
-    #[test]
     fn stderr_lines_split_on_both_ends_and_are_cut() {
-        let mut l = Lines::default();
+        let mut l = scryer_transcode_run::stderr::LogLines::new(LineCut::Split(STDERR_LINE));
         let mut out = Vec::new();
-        l.feed(b"one\ntwo\rthr", |s| out.push(s.to_string()));
-        l.feed(b"ee\n", |s| out.push(s.to_string()));
+        l.feed(b"one\ntwo\rthr", |s, _| out.push(s.to_string()));
+        l.feed(b"ee\n", |s, _| out.push(s.to_string()));
         assert_eq!(out, vec!["one", "two", "three"]);
         out.clear();
-        l.feed(&vec![b'a'; STDERR_LINE + 3], |s| out.push(s.to_string()));
-        l.feed(b"\n", |s| out.push(s.to_string()));
+        l.feed(&vec![b'a'; STDERR_LINE + 3], |s, _| out.push(s.to_string()));
+        l.feed(b"\n", |s, _| out.push(s.to_string()));
         assert_eq!(out.iter().map(String::len).collect::<Vec<_>>(), vec![STDERR_LINE, 3]);
     }
 
     #[test]
     fn the_stderr_tail_starts_at_a_line() {
+        use scryer_transcode_run::stderr::tail_from_line;
         assert_eq!(tail_from_line(b"first line\nsecond\nthird", 10), "third");
         assert_eq!(tail_from_line(b"first line\nsecond\nthird", 12), "second\nthird", "a cut on a line start keeps that line");
         assert_eq!(tail_from_line(b"abc\ndef", 4), "def", "a cut right after a break keeps the next line");
@@ -1465,13 +2067,106 @@ mod tests {
         assert_eq!(tail_from_line("é\r1".as_bytes(), 3), "1");
     }
 
+    fn linux() -> Dialect {
+        Dialect::for_build(Some(FFMPEG_FLOOR), scryer_transcode_command::Os::Linux).unwrap()
+    }
+
+    /// The records in the ring: level, message and the repeat count.
+    fn sent(log: &Logger) -> Vec<(Level, String, Option<String>)> {
+        log.peek_batch()
+            .records
+            .into_iter()
+            .map(|r| {
+                assert_eq!((r.job.as_deref(), r.run), (Some("job-1"), Some(2)));
+                let n = r.fields.iter().find(|(k, _)| k == "repeated").map(|(_, v)| v.clone());
+                (r.level, r.message, n)
+            })
+            .collect()
+    }
+
+    /// At the default core level a warning goes up as a warning and an
+    /// info line does not go up at all; errors keep their level.
     #[test]
-    fn hardware_only_refuses_software_video_encoders() {
-        let lit = |s: &str| Arg::Lit(s.into());
-        assert_eq!(software_video_encoder(&[lit("-c:v"), lit("libsvtav1")]), Some("libsvtav1".into()));
-        assert_eq!(software_video_encoder(&[lit("-c:v:0"), lit("libx265")]), Some("libx265".into()));
-        assert_eq!(software_video_encoder(&[lit("-vcodec"), lit("libx264")]), Some("libx264".into()));
-        assert_eq!(software_video_encoder(&[lit("-c:v"), lit("hevc_vaapi")]), None);
-        assert_eq!(software_video_encoder(&[lit("-c:v"), lit("copy"), lit("-c:a"), lit("libopus")]), None);
+    fn ffmpeg_warnings_reach_the_core_at_info_and_info_lines_do_not() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Info);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("[libx265 @ 0x55d0] [warning] VBV buffer size not set");
+        f.line("[info] Stream mapping:");
+        f.line("frame=  10 fps=0.0 q=-0.0 size=       0KiB time=00:00:00.40");
+        f.line("[matroska @ 0x1] [error] Invalid data found when processing input");
+        f.line("[fatal] Error opening output files");
+        f.flush();
+        assert_eq!(
+            sent(&log),
+            vec![
+                (Level::Warn, "[libx265 @ 0x55d0] VBV buffer size not set".to_string(), None),
+                (Level::Error, "[matroska @ 0x1] Invalid data found when processing input".to_string(), None),
+                (Level::Error, "Error opening output files".to_string(), None),
+            ]
+        );
+        assert_eq!(w.stderr_unsent.load(Ordering::Relaxed), 0);
+    }
+
+    /// At debug every line goes up; info and unprefixed lines at debug.
+    #[test]
+    fn at_debug_every_line_goes_up() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Debug);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("[info] Stream mapping:");
+        f.line("no prefix at all");
+        f.line("[hevc @ 0x1] [verbose] verbose text");
+        f.flush();
+        let levels: Vec<Level> = sent(&log).into_iter().map(|r| r.0).collect();
+        assert_eq!(levels, vec![Level::Debug; 3]);
+    }
+
+    /// A line repeated back to back goes up once, then once more with the
+    /// number of repeats when a different line or the end follows.
+    #[test]
+    fn repeated_lines_collapse_with_a_count() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Info);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        for _ in 0..5 {
+            f.line("[hevc @ 0x1] [warning] missing picture");
+        }
+        f.line("[hevc @ 0x1] [error] other");
+        f.line("[hevc @ 0x1] [error] other");
+        // The same text at another level is another line.
+        f.line("[hevc @ 0x1] [warning] other");
+        f.flush();
+        let warn = |m: &str, n: Option<&str>| (Level::Warn, m.to_string(), n.map(str::to_string));
+        let err = |m: &str, n: Option<&str>| (Level::Error, m.to_string(), n.map(str::to_string));
+        assert_eq!(
+            sent(&log),
+            vec![
+                warn("[hevc @ 0x1] missing picture", None),
+                warn("[hevc @ 0x1] missing picture", Some("4")),
+                err("[hevc @ 0x1] other", None),
+                err("[hevc @ 0x1] other", Some("1")),
+                warn("[hevc @ 0x1] other", None),
+            ]
+        );
+    }
+
+    /// Past the per-pass cap nothing more goes up; the dropped bytes are
+    /// counted, repeats included.
+    #[test]
+    fn the_per_pass_cap_holds_and_counts_what_is_dropped() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Info);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.cap = 20;
+        f.line("[warning] 0123456789"); // 10 bytes sent
+        f.line("[warning] abcdefghij"); // 10 more: at the cap
+        f.line("[warning] klmnopqrst"); // dropped
+        f.line("[warning] klmnopqrst"); // a repeat of a dropped line
+        f.line("[warning] klmnopqrst");
+        f.line("[error] x"); // dropped
+        f.flush();
+        assert_eq!(sent(&log).len(), 2);
+        assert_eq!(w.stderr_unsent.load(Ordering::Relaxed), 10 + 10 * 2 + 1);
     }
 }

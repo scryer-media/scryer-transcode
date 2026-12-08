@@ -1,0 +1,909 @@
+//! The generic translator: a [`PassSpec`] to one ffmpeg command line.
+//!
+//! It owns the whole command: the fixed prefix (`-nostdin -n`, the log
+//! level, the progress report on standard error), exactly one input behind a pinned demuxer (the worker's loopback
+//! URL with `-protocol_whitelist http,tcp`, or a mapped source file with
+//! `-protocol_whitelist file`; see [`Input`]), every option, the filter
+//! and bitstream filter text and its escaping, the scratch names, and
+//! standard output as the last output. Only [`crate::Dialect`] shim points
+//! vary by release and OS.
+
+use std::collections::HashMap;
+
+use crate::codes::{self, Refusal, no};
+use crate::dialect::Dialect;
+use crate::release::ForkLevel;
+use crate::spec::*;
+
+/// The segment list and segment file names in the run's scratch folder.
+pub const SEGMENT_LIST: &str = "v.csv";
+pub const SEGMENT_PATTERN: &str = "v%04d.mkv";
+/// ffmpeg's standard output: the side stream.
+pub const STDOUT: &str = "pipe:1";
+/// What logs show instead of the source URL or path.
+pub const SHOWN_SOURCE: &str = "<source>";
+/// The protocol prefix of a file input.
+pub const FILE_PROTOCOL: &str = "file:";
+
+/// Where ffmpeg reads the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input<'a> {
+    /// The loopback URL of this pass's route.
+    Link(&'a str),
+    /// A file on the worker's host, by its absolute path. ffmpeg is given
+    /// `file:<path>`: `url_find_protocol` in `libavformat/avio.c` takes the
+    /// scheme from the letters before the first `:`, so the explicit
+    /// `file:` makes the file protocol open it whatever the path holds (a
+    /// `:` after a name that reads like a scheme, a leading `-`, spaces,
+    /// quotes), and `file_open` in `libavformat/file.c` strips exactly that
+    /// one prefix before opening the rest verbatim. The argument is the
+    /// value of `-i`, never part of a filter or option string. The caller
+    /// gives a path without NUL.
+    File(&'a str),
+}
+
+/// What a pass resolves against on the worker.
+pub struct PassContext<'a> {
+    /// Where ffmpeg reads the source.
+    pub input: Input<'a>,
+    /// Proven devices: check-in id to what ffmpeg opens.
+    pub devices: &'a HashMap<String, String>,
+    /// The filters this ffmpeg lists.
+    pub filters: Filters<'a>,
+    /// The decoders and encoders this ffmpeg lists, by name. A conversion
+    /// of a subtitle to SRT needs its decoder and [`SRT_ENCODER`] listed.
+    pub decoders: Codecs<'a>,
+    pub encoders: Codecs<'a>,
+    /// The fix level of this ffmpeg when it is Scryer's own build; None for
+    /// a stock build or one not known. Carried cover pictures and HDR
+    /// metadata on `hevc_videotoolbox` need a level.
+    pub fork: Option<ForkLevel>,
+}
+
+/// The decoder or encoder names an ffmpeg build lists (`-decoders`,
+/// `-encoders`), as far as the caller knows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codecs<'a> {
+    /// Not read: nothing that needs a listed codec is written.
+    #[default]
+    Unknown,
+    Listed(&'a [String]),
+}
+
+impl Codecs<'_> {
+    /// Whether the build is known to list `name`.
+    pub fn lists(&self, name: &str) -> bool {
+        matches!(self, Codecs::Listed(l) if l.iter().any(|c| c == name))
+    }
+}
+
+/// The filters an ffmpeg build lists (`-filters`), as far as the caller
+/// knows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filters<'a> {
+    /// Not read: the pass takes the path that needs no device-side
+    /// converter, and no filter is refused.
+    #[default]
+    Unknown,
+    /// The names the listing holds. A filter the pass needs that is not
+    /// among them refuses the pass with [`codes::FILTER`].
+    Listed(&'a [String]),
+}
+
+impl Filters<'_> {
+    /// Whether the build has `name`; `None` when not known.
+    pub fn has(&self, name: &str) -> Option<bool> {
+        match self {
+            Filters::Unknown => None,
+            Filters::Listed(l) => Some(l.iter().any(|f| f == name)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub argv: Vec<String>,
+    /// The argv as logs show it: the source is `<source>` and devices
+    /// are their ids.
+    pub shown: Vec<String>,
+    /// Standard output is the side stream.
+    pub stdout: bool,
+    /// The segment list ffmpeg appends to as it closes each segment, when
+    /// the pass writes segments.
+    pub segment_list: Option<&'static str>,
+    /// The side stream carries the source's attachments, when it has any.
+    pub attachments: bool,
+}
+
+struct Out {
+    argv: Vec<String>,
+    shown: Vec<String>,
+    /// The names of the filters the command uses, in order.
+    used: Vec<String>,
+}
+
+impl Out {
+    /// A filter chain option: `chain` is one filter per item.
+    fn chain(&mut self, o: &str, chain: &[String]) {
+        for f in chain {
+            let name = f.split('=').next().unwrap_or_default();
+            if !self.used.iter().any(|u| u == name) {
+                self.used.push(name.to_string());
+            }
+        }
+        self.opt(o, chain.join(","));
+    }
+
+    fn push(&mut self, a: impl Into<String>) {
+        let a = a.into();
+        self.shown.push(a.clone());
+        self.argv.push(a);
+    }
+
+    fn all<const N: usize>(&mut self, a: [&str; N]) {
+        a.into_iter().for_each(|x| self.push(x));
+    }
+
+    fn opt(&mut self, o: &str, v: impl Into<String>) {
+        self.push(o);
+        self.push(v);
+    }
+
+    /// An argument logs show as `shown`.
+    fn hidden(&mut self, real: &str, shown: &str) {
+        self.argv.push(real.into());
+        self.shown.push(shown.into());
+    }
+}
+
+/// `s.ss` from centiseconds.
+fn centis(cs: u32) -> String {
+    format!("{}.{:02}", cs / 100, cs % 100)
+}
+
+/// `s.ssssss` from microseconds.
+fn micros(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// A bit rate as ffmpeg reads it: `2M`, `160k` or plain bits.
+fn bits(b: u32) -> String {
+    if b.is_multiple_of(1_000_000) {
+        format!("{}M", b / 1_000_000)
+    } else if b.is_multiple_of(1000) {
+        format!("{}k", b / 1000)
+    } else {
+        b.to_string()
+    }
+}
+
+/// `name=key=value:key=value` with each `,` in a value escaped once for the
+/// filter list level. The values the translator writes hold no other
+/// character ffmpeg's filter syntax treats specially.
+/// The Vorbis channel layout libopus takes for a count (ffmpeg's names).
+fn opus_layout(channels: u8) -> &'static str {
+    match channels {
+        1 => "mono",
+        2 => "stereo",
+        3 => "3.0",
+        4 => "quad",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        _ => "7.1",
+    }
+}
+
+fn filter(name: &str, opts: &[(&str, String)]) -> String {
+    let mut s = name.to_string();
+    for (i, (k, v)) in opts.iter().enumerate() {
+        s.push(if i == 0 { '=' } else { ':' });
+        s.push_str(k);
+        s.push('=');
+        s.push_str(&v.replace(',', "\\,"));
+    }
+    s
+}
+
+/// Leaves out a copied track's packets below `t`. A packet the demuxer
+/// gives no pts (a Matroska lace after the first, for one) is judged by its
+/// dts: `pts` then reads as NOPTS, the most negative number, and
+/// `lt(pts,t)` would drop it wherever it lies.
+fn copy_drop(t: i64) -> String {
+    filter("noise", &[("drop", format!("if(eq(pts,nopts),lt(dts,{t}),lt(pts,{t}))"))])
+}
+
+/// The `asetpts` expression that places the first decoded frame after a
+/// seek at its true sample: its end lies on the packet grid, past the key
+/// packet the decoder started at. Computed on the first frame and held in
+/// variable 0.
+fn snap(g: &ResumeGrid) -> String {
+    let ResumeGrid { spacing: s, frame: f, key_offset: o, first_sample: p } = *g;
+    format!("st(0,if(eq(N,0),{s}*round((PTS+S-{f}-({o}))/{s})+({o})+{f}-S-({p}),ld(0)))")
+}
+
+fn x265_speed(s: X265Speed) -> &'static str {
+    use X265Speed::*;
+    match s {
+        Ultrafast => "ultrafast",
+        Superfast => "superfast",
+        Veryfast => "veryfast",
+        Faster => "faster",
+        Fast => "fast",
+        Medium => "medium",
+        Slow => "slow",
+        Slower => "slower",
+        Veryslow => "veryslow",
+        Placebo | Unknown => "placebo",
+    }
+}
+
+fn x265_tune(t: X265Tune) -> &'static str {
+    use X265Tune::*;
+    match t {
+        Psnr | Unknown => "psnr",
+        Ssim => "ssim",
+        Grain => "grain",
+        Fastdecode => "fastdecode",
+        Zerolatency => "zerolatency",
+        Animation => "animation",
+    }
+}
+
+/// SVT-AV1's `tune` numbers.
+fn svt_tune(t: SvtAv1Tune) -> u8 {
+    match t {
+        SvtAv1Tune::VisualQuality | SvtAv1Tune::Unknown => 0,
+        SvtAv1Tune::Psnr => 1,
+        SvtAv1Tune::Ssim => 2,
+        SvtAv1Tune::MsSsim => 4,
+        SvtAv1Tune::FilmGrain => 6,
+    }
+}
+
+fn svt_tuning(params: &mut Vec<String>, t: &SvtAv1Tuning) {
+    let mut set = |name: &str, value: String| params.push(format!("{name}={value}"));
+    if let Some(d) = t.film_grain_denoise {
+        set("film-grain-denoise", u8::from(d).to_string());
+    }
+    if let Some(s) = t.sharpness {
+        set("sharpness", s.to_string());
+    }
+    if let Some(b) = t.variance_boost {
+        set("enable-variance-boost", "1".into());
+        if let Some(s) = b.strength {
+            set("variance-boost-strength", s.to_string());
+        }
+        if let Some(o) = b.octile {
+            set("variance-octile", o.to_string());
+        }
+        if let Some(c) = b.curve {
+            let n = match c {
+                VarianceCurve::Default | VarianceCurve::Unknown => 0,
+                VarianceCurve::LowMediumContrast => 1,
+                VarianceCurve::Pq => 3,
+            };
+            set("variance-boost-curve", n.to_string());
+        }
+    }
+    if let Some(q) = t.quant_matrices {
+        set("enable-qm", "1".into());
+        set("qm-min", q.min.to_string());
+        set("qm-max", q.max.to_string());
+        if let Some(c) = q.chroma {
+            set("chroma-qm-min", c.min.to_string());
+            set("chroma-qm-max", c.max.to_string());
+        }
+    }
+    if let Some(a) = t.ac_bias_tenths {
+        set("ac-bias", decimal(a.into(), 10, 1));
+    }
+    if let Some(q) = t.qp_scale_compress_hundredths {
+        set("qp-scale-compress-strength", decimal(q.into(), 100, 2));
+    }
+    if let Some(n) = t.noise_norm {
+        set("noise-norm-strength", n.to_string());
+    }
+    if let Some(s) = t.sharp_tx {
+        set("sharp-tx", u8::from(s).to_string());
+    }
+    if let Some(b) = t.tx_bias {
+        let n = match b {
+            TxBias::Off | TxBias::Unknown => 0,
+            TxBias::Full => 1,
+            TxBias::SizeOnly => 2,
+            TxBias::InterpolationOnly => 3,
+        };
+        set("tx-bias", n.to_string());
+    }
+    if let Some(c) = t.complex_hvs {
+        set("complex-hvs", u8::from(c).to_string());
+    }
+    if t.ten_bit_decisions {
+        set("hbd-mds", "1".into());
+    }
+    if let Some(f) = t.temporal_filter {
+        let n = match f {
+            TemporalFilter::Off => 0,
+            TemporalFilter::On | TemporalFilter::Unknown => 1,
+            TemporalFilter::Adaptive => 2,
+        };
+        set("enable-tf", n.to_string());
+    }
+    if let Some(s) = t.tf_strength {
+        set("tf-strength", s.to_string());
+    }
+    if let Some(s) = t.kf_tf_strength {
+        set("kf-tf-strength", s.to_string());
+    }
+    if let Some(q) = t.qm_psnr {
+        set("enable-qmpsnr", u8::from(q).to_string());
+    }
+    if let Some(f) = t.noise_adaptive_filtering {
+        let n = match f {
+            NoiseAdaptiveFiltering::Off => 0,
+            NoiseAdaptiveFiltering::CdefAndRestoration => 1,
+            NoiseAdaptiveFiltering::Unknown => 2,
+            NoiseAdaptiveFiltering::CdefOnly => 3,
+            NoiseAdaptiveFiltering::RestorationOnly => 4,
+        };
+        set("noise-adaptive-filtering", n.to_string());
+    }
+    if t.cdef_off {
+        set("enable-cdef", "0".into());
+    }
+    if let Some(s) = t.cdef_scaling {
+        set("cdef-scaling", s.to_string());
+    }
+    if t.restoration_off {
+        set("enable-restoration", "0".into());
+    }
+    if let Some(l) = t.luminance_qp_bias {
+        set("luminance-qp-bias", l.to_string());
+    }
+    if t.max_tx_32 {
+        set("max-tx-size", "32".into());
+    }
+    if t.alt_ssim {
+        set("alt-ssim-tuning", "1".into());
+    }
+    if let Some(n) = t.noise {
+        set("noise", n.strength.to_string());
+        if let Some(c) = n.chroma {
+            set("noise-chroma", c.to_string());
+        }
+        if n.chroma_from_luma {
+            set("noise-chroma-from-luma", "1".into());
+        }
+        if let Some(s) = n.size {
+            set("noise-size", s.to_string());
+        }
+    }
+}
+
+fn x265_tuning(params: &mut Vec<String>, t: &X265Tuning) {
+    if let Some(p) = t.psy_rd_hundredths {
+        params.push(format!("psy-rd={}", decimal(p.into(), 100, 2)));
+    }
+    if let Some(p) = t.psy_rdoq_hundredths {
+        params.push(format!("psy-rdoq={}", decimal(p.into(), 100, 2)));
+    }
+    if let Some(m) = t.aq_mode {
+        let n = match m {
+            X265AqMode::Off => 0,
+            X265AqMode::Variance => 1,
+            X265AqMode::AutoVariance | X265AqMode::Unknown => 2,
+            X265AqMode::AutoVarianceDarkBias => 3,
+            X265AqMode::AutoVarianceEdge => 4,
+        };
+        params.push(format!("aq-mode={n}"));
+    }
+    if let Some(s) = t.aq_strength_hundredths {
+        params.push(format!("aq-strength={}", decimal(s.into(), 100, 2)));
+    }
+    // The comma form: a colon would end the parameter.
+    if let Some(d) = t.deblock {
+        params.push(format!("deblock={},{}", d.tc, d.beta));
+    }
+    if let Some(b) = t.bframes {
+        params.push(format!("bframes={b}"));
+    }
+}
+
+/// `n/d` as a decimal with as many places as `d` has zeros (`d` a power of
+/// ten).
+fn decimal(n: u64, d: u64, places: usize) -> String {
+    format!("{}.{:0places$}", n / d, n % d)
+}
+
+/// SVT-AV1 reads the mastering display in floats:
+/// `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`.
+fn svt_mastering(m: &MasteringDisplay) -> String {
+    let c = |p: [u16; 2]| format!("({},{})", decimal(p[0] as u64 * 2, 100_000, 5), decimal(p[1] as u64 * 2, 100_000, 5));
+    format!(
+        "G{}B{}R{}WP{}L({},{})",
+        c(m.green),
+        c(m.blue),
+        c(m.red),
+        c(m.white),
+        decimal(m.max_luminance as u64, 10_000, 4),
+        decimal(m.min_luminance as u64, 10_000, 4)
+    )
+}
+
+/// x265 reads it in the stream's own integer units, same order.
+fn x265_mastering(m: &MasteringDisplay) -> String {
+    let c = |p: [u16; 2]| format!("({},{})", p[0], p[1]);
+    format!("G{}B{}R{}WP{}L({},{})", c(m.green), c(m.blue), c(m.red), c(m.white), m.max_luminance, m.min_luminance)
+}
+
+fn colour(out: &mut Out, c: &Colour) {
+    if let Some(p) = c.primaries {
+        out.opt("-color_primaries", if p == Primaries::Bt2020 { "bt2020" } else { "bt709" });
+    }
+    if let Some(t) = c.transfer {
+        out.opt(
+            "-color_trc",
+            match t {
+                Transfer::Smpte2084 => "smpte2084",
+                Transfer::AribStdB67 => "arib-std-b67",
+                _ => "bt709",
+            },
+        );
+    }
+    if let Some(m) = c.matrix {
+        out.opt("-colorspace", if m == Matrix::Bt2020Nc { "bt2020nc" } else { "bt709" });
+    }
+    if let Some(r) = c.range {
+        out.opt("-color_range", if r == Range::Pc { "pc" } else { "tv" });
+    }
+}
+
+/// Windows reserves these device names in any folder, with any extension.
+const WINDOWS_DEVICES: &[&str] = &["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"];
+
+/// `NUL`, `con.mkv`, `COM1` and the like: Windows opens the device.
+pub fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_lowercase();
+    WINDOWS_DEVICES.contains(&stem.as_str()) || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// A plain file name in the run's scratch folder.
+pub fn check_scratch_name(name: &str) -> Result<(), Refusal> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !is_windows_device(name)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok { Ok(()) } else { no(codes::OUTPUT, format!("scratch name {name:?} is not a plain file name")) }
+}
+
+/// The pass as one ffmpeg command line in `dialect`'s spelling.
+pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
+    spec.validate()?;
+    if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
+        // A stock ffmpeg writes a copied cover as a one-frame video track.
+        return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
+    }
+    if spec.video.as_ref().is_some_and(|v| v.encoder == VideoEncoder::HevcVideotoolbox && v.hdr.is_some()) && !ForkLevel::VIDEOTOOLBOX_HDR.reached_by(ctx.fork)
+    {
+        return no(codes::FFMPEG_BUILD, format!("HDR metadata on hevc_videotoolbox needs Scryer's ffmpeg at fix level {}", ForkLevel::VIDEOTOOLBOX_HDR));
+    }
+    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    if let Some(n) = spec.threads {
+        out.opt("-filter_threads", n.to_string());
+    }
+    out.all(["-copyts", "-noaccurate_seek"]);
+    if spec.source.seek_cs > 0 {
+        out.opt("-ss", centis(spec.source.seek_cs));
+    }
+    let encoder = match &spec.video {
+        Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
+        None => None,
+    };
+    let frames = spec.video.as_ref().map(|v| frames(v, dialect, ctx.filters));
+    if let (Some(v), Some(f)) = (&spec.video, &frames) {
+        let accel = match &v.decode {
+            Decode::Hardware { device } => {
+                let family = v.encoder.family().ok_or_else(|| Refusal::new(codes::ENCODER_PARAMS, "hardware decode needs a hardware encoder"))?;
+                let accel = dialect
+                    .hwaccel(family)
+                    .ok_or_else(|| Refusal::new(codes::HWACCEL, format!("no {family:?} decode path in this worker's ffmpeg on this OS")))?;
+                let device = match device {
+                    Some(id) => Some((
+                        id.as_str(),
+                        ctx.devices.get(id).ok_or_else(|| Refusal::new(codes::DEVICE, format!("device {id:?} is not one this worker proved")))?.as_str(),
+                    )),
+                    None => None,
+                };
+                Some((accel, device))
+            }
+            _ => None,
+        };
+        let decode_device = accel.and_then(|(_, d)| d);
+        if let Some(kind) = f.open {
+            // One device for decode, filters and encoder: the decoder's
+            // when it has one.
+            out.push("-init_hw_device");
+            match decode_device {
+                Some((id, path)) => out.hidden(&format!("{kind}={DEVICE_NAME}:{path}"), &format!("{kind}={DEVICE_NAME}:{id}")),
+                None => out.push(format!("{kind}={DEVICE_NAME}")),
+            }
+            out.opt("-filter_hw_device", DEVICE_NAME);
+        }
+        if let Some((accel, _)) = accel {
+            out.opt("-hwaccel", accel.name);
+            if f.open.is_some() {
+                out.opt("-hwaccel_device", DEVICE_NAME);
+            } else if let Some((id, path)) = decode_device {
+                out.push("-hwaccel_device");
+                out.hidden(path, id);
+            }
+            if !f.download {
+                out.opt("-hwaccel_output_format", accel.output_format);
+            }
+        }
+    }
+    if spec.video.is_some() {
+        // Keep the stored orientation and carry the display matrix to the
+        // output. ffmpeg would otherwise turn the picture in software
+        // frames only: hardware frames on the device keep it and the
+        // matrix, so segments of one title would differ in shape by the
+        // decode path of the pass that made them.
+        out.push("-noautorotate");
+    }
+    if let Some(p) = spec.source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    if let Some(n) = spec.threads {
+        // An input option: the decoders' threads.
+        out.opt("-threads", n.to_string());
+    }
+    // Pin the demuxer: ffmpeg must not probe the source into another one.
+    let demuxer = spec.source.format.demuxer().expect("validated");
+    out.opt("-f", demuxer);
+    match ctx.input {
+        Input::Link(url) => {
+            out.opt("-protocol_whitelist", "http,tcp");
+            out.push("-i");
+            out.hidden(url, SHOWN_SOURCE);
+        }
+        Input::File(path) => {
+            out.opt("-protocol_whitelist", "file");
+            out.push("-i");
+            out.hidden(&format!("{FILE_PROTOCOL}{path}"), SHOWN_SOURCE);
+        }
+    }
+    let mut segment_list = None;
+    if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
+        video(&mut out, v, name, &f.steps, dialect, spec.threads);
+        segment_list = Some(SEGMENT_LIST);
+    }
+    for t in &spec.tracks {
+        if let SideTrack::Copy { subtitle: Some(Subtitle { codec, action: SubtitleAction::Srt }), .. } = t {
+            let stream = t.source_stream().unwrap_or_default();
+            let decoder = codec.text_decoder().expect("validated");
+            for (listing, name, what) in [(ctx.decoders, decoder, "decoder"), (ctx.encoders, SRT_ENCODER, "encoder")] {
+                if !listing.lists(name) {
+                    let known = if listing == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
+                    return Err(
+                        Refusal::new(codes::SUBTITLE, format!("converting {codec:?} subtitles to SRT needs the {name} {what}, {known}")).with_stream(stream)
+                    );
+                }
+            }
+        }
+    }
+    let stdout = !spec.tracks.is_empty();
+    if stdout {
+        side(&mut out, &spec.tracks, spec.attachments, spec.covers);
+    }
+    if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
+    }
+    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && (spec.attachments || spec.covers) })
+}
+
+/// The name of the device a pass opens itself (`-init_hw_device`).
+pub const DEVICE_NAME: &str = "tx";
+
+/// The 10-bit semi-planar 4:2:0 format every hardware family encodes from.
+const P010: &str = "p010le";
+/// Its 8-bit counterpart.
+const NV12: &str = "nv12";
+/// What a software encoder is handed at each depth: the planar 4:2:0, 4:2:2
+/// and 4:4:4 formats. ffmpeg's negotiation keeps only those the encoder
+/// takes and, of those, picks the one closest to the source, so the chroma
+/// subsampling is chosen exactly as it is without the step and only the
+/// depth changes.
+const SOFTWARE_TEN: &[&str] = &["yuv420p10le", "yuv422p10le", "yuv444p10le"];
+const SOFTWARE_EIGHT: &[&str] = &["yuv420p", "yuv422p", "yuv444p"];
+
+/// How the decoded frames reach the encoder.
+struct Frames {
+    /// Open a device of this type as [`DEVICE_NAME`] for the filters'
+    /// upload (and the decoder, when it decodes in hardware).
+    open: Option<&'static str>,
+    /// The hardware decoder hands its frames over in memory (no
+    /// `-hwaccel_output_format`).
+    download: bool,
+    /// Filter steps after the trim.
+    steps: Vec<String>,
+}
+
+/// `format=pix_fmts=a|b`: the frames are converted to the first of the
+/// formats the next step takes that is closest to what comes in.
+fn formats(list: &[&str]) -> String {
+    filter("format", &[("pix_fmts", list.join("|"))])
+}
+
+/// The frame path of a pass's video at its bit depth. Software encoders
+/// convert in memory. A hardware family converts on its device where it
+/// can; where it cannot, its decoder hands the frames over in memory, they
+/// are converted there and uploaded again (by `hwupload`, or by the encoder
+/// itself where it takes frames in memory). VAAPI and Vulkan encoders take
+/// only frames on their device, so a pass decoding in software uploads to
+/// them at any depth. [`PassSpec::validate`] has refused 8 bits for every
+/// hardware encoder and a depth this build does not know.
+///
+/// A family's device-side converter is used only when `filters` lists it;
+/// otherwise (or when the listing is not known) the frames take the path
+/// through memory, which needs only `format` and, for families whose
+/// encoder takes device frames only, `hwupload`.
+fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
+    let plain = Frames { open: None, download: false, steps: vec![] };
+    let Some(family) = v.encoder.family() else {
+        return match v.bit_depth {
+            BitDepth::Ten => Frames { steps: vec![formats(SOFTWARE_TEN)], ..plain },
+            BitDepth::Eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
+            BitDepth::Source | BitDepth::Unknown => plain,
+        };
+    };
+    let ten = v.bit_depth == BitDepth::Ten;
+    let upload = dialect.upload_device(family);
+    match (&v.decode, upload) {
+        (Decode::Hardware { .. }, _) if !ten => plain,
+        (Decode::Hardware { .. }, _) => match dialect.device_format(family).filter(|f| filters.has(f) == Some(true)) {
+            Some(on_device) => Frames { steps: vec![filter(on_device, &[("format", P010.into())])], ..plain },
+            None => {
+                let mut steps = vec![formats(&[P010])];
+                steps.extend(upload.map(|_| "hwupload".to_string()));
+                Frames { open: upload, download: true, steps }
+            }
+        },
+        (_, Some(kind)) => Frames { open: Some(kind), steps: vec![formats(if ten { &[P010] } else { &[NV12, P010] }), "hwupload".into()], ..plain },
+        (_, None) if ten => Frames { steps: vec![formats(&[P010])], ..plain },
+        (_, None) => plain,
+    }
+}
+
+fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>) {
+    // `V`, not `v`: an attached picture (cover art) is a video stream too.
+    let map = match (v.stream_id, v.stream) {
+        (Some(id), _) => format!("0:i:{id}"),
+        (None, Some(s)) => format!("0:{s}"),
+        (None, None) => "0:V:0".to_string(),
+    };
+    out.opt("-map", map);
+    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    if v.pad_even {
+        // Before the format conversion, on the decoded picture; a no-op
+        // where both sides are already even.
+        chain.push(filter("pad", &[("width", "ceil(iw/2)*2".into()), ("height", "ceil(ih/2)*2".into())]));
+    }
+    chain.extend_from_slice(steps);
+    if !chain.is_empty() {
+        out.chain("-vf", &chain);
+    }
+    out.opt("-c:v", name);
+    match v.preset {
+        Some(Preset::SvtAv1 { level }) => out.opt("-preset", level.to_string()),
+        Some(Preset::Aom { cpu_used }) => out.opt("-cpu-used", cpu_used.to_string()),
+        Some(Preset::X265 { speed }) => out.opt("-preset", x265_speed(speed)),
+        Some(Preset::Nvenc { level }) => out.opt("-preset", format!("p{level}")),
+        Some(Preset::Unknown) | None => {}
+    }
+    match v.rate {
+        Some(RateControl::Crf { value }) => out.opt("-crf", value.to_string()),
+        Some(RateControl::Cq { value }) => out.opt("-cq", value.to_string()),
+        Some(RateControl::Bitrate { bits_per_second }) => out.opt("-b:v", bits(bits_per_second)),
+        Some(RateControl::Unknown) | None => {}
+    }
+    if let Some(cap) = v.cap {
+        // libaom reads its target rate as the ceiling in constrained
+        // quality mode; the others take ffmpeg's maximum rate (x265 as its
+        // VBV, SVT-AV1 as a capped CRF).
+        let rate = if v.encoder == VideoEncoder::Aom { "-b:v" } else { "-maxrate" };
+        out.opt(rate, format!("{}k", cap.max_kbps));
+        if let Some(b) = cap.buffer_kbits {
+            out.opt("-bufsize", format!("{b}k"));
+        }
+    }
+    if let Some(Tune::X265 { tune }) = v.tune {
+        out.opt("-tune", x265_tune(tune));
+    }
+    if let Some(g) = v.key_interval {
+        out.opt("-g", g.to_string());
+    }
+    if let Some(c) = &v.colour {
+        colour(out, c);
+    }
+    let mut params = vec![];
+    let hdr = v.hdr.unwrap_or_default();
+    match v.encoder {
+        VideoEncoder::SvtAv1 => {
+            if let Some(n) = threads {
+                params.push(format!("lp={}", svt_level_of_parallelism(n)));
+            }
+            if let Some(Tune::SvtAv1 { metric }) = v.tune {
+                params.push(format!("tune={}", svt_tune(metric)));
+            }
+            if let Some(g) = v.film_grain {
+                params.push(format!("film-grain={g}"));
+            }
+            if let Some(Tuning::SvtAv1(t)) = &v.tuning {
+                svt_tuning(&mut params, t);
+            }
+            if let Some(m) = &hdr.mastering {
+                params.push(format!("mastering-display={}", svt_mastering(m)));
+            }
+            if let Some(c) = hdr.content_light {
+                params.push(format!("content-light={},{}", c.max_cll, c.max_fall));
+            }
+            if !params.is_empty() {
+                out.opt("-svtav1-params", params.join(":"));
+            }
+        }
+        VideoEncoder::X265 => {
+            // ffmpeg's wrapper would take `-threads` as the frame thread
+            // count; the pool is the bound, and the frame threads follow
+            // x265's own rule for that many cores.
+            if let Some(n) = threads {
+                params.push(format!("pools={n}"));
+                params.push(format!("frame-threads={}", x265_frame_threads(n)));
+            }
+            if let Some(Tuning::X265(t)) = &v.tuning {
+                x265_tuning(&mut params, t);
+            }
+            if let Some(m) = &hdr.mastering {
+                params.push(format!("master-display={}", x265_mastering(m)));
+            }
+            if let Some(c) = hdr.content_light {
+                params.push(format!("max-cll={},{}", c.max_cll, c.max_fall));
+            }
+            if !params.is_empty() {
+                out.opt("-x265-params", params.join(":"));
+            }
+        }
+        VideoEncoder::Aom => {
+            if let Some(n) = threads {
+                out.opt("-threads", n.to_string());
+            }
+        }
+        _ => {}
+    }
+    if !v.key_frames_us.is_empty() {
+        out.opt("-force_key_frames", v.key_frames_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(","));
+        // Hardware encoders and libx265 force a plain I frame unless told to
+        // make it an IDR, and the segment muxer cuts only on IDRs.
+        if let Some(o) = dialect.forced_idr(v.encoder) {
+            out.opt(o, "1");
+        }
+    }
+    // Without this the muxer shifts B-frame timestamps so the first dts is
+    // not negative, and each segment moves by the reorder delay.
+    out.opt("-avoid_negative_ts", "disabled");
+    out.opt("-f", "segment");
+    // No cut left: one segment to the end.
+    let cuts = if v.cuts_us.is_empty() { "999999".to_string() } else { v.cuts_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(",") };
+    out.opt("-segment_times", cuts);
+    out.opt("-segment_start_number", v.first_segment.to_string());
+    out.opt("-segment_format", "matroska");
+    out.opt("-segment_list", SEGMENT_LIST);
+    out.opt("-segment_list_type", "csv");
+    out.push(SEGMENT_PATTERN);
+}
+
+/// The frame threads x265 picks for itself on `cores` cores.
+fn x265_frame_threads(cores: u16) -> u16 {
+    match cores {
+        32.. => 5,
+        16..=31 => 4,
+        8..=15 => 3,
+        4..=7 => 2,
+        _ => 1,
+    }
+}
+
+/// The level of parallelism SVT-AV1 picks for itself on `cores` cores
+/// (`get_default_level_of_parallelism` in SVT-AV1 4.3.0's `enc_handle.c`):
+/// up to 1, 2, 5, 11 and 23 cores take levels 1 to 5, and more take 6.
+/// Monotonic and never below 1; a count between two boundaries rounds down
+/// to the lower level.
+fn svt_level_of_parallelism(cores: u16) -> u8 {
+    match cores {
+        24.. => 6,
+        12..=23 => 5,
+        6..=11 => 4,
+        3..=5 => 3,
+        2 => 2,
+        _ => 1,
+    }
+}
+
+fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
+    for t in tracks {
+        let (SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. }) = t else { continue };
+        out.opt("-map", stream_id.map_or_else(|| format!("0:{stream}"), |id| format!("0:i:{id}")));
+    }
+    // After the tracks, so the side tracks keep their output indexes; `?`
+    // lets a source with no attachments through.
+    if attachments {
+        out.opt("-map", "0:t?");
+        out.opt("-c:t", "copy");
+    }
+    if covers {
+        // ffmpeg's demuxers give covers as attached-picture video streams,
+        // never as attachments, so `0:t` takes none. Copied (the `copy`
+        // video codec: every other side video is copied too), Scryer's
+        // build writes each one as a Matroska attachment in the header.
+        out.opt("-map", "0:disp:attached_pic?");
+        out.opt("-c:v", "copy");
+    }
+    for (i, t) in tracks.iter().enumerate() {
+        match t {
+            SideTrack::Copy { drop_before, subtitle, .. } => {
+                let srt = matches!(subtitle, Some(Subtitle { action: SubtitleAction::Srt, .. }));
+                out.opt(&format!("-c:{i}"), if srt { SRT_ENCODER } else { "copy" });
+                if let Some(t) = drop_before {
+                    out.opt(&format!("-bsf:{i}"), copy_drop(*t));
+                }
+            }
+            SideTrack::Opus { channels, bits_per_second, resume, trim_samples, preroll_packets, .. } => {
+                let start = resume.as_ref().map_or("0".to_string(), snap);
+                let mut chain = vec![filter("asetpts", &[("expr", format!("{start}+N"))])];
+                if let Some(x) = trim_samples {
+                    chain.push(filter("atrim", &[("start_pts", x.to_string())]));
+                }
+                chain.push(filter("aresample", &[("sample_rate", "48000".into())]));
+                // libopus takes only the Vorbis layout for a count; `-ac`
+                // alone gives ffmpeg's default layout, which it refuses for
+                // three and four channels.
+                chain.push(filter("aformat", &[("channel_layouts", opus_layout(*channels).into())]));
+                out.chain(&format!("-filter:{i}"), &chain);
+                out.opt(&format!("-c:{i}"), "libopus");
+                if *channels > 2 {
+                    // The wrapper's default (-1) misplaces five and seven
+                    // channels; family 1 reorders into Vorbis order itself.
+                    out.opt(&format!("-mapping_family:{i}"), "1");
+                }
+                out.opt(&format!("-b:{i}"), bits(*bits_per_second));
+                if *preroll_packets > 0 {
+                    // Counted in packets the encoder puts out, which all
+                    // carry timestamps: no NOPTS hazard here.
+                    out.opt(&format!("-bsf:{i}"), filter("noise", &[("drop", format!("lt(n,{preroll_packets})"))]));
+                }
+            }
+            SideTrack::Unknown => {}
+        }
+        let (SideTrack::Copy { title, default, .. } | SideTrack::Opus { title, default, .. }) = t else { continue };
+        match title {
+            Title::Clear => out.opt(&format!("-metadata:s:{i}"), "title="),
+            Title::Set { text } => out.opt(&format!("-metadata:s:{i}"), format!("title={text}")),
+            Title::Keep | Title::Unknown => {}
+        }
+        // Relative: only the default flag changes, forced and the others stay.
+        match default {
+            DefaultFlag::Off => out.opt(&format!("-disposition:{i}"), "-default"),
+            DefaultFlag::On => out.opt(&format!("-disposition:{i}"), "+default"),
+            DefaultFlag::Keep | DefaultFlag::Unknown => {}
+        }
+    }
+    out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska"]);
+    out.push(STDOUT);
+}

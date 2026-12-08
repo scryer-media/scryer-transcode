@@ -6,15 +6,14 @@
 //! never encoded again, copied streams resume at a timestamp, Opus at a
 //! packet count.
 //!
-//! Everything here is pure. Scryer composes the same arguments; the worker
-//! only vets and runs them.
+//! Everything here is pure. Scryer composes the same [`PassSpec`]; the
+//! worker vets it and writes the command line.
 
-use scryer_transcode_link::api::SOURCE_FORMATS;
-use scryer_transcode_link::messages::{Arg, Filter, HwFamily};
+use scryer_transcode_command::{Decode, PassSpec, RateControl, ResumeGrid, Source, SourceFormat, VideoEncode, VideoEncoder};
+pub use scryer_transcode_command::{SEGMENT_LIST, SEGMENT_PATTERN};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::facts::{FrameList, ratio};
+use crate::facts::{FrameList, Kind, Packet, SourceFacts, StreamFacts};
 
 pub mod codes {
     /// The source has no stream the preset needs (no video, or no audio for Opus).
@@ -25,10 +24,6 @@ pub mod codes {
     pub const PASS_SOURCE_FORMAT: &str = "TRANSCODE_PASS_SOURCE_FORMAT";
     pub const ALL: &[&str] = &[PASS_SOURCE_STREAMS, PASS_OPUS_GRID, PASS_SOURCE_FORMAT];
 }
-
-/// Segment list and segment file names in the pass's scratch.
-pub const SEGMENT_LIST: &str = "v.csv";
-pub const SEGMENT_PATTERN: &str = "v%04d.mkv";
 
 /// Opus packets dropped after a restart (encoder warm-up) before the
 /// spliced packets start.
@@ -45,14 +40,21 @@ pub enum AudioMode {
     CopyAndOpus,
 }
 
+/// The video encoder's speed and rate settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quality {
+    pub preset: Option<scryer_transcode_command::Preset>,
+    pub rate: Option<RateControl>,
+}
+
 /// What a pass is asked to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preset {
     /// The video encoder, as the core picked it from the worker's check-in.
-    pub encoder: String,
-    /// Hardware decode on the encoder's device: family and proven device id.
-    pub decode: Option<(HwFamily, Option<String>)>,
-    pub quality: Vec<String>,
+    pub encoder: VideoEncoder,
+    /// Hardware decode on the encoder's device, by proven device id.
+    pub decode: Decode,
+    pub quality: Quality,
     pub audio: AudioMode,
     /// Copy the video into the side stream instead of encoding it.
     pub video_copy: bool,
@@ -79,43 +81,35 @@ pub struct SideTrack {
 pub struct Shape {
     pub video_copy: bool,
     pub side: Vec<SideTrack>,
-    /// The demuxer the pass pins its input to (`-f`), from the probe.
-    pub input_format: String,
+    /// The demuxer the pass pins its input to, from the probe.
+    pub input_format: SourceFormat,
 }
 
 impl Shape {
-    pub fn from_probe(probe_json: &str, preset: &Preset) -> Result<Shape, (&'static str, String)> {
-        let v: Value = serde_json::from_str(probe_json).map_err(|e| (codes::PASS_SOURCE_STREAMS, e.to_string()))?;
-        let streams = v["streams"].as_array().ok_or((codes::PASS_SOURCE_STREAMS, "no streams".to_string()))?;
-        // `format_name` lists the demuxer's names ("matroska,webm"); `-f`
-        // takes any one of them.
-        let format = v["format"]["format_name"].as_str().and_then(|f| f.split(',').next()).unwrap_or("");
-        if !SOURCE_FORMATS.contains(&format) {
+    pub fn from_facts(facts: &SourceFacts, preset: &Preset) -> Result<Shape, (&'static str, String)> {
+        let format = facts.format.as_str();
+        let Some(input_format) = SourceFormat::from_demuxer(format) else {
             return Err((codes::PASS_SOURCE_FORMAT, format!("source container {format:?} is not one a pass reads")));
-        }
-        let track = |kind, s: &Value| {
-            let (n, d) = s["time_base"].as_str().and_then(|t| ratio(t).ok()).unwrap_or((1, 1000));
-            SideTrack { kind, source_index: s["index"].as_u64().unwrap_or(0) as usize, tb_num: n, tb_den: d }
         };
-        let of = |t: &'static str| streams.iter().filter(move |s| s["codec_type"] == t);
-        let video =
-            of("video").find(|s| s["disposition"]["attached_pic"].as_i64() != Some(1)).ok_or((codes::PASS_SOURCE_STREAMS, "no video stream".to_string()))?;
+        let track = |kind, s: &StreamFacts| SideTrack { kind, source_index: s.index, tb_num: s.tb_num, tb_den: s.tb_den };
+        let of = |k: Kind| facts.streams.iter().filter(move |s| s.kind == k);
+        let video = facts.video().ok_or((codes::PASS_SOURCE_STREAMS, "no video stream".to_string()))?;
         let mut side = vec![];
         if preset.video_copy {
             side.push(track(SideKind::Copy, video));
         }
         match preset.audio {
-            AudioMode::Copy => side.extend(of("audio").map(|s| track(SideKind::Copy, s))),
+            AudioMode::Copy => side.extend(of(Kind::Audio).map(|s| track(SideKind::Copy, s))),
             AudioMode::Opus | AudioMode::CopyAndOpus => {
-                let a = of("audio").next().ok_or((codes::PASS_SOURCE_STREAMS, "Opus wanted but the source has no audio".to_string()))?;
+                let a = of(Kind::Audio).next().ok_or((codes::PASS_SOURCE_STREAMS, "Opus wanted but the source has no audio".to_string()))?;
                 if preset.audio == AudioMode::CopyAndOpus {
-                    side.extend(of("audio").map(|s| track(SideKind::Copy, s)));
+                    side.extend(of(Kind::Audio).map(|s| track(SideKind::Copy, s)));
                 }
                 side.push(track(SideKind::Opus, a));
             }
         }
-        side.extend(of("subtitle").map(|s| track(SideKind::Copy, s)));
-        Ok(Shape { video_copy: preset.video_copy, side, input_format: format.to_string() })
+        side.extend(of(Kind::Subtitle).map(|s| track(SideKind::Copy, s)));
+        Ok(Shape { video_copy: preset.video_copy, side, input_format })
     }
 
     pub fn copied(&self) -> Vec<bool> {
@@ -133,37 +127,32 @@ pub struct OpusFacts {
     pub sample_rate: i64,
     /// Source samples per Opus packet (20 ms).
     pub per_packet: i64,
-    /// `asetpts` expression that maps the first decoded frame after a seek to
-    /// its true sample position.
-    pub snap: String,
+    /// Where a decoder can resume after a seek; with it the first decoded
+    /// frame is placed at its true sample. None: a restart's track starts
+    /// at 0 (only for a stream with no measurable grid).
+    pub grid: Option<ResumeGrid>,
 }
 
 impl OpusFacts {
-    /// From the probe (stream facts) and the stream's packet list
-    /// ([`crate::facts::audio_args`]).
-    pub fn new(probe_json: &str, audio_json: &str, source_index: usize) -> Result<OpusFacts, (&'static str, String)> {
+    /// From the audio stream's facts and packets.
+    pub fn new(facts: &SourceFacts, source_index: usize) -> Result<OpusFacts, (&'static str, String)> {
         let bad = |m: String| (codes::PASS_OPUS_GRID, m);
-        let v: Value = serde_json::from_str(probe_json).map_err(|e| bad(e.to_string()))?;
-        let s = v["streams"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["index"].as_u64() == Some(source_index as u64)))
-            .ok_or_else(|| bad("no such stream".into()))?;
-        let sr: i64 = s["sample_rate"].as_str().and_then(|x| x.parse().ok()).ok_or_else(|| bad("no sample rate".into()))?;
+        let s = facts.stream(source_index).ok_or_else(|| bad("no such stream".into()))?;
+        let sr = s.sample_rate.ok_or_else(|| bad("no sample rate".into()))?;
         if sr <= 0 || sr % 50 != 0 {
             return Err(bad(format!("sample rate {sr} is not a whole number of samples per 20 ms")));
         }
-        let pad = s["initial_padding"].as_i64().unwrap_or(0);
-        let (num, den) = s["time_base"].as_str().and_then(|t| ratio(t).ok()).ok_or_else(|| bad("time base".into()))?;
-        let a: Value = serde_json::from_str(audio_json).map_err(|e| bad(e.to_string()))?;
-        let pk = a["packets"].as_array().ok_or_else(|| bad("no packets".into()))?;
-        let start = crate::facts::num(&s["start_time"]).map(|t| (t * sr as f64).round() as i64);
-        let snap = grid(pk, sr, num, den, pad, start).map_err(bad)?;
-        Ok(OpusFacts { sample_rate: sr, per_packet: sr / 50, snap })
+        if s.tb_num <= 0 || s.tb_den <= 0 {
+            return Err(bad("time base".into()));
+        }
+        let start = s.start_s.map(|t| (t * sr as f64).round() as i64);
+        let g = grid(&s.packets, sr, s.tb_num, s.tb_den, s.initial_padding, start).map_err(bad)?;
+        Ok(OpusFacts { sample_rate: sr, per_packet: sr / 50, grid: Some(g) })
     }
 }
 
 /// The resume grid of an audio stream: every place a decoder can start
-/// after a seek, as `g*k + o` samples. Returns the `asetpts` snap.
+/// after a seek, as `g*k + o` samples.
 ///
 /// Measured from the packet list, never from a table of codecs:
 ///
@@ -182,14 +171,13 @@ impl OpusFacts {
 ///
 /// After a seek the first decoded frame may be shorter than `f` (the AC-3
 /// decoder drops its 256-sample delay again), so its end, not its start,
-/// lies on the packet grid: the snap places the frame at
+/// lies on the packet grid: the translator's snap places the frame at
 /// `entry + f - S`, where `entry` is the key packet the decoder started at,
-/// found from the frame's own (rounded) timestamp. The value is computed
-/// once, on the first frame (`N` = 0), and held in expression variable 0.
-fn grid(pk: &[Value], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>) -> Result<String, String> {
+/// found from the frame's own (rounded) timestamp.
+fn grid(pk: &[Packet], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>) -> Result<ResumeGrid, String> {
     // ticks -> samples, rounded half up (as the decoder's pts)
     let to_s = |t: i64| (2 * t * num * sr + den).div_euclid(2 * den);
-    let timed: Vec<(i64, i64)> = pk.iter().enumerate().filter_map(|(i, p)| Some((i as i64, to_s(p["pts"].as_i64()?)))).collect();
+    let timed: Vec<(i64, i64)> = pk.iter().enumerate().filter_map(|(i, p)| Some((i as i64, to_s(p.pts?)))).collect();
     let (Some(&(i0, s0)), Some(&(i1, s1))) = (timed.first(), timed.last()) else { return Err("no timestamped packets".into()) };
     if i1 <= i0 {
         return Err("too few timestamped packets".into());
@@ -204,7 +192,7 @@ fn grid(pk: &[Value], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>)
     if f <= 0 || timed.iter().any(|(i, s)| (s - (o + i * f)).abs() > tol) {
         return Err("the packets are not one frame size apart".into());
     }
-    let keys: Vec<i64> = pk.iter().enumerate().filter(|(_, p)| p["flags"].as_str().is_some_and(|f| f.starts_with('K'))).map(|(i, _)| i as i64).collect();
+    let keys: Vec<i64> = pk.iter().enumerate().filter(|(_, p)| p.key).map(|(i, _)| i as i64).collect();
     let Some(&k0) = keys.first() else { return Err("no key packets".into()) };
     let m = keys.iter().fold(0, |g, k| gcd(g, k - k0));
     let m = if m == 0 { pk.len() as i64 } else { m };
@@ -214,7 +202,7 @@ fn grid(pk: &[Value], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>)
         return Err(format!("resume points {g} samples apart are finer than the timestamps place them"));
     }
     let p0 = start.map_or(o + pad, |st| (o + pad).max(st));
-    Ok(format!("st(0,if(eq(N,0),{g}*round((PTS+S-{f}-({og}))/{g})+({og})+{f}-S-({p0}),ld(0)))"))
+    Ok(ResumeGrid { spacing: g, frame: f, key_offset: og, first_sample: p0 })
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -257,7 +245,7 @@ pub fn segment_origin(frames: &FrameList, b: &[f64], vj: usize) -> f64 {
 }
 
 /// What the restart seek is computed from.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SeekFacts<'a> {
     /// `format.start_time`: what `-ss` counts from.
     pub start_s: f64,
@@ -266,7 +254,7 @@ pub struct SeekFacts<'a> {
     /// The first frame the run's first segment needs (`segment_origin`).
     pub video_from_s: f64,
     /// The pinned demuxer (`Shape::input_format`).
-    pub format: &'a str,
+    pub format: SourceFormat,
 }
 
 /// Past a key frame by this much, the input seek lands on it. ffmpeg backs
@@ -275,7 +263,7 @@ pub struct SeekFacts<'a> {
 /// start at 10.0, mov `-ss >= 10.00`. The `-ss` text is floored to 0.01.
 const SEEK_PAST_KEY: f64 = 0.145;
 /// Demuxers whose landing was measured as above.
-const KEY_SEEK_FORMATS: &[&str] = &["matroska", "mov"];
+const KEY_SEEK_FORMATS: &[SourceFormat] = &[SourceFormat::Matroska, SourceFormat::Mov];
 
 /// What one side track of an earlier run delivered, as the core read it
 /// from that run's side stream.
@@ -365,148 +353,90 @@ pub fn ms_to_ticks(ms: i64, num: i64, den: i64) -> i64 {
     -((-a).div_euclid(b))
 }
 
-/// The `noise` drop expression that leaves out a copied track's packets
-/// below `ticks`. A packet the demuxer gives no pts (a Matroska lace after
-/// the first, for one) is judged by its dts: `pts` then reads as NOPTS,
-/// the most negative number, and `lt(pts,X)` would drop it wherever it lies.
-pub fn copy_drop(ticks: i64) -> Filter {
-    Filter::new("noise").opt("drop", format!("if(eq(pts,nopts),lt(dts,{ticks}),lt(pts,{ticks}))"))
+/// Seconds to whole microseconds, as a pass carries times.
+fn micros(s: f64) -> u64 {
+    (s * 1e6).round().max(0.0) as u64
 }
 
-fn lit(s: impl Into<String>) -> Arg {
-    Arg::Lit(s.into())
-}
-
-fn secs6(v: f64) -> String {
-    format!("{v:.6}")
-}
-
-/// The encoder option that makes a forced key frame an IDR, for the
-/// hardware encoders that have one.
-fn forced_idr_option(encoder: &str) -> Option<&'static str> {
-    if encoder.ends_with("_nvenc") {
-        Some("-forced-idr")
-    } else if encoder.ends_with("_qsv") || encoder.ends_with("_amf") {
-        Some("-forced_idr")
-    } else {
-        None
-    }
-}
-
-/// The pass's arguments and its segment list name (None when the video is
-/// copied into the side stream).
-pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &Restart, opus: Option<&OpusFacts>) -> (Vec<Arg>, Option<String>) {
-    let mut a = vec![lit("-copyts"), lit("-noaccurate_seek")];
-    if r.ss > 0.0 {
-        a.extend([lit("-ss"), lit(format!("{:.2}", r.ss))]);
-    }
-    if !shape.video_copy
-        && let Some((family, device)) = &preset.decode
-        && let Some((accel, out)) = family.hwaccel()
-    {
-        a.extend([lit("-hwaccel"), lit(accel)]);
-        if let Some(d) = device {
-            a.extend([lit("-hwaccel_device"), Arg::Device(d.clone())]);
-        }
-        a.extend([lit("-hwaccel_output_format"), lit(out)]);
-    }
-    // Pin the demuxer: ffmpeg must not probe the source into another one.
-    a.extend([lit("-f"), lit(&shape.input_format), lit("-i"), Arg::LinkInput]);
-    let mut list = None;
-    if !shape.video_copy {
-        a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"].map(lit));
-        if r.vj > 0 {
-            a.extend([lit("-vf"), Arg::Filters(vec![Filter::new("trim").opt("start", secs6(b[r.vj - 1]))])]);
-        }
-        a.extend([lit("-c:v"), lit(&preset.encoder)]);
-        a.extend(preset.quality.iter().cloned().map(Arg::Lit));
-        let all: Vec<String> = b.iter().map(|x| secs6(*x)).collect();
+/// The pass, as the core sends it to the worker.
+pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &Restart, opus: Option<&OpusFacts>) -> PassSpec {
+    let video = (!shape.video_copy).then(|| VideoEncode {
+        encoder: preset.encoder,
+        stream: None,
+        stream_id: None,
+        decode: preset.decode.clone(),
+        rate: preset.quality.rate,
+        cap: None,
+        preset: preset.quality.preset,
+        tune: None,
+        film_grain: None,
+        tuning: None,
+        key_interval: None,
+        colour: None,
+        hdr: None,
+        bit_depth: scryer_transcode_command::BitDepth::Source,
+        trim_us: (r.vj > 0).then(|| micros(b[r.vj - 1])),
         // Key frames are forced at source times; cut times count from the
         // first frame this pass writes (`segment_origin`).
-        let rest: Vec<String> = b[r.vj.min(b.len())..].iter().map(|x| secs6(*x - origin_s)).collect();
-        if !all.is_empty() {
-            a.extend([lit("-force_key_frames"), lit(all.join(","))]);
-            // Hardware encoders force a plain I frame unless told to make it
-            // an IDR, and the segment muxer cuts only on IDRs.
-            if let Some(o) = forced_idr_option(&preset.encoder) {
-                a.extend([lit(o), lit("1")]);
-            }
-        }
-        a.extend([
-            // Without this the muxer shifts B-frame timestamps so the first
-            // dts is not negative, and each segment moves by the reorder delay.
-            lit("-avoid_negative_ts"),
-            lit("disabled"),
-            lit("-f"),
-            lit("segment"),
-            lit("-segment_times"),
-            // No boundary left: one segment to the end.
-            lit(if rest.is_empty() { "999999".to_string() } else { rest.join(",") }),
-            lit("-segment_start_number"),
-            lit(r.vj.to_string()),
-            lit("-segment_format"),
-            lit("matroska"),
-            lit("-segment_list"),
-            Arg::Scratch(SEGMENT_LIST.into()),
-            lit("-segment_list_type"),
-            lit("csv"),
-            Arg::Scratch(SEGMENT_PATTERN.into()),
-        ]);
-        list = Some(SEGMENT_LIST.to_string());
-    }
-    for t in &shape.side {
-        a.extend([lit("-map"), lit(format!("0:{}", t.source_index))]);
-    }
-    for (oi, t) in shape.side.iter().enumerate() {
-        match t.kind {
-            SideKind::Copy => {
-                a.extend([lit(format!("-c:{oi}")), lit("copy")]);
-                if let Some(ms) = r.copy_from_ms.get(oi).copied().flatten() {
-                    a.extend([lit(format!("-bsf:{oi}")), Arg::Filters(vec![copy_drop(ms_to_ticks(ms, t.tb_num, t.tb_den))])]);
-                }
-            }
-            SideKind::Opus => {
-                let (snap, xin, pdrop) = match opus {
-                    Some(o) if r.opus_kept > 0 => {
-                        let pe = OPUS_PREROLL.min(r.opus_kept);
-                        (o.snap.clone(), Some((r.opus_kept - pe) as i64 * o.per_packet), pe)
+        key_frames_us: b.iter().map(|x| micros(*x)).collect(),
+        cuts_us: b[r.vj.min(b.len())..].iter().map(|x| micros(*x - origin_s)).collect(),
+        first_segment: r.vj as u32,
+        pad_even: false,
+    });
+    let tracks = shape
+        .side
+        .iter()
+        .enumerate()
+        .map(|(oi, t)| {
+            let stream = t.source_index as u32;
+            match t.kind {
+                SideKind::Copy => scryer_transcode_command::SideTrack::Copy {
+                    stream,
+                    stream_id: None,
+                    drop_before: r.copy_from_ms.get(oi).copied().flatten().map(|ms| ms_to_ticks(ms, t.tb_num, t.tb_den)),
+                    subtitle: None,
+                    title: Default::default(),
+                    default: Default::default(),
+                },
+                SideKind::Opus => {
+                    let (resume, trim_samples, preroll) = match opus {
+                        Some(o) if r.opus_kept > 0 => {
+                            let pe = OPUS_PREROLL.min(r.opus_kept);
+                            (o.grid, Some((r.opus_kept - pe) as i64 * o.per_packet), pe as u32)
+                        }
+                        _ => (None, None, 0),
+                    };
+                    scryer_transcode_command::SideTrack::Opus {
+                        stream,
+                        channels: 2,
+                        bits_per_second: 160_000,
+                        resume,
+                        trim_samples,
+                        preroll_packets: preroll,
+                        stream_id: None,
+                        title: Default::default(),
+                        default: Default::default(),
                     }
-                    _ => ("0".to_string(), None, 0),
-                };
-                let mut f = vec![Filter::new("asetpts").opt("expr", format!("{snap}+N"))];
-                if let Some(x) = xin {
-                    f.push(Filter::new("atrim").opt("start_pts", x.to_string()));
-                }
-                f.push(Filter::new("aresample").opt("sample_rate", "48000"));
-                a.extend([
-                    lit(format!("-filter:{oi}")),
-                    Arg::Filters(f),
-                    lit(format!("-ac:{oi}")),
-                    lit("2"),
-                    lit(format!("-c:{oi}")),
-                    lit("libopus"),
-                    lit(format!("-b:{oi}")),
-                    lit("160k"),
-                ]);
-                if pdrop > 0 {
-                    // Counted in packets the encoder puts out, which all
-                    // carry timestamps: no NOPTS hazard here.
-                    a.extend([lit(format!("-bsf:{oi}")), Arg::Filters(vec![Filter::new("noise").opt("drop", format!("lt(n,{pdrop})"))])]);
                 }
             }
-        }
+        })
+        .collect();
+    PassSpec {
+        threads: None,
+        source: Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32, probe: None },
+        video,
+        tracks,
+        attachments: false,
+        covers: false,
     }
-    a.extend(["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska"].map(lit));
-    a.push(Arg::Stdout);
-    (a, list)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn packets(list: &[(Option<i64>, bool)]) -> Vec<Value> {
-        list.iter().map(|(pts, key)| serde_json::json!({"pts": pts, "flags": if *key { "K__" } else { "___" }})).collect()
+    fn packets(list: &[(Option<i64>, bool)]) -> Vec<Packet> {
+        list.iter().map(|(pts, key)| Packet { pts: *pts, key: *key, discard: false }).collect()
     }
 
     #[test]
@@ -514,8 +444,8 @@ mod tests {
         // Laced 40-sample units in a 1/1000 time base: one timestamp per
         // block of eight, floored to the millisecond, a key every sixteen.
         let laced: Vec<_> = (0..4800i64).map(|i| (if i % 8 == 0 { Some(i * 40 / 48) } else { None }, i % 16 == 0)).collect();
-        let snap = grid(&packets(&laced), 48000, 1, 1000, 0, Some(0)).unwrap();
-        assert!(snap.contains("640*round((PTS+S-40-(0))/640)"), "{snap}");
+        let g = grid(&packets(&laced), 48000, 1, 1000, 0, Some(0)).unwrap();
+        assert_eq!(g, ResumeGrid { spacing: 640, frame: 40, key_offset: 0, first_sample: 0 });
         // A key on every 40-sample unit: finer than a millisecond can place.
         let every: Vec<_> = (0..4800i64).map(|i| (Some(i * 40 / 48), true)).collect();
         assert!(grid(&packets(&every), 48000, 1, 1000, 0, Some(0)).unwrap_err().contains("finer"));
