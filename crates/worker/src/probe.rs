@@ -645,6 +645,7 @@ esac
             pixel_formats: vec![],
             bit_depths: depths.to_vec(),
             profiles: vec![],
+            dolby_vision: false,
         };
         assert!(claims_ten(None));
         assert!(claims_ten(Some(&detail(&[]))), "a surface-only encoder");

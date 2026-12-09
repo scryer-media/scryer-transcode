@@ -795,6 +795,11 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         }
         _ => {}
     }
+    if v.dolby_vision {
+        // On, not ffmpeg's automatic choice: a picture the encoder cannot
+        // signal stops the pass instead of being written without it.
+        out.opt("-dolbyvision", "1");
+    }
     if !v.key_frames_us.is_empty() {
         out.opt("-force_key_frames", v.key_frames_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(","));
         // Hardware encoders and libx265 force a plain I frame unless told to

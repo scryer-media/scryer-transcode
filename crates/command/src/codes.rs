@@ -71,6 +71,11 @@ pub const REMUX: &str = "GUARD_REMUX";
 /// `flac` ([`Refusal::stream`] names the stream).
 pub const AUDIO_CODEC: &str = "GUARD_AUDIO_CODEC";
 
+/// A video encode that must carry the source's Dolby Vision, on an encoder
+/// that cannot write it: only SVT-AV1 and libaom are given it, at 10 bits,
+/// and the worker's ffmpeg must list the encoder's `dolbyvision` option.
+pub const DOLBY_VISION: &str = "GUARD_DOLBY_VISION";
+
 pub const ALL: &[&str] = &[
     FORMAT,
     OUTPUT,
@@ -90,6 +95,7 @@ pub const ALL: &[&str] = &[
     FFMPEG_BUILD,
     REMUX,
     AUDIO_CODEC,
+    DOLBY_VISION,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.

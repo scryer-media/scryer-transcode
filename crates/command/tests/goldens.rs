@@ -62,6 +62,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         cuts_us: vec![],
         first_segment: 0,
         pad_even: false,
+        dolby_vision: false,
     }
 }
 
@@ -938,6 +939,69 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-cpu-used", "4", "-crf", "32", "-force_key_frames", "2.000000"]);
     let odd = VideoEncode { rate: Some(RateControl::Bitrate { bits_per_second: 1_500_500 }), ..video(VideoEncoder::Av1Vaapi) };
     assert_eq!(settings(odd), ["-c:v", "av1_vaapi", "-b:v", "1500500"]);
+}
+
+/// A pass that carries Dolby Vision turns it on explicitly, after the
+/// encoder's own parameters; a pass without it writes no option at all.
+#[test]
+fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
+    let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
+    let hdr = Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
+    let settings = |v: VideoEncode| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap();
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    let svt = VideoEncode {
+        rate: Some(RateControl::Crf { value: 30 }),
+        preset: Some(Preset::SvtAv1 { level: 6 }),
+        colour: Some(colour),
+        hdr: Some(hdr),
+        dolby_vision: true,
+        key_frames_us: vec![1_000_000],
+        ..video(VideoEncoder::SvtAv1)
+    };
+    assert_eq!(
+        settings(svt.clone()),
+        [
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "6",
+            "-crf",
+            "30",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-svtav1-params",
+            "content-light=1000,400",
+            "-dolbyvision",
+            "1",
+            "-force_key_frames",
+            "1.000000",
+        ]
+    );
+    let without = settings(VideoEncode { dolby_vision: false, ..svt.clone() });
+    assert!(!without.iter().any(|a| a == "-dolbyvision"));
+    let aom = VideoEncode { rate: Some(RateControl::Crf { value: 32 }), dolby_vision: true, ..video(VideoEncoder::Aom) };
+    assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-crf", "32", "-dolbyvision", "1"]);
+    for encoder in [VideoEncoder::X265, VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox] {
+        let refused = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: true, ..video(encoder) }), vec![])).unwrap_err();
+        assert_eq!(refused.code, codes::DOLBY_VISION, "{encoder:?}");
+    }
+    let eight = VideoEncode {
+        bit_depth: BitDepth::Eight,
+        colour: Some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() }),
+        dolby_vision: true,
+        ..video(VideoEncoder::SvtAv1)
+    };
+    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(eight), vec![])).unwrap_err().code, codes::DOLBY_VISION);
 }
 
 fn tuned(encoder: VideoEncoder, f: impl FnOnce(&mut VideoEncode)) -> PassSpec {

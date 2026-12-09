@@ -1035,6 +1035,7 @@ pub(crate) mod tests {
             pixel_formats: names(40, "yuv420p10le"),
             bit_depths: vec![8, 10, 12],
             profiles: names(8, "main10"),
+            dolby_vision: true,
         };
         FfmpegCapabilities {
             decoders: (0..800).map(|i| codec(i, MediaKind::Video)).collect(),

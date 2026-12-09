@@ -462,6 +462,12 @@ fn profiles(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether the help lists `option` (`-dolbyvision`) among the encoder's
+/// options: a line that starts with it, then its type.
+fn lists_option(text: &str, option: &str) -> bool {
+    text.lines().any(|l| l.trim_start().split_whitespace().next() == Some(option))
+}
+
 /// Surface formats of hardware frames: no bit depth of their own.
 const HW_FORMATS: &[&str] = &[
     "vaapi",
@@ -564,6 +570,7 @@ fn encoder_help(text: &str, name: &str, encoder: VideoEncoder) -> Option<VideoEn
         pixel_formats,
         bit_depths,
         profiles: profiles(text),
+        dolby_vision: lists_option(text, "-dolbyvision"),
     })
 }
 
@@ -856,8 +863,9 @@ hevc_vaapi AVOptions:
         assert_eq!(s.pixel_formats, ["yuv420p", "yuv420p10le"]);
         assert_eq!(s.bit_depths, [8, 10]);
         assert!(!s.hardware && s.hardware_devices.is_empty() && s.profiles.is_empty());
+        assert!(s.dolby_vision, "SVT-AV1 lists -dolbyvision");
         let v = encoder_help(VT_HELP, "hevc_videotoolbox", VideoEncoder::HevcVideotoolbox).unwrap();
-        assert!(v.hardware);
+        assert!(v.hardware && !v.dolby_vision);
         assert_eq!(v.hardware_devices, ["videotoolbox"]);
         assert_eq!(v.bit_depths, [8, 10]);
         assert_eq!(v.profiles, ["main", "main10", "main42210", "rext"]);

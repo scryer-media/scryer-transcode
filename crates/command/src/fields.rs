@@ -40,6 +40,8 @@ pub const PAD_EVEN: &str = "pad_even";
 pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
 pub const VIDEOTOOLBOX_HDR: &str = "videotoolbox_hdr";
+/// `VideoEncode.dolby_vision`.
+pub const DOLBY_VISION: &str = "dolby_vision";
 
 /// `PassSpec.kind` `remux`, with its `lpcm` and `truehd` side tracks.
 pub const REMUX: &str = "remux";
@@ -127,6 +129,7 @@ pub const ALL: &[&str] = &[
     PAD_EVEN,
     COVERS,
     VIDEOTOOLBOX_HDR,
+    DOLBY_VISION,
     REMUX,
     MS_SSIM_TUNE,
     FILM_GRAIN_DENOISE,
@@ -207,6 +210,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.encoder == VideoEncoder::HevcVideotoolbox && v.hdr.is_some()) {
             add(VIDEOTOOLBOX_HDR);
+        }
+        if self.video.as_ref().is_some_and(|v| v.dolby_vision) {
+            add(DOLBY_VISION);
         }
         if self.kind == PassKind::Remux {
             add(REMUX);
@@ -355,6 +361,7 @@ mod tests {
             cuts_us: vec![],
             first_segment: 0,
             pad_even: false,
+            dolby_vision: false,
         };
         let pass = |video: &VideoEncode| PassSpec {
             threads: None,
@@ -406,8 +413,14 @@ mod tests {
                 cuts_us: vec![],
                 first_segment: 0,
                 pad_even: false,
+                dolby_vision: false,
             });
             assert_eq!(p.fields_used(), named, "{encoder:?}");
         }
+        if let Some(v) = p.video.as_mut() {
+            v.dolby_vision = true;
+        }
+        assert_eq!(p.fields_used(), vec![DOLBY_VISION]);
+        assert_eq!(p.fields_unread(&[VIDEOTOOLBOX_HDR]), vec![DOLBY_VISION]);
     }
 }

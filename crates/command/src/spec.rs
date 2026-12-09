@@ -341,6 +341,13 @@ pub struct VideoEncode {
     /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pad_even: bool,
+    /// Carry the source's Dolby Vision into the encode: the encoder is told
+    /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
+    /// cannot signal fails the pass instead of losing it. SVT-AV1 and
+    /// libaom only, never at 8 bits. A worker that does not know this field
+    /// is not given a pass that sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dolby_vision: bool,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -1573,6 +1580,16 @@ impl VideoEncode {
                 }
             }
             BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
+        }
+        if self.dolby_vision {
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {
+                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1 and libaom only");
+            }
+            // ffmpeg signals Dolby Vision on AV1 only for a 10-bit 4:2:0
+            // picture.
+            if self.bit_depth == BitDepth::Eight {
+                return no(codes::DOLBY_VISION, "Dolby Vision needs a 10-bit picture");
+            }
         }
         if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
             return no(codes::BOUNDS, "the trim is past the bound");
