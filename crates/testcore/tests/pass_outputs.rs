@@ -62,6 +62,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
         tracks: vec![],
         attachments: false,
         covers: false,
+        kind: Default::default(),
     }
 }
 

@@ -74,6 +74,7 @@ mod tests {
             }],
             attachments: false,
             covers: false,
+            kind: Default::default(),
         }
     }
 

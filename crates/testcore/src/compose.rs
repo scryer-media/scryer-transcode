@@ -428,6 +428,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         tracks,
         attachments: false,
         covers: false,
+        kind: Default::default(),
     }
 }
 

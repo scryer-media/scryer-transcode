@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
+use crate::spec::{BitDepth, DefaultFlag, PassKind, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -40,6 +40,9 @@ pub const PAD_EVEN: &str = "pad_even";
 pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
 pub const VIDEOTOOLBOX_HDR: &str = "videotoolbox_hdr";
+
+/// `PassSpec.kind` `remux`, with its `lpcm` and `truehd` side tracks.
+pub const REMUX: &str = "remux";
 
 /// SVT-AV1's `ms_ssim` tune.
 pub const MS_SSIM_TUNE: &str = "ms_ssim_tune";
@@ -124,6 +127,7 @@ pub const ALL: &[&str] = &[
     PAD_EVEN,
     COVERS,
     VIDEOTOOLBOX_HDR,
+    REMUX,
     MS_SSIM_TUNE,
     FILM_GRAIN_DENOISE,
     SHARPNESS,
@@ -204,6 +208,9 @@ impl PassSpec {
         if self.video.as_ref().is_some_and(|v| v.encoder == VideoEncoder::HevcVideotoolbox && v.hdr.is_some()) {
             add(VIDEOTOOLBOX_HDR);
         }
+        if self.kind == PassKind::Remux {
+            add(REMUX);
+        }
         if let Some(v) = &self.video {
             if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
                 add(MS_SSIM_TUNE);
@@ -257,14 +264,14 @@ impl PassSpec {
             }
         }
         for t in &self.tracks {
-            let (SideTrack::Copy { stream_id, title, default, .. } | SideTrack::Opus { stream_id, title, default, .. }) = t else { continue };
-            if stream_id.is_some() {
+            let Some((title, default)) = t.labels() else { continue };
+            if t.stream_id().is_some() {
                 add(STREAM_ID);
             }
             if *title != Title::Keep {
                 add(TITLE);
             }
-            if *default != DefaultFlag::Keep {
+            if default != DefaultFlag::Keep {
                 add(DEFAULT);
             }
             if matches!(t, SideTrack::Copy { subtitle: Some(_), .. }) {
@@ -304,6 +311,7 @@ mod tests {
             tracks: vec![SideTrack::copy(1)],
             attachments: false,
             covers: false,
+            kind: Default::default(),
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -355,6 +363,7 @@ mod tests {
             tracks: vec![],
             attachments: false,
             covers: false,
+            kind: Default::default(),
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
@@ -370,6 +379,7 @@ mod tests {
             tracks: vec![SideTrack::copy(1)],
             attachments: false,
             covers: true,
+            kind: Default::default(),
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
         assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);

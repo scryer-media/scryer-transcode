@@ -597,10 +597,18 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
                 }
             }
         }
+        if let SideTrack::Lpcm { stream_id, .. } = t {
+            for (listing, name, what) in [(ctx.decoders, LPCM_DECODER, "decoder"), (ctx.encoders, FLAC_ENCODER, "encoder")] {
+                if !listing.lists(name) {
+                    let known = if listing == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
+                    return Err(Refusal::new(codes::AUDIO_CODEC, format!("converting LPCM to FLAC needs the {name} {what}, {known}")).with_stream(*stream_id));
+                }
+            }
+        }
     }
     let stdout = !spec.tracks.is_empty();
     if stdout {
-        side(&mut out, &spec.tracks, spec.attachments, spec.covers);
+        side(&mut out, &spec.tracks, spec.attachments, spec.covers, spec.kind == PassKind::Remux);
     }
     if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
         return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
@@ -836,10 +844,24 @@ fn svt_level_of_parallelism(cores: u16) -> u8 {
     }
 }
 
-fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
+fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, remux: bool) {
     for t in tracks {
-        let (SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. }) = t else { continue };
-        out.opt("-map", stream_id.map_or_else(|| format!("0:{stream}"), |id| format!("0:i:{id}")));
+        let Some(named) = t.source_stream() else { continue };
+        out.opt("-map", if t.stream_id().is_some() { format!("0:i:{named}") } else { format!("0:{named}") });
+    }
+    // A negative map takes out a stream an earlier map took in: the AC-3
+    // core that shares its TrueHD stream's id. It makes no output stream,
+    // so the side tracks keep their output indexes.
+    for t in tracks {
+        if let SideTrack::Truehd { core, .. } = t {
+            out.opt("-map", format!("-0:{core}"));
+        }
+    }
+    if remux {
+        // The joined file gets its chapters and title from Scryer; each
+        // stream's own metadata (its language) stays.
+        out.opt("-map_metadata:g", "-1");
+        out.opt("-map_chapters", "-1");
     }
     // After the tracks, so the side tracks keep their output indexes; `?`
     // lets a source with no attachments through.
@@ -889,9 +911,11 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
                     out.opt(&format!("-bsf:{i}"), filter("noise", &[("drop", format!("lt(n,{preroll_packets})"))]));
                 }
             }
+            SideTrack::Lpcm { .. } => out.opt(&format!("-c:{i}"), FLAC_ENCODER),
+            SideTrack::Truehd { .. } => out.opt(&format!("-c:{i}"), "copy"),
             SideTrack::Unknown => {}
         }
-        let (SideTrack::Copy { title, default, .. } | SideTrack::Opus { title, default, .. }) = t else { continue };
+        let Some((title, default)) = t.labels() else { continue };
         match title {
             Title::Clear => out.opt(&format!("-metadata:s:{i}"), "title="),
             Title::Set { text } => out.opt(&format!("-metadata:s:{i}"), format!("title={text}")),

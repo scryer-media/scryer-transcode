@@ -214,6 +214,37 @@ pub struct PassSpec {
     /// that does not know this field ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<u16>,
+    /// What the pass is: a transcode (the default, left out of the JSON)
+    /// or a remux.
+    #[serde(default, skip_serializing_if = "PassKind::is_transcode")]
+    pub kind: PassKind,
+}
+
+/// What a pass makes of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassKind {
+    /// The pass as [`PassSpec`] describes it.
+    #[default]
+    Transcode,
+    /// The chosen streams of an MPEG-TS source copied into one Matroska
+    /// stream on standard output, with their own timestamps: no video
+    /// encode, no filter, no seek, no attachments or covers. Every stream
+    /// is named by its id (the PID): [`SideTrack::Copy`] with a
+    /// `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
+    /// (the one conversion, lossless, to FLAC) and [`SideTrack::Truehd`].
+    /// The source's chapters and global metadata are left out; each
+    /// stream's own metadata is kept.
+    Remux,
+    /// A kind a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PassKind {
+    pub fn is_transcode(&self) -> bool {
+        *self == PassKind::Transcode
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,6 +956,35 @@ pub enum SideTrack {
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
         default: DefaultFlag,
     },
+    /// A remux pass's LPCM audio stream (Blu-ray `pcm_bluray`, which
+    /// Matroska cannot hold as it is), decoded and encoded losslessly to
+    /// FLAC.
+    Lpcm {
+        /// The source stream by its container id.
+        stream_id: u32,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
+    /// A remux pass's HDMV TrueHD audio stream, copied without its AC-3
+    /// core. ffmpeg's MPEG-TS demuxer splits that core out of the same PID
+    /// into a second stream with the same id, so `0:i:<id>` names both:
+    /// the pass maps the id and then leaves out the stream at index
+    /// `core`. A `core` that is not that stream leaves the output with a
+    /// track too many or too few, never with another stream in the
+    /// TrueHD's place.
+    Truehd {
+        /// The TrueHD stream by its container id (the PID).
+        stream_id: u32,
+        /// The index among all the source's streams of the AC-3 core
+        /// ffmpeg splits out of that PID.
+        core: u32,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1029,6 +1089,10 @@ impl SubtitleCodec {
 /// The ffmpeg encoder a conversion to SRT uses.
 pub const SRT_ENCODER: &str = "subrip";
 
+/// The ffmpeg decoder and encoder an LPCM track's conversion to FLAC uses.
+pub const LPCM_DECODER: &str = "pcm_bluray";
+pub const FLAC_ENCODER: &str = "flac";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubtitleAction {
@@ -1074,6 +1138,16 @@ impl PassSpec {
         if self.source.format.demuxer().is_none() {
             return no(codes::FORMAT, "a source format this worker does not know");
         }
+        match self.kind {
+            PassKind::Transcode => {
+                if let Some(t) = self.tracks.iter().find(|t| matches!(t, SideTrack::Lpcm { .. } | SideTrack::Truehd { .. })) {
+                    let stream = t.source_stream().unwrap_or_default();
+                    return Err(Refusal::new(codes::REMUX, "LPCM and TrueHD tracks belong to a remux pass").with_stream(stream));
+                }
+            }
+            PassKind::Remux => self.validate_remux()?,
+            PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
+        }
         if self.video.is_none() && self.tracks.is_empty() {
             return no(codes::BOUNDS, "the pass makes no output");
         }
@@ -1105,6 +1179,45 @@ impl PassSpec {
         }
         for t in &self.tracks {
             t.validate()?;
+        }
+        Ok(())
+    }
+
+    /// What a remux pass cannot do: anything but copying streams of an
+    /// MPEG-TS source named by id, and LPCM to FLAC.
+    fn validate_remux(&self) -> Result<(), Refusal> {
+        let refuse = |why: &str| no(codes::REMUX, format!("a remux pass {why}"));
+        if self.source.format != SourceFormat::Mpegts {
+            return refuse("reads an MPEG-TS source only");
+        }
+        if self.video.is_some() {
+            return refuse("encodes no video");
+        }
+        if self.source.seek_cs != 0 {
+            return refuse("reads its source from the start");
+        }
+        if self.attachments || self.covers {
+            return refuse("carries no attachments or covers");
+        }
+        let mut ids = Vec::with_capacity(self.tracks.len());
+        for t in &self.tracks {
+            let stream = t.source_stream().unwrap_or_default();
+            let why = match t {
+                SideTrack::Copy { stream_id: None, .. } => Some("names every stream by its id"),
+                SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
+                SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
+                SideTrack::Opus { .. } => Some("encodes no audio but LPCM to FLAC"),
+                SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
+            };
+            if let Some(why) = why {
+                return Err(Refusal::new(codes::REMUX, format!("a remux pass {why}")).with_stream(stream));
+            }
+            if t.stream_id().is_some() {
+                if ids.contains(&stream) {
+                    return Err(Refusal::new(codes::REMUX, "a remux pass copies each stream once").with_stream(stream));
+                }
+                ids.push(stream);
+            }
         }
         Ok(())
     }
@@ -1476,6 +1589,7 @@ impl SideTrack {
     pub fn source_stream(&self) -> Option<u32> {
         match self {
             SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. } => Some(stream_id.unwrap_or(*stream)),
+            SideTrack::Lpcm { stream_id, .. } | SideTrack::Truehd { stream_id, .. } => Some(*stream_id),
             SideTrack::Unknown => None,
         }
     }
@@ -1483,6 +1597,18 @@ impl SideTrack {
     pub fn stream_id(&self) -> Option<u32> {
         match self {
             SideTrack::Copy { stream_id, .. } | SideTrack::Opus { stream_id, .. } => *stream_id,
+            SideTrack::Lpcm { stream_id, .. } | SideTrack::Truehd { stream_id, .. } => Some(*stream_id),
+            SideTrack::Unknown => None,
+        }
+    }
+
+    /// The track's title and default flag; None for `Unknown`.
+    pub fn labels(&self) -> Option<(&Title, DefaultFlag)> {
+        match self {
+            SideTrack::Copy { title, default, .. }
+            | SideTrack::Opus { title, default, .. }
+            | SideTrack::Lpcm { title, default, .. }
+            | SideTrack::Truehd { title, default, .. } => Some((title, *default)),
             SideTrack::Unknown => None,
         }
     }
@@ -1510,6 +1636,12 @@ impl SideTrack {
                 // The snap divides by the spacing and steps by the frame.
                 if resume.is_some_and(|g| g.spacing <= 0 || g.frame <= 0) {
                     return no(codes::BOUNDS, "an Opus resume grid with no spacing or frame");
+                }
+            }
+            SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } => {
+                check_title(title, named)?;
+                if *default == DefaultFlag::Unknown {
+                    return no(codes::SPEC, "a default flag this worker does not know");
                 }
             }
             SideTrack::Unknown => return no(codes::SPEC, "a side track kind this worker does not know"),
