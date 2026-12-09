@@ -232,9 +232,11 @@ pub enum PassKind {
     /// encode, no filter, no seek, no attachments or covers. Every stream
     /// is named by its id (the PID): [`SideTrack::Copy`] with a
     /// `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
-    /// (the one conversion, lossless, to FLAC) and [`SideTrack::Truehd`].
-    /// The source's chapters and global metadata are left out; each
-    /// stream's own metadata is kept.
+    /// (the one conversion, lossless, to FLAC) and [`SideTrack::Truehd`],
+    /// which gives two output streams, the TrueHD and then its AC-3 core,
+    /// so every later track's output index moves up by one; read the
+    /// layout from [`PassSpec::track_outputs`]. The source's chapters and
+    /// global metadata are left out; each stream's own metadata is kept.
     Remux,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
@@ -967,19 +969,17 @@ pub enum SideTrack {
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
         default: DefaultFlag,
     },
-    /// A remux pass's HDMV TrueHD audio stream, copied without its AC-3
-    /// core. ffmpeg's MPEG-TS demuxer splits that core out of the same PID
-    /// into a second stream with the same id, so `0:i:<id>` names both:
-    /// the pass maps the id and then leaves out the stream at index
-    /// `core`. A `core` that is not that stream leaves the output with a
-    /// track too many or too few, never with another stream in the
-    /// TrueHD's place.
+    /// A remux pass's HDMV TrueHD audio stream. ffmpeg's MPEG-TS demuxer
+    /// splits the AC-3 core out of the same PID into a second stream with
+    /// the same id, so `0:i:<id>` names both and the track gives two
+    /// output streams, in input order: the TrueHD, then its core. Both are
+    /// copied; the title and default flag go on the TrueHD, and the core
+    /// gets no title and no disposition at all (never the default). The
+    /// consumer leaves the core out when it joins the pieces;
+    /// [`PassSpec::track_outputs`] says where each stream lands.
     Truehd {
         /// The TrueHD stream by its container id (the PID).
         stream_id: u32,
-        /// The index among all the source's streams of the AC-3 core
-        /// ffmpeg splits out of that PID.
-        core: u32,
         #[serde(default, skip_serializing_if = "Title::is_keep")]
         title: Title,
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
@@ -1128,7 +1128,28 @@ fn params(what: &str) -> Result<(), Refusal> {
     no(codes::ENCODER_PARAMS, what.to_string())
 }
 
+/// For each of `tracks`, in order, the indexes of the output streams it
+/// gives in the side stream; see [`PassSpec::track_outputs`].
+pub(crate) fn track_outputs(tracks: &[SideTrack]) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+    tracks.iter().scan(0u32, |next, t| {
+        let start = *next;
+        *next += if matches!(t, SideTrack::Truehd { .. }) { 2 } else { 1 };
+        Some(start..*next)
+    })
+}
+
 impl PassSpec {
+    /// The side stream's layout: for each of [`Self::tracks`], in order,
+    /// the indexes of the output streams it gives. Every track gives one,
+    /// except [`SideTrack::Truehd`], which gives two: the TrueHD, then the
+    /// AC-3 core its PID also carries (copied; the consumer leaves it out
+    /// when it joins the pieces). Each later track's indexes move up by one
+    /// per TrueHD track before it. Attachments and covers, when the pass
+    /// copies them, come after the last range.
+    pub fn track_outputs(&self) -> Vec<std::ops::Range<u32>> {
+        track_outputs(&self.tracks).collect()
+    }
+
     /// What the translator cannot write correctly: kinds this worker does
     /// not know, settings the encoder does not take, contradictory fields,
     /// and values ffmpeg would read differently than the spec means. A pass

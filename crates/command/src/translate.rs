@@ -849,14 +849,6 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
         let Some(named) = t.source_stream() else { continue };
         out.opt("-map", if t.stream_id().is_some() { format!("0:i:{named}") } else { format!("0:{named}") });
     }
-    // A negative map takes out a stream an earlier map took in: the AC-3
-    // core that shares its TrueHD stream's id. It makes no output stream,
-    // so the side tracks keep their output indexes.
-    for t in tracks {
-        if let SideTrack::Truehd { core, .. } = t {
-            out.opt("-map", format!("-0:{core}"));
-        }
-    }
     if remux {
         // The joined file gets its chapters and title from Scryer; each
         // stream's own metadata (its language) stays.
@@ -877,7 +869,11 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
         out.opt("-map", "0:disp:attached_pic?");
         out.opt("-c:v", "copy");
     }
-    for (i, t) in tracks.iter().enumerate() {
+    // A TrueHD track's map gives two output streams (see
+    // `PassSpec::track_outputs`), so each track's options name its own
+    // first output stream.
+    for (t, outputs) in tracks.iter().zip(track_outputs(tracks)) {
+        let i = outputs.start;
         match t {
             SideTrack::Copy { drop_before, subtitle, .. } => {
                 let srt = matches!(subtitle, Some(Subtitle { action: SubtitleAction::Srt, .. }));
@@ -912,7 +908,14 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
                 }
             }
             SideTrack::Lpcm { .. } => out.opt(&format!("-c:{i}"), FLAC_ENCODER),
-            SideTrack::Truehd { .. } => out.opt(&format!("-c:{i}"), "copy"),
+            SideTrack::Truehd { .. } => {
+                out.opt(&format!("-c:{i}"), "copy");
+                // The AC-3 core, copied for the join to leave out: never
+                // the default, and no title.
+                let core = i + 1;
+                out.opt(&format!("-c:{core}"), "copy");
+                out.opt(&format!("-disposition:{core}"), "0");
+            }
             SideTrack::Unknown => {}
         }
         let Some((title, default)) = t.labels() else { continue };

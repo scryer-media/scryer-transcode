@@ -2497,8 +2497,8 @@ fn lpcm(id: u32) -> SideTrack {
     SideTrack::Lpcm { stream_id: id, title: Title::Keep, default: DefaultFlag::Keep }
 }
 
-fn truehd(id: u32, core: u32) -> SideTrack {
-    SideTrack::Truehd { stream_id: id, core, title: Title::Keep, default: DefaultFlag::Keep }
+fn truehd(id: u32) -> SideTrack {
+    SideTrack::Truehd { stream_id: id, title: Title::Keep, default: DefaultFlag::Keep }
 }
 
 /// The argv every remux pass of these tests starts with, up to its maps.
@@ -2624,22 +2624,112 @@ fn a_remux_pass_turns_lpcm_into_flac_and_copies_the_rest() {
     }
 }
 
-/// A TrueHD stream is mapped by its PID, which also names the AC-3 core
-/// ffmpeg's demuxer splits out of it; a negative map by the core's index
-/// takes the core back out, so the output holds the TrueHD alone and the
-/// tracks after it keep their output indexes.
-#[test]
-fn a_remux_pass_copies_truehd_without_its_core() {
-    let mut named = truehd(0x1100, 2);
-    if let SideTrack::Truehd { title, default, .. } = &mut named {
-        *title = Title::Set { text: "Synthetic Main".into() };
-        *default = DefaultFlag::On;
+/// A track with a title and a default flag.
+fn labelled(mut t: SideTrack, text: &str, flag: DefaultFlag) -> SideTrack {
+    if let SideTrack::Copy { title, default, .. } | SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } = &mut t {
+        *title = Title::Set { text: text.into() };
+        *default = flag;
     }
-    let spec = remux(vec![by_id(0x1011), named, by_id(0x1101), truehd(0x1102, 5)]);
-    let c = linux(&spec).unwrap();
+    t
+}
+
+/// The remux argv for `body`, between the head and the tail.
+fn remux_argv(body: &[&str]) -> Vec<String> {
     let mut want = remux_head();
-    want.extend(
-        [
+    want.extend(body.iter().map(|a| a.to_string()));
+    want.extend(REMUX_TAIL.map(String::from));
+    want
+}
+
+/// A TrueHD stream is mapped by its PID, which also names the AC-3 core
+/// ffmpeg's demuxer splits out of it, so the track gives two output
+/// streams: the TrueHD, which takes the track's title and default flag,
+/// then the core, copied with no title and no disposition. Every later
+/// track's options name its output index, one higher per TrueHD before it,
+/// and `track_outputs` gives the same layout.
+#[test]
+fn a_remux_pass_copies_truehd_and_its_core_and_shifts_later_tracks() {
+    // TrueHD first.
+    let spec = remux(vec![labelled(truehd(0x1100), "Synthetic Main", DefaultFlag::On), by_id(0x1011)]);
+    assert_eq!(spec.track_outputs(), [0..2, 2..3]);
+    let c = linux(&spec).unwrap();
+    assert_eq!(
+        c.argv,
+        remux_argv(&[
+            "-map",
+            "0:i:4352",
+            "-map",
+            "0:i:4113",
+            "-map_metadata:g",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:0",
+            "copy",
+            "-c:1",
+            "copy",
+            "-disposition:1",
+            "0",
+            "-metadata:s:0",
+            "title=Synthetic Main",
+            "-disposition:0",
+            "+default",
+            "-c:2",
+            "copy",
+        ])
+    );
+    assert!(!c.argv.iter().any(|a| a.starts_with("-0:")), "no negative map");
+
+    // TrueHD in the middle, with an LPCM track after it: the FLAC encoder,
+    // title and flag name the shifted index.
+    let spec = remux(vec![by_id(0x1011), truehd(0x1100), labelled(lpcm(0x1101), "Synthetic Stereo", DefaultFlag::Off)]);
+    assert_eq!(spec.track_outputs(), [0..1, 1..3, 3..4]);
+    let decoders = ["pcm_bluray".to_string()];
+    let encoders = ["flac".to_string()];
+    let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+    assert_eq!(
+        c.argv,
+        remux_argv(&[
+            "-map",
+            "0:i:4113",
+            "-map",
+            "0:i:4352",
+            "-map",
+            "0:i:4353",
+            "-map_metadata:g",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:0",
+            "copy",
+            "-c:1",
+            "copy",
+            "-c:2",
+            "copy",
+            "-disposition:2",
+            "0",
+            "-c:3",
+            "flac",
+            "-metadata:s:3",
+            "title=Synthetic Stereo",
+            "-disposition:3",
+            "-default",
+        ])
+    );
+
+    // Two TrueHD tracks: two shifts.
+    let spec = remux(vec![
+        by_id(0x1011),
+        labelled(truehd(0x1100), "Synthetic Main", DefaultFlag::On),
+        labelled(by_id(0x1101), "Synthetic Commentary", DefaultFlag::Off),
+        labelled(truehd(0x1102), "Synthetic Dub", DefaultFlag::Off),
+        labelled(by_id(0x1200), "Synthetic Subtitles", DefaultFlag::On),
+    ]);
+    assert_eq!(spec.track_outputs(), [0..1, 1..3, 3..4, 4..6, 6..7]);
+    let c = linux(&spec).unwrap();
+    assert_eq!(
+        c.argv,
+        remux_argv(&[
             "-map",
             "0:i:4113",
             "-map",
@@ -2649,9 +2739,7 @@ fn a_remux_pass_copies_truehd_without_its_core() {
             "-map",
             "0:i:4354",
             "-map",
-            "-0:2",
-            "-map",
-            "-0:5",
+            "0:i:4608",
             "-map_metadata:g",
             "-1",
             "-map_chapters",
@@ -2660,20 +2748,49 @@ fn a_remux_pass_copies_truehd_without_its_core() {
             "copy",
             "-c:1",
             "copy",
+            "-c:2",
+            "copy",
+            "-disposition:2",
+            "0",
             "-metadata:s:1",
             "title=Synthetic Main",
             "-disposition:1",
             "+default",
-            "-c:2",
-            "copy",
             "-c:3",
             "copy",
-        ]
-        .map(String::from),
+            "-metadata:s:3",
+            "title=Synthetic Commentary",
+            "-disposition:3",
+            "-default",
+            "-c:4",
+            "copy",
+            "-c:5",
+            "copy",
+            "-disposition:5",
+            "0",
+            "-metadata:s:4",
+            "title=Synthetic Dub",
+            "-disposition:4",
+            "-default",
+            "-c:6",
+            "copy",
+            "-metadata:s:6",
+            "title=Synthetic Subtitles",
+            "-disposition:6",
+            "+default",
+        ])
     );
-    want.extend(REMUX_TAIL.map(String::from));
-    assert_eq!(c.argv, want);
-    assert!(!c.argv.iter().any(|a| a.contains("ac3")), "the core is never selected");
+    // Only a TrueHD core goes without a title; no core is ever the default.
+    for core in ["2", "5"] {
+        assert!(!c.argv.contains(&format!("-metadata:s:{core}")));
+        assert_eq!(c.argv.iter().filter(|a| **a == format!("-disposition:{core}")).count(), 1);
+    }
+
+    // Without a TrueHD track, every track gives one stream at its own index.
+    for name in CASES {
+        let spec = case(name);
+        assert_eq!(spec.track_outputs(), (0..spec.tracks.len() as u32).map(|i| i..i + 1).collect::<Vec<_>>(), "{name}");
+    }
 }
 
 /// What a copy cannot do is refused with the remux code, naming the stream
@@ -2734,8 +2851,8 @@ fn a_remux_pass_refuses_what_a_copy_cannot_do() {
         (track(SideTrack::Unknown), codes::SPEC, None),
         (track(SideTrack::Lpcm { stream_id: 0x1100, title: Title::Set { text: String::new() }, default: DefaultFlag::Keep }), codes::TITLE, Some(0x1100)),
         (transcode(lpcm(0x1100)), codes::REMUX, Some(0x1100)),
-        (transcode(truehd(0x1100, 2)), codes::REMUX, Some(0x1100)),
-        (pass(SourceFormat::Mpegts, 0, None, vec![truehd(0x1100, 2)]), codes::REMUX, Some(0x1100)),
+        (transcode(truehd(0x1100)), codes::REMUX, Some(0x1100)),
+        (pass(SourceFormat::Mpegts, 0, None, vec![truehd(0x1100)]), codes::REMUX, Some(0x1100)),
     ];
     for (i, (spec, code, stream)) in cases.iter().enumerate() {
         let r = linux(spec).unwrap_err();
@@ -2752,10 +2869,10 @@ fn a_remux_pass_refuses_what_a_copy_cannot_do() {
 /// worker must read, so an older worker is never handed one.
 #[test]
 fn a_remux_pass_round_trips_and_names_its_field() {
-    let spec = remux(vec![by_id(0x1011), lpcm(0x1100), truehd(0x1101, 3)]);
+    let spec = remux(vec![by_id(0x1011), lpcm(0x1100), truehd(0x1101)]);
     let json = serde_json::to_string(&spec).unwrap();
     assert!(json.contains(r#""kind":"remux""#), "{json}");
-    assert!(json.contains(r#"{"kind":"lpcm","stream_id":4352}"#) && json.contains(r#"{"kind":"truehd","stream_id":4353,"core":3}"#), "{json}");
+    assert!(json.contains(r#"{"kind":"lpcm","stream_id":4352}"#) && json.contains(r#"{"kind":"truehd","stream_id":4353}"#), "{json}");
     assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
     assert_eq!(spec.fields_used(), [fields::PROBE, fields::REMUX, fields::STREAM_ID]);
     assert_eq!(spec.fields_unread(&[fields::PROBE, fields::STREAM_ID]), [fields::REMUX]);
