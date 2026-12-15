@@ -750,6 +750,10 @@ fn expected(name: char) -> Vec<String> {
         let input = v.iter().position(|a| a == "-f").unwrap();
         v.insert(input, "-noautorotate".into());
     }
+    // The video encoder takes the demuxer's time base.
+    if let Some(at) = v.iter().position(|a| a == "passthrough") {
+        v.splice(at + 1..at + 1, ["-enc_time_base:v", "demux"].map(String::from));
+    }
     // An Opus track keeps its source times: no restart at 0, a resumed run
     // moves every frame by its first frame's offset, and a resampler at the
     // source's rate fills gaps ahead of the cut.
@@ -1898,6 +1902,8 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "-dn",
         "-fps_mode",
         "passthrough",
+        "-enc_time_base:v",
+        "demux",
         "-vf",
         "trim=start=4.000003,format=pix_fmts=p010le,hwupload",
         "-c:v",
@@ -2492,6 +2498,19 @@ fn opus_tracks_name_the_vorbis_layout() {
         assert!(!c.argv.iter().any(|a| a.starts_with("-ac")), "{n}");
         let family = c.argv.windows(2).find(|w| w[0] == "-mapping_family:0").map(|w| w[1].as_str());
         assert_eq!(family, (n > 2).then_some("1"), "{n}");
+    }
+}
+
+/// Every encoder takes its frames in the demuxer's time base, so frame times
+/// pass through unrounded: in the default `1/frame rate`, two frames of a
+/// mixed-rate or late-starting source can round to one tick.
+#[test]
+fn every_encoder_keeps_the_demuxers_time_base() {
+    for encoder in VideoEncoder::ALL {
+        let spec = pass(SourceFormat::Matroska, 0, Some(video(encoder)), vec![]);
+        let c = OSES.iter().find_map(|os| run(&spec, RELEASES[0], *os).ok()).unwrap();
+        let at = c.argv.iter().position(|a| a == "-fps_mode").unwrap();
+        assert_eq!(&c.argv[at..at + 4], ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"], "{encoder:?}");
     }
 }
 

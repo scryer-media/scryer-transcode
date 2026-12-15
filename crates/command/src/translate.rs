@@ -721,7 +721,10 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         (None, None) => "0:V:0".to_string(),
     };
     out.opt("-map", map);
-    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    // Frames keep their timestamps, in the demuxer's time base: the default,
+    // `1/frame rate`, rounds a mixed-rate or late-starting source's frames
+    // onto one tick. Encoders still read the frame rate for rate control.
+    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     if v.pad_even {
         // Before the format conversion, on the decoded picture; a no-op
