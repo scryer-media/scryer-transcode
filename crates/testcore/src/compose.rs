@@ -381,6 +381,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         key_frames_us: b.iter().map(|x| micros(*x)).collect(),
         cuts_us: b[r.vj.min(b.len())..].iter().map(|x| micros(*x - origin_s)).collect(),
         first_segment: r.vj as u32,
+        cut_every_us: None,
         pad_even: false,
         dolby_vision: false,
     });
@@ -395,6 +396,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
                     stream,
                     stream_id: None,
                     drop_before: r.copy_from_ms.get(oi).copied().flatten().map(|ms| ms_to_ticks(ms, t.tb_num, t.tb_den)),
+                    drop_before_ms: None,
                     subtitle: None,
                     title: Default::default(),
                     default: Default::default(),

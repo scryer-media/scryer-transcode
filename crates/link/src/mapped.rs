@@ -239,6 +239,7 @@ mod tests {
                 stream: 0,
                 stream_id: None,
                 drop_before: None,
+                drop_before_ms: None,
                 subtitle: None,
                 title: Default::default(),
                 default: Default::default(),

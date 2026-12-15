@@ -140,6 +140,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
             key_frames_us: vec![],
             cuts_us: vec![],
             first_segment: 0,
+            cut_every_us: None,
             pad_even: false,
             dolby_vision: false,
         }),

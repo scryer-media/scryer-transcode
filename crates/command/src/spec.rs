@@ -19,6 +19,8 @@ pub const MAX_SEGMENTS: u32 = 1 << 20;
 /// Every time (trim, key frame, cut) stays below this many microseconds:
 /// 999998 s, under the one-segment-to-the-end cut of 999999 s.
 pub const MAX_TIME_US: u64 = 999_998_000_000;
+/// The shortest cut interval a pass takes: one second.
+pub const MIN_CUT_EVERY_US: u64 = 1_000_000;
 /// What libopus takes: channels and bit rate (bits per second).
 pub const OPUS_CHANNELS: std::ops::RangeInclusive<u8> = 1..=8;
 pub const OPUS_BIT_RATE: std::ops::RangeInclusive<u32> = 6_000..=510_000;
@@ -336,6 +338,13 @@ pub struct VideoEncode {
     /// The number of the pass's first segment.
     #[serde(default)]
     pub first_segment: u32,
+    /// Cut a segment at the first frame at or after every multiple of this
+    /// (µs) from the first frame the pass writes, and force that frame to
+    /// be a key frame. Both count from the same frame, so the cut and the
+    /// key frame agree whatever the source's start, frame rates or time
+    /// base. Set, `key_frames_us` and `cuts_us` stay empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_every_us: Option<u64>,
     /// Pad the picture to an even width and height before the encoder, one
     /// row or column of the edge colour where the source's is odd: x265
     /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
@@ -932,6 +941,11 @@ pub enum SideTrack {
         /// out: a restart's earlier runs already delivered them.
         #[serde(default)]
         drop_before: Option<i64>,
+        /// Packets the Matroska output would place before this millisecond
+        /// are left out, judged in the stream's own time base: a restart's
+        /// earlier runs already delivered them. Set, `drop_before` is not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_before_ms: Option<i64>,
         /// The stream is a subtitle: its codec, and whether it is copied
         /// or converted to SRT.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1232,7 +1246,7 @@ impl PassSpec {
             let stream = t.source_stream().unwrap_or_default();
             let why = match t {
                 SideTrack::Copy { stream_id: None, .. } => Some("names every stream by its id"),
-                SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
+                SideTrack::Copy { drop_before: Some(_), .. } | SideTrack::Copy { drop_before_ms: Some(_), .. } => Some("drops no packets"),
                 SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
                 SideTrack::Opus { .. } => Some("encodes no audio but LPCM to FLAC"),
                 SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
@@ -1596,6 +1610,14 @@ impl VideoEncode {
         }
         rising(&self.key_frames_us, "key frame times")?;
         rising(&self.cuts_us, "cut times")?;
+        if let Some(every) = self.cut_every_us {
+            if !(MIN_CUT_EVERY_US..MAX_TIME_US).contains(&every) {
+                return no(codes::BOUNDS, "the cut interval is out of bounds");
+            }
+            if !self.key_frames_us.is_empty() || !self.cuts_us.is_empty() {
+                return no(codes::BOUNDS, "a cut interval goes with no key frame or cut times");
+            }
+        }
         if self.first_segment >= MAX_SEGMENTS || self.first_segment as u64 + self.cuts_us.len() as u64 >= MAX_SEGMENTS as u64 {
             return no(codes::BOUNDS, "segment numbers past the bound");
         }
@@ -1619,7 +1641,7 @@ impl SideTrack {
     /// A plain copy of stream `stream`: no id, drop, subtitle handling,
     /// title or flag change.
     pub fn copy(stream: u32) -> Self {
-        SideTrack::Copy { stream, stream_id: None, drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep }
+        SideTrack::Copy { stream, stream_id: None, drop_before: None, drop_before_ms: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep }
     }
 
     /// The source stream as the pass names it: its id when it has one,
@@ -1654,8 +1676,11 @@ impl SideTrack {
     fn validate(&self) -> Result<(), Refusal> {
         let named = self.source_stream().unwrap_or_default();
         match self {
-            SideTrack::Copy { subtitle, title, default, .. } => {
+            SideTrack::Copy { subtitle, title, default, drop_before, drop_before_ms, .. } => {
                 check_title(title, named)?;
+                if drop_before.is_some() && drop_before_ms.is_some() {
+                    return no(codes::BOUNDS, "a copied track drops by ticks or by milliseconds, not both");
+                }
                 if *default == DefaultFlag::Unknown {
                     return no(codes::SPEC, "a default flag this worker does not know");
                 }

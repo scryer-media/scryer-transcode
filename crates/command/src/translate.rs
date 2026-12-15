@@ -213,6 +213,20 @@ fn copy_drop(t: i64) -> String {
     filter("noise", &[("drop", format!("if(eq(pts,nopts),lt(dts,{t}),lt(pts,{t}))"))])
 }
 
+/// Leaves out a copied track's packets that the Matroska muxer would write
+/// before millisecond `ms`. The muxer rounds a packet's time to the nearest
+/// millisecond, a half up, so a packet is dropped when its time in ms is
+/// below `ms - 0.5`. A millionth of a millisecond of slack keeps a packet
+/// exactly on the half, which the muxer rounds up to `ms`, whatever the
+/// double arithmetic gives; real time bases have no two ticks that close.
+/// No pts: judged by dts, as in [`copy_drop`].
+fn copy_drop_ms(ms: i64) -> String {
+    let millionths = i128::from(ms) * 1_000_000 - 500_001;
+    let sign = if millionths < 0 { "-" } else { "" };
+    let t = format!("{sign}{}.{:06}", millionths.abs() / 1_000_000, millionths.abs() % 1_000_000);
+    filter("noise", &[("drop", format!("if(eq(pts,nopts),lt(dts*tb*1000,{t}),lt(pts*tb*1000,{t}))"))])
+}
+
 /// The `asetpts` expression that places the first decoded frame after a
 /// seek at its true sample: its end lies on the packet grid, past the key
 /// packet the decoder started at. Computed on the first frame and held in
@@ -816,7 +830,14 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // signal stops the pass instead of being written without it.
         out.opt("-dolbyvision", "1");
     }
-    if !v.key_frames_us.is_empty() {
+    if let Some(every) = v.cut_every_us {
+        // `t` counts from the first frame the encoder is given: the frame
+        // the segment muxer counts its cuts from.
+        out.opt("-force_key_frames", format!("expr:gte(t,n_forced*{})", micros(every)));
+        if let Some(o) = dialect.forced_idr(v.encoder) {
+            out.opt(o, "1");
+        }
+    } else if !v.key_frames_us.is_empty() {
         out.opt("-force_key_frames", v.key_frames_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(","));
         // Hardware encoders and libx265 force a plain I frame unless told to
         // make it an IDR, and the segment muxer cuts only on IDRs.
@@ -829,8 +850,12 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     out.opt("-avoid_negative_ts", "disabled");
     out.opt("-f", "segment");
     // No cut left: one segment to the end.
-    let cuts = if v.cuts_us.is_empty() { "999999".to_string() } else { v.cuts_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(",") };
-    out.opt("-segment_times", cuts);
+    if let Some(every) = v.cut_every_us {
+        out.opt("-segment_time", micros(every));
+    } else {
+        let cuts = if v.cuts_us.is_empty() { "999999".to_string() } else { v.cuts_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(",") };
+        out.opt("-segment_times", cuts);
+    }
     out.opt("-segment_start_number", v.first_segment.to_string());
     out.opt("-segment_format", "matroska");
     out.opt("-segment_list", SEGMENT_LIST);
@@ -896,11 +921,14 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
     for (t, outputs) in tracks.iter().zip(track_outputs(tracks)) {
         let i = outputs.start;
         match t {
-            SideTrack::Copy { drop_before, subtitle, .. } => {
+            SideTrack::Copy { drop_before, drop_before_ms, subtitle, .. } => {
                 let srt = matches!(subtitle, Some(Subtitle { action: SubtitleAction::Srt, .. }));
                 out.opt(&format!("-c:{i}"), if srt { SRT_ENCODER } else { "copy" });
                 if let Some(t) = drop_before {
                     out.opt(&format!("-bsf:{i}"), copy_drop(*t));
+                }
+                if let Some(ms) = drop_before_ms {
+                    out.opt(&format!("-bsf:{i}"), copy_drop_ms(*ms));
                 }
             }
             SideTrack::Opus { channels, bits_per_second, resume, trim_samples, preroll_packets, .. } => {
