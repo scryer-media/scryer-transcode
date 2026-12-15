@@ -750,6 +750,21 @@ fn expected(name: char) -> Vec<String> {
         let input = v.iter().position(|a| a == "-f").unwrap();
         v.insert(input, "-noautorotate".into());
     }
+    // A software encoder is handed 4:2:0 only, at the source's depth too.
+    for a in v.iter_mut().filter(|a| a.contains("format=pix_fmts=")) {
+        *a = a.replace("yuv420p10le|yuv422p10le|yuv444p10le", "yuv420p10le").replace("yuv420p|yuv422p|yuv444p", "yuv420p");
+    }
+    let software = v.iter().position(|a| a == "-c:v").is_some_and(|at| ["libx265", "libsvtav1", "libaom-av1"].contains(&v[at + 1].as_str()));
+    if software {
+        match v.iter().position(|a| a == "-vf") {
+            Some(at) if v[at + 1].contains("format=") => {}
+            Some(at) => v[at + 1] = format!("{},format=pix_fmts=yuv420p|yuv420p10le", v[at + 1]),
+            None => {
+                let at = v.iter().position(|a| a == "-c:v").unwrap();
+                v.splice(at..at, ["-vf", "format=pix_fmts=yuv420p|yuv420p10le"].map(String::from));
+            }
+        }
+    }
     // The video encoder takes the demuxer's time base.
     if let Some(at) = v.iter().position(|a| a == "passthrough") {
         v.splice(at + 1..at + 1, ["-enc_time_base:v", "demux"].map(String::from));
@@ -1594,7 +1609,7 @@ fn an_odd_picture_is_cropped_to_an_even_size_before_x265() {
     let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
     assert_eq!(
         c.argv[vf..vf + 4],
-        ["-vf", "trim=start=4.000003,crop=w=floor(iw/2)*2:h=floor(ih/2)*2:x=0:y=0,format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le", "-c:v", "libx265"]
+        ["-vf", "trim=start=4.000003,crop=w=floor(iw/2)*2:h=floor(ih/2)*2:x=0:y=0,format=pix_fmts=yuv420p10le", "-c:v", "libx265"]
     );
     assert!(spec.fields_used().contains(&fields::CROP_EVEN));
     // Without it, no crop.
@@ -1674,13 +1689,14 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
     };
     let open =
         |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
-    const SW_TEN: &str = "format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le";
-    const SW_EIGHT: &str = "format=pix_fmts=yuv420p|yuv422p|yuv444p";
+    const SW_TEN: &str = "format=pix_fmts=yuv420p10le";
+    const SW_EIGHT: &str = "format=pix_fmts=yuv420p";
+    const SW_SOURCE: &str = "format=pix_fmts=yuv420p|yuv420p10le";
     const P010: &str = "format=pix_fmts=p010le";
     type Row = (VideoEncoder, Os, Decode, BitDepth, Vec<String>, Option<&'static str>);
     let mut rows: Vec<Row> = vec![];
     for e in [SvtAv1, Aom, X265] {
-        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], Some(SW_SOURCE)));
         rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(SW_TEN)));
         rows.push((e, Os::Linux, Decode::Software, BitDepth::Eight, vec![], Some(SW_EIGHT)));
     }
@@ -1733,9 +1749,10 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
         for release in RELEASES {
             let c = run(&depth(e, decode.clone(), bit_depth), release, os).unwrap_or_else(|r| panic!("{e:?} {decode:?} {bit_depth:?} {os:?}: {r:?}"));
             assert_eq!(frame_path(&c), (pre.clone(), vf.map(String::from)), "{e:?} {decode:?} {bit_depth:?} {os:?}");
-            // The source depth leaves today's argv as it was, apart from the
-            // upload VAAPI and Vulkan encoders need from software decode.
-            if bit_depth == BitDepth::Source && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan))) {
+            // The source depth leaves a hardware encoder's argv as it was,
+            // apart from the upload VAAPI and Vulkan encoders need from
+            // software decode.
+            if bit_depth == BitDepth::Source && !e.is_software() && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan))) {
                 assert!(!c.argv.iter().any(|a| a.contains("format=") || a.contains("hw_device")), "{e:?}: {:?}", c.argv);
             }
         }
@@ -1843,6 +1860,8 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         (trimmed.clone(), Os::Linux, "atrim"),
         (trimmed.clone(), Os::Linux, "aresample"),
         (trimmed, Os::Linux, "aformat"),
+        // A software encoder at the source's depth is still held to 4:2:0.
+        (depth(X265, Decode::Software, BitDepth::Source), Os::Linux, "format"),
         // The upload VAAPI and Vulkan encoders need from software decode.
         (depth(HevcVaapi, Decode::Software, BitDepth::Source), Os::Linux, "hwupload"),
         (depth(HevcVulkan, Decode::Software, BitDepth::Ten), Os::Linux, "hwupload"),
@@ -1859,7 +1878,7 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         assert!(run_with(&spec, RELEASES[1], os, Filters::Listed(&all)).is_ok(), "{name}");
     }
     // A pass that uses no filter needs none.
-    let plain = pass(SourceFormat::Matroska, 0, Some(video(X265)), vec![copy(1, None)]);
+    let plain = pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)]);
     assert!(run_with(&plain, RELEASES[1], Os::Linux, Filters::Listed(&[])).is_ok());
 }
 

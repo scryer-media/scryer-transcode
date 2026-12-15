@@ -647,13 +647,12 @@ pub const DEVICE_NAME: &str = "tx";
 const P010: &str = "p010le";
 /// Its 8-bit counterpart.
 const NV12: &str = "nv12";
-/// What a software encoder is handed at each depth: the planar 4:2:0, 4:2:2
-/// and 4:4:4 formats. ffmpeg's negotiation keeps only those the encoder
-/// takes and, of those, picks the one closest to the source, so the chroma
-/// subsampling is chosen exactly as it is without the step and only the
-/// depth changes.
-const SOFTWARE_TEN: &[&str] = &["yuv420p10le", "yuv422p10le", "yuv444p10le"];
-const SOFTWARE_EIGHT: &[&str] = &["yuv420p", "yuv422p", "yuv444p"];
+/// What a software encoder is handed at each depth: planar 4:2:0, whatever
+/// the source's chroma, so the output plays everywhere. At the source's
+/// depth ffmpeg's negotiation picks the one closer to the source.
+const SOFTWARE_TEN: &[&str] = &["yuv420p10le"];
+const SOFTWARE_EIGHT: &[&str] = &["yuv420p"];
+const SOFTWARE_SOURCE: &[&str] = &["yuv420p", "yuv420p10le"];
 
 /// How the decoded frames reach the encoder.
 struct Frames {
@@ -692,7 +691,8 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
         return match v.bit_depth {
             BitDepth::Ten => Frames { steps: vec![formats(SOFTWARE_TEN)], ..plain },
             BitDepth::Eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
-            BitDepth::Source | BitDepth::Unknown => plain,
+            BitDepth::Source => Frames { steps: vec![formats(SOFTWARE_SOURCE)], ..plain },
+            BitDepth::Unknown => plain,
         };
     };
     let ten = v.bit_depth == BitDepth::Ten;
