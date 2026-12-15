@@ -564,6 +564,22 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         // An input option: the decoders' threads.
         out.opt("-threads", n.to_string());
     }
+    if spec.kind == PassKind::Remux {
+        // A remux reads a byte range of a disc clip, so the PES cut by
+        // either end of the range is routinely partial. The demuxer marks
+        // the one it can measure (a PES whose length does not match) as
+        // corrupt, and the partial PES at the start never reaches it.
+        // Dropping corrupt packets leaves the cut edges out, and any
+        // dropped packet inside the item's window shows to the join as a
+        // missing frame, which it refuses. With them gone, any decode
+        // error is real lost audio (LPCM is the one stream a remux
+        // decodes): a rate of 0 fails the pass at the first one, where
+        // ffmpeg otherwise drops the frame and exits 0. `-xerror` is not
+        // used: it also stops on the corrupt edge packets and on the
+        // muxer's timestamp warnings.
+        out.opt("-fflags", "+discardcorrupt");
+        out.opt("-max_error_rate", "0");
+    }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);

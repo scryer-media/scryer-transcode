@@ -2565,7 +2565,9 @@ fn truehd(id: u32) -> SideTrack {
     SideTrack::Truehd { stream_id: id, title: Title::Keep, default: DefaultFlag::Keep }
 }
 
-/// The argv every remux pass of these tests starts with, up to its maps.
+/// The argv every remux pass of these tests starts with, up to its maps:
+/// corrupt packets (the partial PES at a cut edge) are dropped and any
+/// decode error fails the pass.
 fn remux_head() -> Vec<String> {
     [
         "-nostdin",
@@ -2580,6 +2582,10 @@ fn remux_head() -> Vec<String> {
         "600000000",
         "-probesize",
         "268435456",
+        "-fflags",
+        "+discardcorrupt",
+        "-max_error_rate",
+        "0",
         "-f",
         "mpegts",
         "-protocol_whitelist",
@@ -2634,11 +2640,13 @@ fn a_remux_pass_copies_every_stream_by_id_into_matroska() {
         }
     }
     // A transcode pass with the same tracks carries what ffmpeg carries by
-    // default: it writes no metadata or chapter option.
+    // default: it writes no metadata or chapter option, and keeps ffmpeg's
+    // own handling of corrupt packets and decode errors.
     let mut transcode = spec.clone();
     transcode.kind = PassKind::Transcode;
     let c = linux(&transcode).unwrap();
     assert!(!c.argv.iter().any(|a| a.starts_with("-map_metadata") || a == "-map_chapters"));
+    assert!(!c.argv.iter().any(|a| a == "-fflags" || a == "-max_error_rate" || a == "-xerror"));
 }
 
 /// An LPCM track is the one conversion: `flac`, between copies, and only
