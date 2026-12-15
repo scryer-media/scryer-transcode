@@ -74,7 +74,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
     SideTrack::Copy { stream, stream_id: None, drop_before, subtitle: None, title: Default::default(), default: Default::default() }
 }
 
-const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
+const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
     PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false, covers: false, kind: Default::default() }
@@ -749,6 +749,16 @@ fn expected(name: char) -> Vec<String> {
     if v.iter().any(|a| a == "segment") {
         let input = v.iter().position(|a| a == "-f").unwrap();
         v.insert(input, "-noautorotate".into());
+    }
+    // An Opus track keeps its source times: no restart at 0, a resumed run
+    // moves every frame by its first frame's offset, and a resampler at the
+    // source's rate fills gaps ahead of the cut.
+    for a in v.iter_mut().filter(|a| a.contains("aresample=")) {
+        let fixed = a.replace("asetpts=expr=0+N,", "").replace("-S-(0)\\,ld(0)))+N", "-S-PTS\\,ld(0)))+PTS");
+        let mut steps: Vec<String> = fixed.split(',').map(String::from).collect();
+        let at = steps.iter().position(|s| s.starts_with("atrim=")).or_else(|| steps.iter().position(|s| s.starts_with("aresample="))).unwrap();
+        steps.insert(at, "aresample=async=1:min_hard_comp=0.02".into());
+        *a = steps.join(",");
     }
     // An Opus track names its Vorbis layout in the filter chain instead of
     // `-ac` (these old passes are all stereo).
@@ -1812,7 +1822,7 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         stream: 2,
         channels: 2,
         bits_per_second: 128_000,
-        resume: None,
+        resume: Some(GRID),
         trim_samples: Some(10),
         preroll_packets: 0,
         stream_id: None,
@@ -2478,11 +2488,47 @@ fn opus_tracks_name_the_vorbis_layout() {
     for (n, layout) in (1..=8u8).zip(layouts) {
         let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(n)])).unwrap();
         let chain = c.argv.windows(2).find(|w| w[0] == "-filter:0").map(|w| w[1].clone()).unwrap();
-        assert!(chain.ends_with(&format!(",aresample=sample_rate=48000,aformat=channel_layouts={layout}")), "{n}: {chain}");
+        assert!(chain.ends_with(&format!("aresample=async=1:min_hard_comp=0.02,aresample=sample_rate=48000,aformat=channel_layouts={layout}")), "{n}: {chain}");
         assert!(!c.argv.iter().any(|a| a.starts_with("-ac")), "{n}");
         let family = c.argv.windows(2).find(|w| w[0] == "-mapping_family:0").map(|w| w[1].as_str());
         assert_eq!(family, (n > 2).then_some("1"), "{n}");
     }
+}
+
+/// An Opus track keeps its source times: the first run starts where the
+/// source track starts, a resumed run moves every frame by the one offset
+/// that puts its first frame on the grid, and the resampler fills a gap
+/// (or drops an overlap) over 20 ms so each sample plays at its source
+/// time, leaving timestamp rounding alone. That resampler keeps the
+/// source's rate, so a resumed run's cut is made on its exact times, before
+/// the rate changes.
+#[test]
+fn an_opus_track_keeps_its_source_times_and_its_gaps() {
+    let opus = |resume, trim_samples| SideTrack::Opus {
+        stream: 1,
+        stream_id: None,
+        channels: 2,
+        bits_per_second: 160_000,
+        resume,
+        trim_samples,
+        preroll_packets: 0,
+        title: Title::Keep,
+        default: DefaultFlag::Keep,
+    };
+    let chain = |track| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![track])).unwrap();
+        c.argv.windows(2).find(|w| w[0] == "-filter:0").map(|w| w[1].clone()).unwrap()
+    };
+    let fill = "aresample=async=1:min_hard_comp=0.02";
+    let rate = "aresample=sample_rate=48000";
+    assert_eq!(chain(opus(None, None)), format!("{fill},{rate},aformat=channel_layouts=stereo"));
+    assert_eq!(
+        chain(opus(Some(GRID), Some(67200))),
+        format!(
+            "asetpts=expr=st(0\\,if(eq(N\\,0)\\,1536*round((PTS+S-1536-(-256))/1536)+(-256)+1536-S-PTS\\,ld(0)))+PTS,\
+             {fill},atrim=start_pts=67200,{rate},aformat=channel_layouts=stereo"
+        )
+    );
 }
 
 #[test]

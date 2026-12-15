@@ -214,13 +214,21 @@ fn copy_drop(t: i64) -> String {
 }
 
 /// The `asetpts` expression that places the first decoded frame after a
-/// seek at its true sample: its end lies on the packet grid, past the key
-/// packet the decoder started at. Computed on the first frame and held in
-/// variable 0.
+/// seek at its true source sample (its end lies on the packet grid, past
+/// the key packet the decoder started at) and moves every later frame by
+/// the same offset, so gaps in the source stay where they are. The offset
+/// is computed on the first frame and held in variable 0.
 fn snap(g: &ResumeGrid) -> String {
-    let ResumeGrid { spacing: s, frame: f, key_offset: o, first_sample: p } = *g;
-    format!("st(0,if(eq(N,0),{s}*round((PTS+S-{f}-({o}))/{s})+({o})+{f}-S-({p}),ld(0)))")
+    let ResumeGrid { spacing: s, frame: f, key_offset: o } = *g;
+    format!("st(0,if(eq(N,0),{s}*round((PTS+S-{f}-({o}))/{s})+({o})+{f}-S-PTS,ld(0)))+PTS")
 }
+
+/// The longest timestamp gap or overlap, in seconds, an Opus track's
+/// resampler leaves as it is. Past it the resampler writes silence into a
+/// gap or drops the overlapping samples, so each sample plays at its
+/// source time; below it, timestamp rounding (half a Matroska tick, or the
+/// decoder's own smoothing) never inserts or drops a sample.
+const OPUS_HARD_COMPENSATION_S: &str = "0.02";
 
 fn x265_speed(s: X265Speed) -> &'static str {
     use X265Speed::*;
@@ -904,8 +912,24 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
                 }
             }
             SideTrack::Opus { channels, bits_per_second, resume, trim_samples, preroll_packets, .. } => {
-                let start = resume.as_ref().map_or("0".to_string(), snap);
-                let mut chain = vec![filter("asetpts", &[("expr", format!("{start}+N"))])];
+                // Frames keep their source timestamps, as the video and the
+                // copied tracks do; without a grid the track starts where
+                // the decoder's first frame does.
+                let mut chain = Vec::new();
+                if let Some(g) = resume {
+                    chain.push(filter("asetpts", &[("expr", snap(g))]));
+                }
+                // At the source's rate (no rate is named, and the graph keeps
+                // the input's), `async=1` turns on hard compensation only (no
+                // stretching), and with no `first_pts` the first frame keeps
+                // its time. Past the first frame the resampler counts
+                // samples, so its times are exact where the decoder's carry
+                // the container's rounding.
+                chain.push(filter("aresample", &[("async", "1".into()), ("min_hard_comp", OPUS_HARD_COMPENSATION_S.into())]));
+                // On those exact times, so the cut falls on the source
+                // sample it names. Cut before the rate changes, on a whole
+                // number of 20 ms packets from where the track starts, the
+                // resampler restarts in the phase the run it continues had.
                 if let Some(x) = trim_samples {
                     chain.push(filter("atrim", &[("start_pts", x.to_string())]));
                 }

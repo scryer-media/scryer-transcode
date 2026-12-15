@@ -950,10 +950,15 @@ pub enum SideTrack {
         channels: u8,
         bits_per_second: u32,
         /// Where a decoder can start after a seek; with it the first frame
-        /// is placed at its true sample, without it the track starts at 0.
+        /// is placed at its true source sample, without it the track keeps
+        /// the decoder's timestamps. Either way the track keeps its source
+        /// times and gaps.
         #[serde(default)]
         resume: Option<ResumeGrid>,
-        /// Samples before this (on the resumed timeline) are not encoded.
+        /// Source samples before this (on the source's timeline, in the
+        /// source's sample rate) are not encoded. A whole number of 20 ms
+        /// packets from the track's first sample keeps a restart in step
+        /// with the run it continues.
         #[serde(default)]
         trim_samples: Option<i64>,
         /// Encoded packets dropped first (the encoder's warm-up after a
@@ -1111,15 +1116,15 @@ pub enum SubtitleAction {
     Unknown,
 }
 
-/// The resume grid of an audio stream, in samples: key packets lie at
-/// `spacing*k + key_offset`, packets are `frame` samples long, and
-/// `first_sample` is sample 0 of the Opus track.
+/// The resume grid of an audio stream, in source samples on the source's
+/// timeline: key packets lie at `spacing*k + key_offset` and packets are
+/// `frame` samples long. Given to every run of a track, the first
+/// included, so each places its first frame the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeGrid {
     pub spacing: i64,
     pub frame: i64,
     pub key_offset: i64,
-    pub first_sample: i64,
 }
 
 /// The segment muxer and forced key frames take rising times, and a time
