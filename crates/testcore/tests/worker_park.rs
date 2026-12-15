@@ -55,6 +55,7 @@ fn pass(job: &str, run: u32) -> Push {
         tracks: vec![],
         attachments: false,
         covers: false,
+        kind: Default::default(),
     };
     Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None }
 }

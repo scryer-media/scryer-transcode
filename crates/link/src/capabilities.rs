@@ -97,6 +97,10 @@ pub struct VideoEncoderDetail {
     /// it lists them.
     #[serde(default)]
     pub profiles: Vec<String>,
+    /// It lists a `-dolbyvision` option: the encoder writes Dolby Vision
+    /// when a pass turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dolby_vision: bool,
 }
 
 /// The licence the build is under, from its configure flags, the way

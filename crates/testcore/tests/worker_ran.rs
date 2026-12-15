@@ -69,6 +69,7 @@ fn spec() -> PassSpec {
         tracks: vec![SideTrack::copy(0)],
         attachments: false,
         covers: false,
+        kind: Default::default(),
     }
 }
 

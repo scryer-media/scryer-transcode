@@ -58,6 +58,24 @@ pub const TITLE: &str = "GUARD_TITLE";
 /// carried cover pictures, or HDR metadata on `hevc_videotoolbox`.
 pub const FFMPEG_BUILD: &str = "GUARD_FFMPEG_BUILD";
 
+/// A remux pass that asks for what a copy cannot do (a source other than
+/// MPEG-TS, a video encode, a seek, attachments or covers, a stream not
+/// named by id or named twice, a dropped packet, a subtitle conversion, an
+/// audio encode other than LPCM to FLAC), or an LPCM or TrueHD track in a
+/// pass that is not a remux. [`Refusal::stream`] names the stream when one
+/// is at fault.
+pub const REMUX: &str = "GUARD_REMUX";
+
+/// An audio conversion whose decoder or encoder this ffmpeg does not list,
+/// or whose listing was not read: LPCM to FLAC needs `pcm_bluray` and
+/// `flac` ([`Refusal::stream`] names the stream).
+pub const AUDIO_CODEC: &str = "GUARD_AUDIO_CODEC";
+
+/// A video encode that must carry the source's Dolby Vision, on an encoder
+/// that cannot write it: only SVT-AV1 and libaom are given it, at 10 bits,
+/// and the worker's ffmpeg must list the encoder's `dolbyvision` option.
+pub const DOLBY_VISION: &str = "GUARD_DOLBY_VISION";
+
 pub const ALL: &[&str] = &[
     FORMAT,
     OUTPUT,
@@ -75,6 +93,9 @@ pub const ALL: &[&str] = &[
     SUBTITLE,
     TITLE,
     FFMPEG_BUILD,
+    REMUX,
+    AUDIO_CODEC,
+    DOLBY_VISION,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.
@@ -84,8 +105,8 @@ pub struct Refusal {
     pub detail: String,
     /// With [`FILTER`]: the filter the build does not list.
     pub filter: Option<String>,
-    /// With [`STREAM_ID`], [`SUBTITLE`] and [`TITLE`]: the source stream as
-    /// the pass names it (its id when the pass gives one, else its index).
+    /// With [`STREAM_ID`], [`SUBTITLE`], [`TITLE`], [`REMUX`] and
+    /// [`AUDIO_CODEC`]: the source stream as the pass names it (its id when the pass gives one, else its index).
     pub stream: Option<u32>,
 }
 

@@ -63,6 +63,7 @@ mod tests {
                 cuts_us: vec![],
                 first_segment: 0,
                 pad_even: false,
+                dolby_vision: false,
             }),
             tracks: vec![SideTrack::Copy {
                 stream: 1,
@@ -74,6 +75,7 @@ mod tests {
             }],
             attachments: false,
             covers: false,
+            kind: Default::default(),
         }
     }
 

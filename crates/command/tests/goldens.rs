@@ -62,6 +62,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         cuts_us: vec![],
         first_segment: 0,
         pad_even: false,
+        dolby_vision: false,
     }
 }
 
@@ -76,7 +77,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
-    PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false, covers: false }
+    PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false, covers: false, kind: Default::default() }
 }
 
 fn case(name: char) -> PassSpec {
@@ -938,6 +939,69 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-cpu-used", "4", "-crf", "32", "-force_key_frames", "2.000000"]);
     let odd = VideoEncode { rate: Some(RateControl::Bitrate { bits_per_second: 1_500_500 }), ..video(VideoEncoder::Av1Vaapi) };
     assert_eq!(settings(odd), ["-c:v", "av1_vaapi", "-b:v", "1500500"]);
+}
+
+/// A pass that carries Dolby Vision turns it on explicitly, after the
+/// encoder's own parameters; a pass without it writes no option at all.
+#[test]
+fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
+    let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
+    let hdr = Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
+    let settings = |v: VideoEncode| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap();
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    let svt = VideoEncode {
+        rate: Some(RateControl::Crf { value: 30 }),
+        preset: Some(Preset::SvtAv1 { level: 6 }),
+        colour: Some(colour),
+        hdr: Some(hdr),
+        dolby_vision: true,
+        key_frames_us: vec![1_000_000],
+        ..video(VideoEncoder::SvtAv1)
+    };
+    assert_eq!(
+        settings(svt.clone()),
+        [
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "6",
+            "-crf",
+            "30",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+            "-svtav1-params",
+            "content-light=1000,400",
+            "-dolbyvision",
+            "1",
+            "-force_key_frames",
+            "1.000000",
+        ]
+    );
+    let without = settings(VideoEncode { dolby_vision: false, ..svt.clone() });
+    assert!(!without.iter().any(|a| a == "-dolbyvision"));
+    let aom = VideoEncode { rate: Some(RateControl::Crf { value: 32 }), dolby_vision: true, ..video(VideoEncoder::Aom) };
+    assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-crf", "32", "-dolbyvision", "1"]);
+    for encoder in [VideoEncoder::X265, VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox] {
+        let refused = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: true, ..video(encoder) }), vec![])).unwrap_err();
+        assert_eq!(refused.code, codes::DOLBY_VISION, "{encoder:?}");
+    }
+    let eight = VideoEncode {
+        bit_depth: BitDepth::Eight,
+        colour: Some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() }),
+        dolby_vision: true,
+        ..video(VideoEncoder::SvtAv1)
+    };
+    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(eight), vec![])).unwrap_err().code, codes::DOLBY_VISION);
 }
 
 fn tuned(encoder: VideoEncoder, f: impl FnOnce(&mut VideoEncode)) -> PassSpec {
@@ -2477,4 +2541,418 @@ fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one
     for n in [0, MAX_THREADS + 1] {
         assert_eq!(with(VideoEncoder::X265, Some(n)).unwrap_err().code, codes::BOUNDS, "{n}");
     }
+}
+
+/// A remux pass over an MPEG-TS source, with the probe bound the core
+/// gives such a source.
+fn remux(tracks: Vec<SideTrack>) -> PassSpec {
+    let mut spec = pass(SourceFormat::Mpegts, 0, None, tracks);
+    spec.kind = PassKind::Remux;
+    spec.source.probe = Some(Probe { duration_us: 600_000_000, bytes: MAX_PROBE_BYTES });
+    spec
+}
+
+/// A plain copy of the stream with container id `id`.
+fn by_id(id: u32) -> SideTrack {
+    copy_with(0, |i, _, _, _| *i = Some(id))
+}
+
+fn lpcm(id: u32) -> SideTrack {
+    SideTrack::Lpcm { stream_id: id, title: Title::Keep, default: DefaultFlag::Keep }
+}
+
+fn truehd(id: u32) -> SideTrack {
+    SideTrack::Truehd { stream_id: id, title: Title::Keep, default: DefaultFlag::Keep }
+}
+
+/// The argv every remux pass of these tests starts with, up to its maps:
+/// corrupt packets (the partial PES at a cut edge) are dropped and any
+/// decode error fails the pass.
+fn remux_head() -> Vec<String> {
+    [
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "level+info",
+        "-progress",
+        "pipe:2",
+        "-copyts",
+        "-noaccurate_seek",
+        "-analyzeduration",
+        "600000000",
+        "-probesize",
+        "268435456",
+        "-fflags",
+        "+discardcorrupt",
+        "-max_error_rate",
+        "0",
+        "-f",
+        "mpegts",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+    ]
+    .map(String::from)
+    .into()
+}
+
+const REMUX_TAIL: [&str; 7] = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
+
+/// Video, three audio streams and two PGS subtitles, each named by its
+/// PID, are copied into one Matroska stream on standard output with their
+/// own timestamps, without the source's chapters or global metadata, on
+/// every release and OS.
+#[test]
+fn a_remux_pass_copies_every_stream_by_id_into_matroska() {
+    let spec = remux(vec![
+        by_id(0x1011),
+        by_id(0x1100),
+        by_id(0x1101),
+        by_id(0x1102),
+        sub(0, SubtitleCodec::HdmvPgsSubtitle, SubtitleAction::Copy),
+        copy_with(0, |i, s, _, _| {
+            *i = Some(0x1201);
+            *s = Some(Subtitle { codec: SubtitleCodec::HdmvPgsSubtitle, action: SubtitleAction::Copy });
+        }),
+    ]);
+    // `sub` names the stream by index; a remux names every stream by id.
+    assert_eq!(linux(&spec).map_err(|e| (e.code, e.stream)), Err((codes::REMUX, Some(0))));
+    let mut spec = spec;
+    if let SideTrack::Copy { stream_id, .. } = &mut spec.tracks[4] {
+        *stream_id = Some(0x1200);
+    }
+    let mut want = remux_head();
+    for id in ["4113", "4352", "4353", "4354", "4608", "4609"] {
+        want.extend(["-map".into(), format!("0:i:{id}")]);
+    }
+    want.extend(["-map_metadata:g", "-1", "-map_chapters", "-1"].map(String::from));
+    for i in 0..6 {
+        want.extend([format!("-c:{i}"), "copy".into()]);
+    }
+    want.extend(REMUX_TAIL.map(String::from));
+    for release in RELEASES {
+        for os in OSES {
+            let c = run(&spec, release, os).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            assert_eq!(c.argv, want, "{release} {os:?}");
+            assert!(c.stdout && c.segment_list.is_none() && !c.attachments);
+            assert!(!c.argv.iter().any(|a| a.contains("264") || a.starts_with("-filter") || a.starts_with("-bsf") || a == "-noautorotate"));
+        }
+    }
+    // A transcode pass with the same tracks carries what ffmpeg carries by
+    // default: it writes no metadata or chapter option, and keeps ffmpeg's
+    // own handling of corrupt packets and decode errors.
+    let mut transcode = spec.clone();
+    transcode.kind = PassKind::Transcode;
+    let c = linux(&transcode).unwrap();
+    assert!(!c.argv.iter().any(|a| a.starts_with("-map_metadata") || a == "-map_chapters"));
+    assert!(!c.argv.iter().any(|a| a == "-fflags" || a == "-max_error_rate" || a == "-xerror"));
+}
+
+/// An LPCM track is the one conversion: `flac`, between copies, and only
+/// where this ffmpeg lists the `pcm_bluray` decoder and the `flac` encoder.
+#[test]
+fn a_remux_pass_turns_lpcm_into_flac_and_copies_the_rest() {
+    let spec = remux(vec![by_id(0x1011), lpcm(0x1100), by_id(0x1101)]);
+    let decoders = ["pcm_bluray", "ac3", "h264"].map(String::from);
+    let encoders = ["flac", "libopus"].map(String::from);
+    let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+    let mut want = remux_head();
+    want.extend(
+        [
+            "-map",
+            "0:i:4113",
+            "-map",
+            "0:i:4352",
+            "-map",
+            "0:i:4353",
+            "-map_metadata:g",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:0",
+            "copy",
+            "-c:1",
+            "flac",
+            "-c:2",
+            "copy",
+        ]
+        .map(String::from),
+    );
+    want.extend(REMUX_TAIL.map(String::from));
+    assert_eq!(c.argv, want);
+    assert!(!c.argv.iter().any(|a| a.starts_with("-filter")), "no filter: ffmpeg converts the sample format itself");
+
+    let no_decoder = ["ac3".to_string()];
+    let no_encoder = ["libopus".to_string()];
+    for (d, e) in [
+        (Codecs::Listed(&no_decoder[..]), Codecs::Listed(&encoders[..])),
+        (Codecs::Listed(&decoders[..]), Codecs::Listed(&no_encoder[..])),
+        (Codecs::Unknown, Codecs::Listed(&encoders[..])),
+        (Codecs::Listed(&decoders[..]), Codecs::Unknown),
+    ] {
+        let r = with_codecs(&spec, d, e).unwrap_err();
+        assert_eq!((r.code, r.stream), (codes::AUDIO_CODEC, Some(0x1100)), "{d:?} {e:?}");
+    }
+}
+
+/// A track with a title and a default flag.
+fn labelled(mut t: SideTrack, text: &str, flag: DefaultFlag) -> SideTrack {
+    if let SideTrack::Copy { title, default, .. } | SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } = &mut t {
+        *title = Title::Set { text: text.into() };
+        *default = flag;
+    }
+    t
+}
+
+/// The remux argv for `body`, between the head and the tail.
+fn remux_argv(body: &[&str]) -> Vec<String> {
+    let mut want = remux_head();
+    want.extend(body.iter().map(|a| a.to_string()));
+    want.extend(REMUX_TAIL.map(String::from));
+    want
+}
+
+/// A TrueHD stream is mapped by its PID, which also names the AC-3 core
+/// ffmpeg's demuxer splits out of it, so the track gives two output
+/// streams: the TrueHD, which takes the track's title and default flag,
+/// then the core, copied with no title and no disposition. Every later
+/// track's options name its output index, one higher per TrueHD before it,
+/// and `track_outputs` gives the same layout.
+#[test]
+fn a_remux_pass_copies_truehd_and_its_core_and_shifts_later_tracks() {
+    // TrueHD first.
+    let spec = remux(vec![labelled(truehd(0x1100), "Synthetic Main", DefaultFlag::On), by_id(0x1011)]);
+    assert_eq!(spec.track_outputs(), [0..2, 2..3]);
+    let c = linux(&spec).unwrap();
+    assert_eq!(
+        c.argv,
+        remux_argv(&[
+            "-map",
+            "0:i:4352",
+            "-map",
+            "0:i:4113",
+            "-map_metadata:g",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:0",
+            "copy",
+            "-c:1",
+            "copy",
+            "-disposition:1",
+            "0",
+            "-metadata:s:0",
+            "title=Synthetic Main",
+            "-disposition:0",
+            "+default",
+            "-c:2",
+            "copy",
+        ])
+    );
+    assert!(!c.argv.iter().any(|a| a.starts_with("-0:")), "no negative map");
+
+    // TrueHD in the middle, with an LPCM track after it: the FLAC encoder,
+    // title and flag name the shifted index.
+    let spec = remux(vec![by_id(0x1011), truehd(0x1100), labelled(lpcm(0x1101), "Synthetic Stereo", DefaultFlag::Off)]);
+    assert_eq!(spec.track_outputs(), [0..1, 1..3, 3..4]);
+    let decoders = ["pcm_bluray".to_string()];
+    let encoders = ["flac".to_string()];
+    let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+    assert_eq!(
+        c.argv,
+        remux_argv(&[
+            "-map",
+            "0:i:4113",
+            "-map",
+            "0:i:4352",
+            "-map",
+            "0:i:4353",
+            "-map_metadata:g",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:0",
+            "copy",
+            "-c:1",
+            "copy",
+            "-c:2",
+            "copy",
+            "-disposition:2",
+            "0",
+            "-c:3",
+            "flac",
+            "-metadata:s:3",
+            "title=Synthetic Stereo",
+            "-disposition:3",
+            "-default",
+        ])
+    );
+
+    // Two TrueHD tracks: two shifts.
+    let spec = remux(vec![
+        by_id(0x1011),
+        labelled(truehd(0x1100), "Synthetic Main", DefaultFlag::On),
+        labelled(by_id(0x1101), "Synthetic Commentary", DefaultFlag::Off),
+        labelled(truehd(0x1102), "Synthetic Dub", DefaultFlag::Off),
+        labelled(by_id(0x1200), "Synthetic Subtitles", DefaultFlag::On),
+    ]);
+    assert_eq!(spec.track_outputs(), [0..1, 1..3, 3..4, 4..6, 6..7]);
+    let c = linux(&spec).unwrap();
+    assert_eq!(
+        c.argv,
+        remux_argv(&[
+            "-map",
+            "0:i:4113",
+            "-map",
+            "0:i:4352",
+            "-map",
+            "0:i:4353",
+            "-map",
+            "0:i:4354",
+            "-map",
+            "0:i:4608",
+            "-map_metadata:g",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:0",
+            "copy",
+            "-c:1",
+            "copy",
+            "-c:2",
+            "copy",
+            "-disposition:2",
+            "0",
+            "-metadata:s:1",
+            "title=Synthetic Main",
+            "-disposition:1",
+            "+default",
+            "-c:3",
+            "copy",
+            "-metadata:s:3",
+            "title=Synthetic Commentary",
+            "-disposition:3",
+            "-default",
+            "-c:4",
+            "copy",
+            "-c:5",
+            "copy",
+            "-disposition:5",
+            "0",
+            "-metadata:s:4",
+            "title=Synthetic Dub",
+            "-disposition:4",
+            "-default",
+            "-c:6",
+            "copy",
+            "-metadata:s:6",
+            "title=Synthetic Subtitles",
+            "-disposition:6",
+            "+default",
+        ])
+    );
+    // Only a TrueHD core goes without a title; no core is ever the default.
+    for core in ["2", "5"] {
+        assert!(!c.argv.contains(&format!("-metadata:s:{core}")));
+        assert_eq!(c.argv.iter().filter(|a| **a == format!("-disposition:{core}")).count(), 1);
+    }
+
+    // Without a TrueHD track, every track gives one stream at its own index.
+    for name in CASES {
+        let spec = case(name);
+        assert_eq!(spec.track_outputs(), (0..spec.tracks.len() as u32).map(|i| i..i + 1).collect::<Vec<_>>(), "{name}");
+    }
+}
+
+/// What a copy cannot do is refused with the remux code, naming the stream
+/// where one is at fault; LPCM and TrueHD tracks belong to remux passes.
+#[test]
+fn a_remux_pass_refuses_what_a_copy_cannot_do() {
+    let with = |f: fn(&mut PassSpec)| {
+        let mut s = remux(vec![by_id(0x1011), by_id(0x1100)]);
+        f(&mut s);
+        s
+    };
+    let track = |t: SideTrack| remux(vec![by_id(0x1011), t]);
+    let transcode = |t: SideTrack| pass(SourceFormat::Mpegts, 0, Some(video(VideoEncoder::SvtAv1)), vec![t]);
+    let opus = SideTrack::Opus {
+        stream: 1,
+        stream_id: Some(0x1100),
+        channels: 2,
+        bits_per_second: 160_000,
+        resume: None,
+        trim_samples: None,
+        preroll_packets: 0,
+        title: Title::Keep,
+        default: DefaultFlag::Keep,
+    };
+    let cases: Vec<(PassSpec, &str, Option<u32>)> = vec![
+        (with(|s| s.source.format = SourceFormat::Matroska), codes::REMUX, None),
+        (with(|s| s.source.format = SourceFormat::Mov), codes::REMUX, None),
+        (with(|s| s.video = Some(video(VideoEncoder::SvtAv1))), codes::REMUX, None),
+        (with(|s| s.video = Some(VideoEncode { stream_id: Some(0x1011), ..video(VideoEncoder::X265) })), codes::REMUX, None),
+        (with(|s| s.source.seek_cs = 350), codes::REMUX, None),
+        (with(|s| s.attachments = true), codes::REMUX, None),
+        (with(|s| s.covers = true), codes::REMUX, None),
+        (with(|s| s.tracks.clear()), codes::BOUNDS, None),
+        (track(copy(3, None)), codes::REMUX, Some(3)),
+        (
+            track(SideTrack::Copy {
+                stream: 0,
+                stream_id: Some(0x1100),
+                drop_before: Some(600),
+                subtitle: None,
+                title: Title::Keep,
+                default: DefaultFlag::Keep,
+            }),
+            codes::REMUX,
+            Some(0x1100),
+        ),
+        (
+            track(copy_with(0, |i, s, _, _| {
+                *i = Some(0x1200);
+                *s = Some(Subtitle { codec: SubtitleCodec::HdmvPgsSubtitle, action: SubtitleAction::Srt });
+            })),
+            codes::REMUX,
+            Some(0x1200),
+        ),
+        (track(opus), codes::REMUX, Some(0x1100)),
+        (track(by_id(0x1011)), codes::REMUX, Some(0x1011)),
+        (track(lpcm(0x1011)), codes::REMUX, Some(0x1011)),
+        (track(SideTrack::Unknown), codes::SPEC, None),
+        (track(SideTrack::Lpcm { stream_id: 0x1100, title: Title::Set { text: String::new() }, default: DefaultFlag::Keep }), codes::TITLE, Some(0x1100)),
+        (transcode(lpcm(0x1100)), codes::REMUX, Some(0x1100)),
+        (transcode(truehd(0x1100)), codes::REMUX, Some(0x1100)),
+        (pass(SourceFormat::Mpegts, 0, None, vec![truehd(0x1100)]), codes::REMUX, Some(0x1100)),
+    ];
+    for (i, (spec, code, stream)) in cases.iter().enumerate() {
+        let r = linux(spec).unwrap_err();
+        assert_eq!((r.code, r.stream), (*code, *stream), "case {i}: {spec:?}");
+    }
+    let newer: PassSpec =
+        serde_json::from_str(r#"{"source":{"format":"mpegts"},"kind":"splice","tracks":[{"kind":"copy","stream":0,"stream_id":4113}]}"#).unwrap();
+    assert_eq!(newer.kind, PassKind::Unknown);
+    assert_eq!(linux(&newer).unwrap_err().code, codes::SPEC);
+}
+
+/// The kind and the remux tracks travel in JSON; a transcode leaves the
+/// kind out, so its JSON is what it was. A remux pass names the field a
+/// worker must read, so an older worker is never handed one.
+#[test]
+fn a_remux_pass_round_trips_and_names_its_field() {
+    let spec = remux(vec![by_id(0x1011), lpcm(0x1100), truehd(0x1101)]);
+    let json = serde_json::to_string(&spec).unwrap();
+    assert!(json.contains(r#""kind":"remux""#), "{json}");
+    assert!(json.contains(r#"{"kind":"lpcm","stream_id":4352}"#) && json.contains(r#"{"kind":"truehd","stream_id":4353}"#), "{json}");
+    assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
+    assert_eq!(spec.fields_used(), [fields::PROBE, fields::REMUX, fields::STREAM_ID]);
+    assert_eq!(spec.fields_unread(&[fields::PROBE, fields::STREAM_ID]), [fields::REMUX]);
+    for name in CASES {
+        let json = serde_json::to_string(&case(name)).unwrap();
+        assert!(!json.contains("remux") && !json.contains(r#""kind":"transcode""#), "{json}");
+        assert!(!case(name).fields_used().contains(&fields::REMUX));
+    }
+    let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mpegts"},"tracks":[{"kind":"copy","stream":0}]}"#).unwrap();
+    assert_eq!(older.kind, PassKind::Transcode);
 }

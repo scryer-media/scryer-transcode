@@ -36,10 +36,12 @@ fn spec() -> PassSpec {
             cuts_us: vec![],
             first_segment: 0,
             pad_even: false,
+            dolby_vision: false,
         }),
         tracks: vec![],
         attachments: false,
         covers: false,
+        kind: Default::default(),
     }
 }
 

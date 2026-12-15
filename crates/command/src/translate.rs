@@ -564,6 +564,22 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         // An input option: the decoders' threads.
         out.opt("-threads", n.to_string());
     }
+    if spec.kind == PassKind::Remux {
+        // A remux reads a byte range of a disc clip, so the PES cut by
+        // either end of the range is routinely partial. The demuxer marks
+        // the one it can measure (a PES whose length does not match) as
+        // corrupt, and the partial PES at the start never reaches it.
+        // Dropping corrupt packets leaves the cut edges out, and any
+        // dropped packet inside the item's window shows to the join as a
+        // missing frame, which it refuses. With them gone, any decode
+        // error is real lost audio (LPCM is the one stream a remux
+        // decodes): a rate of 0 fails the pass at the first one, where
+        // ffmpeg otherwise drops the frame and exits 0. `-xerror` is not
+        // used: it also stops on the corrupt edge packets and on the
+        // muxer's timestamp warnings.
+        out.opt("-fflags", "+discardcorrupt");
+        out.opt("-max_error_rate", "0");
+    }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
@@ -597,10 +613,18 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
                 }
             }
         }
+        if let SideTrack::Lpcm { stream_id, .. } = t {
+            for (listing, name, what) in [(ctx.decoders, LPCM_DECODER, "decoder"), (ctx.encoders, FLAC_ENCODER, "encoder")] {
+                if !listing.lists(name) {
+                    let known = if listing == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
+                    return Err(Refusal::new(codes::AUDIO_CODEC, format!("converting LPCM to FLAC needs the {name} {what}, {known}")).with_stream(*stream_id));
+                }
+            }
+        }
     }
     let stdout = !spec.tracks.is_empty();
     if stdout {
-        side(&mut out, &spec.tracks, spec.attachments, spec.covers);
+        side(&mut out, &spec.tracks, spec.attachments, spec.covers, spec.kind == PassKind::Remux);
     }
     if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
         return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
@@ -787,6 +811,11 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         }
         _ => {}
     }
+    if v.dolby_vision {
+        // On, not ffmpeg's automatic choice: a picture the encoder cannot
+        // signal stops the pass instead of being written without it.
+        out.opt("-dolbyvision", "1");
+    }
     if !v.key_frames_us.is_empty() {
         out.opt("-force_key_frames", v.key_frames_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(","));
         // Hardware encoders and libx265 force a plain I frame unless told to
@@ -836,10 +865,16 @@ fn svt_level_of_parallelism(cores: u16) -> u8 {
     }
 }
 
-fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
+fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, remux: bool) {
     for t in tracks {
-        let (SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. }) = t else { continue };
-        out.opt("-map", stream_id.map_or_else(|| format!("0:{stream}"), |id| format!("0:i:{id}")));
+        let Some(named) = t.source_stream() else { continue };
+        out.opt("-map", if t.stream_id().is_some() { format!("0:i:{named}") } else { format!("0:{named}") });
+    }
+    if remux {
+        // The joined file gets its chapters and title from Scryer; each
+        // stream's own metadata (its language) stays.
+        out.opt("-map_metadata:g", "-1");
+        out.opt("-map_chapters", "-1");
     }
     // After the tracks, so the side tracks keep their output indexes; `?`
     // lets a source with no attachments through.
@@ -855,7 +890,11 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
         out.opt("-map", "0:disp:attached_pic?");
         out.opt("-c:v", "copy");
     }
-    for (i, t) in tracks.iter().enumerate() {
+    // A TrueHD track's map gives two output streams (see
+    // `PassSpec::track_outputs`), so each track's options name its own
+    // first output stream.
+    for (t, outputs) in tracks.iter().zip(track_outputs(tracks)) {
+        let i = outputs.start;
         match t {
             SideTrack::Copy { drop_before, subtitle, .. } => {
                 let srt = matches!(subtitle, Some(Subtitle { action: SubtitleAction::Srt, .. }));
@@ -889,9 +928,18 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool) {
                     out.opt(&format!("-bsf:{i}"), filter("noise", &[("drop", format!("lt(n,{preroll_packets})"))]));
                 }
             }
+            SideTrack::Lpcm { .. } => out.opt(&format!("-c:{i}"), FLAC_ENCODER),
+            SideTrack::Truehd { .. } => {
+                out.opt(&format!("-c:{i}"), "copy");
+                // The AC-3 core, copied for the join to leave out: never
+                // the default, and no title.
+                let core = i + 1;
+                out.opt(&format!("-c:{core}"), "copy");
+                out.opt(&format!("-disposition:{core}"), "0");
+            }
             SideTrack::Unknown => {}
         }
-        let (SideTrack::Copy { title, default, .. } | SideTrack::Opus { title, default, .. }) = t else { continue };
+        let Some((title, default)) = t.labels() else { continue };
         match title {
             Title::Clear => out.opt(&format!("-metadata:s:{i}"), "title="),
             Title::Set { text } => out.opt(&format!("-metadata:s:{i}"), format!("title={text}")),

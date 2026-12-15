@@ -13,6 +13,7 @@ fn spec(probe: Option<Probe>) -> PassSpec {
         tracks: vec![SideTrack::copy(1)],
         attachments: false,
         covers: false,
+        kind: Default::default(),
     }
 }
 

@@ -214,6 +214,39 @@ pub struct PassSpec {
     /// that does not know this field ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<u16>,
+    /// What the pass is: a transcode (the default, left out of the JSON)
+    /// or a remux.
+    #[serde(default, skip_serializing_if = "PassKind::is_transcode")]
+    pub kind: PassKind,
+}
+
+/// What a pass makes of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassKind {
+    /// The pass as [`PassSpec`] describes it.
+    #[default]
+    Transcode,
+    /// The chosen streams of an MPEG-TS source copied into one Matroska
+    /// stream on standard output, with their own timestamps: no video
+    /// encode, no filter, no seek, no attachments or covers. Every stream
+    /// is named by its id (the PID): [`SideTrack::Copy`] with a
+    /// `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
+    /// (the one conversion, lossless, to FLAC) and [`SideTrack::Truehd`],
+    /// which gives two output streams, the TrueHD and then its AC-3 core,
+    /// so every later track's output index moves up by one; read the
+    /// layout from [`PassSpec::track_outputs`]. The source's chapters and
+    /// global metadata are left out; each stream's own metadata is kept.
+    Remux,
+    /// A kind a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PassKind {
+    pub fn is_transcode(&self) -> bool {
+        *self == PassKind::Transcode
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +341,13 @@ pub struct VideoEncode {
     /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pad_even: bool,
+    /// Carry the source's Dolby Vision into the encode: the encoder is told
+    /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
+    /// cannot signal fails the pass instead of losing it. SVT-AV1 and
+    /// libaom only, never at 8 bits. A worker that does not know this field
+    /// is not given a pass that sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dolby_vision: bool,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -925,6 +965,33 @@ pub enum SideTrack {
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
         default: DefaultFlag,
     },
+    /// A remux pass's LPCM audio stream (Blu-ray `pcm_bluray`, which
+    /// Matroska cannot hold as it is), decoded and encoded losslessly to
+    /// FLAC.
+    Lpcm {
+        /// The source stream by its container id.
+        stream_id: u32,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
+    /// A remux pass's HDMV TrueHD audio stream. ffmpeg's MPEG-TS demuxer
+    /// splits the AC-3 core out of the same PID into a second stream with
+    /// the same id, so `0:i:<id>` names both and the track gives two
+    /// output streams, in input order: the TrueHD, then its core. Both are
+    /// copied; the title and default flag go on the TrueHD, and the core
+    /// gets no title and no disposition at all (never the default). The
+    /// consumer leaves the core out when it joins the pieces;
+    /// [`PassSpec::track_outputs`] says where each stream lands.
+    Truehd {
+        /// The TrueHD stream by its container id (the PID).
+        stream_id: u32,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1029,6 +1096,10 @@ impl SubtitleCodec {
 /// The ffmpeg encoder a conversion to SRT uses.
 pub const SRT_ENCODER: &str = "subrip";
 
+/// The ffmpeg decoder and encoder an LPCM track's conversion to FLAC uses.
+pub const LPCM_DECODER: &str = "pcm_bluray";
+pub const FLAC_ENCODER: &str = "flac";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubtitleAction {
@@ -1064,7 +1135,28 @@ fn params(what: &str) -> Result<(), Refusal> {
     no(codes::ENCODER_PARAMS, what.to_string())
 }
 
+/// For each of `tracks`, in order, the indexes of the output streams it
+/// gives in the side stream; see [`PassSpec::track_outputs`].
+pub(crate) fn track_outputs(tracks: &[SideTrack]) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+    tracks.iter().scan(0u32, |next, t| {
+        let start = *next;
+        *next += if matches!(t, SideTrack::Truehd { .. }) { 2 } else { 1 };
+        Some(start..*next)
+    })
+}
+
 impl PassSpec {
+    /// The side stream's layout: for each of [`Self::tracks`], in order,
+    /// the indexes of the output streams it gives. Every track gives one,
+    /// except [`SideTrack::Truehd`], which gives two: the TrueHD, then the
+    /// AC-3 core its PID also carries (copied; the consumer leaves it out
+    /// when it joins the pieces). Each later track's indexes move up by one
+    /// per TrueHD track before it. Attachments and covers, when the pass
+    /// copies them, come after the last range.
+    pub fn track_outputs(&self) -> Vec<std::ops::Range<u32>> {
+        track_outputs(&self.tracks).collect()
+    }
+
     /// What the translator cannot write correctly: kinds this worker does
     /// not know, settings the encoder does not take, contradictory fields,
     /// and values ffmpeg would read differently than the spec means. A pass
@@ -1073,6 +1165,16 @@ impl PassSpec {
     pub fn validate(&self) -> Result<(), Refusal> {
         if self.source.format.demuxer().is_none() {
             return no(codes::FORMAT, "a source format this worker does not know");
+        }
+        match self.kind {
+            PassKind::Transcode => {
+                if let Some(t) = self.tracks.iter().find(|t| matches!(t, SideTrack::Lpcm { .. } | SideTrack::Truehd { .. })) {
+                    let stream = t.source_stream().unwrap_or_default();
+                    return Err(Refusal::new(codes::REMUX, "LPCM and TrueHD tracks belong to a remux pass").with_stream(stream));
+                }
+            }
+            PassKind::Remux => self.validate_remux()?,
+            PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
         }
         if self.video.is_none() && self.tracks.is_empty() {
             return no(codes::BOUNDS, "the pass makes no output");
@@ -1105,6 +1207,45 @@ impl PassSpec {
         }
         for t in &self.tracks {
             t.validate()?;
+        }
+        Ok(())
+    }
+
+    /// What a remux pass cannot do: anything but copying streams of an
+    /// MPEG-TS source named by id, and LPCM to FLAC.
+    fn validate_remux(&self) -> Result<(), Refusal> {
+        let refuse = |why: &str| no(codes::REMUX, format!("a remux pass {why}"));
+        if self.source.format != SourceFormat::Mpegts {
+            return refuse("reads an MPEG-TS source only");
+        }
+        if self.video.is_some() {
+            return refuse("encodes no video");
+        }
+        if self.source.seek_cs != 0 {
+            return refuse("reads its source from the start");
+        }
+        if self.attachments || self.covers {
+            return refuse("carries no attachments or covers");
+        }
+        let mut ids = Vec::with_capacity(self.tracks.len());
+        for t in &self.tracks {
+            let stream = t.source_stream().unwrap_or_default();
+            let why = match t {
+                SideTrack::Copy { stream_id: None, .. } => Some("names every stream by its id"),
+                SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
+                SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
+                SideTrack::Opus { .. } => Some("encodes no audio but LPCM to FLAC"),
+                SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
+            };
+            if let Some(why) = why {
+                return Err(Refusal::new(codes::REMUX, format!("a remux pass {why}")).with_stream(stream));
+            }
+            if t.stream_id().is_some() {
+                if ids.contains(&stream) {
+                    return Err(Refusal::new(codes::REMUX, "a remux pass copies each stream once").with_stream(stream));
+                }
+                ids.push(stream);
+            }
         }
         Ok(())
     }
@@ -1440,6 +1581,16 @@ impl VideoEncode {
             }
             BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
         }
+        if self.dolby_vision {
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {
+                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1 and libaom only");
+            }
+            // ffmpeg signals Dolby Vision on AV1 only for a 10-bit 4:2:0
+            // picture.
+            if self.bit_depth == BitDepth::Eight {
+                return no(codes::DOLBY_VISION, "Dolby Vision needs a 10-bit picture");
+            }
+        }
         if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
             return no(codes::BOUNDS, "the trim is past the bound");
         }
@@ -1476,6 +1627,7 @@ impl SideTrack {
     pub fn source_stream(&self) -> Option<u32> {
         match self {
             SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. } => Some(stream_id.unwrap_or(*stream)),
+            SideTrack::Lpcm { stream_id, .. } | SideTrack::Truehd { stream_id, .. } => Some(*stream_id),
             SideTrack::Unknown => None,
         }
     }
@@ -1483,6 +1635,18 @@ impl SideTrack {
     pub fn stream_id(&self) -> Option<u32> {
         match self {
             SideTrack::Copy { stream_id, .. } | SideTrack::Opus { stream_id, .. } => *stream_id,
+            SideTrack::Lpcm { stream_id, .. } | SideTrack::Truehd { stream_id, .. } => Some(*stream_id),
+            SideTrack::Unknown => None,
+        }
+    }
+
+    /// The track's title and default flag; None for `Unknown`.
+    pub fn labels(&self) -> Option<(&Title, DefaultFlag)> {
+        match self {
+            SideTrack::Copy { title, default, .. }
+            | SideTrack::Opus { title, default, .. }
+            | SideTrack::Lpcm { title, default, .. }
+            | SideTrack::Truehd { title, default, .. } => Some((title, *default)),
             SideTrack::Unknown => None,
         }
     }
@@ -1510,6 +1674,12 @@ impl SideTrack {
                 // The snap divides by the spacing and steps by the frame.
                 if resume.is_some_and(|g| g.spacing <= 0 || g.frame <= 0) {
                     return no(codes::BOUNDS, "an Opus resume grid with no spacing or frame");
+                }
+            }
+            SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } => {
+                check_title(title, named)?;
+                if *default == DefaultFlag::Unknown {
+                    return no(codes::SPEC, "a default flag this worker does not know");
                 }
             }
             SideTrack::Unknown => return no(codes::SPEC, "a side track kind this worker does not know"),
