@@ -445,26 +445,45 @@ fn x265_mastering(m: &MasteringDisplay) -> String {
     format!("G{}B{}R{}WP{}L({},{})", c(m.green), c(m.blue), c(m.red), c(m.white), m.max_luminance, m.min_luminance)
 }
 
-fn colour(out: &mut Out, c: &Colour) {
-    if let Some(p) = c.primaries {
-        out.opt("-color_primaries", if p == Primaries::Bt2020 { "bt2020" } else { "bt709" });
+/// The colour description as `setparams` writes it onto the frames: the
+/// encoder and the muxer take theirs from the frames, so the bitstream and
+/// the container both carry it. Only what the plan states is set; the rest
+/// keeps what the decoder gave. Nothing is converted: ffmpeg's output
+/// options (`-colorspace`, `-color_range`) would make the graph convert the
+/// pixels to them, and `-color_primaries` and `-color_trc` are overwritten
+/// by the frames' own values.
+fn colour_params(c: &Colour) -> Option<String> {
+    let mut opts = vec![];
+    if let Some(p) = c.primaries.and_then(|p| match p {
+        Primaries::Bt709 => Some("bt709"),
+        Primaries::Bt2020 => Some("bt2020"),
+        Primaries::Unknown => None,
+    }) {
+        opts.push(("color_primaries", p.to_string()));
     }
-    if let Some(t) = c.transfer {
-        out.opt(
-            "-color_trc",
-            match t {
-                Transfer::Smpte2084 => "smpte2084",
-                Transfer::AribStdB67 => "arib-std-b67",
-                _ => "bt709",
-            },
-        );
+    if let Some(t) = c.transfer.and_then(|t| match t {
+        Transfer::Bt709 => Some("bt709"),
+        Transfer::Smpte2084 => Some("smpte2084"),
+        Transfer::AribStdB67 => Some("arib-std-b67"),
+        Transfer::Unknown => None,
+    }) {
+        opts.push(("color_trc", t.to_string()));
     }
-    if let Some(m) = c.matrix {
-        out.opt("-colorspace", if m == Matrix::Bt2020Nc { "bt2020nc" } else { "bt709" });
+    if let Some(m) = c.matrix.and_then(|m| match m {
+        Matrix::Bt709 => Some("bt709"),
+        Matrix::Bt2020Nc => Some("bt2020nc"),
+        Matrix::Unknown => None,
+    }) {
+        opts.push(("colorspace", m.to_string()));
     }
-    if let Some(r) = c.range {
-        out.opt("-color_range", if r == Range::Pc { "pc" } else { "tv" });
+    if let Some(r) = c.range.and_then(|r| match r {
+        Range::Tv => Some("tv"),
+        Range::Pc => Some("pc"),
+        Range::Unknown => None,
+    }) {
+        opts.push(("range", r.to_string()));
     }
+    (!opts.is_empty()).then(|| filter("setparams", &opts))
 }
 
 /// Windows reserves these device names in any folder, with any extension.
@@ -513,7 +532,17 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
         None => None,
     };
-    let frames = spec.video.as_ref().map(|v| frames(v, dialect, ctx.filters));
+    let frames = spec.video.as_ref().map(|v| {
+        let mut f = frames(v, dialect, ctx.filters);
+        // Last, on the frames the encoder takes. A build without the
+        // filter gets no colour step: the frames keep the decoder's
+        // description, which is the source's wherever ffmpeg reads it as
+        // the plan does.
+        if ctx.filters.has("setparams") != Some(false) {
+            f.steps.extend(v.colour.as_ref().and_then(colour_params));
+        }
+        f
+    });
     if let (Some(v), Some(f)) = (&spec.video, &frames) {
         let accel = match &v.decode {
             Decode::Hardware { device } => {
@@ -768,9 +797,6 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     }
     if let Some(g) = v.key_interval {
         out.opt("-g", g.to_string());
-    }
-    if let Some(c) = &v.colour {
-        colour(out, c);
     }
     let mut params = vec![];
     let hdr = v.hdr.unwrap_or_default();

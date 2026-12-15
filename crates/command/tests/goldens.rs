@@ -17,7 +17,7 @@ fn devices() -> HashMap<String, String> {
 
 /// Every filter the translator writes: a build that lists them all.
 const EVERY_FILTER: &[&str] =
-    &["trim", "crop", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample", "aformat"];
+    &["trim", "crop", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "setparams", "asetpts", "atrim", "aresample", "aformat"];
 
 fn listing(without: &[&str]) -> Vec<String> {
     EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
@@ -765,6 +765,25 @@ fn expected(name: char) -> Vec<String> {
             }
         }
     }
+    // The colour description goes onto the frames, last in the video's
+    // filters, instead of as output options that convert the pixels.
+    let mut colour = vec![];
+    for (flag, key) in [("-color_primaries", "color_primaries"), ("-color_trc", "color_trc"), ("-colorspace", "colorspace"), ("-color_range", "range")] {
+        if let Some(at) = v.iter().position(|a| a == flag) {
+            colour.push(format!("{key}={}", v[at + 1]));
+            v.drain(at..at + 2);
+        }
+    }
+    if !colour.is_empty() {
+        let step = format!("setparams={}", colour.join(":"));
+        match v.iter().position(|a| a == "-vf") {
+            Some(at) => v[at + 1] = format!("{},{step}", v[at + 1]),
+            None => {
+                let at = v.iter().position(|a| a == "-c:v").unwrap();
+                v.splice(at..at, ["-vf".to_string(), step]);
+            }
+        }
+    }
     // The video encoder takes the demuxer's time base.
     if let Some(at) = v.iter().position(|a| a == "passthrough") {
         v.splice(at + 1..at + 1, ["-enc_time_base:v", "demux"].map(String::from));
@@ -919,14 +938,6 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
             "30",
             "-g",
             "240",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "smpte2084",
-            "-colorspace",
-            "bt2020nc",
-            "-color_range",
-            "tv",
             "-svtav1-params",
             "tune=2:film-grain=8:mastering-display=G(0.17000,0.79700)B(0.13100,0.04600)R(0.70800,0.29200)WP(0.31270,0.32900)L(1000.0000,0.0050):content-light=1000,400",
             "-force_key_frames",
@@ -952,8 +963,6 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
             "20",
             "-tune",
             "grain",
-            "-color_primaries",
-            "bt709",
             "-x265-params",
             "master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,400",
         ]
@@ -1000,14 +1009,6 @@ fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
             "6",
             "-crf",
             "30",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "smpte2084",
-            "-colorspace",
-            "bt2020nc",
-            "-color_range",
-            "tv",
             "-svtav1-params",
             "content-light=1000,400",
             "-dolbyvision",
@@ -1690,7 +1691,8 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
     let open =
         |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
     const SW_TEN: &str = "format=pix_fmts=yuv420p10le";
-    const SW_EIGHT: &str = "format=pix_fmts=yuv420p";
+    // Eight bits needs a picture stated as SDR, which goes onto the frames.
+    const SW_EIGHT: &str = "format=pix_fmts=yuv420p,setparams=color_trc=bt709";
     const SW_SOURCE: &str = "format=pix_fmts=yuv420p|yuv420p10le";
     const P010: &str = "format=pix_fmts=p010le";
     type Row = (VideoEncoder, Os, Decode, BitDepth, Vec<String>, Option<&'static str>);
@@ -3039,4 +3041,38 @@ fn a_remux_pass_round_trips_and_names_its_field() {
     }
     let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mpegts"},"tracks":[{"kind":"copy","stream":0}]}"#).unwrap();
     assert_eq!(older.kind, PassKind::Transcode);
+}
+
+/// The plan's colour description is set on the frames the encoder takes,
+/// last in the video's filters, so the encoder and the muxer write it as
+/// stated. No output option asks the graph to convert the pixels to it.
+/// Only what the plan states is set. A build without `setparams` writes no
+/// colour step: the frames keep the decoder's description.
+#[test]
+fn the_plans_colour_is_set_on_the_frames_without_converting_them() {
+    let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
+    let vf = |c: &Command| c.argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone());
+    let stated = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv";
+    for encoder in VideoEncoder::ALL.iter().copied().filter(|e| e.is_software()) {
+        let spec = tuned(encoder, |v| {
+            v.colour = Some(colour);
+            v.bit_depth = BitDepth::Ten;
+        });
+        let c = linux(&spec).unwrap();
+        assert_eq!(vf(&c), Some(format!("format=pix_fmts=yuv420p10le,{stated}")), "{encoder:?}");
+        for flag in ["-color_primaries", "-color_trc", "-colorspace", "-color_range"] {
+            assert!(!c.argv.iter().any(|a| a == flag), "{encoder:?} {flag}");
+        }
+        let without = listing(&["setparams"]);
+        let bare = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap();
+        assert_eq!(vf(&bare), Some("format=pix_fmts=yuv420p10le".to_string()), "{encoder:?}");
+    }
+    let partly = tuned(VideoEncoder::X265, |v| v.colour = Some(Colour { transfer: Some(Transfer::AribStdB67), ..Colour::default() }));
+    assert_eq!(vf(&linux(&partly).unwrap()), Some("format=pix_fmts=yuv420p|yuv420p10le,setparams=color_trc=arib-std-b67".to_string()));
+    // On a hardware encoder the step comes after the upload.
+    let vaapi = tuned(VideoEncoder::HevcVaapi, |v| {
+        v.colour = Some(colour);
+        v.bit_depth = BitDepth::Ten;
+    });
+    assert!(vf(&linux(&vaapi).unwrap()).unwrap().ends_with(&format!("hwupload,{stated}")));
 }
