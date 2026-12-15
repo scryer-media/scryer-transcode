@@ -336,11 +336,12 @@ pub struct VideoEncode {
     /// The number of the pass's first segment.
     #[serde(default)]
     pub first_segment: u32,
-    /// Pad the picture to an even width and height before the encoder, one
-    /// row or column of the edge colour where the source's is odd: x265
-    /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
+    /// Crop the picture to an even width and height before the encoder,
+    /// leaving out the last row or column where the source's is odd: x265
+    /// refuses a 4:2:0 picture with an odd size. The pixel aspect ratio is
+    /// kept, so the picture keeps its shape. Needs the `crop` filter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pad_even: bool,
+    pub crop_even: bool,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
     /// cannot signal fails the pass instead of losing it. SVT-AV1 and
@@ -1490,10 +1491,10 @@ impl VideoEncode {
             }
             Decode::Unknown => return no(codes::SPEC, "a decode kind this worker does not know"),
         }
-        if self.pad_even && !e.is_software() {
-            // Padding runs on frames in memory, which only a software
+        if self.crop_even && !e.is_software() {
+            // Cropping runs on frames in memory, which only a software
             // encoder takes.
-            return params("padding to an even size needs a software encoder");
+            return params("cropping to an even size needs a software encoder");
         }
         match self.rate {
             None => {}

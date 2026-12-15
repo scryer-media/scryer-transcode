@@ -34,8 +34,8 @@ pub const PROBE: &str = "probe";
 pub const THREADS: &str = "threads";
 /// `VideoEncode.cap`.
 pub const RATE_CAP: &str = "rate_cap";
-/// `VideoEncode.pad_even`.
-pub const PAD_EVEN: &str = "pad_even";
+/// `VideoEncode.crop_even`.
+pub const CROP_EVEN: &str = "crop_even";
 /// `PassSpec.covers`.
 pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
@@ -126,7 +126,7 @@ pub const ALL: &[&str] = &[
     PROBE,
     THREADS,
     RATE_CAP,
-    PAD_EVEN,
+    CROP_EVEN,
     COVERS,
     VIDEOTOOLBOX_HDR,
     DOLBY_VISION,
@@ -202,8 +202,8 @@ impl PassSpec {
         if self.video.as_ref().is_some_and(|v| v.cap.is_some()) {
             add(RATE_CAP);
         }
-        if self.video.as_ref().is_some_and(|v| v.pad_even) {
-            add(PAD_EVEN);
+        if self.video.as_ref().is_some_and(|v| v.crop_even) {
+            add(CROP_EVEN);
         }
         if self.covers {
             add(COVERS);
@@ -360,7 +360,7 @@ mod tests {
             key_frames_us: vec![],
             cuts_us: vec![],
             first_segment: 0,
-            pad_even: false,
+            crop_even: false,
             dolby_vision: false,
         };
         let pass = |video: &VideoEncode| PassSpec {
@@ -412,7 +412,7 @@ mod tests {
                 key_frames_us: vec![],
                 cuts_us: vec![],
                 first_segment: 0,
-                pad_even: false,
+                crop_even: false,
                 dolby_vision: false,
             });
             assert_eq!(p.fields_used(), named, "{encoder:?}");

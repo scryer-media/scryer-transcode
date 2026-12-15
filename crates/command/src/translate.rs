@@ -726,10 +726,14 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     // onto one tick. Encoders still read the frame rate for rate control.
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
-    if v.pad_even {
-        // Before the format conversion, on the decoded picture; a no-op
-        // where both sides are already even.
-        chain.push(filter("pad", &[("width", "ceil(iw/2)*2".into()), ("height", "ceil(ih/2)*2".into())]));
+    if v.crop_even {
+        // Before the format conversion, on the decoded picture: the last
+        // row or column goes, nothing is resampled and the pixel aspect
+        // ratio stays; a no-op where both sides are already even.
+        chain.push(filter(
+            "crop",
+            &[("w", "floor(iw/2)*2".into()), ("h", "floor(ih/2)*2".into()), ("x", "0".into()), ("y", "0".into())],
+        ));
     }
     chain.extend_from_slice(steps);
     if !chain.is_empty() {
