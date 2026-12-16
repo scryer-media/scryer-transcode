@@ -247,6 +247,7 @@ mod tests {
             covers: false,
             kind: Default::default(),
             audio_arguments: Vec::new(),
+            length_us: None,
         };
         let mut digest = [0u8; 32];
         digest[0] = 1;

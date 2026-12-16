@@ -681,7 +681,7 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     }
     let mut segment_list = None;
     if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
-        video(&mut out, v, name, &f.steps, dialect, spec.threads);
+        video(&mut out, v, name, &f.steps, dialect, spec.threads, spec.length_us);
         segment_list = Some(SEGMENT_LIST);
     }
     for t in &spec.tracks {
@@ -794,7 +794,7 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
     }
 }
 
-fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>) {
+fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>, length_us: Option<u64>) {
     // `V`, not `v`: an attached picture (cover art) is a video stream too.
     let map = match (v.stream_id, v.stream) {
         (Some(id), _) => format!("0:i:{id}"),
@@ -807,7 +807,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     // onto one tick. Encoders still read the frame rate for rate control.
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
     if let Some(args) = &v.expert {
-        expert_video(out, v, args, steps, dialect);
+        expert_video(out, v, args, steps, dialect, length_us);
         return;
     }
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
@@ -921,7 +921,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
 /// upload to the encoder's device in one `-vf`, then the operator's other
 /// options, which name the encoder. The pass's key frames and segments come
 /// after them, so the operator's options cannot move a cut.
-fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String], dialect: &Dialect) {
+fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String], dialect: &Dialect, length_us: Option<u64>) {
     let (written, rest) = crate::expert::video_filter(args);
     let before: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     for f in before.iter().chain(steps) {
@@ -956,7 +956,51 @@ fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String
     for a in rest {
         out.written(a);
     }
+    // After the operator's options: the pass's bound, whatever they ask.
+    // ffmpeg counts it from the output's first frame.
+    if let Some(length) = length_us {
+        out.opt("-t", micros(length));
+    }
     segment_output(out, v, dialect);
+}
+
+/// An Expert profile's audio options, which encode every audio track of the
+/// side stream (each is encoded: a copied audio track would refuse the
+/// filter). The operator's `-af` chain goes last, with the pass's bound
+/// after it: `atrim` counts from each track's first sample, so a padding
+/// filter cannot make the audio endless. Not `-t`: under `-copyts` ffmpeg
+/// would cut the side stream's copied tracks on the source's own
+/// timestamps, which need not start near zero.
+fn expert_audio(out: &mut Out, args: &[String], length_us: Option<u64>) {
+    let (written, rest) = crate::expert::audio_filter(args);
+    for a in rest {
+        out.written(a);
+    }
+    let bound = length_us.map(|length| filter("atrim", &[("duration", micros(length))]));
+    let mut value = String::new();
+    let mut within = None;
+    if let Some(w) = written.filter(|w| !w.is_empty()) {
+        within = Some(0..w.len());
+        value.push_str(w);
+    }
+    if let Some(bound) = bound {
+        if !value.is_empty() {
+            value.push(',');
+        }
+        value.push_str(&bound);
+        if !out.used.iter().any(|u| u == "atrim") {
+            out.used.push("atrim".to_string());
+        }
+    }
+    if value.is_empty() {
+        return;
+    }
+    out.push("-af");
+    let whole = within.as_ref().is_some_and(|r| r.end == value.len());
+    out.push(value);
+    if let Some(r) = within {
+        *out.written.last_mut().expect("pushed") = if whole { Written::Whole } else { Written::Within(r) };
+    }
 }
 
 /// The forced key frames and the segment muxer every encoded video ends
@@ -1072,8 +1116,8 @@ fn side(out: &mut Out, spec: &PassSpec) {
     // Before the pass's own codec options, which name each copied track
     // and so win over the operator's (`-c:a`) for it: the last option that
     // matches a stream is the one ffmpeg takes.
-    for a in &spec.audio_arguments {
-        out.written(a);
+    if !spec.audio_arguments.is_empty() {
+        expert_audio(out, &spec.audio_arguments, spec.length_us);
     }
     if remux {
         // The joined file gets its chapters and title from Scryer; each

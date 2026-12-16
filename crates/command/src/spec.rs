@@ -243,6 +243,15 @@ pub struct PassSpec {
     /// the encode. Empty: the pass has none, and no `Audio` track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_arguments: Vec<String>,
+    /// The longest an Expert side's encoded output may run, in
+    /// microseconds from its first frame or sample: the source's duration
+    /// and a margin. The Expert video stops there (`-t` on its output) and
+    /// so does each audio track the audio arguments encode (`atrim` after
+    /// their filters), whatever the arguments ask, so a filter that pads
+    /// without end (`tpad`, `apad`) cannot make the encode endless. Needed
+    /// by every pass with Expert arguments; other passes leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_us: Option<u64>,
 }
 
 /// What a pass makes of its source.
@@ -1251,6 +1260,10 @@ impl PassSpec {
             }
             PassKind::Remux => self.validate_remux()?,
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
+        }
+        let expert = self.video.as_ref().is_some_and(|v| v.expert.is_some()) || !self.audio_arguments.is_empty();
+        if expert && self.length_us.is_none_or(|end| end == 0) {
+            return no(codes::BOUNDS, "a pass with Expert arguments needs the longest its outputs may run");
         }
         let expert_audio = self.tracks.iter().find(|t| matches!(t, SideTrack::Audio { .. }));
         match (expert_audio, self.audio_arguments.is_empty()) {

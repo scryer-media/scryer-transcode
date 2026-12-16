@@ -93,6 +93,7 @@ fn side_pass(format: SourceFormat, tracks: Vec<SideTrack>) -> PassSpec {
         covers: false,
         kind: Default::default(),
         audio_arguments: Vec::new(),
+        length_us: None,
     }
 }
 

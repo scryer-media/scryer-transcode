@@ -743,6 +743,7 @@ mod tests {
             covers: false,
             kind: Default::default(),
             audio_arguments: Vec::new(),
+            length_us: None,
         };
         let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();

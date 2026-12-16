@@ -125,6 +125,8 @@ pub const NOISE_SYNTHESIS: &str = "noise_synthesis";
 pub const EXPERT_VIDEO: &str = "expert_video";
 /// `PassSpec.audio_arguments`, with its `audio` side tracks.
 pub const EXPERT_AUDIO: &str = "expert_audio";
+/// `PassSpec.length_us`: the bound on an Expert pass's encoded outputs.
+pub const EXPERT_LENGTH: &str = "expert_length";
 
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
@@ -181,6 +183,7 @@ pub const ALL: &[&str] = &[
     NOISE_SYNTHESIS,
     EXPERT_VIDEO,
     EXPERT_AUDIO,
+    EXPERT_LENGTH,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -248,6 +251,9 @@ impl PassSpec {
         }
         if !self.audio_arguments.is_empty() || self.tracks.iter().any(|t| matches!(t, SideTrack::Audio { .. })) {
             add(EXPERT_AUDIO);
+        }
+        if self.length_us.is_some() {
+            add(EXPERT_LENGTH);
         }
         if let Some(v) = &self.video {
             if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
@@ -351,6 +357,7 @@ mod tests {
             covers: false,
             kind: Default::default(),
             audio_arguments: Vec::new(),
+            length_us: None,
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -408,6 +415,7 @@ mod tests {
             covers: false,
             kind: Default::default(),
             audio_arguments: Vec::new(),
+            length_us: None,
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
@@ -425,6 +433,7 @@ mod tests {
             covers: true,
             kind: Default::default(),
             audio_arguments: Vec::new(),
+            length_us: None,
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
         assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);

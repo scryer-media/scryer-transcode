@@ -89,6 +89,7 @@ fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: 
         covers: false,
         kind: Default::default(),
         audio_arguments: Vec::new(),
+        length_us: None,
     }
 }
 
@@ -3271,6 +3272,12 @@ fn video_options(c: &Command) -> Vec<String> {
     c.argv[start..end].to_vec()
 }
 
+/// `spec` with the bound an Expert pass needs: an hour of source.
+fn ended(mut spec: PassSpec) -> PassSpec {
+    spec.length_us = Some(3_600_000_000);
+    spec
+}
+
 #[test]
 fn expert_video_arguments_stand_in_for_the_typed_settings() {
     let v = VideoEncode {
@@ -3278,7 +3285,7 @@ fn expert_video_arguments_stand_in_for_the_typed_settings() {
         cut_every_us: Some(150_000_337),
         ..video(VideoEncoder::X265)
     };
-    let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![copy(1, None)])).unwrap();
+    let c = linux(&ended(pass(SourceFormat::Matroska, 0, Some(v.clone()), vec![copy(1, None)]))).unwrap();
     let expected = words(&[
         "-c:v",
         "libx265",
@@ -3290,6 +3297,8 @@ fn expert_video_arguments_stand_in_for_the_typed_settings() {
         "aq-mode=3",
         "-pix_fmt",
         "yuv420p10le",
+        "-t",
+        "3600.000000",
         "-force_key_frames",
         "expr:gte(t,n_forced*150.000337)",
         "-forced-idr",
@@ -3318,6 +3327,9 @@ fn expert_video_arguments_stand_in_for_the_typed_settings() {
         let operator = (start..start + 10).contains(&i);
         assert_eq!(*w == Written::Whole, operator, "argument {i}: {}", c.shown[i]);
     }
+    // The bound is the pass's, after the operator's options: an Expert
+    // pass without one is refused.
+    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![copy(1, None)])).unwrap_err().code, codes::BOUNDS);
 }
 
 #[test]
@@ -3327,7 +3339,7 @@ fn an_expert_filter_chain_runs_between_the_trim_and_the_upload() {
         trim_us: Some(2_000_000),
         ..video(VideoEncoder::HevcVaapi)
     };
-    let c = linux(&pass(SourceFormat::Matroska, 100, Some(v), vec![])).unwrap();
+    let c = linux(&ended(pass(SourceFormat::Matroska, 100, Some(v), vec![]))).unwrap();
     let at = c.argv.iter().position(|a| a == "-vf").unwrap();
     let chain = &c.argv[at + 1];
     assert_eq!(chain, "trim=start=2.000000,hqdn3d=2,unsharp,format=pix_fmts=nv12|p010le,hwupload");
@@ -3339,14 +3351,14 @@ fn an_expert_filter_chain_runs_between_the_trim_and_the_upload() {
     assert_eq!(c.argv[at + 2..at + 6], words(&["-c:v", "hevc_vaapi", "-qp", "24"]));
     // A chain that is all the operator's is all written.
     let v = VideoEncode { expert: Some(words(&["-vf", "hqdn3d=2", "-c:v", "libsvtav1"])), ..video(VideoEncoder::SvtAv1) };
-    let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+    let c = linux(&ended(pass(SourceFormat::Matroska, 0, Some(v), vec![]))).unwrap();
     let at = c.argv.iter().position(|a| a == "-vf").unwrap();
     assert_eq!((c.argv[at + 1].as_str(), &c.written[at + 1]), ("hqdn3d=2", &Written::Whole));
 }
 
 #[test]
 fn expert_video_arguments_must_name_the_pass_encoder_and_leave_the_typed_settings_unset() {
-    let refused = |v: VideoEncode| linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap_err().code;
+    let refused = |v: VideoEncode| linux(&ended(pass(SourceFormat::Matroska, 0, Some(v), vec![]))).unwrap_err().code;
     let args = Some(words(&["-c:v", "libx265", "-crf", "20"]));
     assert_eq!(refused(VideoEncode { expert: args.clone(), ..video(VideoEncoder::SvtAv1) }), codes::EXPERT_ARGUMENTS);
     assert_eq!(refused(VideoEncode { expert: args.clone(), rate: Some(RateControl::Crf { value: 20 }), ..video(VideoEncoder::X265) }), codes::EXPERT_ARGUMENTS);
@@ -3371,24 +3383,56 @@ fn expert_video_arguments_must_name_the_pass_encoder_and_leave_the_typed_setting
 #[test]
 fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     let audio = |stream| SideTrack::Audio { stream, stream_id: None, title: Default::default(), default: Default::default() };
-    let mut spec = pass(SourceFormat::Matroska, 0, None, vec![copy(0, None), audio(1), audio(2), copy(3, None)]);
+    let mut spec = ended(pass(SourceFormat::Matroska, 0, None, vec![copy(0, None), audio(1), audio(2), copy(3, None)]));
     spec.audio_arguments = words(&["-c:a", "libopus", "-b:a", "128k", "-ac", "2"]);
     let c = linux(&spec).unwrap();
     let side = &c.argv[c.argv.iter().position(|a| a == "-map").unwrap()..];
-    let expected =
-        words(&["-map", "0:0", "-map", "0:1", "-map", "0:2", "-map", "0:3", "-c:a", "libopus", "-b:a", "128k", "-ac", "2", "-c:0", "copy", "-c:3", "copy"]);
+    let expected = words(&[
+        "-map",
+        "0:0",
+        "-map",
+        "0:1",
+        "-map",
+        "0:2",
+        "-map",
+        "0:3",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "128k",
+        "-ac",
+        "2",
+        "-af",
+        "atrim=duration=3600.000000",
+        "-c:0",
+        "copy",
+        "-c:3",
+        "copy",
+    ]);
     assert_eq!(side[..expected.len()], expected);
     let at = c.argv.iter().position(|a| a == "-c:a").unwrap();
     assert!(c.written[at..at + 6].iter().all(|w| *w == Written::Whole));
     assert!(c.written[..at].iter().chain(&c.written[at + 6..]).all(|w| *w == Written::None));
+    // The bound comes after the operator's own chain, which is marked
+    // within it.
+    let mut padded = spec.clone();
+    padded.audio_arguments = words(&["-c:a", "libopus", "-af", "apad,volume=2"]);
+    let c = linux(&padded).unwrap();
+    let af = c.argv.iter().position(|a| a == "-af").unwrap();
+    assert_eq!(c.argv[af + 1], "apad,volume=2,atrim=duration=3600.000000");
+    assert_eq!(c.written[af + 1], Written::Within(0.."apad,volume=2".len()));
+    assert_eq!(c.argv[af - 2..af], words(&["-c:a", "libopus"]));
 
     let refused = |s: &PassSpec| linux(s).unwrap_err().code;
     let mut none = spec.clone();
     none.audio_arguments.clear();
     assert_eq!(refused(&none), codes::EXPERT_ARGUMENTS);
-    let mut unused = pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)]);
+    let mut unused = ended(pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)]));
     unused.audio_arguments = words(&["-c:a", "libopus"]);
     assert_eq!(refused(&unused), codes::EXPERT_ARGUMENTS);
+    let mut endless = spec.clone();
+    endless.length_us = None;
+    assert_eq!(refused(&endless), codes::BOUNDS);
     let mut seek = spec.clone();
     seek.source.seek_cs = 500;
     assert_eq!(refused(&seek), codes::BOUNDS);
@@ -3398,5 +3442,5 @@ fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     let mut subtitles = spec.clone();
     subtitles.audio_arguments.push("-sn".into());
     assert_eq!(refused(&subtitles), codes::EXPERT_OPTION);
-    assert_eq!(spec.fields_used(), vec![fields::EXPERT_AUDIO]);
+    assert_eq!(spec.fields_used(), vec![fields::EXPERT_AUDIO, fields::EXPERT_LENGTH]);
 }

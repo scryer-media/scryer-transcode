@@ -518,13 +518,6 @@ struct Opt<'a> {
     value: Option<&'a str>,
 }
 
-impl Opt<'_> {
-    /// The stream specifier after the name (`a:0` of `b:a:0`), if any.
-    fn specifier(&self) -> Option<&str> {
-        self.name.split_once(':').map(|(_, s)| s)
-    }
-}
-
 fn fftools(name: &str) -> Option<(&'static str, Arity)> {
     FFTOOLS.iter().find(|(n, _)| *n == name).copied()
 }
@@ -661,13 +654,23 @@ pub fn video_encoder(args: &[String]) -> Option<&str> {
 /// The video arguments split into the filter chain they set (`-vf`) and
 /// every other option, in order. Arguments [`check`] refuses have none.
 pub(crate) fn video_filter(args: &[String]) -> (Option<&str>, Vec<&str>) {
-    let Ok(options) = walk(args, Side::Video) else {
+    side_filter(args, Side::Video, "vf")
+}
+
+/// The audio arguments split into the filter chain they set (`-af`) and
+/// every other option, in order. Arguments [`check`] refuses have none.
+pub(crate) fn audio_filter(args: &[String]) -> (Option<&str>, Vec<&str>) {
+    side_filter(args, Side::Audio, "af")
+}
+
+fn side_filter<'a>(args: &'a [String], side: Side, name: &'static str) -> (Option<&'a str>, Vec<&'a str>) {
+    let Ok(options) = walk(args, side) else {
         return (None, Vec::new());
     };
     let mut filter = None;
     let mut rest = Vec::new();
     for o in options {
-        if o.kind == Kind::Fftools("vf") {
+        if o.kind == Kind::Fftools(name) {
             filter = o.value;
             continue;
         }
