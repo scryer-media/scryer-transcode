@@ -246,6 +246,11 @@ fn encode_args(source: &str, encoder: &str, family: HwFamily, node: Option<&str>
         // (VideoToolbox does when asked for `main`); with it, it fails.
         a.extend(strings(&["-profile:v", "main10"]));
     }
+    if family == HwFamily::Nvenc {
+        // Passes set these on every NVENC encode, and the encoder refuses
+        // to open on a GPU without lookahead.
+        a.extend(strings(&scryer_transcode_command::NVENC_QUALITY));
+    }
     a.extend(strings(&["-f", "matroska"]));
     a.push(out.to_string_lossy().into_owned());
     a
@@ -621,7 +626,8 @@ esac
             ("av1_vaapi", HwFamily::Vaapi, Some("/dev/dri/renderD128"), "format=p010le,hwupload -c:v av1_vaapi"),
             ("hevc_qsv", HwFamily::Qsv, Some("/dev/dri/renderD128"), "format=p010le,hwupload=extra_hw_frames=64 -c:v hevc_qsv -profile:v main10"),
             ("av1_vulkan", HwFamily::Vulkan, None, "format=p010le,hwupload -c:v av1_vulkan"),
-            ("hevc_nvenc", HwFamily::Nvenc, None, "format=p010le -c:v hevc_nvenc -profile:v main10"),
+            // The options every NVENC pass sets, which fail where the GPU lacks them.
+            ("hevc_nvenc", HwFamily::Nvenc, None, "format=p010le -c:v hevc_nvenc -profile:v main10 -rc-lookahead 32 -spatial-aq 1"),
             ("hevc_videotoolbox", HwFamily::Videotoolbox, None, "format=p010le -c:v hevc_videotoolbox -profile:v main10"),
         ];
         for (enc, family, node, want) in cases {

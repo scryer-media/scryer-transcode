@@ -130,6 +130,21 @@ pub enum Codec {
 }
 
 impl VideoEncoder {
+    /// The values [`RateControl::Quality`] takes on the encoder, lowest to
+    /// highest as ffmpeg's options bound them; `None` for an encoder with
+    /// no such mode here. Lower is better on every encoder but
+    /// VideoToolbox. AV1 over VAAPI has none: its value is an ICQ quality
+    /// or a quantiser index by the driver's mode, two scales.
+    pub fn quality_range(self) -> Option<std::ops::RangeInclusive<u8>> {
+        match self {
+            Self::Av1Qsv | Self::HevcQsv | Self::HevcVaapi => Some(1..=51),
+            Self::HevcAmf | Self::HevcVulkan => Some(0..=51),
+            Self::Av1Amf | Self::Av1Vulkan => Some(0..=255),
+            Self::HevcVideotoolbox => Some(1..=100),
+            _ => None,
+        }
+    }
+
     pub const ALL: [VideoEncoder; 14] = [
         Self::SvtAv1,
         Self::Aom,
@@ -402,6 +417,12 @@ pub enum RateControl {
     Crf { value: u8 },
     /// NVENC constant quality, 0..=63.
     Cq { value: u8 },
+    /// Another hardware encoder's constant quality, on its own scale (see
+    /// [`VideoEncoder::quality_range`]): Intel QSV's ICQ, VAAPI's quality
+    /// (ICQ where the driver has it, else a constant QP), AMF's and
+    /// Vulkan's constant QP, and VideoToolbox's quality, which only Apple
+    /// silicon takes.
+    Quality { value: u8 },
     /// Target bit rate, bits per second.
     Bitrate { bits_per_second: u32 },
     #[serde(other)]
@@ -1527,6 +1548,11 @@ impl VideoEncode {
                     return params("constant quality is NVENC's, 0 to 63");
                 }
             }
+            Some(RateControl::Quality { value }) => match e.quality_range() {
+                Some(range) if range.contains(&value) => {}
+                Some(_) => return params("the constant quality is out of the encoder's range"),
+                None => return params("the encoder has no constant quality mode here"),
+            },
             Some(RateControl::Bitrate { bits_per_second }) => {
                 // ffmpeg reads 0 as "the encoder's default", not a rate.
                 if bits_per_second == 0 {

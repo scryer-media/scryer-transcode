@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassKind, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
+use crate::spec::{BitDepth, DefaultFlag, PassKind, PassSpec, RateControl, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -34,6 +34,8 @@ pub const PROBE: &str = "probe";
 pub const THREADS: &str = "threads";
 /// `VideoEncode.cap`.
 pub const RATE_CAP: &str = "rate_cap";
+/// `RateControl::Quality`.
+pub const RATE_QUALITY: &str = "rate_quality";
 /// `VideoEncode.crop_even`.
 pub const CROP_EVEN: &str = "crop_even";
 /// `PassSpec.covers`.
@@ -130,6 +132,7 @@ pub const ALL: &[&str] = &[
     PROBE,
     THREADS,
     RATE_CAP,
+    RATE_QUALITY,
     CROP_EVEN,
     COVERS,
     VIDEOTOOLBOX_HDR,
@@ -207,6 +210,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.cap.is_some()) {
             add(RATE_CAP);
+        }
+        if self.video.as_ref().is_some_and(|v| matches!(v.rate, Some(RateControl::Quality { .. }))) {
+            add(RATE_QUALITY);
         }
         if self.video.as_ref().is_some_and(|v| v.crop_even) {
             add(CROP_EVEN);
