@@ -20,6 +20,11 @@ pub const SEGMENT_LIST: &str = "v.csv";
 pub const SEGMENT_PATTERN: &str = "v%04d.mkv";
 /// ffmpeg's standard output: the side stream.
 pub const STDOUT: &str = "pipe:1";
+/// The longest the side stream's muxer holds one stream's packets back to
+/// interleave them with the others' (µs). A track that has written nothing
+/// for longer than this before the end of a stopped side stream has
+/// nothing more held back.
+pub const SIDE_INTERLEAVE_DELTA_US: u64 = 10_000_000;
 /// What logs show instead of the source URL or path.
 pub const SHOWN_SOURCE: &str = "<source>";
 /// The protocol prefix of a file input.
@@ -1044,6 +1049,8 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
             DefaultFlag::Keep | DefaultFlag::Unknown => {}
         }
     }
-    out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska"]);
+    out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled"]);
+    out.opt("-max_interleave_delta", SIDE_INTERLEAVE_DELTA_US.to_string());
+    out.all(["-f", "matroska"]);
     out.push(STDOUT);
 }

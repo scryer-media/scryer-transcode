@@ -287,6 +287,8 @@ const OLD_A: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -368,6 +370,8 @@ const OLD_B: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -405,6 +409,8 @@ const OLD_C: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -468,6 +474,8 @@ const OLD_D: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -515,6 +523,8 @@ const OLD_E: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -574,6 +584,8 @@ const OLD_F: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -631,6 +643,8 @@ const OLD_G: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -686,6 +700,8 @@ const OLD_H: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -725,6 +741,8 @@ const OLD_I: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -812,7 +830,7 @@ fn expected(name: char) -> Vec<String> {
         v.drain(at..at + 2);
     }
     if name == 'e' {
-        let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
+        let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-max_interleave_delta", "10000000", "-f", "matroska", "pipe:1"];
         assert!(v.ends_with(&side.map(String::from)));
         v.truncate(v.len() - side.len());
     }
@@ -1943,6 +1961,8 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "experimental",
         "-avoid_negative_ts",
         "disabled",
+        "-max_interleave_delta",
+        "10000000",
         "-f",
         "matroska",
         "pipe:1",
@@ -2730,7 +2750,7 @@ fn remux_head() -> Vec<String> {
     .into()
 }
 
-const REMUX_TAIL: [&str; 7] = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
+const REMUX_TAIL: [&str; 9] = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-max_interleave_delta", "10000000", "-f", "matroska", "pipe:1"];
 
 /// Video, three audio streams and two PGS subtitles, each named by its
 /// PID, are copied into one Matroska stream on standard output with their
