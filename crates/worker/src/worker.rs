@@ -1437,7 +1437,7 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, fork, listed, decoders, encoders, identity) = {
+        let (devices, release, fork, listed, decoders, encoders, identity, conversions) = {
             let f = self.facts.locked();
             // The ffmpeg this pass runs, as the check-in shows it.
             let identity = match &f.probed.ffmpeg {
@@ -1451,11 +1451,17 @@ impl Worker {
             let names = |v: &[checkin::CodecEntry]| v.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
             let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
-            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), ffmpeg.and_then(|x| x.fork), listed, decoders, encoders, identity)
-        };
-        let filters = match &listed {
-            Some(l) => Filters::Listed(l),
-            None => Filters::Unknown,
+            let conversions = f.probed.conversions.clone();
+            (
+                f.probed.proven.clone(),
+                f.probed.ffmpeg.as_ref().and_then(|x| x.release),
+                ffmpeg.and_then(|x| x.fork),
+                listed,
+                decoders,
+                encoders,
+                identity,
+                conversions,
+            )
         };
         fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
             l.as_deref().map_or(Codecs::Unknown, Codecs::Listed)
@@ -1471,6 +1477,12 @@ impl Worker {
                 report.detail = r.detail;
                 return;
             }
+        };
+        // A device-side converter only where its conversion ran here.
+        let listed = listed.map(|l| probe::pass_filters(&l, &dialect, spec, &conversions));
+        let filters = match &listed {
+            Some(l) => Filters::Listed(l),
+            None => Filters::Unknown,
         };
         let (opened, fallback) = match mapped {
             None => (None, None),
