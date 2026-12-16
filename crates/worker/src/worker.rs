@@ -186,6 +186,8 @@ pub struct Worker {
     lingering: Mutex<Option<Lingering>>,
     /// A trial of Expert arguments is running.
     trialing: AtomicBool,
+    /// The running trial: what stops it, and its task. A job taken stops it.
+    trial: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
     /// True while a job is held: rechecks wait for false.
     busy: watch::Sender<bool>,
     recheck_now: Notify,
@@ -217,6 +219,12 @@ const TRIAL_ROOT: &str = "trials";
 /// The file a trial writes in its folder.
 const TRIAL_OUTPUT: &str = "trial.mkv";
 
+/// The most bytes each text of a refused trial keeps. JSON can spell a byte
+/// in two (`\"`, `\\`), so the three texts of a refusal, like a log tail of
+/// [`TRIAL_LOG_KEEP`](scryer_transcode_command::trial::TRIAL_LOG_KEEP),
+/// stay well inside a notice.
+const TRIAL_TEXT_KEEP: usize = 1024;
+
 /// `end` with its text made fit for a notice: each line scrubbed and the
 /// log cut to what a notice carries.
 fn sendable(mut end: TrialEnd) -> TrialEnd {
@@ -224,7 +232,7 @@ fn sendable(mut end: TrialEnd) -> TrialEnd {
     use scryer_transcode_link::text::{cut, scrub, scrub_lines};
     let line = |t: &mut String| {
         scrub(t);
-        cut(t, TRIAL_LOG_KEEP);
+        cut(t, TRIAL_TEXT_KEEP);
     };
     match &mut end {
         TrialEnd::Failed { log_tail, .. } | TrialEnd::TimedOut { log_tail } => {
@@ -239,6 +247,26 @@ fn sendable(mut end: TrialEnd) -> TrialEnd {
         TrialEnd::Passed { .. } | TrialEnd::Unknown => {}
     }
     end
+}
+
+/// Make a trial's own folder `dir` under the trial root. It must not exist
+/// yet, so everything later found in it is the trial's.
+fn new_trial_dir(dir: &Path) -> std::io::Result<()> {
+    let root = dir.parent().ok_or_else(|| std::io::Error::other("a trial folder has a parent"))?;
+    private_dir(root)?;
+    check_owned_dir(root)?;
+    std::fs::create_dir(dir)?;
+    private_dir(dir)
+}
+
+/// Remove the folder of one trial, and nothing else: only when it and the
+/// trial root are real folders of this user; links are never followed.
+fn remove_trial_dir(dir: &Path) -> bool {
+    let Some(root) = dir.parent() else { return false };
+    if check_owned_dir(root).is_err() || check_owned_dir(dir).is_err() {
+        return false;
+    }
+    std::fs::remove_dir_all(dir).is_ok()
 }
 
 fn rel_dir(scratch: &Path, job: &str) -> PathBuf {
@@ -362,6 +390,7 @@ impl Worker {
             held: Mutex::new(None),
             lingering: Mutex::new(None),
             trialing: AtomicBool::new(false),
+            trial: Mutex::new(None),
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
@@ -1041,19 +1070,34 @@ impl Worker {
                     return self.notify(Notice::TrialEnded { trial, end });
                 }
                 let me = self.clone();
-                tokio::spawn(async move {
-                    let end = me.run_trial(&trial, &spec).await;
+                let stop = self.shutdown.child_token();
+                let stopped = stop.clone();
+                let task = tokio::spawn(async move {
+                    let end = me.run_trial(&trial, &spec, stopped).await;
                     me.trialing.store(false, Ordering::SeqCst);
                     me.notify(Notice::TrialEnded { trial, end: sendable(end) });
                 });
+                *self.trial.locked() = Some((stop, task));
             }
             Push::Recheck | Push::LogLevel { .. } | Push::Unknown => {}
         }
     }
 
+    /// Stop the running trial, if any, and wait until its ffmpeg has ended
+    /// and its folder is gone. Its end is sent as refused, busy.
+    async fn stop_trial(&self) {
+        let running = self.trial.locked().take();
+        let Some((stop, task)) = running else { return };
+        stop.cancel();
+        if tokio::time::timeout(self.cfg.timeouts.request, task).await.is_err() {
+            self.log.warn("worker::trial", "the stopped trial did not end in time");
+        }
+    }
+
     /// Run a trial of Expert arguments in its own folder under
-    /// [`TRIAL_ROOT`], which is removed when it ends.
-    async fn run_trial(&self, trial: &str, spec: &TrialSpec) -> TrialEnd {
+    /// [`TRIAL_ROOT`], which is removed when it ends. `stop` ends it early,
+    /// when the worker takes a job or shuts down.
+    async fn run_trial(&self, trial: &str, spec: &TrialSpec, stop: CancellationToken) -> TrialEnd {
         let (release, listed) = {
             let f = self.facts.locked();
             let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
@@ -1085,7 +1129,7 @@ impl Worker {
         let dir = self.cfg.scratch.join(TRIAL_ROOT).join(spill_key(trial));
         let made = {
             let d = dir.clone();
-            tokio::task::spawn_blocking(move || private_dir(&d)).await
+            tokio::task::spawn_blocking(move || new_trial_dir(&d)).await
         };
         if !matches!(made, Ok(Ok(()))) {
             let detail = "the trial's scratch folder could not be made".to_string();
@@ -1097,10 +1141,15 @@ impl Worker {
         if self.cfg.nice {
             process::lower_priority(&mut cmd);
         }
-        let end = scryer_transcode_run::trial::run_trial(&mut cmd, Duration::from_secs(TRIAL_WALL_SECONDS)).await;
-        let root = self.cfg.scratch.join(TRIAL_ROOT);
-        let _ = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&root, &HashSet::new())).await;
-        end
+        let end = scryer_transcode_run::trial::run_trial_until(&mut cmd, Duration::from_secs(TRIAL_WALL_SECONDS), stop.cancelled()).await;
+        // Only this trial's folder: it was made empty for it.
+        let _ = tokio::task::spawn_blocking(move || remove_trial_dir(&dir)).await;
+        end.unwrap_or_else(|| TrialEnd::Refused {
+            code: TRIAL_WORKER_BUSY.into(),
+            detail: "the trial was stopped: the worker took a job or is shutting down".into(),
+            argument: None,
+            accepted: None,
+        })
     }
 
     /// Stop the job's ffmpeg, wait for its pass to let go of its folders and
@@ -1152,6 +1201,8 @@ impl Worker {
             self.log.job(Level::Warn, "worker::job", &job, None, format!("source size {size} is outside 1..={MAX_SOURCE_BYTES} bytes; job refused"));
             return self.notify(Notice::JobRefused { job, reason: JobRefusal::SourceSizeOutOfRange, held: None });
         }
+        // A job comes before a trial: none runs beside its passes.
+        self.stop_trial().await;
         let bounds = CacheBounds {
             cap_units: self.cfg.cache_units,
             slice_units: slice_units.map_or(DEFAULT_SLICE_UNITS, u64::from).max(1),
