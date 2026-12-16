@@ -345,11 +345,12 @@ pub struct VideoEncode {
     /// base. Set, `key_frames_us` and `cuts_us` stay empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_every_us: Option<u64>,
-    /// Pad the picture to an even width and height before the encoder, one
-    /// row or column of the edge colour where the source's is odd: x265
-    /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
+    /// Crop the picture to an even width and height before the encoder,
+    /// leaving out the last row or column where the source's is odd: x265
+    /// refuses a 4:2:0 picture with an odd size. The pixel aspect ratio is
+    /// kept, so the picture keeps its shape. Needs the `crop` filter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pad_even: bool,
+    pub crop_even: bool,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
     /// cannot signal fails the pass instead of losing it. SVT-AV1 and
@@ -357,6 +358,12 @@ pub struct VideoEncode {
     /// is not given a pass that sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dolby_vision: bool,
+    /// The Dolby Vision source is dual layer (profile 7). The encode has no
+    /// enhancement layer, so its RPU must say so, which needs Scryer's ffmpeg
+    /// at [`crate::ForkLevel::DOLBY_VISION_SINGLE_LAYER`] or above. Only
+    /// with [`Self::dolby_vision`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dolby_vision_dual_layer: bool,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -964,10 +971,15 @@ pub enum SideTrack {
         channels: u8,
         bits_per_second: u32,
         /// Where a decoder can start after a seek; with it the first frame
-        /// is placed at its true sample, without it the track starts at 0.
+        /// is placed at its true source sample, without it the track keeps
+        /// the decoder's timestamps. Either way the track keeps its source
+        /// times and gaps.
         #[serde(default)]
         resume: Option<ResumeGrid>,
-        /// Samples before this (on the resumed timeline) are not encoded.
+        /// Source samples before this (on the source's timeline, in the
+        /// source's sample rate) are not encoded. A whole number of 20 ms
+        /// packets from the track's first sample keeps a restart in step
+        /// with the run it continues.
         #[serde(default)]
         trim_samples: Option<i64>,
         /// Encoded packets dropped first (the encoder's warm-up after a
@@ -1125,15 +1137,15 @@ pub enum SubtitleAction {
     Unknown,
 }
 
-/// The resume grid of an audio stream, in samples: key packets lie at
-/// `spacing*k + key_offset`, packets are `frame` samples long, and
-/// `first_sample` is sample 0 of the Opus track.
+/// The resume grid of an audio stream, in source samples on the source's
+/// timeline: key packets lie at `spacing*k + key_offset` and packets are
+/// `frame` samples long. Given to every run of a track, the first
+/// included, so each places its first frame the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeGrid {
     pub spacing: i64,
     pub frame: i64,
     pub key_offset: i64,
-    pub first_sample: i64,
 }
 
 /// The segment muxer and forced key frames take rising times, and a time
@@ -1499,10 +1511,10 @@ impl VideoEncode {
             }
             Decode::Unknown => return no(codes::SPEC, "a decode kind this worker does not know"),
         }
-        if self.pad_even && !e.is_software() {
-            // Padding runs on frames in memory, which only a software
+        if self.crop_even && !e.is_software() {
+            // Cropping runs on frames in memory, which only a software
             // encoder takes.
-            return params("padding to an even size needs a software encoder");
+            return params("cropping to an even size needs a software encoder");
         }
         match self.rate {
             None => {}
@@ -1594,6 +1606,9 @@ impl VideoEncode {
                 }
             }
             BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
+        }
+        if self.dolby_vision_dual_layer && !self.dolby_vision {
+            return no(codes::DOLBY_VISION, "a dual-layer source is named only for a Dolby Vision encode");
         }
         if self.dolby_vision {
             if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {

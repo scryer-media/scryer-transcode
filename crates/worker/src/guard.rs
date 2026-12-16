@@ -63,7 +63,8 @@ mod tests {
                 cuts_us: vec![],
                 first_segment: 0,
                 cut_every_us: None,
-                pad_even: false,
+                crop_even: false,
+                dolby_vision_dual_layer: false,
                 dolby_vision: false,
             }),
             tracks: vec![SideTrack::Copy {

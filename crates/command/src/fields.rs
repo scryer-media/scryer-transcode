@@ -34,14 +34,16 @@ pub const PROBE: &str = "probe";
 pub const THREADS: &str = "threads";
 /// `VideoEncode.cap`.
 pub const RATE_CAP: &str = "rate_cap";
-/// `VideoEncode.pad_even`.
-pub const PAD_EVEN: &str = "pad_even";
+/// `VideoEncode.crop_even`.
+pub const CROP_EVEN: &str = "crop_even";
 /// `PassSpec.covers`.
 pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
 pub const VIDEOTOOLBOX_HDR: &str = "videotoolbox_hdr";
 /// `VideoEncode.dolby_vision`.
 pub const DOLBY_VISION: &str = "dolby_vision";
+/// `VideoEncode.dolby_vision_dual_layer`.
+pub const DOLBY_VISION_DUAL_LAYER: &str = "dolby_vision_dual_layer";
 
 /// `PassSpec.kind` `remux`, with its `lpcm` and `truehd` side tracks.
 pub const REMUX: &str = "remux";
@@ -131,10 +133,11 @@ pub const ALL: &[&str] = &[
     PROBE,
     THREADS,
     RATE_CAP,
-    PAD_EVEN,
+    CROP_EVEN,
     COVERS,
     VIDEOTOOLBOX_HDR,
     DOLBY_VISION,
+    DOLBY_VISION_DUAL_LAYER,
     REMUX,
     CUT_EVERY,
     DROP_BEFORE_MS,
@@ -209,8 +212,8 @@ impl PassSpec {
         if self.video.as_ref().is_some_and(|v| v.cap.is_some()) {
             add(RATE_CAP);
         }
-        if self.video.as_ref().is_some_and(|v| v.pad_even) {
-            add(PAD_EVEN);
+        if self.video.as_ref().is_some_and(|v| v.crop_even) {
+            add(CROP_EVEN);
         }
         if self.covers {
             add(COVERS);
@@ -220,6 +223,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.dolby_vision) {
             add(DOLBY_VISION);
+        }
+        if self.video.as_ref().is_some_and(|v| v.dolby_vision_dual_layer) {
+            add(DOLBY_VISION_DUAL_LAYER);
         }
         if self.kind == PassKind::Remux {
             add(REMUX);
@@ -383,7 +389,8 @@ mod tests {
             cuts_us: vec![],
             first_segment: 0,
             cut_every_us: None,
-            pad_even: false,
+            crop_even: false,
+            dolby_vision_dual_layer: false,
             dolby_vision: false,
         };
         let pass = |video: &VideoEncode| PassSpec {
@@ -436,7 +443,8 @@ mod tests {
                 cuts_us: vec![],
                 first_segment: 0,
                 cut_every_us: None,
-                pad_even: false,
+                crop_even: false,
+                dolby_vision_dual_layer: false,
                 dolby_vision: false,
             });
             assert_eq!(p.fields_used(), named, "{encoder:?}");

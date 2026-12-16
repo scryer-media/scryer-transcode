@@ -58,6 +58,12 @@ impl ForkLevel {
     /// `hevc_videotoolbox` writes the HDR10 static metadata (mastering
     /// display and content light level) its frames carry.
     pub const VIDEOTOOLBOX_HDR: ForkLevel = ForkLevel(2);
+    /// Re-encoding a dual-layer (profile 7) Dolby Vision source writes RPUs
+    /// that signal no enhancement layer.
+    pub const DOLBY_VISION_SINGLE_LAYER: ForkLevel = ForkLevel(4);
+    /// A disc copy converts Blu-ray LPCM to FLAC: the build has the FLAC
+    /// encoder.
+    pub const LPCM_TO_FLAC: ForkLevel = ForkLevel(4);
 
     /// The fix level in the first line of `ffmpeg -version`; `None` for a
     /// build that is not Scryer's.
