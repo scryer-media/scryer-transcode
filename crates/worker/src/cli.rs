@@ -11,6 +11,7 @@
 //! (`--core-fingerprint`, public) instead of an enrolment string, and its
 //! state folder defaults to [`STDIO_STATE_DIR`] inside the scratch folder.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -54,18 +55,23 @@ enum Mode {
 
 /// The configuration, whether ffmpeg is still to be found (no `--ffmpeg`),
 /// and how the core is reached.
-fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
+/// Paths are taken as the OS gives them; every other argument and value is
+/// text.
+fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
     let mut it = args.into_iter();
     let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
     let (mut stdio, mut core_fingerprint) = (false, None);
     let mut rest: Vec<(String, Option<String>)> = Vec::new();
     while let Some(a) = it.next() {
-        let value = |it: &mut std::vec::IntoIter<String>| it.next().ok_or_else(|| format!("{a} needs a value"));
+        let a = a.into_string().map_err(|a| format!("unknown argument {a:?}"))?;
+        let path = |it: &mut std::vec::IntoIter<OsString>| it.next().map(PathBuf::from).ok_or_else(|| format!("{a} needs a value"));
+        let value =
+            |it: &mut std::vec::IntoIter<OsString>| it.next().ok_or_else(|| format!("{a} needs a value"))?.into_string().map_err(|_| format!("{a} takes text"));
         match a.as_str() {
             "--version" => return Ok(None),
-            "--state" => state = Some(PathBuf::from(value(&mut it)?)),
-            "--scratch" => scratch = Some(PathBuf::from(value(&mut it)?)),
-            "--ffmpeg" => ffmpeg = Some(PathBuf::from(value(&mut it)?)),
+            "--state" => state = Some(path(&mut it)?),
+            "--scratch" => scratch = Some(path(&mut it)?),
+            "--ffmpeg" => ffmpeg = Some(path(&mut it)?),
             "--link-stdio" => stdio = true,
             "--core-fingerprint" => core_fingerprint = Some(value(&mut it)?),
             "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
@@ -151,7 +157,7 @@ fn read_enrolment(path: &str) -> Result<String, String> {
 /// runtime of its own, and return how it ended: `0`, or a code from
 /// [`scryer_transcode_link::exit`]. Blocks until the worker ends; call it
 /// from a process's `main`, never from inside an async runtime.
-pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let (mut cfg, search, mode) = match parse(args.into_iter().collect()) {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -205,8 +211,8 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(s: &str) -> Vec<String> {
-        s.split_whitespace().map(str::to_string).collect()
+    fn args(s: &str) -> Vec<OsString> {
+        s.split_whitespace().map(OsString::from).collect()
     }
 
     #[test]
@@ -237,5 +243,19 @@ mod tests {
         assert!(parse(args("--link-stdio --scratch t")).is_err(), "no core fingerprint");
         assert!(parse(args("--link-stdio --core-fingerprint abc --scratch t --core h:1")).is_err());
         assert!(parse(args("--core-fingerprint abc --state s --scratch t")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_need_not_be_text() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = OsString::from_vec(b"/srv/scr\xffatch".to_vec());
+        let mut a = args("--link-stdio --core-fingerprint abc --scratch");
+        a.push(odd.clone());
+        let (c, _, _) = parse(a).unwrap().unwrap();
+        assert_eq!(c.scratch, PathBuf::from(&odd));
+        let mut a = args("--state s --scratch t --name");
+        a.push(odd);
+        assert!(parse(a).is_err(), "a name is text");
     }
 }

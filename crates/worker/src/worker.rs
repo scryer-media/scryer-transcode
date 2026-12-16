@@ -740,7 +740,7 @@ impl Worker {
     /// itself cancelled if a link comes up meanwhile).
     async fn stopping(&self) {
         let mut passes = self.passes.subscribe();
-        let _ = tokio::time::timeout(self.cfg.timeouts.request, passes.wait_for(|n| *n == 0)).await;
+        let _ = tokio::time::timeout(self.cfg.timeouts.stopping, passes.wait_for(|n| *n == 0)).await;
     }
 
     /// Rechecks at the slow interval and on demand, only while no job is held.
