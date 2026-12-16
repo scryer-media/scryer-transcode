@@ -14,6 +14,7 @@ use bytes::Bytes;
 use scryer_transcode_command::{PassSpec, SideTrack, Source, SourceFormat, TrialEnd, TrialSpec};
 use scryer_transcode_link::api::UNIT;
 use scryer_transcode_link::crc64;
+use scryer_transcode_link::exit;
 use scryer_transcode_link::messages::{Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
@@ -304,7 +305,7 @@ async fn the_first_key_is_kept_and_a_worker_with_another_is_refused() {
     let refused = tokio::time::timeout(LIMIT, core.serve_stream(io)).await.expect("the handshake ends").expect_err("another key is refused");
     assert_eq!(refused.kind(), scryer_transcode_link::ErrorKind::WorkerUnknown);
     let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the refused worker ends").unwrap();
-    assert!(!status.success(), "a refused worker says it failed");
+    assert_eq!(status.code(), Some(exit::FAILURE.into()), "a refused worker says it failed");
 
     // The first key is still taken.
     let mut child = start(&core, &dir, &ffmpeg);
@@ -333,7 +334,7 @@ async fn a_state_folder_open_to_others_stops_the_worker_before_any_link_byte() {
     tokio::time::timeout(LIMIT, stdout.read_to_end(&mut out)).await.expect("the worker ends").unwrap();
     assert!(out.is_empty(), "nothing but link bytes goes to standard output: {out:?}");
     let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends").unwrap();
-    assert!(!status.success());
+    assert_eq!(status.code(), Some(exit::STATE_UNUSABLE.into()));
     assert!(!state.join("worker.key").exists(), "no key is written to a folder others can read");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -373,5 +374,64 @@ async fn the_end_of_standard_input_alone_ends_the_worker() {
     assert!(scratch_free(&dir));
     tokio::time::timeout(LIMIT, from_worker).await.expect("its output ends with it").unwrap();
     tokio::time::timeout(LIMIT, served).await.expect("the core's side ends").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Start the worker with `more`, never link it, and return its exit code
+/// once it ends, checking it wrote nothing to standard output.
+async fn exit_code_of(core: &TestCore, dir: &Path, ffmpeg: &Path, more: &[&std::ffi::OsStr]) -> Option<i32> {
+    use tokio::io::AsyncReadExt;
+    let mut child = start_with(core, dir, ffmpeg, more);
+    let mut out = Vec::new();
+    let mut stdout = child.stdout.take().unwrap();
+    tokio::time::timeout(LIMIT, stdout.read_to_end(&mut out)).await.expect("the worker ends").unwrap();
+    assert!(out.is_empty(), "nothing but link bytes goes to standard output: {out:?}");
+    tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends").unwrap().code()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_start_up_failure_ends_the_worker_with_its_own_exit_code() {
+    let dir = temp("stdio-exit-codes");
+    let ffmpeg = fake_ffmpeg(&dir);
+    let core = Arc::new(TestCore::start().await.unwrap());
+    let file = dir.join("a-file");
+    std::fs::write(&file, b"not a folder").unwrap();
+
+    // A state folder that cannot be made.
+    let state = file.join("state");
+    assert_eq!(exit_code_of(&core, &dir, &ffmpeg, &["--state".as_ref(), state.as_os_str()]).await, Some(exit::STATE_UNUSABLE.into()));
+
+    // A scratch folder that is a file.
+    let scratch = dir.join("scratch-file");
+    std::fs::write(&scratch, b"not a folder").unwrap();
+    let state = dir.join("state-for-scratch");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scryer-transcode-worker"))
+        .args(["--link-stdio", "--core-fingerprint", &core.fingerprint(), "--no-nice", "--log-level", "warn"])
+        .arg("--scratch")
+        .arg(&scratch)
+        .arg("--state")
+        .arg(&state)
+        .arg("--ffmpeg")
+        .arg(&ffmpeg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends").unwrap();
+    assert_eq!(status.code(), Some(exit::SCRATCH_UNUSABLE.into()));
+
+    // A scratch folder another worker process holds.
+    let mut first = start(&core, &dir, &ffmpeg);
+    let close = CancellationToken::new();
+    let served = serve(core.clone(), &mut first, close.clone());
+    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    let other = dir.join("other-state");
+    assert_eq!(exit_code_of(&core, &dir, &ffmpeg, &["--state".as_ref(), other.as_os_str()]).await, Some(exit::SCRATCH_LOCKED.into()));
+    close.cancel();
+    served.await.unwrap();
+    let status = tokio::time::timeout(LIMIT, first.wait()).await.expect("the worker ends").unwrap();
+    assert_eq!(status.code(), Some(0), "a worker whose stream ended ends normally");
     let _ = std::fs::remove_dir_all(&dir);
 }

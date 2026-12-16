@@ -71,6 +71,46 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+/// A failure the worker's exit code names (see
+/// [`scryer_transcode_link::exit`]). It is the context of the error it
+/// wraps, so the cause stays in the message and the kind is found with
+/// `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartFailure {
+    StateUnusable,
+    ScratchUnusable,
+    ScratchLocked,
+}
+
+impl StartFailure {
+    /// The exit code for it.
+    pub fn exit_code(self) -> u8 {
+        use scryer_transcode_link::exit;
+        match self {
+            Self::StateUnusable => exit::STATE_UNUSABLE,
+            Self::ScratchUnusable => exit::SCRATCH_UNUSABLE,
+            Self::ScratchLocked => exit::SCRATCH_LOCKED,
+        }
+    }
+
+    /// The exit code for an error that ended the worker.
+    pub fn exit_code_of(e: &anyhow::Error) -> u8 {
+        e.downcast_ref::<Self>().map_or(scryer_transcode_link::exit::FAILURE, |f| f.exit_code())
+    }
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StateUnusable => "state folder",
+            Self::ScratchUnusable => "scratch folder",
+            Self::ScratchLocked => "the scratch folder is in use by another worker process",
+        })
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
 use crate::client::{Block, Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
@@ -304,7 +344,7 @@ impl Worker {
     pub async fn new(mut cfg: WorkerConfig, log: Logger, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
         let root = cfg.scratch.clone();
         let operator_root = root.clone();
-        cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context("scratch folder")?;
+        cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context(StartFailure::ScratchUnusable)?;
         // Every spelling of the operator's scratch root, which holds the
         // worker's folder: a mapped source inside it is refused.
         let mut scratch_roots = Vec::new();
@@ -317,11 +357,12 @@ impl Worker {
             }
             scratch_roots.push(canon);
         }
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.scratch.join(".lock"))?;
+        let lock =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.scratch.join(".lock")).context(StartFailure::ScratchUnusable)?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => bail!("the scratch folder is in use by another worker process"),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(StartFailure::ScratchLocked.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(anyhow::Error::new(e).context(StartFailure::ScratchUnusable)),
         }
         // Both spellings of the folder: the absolute path as configured, and
         // the canonical one (links resolved; `\\?\` form on Windows) that
@@ -539,14 +580,14 @@ impl Worker {
     /// made a decision redialling will not change.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         self.start_loops();
-        let saved = state::load(&self.cfg.state).context("state folder")?;
+        let saved = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
         let (id, mut core, saved_mac) = match saved {
             Some(s) => (s.id, s.core, s.enrol_mac),
             None => {
                 let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context("state folder")?;
+                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
                 (id, None, None)
             }
         };
@@ -599,7 +640,7 @@ impl Worker {
                 (None, None) => unreachable!("checked above"),
             };
             if let Some((_, mac)) = &pending
-                && let Some(s) = state::load(&self.cfg.state).context("state folder")?
+                && let Some(s) = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?
                 && s.core.is_some()
                 && s.enrolled_with(mac)
             {
@@ -681,11 +722,11 @@ impl Worker {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         self.start_loops();
-        let id = match state::load(&self.cfg.state).context("state folder")? {
+        let id = match state::load(&self.cfg.state).context(StartFailure::StateUnusable)? {
             Some(saved) => saved.id,
             None => {
                 let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context("state folder")?;
+                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
                 id
             }
         };
@@ -749,7 +790,7 @@ impl Worker {
             client_handshake(io, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await.inspect_err(|_| m::handshake_failures().inc())?;
         *self.clock.locked() = Some(link.clock);
         if let Some((addr, mac)) = save {
-            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context("state folder")?;
+            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context(StartFailure::StateUnusable)?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));

@@ -23,6 +23,7 @@ pub mod checkin;
 pub mod crypto;
 pub mod enrol;
 pub mod error;
+pub mod exit;
 pub mod handshake;
 pub mod listings;
 pub mod log;

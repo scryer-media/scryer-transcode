@@ -13,11 +13,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use scryer_transcode_link::exit;
 use scryer_transcode_link::log::Level;
 use scryer_transcode_worker::config::WorkerConfig;
 use scryer_transcode_worker::discover;
 use scryer_transcode_worker::logging::Logger;
-use scryer_transcode_worker::worker::{Worker, cancel_on_signal};
+use scryer_transcode_worker::worker::{StartFailure, Worker, cancel_on_signal};
 use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
@@ -154,7 +155,7 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
-            return ExitCode::from(2);
+            return ExitCode::from(exit::USAGE);
         }
     };
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -172,22 +173,18 @@ fn main() -> ExitCode {
             (cfg.ffmpeg, cfg.ffmpeg_source) = discover::discover().await;
             log.info("worker::ffmpeg", format!("using {} ({:?})", cfg.ffmpeg.display(), cfg.ffmpeg_source));
         }
-        let worker = match Worker::new(cfg, log.clone(), shutdown.clone()).await {
-            Ok(w) => w,
-            Err(e) => {
-                log.error("worker", format!("{e:#}"));
-                return ExitCode::FAILURE;
-            }
-        };
-        let ran = match &mode {
-            Mode::Dial => worker.run().await,
-            Mode::Stdio { core } => worker.run_on(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), core).await,
+        let ran = match Worker::new(cfg, log.clone(), shutdown.clone()).await {
+            Ok(worker) => match &mode {
+                Mode::Dial => worker.run().await,
+                Mode::Stdio { core } => worker.run_on(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), core).await,
+            },
+            Err(e) => Err(e),
         };
         let code = match ran {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 log.error("worker", format!("{e:#}"));
-                ExitCode::FAILURE
+                ExitCode::from(StartFailure::exit_code_of(&e))
             }
         };
         // The local log lines written before the process ends.
