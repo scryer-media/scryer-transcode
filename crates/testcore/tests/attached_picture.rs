@@ -141,6 +141,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
             cuts_us: vec![],
             first_segment: 0,
             crop_even: false,
+            dolby_vision_dual_layer: false,
             dolby_vision: false,
         }),
         tracks: vec![],

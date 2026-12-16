@@ -349,6 +349,12 @@ pub struct VideoEncode {
     /// is not given a pass that sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dolby_vision: bool,
+    /// The Dolby Vision source is dual layer (profile 7). The encode has no
+    /// enhancement layer, so its RPU must say so, which needs Scryer's ffmpeg
+    /// at [`crate::ForkLevel::DOLBY_VISION_SINGLE_LAYER`] or above. Only
+    /// with [`Self::dolby_vision`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dolby_vision_dual_layer: bool,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -1586,6 +1592,9 @@ impl VideoEncode {
                 }
             }
             BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
+        }
+        if self.dolby_vision_dual_layer && !self.dolby_vision {
+            return no(codes::DOLBY_VISION, "a dual-layer source is named only for a Dolby Vision encode");
         }
         if self.dolby_vision {
             if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {

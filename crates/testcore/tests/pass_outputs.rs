@@ -58,6 +58,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
             cuts_us: vec![],
             first_segment: 0,
             crop_even: false,
+            dolby_vision_dual_layer: false,
             dolby_vision: false,
         }),
         tracks: vec![],

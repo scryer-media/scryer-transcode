@@ -62,6 +62,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         cuts_us: vec![],
         first_segment: 0,
         crop_even: false,
+        dolby_vision_dual_layer: false,
         dolby_vision: false,
     }
 }
@@ -1002,20 +1003,7 @@ fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
     };
     assert_eq!(
         settings(svt.clone()),
-        [
-            "-c:v",
-            "libsvtav1",
-            "-preset",
-            "6",
-            "-crf",
-            "30",
-            "-svtav1-params",
-            "content-light=1000,400",
-            "-dolbyvision",
-            "1",
-            "-force_key_frames",
-            "1.000000",
-        ]
+        ["-c:v", "libsvtav1", "-preset", "6", "-crf", "30", "-svtav1-params", "content-light=1000,400", "-dolbyvision", "1", "-force_key_frames", "1.000000",]
     );
     let without = settings(VideoEncode { dolby_vision: false, ..svt.clone() });
     assert!(!without.iter().any(|a| a == "-dolbyvision"));
@@ -1608,10 +1596,7 @@ fn an_odd_picture_is_cropped_to_an_even_size_before_x265() {
     let spec = pass(SourceFormat::Matroska, 0, Some(v.clone()), vec![]);
     let c = linux(&spec).unwrap();
     let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
-    assert_eq!(
-        c.argv[vf..vf + 4],
-        ["-vf", "trim=start=4.000003,crop=w=floor(iw/2)*2:h=floor(ih/2)*2:x=0:y=0,format=pix_fmts=yuv420p10le", "-c:v", "libx265"]
-    );
+    assert_eq!(c.argv[vf..vf + 4], ["-vf", "trim=start=4.000003,crop=w=floor(iw/2)*2:h=floor(ih/2)*2:x=0:y=0,format=pix_fmts=yuv420p10le", "-c:v", "libx265"]);
     assert!(spec.fields_used().contains(&fields::CROP_EVEN));
     // Without it, no crop.
     let plain = pass(SourceFormat::Matroska, 0, Some(VideoEncode { crop_even: false, ..v.clone() }), vec![]);
@@ -1754,7 +1739,10 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
             // The source depth leaves a hardware encoder's argv as it was,
             // apart from the upload VAAPI and Vulkan encoders need from
             // software decode.
-            if bit_depth == BitDepth::Source && !e.is_software() && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan))) {
+            if bit_depth == BitDepth::Source
+                && !e.is_software()
+                && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan)))
+            {
                 assert!(!c.argv.iter().any(|a| a.contains("format=") || a.contains("hw_device")), "{e:?}: {:?}", c.argv);
             }
         }
@@ -2320,7 +2308,9 @@ fn sub(stream: u32, codec: SubtitleCodec, action: SubtitleAction) -> SideTrack {
 fn with_codecs(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<Command, Refusal> {
     let d = devices();
     let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
-    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders, fork: None })
+    // On a build that converts LPCM.
+    let fork = Some(ForkLevel::LPCM_TO_FLAC);
+    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders, fork })
 }
 
 /// A stream named by its id maps as `0:i:<id>` in MP4/MOV and MPEG-TS, for
@@ -3075,4 +3065,31 @@ fn the_plans_colour_is_set_on_the_frames_without_converting_them() {
         v.bit_depth = BitDepth::Ten;
     });
     assert!(vf(&linux(&vaapi).unwrap()).unwrap().ends_with(&format!("hwupload,{stated}")));
+}
+
+/// A disc copy's LPCM, and Dolby Vision from a dual-layer source, need
+/// Scryer's ffmpeg at the level that fixed each; below it the pass is
+/// refused by the build's code, never run to a wrong output.
+#[test]
+fn lpcm_and_dual_layer_dolby_vision_need_their_fix_level() {
+    let disc = remux(vec![by_id(0x1011), lpcm(0x1100)]);
+    for fork in [None, Some(ForkLevel(3))] {
+        assert_eq!(on_build(&disc, fork).map_err(|r| r.code), Err(codes::FFMPEG_BUILD), "{fork:?}");
+    }
+    let (decoders, encoders) = (["pcm_bluray".to_string()], ["flac".to_string()]);
+    assert!(with_codecs(&disc, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).is_ok());
+    let dual = VideoEncode { rate: Some(RateControl::Crf { value: 30 }), dolby_vision: true, dolby_vision_dual_layer: true, ..video(VideoEncoder::SvtAv1) };
+    let spec = pass(SourceFormat::Matroska, 0, Some(dual.clone()), vec![]);
+    for fork in [None, Some(ForkLevel(3))] {
+        assert_eq!(on_build(&spec, fork).map_err(|r| r.code), Err(codes::FFMPEG_BUILD), "{fork:?}");
+    }
+    let at_level = on_build(&spec, Some(ForkLevel::DOLBY_VISION_SINGLE_LAYER)).unwrap();
+    // The flag changes no argument: the fixed build writes the RPU right.
+    let single = pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision_dual_layer: false, ..dual.clone() }), vec![]);
+    assert_eq!(at_level.argv, on_build(&single, Some(ForkLevel(3))).unwrap().argv);
+    assert!(spec.fields_used().contains(&fields::DOLBY_VISION_DUAL_LAYER));
+    assert!(!single.fields_used().contains(&fields::DOLBY_VISION_DUAL_LAYER));
+    // Only with Dolby Vision.
+    let stray = pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: false, ..dual }), vec![]);
+    assert_eq!(on_build(&stray, Some(ForkLevel(4))).map_err(|r| r.code), Err(codes::DOLBY_VISION));
 }

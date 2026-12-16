@@ -517,6 +517,16 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     {
         return no(codes::FFMPEG_BUILD, format!("HDR metadata on hevc_videotoolbox needs Scryer's ffmpeg at fix level {}", ForkLevel::VIDEOTOOLBOX_HDR));
     }
+    if spec.video.as_ref().is_some_and(|v| v.dolby_vision_dual_layer) && !ForkLevel::DOLBY_VISION_SINGLE_LAYER.reached_by(ctx.fork) {
+        // Below it the RPUs ask for an enhancement layer the encode lacks.
+        return no(
+            codes::FFMPEG_BUILD,
+            format!("Dolby Vision from a dual-layer source needs Scryer's ffmpeg at fix level {}", ForkLevel::DOLBY_VISION_SINGLE_LAYER),
+        );
+    }
+    if spec.tracks.iter().any(|t| matches!(t, SideTrack::Lpcm { .. })) && !ForkLevel::LPCM_TO_FLAC.reached_by(ctx.fork) {
+        return no(codes::FFMPEG_BUILD, format!("converting LPCM to FLAC needs Scryer's ffmpeg at fix level {}", ForkLevel::LPCM_TO_FLAC));
+    }
     let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
@@ -759,10 +769,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // Before the format conversion, on the decoded picture: the last
         // row or column goes, nothing is resampled and the pixel aspect
         // ratio stays; a no-op where both sides are already even.
-        chain.push(filter(
-            "crop",
-            &[("w", "floor(iw/2)*2".into()), ("h", "floor(ih/2)*2".into()), ("x", "0".into()), ("y", "0".into())],
-        ));
+        chain.push(filter("crop", &[("w", "floor(iw/2)*2".into()), ("h", "floor(ih/2)*2".into()), ("x", "0".into()), ("y", "0".into())]));
     }
     chain.extend_from_slice(steps);
     if !chain.is_empty() {

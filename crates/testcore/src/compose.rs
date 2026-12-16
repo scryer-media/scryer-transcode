@@ -386,6 +386,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         cuts_us: b[r.vj.min(b.len())..].iter().map(|x| micros(*x - origin_s)).collect(),
         first_segment: r.vj as u32,
         crop_even: false,
+        dolby_vision_dual_layer: false,
         dolby_vision: false,
     });
     let tracks = shape
