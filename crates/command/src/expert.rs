@@ -4,23 +4,27 @@
 //! video, or the audio) with ffmpeg options its operator writes. The pass
 //! still owns everything around them: the one input, the stream mapping,
 //! the copied subtitles and attachments, the Matroska outputs, the segment
-//! muxer, the progress report and the cuts. So [`check`] lets through what
-//! describes how the side is encoded and refuses the rest:
+//! muxer, the progress report and the cuts. Expert arguments are the
+//! operator's to get right: [`check`] does not judge whether they make a
+//! good encode, only that they leave alone what the pass owns. It refuses:
 //!
-//! - ffmpeg's own command-line options ([`FFTOOLS`]) except the few in
-//!   [`ALLOWED`] that act on one encode. The input (`-i`), outputs,
-//!   containers, maps, the timeline, files ffmpeg would write or read
-//!   options from, devices and global settings are all among the refused.
+//! - the options of ffmpeg's own table ([`FFTOOLS`]) named in [`REFUSED`]:
+//!   the input, the output and its container, the stream mapping, the
+//!   timeline, the process's own settings, files ffmpeg would write or read,
+//!   and the devices the pass sets; and every option that prints and exits;
 //! - the encoder and the filter chain in any spelling but `-c:v` and `-vf`
-//!   for the video, `-c:a` and `-af` for the audio;
-//! - the segment muxer's own options ([`SEGMENT_MUXER`]);
+//!   for the video, `-c:a` and `-af` for the audio, and a second chain;
+//! - the segment muxer's own options ([`SEGMENT_MUXER`]) and the filter
+//!   script options ([`FILTER_SCRIPTS`]);
+//! - in the audio arguments, metadata that does not name audio streams,
+//!   which would rewrite the tracks the pass copies beside them;
 //! - a word where an option belongs (an output), and `--`, after which
 //!   ffmpeg reads the next word as an output.
 //!
-//! Any other option is an encoder's or muxer's own (`-crf`, `-preset`,
-//! `-x265-params`), takes exactly one value, and passes with its value
-//! unread: what an encoder parameter string or a filter graph does is the
-//! operator's, who holds the system-settings permission to write it.
+//! Every other option of the table passes with the value its arity takes.
+//! Any option not in the table is an encoder's or muxer's own (`-crf`,
+//! `-preset`, `-x265-params`), takes exactly one value, and passes with its
+//! value unread.
 //!
 //! The arguments are tokens, as [`split`] reads them from the text an
 //! operator writes: words split on white space, with single quotes, double
@@ -64,8 +68,8 @@ use Arity::{Exit, Flag, Value};
 /// by `:` and a stream specifier (`find_option` in `cmdutils.c`); a name it
 /// does not find is an encoder's, muxer's or other library's own option
 /// and takes one value (`opt_default`). A `Flag` is also written
-/// `-no<name>`. Every name here is refused unless [`ALLOWED`] lets it
-/// through.
+/// `-no<name>`. The table gives each option's arity, so an option and its
+/// value pair as ffmpeg pairs them; [`REFUSED`] says which are refused.
 const FFTOOLS: &[(&str, Arity)] = &[
     // The input, a group separator rather than an option (`groups` in ffmpeg_opt.c).
     ("i", Value),
@@ -268,100 +272,117 @@ const FFTOOLS: &[(&str, Arity)] = &[
     ("sinks", Exit),
 ];
 
-/// Which side's arguments an allowed option may appear in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sides {
-    Video,
-    Audio,
-    Both,
-}
-
-/// The options of [`FFTOOLS`] that act on one encoded stream and so may
-/// stand among an Expert side's options. Everything else in the table is
-/// refused: it reaches the input, the output file, the container, the
-/// timeline, the stream mapping, the progress report, files on disk or the
-/// whole process, all of which the pass owns.
-///
-/// Decided and left out, with the reason:
-/// - `frames`, `vframes`, `aframes`, `dframes`, `t`, `to`, `ss`, `fs`,
-///   `shortest`: the timeline is the pass's (cuts, resume, the Test
-///   limit); a frame count would end the encode short of the source.
-/// - `force_key_frames`, `reinit_opts`, `time_base`, `streamid`,
-///   `muxdelay`, `muxpreload`, `timestamp`, `program`, `stream_group`:
-///   the pass's key frames, segment cuts and muxer.
-/// - `filter_threads`, `filter_buffered_frames`, `auto_conversion_filters`
-///   and every global option: the pass sets the process's own (its
-///   threads come from the pass's thread count).
-/// - `pass`, `passlogfile`, `vstats`, `vstats_file`, `stats_enc_pre`,
-///   `stats_enc_post`, `stats_mux_pre` (and their `_fmt`), `sdp_file`,
-///   `print_graphs_file`, `report`, `progress`, `dump_attachment`,
-///   `attach`: they write or read files beside the encode.
-/// - `pre`, `fpre`, `vpre`, `apre`, `spre`: options read from a preset
-///   file.
-/// - `apad`: pads the audio without end.
-/// - `an`, `vn`, `sn`, `dn`, `map`, `map_metadata`, `map_chapters`: the
-///   streams, metadata and chapters the pass maps.
-/// - `copyinkf`, `copypriorss`, `copytb`: options of a copied stream, and
-///   an Expert side is encoded.
-/// - `c`, `codec`, `vcodec`, `acodec`, `scodec`, `dcodec`, `filter`, `vf`,
-///   `af`: allowed only as `-c:v` and `-vf` (video), `-c:a` and `-af`
-///   (audio); see [`check`].
-const ALLOWED: &[(&str, Sides)] = &[
-    // The encoder's bit rate (`-b:v`, `-b:a`; `-ab` is `-b:a`).
-    ("b", Sides::Both),
-    ("ab", Sides::Audio),
-    // The encoder's fixed quality scale (`-aq` is `-q:a`).
-    ("q", Sides::Both),
-    ("qscale", Sides::Both),
-    ("aq", Sides::Audio),
-    // The encoder's profile.
-    ("profile", Sides::Both),
-    // The frame rate, its ceiling and how frames meet it.
-    ("r", Sides::Video),
-    ("fpsmax", Sides::Video),
-    ("fps_mode", Sides::Video),
-    ("force_fps", Sides::Video),
-    // The picture: size, aspect, pixel format, scaling to the size, stereo
-    // layout metadata and the starting time code.
-    ("s", Sides::Video),
-    ("aspect", Sides::Video),
-    ("pix_fmt", Sides::Video),
-    ("autoscale", Sides::Video),
-    ("stereo3d", Sides::Video),
-    ("timecode", Sides::Video),
-    // Rate control and quantiser matrices of the encoder.
-    ("rc_override", Sides::Video),
-    ("intra_matrix", Sides::Video),
-    ("inter_matrix", Sides::Video),
-    ("chroma_intra_matrix", Sides::Video),
-    // The sound: sample rate, channels, sample format and layout.
-    ("ar", Sides::Audio),
-    ("ac", Sides::Audio),
-    ("sample_fmt", Sides::Audio),
-    ("channel_layout", Sides::Audio),
-    ("ch_layout", Sides::Audio),
-    // The codec tag, bitstream filters on the encoded packets and the
-    // stream's dispositions: the video only. The side stream's options
-    // reach the tracks the pass copies too, whose packets, tags and
-    // dispositions are the pass's.
-    ("tag", Sides::Video),
-    ("vtag", Sides::Video),
-    ("bsf", Sides::Video),
-    ("disposition", Sides::Video),
-    // Stream metadata; in audio arguments it must name audio streams
-    // ([`STREAM_SCOPED`]).
-    ("metadata", Sides::Both),
-    ("keep_metadata", Sides::Both),
-    // The encoder's own bookkeeping: raw sample depth, its time base and
-    // its bit-exact mode.
-    ("bits_per_raw_sample", Sides::Both),
-    ("enc_time_base", Sides::Both),
-    ("bitexact", Sides::Both),
-    // Queue sizes between the encoder and the muxer.
-    ("max_muxing_queue_size", Sides::Both),
-    ("muxing_queue_data_threshold", Sides::Both),
-    ("thread_queue_size", Sides::Both),
+/// The options of [`FFTOOLS`] an Expert side may not use, because they
+/// reach what the pass owns. An option that prints something and exits is
+/// refused by its arity ([`Arity::Exit`]). Every other option of the table
+/// passes: whether it makes a good encode is the operator's to judge.
+const REFUSED: &[&str] = &[
+    // The one input and the output: its container, and `-target`, which
+    // chooses a container and its codecs.
+    "i",
+    "f",
+    "target",
+    // The streams, metadata and chapters the pass maps, and attachments.
+    "map",
+    "map_metadata",
+    "map_chapters",
+    "an",
+    "vn",
+    "sn",
+    "dn",
+    "attach",
+    "dump_attachment",
+    "ignore_unknown",
+    "copy_unknown",
+    "recast_media",
+    // Filter graphs beside the one chain, and the filter threads the pass sets.
+    "filter_complex",
+    "filter_complex_threads",
+    "lavfi",
+    "filter_threads",
+    "filter_buffered_frames",
+    "auto_conversion_filters",
+    // The timeline: cuts, resume and the Test limit are the pass's, and
+    // `-apad` pads the audio without end.
+    "ss",
+    "sseof",
+    "t",
+    "to",
+    "fs",
+    "frames",
+    "vframes",
+    "aframes",
+    "dframes",
+    "itsoffset",
+    "itsscale",
+    "shortest",
+    "shortest_buf_duration",
+    "apad",
+    "copyts",
+    "start_at_zero",
+    "copytb",
+    "copyinkf",
+    "copypriorss",
+    "force_key_frames",
+    // The process: overwriting, input, progress, logging, limits and errors.
+    "y",
+    "n",
+    "stdin",
+    "progress",
+    "stats",
+    "stats_period",
+    "loglevel",
+    "v",
+    "report",
+    "hide_banner",
+    "benchmark",
+    "benchmark_all",
+    "timelimit",
+    "max_alloc",
+    "cpuflags",
+    "cpucount",
+    "dump",
+    "hex",
+    "debug_ts",
+    "xerror",
+    "abort_on",
+    "max_error_rate",
+    "dts_delta_threshold",
+    "dts_error_threshold",
+    "frame_drop_threshold",
+    // Files written or read beside the encode, and preset files.
+    "vstats",
+    "vstats_file",
+    "vstats_version",
+    "pass",
+    "passlogfile",
+    "sdp_file",
+    "stats_enc_pre",
+    "stats_enc_post",
+    "stats_mux_pre",
+    "stats_enc_pre_fmt",
+    "stats_enc_post_fmt",
+    "stats_mux_pre_fmt",
+    "print_graphs",
+    "print_graphs_file",
+    "print_graphs_format",
+    "pre",
+    "fpre",
+    "vpre",
+    "apre",
+    "spre",
+    // Devices the pass sets.
+    "init_hw_device",
+    "filter_hw_device",
+    "vaapi_device",
+    "qsv_device",
+    "hwaccel",
+    "hwaccel_device",
+    "hwaccel_output_format",
 ];
+
+/// Options outside [`FFTOOLS`] that read a filter graph from a file.
+const FILTER_SCRIPTS: &[&str] = &["filter_script", "filter_complex_script"];
 
 /// Options that, in audio arguments, must name audio streams: the side
 /// stream also carries the subtitles and other tracks the pass copies.
@@ -391,10 +412,6 @@ impl Side {
             Side::Video => "vf",
             Side::Audio => "af",
         }
-    }
-
-    fn allows(self, sides: Sides) -> bool {
-        matches!((self, sides), (_, Sides::Both) | (Side::Video, Sides::Video) | (Side::Audio, Sides::Audio))
     }
 }
 
@@ -529,8 +546,8 @@ fn fftools(name: &str) -> Option<(&'static str, Arity)> {
     FFTOOLS.iter().find(|(n, _)| *n == name).copied()
 }
 
-fn allowed(name: &str, side: Side) -> bool {
-    ALLOWED.iter().any(|(n, sides)| *n == name && side.allows(*sides))
+fn is_refused(name: &str, arity: Arity) -> bool {
+    arity == Exit || REFUSED.contains(&name)
 }
 
 /// Whether a stream specifier selects audio streams only: `a`, `a:…`.
@@ -603,7 +620,7 @@ fn walk(args: &[String], side: Side) -> Result<Vec<Opt<'_>>, Refusal> {
                 }
             }
             Kind::Fftools(n) | Kind::Negated(n) => {
-                if !allowed(n, side) {
+                if is_refused(n, arity) {
                     return Err(refusal(codes::EXPERT_OPTION, "an option Scryer sets itself, or that reaches past the encode", token));
                 }
                 if side == Side::Audio && STREAM_SCOPED.contains(&n) {
@@ -622,6 +639,9 @@ fn walk(args: &[String], side: Side) -> Result<Vec<Opt<'_>>, Refusal> {
                 if base.starts_with("segment_") || SEGMENT_MUXER.contains(&base) {
                     return Err(refusal(codes::EXPERT_OPTION, "an option of the segment muxer, which is Scryer's", token));
                 }
+                if FILTER_SCRIPTS.contains(&base) {
+                    return Err(refusal(codes::EXPERT_OPTION, "an option whose value is read from a file", token));
+                }
             }
         }
         let value = match arity {
@@ -630,7 +650,7 @@ fn walk(args: &[String], side: Side) -> Result<Vec<Opt<'_>>, Refusal> {
                 Some(v) => Some(v.as_str()),
                 None => return Err(refusal(codes::EXPERT_NO_VALUE, "an option with no value after it", token)),
             },
-            // Refused above: no `Exit` option is allowed.
+            // Refused above: every `Exit` option is.
             Exit => tokens.next().map(String::as_str),
         };
         out.push(Opt { token, name, kind, value });
@@ -918,20 +938,65 @@ mod tests {
         for option in ["-metadata", "-metadata:s:s:0", "-metadata:g", "-metadata:s", "-keep_metadata", "-keep_metadata:s"] {
             assert_eq!(refused(&["-c:a", "libopus", option, "x"], Side::Audio), (codes::EXPERT_STREAMS, arg(option)), "{option}");
         }
-        // Packets, tags and dispositions of the side stream are the pass's.
-        for option in ["-disposition:a:1", "-tag:a", "-atag", "-bsf:a"] {
-            assert_eq!(refused(&["-c:a", "libopus", option, "x"], Side::Audio), (codes::EXPERT_OPTION, arg(option)), "{option}");
-        }
         // The video output holds only the video, so the video side may.
         check(&s(&["-c:v", "libx265", "-metadata", "title=x", "-disposition", "0"]), Side::Video).unwrap();
     }
 
     #[test]
-    fn options_allowed_on_one_side_are_refused_on_the_other() {
-        assert_eq!(refused(&["-c:a", "libopus", "-r", "24"], Side::Audio), (codes::EXPERT_OPTION, arg("-r")));
-        assert_eq!(refused(&["-c:a", "libopus", "-pix_fmt", "yuv420p"], Side::Audio), (codes::EXPERT_OPTION, arg("-pix_fmt")));
-        assert_eq!(refused(&["-c:v", "libx265", "-ar", "48000"], Side::Video), (codes::EXPERT_OPTION, arg("-ar")));
-        assert_eq!(refused(&["-c:v", "libx265", "-ab", "96k"], Side::Video), (codes::EXPERT_OPTION, arg("-ab")));
+    fn an_option_that_only_shapes_the_encode_passes_on_either_side() {
+        // Whether these make a good encode is the operator's to judge.
+        check(&s(&["-c:a", "libopus", "-r", "24", "-pix_fmt", "yuv420p"]), Side::Audio).unwrap();
+        check(&s(&["-c:v", "libx265", "-ar", "48000", "-ab", "96k"]), Side::Video).unwrap();
+        check(&s(&["-c:a", "libopus", "-disposition:a:1", "default", "-tag:a", "Opus", "-atag", "Opus", "-bsf:a", "null"]), Side::Audio).unwrap();
+        check(
+            &s(&[
+                "-c:v",
+                "libx265",
+                "-time_base",
+                "1/1000",
+                "-enc_time_base",
+                "demux",
+                "-streamid",
+                "0:1",
+                "-display_rotation",
+                "90",
+                "-nodisplay_hflip",
+                "-mastering_display",
+                "x",
+                "-reinit_filter",
+                "0",
+                "-stream_loop",
+                "1",
+                "-discard",
+                "none",
+                "-bitexact",
+                "-muxdelay",
+                "0",
+            ]),
+            Side::Video,
+        )
+        .unwrap();
+        // Each still takes the value its arity says, so pairing stays exact:
+        // `-autorotate` is a flag, and `x` after it is a stray word.
+        assert_eq!(refused(&["-c:v", "libx265", "-autorotate", "x"], Side::Video), (codes::EXPERT_WORD, arg("x")));
+    }
+
+    #[test]
+    fn printing_options_and_filter_scripts_are_refused() {
+        for option in ["-version", "-hwaccels", "-encoders", "-L", "-sources"] {
+            assert_eq!(refused(&["-c:v", "libx265", option], Side::Video), (codes::EXPERT_OPTION, arg(option)), "{option}");
+        }
+        for option in ["-filter_script", "-filter_complex_script", "-filter_script:v"] {
+            assert_eq!(refused(&["-c:v", "libx265", option, "graph.txt"], Side::Video), (codes::EXPERT_OPTION, arg(option)), "{option}");
+        }
+        for option in ["-hwaccel", "-vaapi_device", "-shortest", "-copyts", "-sseof", "-ignore_unknown"] {
+            let args = if fftools(option.trim_start_matches('-')).map(|(_, a)| a) == Some(Flag) {
+                vec!["-c:v", "libx265", option]
+            } else {
+                vec!["-c:v", "libx265", option, "x"]
+            };
+            assert_eq!(refused(&args, Side::Video), (codes::EXPERT_OPTION, arg(option)), "{option}");
+        }
     }
 
     #[test]
@@ -959,16 +1024,23 @@ mod tests {
     }
 
     #[test]
-    fn the_option_table_names_each_option_once_and_allows_only_what_it_holds() {
+    fn the_option_table_names_each_option_once_and_refuses_only_what_it_holds() {
         let mut names: Vec<_> = FFTOOLS.iter().map(|(n, _)| *n).collect();
         names.sort();
         names.dedup();
         assert_eq!(names.len(), FFTOOLS.len());
-        for (name, _) in ALLOWED {
+        let mut refused_names = REFUSED.to_vec();
+        refused_names.sort();
+        refused_names.dedup();
+        assert_eq!(refused_names.len(), REFUSED.len());
+        for name in REFUSED {
             assert!(fftools(name).is_some(), "{name} is not one of ffmpeg's options");
         }
+        for name in FILTER_SCRIPTS {
+            assert!(fftools(name).is_none(), "{name}");
+        }
         for name in STREAM_SCOPED {
-            assert!(ALLOWED.iter().any(|(n, _)| n == name), "{name}");
+            assert!(fftools(name).is_some_and(|(n, arity)| !is_refused(n, arity)), "{name}");
         }
         // Spot checks against ffmpeg_opt.c.
         assert_eq!(fftools("copyinkf"), Some(("copyinkf", Flag)));
