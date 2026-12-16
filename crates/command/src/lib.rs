@@ -36,6 +36,6 @@ pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
 pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
 pub use spec::*;
 pub use translate::{
-    Codecs, Command, Filters, Input, NVENC_QUALITY, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, Written, check_scratch_name, constant_quality_args,
-    translate,
+    Codecs, Command, Filters, Input, NVENC_QUALITY, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, Written, check_scratch_name,
+    constant_quality_args, translate,
 };
