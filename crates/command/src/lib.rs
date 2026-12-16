@@ -30,6 +30,7 @@ pub mod release;
 pub mod segments;
 pub mod spec;
 pub mod translate;
+pub mod trial;
 
 pub use codes::Refusal;
 pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
@@ -37,5 +38,6 @@ pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
 pub use spec::*;
 pub use translate::{
     Codecs, Command, Filters, Input, NVENC_QUALITY, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, Written, check_scratch_name,
-    constant_quality_args, translate,
+    constant_quality_args, translate, translate_trial,
 };
+pub use trial::{TrialEnd, TrialSpec};

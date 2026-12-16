@@ -14,6 +14,7 @@ use crate::codes::{self, Refusal, no};
 use crate::dialect::Dialect;
 use crate::release::ForkLevel;
 use crate::spec::*;
+use crate::trial::TrialSpec;
 
 /// The segment list and segment file names in the run's scratch folder.
 pub const SEGMENT_LIST: &str = "v.csv";
@@ -535,6 +536,95 @@ pub fn check_scratch_name(name: &str) -> Result<(), Refusal> {
     if ok { Ok(()) } else { no(codes::OUTPUT, format!("scratch name {name:?} is not a plain file name")) }
 }
 
+/// A trial of Expert arguments ([`crate::trial`]) as one ffmpeg command
+/// line in `dialect`'s spelling, writing `output`, a plain file name in the
+/// runner's scratch folder. `filters` is what the ffmpeg lists, as for a
+/// pass.
+pub fn translate_trial(spec: &TrialSpec, dialect: &Dialect, filters: Filters, output: &str) -> Result<Command, Refusal> {
+    use crate::trial::{TRIAL_FRAMES, TRIAL_RATE, TRIAL_SECONDS, TRIAL_SIZE};
+    check_scratch_name(output)?;
+    let video = !spec.video_arguments.is_empty();
+    let audio = !spec.audio_arguments.is_empty();
+    if !video && !audio {
+        return no(codes::BOUNDS, "a trial needs video or audio arguments");
+    }
+    let encode = if video {
+        crate::expert::check(&spec.video_arguments, crate::expert::Side::Video)?;
+        let named = crate::expert::video_encoder(&spec.video_arguments).unwrap_or_default();
+        let encoder = dialect
+            .encoder_by_name(named)
+            .ok_or_else(|| Refusal::new(codes::ENCODER, format!("{named} is not an encoder a pass may name")).with_argument(named))?;
+        Some(trial_video(encoder, &spec.video_arguments))
+    } else {
+        None
+    };
+    if audio {
+        crate::expert::check(&spec.audio_arguments, crate::expert::Side::Audio)?;
+    }
+    let length_us = u64::from(TRIAL_SECONDS) * 1_000_000;
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    let frames = encode.as_ref().map(|v| frames(v, dialect, filters));
+    if let Some(kind) = frames.as_ref().and_then(|f| f.open) {
+        out.push("-init_hw_device");
+        out.push(format!("{kind}={DEVICE_NAME}"));
+        out.opt("-filter_hw_device", DEVICE_NAME);
+    }
+    if video {
+        out.opt("-f", "lavfi");
+        out.opt("-i", format!("testsrc2=size={TRIAL_SIZE}:rate={TRIAL_RATE}:duration={TRIAL_SECONDS}"));
+    }
+    if audio {
+        out.opt("-f", "lavfi");
+        out.opt("-i", format!("sine=frequency=440:sample_rate=48000:duration={TRIAL_SECONDS}"));
+    }
+    if let (Some(v), Some(f)) = (&encode, &frames) {
+        out.opt("-map", "0:v:0");
+        expert_video(&mut out, v, &spec.video_arguments, &f.steps, Some(length_us));
+        // After the operator's options: the trial's own bound.
+        out.opt("-frames:v", TRIAL_FRAMES.to_string());
+    }
+    if audio {
+        out.opt("-map", if video { "1:a:0" } else { "0:a:0" });
+        expert_audio(&mut out, &spec.audio_arguments, Some(length_us));
+    }
+    out.opt("-f", "matroska");
+    out.push(output);
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// The video encode a trial's pieces are built from: the operator's
+/// arguments, on generated frames read in software.
+fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
+    VideoEncode {
+        encoder,
+        stream: None,
+        stream_id: None,
+        decode: Decode::Software,
+        rate: None,
+        cap: None,
+        preset: None,
+        tune: None,
+        film_grain: None,
+        tuning: None,
+        key_interval: None,
+        colour: None,
+        hdr: None,
+        bit_depth: BitDepth::Source,
+        trim_us: None,
+        key_frames_us: Vec::new(),
+        cuts_us: Vec::new(),
+        first_segment: 0,
+        cut_every_us: None,
+        crop_even: false,
+        dolby_vision: false,
+        dolby_vision_dual_layer: false,
+        expert: Some(args.to_vec()),
+    }
+}
+
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
@@ -807,7 +897,8 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     // onto one tick. Encoders still read the frame rate for rate control.
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
     if let Some(args) = &v.expert {
-        expert_video(out, v, args, steps, dialect, length_us);
+        expert_video(out, v, args, steps, length_us);
+        segment_output(out, v, dialect);
         return;
     }
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
@@ -921,7 +1012,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
 /// upload to the encoder's device in one `-vf`, then the operator's other
 /// options, which name the encoder. The pass's key frames and segments come
 /// after them, so the operator's options cannot move a cut.
-fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String], dialect: &Dialect, length_us: Option<u64>) {
+fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String], length_us: Option<u64>) {
     let (written, rest) = crate::expert::video_filter(args);
     let before: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     for f in before.iter().chain(steps) {
@@ -961,7 +1052,6 @@ fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String
     if let Some(length) = length_us {
         out.opt("-t", micros(length));
     }
-    segment_output(out, v, dialect);
 }
 
 /// An Expert profile's audio options, which encode every audio track of the
