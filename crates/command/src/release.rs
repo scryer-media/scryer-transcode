@@ -64,6 +64,10 @@ impl ForkLevel {
     /// A disc copy converts Blu-ray LPCM to FLAC: the build has the FLAC
     /// encoder.
     pub const LPCM_TO_FLAC: ForkLevel = ForkLevel(4);
+    /// The build has the `setparams` filter, which sets the plan's colour
+    /// on the frames, and `crop`, which makes an odd 4:2:0 picture even for
+    /// libx265. Earlier levels have neither; other ffmpeg builds have both.
+    pub const CROP_AND_SETPARAMS: ForkLevel = ForkLevel(4);
 
     /// The fix level in the first line of `ffmpeg -version`; `None` for a
     /// build that is not Scryer's.
