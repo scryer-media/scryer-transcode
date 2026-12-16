@@ -132,25 +132,23 @@ fn software_encoders_make_eight_bits_of_a_ten_bit_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A 4:2:2 source at `Ten`: the depth changes and the chroma layout is the
-/// one the encoder picks without the step, 4:2:2 from libx265 and libaom,
-/// 4:2:0 from SVT-AV1 (which takes 4:2:0 only).
+/// A 4:2:2 source comes out 4:2:0 from each software encoder, at ten bits
+/// and at the source's depth.
 #[test]
 #[cfg_attr(
     not(all(fixture_has = "libx265", under_test_has = "libx265", under_test_has = "libsvtav1", under_test_has = "libaom-av1")),
     ignore = "needs libx265 in the fixture ffmpeg and libx265, libsvtav1 and libaom-av1 in the ffmpeg under test"
 )]
-fn a_four_two_two_source_keeps_the_chroma_its_encoder_takes() {
+fn software_encoders_make_four_two_zero_of_a_four_two_two_source() {
     require(&["libx265"], &["libx265", "libsvtav1", "libaom-av1"]);
     let dir = temp("depth-src");
     let src = source(&dir, "422", "yuv422p");
     assert_eq!(picture(&src), (Some(8), Some("4:2:2")));
-    for (e, name, want) in [(VideoEncoder::X265, "libx265", "4:2:2"), (VideoEncoder::SvtAv1, "libsvtav1", "4:2:0"), (VideoEncoder::Aom, "libaom-av1", "4:2:2")]
-    {
+    for (e, name) in SOFTWARE {
         let (depth, chroma, fmt) = encoded(&src, e, Decode::Software, BitDepth::Ten);
-        assert_eq!((depth, chroma), (Some(10), Some(want)), "{name} ({fmt:?})");
+        assert_eq!((depth, chroma), (Some(10), Some("4:2:0")), "{name} at ten bits ({fmt:?})");
         let (depth, chroma, fmt) = encoded(&src, e, Decode::Software, BitDepth::Source);
-        assert_eq!((depth, chroma), (Some(8), Some(want)), "{name} at the source's depth ({fmt:?})");
+        assert_eq!((depth, chroma), (Some(8), Some("4:2:0")), "{name} at the source's depth ({fmt:?})");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
