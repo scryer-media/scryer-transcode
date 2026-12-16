@@ -12,6 +12,7 @@
 //!   a bounded tail.
 //! - [`side`]: copy the side stream into a writer, with its CRC and the
 //!   attachments it carries.
+//! - [`trial`]: run a short trial of Expert arguments.
 //!
 //! What a caller keeps for itself: where the source comes from, where the
 //! segments and the side stream go, how log lines are forwarded, and how
@@ -23,3 +24,4 @@ pub mod segments;
 pub mod side;
 pub mod stderr;
 pub mod supervise;
+pub mod trial;
