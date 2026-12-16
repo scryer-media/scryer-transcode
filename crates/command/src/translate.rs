@@ -218,20 +218,6 @@ fn copy_drop(t: i64) -> String {
     filter("noise", &[("drop", format!("if(eq(pts,nopts),lt(dts,{t}),lt(pts,{t}))"))])
 }
 
-/// Leaves out a copied track's packets that the Matroska muxer would write
-/// before millisecond `ms`. The muxer rounds a packet's time to the nearest
-/// millisecond, a half up, so a packet is dropped when its time in ms is
-/// below `ms - 0.5`. A millionth of a millisecond of slack keeps a packet
-/// exactly on the half, which the muxer rounds up to `ms`, whatever the
-/// double arithmetic gives; real time bases have no two ticks that close.
-/// No pts: judged by dts, as in [`copy_drop`].
-fn copy_drop_ms(ms: i64) -> String {
-    let millionths = i128::from(ms) * 1_000_000 - 500_001;
-    let sign = if millionths < 0 { "-" } else { "" };
-    let t = format!("{sign}{}.{:06}", millionths.abs() / 1_000_000, millionths.abs() % 1_000_000);
-    filter("noise", &[("drop", format!("if(eq(pts,nopts),lt(dts*tb*1000,{t}),lt(pts*tb*1000,{t}))"))])
-}
-
 /// The `asetpts` expression that places the first decoded frame after a
 /// seek at its true source sample (its end lies on the packet grid, past
 /// the key packet the decoder started at) and moves every later frame by
@@ -974,14 +960,11 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
     for (t, outputs) in tracks.iter().zip(track_outputs(tracks)) {
         let i = outputs.start;
         match t {
-            SideTrack::Copy { drop_before, drop_before_ms, subtitle, .. } => {
+            SideTrack::Copy { drop_before, subtitle, .. } => {
                 let srt = matches!(subtitle, Some(Subtitle { action: SubtitleAction::Srt, .. }));
                 out.opt(&format!("-c:{i}"), if srt { SRT_ENCODER } else { "copy" });
                 if let Some(t) = drop_before {
                     out.opt(&format!("-bsf:{i}"), copy_drop(*t));
-                }
-                if let Some(ms) = drop_before_ms {
-                    out.opt(&format!("-bsf:{i}"), copy_drop_ms(*ms));
                 }
             }
             SideTrack::Opus { channels, bits_per_second, resume, trim_samples, preroll_packets, .. } => {

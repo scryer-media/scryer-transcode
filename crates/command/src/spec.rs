@@ -948,11 +948,6 @@ pub enum SideTrack {
         /// out: a restart's earlier runs already delivered them.
         #[serde(default)]
         drop_before: Option<i64>,
-        /// Packets the Matroska output would place before this millisecond
-        /// are left out, judged in the stream's own time base: a restart's
-        /// earlier runs already delivered them. Set, `drop_before` is not.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        drop_before_ms: Option<i64>,
         /// The stream is a subtitle: its codec, and whether it is copied
         /// or converted to SRT.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1258,7 +1253,7 @@ impl PassSpec {
             let stream = t.source_stream().unwrap_or_default();
             let why = match t {
                 SideTrack::Copy { stream_id: None, .. } => Some("names every stream by its id"),
-                SideTrack::Copy { drop_before: Some(_), .. } | SideTrack::Copy { drop_before_ms: Some(_), .. } => Some("drops no packets"),
+                SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
                 SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
                 SideTrack::Opus { .. } => Some("encodes no audio but LPCM to FLAC"),
                 SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
@@ -1656,7 +1651,7 @@ impl SideTrack {
     /// A plain copy of stream `stream`: no id, drop, subtitle handling,
     /// title or flag change.
     pub fn copy(stream: u32) -> Self {
-        SideTrack::Copy { stream, stream_id: None, drop_before: None, drop_before_ms: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep }
+        SideTrack::Copy { stream, stream_id: None, drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep }
     }
 
     /// The source stream as the pass names it: its id when it has one,
@@ -1691,11 +1686,8 @@ impl SideTrack {
     fn validate(&self) -> Result<(), Refusal> {
         let named = self.source_stream().unwrap_or_default();
         match self {
-            SideTrack::Copy { subtitle, title, default, drop_before, drop_before_ms, .. } => {
+            SideTrack::Copy { subtitle, title, default, .. } => {
                 check_title(title, named)?;
-                if drop_before.is_some() && drop_before_ms.is_some() {
-                    return no(codes::BOUNDS, "a copied track drops by ticks or by milliseconds, not both");
-                }
                 if *default == DefaultFlag::Unknown {
                     return no(codes::SPEC, "a default flag this worker does not know");
                 }

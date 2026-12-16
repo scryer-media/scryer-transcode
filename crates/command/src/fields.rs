@@ -50,8 +50,6 @@ pub const REMUX: &str = "remux";
 
 /// `VideoEncode.cut_every_us`.
 pub const CUT_EVERY: &str = "cut_every";
-/// `SideTrack::Copy.drop_before_ms`.
-pub const DROP_BEFORE_MS: &str = "drop_before_ms";
 
 /// SVT-AV1's `ms_ssim` tune.
 pub const MS_SSIM_TUNE: &str = "ms_ssim_tune";
@@ -140,7 +138,6 @@ pub const ALL: &[&str] = &[
     DOLBY_VISION_DUAL_LAYER,
     REMUX,
     CUT_EVERY,
-    DROP_BEFORE_MS,
     MS_SSIM_TUNE,
     FILM_GRAIN_DENOISE,
     SHARPNESS,
@@ -232,9 +229,6 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.cut_every_us.is_some()) {
             add(CUT_EVERY);
-        }
-        if self.tracks.iter().any(|t| matches!(t, SideTrack::Copy { drop_before_ms: Some(_), .. })) {
-            add(DROP_BEFORE_MS);
         }
         if let Some(v) = &self.video {
             if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
@@ -347,20 +341,11 @@ mod tests {
                 stream: 2,
                 stream_id: Some(3),
                 drop_before: None,
-                drop_before_ms: None,
                 subtitle: Some(Subtitle { codec: SubtitleCodec::MovText, action: SubtitleAction::Srt }),
                 title: Title::Clear,
                 default: DefaultFlag::Keep,
             },
-            SideTrack::Copy {
-                stream: 3,
-                stream_id: Some(4),
-                drop_before: None,
-                drop_before_ms: None,
-                subtitle: None,
-                title: Title::Keep,
-                default: DefaultFlag::Off,
-            },
+            SideTrack::Copy { stream: 3, stream_id: Some(4), drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Off },
         ];
         assert_eq!(p.fields_used(), vec![ATTACHMENTS, STREAM_ID, TITLE, SUBTITLE, DEFAULT]);
         p.threads = Some(4);
