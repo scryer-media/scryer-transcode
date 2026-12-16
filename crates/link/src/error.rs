@@ -4,6 +4,8 @@
 use std::fmt;
 use std::io;
 
+use crate::version::ProtocolRange;
+
 /// Stable reason codes. A released code is never renamed or reused.
 pub mod codes {
     /// The enrolment token is not one the core issued.
@@ -278,15 +280,37 @@ impl fmt::Display for ErrorKind {
     }
 }
 
+/// The protocol ranges of a handshake refused for its versions
+/// ([`ErrorKind::ProtocolTooOld`] or [`ErrorKind::ProtocolTooNew`]; the kind
+/// says which side is behind, the worker for `ProtocolTooOld`). `ours` is
+/// the range of the side holding the error, `peer` the other side's, as
+/// its hello or its refusal carried it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolMismatch {
+    pub ours: ProtocolRange,
+    pub peer: ProtocolRange,
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkError {
     kind: ErrorKind,
     detail: String,
+    protocol: Option<ProtocolMismatch>,
 }
 
 impl LinkError {
     pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
-        Self { kind, detail: detail.into() }
+        Self { kind, detail: detail.into(), protocol: None }
+    }
+
+    /// An error of `kind` that also carries both protocol ranges.
+    pub fn with_protocol(kind: ErrorKind, detail: impl Into<String>, ours: ProtocolRange, peer: ProtocolRange) -> Self {
+        Self { kind, detail: detail.into(), protocol: Some(ProtocolMismatch { ours, peer }) }
+    }
+
+    /// Both protocol ranges, for a handshake refused for its versions.
+    pub fn protocol(&self) -> Option<ProtocolMismatch> {
+        self.protocol
     }
 
     pub fn kind(&self) -> ErrorKind {

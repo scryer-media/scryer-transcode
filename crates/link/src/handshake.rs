@@ -343,7 +343,11 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
             && verify(reply.core_public, &[b"refuse", &hello, reply.signed], reply.sig)
         {
             let r = reply.range;
-            return Err(LinkError::new(kind, format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current)));
+            let detail = format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current);
+            return Err(match kind {
+                ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew => LinkError::with_protocol(kind, detail, ours, r),
+                _ => LinkError::new(kind, detail),
+            });
         }
         return Err(proto_err("a hello refusal that the pinned core did not sign"));
     }
@@ -508,7 +512,12 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(p) => p,
         Err(kind) => {
             write_frame(&mut io, &refuse(kind)).await?;
-            return Err(LinkError::new(kind, format!("the worker speaks link protocols {} to {}", worker_range.min, worker_range.current)));
+            return Err(LinkError::with_protocol(
+                kind,
+                format!("the worker speaks link protocols {} to {}", worker_range.min, worker_range.current),
+                ours,
+                worker_range,
+            ));
         }
     };
     let hello = parse_hello(&hello_bytes)?;
@@ -593,6 +602,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProtocolMismatch;
     use std::sync::{Arc, Mutex};
 
     const T: Duration = Duration::from_secs(10);
@@ -779,7 +789,10 @@ mod tests {
             assert_eq!(e.kind(), want);
             assert!(!e.is_final(), "{e}");
             assert!(e.detail().contains("2 to 3"), "{e}");
-            assert_eq!(server.unwrap_err().kind(), want);
+            assert_eq!(e.protocol(), Some(ProtocolMismatch { ours: w, peer: c }), "the worker's error names both ranges");
+            let e = server.unwrap_err();
+            assert_eq!(e.kind(), want);
+            assert_eq!(e.protocol(), Some(ProtocolMismatch { ours: c, peer: w }), "the core's error names both ranges");
         }
         // An unsigned version refusal is a transport failure, like any other.
         let e = refused_with(
@@ -788,6 +801,7 @@ mod tests {
         )
         .await;
         assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert_eq!(e.protocol(), None);
         // Overlapping ranges: the newest version both speak. Only protocol
         // 1 exists, so a newer worker still has to include it.
         let (client, server) = run_with(&core, &policy, &worker, pin(), None, r(4, 1), ProtocolRange::OURS).await;
