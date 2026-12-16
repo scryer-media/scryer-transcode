@@ -817,6 +817,11 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // ratio stays; a no-op where both sides are already even.
         chain.push(filter("crop", &[("w", "floor(iw/2)*2".into()), ("h", "floor(ih/2)*2".into()), ("x", "0".into()), ("y", "0".into())]));
     }
+    if let Some(Scale { width, height }) = v.scale {
+        // On the decoded picture, before the format conversion and any
+        // upload: only the size changes, the colour tags stay.
+        chain.push(filter("scale", &[("w", width.to_string()), ("h", height.to_string()), ("flags", "lanczos".into())]));
+    }
     chain.extend_from_slice(steps);
     if !chain.is_empty() {
         out.chain("-vf", &chain);

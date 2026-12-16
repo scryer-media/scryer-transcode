@@ -374,6 +374,14 @@ pub struct VideoEncode {
     /// kept, so the picture keeps its shape. Needs the `crop` filter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crop_even: bool,
+    /// Resize the decoded picture to exactly this size before the encoder,
+    /// with the Lanczos scaler, ahead of the format conversion and any
+    /// upload to the encoder's device. The colour tags and HDR metadata are
+    /// left as they are: nothing but the size changes. Frames decoded in
+    /// software only. A worker that does not know this field is not given a
+    /// pass that sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Scale>,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
     /// cannot signal fails the pass instead of losing it. SVT-AV1, libaom
@@ -463,6 +471,17 @@ pub enum RateControl {
 pub const MAX_RATE_CAP_KBPS: u32 = 1_000_000;
 /// Highest [`RateCap::buffer_kbits`].
 pub const MAX_RATE_BUFFER_KBITS: u32 = 4_000_000;
+
+/// The longest side a scaled picture may have, in pixels: twice 8K.
+pub const MAX_SCALE_SIDE: u32 = 16_384;
+
+/// The size a pass resizes its picture to. Both sides are even, as 4:2:0
+/// needs, and at most [`MAX_SCALE_SIDE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scale {
+    pub width: u32,
+    pub height: u32,
+}
 
 /// A ceiling on a video pass's bit rate, kept by the encoder's own rate
 /// control: x265's VBV, SVT-AV1's capped CRF, libaom's constrained quality
@@ -1578,6 +1597,7 @@ impl VideoEncode {
             || self.hdr.is_some()
             || self.bit_depth != BitDepth::Source
             || self.crop_even
+            || self.scale.is_some()
             || self.dolby_vision
             || self.dolby_vision_dual_layer;
         if typed {
@@ -1610,6 +1630,16 @@ impl VideoEncode {
             // Cropping runs on frames in memory, which only a software
             // encoder takes.
             return params("cropping to an even size needs a software encoder");
+        }
+        if let Some(Scale { width, height }) = self.scale {
+            let fits = |side: u32| side > 0 && side % 2 == 0 && side <= MAX_SCALE_SIDE;
+            if !fits(width) || !fits(height) {
+                return no(codes::BOUNDS, format!("a scale to {width}x{height} is out of bounds"));
+            }
+            if !matches!(self.decode, Decode::Software) {
+                // The scaler runs on frames in memory.
+                return params("scaling needs frames decoded in software");
+            }
         }
         match self.rate {
             None => {}
