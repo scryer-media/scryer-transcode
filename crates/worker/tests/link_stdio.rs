@@ -151,6 +151,8 @@ async fn closing_the_stream_ends_the_worker_and_frees_its_scratch() {
 
     close.cancel();
     served.await.unwrap();
+    // Stopping by dropping the served stream still reports the close.
+    core.wait_for(LIMIT, |e| matches!(e, Event::Closed).then_some(())).await.expect("the connection is reported closed");
     let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends with its stream").unwrap();
     assert!(status.success(), "{status:?}");
     assert!(scratch_free(&dir));

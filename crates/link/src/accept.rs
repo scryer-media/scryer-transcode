@@ -920,6 +920,9 @@ where
 {
     let closer = Closer::default();
     handler.opened(&who, peer, closer.clone());
+    // `closed` runs however this ends, a dropped future included: a caller
+    // that serves one stream may stop by dropping it.
+    let _closed = ClosedOnDrop { handler: handler.as_ref(), who: &who };
     let mut pings = conn.ping_pong();
     let mut outstanding = false;
     let mut next_ping = tokio::time::Instant::now() + limits.ping_every;
@@ -960,7 +963,18 @@ where
     }
     conn.abrupt_shutdown(h2::Reason::NO_ERROR);
     let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
-    handler.closed(&who);
+}
+
+/// Tells the handler that a connection ended when it is dropped.
+struct ClosedOnDrop<'a, H: Handler> {
+    handler: &'a H,
+    who: &'a Accepted,
+}
+
+impl<H: Handler> Drop for ClosedOnDrop<'_, H> {
+    fn drop(&mut self) {
+        self.handler.closed(self.who);
+    }
 }
 
 #[cfg(test)]
