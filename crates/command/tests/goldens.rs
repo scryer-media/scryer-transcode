@@ -73,7 +73,7 @@ fn hw(device: Option<&str>) -> Decode {
 }
 
 fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
-    SideTrack::Copy { stream, stream_id: None, drop_before, drop_before_ms: None, subtitle: None, title: Default::default(), default: Default::default() }
+    SideTrack::Copy { stream, stream_id: None, drop_before, subtitle: None, title: Default::default(), default: Default::default() }
 }
 
 const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256 };
@@ -2063,34 +2063,8 @@ fn a_cut_interval_forces_key_frames_and_cuts_counted_from_the_first_frame() {
     let mut both = v.clone();
     both.key_frames_us = vec![1_000_000];
     assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(both), vec![])).unwrap_err().code, codes::BOUNDS);
-}
-
-#[test]
-fn a_millisecond_drop_judges_each_packet_in_its_own_time_base() {
-    let track = |ms| SideTrack::Copy {
-        stream: 1,
-        stream_id: None,
-        drop_before: None,
-        drop_before_ms: Some(ms),
-        subtitle: None,
-        title: Default::default(),
-        default: Default::default(),
-    };
-    let bsf = |ms| {
-        let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![track(ms)])).unwrap();
-        c.argv[c.argv.iter().position(|a| a == "-bsf:0").unwrap() + 1].clone()
-    };
-    assert_eq!(bsf(150_043), "noise=drop=if(eq(pts\\,nopts)\\,lt(dts*tb*1000\\,150042.499999)\\,lt(pts*tb*1000\\,150042.499999))");
-    assert_eq!(bsf(0), "noise=drop=if(eq(pts\\,nopts)\\,lt(dts*tb*1000\\,-0.500001)\\,lt(pts*tb*1000\\,-0.500001))");
-    let s = pass(SourceFormat::Matroska, 0, None, vec![track(5)]);
-    assert!(s.fields_used().contains(&fields::DROP_BEFORE_MS));
-    let mut t = track(5);
-    if let SideTrack::Copy { drop_before, .. } = &mut t {
-        *drop_before = Some(3);
-    }
-    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, None, vec![t])).unwrap_err().code, codes::BOUNDS);
     let json = serde_json::to_string(&pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None)])).unwrap();
-    assert!(!json.contains("cut_every_us") && !json.contains("drop_before_ms"), "{json}");
+    assert!(!json.contains("cut_every_us"), "{json}");
 }
 
 #[test]
@@ -3081,7 +3055,6 @@ fn a_remux_pass_refuses_what_a_copy_cannot_do() {
                 stream: 0,
                 stream_id: Some(0x1100),
                 drop_before: Some(600),
-                drop_before_ms: None,
                 subtitle: None,
                 title: Title::Keep,
                 default: DefaultFlag::Keep,
