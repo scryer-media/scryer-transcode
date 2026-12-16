@@ -64,7 +64,7 @@ use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver
 use scryer_transcode_run::process::{self, StartError};
 use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch_segments};
 use scryer_transcode_run::stderr::{LineCut, read_log};
-use scryer_transcode_run::supervise::{Supervision, supervise};
+use scryer_transcode_run::supervise::{Supervision, supervise_within};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
@@ -132,6 +132,42 @@ struct HeldJob {
     /// A mapped read failed in a pass of this job: later passes read over
     /// the link.
     mapped_failed: AtomicBool,
+    /// The ffmpeg of the pass that just ended, when it was stopped and did
+    /// not end in time; the pass's end hands it to [`Worker::wait_out`].
+    stuck: Mutex<Option<tokio::process::Child>>,
+}
+
+/// A pass whose ffmpeg was stopped and has not ended. Until it has, the
+/// worker reports that pass as running, ends every pass pushed to it
+/// `PASS_NOT_HELD` and refuses any other job as holding this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lingering {
+    job: String,
+    run: u32,
+}
+
+/// The job state a status reports: a lingering pass first, since its ffmpeg
+/// still runs, then the held job.
+fn job_state(lingering: Option<&Lingering>, held: Option<(&str, Option<u32>)>) -> JobState {
+    match (lingering, held) {
+        (Some(l), _) => JobState::Running { job: l.job.clone(), run: Some(l.run) },
+        (None, Some((job, run))) => JobState::Running { job: job.to_string(), run },
+        (None, None) => JobState::Idle,
+    }
+}
+
+/// The job to name when `job` is refused because another job's ffmpeg
+/// still runs; `None` when nothing lingers or it is the same job.
+fn held_by_lingering(lingering: Option<&Lingering>, job: &str) -> Option<String> {
+    lingering.filter(|l| l.job != job).map(|l| l.job.clone())
+}
+
+/// A pass whose ffmpeg did not end within the stop bound: a cancelled pass
+/// stays cancelled; any other ends `PASS_STOP_TIMED_OUT`. The note goes
+/// after the pass's own.
+fn lingering_end(end: PassEnd, stop_wait: Duration) -> (PassEnd, String) {
+    let end = if end == PassEnd::PassCancelled { end } else { PassEnd::PassStopTimedOut };
+    (end, format!("ffmpeg did not end within {}s of being stopped; this worker takes no pass until it has\n", stop_wait.as_secs()))
 }
 
 pub struct Worker {
@@ -145,6 +181,8 @@ pub struct Worker {
     /// Job caches by job id; they outlive a connection (spill included).
     caches: Mutex<HashMap<String, Arc<JobCache>>>,
     held: Mutex<Option<Arc<HeldJob>>>,
+    /// A pass whose stopped ffmpeg has not ended.
+    lingering: Mutex<Option<Lingering>>,
     /// True while a job is held: rechecks wait for false.
     busy: watch::Sender<bool>,
     recheck_now: Notify,
@@ -289,6 +327,7 @@ impl Worker {
             clock: Mutex::new(None),
             caches: Mutex::new(HashMap::new()),
             held: Mutex::new(None),
+            lingering: Mutex::new(None),
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
@@ -375,9 +414,10 @@ impl Worker {
         let probes_age_s = Some(f.probed_at.elapsed().as_secs());
         drop(f);
         let spill_bytes = self.caches.locked().values().map(|c| c.spill_bytes()).sum();
-        let job = match self.held.locked().as_ref() {
-            None => JobState::Idle,
-            Some(h) => JobState::Running { job: h.job.clone(), run: *h.run.locked() },
+        let job = {
+            let held = self.held.locked();
+            let held = held.as_ref().map(|h| (h.job.clone(), *h.run.locked()));
+            job_state(self.lingering.locked().as_ref(), held.as_ref().map(|(j, r)| (j.as_str(), *r)))
         };
         let (parked_jobs, parked_total) = {
             let l = self.ledger.locked();
@@ -857,6 +897,7 @@ impl Worker {
             source: None,
             attachments: None,
             ran: None,
+            fault: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -920,6 +961,10 @@ impl Worker {
         match push {
             Push::Job { job, handle, size, prefetch, slice_units } => self.take_job(job, handle, size, &prefetch, slice_units, &att).await,
             Push::Pass { job, run, spec, keep_from, mapped } => {
+                if let Some(l) = self.lingering.locked().clone() {
+                    self.log.job(Level::Warn, "worker::job", &job, Some(run), format!("a pass while the stopped ffmpeg of {} r{} has not ended", l.job, l.run));
+                    return self.not_held(job, run);
+                }
                 let held = self.held.locked().clone();
                 let Some(h) = held.filter(|h| h.job == job) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -978,6 +1023,10 @@ impl Worker {
             let _ = c.close_settled().await;
         }
         let _ = tokio::fs::remove_dir_all(self.spill_dir(job)).await;
+        if self.lingering.locked().as_ref().is_some_and(|l| l.job == job) {
+            // Its ffmpeg still runs in a run folder there.
+            return;
+        }
         let _ = tokio::fs::remove_dir_all(self.job_dir(job)).await;
     }
 
@@ -986,6 +1035,11 @@ impl Worker {
         if self.ledger.locked().is_parked(&job) {
             self.log.job(Level::Warn, "worker::job", &job, None, "this job is parked on this worker until the operator releases it; push ignored");
             return;
+        }
+        let lingering = held_by_lingering(self.lingering.locked().as_ref(), &job);
+        if let Some(held) = lingering {
+            self.log.job(Level::Warn, "worker::job", &job, None, format!("job refused: the stopped ffmpeg of {held} has not ended"));
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::WorkerHoldsAnother, held: Some(held) });
         }
         let now = self.held.locked().clone();
         if let Some(h) = now.as_ref().filter(|h| h.job != job) {
@@ -1046,6 +1100,7 @@ impl Worker {
             run: Mutex::new(None),
             idle: watch::channel(true).0,
             mapped_failed: AtomicBool::new(false),
+            stuck: Mutex::new(None),
         });
         if let Some(old) = self.held.locked().replace(held) {
             old.cancel.cancel();
@@ -1096,6 +1151,9 @@ impl Worker {
         let mut keep: HashSet<String> = listed_keys;
         if let Some(h) = self.held.locked().as_ref() {
             keep.insert(spill_key(&h.job));
+        }
+        if let Some(l) = self.lingering.locked().as_ref() {
+            keep.insert(spill_key(&l.job));
         }
         let jobs = self.cfg.scratch.join("jobs");
         let runs = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&jobs, &keep)).await.unwrap_or(0);
@@ -1209,6 +1267,7 @@ impl Worker {
                 source: None,
                 attachments: None,
                 ran: None,
+                fault: None,
             };
             #[cfg(feature = "fault-injection")]
             me.injected_fault(&hh.job);
@@ -1239,9 +1298,17 @@ impl Worker {
                 source: None,
                 attachments: None,
                 ran: None,
+                fault: None,
             },
         };
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let stuck = h.stuck.locked().take();
+        let lingers = stuck.is_some();
+        match stuck {
+            Some(child) => self.wait_out(&h, run, child, dir.clone()),
+            None => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
+        }
         report.wall_ms = started.elapsed().as_millis() as u64;
         report.cache = h.cache.facts();
         // Redact first (a secret cut in half would no longer match), then
@@ -1249,7 +1316,9 @@ impl Worker {
         report.detail = self.log.clean(&report.detail);
         report.scrub();
         *h.run.locked() = None;
-        h.idle.send_replace(true);
+        if !lingers {
+            h.idle.send_replace(true);
+        }
         m::passes(report.end.code()).inc();
         let done = report.end == PassEnd::PassDone;
         let fields = vec![
@@ -1290,6 +1359,32 @@ impl Worker {
             let _ = tokio::fs::remove_dir_all(&jd).await;
         }
         self.passes.send_modify(|n| *n = n.saturating_sub(1));
+    }
+
+    /// Hold off every pass until the stopped ffmpeg of `h`'s pass `run` has
+    /// ended, then remove its run folder and mark the job idle.
+    fn wait_out(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, mut child: tokio::process::Child, dir: PathBuf) {
+        let pid = child.id();
+        self.log.job(
+            Level::Warn,
+            "worker::pass",
+            &h.job,
+            Some(run),
+            format!("ffmpeg (pid {}) did not end after it was stopped; no pass runs until it has", pid.map_or_else(|| "unknown".into(), |p| p.to_string())),
+        );
+        let (me, h) = (self.clone(), h.clone());
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            {
+                let mut l = me.lingering.locked();
+                if l.as_ref().is_some_and(|l| l.job == h.job && l.run == run) {
+                    l.take();
+                }
+            }
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            h.idle.send_replace(true);
+            me.log.job(Level::Info, "worker::pass", &h.job, Some(run), "the stopped ffmpeg has ended; passes are taken again");
+        });
     }
 
     /// The pass panicked. Its cache and route may have been left half
@@ -1352,6 +1447,7 @@ impl Worker {
             source: None,
             attachments: None,
             ran: None,
+            fault: None,
         }
     }
 
@@ -1433,7 +1529,7 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, fork, listed, decoders, encoders, identity) = {
+        let (devices, release, fork, listed, decoders, encoders, identity, conversions) = {
             let f = self.facts.locked();
             // The ffmpeg this pass runs, as the check-in shows it.
             let identity = match &f.probed.ffmpeg {
@@ -1447,11 +1543,17 @@ impl Worker {
             let names = |v: &[checkin::CodecEntry]| v.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
             let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
-            (f.probed.proven.clone(), f.probed.ffmpeg.as_ref().and_then(|x| x.release), ffmpeg.and_then(|x| x.fork), listed, decoders, encoders, identity)
-        };
-        let filters = match &listed {
-            Some(l) => Filters::Listed(l),
-            None => Filters::Unknown,
+            let conversions = f.probed.conversions.clone();
+            (
+                f.probed.proven.clone(),
+                f.probed.ffmpeg.as_ref().and_then(|x| x.release),
+                ffmpeg.and_then(|x| x.fork),
+                listed,
+                decoders,
+                encoders,
+                identity,
+                conversions,
+            )
         };
         fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
             l.as_deref().map_or(Codecs::Unknown, Codecs::Listed)
@@ -1467,6 +1569,12 @@ impl Worker {
                 report.detail = r.detail;
                 return;
             }
+        };
+        // A device-side converter only where its conversion ran here.
+        let listed = listed.map(|l| probe::pass_filters(&l, &dialect, spec, &conversions));
+        let filters = match &listed {
+            Some(l) => Filters::Listed(l),
+            None => Filters::Unknown,
         };
         let (opened, fallback) = match mapped {
             None => (None, None),
@@ -1614,13 +1722,29 @@ impl Worker {
             }
             r
         };
-        let errors = read_stderr(stderr, &watch, &self.log, dialect, job, run);
+        // Cut when ffmpeg was stopped and did not end: its pipes stay open
+        // while it is there.
+        let cut = CancellationToken::new();
+        let side = async {
+            tokio::select! {
+                r = side => r,
+                _ = cut.cancelled() => Ok(None),
+            }
+        };
+        let errors = async {
+            tokio::select! {
+                t = read_stderr(stderr, &watch, &self.log, dialect, job, run) => t,
+                _ = cut.cancelled() => String::new(),
+            }
+        };
+        let stop_wait = self.cfg.timeouts.stop_wait;
         let main = async {
             let mut encoded = EncodedReport::default();
             let watching = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall };
-            supervise(
+            let s = supervise_within(
                 &mut child,
                 watching,
+                stop_wait,
                 || watch.activity(h.cache.served_bytes.load(Ordering::Relaxed)),
                 || {
                     if let Some(encoded_us) = encoded.due(watch.furthest().out_time_us, Instant::now()) {
@@ -1629,9 +1753,14 @@ impl Worker {
                     std::future::ready(())
                 },
             )
-            .await
+            .await;
+            if s.lingering {
+                cut.cancel();
+            }
+            s
         };
-        let (side_r, seg_r, tail, end) = tokio::join!(side, segments, errors, main);
+        let (side_r, seg_r, tail, supervised) = tokio::join!(side, segments, errors, main);
+        let end = supervised.ended;
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
         report.exit_code = end.exit_code();
         if let Ended::Exited { success, code } = end {
@@ -1674,8 +1803,18 @@ impl Worker {
             }
         };
         let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed };
-        let (end, note) = end_of(end, around, stall);
+        let (mut end, mut note) = end_of(end, around, stall);
+        if supervised.lingering {
+            let (e, n) = lingering_end(end, stop_wait);
+            end = e;
+            note.push_str(&n);
+            *self.lingering.locked() = Some(Lingering { job: job.to_string(), run });
+            *h.stuck.locked() = Some(child);
+        }
         report.end = end;
+        if report.end == PassEnd::PassFfmpegFailed {
+            report.fault = watch.fault.get().map(|code| code.to_string());
+        }
         report.detail = format!("{}{note}", self.log.clean(&tail));
         if !matches!(report.end, PassEnd::PassDone | PassEnd::PassWorkerError | PassEnd::PassCancelled) {
             // The kept tail goes up as ffmpeg records even when the core
@@ -1782,6 +1921,9 @@ impl<'a> StderrForward<'a> {
     }
 
     fn line(&mut self, l: &str) {
+        if let Some(code) = self.dialect.fault(l) {
+            let _ = self.watch.fault.set(code);
+        }
         let (level, text) = self.dialect.classify_log(l);
         // Whatever level the core asked for: ffmpeg says a read of its
         // input failed, which it otherwise only shows as a short output.
@@ -1987,6 +2129,32 @@ pub fn cancel_on_signal(token: CancellationToken) {
 mod tests {
     use super::*;
 
+    /// While a stopped ffmpeg has not ended, the status reports its pass as
+    /// running and any other job is refused as holding that one.
+    #[test]
+    fn a_lingering_pass_is_reported_running_and_holds_off_other_jobs() {
+        let l = Lingering { job: "job-a".into(), run: 3 };
+        assert_eq!(job_state(Some(&l), None), JobState::Running { job: "job-a".into(), run: Some(3) });
+        assert_eq!(job_state(Some(&l), Some(("job-a", None))), JobState::Running { job: "job-a".into(), run: Some(3) });
+        assert_eq!(job_state(None, Some(("job-b", Some(1)))), JobState::Running { job: "job-b".into(), run: Some(1) });
+        assert_eq!(job_state(None, None), JobState::Idle);
+        assert_eq!(held_by_lingering(Some(&l), "job-b").as_deref(), Some("job-a"));
+        assert_eq!(held_by_lingering(Some(&l), "job-a"), None);
+        assert_eq!(held_by_lingering(None, "job-b"), None);
+    }
+
+    /// A stopped pass whose ffmpeg did not end is coded; a cancel stays one.
+    #[test]
+    fn a_stop_that_timed_out_is_coded() {
+        let wait = Duration::from_secs(30);
+        for end in [PassEnd::PassStalled, PassEnd::PassUploadFailed, PassEnd::PassScratchLow] {
+            assert_eq!(lingering_end(end, wait).0, PassEnd::PassStopTimedOut);
+        }
+        let (end, note) = lingering_end(PassEnd::PassCancelled, wait);
+        assert_eq!(end, PassEnd::PassCancelled);
+        assert!(note.ends_with('\n') && note.contains("30s"));
+    }
+
     /// Only key-named real folders of unlisted jobs go; listed jobs, other
     /// names, files and links (and what they point at) stay.
     #[cfg(unix)]
@@ -2168,5 +2336,21 @@ mod tests {
         f.flush();
         assert_eq!(sent(&log).len(), 2);
         assert_eq!(w.stderr_unsent.load(Ordering::Relaxed), 10 + 10 * 2 + 1);
+    }
+
+    /// x265's refusal of Dolby Vision 8.1 without a mastering display is
+    /// kept as the pass's fault whatever level the core asked for; the
+    /// first fault named stays.
+    #[test]
+    fn an_encoder_fault_in_the_log_is_kept_at_any_level() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Error);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("x265 [info]: HEVC encoder version 4.2");
+        assert_eq!(w.fault.get(), None);
+        f.line("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information");
+        f.line("[libx265 @ 0x7c4ac58000] [error] Cannot open libx265 encoder.");
+        f.flush();
+        assert_eq!(w.fault.get().copied(), Some(scryer_transcode_command::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY));
     }
 }

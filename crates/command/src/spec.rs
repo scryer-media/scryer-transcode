@@ -19,6 +19,8 @@ pub const MAX_SEGMENTS: u32 = 1 << 20;
 /// Every time (trim, key frame, cut) stays below this many microseconds:
 /// 999998 s, under the one-segment-to-the-end cut of 999999 s.
 pub const MAX_TIME_US: u64 = 999_998_000_000;
+/// The shortest cut interval a pass takes: one second.
+pub const MIN_CUT_EVERY_US: u64 = 1_000_000;
 /// What libopus takes: channels and bit rate (bits per second).
 pub const OPUS_CHANNELS: std::ops::RangeInclusive<u8> = 1..=8;
 pub const OPUS_BIT_RATE: std::ops::RangeInclusive<u32> = 6_000..=510_000;
@@ -130,6 +132,21 @@ pub enum Codec {
 }
 
 impl VideoEncoder {
+    /// The values [`RateControl::Quality`] takes on the encoder, lowest to
+    /// highest as ffmpeg's options bound them; `None` for an encoder with
+    /// no such mode here. Lower is better on every encoder but
+    /// VideoToolbox. AV1 over VAAPI has none: its value is an ICQ quality
+    /// or a quantiser index by the driver's mode, two scales.
+    pub fn quality_range(self) -> Option<std::ops::RangeInclusive<u8>> {
+        match self {
+            Self::Av1Qsv | Self::HevcQsv | Self::HevcVaapi => Some(1..=51),
+            Self::HevcAmf | Self::HevcVulkan => Some(0..=51),
+            Self::Av1Amf | Self::Av1Vulkan => Some(0..=255),
+            Self::HevcVideotoolbox => Some(1..=100),
+            _ => None,
+        }
+    }
+
     pub const ALL: [VideoEncoder; 14] = [
         Self::SvtAv1,
         Self::Aom,
@@ -336,18 +353,34 @@ pub struct VideoEncode {
     /// The number of the pass's first segment.
     #[serde(default)]
     pub first_segment: u32,
-    /// Pad the picture to an even width and height before the encoder, one
-    /// row or column of the edge colour where the source's is odd: x265
-    /// refuses a 4:2:0 picture with an odd size. Needs the `pad` filter.
+    /// Cut a segment at the first frame at or after every multiple of this
+    /// (µs) from the first frame the pass writes, and force that frame to
+    /// be a key frame. Both count from the same frame, so the cut and the
+    /// key frame agree whatever the source's start, frame rates or time
+    /// base. Set, `key_frames_us` and `cuts_us` stay empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_every_us: Option<u64>,
+    /// Crop the picture to an even width and height before the encoder,
+    /// leaving out the last row or column where the source's is odd: x265
+    /// refuses a 4:2:0 picture with an odd size. The pixel aspect ratio is
+    /// kept, so the picture keeps its shape. Needs the `crop` filter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pad_even: bool,
+    pub crop_even: bool,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
-    /// cannot signal fails the pass instead of losing it. SVT-AV1 and
-    /// libaom only, never at 8 bits. A worker that does not know this field
-    /// is not given a pass that sets it.
+    /// cannot signal fails the pass instead of losing it. SVT-AV1, libaom
+    /// and x265 only, never at 8 bits; x265 only over a VBV (a cap with a
+    /// buffer), which its Dolby Vision profiles need for their HRD. A
+    /// worker that does not know this field is not given a pass that sets
+    /// it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dolby_vision: bool,
+    /// The Dolby Vision source is dual layer (profile 7). The encode has no
+    /// enhancement layer, so its RPU must say so, which needs Scryer's ffmpeg
+    /// at [`crate::ForkLevel::DOLBY_VISION_SINGLE_LAYER`] or above. Only
+    /// with [`Self::dolby_vision`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dolby_vision_dual_layer: bool,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -395,6 +428,12 @@ pub enum RateControl {
     Crf { value: u8 },
     /// NVENC constant quality, 0..=63.
     Cq { value: u8 },
+    /// Another hardware encoder's constant quality, on its own scale (see
+    /// [`VideoEncoder::quality_range`]): Intel QSV's ICQ, VAAPI's quality
+    /// (ICQ where the driver has it, else a constant QP), AMF's and
+    /// Vulkan's constant QP, and VideoToolbox's quality, which only Apple
+    /// silicon takes.
+    Quality { value: u8 },
     /// Target bit rate, bits per second.
     Bitrate { bits_per_second: u32 },
     #[serde(other)]
@@ -950,10 +989,15 @@ pub enum SideTrack {
         channels: u8,
         bits_per_second: u32,
         /// Where a decoder can start after a seek; with it the first frame
-        /// is placed at its true sample, without it the track starts at 0.
+        /// is placed at its true source sample, without it the track keeps
+        /// the decoder's timestamps. Either way the track keeps its source
+        /// times and gaps.
         #[serde(default)]
         resume: Option<ResumeGrid>,
-        /// Samples before this (on the resumed timeline) are not encoded.
+        /// Source samples before this (on the source's timeline, in the
+        /// source's sample rate) are not encoded. A whole number of 20 ms
+        /// packets from the track's first sample keeps a restart in step
+        /// with the run it continues.
         #[serde(default)]
         trim_samples: Option<i64>,
         /// Encoded packets dropped first (the encoder's warm-up after a
@@ -1111,15 +1155,15 @@ pub enum SubtitleAction {
     Unknown,
 }
 
-/// The resume grid of an audio stream, in samples: key packets lie at
-/// `spacing*k + key_offset`, packets are `frame` samples long, and
-/// `first_sample` is sample 0 of the Opus track.
+/// The resume grid of an audio stream, in source samples on the source's
+/// timeline: key packets lie at `spacing*k + key_offset` and packets are
+/// `frame` samples long. Given to every run of a track, the first
+/// included, so each places its first frame the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeGrid {
     pub spacing: i64,
     pub frame: i64,
     pub key_offset: i64,
-    pub first_sample: i64,
 }
 
 /// The segment muxer and forced key frames take rising times, and a time
@@ -1485,10 +1529,10 @@ impl VideoEncode {
             }
             Decode::Unknown => return no(codes::SPEC, "a decode kind this worker does not know"),
         }
-        if self.pad_even && !e.is_software() {
-            // Padding runs on frames in memory, which only a software
+        if self.crop_even && !e.is_software() {
+            // Cropping runs on frames in memory, which only a software
             // encoder takes.
-            return params("padding to an even size needs a software encoder");
+            return params("cropping to an even size needs a software encoder");
         }
         match self.rate {
             None => {}
@@ -1507,6 +1551,11 @@ impl VideoEncode {
                     return params("constant quality is NVENC's, 0 to 63");
                 }
             }
+            Some(RateControl::Quality { value }) => match e.quality_range() {
+                Some(range) if range.contains(&value) => {}
+                Some(_) => return params("the constant quality is out of the encoder's range"),
+                None => return params("the encoder has no constant quality mode here"),
+            },
             Some(RateControl::Bitrate { bits_per_second }) => {
                 // ffmpeg reads 0 as "the encoder's default", not a rate.
                 if bits_per_second == 0 {
@@ -1581,14 +1630,21 @@ impl VideoEncode {
             }
             BitDepth::Unknown => return no(codes::BIT_DEPTH, "a bit depth this worker does not know"),
         }
+        if self.dolby_vision_dual_layer && !self.dolby_vision {
+            return no(codes::DOLBY_VISION, "a dual-layer source is named only for a Dolby Vision encode");
+        }
         if self.dolby_vision {
-            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {
-                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1 and libaom only");
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom | VideoEncoder::X265) {
+                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1, libaom and x265 only");
             }
-            // ffmpeg signals Dolby Vision on AV1 only for a 10-bit 4:2:0
-            // picture.
+            // ffmpeg signals Dolby Vision on AV1 and HEVC only for a 10-bit
+            // 4:2:0 picture.
             if self.bit_depth == BitDepth::Eight {
                 return no(codes::DOLBY_VISION, "Dolby Vision needs a 10-bit picture");
+            }
+            // x265 refuses its Dolby Vision profiles without VBV settings.
+            if e == VideoEncoder::X265 && self.cap.is_none_or(|c| c.buffer_kbits.is_none()) {
+                return no(codes::DOLBY_VISION, "x265 writes Dolby Vision only over a VBV: a maximum rate and a buffer");
             }
         }
         if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
@@ -1596,6 +1652,14 @@ impl VideoEncode {
         }
         rising(&self.key_frames_us, "key frame times")?;
         rising(&self.cuts_us, "cut times")?;
+        if let Some(every) = self.cut_every_us {
+            if !(MIN_CUT_EVERY_US..MAX_TIME_US).contains(&every) {
+                return no(codes::BOUNDS, "the cut interval is out of bounds");
+            }
+            if !self.key_frames_us.is_empty() || !self.cuts_us.is_empty() {
+                return no(codes::BOUNDS, "a cut interval goes with no key frame or cut times");
+            }
+        }
         if self.first_segment >= MAX_SEGMENTS || self.first_segment as u64 + self.cuts_us.len() as u64 >= MAX_SEGMENTS as u64 {
             return no(codes::BOUNDS, "segment numbers past the bound");
         }

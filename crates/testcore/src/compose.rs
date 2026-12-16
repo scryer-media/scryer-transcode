@@ -128,9 +128,13 @@ pub struct OpusFacts {
     /// Source samples per Opus packet (20 ms).
     pub per_packet: i64,
     /// Where a decoder can resume after a seek; with it the first decoded
-    /// frame is placed at its true sample. None: a restart's track starts
-    /// at 0 (only for a stream with no measurable grid).
+    /// frame of every run is placed at its true sample. None: each run
+    /// keeps the decoder's timestamps (only for a stream with no
+    /// measurable grid).
     pub grid: Option<ResumeGrid>,
+    /// The first sample the first run puts out, on the source's timeline:
+    /// sample 0 of the Opus track.
+    pub first_sample: i64,
 }
 
 impl OpusFacts {
@@ -146,13 +150,13 @@ impl OpusFacts {
             return Err(bad("time base".into()));
         }
         let start = s.start_s.map(|t| (t * sr as f64).round() as i64);
-        let g = grid(&s.packets, sr, s.tb_num, s.tb_den, s.initial_padding, start).map_err(bad)?;
-        Ok(OpusFacts { sample_rate: sr, per_packet: sr / 50, grid: Some(g) })
+        let (g, first_sample) = grid(&s.packets, sr, s.tb_num, s.tb_den, s.initial_padding, start).map_err(bad)?;
+        Ok(OpusFacts { sample_rate: sr, per_packet: sr / 50, grid: Some(g), first_sample })
     }
 }
 
 /// The resume grid of an audio stream: every place a decoder can start
-/// after a seek, as `g*k + o` samples.
+/// after a seek, as `g*k + o` samples; and `P0`.
 ///
 /// Measured from the packet list, never from a table of codecs:
 ///
@@ -174,7 +178,7 @@ impl OpusFacts {
 /// lies on the packet grid: the translator's snap places the frame at
 /// `entry + f - S`, where `entry` is the key packet the decoder started at,
 /// found from the frame's own (rounded) timestamp.
-fn grid(pk: &[Packet], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>) -> Result<ResumeGrid, String> {
+fn grid(pk: &[Packet], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>) -> Result<(ResumeGrid, i64), String> {
     // ticks -> samples, rounded half up (as the decoder's pts)
     let to_s = |t: i64| (2 * t * num * sr + den).div_euclid(2 * den);
     let timed: Vec<(i64, i64)> = pk.iter().enumerate().filter_map(|(i, p)| Some((i as i64, to_s(p.pts?)))).collect();
@@ -202,7 +206,7 @@ fn grid(pk: &[Packet], sr: i64, num: i64, den: i64, pad: i64, start: Option<i64>
         return Err(format!("resume points {g} samples apart are finer than the timestamps place them"));
     }
     let p0 = start.map_or(o + pad, |st| (o + pad).max(st));
-    Ok(ResumeGrid { spacing: g, frame: f, key_offset: og, first_sample: p0 })
+    Ok((ResumeGrid { spacing: g, frame: f, key_offset: og }, p0))
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -318,7 +322,7 @@ impl Restart {
         }
         if let (Some(_), Some(o)) = (shape.opus(), opus) {
             let pe = OPUS_PREROLL.min(opus_kept);
-            needs.push(((opus_kept - pe) as i64 * o.per_packet) as f64 / o.sample_rate as f64);
+            needs.push((o.first_sample + (opus_kept - pe) as i64 * o.per_packet) as f64 / o.sample_rate as f64);
         }
         if !shape.video_copy {
             needs.push(if vj > 0 { seek.video_from_s } else { 0.0 });
@@ -381,7 +385,9 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         key_frames_us: b.iter().map(|x| micros(*x)).collect(),
         cuts_us: b[r.vj.min(b.len())..].iter().map(|x| micros(*x - origin_s)).collect(),
         first_segment: r.vj as u32,
-        pad_even: false,
+        cut_every_us: None,
+        crop_even: false,
+        dolby_vision_dual_layer: false,
         dolby_vision: false,
     });
     let tracks = shape
@@ -401,11 +407,16 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
                 },
                 SideKind::Opus => {
                     let (resume, trim_samples, preroll) = match opus {
+                        // The trim is on the source's timeline, counted
+                        // from the Opus track's first sample: a whole number
+                        // of 20 ms packets, so the resampler restarts in the
+                        // phase the first run had there.
                         Some(o) if r.opus_kept > 0 => {
                             let pe = OPUS_PREROLL.min(r.opus_kept);
-                            (o.grid, Some((r.opus_kept - pe) as i64 * o.per_packet), pe as u32)
+                            (o.grid, Some(o.first_sample + (r.opus_kept - pe) as i64 * o.per_packet), pe as u32)
                         }
-                        _ => (None, None, 0),
+                        Some(o) => (o.grid, None, 0),
+                        None => (None, None, 0),
                     };
                     scryer_transcode_command::SideTrack::Opus {
                         stream,
@@ -447,7 +458,7 @@ mod tests {
         // block of eight, floored to the millisecond, a key every sixteen.
         let laced: Vec<_> = (0..4800i64).map(|i| (if i % 8 == 0 { Some(i * 40 / 48) } else { None }, i % 16 == 0)).collect();
         let g = grid(&packets(&laced), 48000, 1, 1000, 0, Some(0)).unwrap();
-        assert_eq!(g, ResumeGrid { spacing: 640, frame: 40, key_offset: 0, first_sample: 0 });
+        assert_eq!(g, (ResumeGrid { spacing: 640, frame: 40, key_offset: 0 }, 0));
         // A key on every 40-sample unit: finer than a millisecond can place.
         let every: Vec<_> = (0..4800i64).map(|i| (Some(i * 40 / 48), true)).collect();
         assert!(grid(&packets(&every), 48000, 1, 1000, 0, Some(0)).unwrap_err().contains("finer"));

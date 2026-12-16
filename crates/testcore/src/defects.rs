@@ -144,7 +144,7 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     let facts = OpusFacts::new(&source, ai);
     let snap = facts.as_ref().map(|f| f.grid.expect("a measured grid")).map_err(|e| e.1.clone());
     // No grid: the case fails on `snap`; the run still shows where it lands.
-    let facts = facts.unwrap_or(OpusFacts { sample_rate: 48000, per_packet: 960, grid: None });
+    let facts = facts.unwrap_or(OpusFacts { sample_rate: 48000, per_packet: 960, grid: None, first_sample: 0 });
     let frames = source.frames().ok();
     let keys = frames.as_ref().map(|f| f.key_seconds()).unwrap_or_default();
     let dir = temp("opus");

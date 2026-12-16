@@ -4,12 +4,17 @@
 
 use std::path::Path;
 
-use scryer_transcode_command::{BitDepth, Decode, PassSpec, Source, SourceFormat, VideoEncode, VideoEncoder};
-use scryer_transcode_testcore::fixture::{local_argv, quality, require, run_fixture, run_under_test, temp};
+use scryer_transcode_command::{BitDepth, Decode, FfmpegRelease, PassSpec, Source, SourceFormat, VideoEncode, VideoEncoder};
+use scryer_transcode_testcore::fixture::{ffmpeg_release, local_argv, quality, require, run_fixture, run_under_test, temp};
 use scryer_transcode_testcore::mkv::{Mkv, VIDEO};
 
 const W: u64 = 96;
 const H: u64 = 48;
+
+/// The first release whose encode keeps the display matrix under
+/// `-noautorotate`. 8.1 drops it from every encoded stream; Scryer's join
+/// writes the planned turn back, so a pass on 8.1 is still correct.
+const KEEPS_THE_TURN: FfmpegRelease = FfmpegRelease { major: 9, minor: 0 };
 
 fn spec() -> PassSpec {
     let q = quality(VideoEncoder::X265);
@@ -35,7 +40,9 @@ fn spec() -> PassSpec {
             key_frames_us: vec![],
             cuts_us: vec![],
             first_segment: 0,
-            pad_even: false,
+            cut_every_us: None,
+            crop_even: false,
+            dolby_vision_dual_layer: false,
             dolby_vision: false,
         }),
         tracks: vec![],
@@ -67,7 +74,11 @@ fn a_turned_source_keeps_its_stored_picture_and_its_turn() {
     let argv = local_argv(&spec(), &src, &out, &out.join("side.mkv"));
     assert_eq!(argv.iter().filter(|a| *a == "-noautorotate").count(), 1, "{argv:?}");
     run_under_test(&argv);
-    assert_eq!(shape(&out), (Some(W), Some(H), Some(90.0)));
+    // A build without a release is one a worker refuses, so it says nothing
+    // here either.
+    let release = ffmpeg_release().expect("the ffmpeg under test states its release");
+    let turn = (release >= KEEPS_THE_TURN).then_some(90.0);
+    assert_eq!(shape(&out), (Some(W), Some(H), turn), "ffmpeg {release}");
 
     // Without it ffmpeg turns the pixels and drops the turn: the source is
     // the case. The fixture ffmpeg shows it, losslessly: a pass never runs

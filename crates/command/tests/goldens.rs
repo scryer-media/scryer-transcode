@@ -17,7 +17,7 @@ fn devices() -> HashMap<String, String> {
 
 /// Every filter the translator writes: a build that lists them all.
 const EVERY_FILTER: &[&str] =
-    &["trim", "pad", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "asetpts", "atrim", "aresample", "aformat"];
+    &["trim", "crop", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "setparams", "asetpts", "atrim", "aresample", "aformat"];
 
 fn listing(without: &[&str]) -> Vec<String> {
     EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
@@ -61,7 +61,9 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         key_frames_us: vec![],
         cuts_us: vec![],
         first_segment: 0,
-        pad_even: false,
+        cut_every_us: None,
+        crop_even: false,
+        dolby_vision_dual_layer: false,
         dolby_vision: false,
     }
 }
@@ -74,7 +76,7 @@ fn copy(stream: u32, drop_before: Option<i64>) -> SideTrack {
     SideTrack::Copy { stream, stream_id: None, drop_before, subtitle: None, title: Default::default(), default: Default::default() }
 }
 
-const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256, first_sample: 0 };
+const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -256 };
 
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
     PassSpec { threads: None, source: Source { format, seek_cs, probe: None }, video, tracks, attachments: false, covers: false, kind: Default::default() }
@@ -105,6 +107,7 @@ fn case(name: char) -> PassSpec {
                 key_frames_us: vec![2_000_003, 4_000_003, 6_000_003, 8_000_003],
                 cuts_us: vec![2_040_003, 4_040_003],
                 first_segment: 2,
+                cut_every_us: None,
                 ..video(HevcVaapi)
             }),
             vec![
@@ -153,6 +156,7 @@ fn case(name: char) -> PassSpec {
                 trim_us: Some(2_000_003),
                 key_frames_us: vec![2_000_003],
                 first_segment: 1,
+                cut_every_us: None,
                 ..video(HevcNvenc)
             }),
             vec![copy(1, None)],
@@ -283,6 +287,8 @@ const OLD_A: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -364,6 +370,8 @@ const OLD_B: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -401,6 +409,8 @@ const OLD_C: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -437,6 +447,10 @@ const OLD_D: &[&str] = &[
     "p4",
     "-cq",
     "30",
+    "-rc-lookahead",
+    "32",
+    "-spatial-aq",
+    "1",
     "-force_key_frames",
     "2.000003",
     "-forced-idr",
@@ -464,6 +478,8 @@ const OLD_D: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -511,6 +527,8 @@ const OLD_E: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -570,6 +588,8 @@ const OLD_F: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -627,6 +647,8 @@ const OLD_G: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -682,6 +704,8 @@ const OLD_H: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -721,6 +745,8 @@ const OLD_I: &[&str] = &[
     "experimental",
     "-avoid_negative_ts",
     "disabled",
+    "-max_interleave_delta",
+    "10000000",
     "-f",
     "matroska",
     "pipe:1",
@@ -750,6 +776,54 @@ fn expected(name: char) -> Vec<String> {
         let input = v.iter().position(|a| a == "-f").unwrap();
         v.insert(input, "-noautorotate".into());
     }
+    // A software encoder is handed 4:2:0 only, at the source's depth too.
+    for a in v.iter_mut().filter(|a| a.contains("format=pix_fmts=")) {
+        *a = a.replace("yuv420p10le|yuv422p10le|yuv444p10le", "yuv420p10le").replace("yuv420p|yuv422p|yuv444p", "yuv420p");
+    }
+    let software = v.iter().position(|a| a == "-c:v").is_some_and(|at| ["libx265", "libsvtav1", "libaom-av1"].contains(&v[at + 1].as_str()));
+    if software {
+        match v.iter().position(|a| a == "-vf") {
+            Some(at) if v[at + 1].contains("format=") => {}
+            Some(at) => v[at + 1] = format!("{},format=pix_fmts=yuv420p|yuv420p10le", v[at + 1]),
+            None => {
+                let at = v.iter().position(|a| a == "-c:v").unwrap();
+                v.splice(at..at, ["-vf", "format=pix_fmts=yuv420p|yuv420p10le"].map(String::from));
+            }
+        }
+    }
+    // The colour description goes onto the frames, last in the video's
+    // filters, instead of as output options that convert the pixels.
+    let mut colour = vec![];
+    for (flag, key) in [("-color_primaries", "color_primaries"), ("-color_trc", "color_trc"), ("-colorspace", "colorspace"), ("-color_range", "range")] {
+        if let Some(at) = v.iter().position(|a| a == flag) {
+            colour.push(format!("{key}={}", v[at + 1]));
+            v.drain(at..at + 2);
+        }
+    }
+    if !colour.is_empty() {
+        let step = format!("setparams={}", colour.join(":"));
+        match v.iter().position(|a| a == "-vf") {
+            Some(at) => v[at + 1] = format!("{},{step}", v[at + 1]),
+            None => {
+                let at = v.iter().position(|a| a == "-c:v").unwrap();
+                v.splice(at..at, ["-vf".to_string(), step]);
+            }
+        }
+    }
+    // The video encoder takes the demuxer's time base.
+    if let Some(at) = v.iter().position(|a| a == "passthrough") {
+        v.splice(at + 1..at + 1, ["-enc_time_base:v", "demux"].map(String::from));
+    }
+    // An Opus track keeps its source times: no restart at 0, a resumed run
+    // moves every frame by its first frame's offset, and a resampler at the
+    // source's rate fills gaps ahead of the cut.
+    for a in v.iter_mut().filter(|a| a.contains("aresample=")) {
+        let fixed = a.replace("asetpts=expr=0+N,", "").replace("-S-(0)\\,ld(0)))+N", "-S-PTS\\,ld(0)))+PTS");
+        let mut steps: Vec<String> = fixed.split(',').map(String::from).collect();
+        let at = steps.iter().position(|s| s.starts_with("atrim=")).or_else(|| steps.iter().position(|s| s.starts_with("aresample="))).unwrap();
+        steps.insert(at, "aresample=async=1:min_hard_comp=0.02".into());
+        *a = steps.join(",");
+    }
     // An Opus track names its Vorbis layout in the filter chain instead of
     // `-ac` (these old passes are all stereo).
     while let Some(at) = v.iter().position(|a| a.starts_with("-ac:")) {
@@ -760,7 +834,7 @@ fn expected(name: char) -> Vec<String> {
         v.drain(at..at + 2);
     }
     if name == 'e' {
-        let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
+        let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-max_interleave_delta", "10000000", "-f", "matroska", "pipe:1"];
         assert!(v.ends_with(&side.map(String::from)));
         v.truncate(v.len() - side.len());
     }
@@ -890,14 +964,6 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
             "30",
             "-g",
             "240",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "smpte2084",
-            "-colorspace",
-            "bt2020nc",
-            "-color_range",
-            "tv",
             "-svtav1-params",
             "tune=2:film-grain=8:mastering-display=G(0.17000,0.79700)B(0.13100,0.04600)R(0.70800,0.29200)WP(0.31270,0.32900)L(1000.0000,0.0050):content-light=1000,400",
             "-force_key_frames",
@@ -923,8 +989,6 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
             "20",
             "-tune",
             "grain",
-            "-color_primaries",
-            "bt709",
             "-x265-params",
             "master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,400",
         ]
@@ -944,7 +1008,7 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
 /// A pass that carries Dolby Vision turns it on explicitly, after the
 /// encoder's own parameters; a pass without it writes no option at all.
 #[test]
-fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
+fn dolby_vision_is_turned_on_explicitly_on_svt_aom_and_x265_and_refused_elsewhere() {
     let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
     let hdr = Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
     let settings = |v: VideoEncode| {
@@ -964,34 +1028,27 @@ fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
     };
     assert_eq!(
         settings(svt.clone()),
-        [
-            "-c:v",
-            "libsvtav1",
-            "-preset",
-            "6",
-            "-crf",
-            "30",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "smpte2084",
-            "-colorspace",
-            "bt2020nc",
-            "-color_range",
-            "tv",
-            "-svtav1-params",
-            "content-light=1000,400",
-            "-dolbyvision",
-            "1",
-            "-force_key_frames",
-            "1.000000",
-        ]
+        ["-c:v", "libsvtav1", "-preset", "6", "-crf", "30", "-svtav1-params", "content-light=1000,400", "-dolbyvision", "1", "-force_key_frames", "1.000000",]
     );
     let without = settings(VideoEncode { dolby_vision: false, ..svt.clone() });
     assert!(!without.iter().any(|a| a == "-dolbyvision"));
     let aom = VideoEncode { rate: Some(RateControl::Crf { value: 32 }), dolby_vision: true, ..video(VideoEncoder::Aom) };
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-crf", "32", "-dolbyvision", "1"]);
-    for encoder in [VideoEncoder::X265, VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox] {
+    // x265 over the VBV its Dolby Vision profiles need.
+    let x265 = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        cap: Some(RateCap { max_kbps: 130_000, buffer_kbits: Some(160_000) }),
+        hdr: Some(hdr),
+        dolby_vision: true,
+        ..video(VideoEncoder::X265)
+    };
+    assert_eq!(
+        settings(x265.clone()),
+        ["-c:v", "libx265", "-crf", "20", "-maxrate", "130000k", "-bufsize", "160000k", "-x265-params", "max-cll=1000,400", "-dolbyvision", "1"]
+    );
+    let uncapped = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { cap: None, ..x265.clone() }), vec![])).unwrap_err();
+    assert_eq!(uncapped.code, codes::DOLBY_VISION);
+    for encoder in [VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox, VideoEncoder::HevcQsv] {
         let refused = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: true, ..video(encoder) }), vec![])).unwrap_err();
         assert_eq!(refused.code, codes::DOLBY_VISION, "{encoder:?}");
     }
@@ -1230,6 +1287,19 @@ fn x265_tuning_is_written_as_its_parameters() {
     spec.threads = Some(4);
     assert_eq!(params_of(&spec, "-tune"), Ok(vec!["animation".into()]));
     assert_eq!(params_of(&spec, "-x265-params"), Ok(vec!["pools=4:frame-threads=2:aq-mode=4:max-cll=1000,400".into()]));
+}
+
+/// x265 keeps its own SAO default: a pass cannot set it, and the worker
+/// offers no field for it.
+#[test]
+fn x265_keeps_its_own_sao_default() {
+    let slow = |v: &mut VideoEncode| v.preset = Some(Preset::X265 { speed: X265Speed::Slow });
+    let mut v = serde_json::to_value(tuned(VideoEncoder::X265, slow)).unwrap();
+    v["video"]["tuning"] = serde_json::json!({"kind": "x265", "sao": false});
+    let spec: PassSpec = serde_json::from_value(v).unwrap();
+    let params = params_of(&spec, "-x265-params").unwrap();
+    assert!(params.iter().all(|p| !p.contains("sao")), "{params:?}");
+    assert!(!fields::ALL.contains(&"sao"));
 }
 
 #[test]
@@ -1562,37 +1632,34 @@ fn a_rate_cap_is_written_in_each_encoders_rate_control() {
     assert_eq!(settings(capped(VideoEncoder::Aom, crf(32), 6_000, Some(12_000))), ["-c:v", "libaom-av1", "-crf", "32", "-b:v", "6000k", "-bufsize", "12000k"]);
     assert_eq!(
         settings(capped(VideoEncoder::HevcNvenc, Some(RateControl::Cq { value: 24 }), 20_000, None)),
-        ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k"]
+        ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k", "-rc-lookahead", "32", "-spatial-aq", "1"]
     );
 }
 
 #[test]
-fn an_odd_picture_is_padded_to_an_even_size_before_x265() {
+fn an_odd_picture_is_cropped_to_an_even_size_before_x265() {
     let v = VideoEncode {
         rate: Some(RateControl::Crf { value: 20 }),
         bit_depth: BitDepth::Ten,
         trim_us: Some(4_000_003),
-        pad_even: true,
+        crop_even: true,
         ..video(VideoEncoder::X265)
     };
     let spec = pass(SourceFormat::Matroska, 0, Some(v.clone()), vec![]);
     let c = linux(&spec).unwrap();
     let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
-    assert_eq!(
-        c.argv[vf..vf + 4],
-        ["-vf", "trim=start=4.000003,pad=width=ceil(iw/2)*2:height=ceil(ih/2)*2,format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le", "-c:v", "libx265"]
-    );
-    assert!(spec.fields_used().contains(&fields::PAD_EVEN));
-    // Without it, no pad.
-    let plain = pass(SourceFormat::Matroska, 0, Some(VideoEncode { pad_even: false, ..v.clone() }), vec![]);
-    assert!(!linux(&plain).unwrap().argv.iter().any(|a| a.contains("pad=")));
-    assert!(!plain.fields_used().contains(&fields::PAD_EVEN));
+    assert_eq!(c.argv[vf..vf + 4], ["-vf", "trim=start=4.000003,crop=w=floor(iw/2)*2:h=floor(ih/2)*2:x=0:y=0,format=pix_fmts=yuv420p10le", "-c:v", "libx265"]);
+    assert!(spec.fields_used().contains(&fields::CROP_EVEN));
+    // Without it, no crop.
+    let plain = pass(SourceFormat::Matroska, 0, Some(VideoEncode { crop_even: false, ..v.clone() }), vec![]);
+    assert!(!linux(&plain).unwrap().argv.iter().any(|a| a.contains("crop=")));
+    assert!(!plain.fields_used().contains(&fields::CROP_EVEN));
     // A build whose listing lacks the filter refuses the pass with a code.
-    let fewer = listing(&["pad"]);
+    let fewer = listing(&["crop"]);
     let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&fewer)).unwrap_err();
-    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("pad")));
-    // Frames on a device cannot be padded in memory.
-    let hw = pass(SourceFormat::Matroska, 0, Some(VideoEncode { pad_even: true, ..video(VideoEncoder::HevcVaapi) }), vec![]);
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("crop")));
+    // Frames on a device cannot be cropped in memory.
+    let hw = pass(SourceFormat::Matroska, 0, Some(VideoEncode { crop_even: true, ..video(VideoEncoder::HevcVaapi) }), vec![]);
     assert_eq!(linux(&hw).map_err(|e| e.code), Err(codes::ENCODER_PARAMS));
 }
 
@@ -1660,13 +1727,15 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
     };
     let open =
         |kind: &str, dev: Option<&str>| s(&["-init_hw_device", &dev.map_or(format!("{kind}=tx"), |d| format!("{kind}=tx:{d}")), "-filter_hw_device", "tx"]);
-    const SW_TEN: &str = "format=pix_fmts=yuv420p10le|yuv422p10le|yuv444p10le";
-    const SW_EIGHT: &str = "format=pix_fmts=yuv420p|yuv422p|yuv444p";
+    const SW_TEN: &str = "format=pix_fmts=yuv420p10le";
+    // Eight bits needs a picture stated as SDR, which goes onto the frames.
+    const SW_EIGHT: &str = "format=pix_fmts=yuv420p,setparams=color_trc=bt709";
+    const SW_SOURCE: &str = "format=pix_fmts=yuv420p|yuv420p10le";
     const P010: &str = "format=pix_fmts=p010le";
     type Row = (VideoEncoder, Os, Decode, BitDepth, Vec<String>, Option<&'static str>);
     let mut rows: Vec<Row> = vec![];
     for e in [SvtAv1, Aom, X265] {
-        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
+        rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], Some(SW_SOURCE)));
         rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(SW_TEN)));
         rows.push((e, Os::Linux, Decode::Software, BitDepth::Eight, vec![], Some(SW_EIGHT)));
     }
@@ -1719,9 +1788,13 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
         for release in RELEASES {
             let c = run(&depth(e, decode.clone(), bit_depth), release, os).unwrap_or_else(|r| panic!("{e:?} {decode:?} {bit_depth:?} {os:?}: {r:?}"));
             assert_eq!(frame_path(&c), (pre.clone(), vf.map(String::from)), "{e:?} {decode:?} {bit_depth:?} {os:?}");
-            // The source depth leaves today's argv as it was, apart from the
-            // upload VAAPI and Vulkan encoders need from software decode.
-            if bit_depth == BitDepth::Source && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan))) {
+            // The source depth leaves a hardware encoder's argv as it was,
+            // apart from the upload VAAPI and Vulkan encoders need from
+            // software decode.
+            if bit_depth == BitDepth::Source
+                && !e.is_software()
+                && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan)))
+            {
                 assert!(!c.argv.iter().any(|a| a.contains("format=") || a.contains("hw_device")), "{e:?}: {:?}", c.argv);
             }
         }
@@ -1812,7 +1885,7 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         stream: 2,
         channels: 2,
         bits_per_second: 128_000,
-        resume: None,
+        resume: Some(GRID),
         trim_samples: Some(10),
         preroll_packets: 0,
         stream_id: None,
@@ -1829,6 +1902,8 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         (trimmed.clone(), Os::Linux, "atrim"),
         (trimmed.clone(), Os::Linux, "aresample"),
         (trimmed, Os::Linux, "aformat"),
+        // A software encoder at the source's depth is still held to 4:2:0.
+        (depth(X265, Decode::Software, BitDepth::Source), Os::Linux, "format"),
         // The upload VAAPI and Vulkan encoders need from software decode.
         (depth(HevcVaapi, Decode::Software, BitDepth::Source), Os::Linux, "hwupload"),
         (depth(HevcVulkan, Decode::Software, BitDepth::Ten), Os::Linux, "hwupload"),
@@ -1845,7 +1920,7 @@ fn a_filter_the_build_does_not_list_is_refused_by_name() {
         assert!(run_with(&spec, RELEASES[1], os, Filters::Listed(&all)).is_ok(), "{name}");
     }
     // A pass that uses no filter needs none.
-    let plain = pass(SourceFormat::Matroska, 0, Some(video(X265)), vec![copy(1, None)]);
+    let plain = pass(SourceFormat::Matroska, 0, None, vec![copy(1, None)]);
     assert!(run_with(&plain, RELEASES[1], Os::Linux, Filters::Listed(&[])).is_ok());
 }
 
@@ -1888,6 +1963,8 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "-dn",
         "-fps_mode",
         "passthrough",
+        "-enc_time_base:v",
+        "demux",
         "-vf",
         "trim=start=4.000003,format=pix_fmts=p010le,hwupload",
         "-c:v",
@@ -1915,6 +1992,8 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "experimental",
         "-avoid_negative_ts",
         "disabled",
+        "-max_interleave_delta",
+        "10000000",
         "-f",
         "matroska",
         "pipe:1",
@@ -1965,6 +2044,34 @@ fn eight_bits_is_refused_where_it_could_be_wrong() {
 /// Attachments follow the side tracks in the side stream, copied; a pass
 /// without them is written as before, and one with no side tracks is
 /// refused.
+#[test]
+fn a_cut_interval_forces_key_frames_and_cuts_counted_from_the_first_frame() {
+    let mut v = video(VideoEncoder::X265);
+    v.cut_every_us = Some(150_000_337);
+    v.trim_us = Some(150_042_999);
+    v.first_segment = 1;
+    let s = pass(SourceFormat::Matroska, 14_900, Some(v.clone()), vec![copy(1, None)]);
+    let c = linux(&s).unwrap();
+    let at = |o: &str| c.argv.iter().position(|a| a == o).map(|i| c.argv[i + 1].clone());
+    assert_eq!(at("-force_key_frames").as_deref(), Some("expr:gte(t,n_forced*150.000337)"), "{:?}", c.argv);
+    assert_eq!(at("-segment_time").as_deref(), Some("150.000337"));
+    assert_eq!(at("-segment_times"), None);
+    assert_eq!(at("-segment_start_number").as_deref(), Some("1"));
+    assert!(s.fields_used().contains(&fields::CUT_EVERY));
+    assert!(!pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![]).fields_used().contains(&fields::CUT_EVERY));
+
+    for bad in [Some(999_999), Some(MAX_TIME_US)] {
+        let mut w = v.clone();
+        w.cut_every_us = bad;
+        assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(w), vec![])).unwrap_err().code, codes::BOUNDS);
+    }
+    let mut both = v.clone();
+    both.key_frames_us = vec![1_000_000];
+    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(both), vec![])).unwrap_err().code, codes::BOUNDS);
+    let json = serde_json::to_string(&pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![copy(1, None)])).unwrap();
+    assert!(!json.contains("cut_every_us"), "{json}");
+}
+
 #[test]
 fn attachments_follow_the_side_tracks() {
     let opus = SideTrack::Opus {
@@ -2283,7 +2390,9 @@ fn sub(stream: u32, codec: SubtitleCodec, action: SubtitleAction) -> SideTrack {
 fn with_codecs(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<Command, Refusal> {
     let d = devices();
     let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
-    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders, fork: None })
+    // On a build that converts LPCM.
+    let fork = Some(ForkLevel::LPCM_TO_FLAC);
+    translate(spec, &dialect, &PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders, encoders, fork })
 }
 
 /// A stream named by its id maps as `0:i:<id>` in MP4/MOV and MPEG-TS, for
@@ -2478,11 +2587,60 @@ fn opus_tracks_name_the_vorbis_layout() {
     for (n, layout) in (1..=8u8).zip(layouts) {
         let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![opus(n)])).unwrap();
         let chain = c.argv.windows(2).find(|w| w[0] == "-filter:0").map(|w| w[1].clone()).unwrap();
-        assert!(chain.ends_with(&format!(",aresample=sample_rate=48000,aformat=channel_layouts={layout}")), "{n}: {chain}");
+        assert!(chain.ends_with(&format!("aresample=async=1:min_hard_comp=0.02,aresample=sample_rate=48000,aformat=channel_layouts={layout}")), "{n}: {chain}");
         assert!(!c.argv.iter().any(|a| a.starts_with("-ac")), "{n}");
         let family = c.argv.windows(2).find(|w| w[0] == "-mapping_family:0").map(|w| w[1].as_str());
         assert_eq!(family, (n > 2).then_some("1"), "{n}");
     }
+}
+
+/// Every encoder takes its frames in the demuxer's time base, so frame times
+/// pass through unrounded: in the default `1/frame rate`, two frames of a
+/// mixed-rate or late-starting source can round to one tick.
+#[test]
+fn every_encoder_keeps_the_demuxers_time_base() {
+    for encoder in VideoEncoder::ALL {
+        let spec = pass(SourceFormat::Matroska, 0, Some(video(encoder)), vec![]);
+        let c = OSES.iter().find_map(|os| run(&spec, RELEASES[0], *os).ok()).unwrap();
+        let at = c.argv.iter().position(|a| a == "-fps_mode").unwrap();
+        assert_eq!(&c.argv[at..at + 4], ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"], "{encoder:?}");
+    }
+}
+
+/// An Opus track keeps its source times: the first run starts where the
+/// source track starts, a resumed run moves every frame by the one offset
+/// that puts its first frame on the grid, and the resampler fills a gap
+/// (or drops an overlap) over 20 ms so each sample plays at its source
+/// time, leaving timestamp rounding alone. That resampler keeps the
+/// source's rate, so a resumed run's cut is made on its exact times, before
+/// the rate changes.
+#[test]
+fn an_opus_track_keeps_its_source_times_and_its_gaps() {
+    let opus = |resume, trim_samples| SideTrack::Opus {
+        stream: 1,
+        stream_id: None,
+        channels: 2,
+        bits_per_second: 160_000,
+        resume,
+        trim_samples,
+        preroll_packets: 0,
+        title: Title::Keep,
+        default: DefaultFlag::Keep,
+    };
+    let chain = |track| {
+        let c = linux(&pass(SourceFormat::Matroska, 0, None, vec![track])).unwrap();
+        c.argv.windows(2).find(|w| w[0] == "-filter:0").map(|w| w[1].clone()).unwrap()
+    };
+    let fill = "aresample=async=1:min_hard_comp=0.02";
+    let rate = "aresample=sample_rate=48000";
+    assert_eq!(chain(opus(None, None)), format!("{fill},{rate},aformat=channel_layouts=stereo"));
+    assert_eq!(
+        chain(opus(Some(GRID), Some(67200))),
+        format!(
+            "asetpts=expr=st(0\\,if(eq(N\\,0)\\,1536*round((PTS+S-1536-(-256))/1536)+(-256)+1536-S-PTS\\,ld(0)))+PTS,\
+             {fill},atrim=start_pts=67200,{rate},aformat=channel_layouts=stereo"
+        )
+    );
 }
 
 #[test]
@@ -2597,7 +2755,7 @@ fn remux_head() -> Vec<String> {
     .into()
 }
 
-const REMUX_TAIL: [&str; 7] = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska", "pipe:1"];
+const REMUX_TAIL: [&str; 9] = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-max_interleave_delta", "10000000", "-f", "matroska", "pipe:1"];
 
 /// Video, three audio streams and two PGS subtitles, each named by its
 /// PID, are copied into one Matroska stream on standard output with their
@@ -2955,4 +3113,138 @@ fn a_remux_pass_round_trips_and_names_its_field() {
     }
     let older: PassSpec = serde_json::from_str(r#"{"source":{"format":"mpegts"},"tracks":[{"kind":"copy","stream":0}]}"#).unwrap();
     assert_eq!(older.kind, PassKind::Transcode);
+}
+
+/// The plan's colour description is set on the frames the encoder takes,
+/// last in the video's filters, so the encoder and the muxer write it as
+/// stated. No output option asks the graph to convert the pixels to it.
+/// Only what the plan states is set. A build without `setparams` writes no
+/// colour step: the frames keep the decoder's description.
+#[test]
+fn the_plans_colour_is_set_on_the_frames_without_converting_them() {
+    let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
+    let vf = |c: &Command| c.argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone());
+    let stated = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv";
+    for encoder in VideoEncoder::ALL.iter().copied().filter(|e| e.is_software()) {
+        let spec = tuned(encoder, |v| {
+            v.colour = Some(colour);
+            v.bit_depth = BitDepth::Ten;
+        });
+        let c = linux(&spec).unwrap();
+        assert_eq!(vf(&c), Some(format!("format=pix_fmts=yuv420p10le,{stated}")), "{encoder:?}");
+        for flag in ["-color_primaries", "-color_trc", "-colorspace", "-color_range"] {
+            assert!(!c.argv.iter().any(|a| a == flag), "{encoder:?} {flag}");
+        }
+        let without = listing(&["setparams"]);
+        let bare = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap();
+        assert_eq!(vf(&bare), Some("format=pix_fmts=yuv420p10le".to_string()), "{encoder:?}");
+    }
+    let partly = tuned(VideoEncoder::X265, |v| v.colour = Some(Colour { transfer: Some(Transfer::AribStdB67), ..Colour::default() }));
+    assert_eq!(vf(&linux(&partly).unwrap()), Some("format=pix_fmts=yuv420p|yuv420p10le,setparams=color_trc=arib-std-b67".to_string()));
+    // On a hardware encoder the step comes after the upload.
+    let vaapi = tuned(VideoEncoder::HevcVaapi, |v| {
+        v.colour = Some(colour);
+        v.bit_depth = BitDepth::Ten;
+    });
+    assert!(vf(&linux(&vaapi).unwrap()).unwrap().ends_with(&format!("hwupload,{stated}")));
+}
+
+/// A disc copy's LPCM, and Dolby Vision from a dual-layer source, need
+/// Scryer's ffmpeg at the level that fixed each; below it the pass is
+/// refused by the build's code, never run to a wrong output.
+#[test]
+fn lpcm_and_dual_layer_dolby_vision_need_their_fix_level() {
+    let disc = remux(vec![by_id(0x1011), lpcm(0x1100)]);
+    for fork in [None, Some(ForkLevel(3))] {
+        assert_eq!(on_build(&disc, fork).map_err(|r| r.code), Err(codes::FFMPEG_BUILD), "{fork:?}");
+    }
+    let (decoders, encoders) = (["pcm_bluray".to_string()], ["flac".to_string()]);
+    assert!(with_codecs(&disc, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).is_ok());
+    let dual = VideoEncode { rate: Some(RateControl::Crf { value: 30 }), dolby_vision: true, dolby_vision_dual_layer: true, ..video(VideoEncoder::SvtAv1) };
+    let spec = pass(SourceFormat::Matroska, 0, Some(dual.clone()), vec![]);
+    for fork in [None, Some(ForkLevel(3))] {
+        assert_eq!(on_build(&spec, fork).map_err(|r| r.code), Err(codes::FFMPEG_BUILD), "{fork:?}");
+    }
+    let at_level = on_build(&spec, Some(ForkLevel::DOLBY_VISION_SINGLE_LAYER)).unwrap();
+    // The flag changes no argument: the fixed build writes the RPU right.
+    let single = pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision_dual_layer: false, ..dual.clone() }), vec![]);
+    assert_eq!(at_level.argv, on_build(&single, Some(ForkLevel(3))).unwrap().argv);
+    assert!(spec.fields_used().contains(&fields::DOLBY_VISION_DUAL_LAYER));
+    assert!(!single.fields_used().contains(&fields::DOLBY_VISION_DUAL_LAYER));
+    // Only with Dolby Vision.
+    let stray = pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: false, ..dual }), vec![]);
+    assert_eq!(on_build(&stray, Some(ForkLevel(4))).map_err(|r| r.code), Err(codes::DOLBY_VISION));
+}
+
+#[test]
+fn hardware_constant_quality_is_spelled_per_encoder() {
+    use VideoEncoder::*;
+    let settings = |encoder, value| {
+        let v = VideoEncode { rate: Some(RateControl::Quality { value }), ..video(encoder) };
+        let spec = pass(SourceFormat::Matroska, 0, Some(v), vec![]);
+        assert_eq!(spec.fields_used(), vec![fields::RATE_QUALITY], "{encoder:?}");
+        let c = linux(&spec).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap() + 2;
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    assert_eq!(settings(HevcQsv, 24), ["-global_quality", "24"]);
+    assert_eq!(settings(Av1Qsv, 51), ["-global_quality", "51"]);
+    assert_eq!(settings(HevcVaapi, 1), ["-global_quality", "1"]);
+    assert_eq!(settings(HevcAmf, 22), ["-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]);
+    assert_eq!(settings(Av1Amf, 120), ["-rc", "cqp", "-qp_i", "120", "-qp_p", "120", "-qp_b", "120"]);
+    assert_eq!(settings(HevcVulkan, 24), ["-rc_mode", "cqp", "-qp", "24"]);
+    assert_eq!(settings(Av1Vulkan, 255), ["-rc_mode", "cqp", "-qp", "255"]);
+    assert_eq!(settings(HevcVideotoolbox, 65), ["-q:v", "65"]);
+}
+
+/// The probe's constant-quality options are the ones a pass writes.
+#[test]
+fn constant_quality_args_are_what_a_pass_writes() {
+    use VideoEncoder::*;
+    for encoder in VideoEncoder::ALL {
+        let Some(range) = encoder.quality_range() else { continue };
+        let value = (range.start() + range.end()) / 2;
+        let v = VideoEncode { rate: Some(RateControl::Quality { value }), ..video(encoder) };
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap() + 2;
+        let args = constant_quality_args(encoder, value).unwrap_or_else(|| panic!("{encoder:?}"));
+        assert_eq!(c.argv[from..from + args.len()], args[..], "{encoder:?}");
+    }
+    for encoder in [HevcNvenc, Av1Nvenc] {
+        assert_eq!(constant_quality_args(encoder, 30).unwrap(), ["-cq", "30"]);
+    }
+    for encoder in [X265, SvtAv1, Aom, Av1Vaapi] {
+        assert_eq!(constant_quality_args(encoder, 24), None, "{encoder:?}");
+    }
+}
+
+#[test]
+fn hardware_constant_quality_is_refused_out_of_its_range_or_encoder() {
+    use VideoEncoder::*;
+    let refused = |encoder, value| {
+        let v = VideoEncode { rate: Some(RateControl::Quality { value }), ..video(encoder) };
+        pass(SourceFormat::Matroska, 0, Some(v), vec![]).validate().map_err(|r| r.code)
+    };
+    for (encoder, value) in [(HevcQsv, 0), (HevcQsv, 52), (HevcVaapi, 52), (HevcAmf, 52), (HevcVulkan, 52), (HevcVideotoolbox, 0), (HevcVideotoolbox, 101)] {
+        assert_eq!(refused(encoder, value), Err(codes::ENCODER_PARAMS), "{encoder:?} {value}");
+    }
+    // No such mode: software encoders and NVENC have their own, and AV1
+    // over VAAPI reads the value on two scales by the driver's mode.
+    for encoder in [X265, SvtAv1, Aom, HevcNvenc, Av1Nvenc, Av1Vaapi] {
+        assert_eq!(refused(encoder, 24), Err(codes::ENCODER_PARAMS), "{encoder:?}");
+    }
+    for (encoder, value) in [(HevcQsv, 1), (HevcAmf, 0), (Av1Amf, 255), (HevcVideotoolbox, 100)] {
+        assert_eq!(refused(encoder, value), Ok(()), "{encoder:?} {value}");
+    }
+}
+
+#[test]
+fn nvenc_looks_ahead_with_spatial_aq() {
+    for encoder in [VideoEncoder::HevcNvenc, VideoEncoder::Av1Nvenc] {
+        let v = VideoEncode { rate: Some(RateControl::Cq { value: 24 }), ..video(encoder) };
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let at = c.argv.iter().position(|a| a == "-rc-lookahead").expect("lookahead");
+        assert_eq!(&c.argv[at..at + 4], &scryer_transcode_command::NVENC_QUALITY[..], "{encoder:?}");
+    }
 }

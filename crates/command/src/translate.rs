@@ -20,6 +20,11 @@ pub const SEGMENT_LIST: &str = "v.csv";
 pub const SEGMENT_PATTERN: &str = "v%04d.mkv";
 /// ffmpeg's standard output: the side stream.
 pub const STDOUT: &str = "pipe:1";
+/// The longest the side stream's muxer holds one stream's packets back to
+/// interleave them with the others' (µs). A track that has written nothing
+/// for longer than this before the end of a stopped side stream has
+/// nothing more held back.
+pub const SIDE_INTERLEAVE_DELTA_US: u64 = 10_000_000;
 /// What logs show instead of the source URL or path.
 pub const SHOWN_SOURCE: &str = "<source>";
 /// The protocol prefix of a file input.
@@ -214,13 +219,21 @@ fn copy_drop(t: i64) -> String {
 }
 
 /// The `asetpts` expression that places the first decoded frame after a
-/// seek at its true sample: its end lies on the packet grid, past the key
-/// packet the decoder started at. Computed on the first frame and held in
-/// variable 0.
+/// seek at its true source sample (its end lies on the packet grid, past
+/// the key packet the decoder started at) and moves every later frame by
+/// the same offset, so gaps in the source stay where they are. The offset
+/// is computed on the first frame and held in variable 0.
 fn snap(g: &ResumeGrid) -> String {
-    let ResumeGrid { spacing: s, frame: f, key_offset: o, first_sample: p } = *g;
-    format!("st(0,if(eq(N,0),{s}*round((PTS+S-{f}-({o}))/{s})+({o})+{f}-S-({p}),ld(0)))")
+    let ResumeGrid { spacing: s, frame: f, key_offset: o } = *g;
+    format!("st(0,if(eq(N,0),{s}*round((PTS+S-{f}-({o}))/{s})+({o})+{f}-S-PTS,ld(0)))+PTS")
 }
+
+/// The longest timestamp gap or overlap, in seconds, an Opus track's
+/// resampler leaves as it is. Past it the resampler writes silence into a
+/// gap or drops the overlapping samples, so each sample plays at its
+/// source time; below it, timestamp rounding (half a Matroska tick, or the
+/// decoder's own smoothing) never inserts or drops a sample.
+const OPUS_HARD_COMPENSATION_S: &str = "0.02";
 
 fn x265_speed(s: X265Speed) -> &'static str {
     use X265Speed::*;
@@ -437,26 +450,45 @@ fn x265_mastering(m: &MasteringDisplay) -> String {
     format!("G{}B{}R{}WP{}L({},{})", c(m.green), c(m.blue), c(m.red), c(m.white), m.max_luminance, m.min_luminance)
 }
 
-fn colour(out: &mut Out, c: &Colour) {
-    if let Some(p) = c.primaries {
-        out.opt("-color_primaries", if p == Primaries::Bt2020 { "bt2020" } else { "bt709" });
+/// The colour description as `setparams` writes it onto the frames: the
+/// encoder and the muxer take theirs from the frames, so the bitstream and
+/// the container both carry it. Only what the plan states is set; the rest
+/// keeps what the decoder gave. Nothing is converted: ffmpeg's output
+/// options (`-colorspace`, `-color_range`) would make the graph convert the
+/// pixels to them, and `-color_primaries` and `-color_trc` are overwritten
+/// by the frames' own values.
+fn colour_params(c: &Colour) -> Option<String> {
+    let mut opts = vec![];
+    if let Some(p) = c.primaries.and_then(|p| match p {
+        Primaries::Bt709 => Some("bt709"),
+        Primaries::Bt2020 => Some("bt2020"),
+        Primaries::Unknown => None,
+    }) {
+        opts.push(("color_primaries", p.to_string()));
     }
-    if let Some(t) = c.transfer {
-        out.opt(
-            "-color_trc",
-            match t {
-                Transfer::Smpte2084 => "smpte2084",
-                Transfer::AribStdB67 => "arib-std-b67",
-                _ => "bt709",
-            },
-        );
+    if let Some(t) = c.transfer.and_then(|t| match t {
+        Transfer::Bt709 => Some("bt709"),
+        Transfer::Smpte2084 => Some("smpte2084"),
+        Transfer::AribStdB67 => Some("arib-std-b67"),
+        Transfer::Unknown => None,
+    }) {
+        opts.push(("color_trc", t.to_string()));
     }
-    if let Some(m) = c.matrix {
-        out.opt("-colorspace", if m == Matrix::Bt2020Nc { "bt2020nc" } else { "bt709" });
+    if let Some(m) = c.matrix.and_then(|m| match m {
+        Matrix::Bt709 => Some("bt709"),
+        Matrix::Bt2020Nc => Some("bt2020nc"),
+        Matrix::Unknown => None,
+    }) {
+        opts.push(("colorspace", m.to_string()));
     }
-    if let Some(r) = c.range {
-        out.opt("-color_range", if r == Range::Pc { "pc" } else { "tv" });
+    if let Some(r) = c.range.and_then(|r| match r {
+        Range::Tv => Some("tv"),
+        Range::Pc => Some("pc"),
+        Range::Unknown => None,
+    }) {
+        opts.push(("range", r.to_string()));
     }
+    (!opts.is_empty()).then(|| filter("setparams", &opts))
 }
 
 /// Windows reserves these device names in any folder, with any extension.
@@ -490,6 +522,16 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     {
         return no(codes::FFMPEG_BUILD, format!("HDR metadata on hevc_videotoolbox needs Scryer's ffmpeg at fix level {}", ForkLevel::VIDEOTOOLBOX_HDR));
     }
+    if spec.video.as_ref().is_some_and(|v| v.dolby_vision_dual_layer) && !ForkLevel::DOLBY_VISION_SINGLE_LAYER.reached_by(ctx.fork) {
+        // Below it the RPUs ask for an enhancement layer the encode lacks.
+        return no(
+            codes::FFMPEG_BUILD,
+            format!("Dolby Vision from a dual-layer source needs Scryer's ffmpeg at fix level {}", ForkLevel::DOLBY_VISION_SINGLE_LAYER),
+        );
+    }
+    if spec.tracks.iter().any(|t| matches!(t, SideTrack::Lpcm { .. })) && !ForkLevel::LPCM_TO_FLAC.reached_by(ctx.fork) {
+        return no(codes::FFMPEG_BUILD, format!("converting LPCM to FLAC needs Scryer's ffmpeg at fix level {}", ForkLevel::LPCM_TO_FLAC));
+    }
     let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
@@ -505,7 +547,17 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
         None => None,
     };
-    let frames = spec.video.as_ref().map(|v| frames(v, dialect, ctx.filters));
+    let frames = spec.video.as_ref().map(|v| {
+        let mut f = frames(v, dialect, ctx.filters);
+        // Last, on the frames the encoder takes. A build without the
+        // filter gets no colour step: the frames keep the decoder's
+        // description, which is the source's wherever ffmpeg reads it as
+        // the plan does.
+        if ctx.filters.has("setparams") != Some(false) {
+            f.steps.extend(v.colour.as_ref().and_then(colour_params));
+        }
+        f
+    });
     if let (Some(v), Some(f)) = (&spec.video, &frames) {
         let accel = match &v.decode {
             Decode::Hardware { device } => {
@@ -639,13 +691,12 @@ pub const DEVICE_NAME: &str = "tx";
 const P010: &str = "p010le";
 /// Its 8-bit counterpart.
 const NV12: &str = "nv12";
-/// What a software encoder is handed at each depth: the planar 4:2:0, 4:2:2
-/// and 4:4:4 formats. ffmpeg's negotiation keeps only those the encoder
-/// takes and, of those, picks the one closest to the source, so the chroma
-/// subsampling is chosen exactly as it is without the step and only the
-/// depth changes.
-const SOFTWARE_TEN: &[&str] = &["yuv420p10le", "yuv422p10le", "yuv444p10le"];
-const SOFTWARE_EIGHT: &[&str] = &["yuv420p", "yuv422p", "yuv444p"];
+/// What a software encoder is handed at each depth: planar 4:2:0, whatever
+/// the source's chroma, so the output plays everywhere. At the source's
+/// depth ffmpeg's negotiation picks the one closer to the source.
+const SOFTWARE_TEN: &[&str] = &["yuv420p10le"];
+const SOFTWARE_EIGHT: &[&str] = &["yuv420p"];
+const SOFTWARE_SOURCE: &[&str] = &["yuv420p", "yuv420p10le"];
 
 /// How the decoded frames reach the encoder.
 struct Frames {
@@ -684,7 +735,8 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
         return match v.bit_depth {
             BitDepth::Ten => Frames { steps: vec![formats(SOFTWARE_TEN)], ..plain },
             BitDepth::Eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
-            BitDepth::Source | BitDepth::Unknown => plain,
+            BitDepth::Source => Frames { steps: vec![formats(SOFTWARE_SOURCE)], ..plain },
+            BitDepth::Unknown => plain,
         };
     };
     let ten = v.bit_depth == BitDepth::Ten;
@@ -713,12 +765,16 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         (None, None) => "0:V:0".to_string(),
     };
     out.opt("-map", map);
-    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    // Frames keep their timestamps, in the demuxer's time base: the default,
+    // `1/frame rate`, rounds a mixed-rate or late-starting source's frames
+    // onto one tick. Encoders still read the frame rate for rate control.
+    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
-    if v.pad_even {
-        // Before the format conversion, on the decoded picture; a no-op
-        // where both sides are already even.
-        chain.push(filter("pad", &[("width", "ceil(iw/2)*2".into()), ("height", "ceil(ih/2)*2".into())]));
+    if v.crop_even {
+        // Before the format conversion, on the decoded picture: the last
+        // row or column goes, nothing is resampled and the pixel aspect
+        // ratio stays; a no-op where both sides are already even.
+        chain.push(filter("crop", &[("w", "floor(iw/2)*2".into()), ("h", "floor(ih/2)*2".into()), ("x", "0".into()), ("y", "0".into())]));
     }
     chain.extend_from_slice(steps);
     if !chain.is_empty() {
@@ -735,6 +791,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     match v.rate {
         Some(RateControl::Crf { value }) => out.opt("-crf", value.to_string()),
         Some(RateControl::Cq { value }) => out.opt("-cq", value.to_string()),
+        Some(RateControl::Quality { value }) => quality(out, v.encoder, value),
         Some(RateControl::Bitrate { bits_per_second }) => out.opt("-b:v", bits(bits_per_second)),
         Some(RateControl::Unknown) | None => {}
     }
@@ -753,9 +810,6 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     }
     if let Some(g) = v.key_interval {
         out.opt("-g", g.to_string());
-    }
-    if let Some(c) = &v.colour {
-        colour(out, c);
     }
     let mut params = vec![];
     let hdr = v.hdr.unwrap_or_default();
@@ -809,6 +863,9 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
                 out.opt("-threads", n.to_string());
             }
         }
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => {
+            out.all(NVENC_QUALITY);
+        }
         _ => {}
     }
     if v.dolby_vision {
@@ -816,7 +873,14 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // signal stops the pass instead of being written without it.
         out.opt("-dolbyvision", "1");
     }
-    if !v.key_frames_us.is_empty() {
+    if let Some(every) = v.cut_every_us {
+        // `t` counts from the first frame the encoder is given: the frame
+        // the segment muxer counts its cuts from.
+        out.opt("-force_key_frames", format!("expr:gte(t,n_forced*{})", micros(every)));
+        if let Some(o) = dialect.forced_idr(v.encoder) {
+            out.opt(o, "1");
+        }
+    } else if !v.key_frames_us.is_empty() {
         out.opt("-force_key_frames", v.key_frames_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(","));
         // Hardware encoders and libx265 force a plain I frame unless told to
         // make it an IDR, and the segment muxer cuts only on IDRs.
@@ -829,13 +893,58 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     out.opt("-avoid_negative_ts", "disabled");
     out.opt("-f", "segment");
     // No cut left: one segment to the end.
-    let cuts = if v.cuts_us.is_empty() { "999999".to_string() } else { v.cuts_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(",") };
-    out.opt("-segment_times", cuts);
+    if let Some(every) = v.cut_every_us {
+        out.opt("-segment_time", micros(every));
+    } else {
+        let cuts = if v.cuts_us.is_empty() { "999999".to_string() } else { v.cuts_us.iter().map(|t| micros(*t)).collect::<Vec<_>>().join(",") };
+        out.opt("-segment_times", cuts);
+    }
     out.opt("-segment_start_number", v.first_segment.to_string());
     out.opt("-segment_format", "matroska");
     out.opt("-segment_list", SEGMENT_LIST);
     out.opt("-segment_list_type", "csv");
     out.push(SEGMENT_PATTERN);
+}
+
+/// The options every NVENC pass takes, both off by default in ffmpeg's
+/// wrapper: lookahead lets rate control and the frame types see 32 frames
+/// ahead (the wrapper trims it to its surfaces), and spatial AQ spends bits
+/// where flat areas would show blocks. The wrapper refuses to open where
+/// the GPU lacks lookahead, so the worker's encode probe passes them too.
+/// Temporal AQ stays off: the wrapper refuses it on GPUs without it, and
+/// more of them lack it.
+pub const NVENC_QUALITY: [&str; 4] = ["-rc-lookahead", "32", "-spatial-aq", "1"];
+
+/// A hardware encoder's constant quality, as its ffmpeg wrapper takes it.
+/// QSV takes `global_quality` without a maximum rate as ICQ (`qsvenc.c`);
+/// VAAPI tries ICQ and then a constant QP of the same value
+/// (`vaapi_encode.c`); AMF and Vulkan take a constant QP per frame type;
+/// VideoToolbox takes `-q:v` as its quality, a hundredth each.
+fn quality(out: &mut Out, encoder: VideoEncoder, value: u8) {
+    let v = value.to_string();
+    match encoder {
+        VideoEncoder::Av1Qsv | VideoEncoder::HevcQsv | VideoEncoder::HevcVaapi => out.opt("-global_quality", v),
+        VideoEncoder::HevcAmf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v]),
+        VideoEncoder::Av1Amf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v, "-qp_b", &v]),
+        VideoEncoder::HevcVulkan | VideoEncoder::Av1Vulkan => out.all(["-rc_mode", "cqp", "-qp", &v]),
+        VideoEncoder::HevcVideotoolbox => out.opt("-q:v", v),
+        // Refused by `PassSpec::validate`.
+        _ => {}
+    }
+}
+
+/// The options that put `encoder` in its constant-quality mode at `value`,
+/// as a pass writes them: [`RateControl::Quality`] on the encoders with a
+/// [`VideoEncoder::quality_range`], and [`RateControl::Cq`] (`-cq`) on
+/// NVENC. None for any other encoder.
+pub fn constant_quality_args(encoder: VideoEncoder, value: u8) -> Option<Vec<String>> {
+    if matches!(encoder, VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc) {
+        return Some(vec!["-cq".into(), value.to_string()]);
+    }
+    encoder.quality_range()?;
+    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    quality(&mut out, encoder, value);
+    Some(out.argv)
 }
 
 /// The frame threads x265 picks for itself on `cores` cores.
@@ -904,8 +1013,24 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
                 }
             }
             SideTrack::Opus { channels, bits_per_second, resume, trim_samples, preroll_packets, .. } => {
-                let start = resume.as_ref().map_or("0".to_string(), snap);
-                let mut chain = vec![filter("asetpts", &[("expr", format!("{start}+N"))])];
+                // Frames keep their source timestamps, as the video and the
+                // copied tracks do; without a grid the track starts where
+                // the decoder's first frame does.
+                let mut chain = Vec::new();
+                if let Some(g) = resume {
+                    chain.push(filter("asetpts", &[("expr", snap(g))]));
+                }
+                // At the source's rate (no rate is named, and the graph keeps
+                // the input's), `async=1` turns on hard compensation only (no
+                // stretching), and with no `first_pts` the first frame keeps
+                // its time. Past the first frame the resampler counts
+                // samples, so its times are exact where the decoder's carry
+                // the container's rounding.
+                chain.push(filter("aresample", &[("async", "1".into()), ("min_hard_comp", OPUS_HARD_COMPENSATION_S.into())]));
+                // On those exact times, so the cut falls on the source
+                // sample it names. Cut before the rate changes, on a whole
+                // number of 20 ms packets from where the track starts, the
+                // resampler restarts in the phase the run it continues had.
                 if let Some(x) = trim_samples {
                     chain.push(filter("atrim", &[("start_pts", x.to_string())]));
                 }
@@ -952,6 +1077,8 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
             DefaultFlag::Keep | DefaultFlag::Unknown => {}
         }
     }
-    out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled", "-f", "matroska"]);
+    out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled"]);
+    out.opt("-max_interleave_delta", SIDE_INTERLEAVE_DELTA_US.to_string());
+    out.all(["-f", "matroska"]);
     out.push(STDOUT);
 }
