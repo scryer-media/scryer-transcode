@@ -474,12 +474,7 @@ impl Worker {
     /// with backoff. Returns on shutdown, or with an error when the core
     /// made a decision redialling will not change.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
-        let rechecks = self.clone();
-        tokio::spawn(async move { rechecks.recheck_loop().await });
-        if let Some(rx) = self.queue_rx.locked().take() {
-            let jobs = self.clone();
-            tokio::spawn(async move { jobs.job_queue(rx).await });
-        }
+        self.start_loops();
         let saved = state::load(&self.cfg.state).context("state folder")?;
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
@@ -600,6 +595,42 @@ impl Worker {
         }
     }
 
+    /// The rechecks and the job queue, started once.
+    fn start_loops(self: &Arc<Self>) {
+        let rechecks = self.clone();
+        tokio::spawn(async move { rechecks.recheck_loop().await });
+        if let Some(rx) = self.queue_rx.locked().take() {
+            let jobs = self.clone();
+            tokio::spawn(async move { jobs.job_queue(rx).await });
+        }
+    }
+
+    /// One link over a stream that is already open, for a worker the core
+    /// started itself (over SSH, with the link on the worker's standard
+    /// input and output). No address, no enrolment string and no redial:
+    /// the worker presents its key on every start and the core decides
+    /// from it whether this is the worker it started before. `core` is the
+    /// core's fingerprint, given on the command line. When the stream ends
+    /// the worker stops: its passes end and nothing waits for another link.
+    pub async fn run_on<S>(self: Arc<Self>, io: S, core: &str) -> anyhow::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.start_loops();
+        let id = match state::load(&self.cfg.state).context("state folder")? {
+            Some(saved) => saved.id,
+            None => {
+                let id = Identity::generate();
+                state::save_key(&self.cfg.state, &id).context("state folder")?;
+                id
+            }
+        };
+        let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Some(""), None).await;
+        self.shutdown.cancel();
+        self.stopping().await;
+        r.map(|_| ())
+    }
+
     /// At shutdown with no connection up: let the passes end (each reports
     /// itself cancelled if a link comes up meanwhile).
     async fn stopping(&self) {
@@ -630,13 +661,30 @@ impl Worker {
         let t = &self.cfg.timeouts;
         let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
         let _ = tcp.set_nodelay(true);
+        self.connect(tcp, id, pin, enrol.map(|e| e.0), enrol.map(|e| (addr, e.1))).await
+    }
+
+    /// The handshake and one session on `io`. With `save`, the enrolment
+    /// (the address and the enrolment string's hash) is saved once the core
+    /// welcomed the worker.
+    async fn connect<S>(
+        self: &Arc<Self>,
+        io: S,
+        id: &Identity,
+        pin: &CorePin,
+        token: Option<&str>,
+        save: Option<(&str, &str)>,
+    ) -> anyhow::Result<Option<Duration>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let t = &self.cfg.timeouts;
         let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: self.cfg.distribution };
         let name = self.cfg.name.as_deref().unwrap_or("");
-        let link = client_handshake(tcp, id, pin, ClientHello { token: enrol.map(|e| e.0), name, facts: &facts }, t.handshake)
-            .await
-            .inspect_err(|_| m::handshake_failures().inc())?;
+        let link =
+            client_handshake(io, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await.inspect_err(|_| m::handshake_failures().inc())?;
         *self.clock.locked() = Some(link.clock);
-        if let Some((_, mac)) = enrol {
+        if let Some((addr, mac)) = save {
             state::save_core(&self.cfg.state, &link.core_public, addr, mac).context("state folder")?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
         } else {

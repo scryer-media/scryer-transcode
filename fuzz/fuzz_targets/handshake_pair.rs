@@ -18,7 +18,7 @@ use scryer_transcode_link::version::{Distribution, HelloFacts, Platform, Semver}
 use scryer_transcode_link::{ErrorKind, Identity, worker_id};
 
 const T: Duration = Duration::from_secs(5);
-const PEER: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40_000);
+const PEER: &str = "127.0.0.1:40000";
 
 fn identity(seed: u8) -> &'static Identity {
     static IDS: std::sync::OnceLock<[Identity; 3]> = std::sync::OnceLock::new();
@@ -51,7 +51,7 @@ struct Policy {
 }
 
 impl ServerPolicy for Policy {
-    fn admit(&self, _: std::net::SocketAddr, _: bool) -> bool {
+    fn admit(&self, _: &str, _: bool) -> bool {
         self.admit
     }
     fn lookup(&self, _: &str) -> WorkerRecord {
