@@ -77,8 +77,6 @@ pub const AQ_STRENGTH: &str = "aq_strength";
 pub const DEBLOCK: &str = "deblock";
 /// `X265Tuning.bframes`.
 pub const BFRAMES: &str = "bframes";
-/// `X265Tuning.sao`.
-pub const SAO: &str = "sao";
 
 /// SVT-AV1's `film_grain` tune.
 pub const FILM_GRAIN_TUNE: &str = "film_grain_tune";
@@ -155,7 +153,6 @@ pub const ALL: &[&str] = &[
     AQ_STRENGTH,
     DEBLOCK,
     BFRAMES,
-    SAO,
     FILM_GRAIN_TUNE,
     PQ_VARIANCE_CURVE,
     CHROMA_QUANT_MATRICES,
@@ -285,7 +282,6 @@ impl PassSpec {
                         (t.aq_strength_hundredths.is_some(), AQ_STRENGTH),
                         (t.deblock.is_some(), DEBLOCK),
                         (t.bframes.is_some(), BFRAMES),
-                        (t.sao.is_some(), SAO),
                     ];
                     set.into_iter().filter(|(on, _)| *on).for_each(|(_, f)| add(f));
                 }

@@ -812,11 +812,6 @@ pub struct X265Tuning {
     /// `bframes`, to [`MAX_X265_BFRAMES`] and below the preset's lookahead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bframes: Option<u8>,
-    /// `sao`: x265's sample adaptive offset loop filter, on by default. Off
-    /// keeps more fine texture and grain. Not with the grain tune, which
-    /// turns it off itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sao: Option<bool>,
 }
 
 /// x265 `aq-mode`.
@@ -1491,9 +1486,6 @@ impl X265Tuning {
         }
         if aq && tune == Some(X265Tune::Grain) {
             return params("x265's grain tune sets adaptive quantisation itself");
-        }
-        if self.sao.is_some() && tune == Some(X265Tune::Grain) {
-            return params("x265's grain tune sets SAO itself");
         }
         if self.aq_mode == Some(X265AqMode::Unknown) {
             return params("an x265 aq mode this worker does not know");
