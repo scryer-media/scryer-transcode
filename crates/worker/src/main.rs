@@ -3,5 +3,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    scryer_transcode_worker::cli::run(std::env::args().skip(1))
+    scryer_transcode_worker::cli::run(std::env::args_os().skip(1))
 }

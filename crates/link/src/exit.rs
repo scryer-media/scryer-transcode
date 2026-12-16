@@ -9,6 +9,15 @@
 //!
 //! A released code is never renumbered or reused.
 
+use std::time::Duration;
+
+/// The longest a worker waits for its passes to end once its link has
+/// closed or it was told to stop, before it exits. Each pass stops its
+/// ffmpeg within `scryer_transcode_run::supervise::STOP_WAIT` of that, so a
+/// core that starts the worker itself gives it at least this plus that
+/// before ending it, or a stop it asked for is counted as a crash.
+pub const STOP_BOUND: Duration = Duration::from_secs(60);
+
 /// Any failure without a code of its own.
 pub const FAILURE: u8 = 1;
 /// The command line was refused.

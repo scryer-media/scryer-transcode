@@ -18,6 +18,7 @@ use scryer_transcode_link::exit;
 use scryer_transcode_link::messages::{Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_worker::state::JobLedger;
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
@@ -278,6 +279,13 @@ async fn closing_the_stream_mid_pass_stops_its_ffmpeg_and_the_worker() {
     tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends with its stream").unwrap();
     gone(&pid).await;
     assert!(scratch_free(&dir));
+    // A stop the core asked for is no failure of the job: the pass ended
+    // and is not counted against it at the next start.
+    let state = dir.join("scratch").join("scryer-transcode-state");
+    let mut ledger = JobLedger::load(&state).unwrap();
+    assert_eq!(ledger.attempt, None, "the pass is no longer under way");
+    assert_eq!(ledger.recover(&state, 0).unwrap(), None);
+    assert_eq!(ledger.strikes("job-1"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

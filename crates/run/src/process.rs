@@ -23,9 +23,14 @@ pub const FFMPEG_ENV: &[&str] = &[
     "TMP",
 ];
 
+/// Windows: start the child with no console window of its own. A worker
+/// started without a console would otherwise open one for every ffmpeg.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// A command for ffmpeg with the cleared environment, standard input from
-/// nothing, killed when dropped and tied to this process
-/// ([`crate::child::tie_to_parent`]).
+/// nothing, no console window on Windows, killed when dropped and tied to
+/// this process ([`crate::child::tie_to_parent`]).
 pub fn ffmpeg_command(ffmpeg: &Path) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(ffmpeg);
     c.env_clear();
@@ -35,6 +40,8 @@ pub fn ffmpeg_command(ffmpeg: &Path) -> tokio::process::Command {
         }
     }
     c.stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(CREATE_NO_WINDOW);
     crate::child::tie_to_parent(&mut c);
     c
 }
@@ -57,7 +64,8 @@ pub fn lower_priority(cmd: &mut tokio::process::Command) {
 #[cfg(windows)]
 pub fn lower_priority(cmd: &mut tokio::process::Command) {
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    // The flags are set whole: keep the console window off.
+    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
 }
 
 /// Why a pass's ffmpeg did not start.
