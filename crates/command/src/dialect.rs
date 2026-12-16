@@ -461,11 +461,18 @@ mod tests {
                 d.fault("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information"),
                 Some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY)
             );
-            assert_eq!(d.fault("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information\r"), Some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY));
+            assert_eq!(
+                d.fault("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information\r"),
+                Some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY)
+            );
             assert_eq!(d.fault("x265 [error]: Dolby Vision requires VBV settings to enable HRD"), None);
             assert_eq!(d.fault("x265 [warning]: Turning on repeat-headers for HDR compatibility"), None);
             assert_eq!(d.fault("[libx265 @ 0x7c4ac58000] [error] Cannot open libx265 encoder."), None);
-            assert_eq!(d.fault("[in#0/matroska @ 0x1] [error] Dolby Vision profile - 8.1 requires Mastering display color volume information"), None, "only x265's own line");
+            assert_eq!(
+                d.fault("[in#0/matroska @ 0x1] [error] Dolby Vision profile - 8.1 requires Mastering display color volume information"),
+                None,
+                "only x265's own line"
+            );
         }
     }
 }
