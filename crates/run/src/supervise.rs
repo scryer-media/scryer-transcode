@@ -11,12 +11,18 @@ use tokio_util::sync::CancellationToken;
 /// How often a running pass is looked at for a stall.
 pub const TICK: Duration = Duration::from_secs(1);
 
+/// How long [`supervise`] waits for a stopped ffmpeg to end. An ffmpeg
+/// blocked in the kernel (a read from a share that went away) does not end
+/// on a kill; the pass ends anyway and the caller holds the process.
+pub const STOP_WAIT: Duration = Duration::from_secs(30);
+
 /// A running ffmpeg, wherever it runs.
 pub trait PassProcess {
     /// Wait for it to exit. Cancel-safe: dropping the future and calling
     /// again waits for the same exit.
     fn wait(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
-    /// Stop it, and return once it is gone.
+    /// Stop it, and return once it is gone. Cancel-safe: the supervisor
+    /// stops waiting after its stop bound and drops this future.
     fn stop(&mut self) -> impl Future<Output = ()> + Send;
 }
 
@@ -25,8 +31,19 @@ impl PassProcess for tokio::process::Child {
         tokio::process::Child::wait(self)
     }
     async fn stop(&mut self) {
-        let _ = self.kill().await;
+        let _ = self.start_kill();
+        let _ = tokio::process::Child::wait(self).await;
     }
+}
+
+/// How a supervised pass ended, and whether its ffmpeg is still there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Supervised {
+    pub ended: Ended,
+    /// It was stopped and did not end within the stop bound. The caller
+    /// holds the process, and runs nothing else in its place, until it
+    /// ends.
+    pub lingering: bool,
 }
 
 /// What ends a pass besides ffmpeg's own exit.
@@ -45,44 +62,59 @@ pub struct Supervision<'a> {
     pub stall: Duration,
 }
 
+/// [`supervise_within`] with the [`STOP_WAIT`] bound, for a caller whose
+/// [`PassProcess::stop`] bounds itself.
+pub async fn supervise<P, F>(process: &mut P, s: Supervision<'_>, activity: impl Fn() -> Activity, on_tick: impl FnMut() -> F) -> Ended
+where
+    P: PassProcess,
+    F: Future<Output = ()>,
+{
+    supervise_within(process, s, STOP_WAIT, activity, on_tick).await.ended
+}
+
 /// Wait for `process` to end. Every [`TICK`] the pass's activity (from
-/// `activity`) is checked for a stall, and `on_tick` runs. When it has
-/// ended, `quit` is cancelled unless ffmpeg exited by itself, and
-/// `watch.exited` is set and `watch.exit` woken, so the segment watch looks
-/// once more.
-pub async fn supervise<P, F>(process: &mut P, s: Supervision<'_>, activity: impl Fn() -> Activity, mut on_tick: impl FnMut() -> F) -> Ended
+/// `activity`) is checked for a stall, and `on_tick` runs. A stop waits at
+/// most `stop_wait` for the process to end; one that does not is
+/// [`Supervised::lingering`]. When the pass has ended, `quit` is cancelled
+/// unless ffmpeg exited by itself, and `watch.exited` is set and
+/// `watch.exit` woken, so the segment watch looks once more.
+pub async fn supervise_within<P, F>(
+    process: &mut P,
+    s: Supervision<'_>,
+    stop_wait: Duration,
+    activity: impl Fn() -> Activity,
+    mut on_tick: impl FnMut() -> F,
+) -> Supervised
 where
     P: PassProcess,
     F: Future<Output = ()>,
 {
     let mut tick = tokio::time::interval(TICK);
     let mut stalls = Stall::new(activity(), now(), s.stall);
-    let out = loop {
+    let (ended, stopped) = loop {
         tokio::select! {
-            r = process.wait() => break Ended::from_wait(&r),
-            _ = s.cancel.cancelled() => {
-                process.stop().await;
-                break Ended::Cancelled;
-            }
-            _ = s.abort.cancelled() => {
-                process.stop().await;
-                break Ended::Aborted;
-            }
+            r = process.wait() => break (Ended::from_wait(&r), true),
+            _ = s.cancel.cancelled() => break (Ended::Cancelled, stop(process, stop_wait).await),
+            _ = s.abort.cancelled() => break (Ended::Aborted, stop(process, stop_wait).await),
             _ = tick.tick() => {
                 if stalls.stalled(activity(), now()) {
-                    process.stop().await;
-                    break Ended::Stalled;
+                    break (Ended::Stalled, stop(process, stop_wait).await);
                 }
                 on_tick().await;
             }
         }
     };
-    if !matches!(out, Ended::Exited { .. }) {
+    if !matches!(ended, Ended::Exited { .. }) {
         s.quit.cancel();
     }
     s.watch.exited.store(true, Ordering::SeqCst);
     s.watch.exit.notify_one();
-    out
+    Supervised { ended, lingering: !stopped }
+}
+
+/// Stop `process`; true when it ended within `wait`.
+async fn stop<P: PassProcess>(process: &mut P, wait: Duration) -> bool {
+    tokio::time::timeout(wait, process.stop()).await.is_ok()
 }
 
 /// The runtime's clock, which a test can pause and advance.
@@ -100,6 +132,8 @@ mod tests {
     struct Fake {
         exit: Option<oneshot::Receiver<i32>>,
         stopped: bool,
+        /// A kill that does not end it: `stop` never returns.
+        unkillable: bool,
     }
 
     #[cfg(unix)]
@@ -129,12 +163,15 @@ mod tests {
         }
         async fn stop(&mut self) {
             self.stopped = true;
+            if self.unkillable {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
     fn fake() -> (Fake, oneshot::Sender<i32>) {
         let (tx, rx) = oneshot::channel();
-        (Fake { exit: Some(rx), stopped: false }, tx)
+        (Fake { exit: Some(rx), stopped: false, unkillable: false }, tx)
     }
 
     struct Tokens {
@@ -228,5 +265,47 @@ mod tests {
         .await;
         assert_eq!(end, Ended::Exited { success: true, code: Some(0) });
         assert!(!p.stopped);
+    }
+
+    /// A stop that does not end ffmpeg ends the pass after the stop bound,
+    /// as it would have ended, and says ffmpeg is still there. Paused
+    /// clock: the bound passes virtually.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_does_not_end_ffmpeg_ends_the_pass_after_the_bound() {
+        for (cancelled, stall) in [(true, Duration::from_secs(60)), (false, Duration::from_secs(5))] {
+            let t = Tokens::new();
+            let (mut p, _exit) = fake();
+            p.unkillable = true;
+            if cancelled {
+                t.cancel.cancel();
+            }
+            let out = supervise_within(&mut p, t.supervision(stall), Duration::from_secs(30), || t.watch.activity(0), || async {}).await;
+            let ended = if cancelled { Ended::Cancelled } else { Ended::Stalled };
+            assert_eq!(out, Supervised { ended, lingering: true });
+            assert!(p.stopped && t.quit.is_cancelled());
+            assert!(t.watch.exited.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A stop that ends ffmpeg in time is not lingering.
+    #[tokio::test]
+    async fn a_stop_that_ends_ffmpeg_is_not_lingering() {
+        let t = Tokens::new();
+        let (mut p, _exit) = fake();
+        t.abort.cancel();
+        let out = supervise_within(&mut p, t.supervision(Duration::from_secs(60)), Duration::from_secs(30), || t.watch.activity(0), || async {}).await;
+        assert_eq!(out, Supervised { ended: Ended::Aborted, lingering: false });
+    }
+
+    /// A real child that is stopped ends within the bound.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_child_ends() {
+        let t = Tokens::new();
+        let mut child = tokio::process::Command::new("sleep").arg("600").kill_on_drop(true).spawn().unwrap();
+        t.cancel.cancel();
+        let out = supervise_within(&mut child, t.supervision(Duration::from_secs(60)), STOP_WAIT, || t.watch.activity(0), || async {}).await;
+        assert_eq!(out, Supervised { ended: Ended::Cancelled, lingering: false });
+        assert!(child.try_wait().unwrap().is_some());
     }
 }

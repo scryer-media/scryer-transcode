@@ -285,6 +285,10 @@ pub enum PassEnd {
     /// or a pass of the job is already running; nothing ran. A job pushed
     /// while another is held is not taken, so its passes end this way.
     PassNotHeld,
+    /// ffmpeg was stopped (a stall or a failed upload) and did not end
+    /// within the stop bound; the worker takes no pass until it has ended.
+    /// A core that does not know it reads `Unknown`, a failed pass.
+    PassStopTimedOut,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -304,6 +308,7 @@ impl PassEnd {
         PassEnd::PassCancelled,
         PassEnd::PassWorkerPanicked,
         PassEnd::PassNotHeld,
+        PassEnd::PassStopTimedOut,
         PassEnd::Unknown,
     ];
 
@@ -321,6 +326,7 @@ impl PassEnd {
             PassEnd::PassCancelled => "PASS_CANCELLED",
             PassEnd::PassWorkerPanicked => "PASS_WORKER_PANICKED",
             PassEnd::PassNotHeld => "PASS_NOT_HELD",
+            PassEnd::PassStopTimedOut => "PASS_STOP_TIMED_OUT",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -1028,6 +1034,7 @@ mod tests {
             (PassEnd::PassScratchLow, "PASS_SCRATCH_LOW"),
             (PassEnd::PassCancelled, "PASS_CANCELLED"),
             (PassEnd::PassWorkerPanicked, "PASS_WORKER_PANICKED"),
+            (PassEnd::PassStopTimedOut, "PASS_STOP_TIMED_OUT"),
         ] {
             assert_eq!(serde_json::to_string(&e).unwrap(), format!("\"{code}\""));
         }

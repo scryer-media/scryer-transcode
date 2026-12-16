@@ -24,6 +24,10 @@ pub struct Timeouts {
     /// A pass with no source read, output or log line for this long is
     /// stopped.
     pub pass_stall: Duration,
+    /// How long a stopped ffmpeg has to end. One that does not ends its
+    /// pass `PASS_STOP_TIMED_OUT`, and the worker takes no pass until it
+    /// has ended.
+    pub stop_wait: Duration,
     /// Any single wait of the source cache for data from the core.
     pub data_wait: Duration,
     /// One request to the core that carries no source or output data.
@@ -38,6 +42,7 @@ impl Default for Timeouts {
             ping_every: Duration::from_secs(10),
             ping_timeout: Duration::from_secs(20),
             pass_stall: Duration::from_secs(120),
+            stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
             data_wait: Duration::from_secs(120),
             request: Duration::from_secs(60),
         }
