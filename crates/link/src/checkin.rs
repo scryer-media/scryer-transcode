@@ -676,6 +676,10 @@ pub struct CheckIn {
     /// only to a worker that names it. Absent (an older worker): none.
     #[serde(default)]
     pub pass_fields: Vec<String>,
+    /// The worker runs trials of Expert arguments (`Push::Trial`). Absent
+    /// (an older worker): it does not.
+    #[serde(default)]
+    pub trials: bool,
 }
 
 /// `POST /v1/heartbeat`.
@@ -908,6 +912,10 @@ pub(crate) mod tests {
         let mut v = serde_json::to_value(&c).unwrap();
         v.as_object_mut().unwrap().remove("pass_fields");
         assert!(CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap().pass_fields.is_empty());
+        // Nor does it run trials.
+        assert!(c.trials);
+        v.as_object_mut().unwrap().remove("trials");
+        assert!(!CheckIn::decode(&serde_json::to_vec(&v).unwrap()).unwrap().trials);
         let mut bad = sample();
         bad.pass_fields.push("bit depth".into());
         assert_eq!(CheckIn::decode(&serde_json::to_vec(&bad).unwrap()).unwrap_err().kind(), ErrorKind::CheckinInvalid);
@@ -1002,6 +1010,7 @@ pub(crate) mod tests {
             cache_ram_cap_bytes: 1 << 30,
             scratch: ScratchConfig { label: Some("fast-ssd".into()), floor_bytes: 10 << 30 },
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
+            trials: true,
             status: Status {
                 checkin_rev: 1,
                 uptime_s: 3,
