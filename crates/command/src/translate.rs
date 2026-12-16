@@ -1029,16 +1029,18 @@ fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String
     }
     let mut value = before.join(",");
     let mut within = None;
+    let mut ends = None;
     if let Some(w) = written.filter(|w| !w.is_empty()) {
         if !value.is_empty() {
-            value.push(',');
+            link_into(&mut value, leading_label(w));
         }
         within = Some(value.len()..value.len() + w.len());
         value.push_str(w);
+        ends = trailing_label(w);
     }
     if !steps.is_empty() {
         if !value.is_empty() {
-            value.push(',');
+            link_after(&mut value, ends);
         }
         value.push_str(&steps.join(","));
     }
@@ -1060,6 +1062,54 @@ fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String
     }
 }
 
+/// The one link label an operator's filter chain starts with (`[in]` of
+/// `[in]scale=…`), if it starts with exactly one.
+fn leading_label(chain: &str) -> Option<&str> {
+    let t = chain.trim_start();
+    let end = t.strip_prefix('[')?.find(']')? + 2;
+    if t[end..].trim_start().starts_with('[') {
+        return None;
+    }
+    Some(&t[..end])
+}
+
+/// The one link label an operator's filter chain ends with (`[out]` of
+/// `…volume=2[out]`), if it ends with exactly one.
+fn trailing_label(chain: &str) -> Option<&str> {
+    let t = chain.trim_end();
+    let start = t.strip_suffix(']')?.rfind('[')?;
+    if t[..start].trim_end().ends_with(']') {
+        return None;
+    }
+    Some(&t[start..])
+}
+
+/// End `value`, Scryer's own filters, so that the operator's chain that
+/// comes next reads them: through the chain's input label when it starts
+/// with one (a comma would leave that label and Scryer's output both
+/// unlinked), else with a comma.
+fn link_into(value: &mut String, label: Option<&str>) {
+    match label {
+        Some(l) => {
+            value.push_str(l);
+            value.push(';');
+        }
+        None => value.push(','),
+    }
+}
+
+/// Follow the operator's chain in `value` with Scryer's own filters, read
+/// through the output label it ends with, if any, else after a comma.
+fn link_after(value: &mut String, label: Option<&str>) {
+    match label {
+        Some(l) => {
+            value.push(';');
+            value.push_str(l);
+        }
+        None => value.push(','),
+    }
+}
+
 /// An Expert profile's audio options, which encode every audio track of the
 /// side stream (each is encoded: a copied audio track would refuse the
 /// filter). The operator's `-af` chain goes last, with the pass's bound
@@ -1075,13 +1125,15 @@ fn expert_audio(out: &mut Out, args: &[String], length_us: Option<u64>) {
     let bound = length_us.map(|length| filter("atrim", &[("duration", micros(length))]));
     let mut value = String::new();
     let mut within = None;
+    let mut ends = None;
     if let Some(w) = written.filter(|w| !w.is_empty()) {
         within = Some(0..w.len());
         value.push_str(w);
+        ends = trailing_label(w);
     }
     if let Some(bound) = bound {
         if !value.is_empty() {
-            value.push(',');
+            link_after(&mut value, ends);
         }
         value.push_str(&bound);
         if !out.used.iter().any(|u| u == "atrim") {

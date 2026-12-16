@@ -3421,6 +3421,50 @@ fn an_expert_filter_chain_runs_between_the_trim_and_the_upload() {
     assert_eq!((c.argv[at + 1].as_str(), &c.written[at + 1]), ("hqdn3d=2", &Written::Whole));
 }
 
+/// A chain that names its own input or output link is joined to the
+/// pass's filters through that label: a comma would leave the label and
+/// the pass's filter each with a link no filter takes.
+#[test]
+fn an_expert_filter_chain_with_its_own_labels_is_joined_through_them() {
+    let chain = |vf: &str| {
+        let v = VideoEncode { expert: Some(words(&["-vf", vf, "-c:v", "hevc_vaapi"])), trim_us: Some(2_000_000), ..video(VideoEncoder::HevcVaapi) };
+        let c = linux(&ended(pass(SourceFormat::Matroska, 100, Some(v), vec![]))).unwrap();
+        let at = c.argv.iter().position(|a| a == "-vf").unwrap();
+        (c.argv[at + 1].clone(), c.written[at + 1].clone())
+    };
+    let (value, written) = chain("[in]hqdn3d=2[out]");
+    assert_eq!(value, "trim=start=2.000000[in];[in]hqdn3d=2[out];[out]format=pix_fmts=nv12|p010le,hwupload");
+    let start = "trim=start=2.000000[in];".len();
+    assert_eq!(written, Written::Within(start..start + "[in]hqdn3d=2[out]".len()));
+    assert_eq!(chain(" [v] hqdn3d=2").0, "trim=start=2.000000[v]; [v] hqdn3d=2,format=pix_fmts=nv12|p010le,hwupload");
+    assert_eq!(
+        chain("split[a][b];[a][b]blend=all_mode=average [o] ").0,
+        "trim=start=2.000000,split[a][b];[a][b]blend=all_mode=average [o] ;[o]format=pix_fmts=nv12|p010le,hwupload"
+    );
+    // Two labels at an end are not one link to join through: left as the
+    // operator wrote them, as is a chain with none.
+    assert_eq!(chain("[a][b]blend").0, "trim=start=2.000000,[a][b]blend,format=pix_fmts=nv12|p010le,hwupload");
+    assert_eq!(chain("hqdn3d=2").0, "trim=start=2.000000,hqdn3d=2,format=pix_fmts=nv12|p010le,hwupload");
+
+    let audio = |af: &str| {
+        let mut spec = ended(pass(
+            SourceFormat::Matroska,
+            0,
+            None,
+            vec![SideTrack::Audio { stream: 1, stream_id: None, title: Default::default(), default: Default::default() }],
+        ));
+        spec.audio_arguments = words(&["-c:a", "libopus", "-af", af]);
+        let c = linux(&spec).unwrap();
+        let at = c.argv.iter().position(|a| a == "-af").unwrap();
+        (c.argv[at + 1].clone(), c.written[at + 1].clone())
+    };
+    let (value, written) = audio("apad,volume=2[out]");
+    assert_eq!(value, "apad,volume=2[out];[out]atrim=duration=3600.000000");
+    assert_eq!(written, Written::Within(0.."apad,volume=2[out]".len()));
+    assert_eq!(audio("asplit[a][b];[a][b]amix").0, "asplit[a][b];[a][b]amix,atrim=duration=3600.000000");
+    assert_eq!(audio("[in]volume=2").0, "[in]volume=2,atrim=duration=3600.000000");
+}
+
 #[test]
 fn expert_video_arguments_must_name_the_pass_encoder_and_leave_the_typed_settings_unset() {
     let refused = |v: VideoEncode| linux(&ended(pass(SourceFormat::Matroska, 0, Some(v), vec![]))).unwrap_err().code;
