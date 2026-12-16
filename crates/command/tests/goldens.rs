@@ -1218,6 +1218,8 @@ fn x265_tuning_is_written_as_its_parameters() {
         (X265Tuning { deblock: Some(Deblock { tc: 1, beta: -1 }), ..Default::default() }, "deblock=1,-1"),
         (X265Tuning { bframes: Some(0), ..Default::default() }, "bframes=0"),
         (X265Tuning { bframes: Some(16), ..Default::default() }, "bframes=16"),
+        (X265Tuning { sao: Some(false), ..Default::default() }, "no-sao=1"),
+        (X265Tuning { sao: Some(true), ..Default::default() }, "sao=1"),
         (
             X265Tuning {
                 psy_rd_hundredths: Some(200),
@@ -1226,8 +1228,9 @@ fn x265_tuning_is_written_as_its_parameters() {
                 aq_strength_hundredths: Some(80),
                 deblock: Some(Deblock { tc: -1, beta: -1 }),
                 bframes: Some(8),
+                sao: Some(false),
             },
-            "psy-rd=2.00:psy-rdoq=1.00:aq-mode=3:aq-strength=0.80:deblock=-1,-1:bframes=8",
+            "psy-rd=2.00:psy-rdoq=1.00:aq-mode=3:aq-strength=0.80:deblock=-1,-1:bframes=8:no-sao=1",
         ),
     ];
     for (t, want) in cases {
@@ -1375,6 +1378,7 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
         (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
         (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_mode: Some(X265AqMode::Variance), ..Default::default() }))), p),
         (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_strength_hundredths: Some(50), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { sao: Some(false), ..Default::default() }))), p),
     ];
     for (i, (spec, code)) in cases.iter().enumerate() {
         assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
@@ -1528,13 +1532,14 @@ fn tuning_names_its_fields_and_round_trips_through_json() {
         aq_strength_hundredths: Some(100),
         deblock: Some(Deblock { tc: 0, beta: 0 }),
         bframes: Some(4),
+        sao: Some(false),
     };
     let spec = tuned(VideoEncoder::X265, |v| {
         v.preset = Some(Preset::X265 { speed: X265Speed::Slower });
         x265(x)(v);
     });
-    assert_eq!(spec.fields_used(), vec![fields::PSY_RD, fields::PSY_RDOQ, fields::AQ_MODE, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
-    assert_eq!(spec.fields_unread(&[fields::PSY_RD, fields::AQ_MODE]), vec![fields::PSY_RDOQ, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
+    assert_eq!(spec.fields_used(), vec![fields::PSY_RD, fields::PSY_RDOQ, fields::AQ_MODE, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES, fields::SAO]);
+    assert_eq!(spec.fields_unread(&[fields::PSY_RD, fields::AQ_MODE]), vec![fields::PSY_RDOQ, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES, fields::SAO]);
     let json = serde_json::to_string(&spec).unwrap();
     assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
 

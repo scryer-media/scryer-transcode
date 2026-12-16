@@ -416,6 +416,9 @@ fn x265_tuning(params: &mut Vec<String>, t: &X265Tuning) {
     if let Some(b) = t.bframes {
         params.push(format!("bframes={b}"));
     }
+    if let Some(on) = t.sao {
+        params.push(if on { "sao=1" } else { "no-sao=1" }.to_string());
+    }
 }
 
 /// `n/d` as a decimal with as many places as `d` has zeros (`d` a power of
