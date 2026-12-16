@@ -950,6 +950,20 @@ fn quality(out: &mut Out, encoder: VideoEncoder, value: u8) {
     }
 }
 
+/// The options that put `encoder` in its constant-quality mode at `value`,
+/// as a pass writes them: [`RateControl::Quality`] on the encoders with a
+/// [`VideoEncoder::quality_range`], and [`RateControl::Cq`] (`-cq`) on
+/// NVENC. None for any other encoder.
+pub fn constant_quality_args(encoder: VideoEncoder, value: u8) -> Option<Vec<String>> {
+    if matches!(encoder, VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc) {
+        return Some(vec!["-cq".into(), value.to_string()]);
+    }
+    encoder.quality_range()?;
+    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    quality(&mut out, encoder, value);
+    Some(out.argv)
+}
+
 /// The frame threads x265 picks for itself on `cores` cores.
 fn x265_frame_threads(cores: u16) -> u16 {
     match cores {

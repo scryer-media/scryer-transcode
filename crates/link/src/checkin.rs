@@ -317,6 +317,14 @@ pub struct EncoderDepths {
     /// Why the 10-bit probe failed; `None` when it passed or was not run.
     #[serde(default)]
     pub ten_bit_failure: Option<ProbeFailure>,
+    /// A one-second 8-bit encode in the encoder's constant-quality mode
+    /// passed: the options `constant_quality_args` writes, on the device
+    /// the 8-bit probe passed on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub constant_quality: bool,
+    /// Why that encode failed; `None` when it passed or was not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_failure: Option<ProbeFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -986,6 +994,8 @@ pub(crate) mod tests {
                     device: Some("gpu0".into()),
                     bit_depths: vec![8, 10],
                     ten_bit_failure: None,
+                    constant_quality: true,
+                    quality_failure: None,
                 }],
             },
             hardware_only: false,

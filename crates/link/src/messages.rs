@@ -414,6 +414,11 @@ pub struct PassReport {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran: Option<Ran>,
+    /// With [`PassEnd::PassFfmpegFailed`]: the
+    /// [`scryer_transcode_command::faults`] code ffmpeg's log named, when it
+    /// named one (a newer worker may send one this build does not know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
 }
 
 /// Most arguments [`Ran::argv`] holds.
@@ -844,6 +849,7 @@ mod tests {
             source: None,
             attachments: None,
             ran: None,
+            fault: None,
         }
     }
 

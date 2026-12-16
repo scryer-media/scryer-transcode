@@ -114,6 +114,9 @@ pub struct PassWatch {
     pub scratch_low: AtomicBool,
     /// ffmpeg logged that a read of its input failed.
     pub input_read_failed: AtomicBool,
+    /// The first [`scryer_transcode_command::faults`] code ffmpeg's log
+    /// named.
+    pub fault: std::sync::OnceLock<&'static str>,
     /// Report blocks that showed more work than every block before them.
     pub progress_advances: AtomicU64,
     /// The furthest report so far.
