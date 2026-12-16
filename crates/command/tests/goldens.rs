@@ -987,7 +987,7 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
 /// A pass that carries Dolby Vision turns it on explicitly, after the
 /// encoder's own parameters; a pass without it writes no option at all.
 #[test]
-fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
+fn dolby_vision_is_turned_on_explicitly_on_svt_aom_and_x265_and_refused_elsewhere() {
     let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
     let hdr = Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
     let settings = |v: VideoEncode| {
@@ -1013,7 +1013,21 @@ fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
     assert!(!without.iter().any(|a| a == "-dolbyvision"));
     let aom = VideoEncode { rate: Some(RateControl::Crf { value: 32 }), dolby_vision: true, ..video(VideoEncoder::Aom) };
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-crf", "32", "-dolbyvision", "1"]);
-    for encoder in [VideoEncoder::X265, VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox] {
+    // x265 over the VBV its Dolby Vision profiles need.
+    let x265 = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        cap: Some(RateCap { max_kbps: 130_000, buffer_kbits: Some(160_000) }),
+        hdr: Some(hdr),
+        dolby_vision: true,
+        ..video(VideoEncoder::X265)
+    };
+    assert_eq!(
+        settings(x265.clone()),
+        ["-c:v", "libx265", "-crf", "20", "-maxrate", "130000k", "-bufsize", "160000k", "-x265-params", "max-cll=1000,400", "-dolbyvision", "1"]
+    );
+    let uncapped = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { cap: None, ..x265.clone() }), vec![])).unwrap_err();
+    assert_eq!(uncapped.code, codes::DOLBY_VISION);
+    for encoder in [VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox, VideoEncoder::HevcQsv] {
         let refused = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: true, ..video(encoder) }), vec![])).unwrap_err();
         assert_eq!(refused.code, codes::DOLBY_VISION, "{encoder:?}");
     }

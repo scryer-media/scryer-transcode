@@ -359,9 +359,11 @@ pub struct VideoEncode {
     pub crop_even: bool,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
-    /// cannot signal fails the pass instead of losing it. SVT-AV1 and
-    /// libaom only, never at 8 bits. A worker that does not know this field
-    /// is not given a pass that sets it.
+    /// cannot signal fails the pass instead of losing it. SVT-AV1, libaom
+    /// and x265 only, never at 8 bits; x265 only over a VBV (a cap with a
+    /// buffer), which its Dolby Vision profiles need for their HRD. A
+    /// worker that does not know this field is not given a pass that sets
+    /// it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dolby_vision: bool,
     /// The Dolby Vision source is dual layer (profile 7). The encode has no
@@ -1631,13 +1633,17 @@ impl VideoEncode {
             return no(codes::DOLBY_VISION, "a dual-layer source is named only for a Dolby Vision encode");
         }
         if self.dolby_vision {
-            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {
-                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1 and libaom only");
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom | VideoEncoder::X265) {
+                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1, libaom and x265 only");
             }
-            // ffmpeg signals Dolby Vision on AV1 only for a 10-bit 4:2:0
-            // picture.
+            // ffmpeg signals Dolby Vision on AV1 and HEVC only for a 10-bit
+            // 4:2:0 picture.
             if self.bit_depth == BitDepth::Eight {
                 return no(codes::DOLBY_VISION, "Dolby Vision needs a 10-bit picture");
+            }
+            // x265 refuses its Dolby Vision profiles without VBV settings.
+            if e == VideoEncoder::X265 && self.cap.is_none_or(|c| c.buffer_kbits.is_none()) {
+                return no(codes::DOLBY_VISION, "x265 writes Dolby Vision only over a VBV: a maximum rate and a buffer");
             }
         }
         if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
