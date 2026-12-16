@@ -20,7 +20,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -36,6 +35,7 @@ use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, 
 use crate::messages::UploadFinish;
 use crate::metrics::{MAX_METRICS_BODY, MetricsSnapshot};
 use crate::park::{MAX_PARK_REPORT, ParkReport};
+use crate::record::SecureStream;
 
 /// Most concurrent h2 streams one worker may open. The worker uses one
 /// control stream, a heartbeat, a log post, a few reads and four upload
@@ -787,8 +787,9 @@ pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What the core does with each connection.
 pub trait Handler: Send + Sync + 'static {
-    /// The handshake finished; `closer` ends this connection.
-    fn opened(&self, accepted: &Accepted, peer: SocketAddr, closer: Closer) {
+    /// The handshake finished; `closer` ends this connection. `peer`
+    /// describes where it came from (see [`ServerPolicy::admit`]).
+    fn opened(&self, accepted: &Accepted, peer: &str, closer: Closer) {
         let _ = (accepted, peer, closer);
     }
     /// One request. Runs in its own task.
@@ -866,30 +867,62 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
         };
         let (me, policy, handler) = (me.clone(), policy.clone(), handler.clone());
         tokio::spawn(async move {
-            let opened = async {
-                let (stream, accepted) = server_handshake(tcp, peer, &me, &*policy, deadlines).await?;
-                let conn = tokio::time::timeout(limits.handshake, h2_server_builder().handshake::<_, Bytes>(stream))
-                    .await
-                    .map_err(|_| LinkError::new(ErrorKind::Timeout, "h2 preface"))??;
-                Ok::<_, LinkError>((conn, accepted))
-            }
-            .await;
+            let peer = peer.to_string();
+            let opened = open(tcp, &peer, &me, &*policy, limits).await;
             drop(hs_permit);
             if let Ok((conn, accepted)) = opened {
-                run_connection(conn, Arc::new(accepted), peer, limits, handler).await;
+                run_connection(conn, Arc::new(accepted), &peer, limits, handler).await;
             }
             drop(conn_permit);
         });
     }
 }
 
-async fn run_connection<S, H>(mut conn: h2::server::Connection<S, Bytes>, who: Arc<Accepted>, peer: SocketAddr, limits: ServeLimits, handler: Arc<H>)
+/// The handshake and the h2 preface on one stream.
+async fn open<S>(
+    io: S,
+    peer: &str,
+    me: &Identity,
+    policy: &dyn ServerPolicy,
+    limits: ServeLimits,
+) -> Result<(h2::server::Connection<SecureStream<S>, Bytes>, Accepted), LinkError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let deadlines = HandshakeDeadlines { frame: limits.handshake_frame, total: limits.handshake };
+    let (stream, accepted) = server_handshake(io, peer, me, policy, deadlines).await?;
+    let conn = tokio::time::timeout(limits.handshake, h2_server_builder().handshake::<_, Bytes>(stream))
+        .await
+        .map_err(|_| LinkError::new(ErrorKind::Timeout, "h2 preface"))??;
+    Ok((conn, accepted))
+}
+
+/// Serve one worker on a stream that is already open: a worker this side
+/// started itself, whose standard input and output are `io`. The handshake,
+/// the h2 limits, the pings and the handler are those of [`serve`]; there
+/// is no accept loop, no busy answer and no redial. Returns when the
+/// connection ends, with the handshake's error when it never opened.
+/// `peer` describes the stream for the policy and the handler.
+pub async fn serve_one<S, H>(io: S, peer: &str, me: &Identity, policy: &dyn ServerPolicy, limits: ServeLimits, handler: Arc<H>) -> Result<(), LinkError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    H: Handler,
+{
+    let (conn, accepted) = open(io, peer, me, policy, limits).await?;
+    run_connection(conn, Arc::new(accepted), peer, limits, handler).await;
+    Ok(())
+}
+
+async fn run_connection<S, H>(mut conn: h2::server::Connection<S, Bytes>, who: Arc<Accepted>, peer: &str, limits: ServeLimits, handler: Arc<H>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     H: Handler,
 {
     let closer = Closer::default();
     handler.opened(&who, peer, closer.clone());
+    // `closed` runs however this ends, a dropped future included: a caller
+    // that serves one stream may stop by dropping it.
+    let _closed = ClosedOnDrop { handler: handler.as_ref(), who: &who };
     let mut pings = conn.ping_pong();
     let mut outstanding = false;
     let mut next_ping = tokio::time::Instant::now() + limits.ping_every;
@@ -930,7 +963,18 @@ where
     }
     conn.abrupt_shutdown(h2::Reason::NO_ERROR);
     let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
-    handler.closed(&who);
+}
+
+/// Tells the handler that a connection ended when it is dropped.
+struct ClosedOnDrop<'a, H: Handler> {
+    handler: &'a H,
+    who: &'a Accepted,
+}
+
+impl<H: Handler> Drop for ClosedOnDrop<'_, H> {
+    fn drop(&mut self) {
+        self.handler.closed(self.who);
+    }
 }
 
 #[cfg(test)]

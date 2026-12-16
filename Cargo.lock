@@ -792,6 +792,7 @@ dependencies = [
  "scryer-transcode-command",
  "scryer-transcode-link",
  "scryer-transcode-run",
+ "scryer-transcode-testcore",
  "serde",
  "serde_json",
  "tokio",

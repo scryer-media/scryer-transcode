@@ -3,6 +3,12 @@
 //! The enrolment string carries a one-time secret, so it is never taken as
 //! an argument (arguments are visible in the process list): it is read from
 //! a file (`--enrol-file`) or from standard input (`--enrol-file -`).
+//!
+//! `--link-stdio` is the worker Scryer starts itself over SSH: the link runs
+//! on standard input and output, the log goes to standard error, and the
+//! worker ends when the stream does. It takes the core's fingerprint
+//! (`--core-fingerprint`, public) instead of an enrolment string, and its
+//! state folder defaults to [`STDIO_STATE_DIR`] inside the scratch folder.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,7 +23,15 @@ use tokio_util::sync::CancellationToken;
 const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--image]
+  scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
   scryer-transcode-worker --version";
+
+/// The state folder of a `--link-stdio` worker given no `--state`, inside
+/// its scratch folder.
+const STDIO_STATE_DIR: &str = "scryer-transcode-state";
+/// How long the runtime waits for its blocking threads at exit: a read of
+/// standard input that never returns does not hold the process.
+const RUNTIME_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Largest RAM cap one job's cache may be given: 64 GiB.
 const MAX_CACHE_MIB: u64 = 64 << 10;
@@ -26,11 +40,22 @@ const LOCAL_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 /// Largest enrolment file read.
 const MAX_ENROL_FILE: u64 = 4096;
 
-/// The configuration, and whether ffmpeg is still to be found (no
-/// `--ffmpeg`).
-fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool)>, String> {
+/// How the worker reaches the core.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// It dials the core's address.
+    Dial,
+    /// The link is on standard input and output; the core has this
+    /// fingerprint.
+    Stdio { core: String },
+}
+
+/// The configuration, whether ffmpeg is still to be found (no `--ffmpeg`),
+/// and how the core is reached.
+fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
     let mut it = args.into_iter();
     let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
+    let (mut stdio, mut core_fingerprint) = (false, None);
     let mut rest: Vec<(String, Option<String>)> = Vec::new();
     while let Some(a) = it.next() {
         let value = |it: &mut std::vec::IntoIter<String>| it.next().ok_or_else(|| format!("{a} needs a value"));
@@ -39,6 +64,8 @@ fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool)>, String> {
             "--state" => state = Some(PathBuf::from(value(&mut it)?)),
             "--scratch" => scratch = Some(PathBuf::from(value(&mut it)?)),
             "--ffmpeg" => ffmpeg = Some(PathBuf::from(value(&mut it)?)),
+            "--link-stdio" => stdio = true,
+            "--core-fingerprint" => core_fingerprint = Some(value(&mut it)?),
             "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
             "--enrol-file" | "--core" | "--name" | "--scratch-label" | "--scratch-floor-gib" | "--cache-mib" | "--log-level" => {
                 let v = value(&mut it)?;
@@ -47,6 +74,22 @@ fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool)>, String> {
             _ => return Err(format!("unknown argument {a:?}")),
         }
     }
+    let mode = match (stdio, core_fingerprint) {
+        (true, Some(core)) if !core.trim().is_empty() => {
+            if rest.iter().any(|(k, _)| k == "--enrol-file" || k == "--core") {
+                return Err("--link-stdio takes no --enrol-file or --core".into());
+            }
+            Mode::Stdio { core: core.trim().to_string() }
+        }
+        (true, _) => return Err("--link-stdio needs --core-fingerprint".into()),
+        (false, Some(_)) => return Err("--core-fingerprint is for --link-stdio".into()),
+        (false, None) => Mode::Dial,
+    };
+    let state = match (state, &scratch, &mode) {
+        (Some(state), _, _) => Some(state),
+        (None, Some(scratch), Mode::Stdio { .. }) => Some(scratch.join(STDIO_STATE_DIR)),
+        (None, _, _) => None,
+    };
     let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
     let search = ffmpeg.is_none();
     let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_else(discover::path_name));
@@ -82,7 +125,7 @@ fn parse(args: Vec<String>) -> Result<Option<(WorkerConfig, bool)>, String> {
             _ => unreachable!("listed above"),
         }
     }
-    Ok(Some((cfg, search)))
+    Ok(Some((cfg, search, mode)))
 }
 
 fn short_name(v: &str, what: &str) -> Result<String, String> {
@@ -103,7 +146,7 @@ fn read_enrolment(path: &str) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
-    let (mut cfg, search) = match parse(std::env::args().skip(1).collect()) {
+    let (mut cfg, search, mode) = match parse(std::env::args().skip(1).collect()) {
         Ok(Some(c)) => c,
         Ok(None) => {
             println!("scryer-transcode-worker {} (link protocol {})", env!("CARGO_PKG_VERSION"), scryer_transcode_link::version::PROTOCOL_VERSION);
@@ -121,7 +164,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let log = Logger::stderr(cfg.local_log_level);
         let shutdown = CancellationToken::new();
         cancel_on_signal(shutdown.clone());
@@ -136,7 +179,11 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let code = match worker.run().await {
+        let ran = match &mode {
+            Mode::Dial => worker.run().await,
+            Mode::Stdio { core } => worker.run_on(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), core).await,
+        };
+        let code = match ran {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 log.error("worker", format!("{e:#}"));
@@ -147,7 +194,9 @@ fn main() -> ExitCode {
         let l = log.clone();
         let _ = tokio::task::spawn_blocking(move || l.flush_local(LOCAL_FLUSH)).await;
         code
-    })
+    });
+    rt.shutdown_timeout(RUNTIME_EXIT);
+    code
 }
 
 #[cfg(test)]
@@ -160,12 +209,13 @@ mod tests {
 
     #[test]
     fn the_command_line_is_bounded() {
-        let (c, search) = parse(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
+        let (c, search, mode) = parse(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
+        assert_eq!(mode, Mode::Dial);
         assert!(search, "no --ffmpeg: the worker looks for one");
         assert_eq!(c.cache_units, 1024);
         assert!(c.hardware_only && c.launcher_image);
         assert_eq!(c.name.as_deref(), Some("box-1"));
-        let (c, search) = parse(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
+        let (c, search, _) = parse(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
         assert!(!search, "an operator's path wins");
         assert_eq!((c.ffmpeg, c.ffmpeg_source), (PathBuf::from("/opt/ff/ffmpeg"), scryer_transcode_link::checkin::FfmpegSource::Operator));
         assert!(parse(args("--state s")).is_err());
@@ -173,5 +223,17 @@ mod tests {
         assert!(parse(args("--state s --scratch t --name has/slash")).is_err());
         assert!(parse(args("--state s --scratch t --enrol scryer-tx1")).is_err(), "the enrolment string is never an argument");
         assert!(parse(args("--version")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stdio_worker_takes_the_core_fingerprint_and_keeps_its_state_in_the_scratch() {
+        let (c, _, mode) = parse(args("--link-stdio --core-fingerprint abc --scratch /srv/scratch")).unwrap().unwrap();
+        assert_eq!(mode, Mode::Stdio { core: "abc".into() });
+        assert_eq!(c.state, PathBuf::from("/srv/scratch").join(STDIO_STATE_DIR));
+        let (c, _, _) = parse(args("--link-stdio --core-fingerprint abc --scratch t --state s")).unwrap().unwrap();
+        assert_eq!(c.state, PathBuf::from("s"));
+        assert!(parse(args("--link-stdio --scratch t")).is_err(), "no core fingerprint");
+        assert!(parse(args("--link-stdio --core-fingerprint abc --scratch t --core h:1")).is_err());
+        assert!(parse(args("--core-fingerprint abc --state s --scratch t")).is_err());
     }
 }
