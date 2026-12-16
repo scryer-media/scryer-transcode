@@ -77,6 +77,13 @@ pub fn decoders(ffmpeg: &Path) -> Vec<String> {
     listing(ffmpeg, "-decoders")
 }
 
+/// The filters an ffmpeg lists, read as the worker reads them.
+pub fn filters(ffmpeg: &Path) -> Vec<String> {
+    use scryer_transcode_link::listings::{Output, read_filters};
+    let out = Command::new(ffmpeg).args(["-hide_banner", "-filters"]).output().unwrap_or_else(|e| panic!("ffmpeg -filters: {e}"));
+    read_filters(Some(Output { success: out.status.success(), stdout: &out.stdout })).expect("the filter listing")
+}
+
 /// `-encoders` and `-decoders` print the same table.
 fn listing(ffmpeg: &Path, which: &str) -> Vec<String> {
     let out = Command::new(ffmpeg).args(["-hide_banner", which]).output().unwrap_or_else(|e| panic!("ffmpeg {which}: {e}"));
@@ -175,17 +182,18 @@ pub fn translated(spec: &PassSpec) -> PassCommand {
     translated_with(spec, Codecs::Unknown, Codecs::Unknown).unwrap_or_else(|e| panic!("the translator refuses a composed pass: {e:?}\n{spec:?}"))
 }
 
-/// A pass as the worker's translator writes it, given what the ffmpeg's
-/// decoder and encoder listings hold.
+/// A pass as the worker's translator writes it for the filters the ffmpeg
+/// under test lists, given what its decoder and encoder listings hold.
 pub fn translated_with(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> Result<PassCommand, Refusal> {
     let devices = std::collections::HashMap::new();
+    let filters = filters(&ffmpeg_under_test().expect("no ffmpeg under test"));
     scryer_transcode_command::translate(
         spec,
         &local_dialect(),
         &PassContext {
             input: scryer_transcode_command::Input::Link(LOCAL_URL),
             devices: &devices,
-            filters: scryer_transcode_command::Filters::Unknown,
+            filters: scryer_transcode_command::Filters::Listed(&filters),
             decoders,
             encoders,
             fork: None,
