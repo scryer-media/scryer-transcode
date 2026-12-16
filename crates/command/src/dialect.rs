@@ -65,6 +65,10 @@ pub struct Shims {
     /// the run. ffmpeg then ends the input as if it were whole and still
     /// exits 0, so this line is the only sign the output is cut short.
     pub read_failed: fn(LogLevel, &str) -> bool,
+    /// The [`crate::faults`] code a raw line of standard error names, if
+    /// any. An encoder's own lines (x265's) carry no ffmpeg level tag, so
+    /// this reads the line as it arrives.
+    pub fault: fn(&str) -> Option<&'static str>,
 }
 
 /// The ffmpeg encoder names (`libavcodec/allcodecs.c`). ffmpeg has no AV1
@@ -200,6 +204,18 @@ fn base_read_failed(level: LogLevel, text: &str) -> bool {
     level == LogLevel::Error && text.contains(DEMUX_READ_ERROR)
 }
 
+/// x265's own log line (`x265 [error]: ` then the message, x265 4.x) when
+/// it opens a Dolby Vision 8.1 encode with no mastering display. ffmpeg's libx265 hands x265 the first
+/// frame's mastering display, so a source without one ends here, at open,
+/// however often the pass runs.
+const X265_DOLBY_VISION_NO_MASTERING: (&str, &str) = ("x265 [error]: Dolby Vision profile - ", " requires Mastering display color volume information");
+
+fn base_fault(line: &str) -> Option<&'static str> {
+    let line = line.trim_end();
+    let (start, end) = X265_DOLBY_VISION_NO_MASTERING;
+    (line.starts_with(start) && line.ends_with(end)).then_some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY)
+}
+
 /// ffmpeg 8.1, the floor; 9.1 spells everything the same.
 pub const BASE: Shims = Shims {
     since: FFMPEG_FLOOR,
@@ -211,6 +227,7 @@ pub const BASE: Shims = Shims {
     log_level: BASE_LOG_LEVEL,
     classify_log: base_classify_log,
     read_failed: base_read_failed,
+    fault: base_fault,
 };
 
 /// Every release line, oldest first.
@@ -287,6 +304,12 @@ impl Dialect {
     /// input failed during the run.
     pub fn read_failed(&self, level: LogLevel, text: &str) -> bool {
         (self.shims.read_failed)(level, text)
+    }
+
+    /// The [`crate::faults`] code a raw line of ffmpeg's standard error
+    /// names, if any.
+    pub fn fault(&self, line: &str) -> Option<&'static str> {
+        (self.shims.fault)(line)
     }
 }
 
@@ -424,6 +447,25 @@ mod tests {
             assert!(!read("[in#0/matroska @ 0x6000] [verbose] EOF while reading input"));
             assert!(!read("[fatal] Error opening input files: Invalid data"));
             assert!(!read("Error during demuxing: Input/output error"), "an untagged line is debug");
+        }
+    }
+
+    /// x265's own refusal of Dolby Vision 8.1 without a mastering display,
+    /// as it arrives on ffmpeg's standard error; not other x265 errors and
+    /// not ffmpeg's own line that follows it.
+    #[test]
+    fn x265_refusing_dolby_vision_without_a_mastering_display_is_a_fault() {
+        for v in [V81, V91] {
+            let d = Dialect::for_build(Some(v), Os::Linux).unwrap();
+            assert_eq!(
+                d.fault("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information"),
+                Some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY)
+            );
+            assert_eq!(d.fault("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information\r"), Some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY));
+            assert_eq!(d.fault("x265 [error]: Dolby Vision requires VBV settings to enable HRD"), None);
+            assert_eq!(d.fault("x265 [warning]: Turning on repeat-headers for HDR compatibility"), None);
+            assert_eq!(d.fault("[libx265 @ 0x7c4ac58000] [error] Cannot open libx265 encoder."), None);
+            assert_eq!(d.fault("[in#0/matroska @ 0x1] [error] Dolby Vision profile - 8.1 requires Mastering display color volume information"), None, "only x265's own line");
         }
     }
 }

@@ -857,6 +857,7 @@ impl Worker {
             source: None,
             attachments: None,
             ran: None,
+            fault: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1209,6 +1210,7 @@ impl Worker {
                 source: None,
                 attachments: None,
                 ran: None,
+                fault: None,
             };
             #[cfg(feature = "fault-injection")]
             me.injected_fault(&hh.job);
@@ -1239,6 +1241,7 @@ impl Worker {
                 source: None,
                 attachments: None,
                 ran: None,
+                fault: None,
             },
         };
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1352,6 +1355,7 @@ impl Worker {
             source: None,
             attachments: None,
             ran: None,
+            fault: None,
         }
     }
 
@@ -1676,6 +1680,9 @@ impl Worker {
         let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed };
         let (end, note) = end_of(end, around, stall);
         report.end = end;
+        if report.end == PassEnd::PassFfmpegFailed {
+            report.fault = watch.fault.get().map(|code| code.to_string());
+        }
         report.detail = format!("{}{note}", self.log.clean(&tail));
         if !matches!(report.end, PassEnd::PassDone | PassEnd::PassWorkerError | PassEnd::PassCancelled) {
             // The kept tail goes up as ffmpeg records even when the core
@@ -1782,6 +1789,9 @@ impl<'a> StderrForward<'a> {
     }
 
     fn line(&mut self, l: &str) {
+        if let Some(code) = self.dialect.fault(l) {
+            let _ = self.watch.fault.set(code);
+        }
         let (level, text) = self.dialect.classify_log(l);
         // Whatever level the core asked for: ffmpeg says a read of its
         // input failed, which it otherwise only shows as a short output.
@@ -2168,5 +2178,21 @@ mod tests {
         f.flush();
         assert_eq!(sent(&log).len(), 2);
         assert_eq!(w.stderr_unsent.load(Ordering::Relaxed), 10 + 10 * 2 + 1);
+    }
+
+    /// x265's refusal of Dolby Vision 8.1 without a mastering display is
+    /// kept as the pass's fault whatever level the core asked for; the
+    /// first fault named stays.
+    #[test]
+    fn an_encoder_fault_in_the_log_is_kept_at_any_level() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Error);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("x265 [info]: HEVC encoder version 4.2");
+        assert_eq!(w.fault.get(), None);
+        f.line("x265 [error]: Dolby Vision profile - 8.1 requires Mastering display color volume information");
+        f.line("[libx265 @ 0x7c4ac58000] [error] Cannot open libx265 encoder.");
+        f.flush();
+        assert_eq!(w.fault.get().copied(), Some(scryer_transcode_command::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY));
     }
 }

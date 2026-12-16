@@ -20,6 +20,7 @@
 
 pub mod codes;
 pub mod dialect;
+pub mod faults;
 pub mod fields;
 pub mod progress;
 pub mod release;
