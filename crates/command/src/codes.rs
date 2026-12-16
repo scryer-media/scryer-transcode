@@ -76,14 +76,42 @@ pub const AUDIO_CODEC: &str = "GUARD_AUDIO_CODEC";
 /// and the worker's ffmpeg must list the encoder's `dolbyvision` option.
 pub const DOLBY_VISION: &str = "GUARD_DOLBY_VISION";
 
-/// An Expert profile's ffmpeg arguments that cannot be read as written
-/// (an unclosed quote, an option with no value) or that reach past the
-/// side's encode: an input, an output, a container format, a stream map, a
-/// filter graph, a cut of the timeline, an option the pass sets itself, an
-/// option read from a file, video arguments that name no encoder or copy
-/// the video, or video arguments whose encoder is not the pass's
-/// ([`Refusal::argument`] names the argument at fault, when one is).
+/// An Expert profile's ffmpeg arguments that do not fit the pass they are
+/// given to: video arguments whose encoder is not the pass's, arguments
+/// beside the typed settings or a hardware decode, or audio arguments with
+/// no audio track to encode (or an audio track with none). The arguments'
+/// own faults have the `GUARD_EXPERT_*` codes below; [`Refusal::argument`]
+/// names the argument at fault, when one is.
 pub const EXPERT_ARGUMENTS: &str = "GUARD_EXPERT_ARGUMENTS";
+/// Expert text that cannot be read: an unclosed quote, a trailing
+/// backslash, a NUL character.
+pub const EXPERT_TEXT: &str = "GUARD_EXPERT_TEXT";
+/// Expert arguments past the bounds of [`crate::expert`]: text longer than
+/// `MAX_TEXT_BYTES`, more than `MAX_ARGUMENTS` arguments, or one longer
+/// than `MAX_ARGUMENT_BYTES`.
+pub const EXPERT_TOO_LONG: &str = "GUARD_EXPERT_TOO_LONG";
+/// A word where an option belongs, which ffmpeg would take as one more
+/// output file.
+pub const EXPERT_WORD: &str = "GUARD_EXPERT_WORD";
+/// An option Expert arguments may not set: one of ffmpeg's own that the
+/// pass sets or that reaches past the encode, `--` or another name that
+/// starts with `-`, an option read from a file (`-/name`), or an option of
+/// the segment muxer.
+pub const EXPERT_OPTION: &str = "GUARD_EXPERT_OPTION";
+/// An option with no value after it.
+pub const EXPERT_NO_VALUE: &str = "GUARD_EXPERT_NO_VALUE";
+/// The encoder or the filter chain set in a spelling other than the one
+/// accepted: `-c:v` and `-vf` in video arguments, `-c:a` and `-af` in audio
+/// arguments. [`Refusal::accepted`] gives the accepted spelling.
+pub const EXPERT_SPELLING: &str = "GUARD_EXPERT_SPELLING";
+/// More than one filter chain.
+pub const EXPERT_FILTERS: &str = "GUARD_EXPERT_FILTERS";
+/// An option of the audio arguments that must name audio streams
+/// (`-metadata:s:a`, `-keep_metadata:a`) and does not.
+pub const EXPERT_STREAMS: &str = "GUARD_EXPERT_STREAMS";
+/// Video arguments that name no encoder, or arguments that copy the
+/// stream instead of encoding it.
+pub const EXPERT_ENCODER: &str = "GUARD_EXPERT_ENCODER";
 
 pub const ALL: &[&str] = &[
     FORMAT,
@@ -106,6 +134,15 @@ pub const ALL: &[&str] = &[
     AUDIO_CODEC,
     DOLBY_VISION,
     EXPERT_ARGUMENTS,
+    EXPERT_TEXT,
+    EXPERT_TOO_LONG,
+    EXPERT_WORD,
+    EXPERT_OPTION,
+    EXPERT_NO_VALUE,
+    EXPERT_SPELLING,
+    EXPERT_FILTERS,
+    EXPERT_STREAMS,
+    EXPERT_ENCODER,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.
@@ -118,17 +155,25 @@ pub struct Refusal {
     /// With [`STREAM_ID`], [`SUBTITLE`], [`TITLE`], [`REMUX`] and
     /// [`AUDIO_CODEC`]: the source stream as the pass names it (its id when the pass gives one, else its index).
     pub stream: Option<u32>,
-    /// With [`EXPERT_ARGUMENTS`]: the argument at fault, as written.
+    /// With [`EXPERT_ARGUMENTS`] and the `EXPERT_*` codes: the argument at
+    /// fault, as written.
     pub argument: Option<String>,
+    /// With [`EXPERT_SPELLING`]: the spelling the arguments must use.
+    pub accepted: Option<&'static str>,
 }
 
 impl Refusal {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        Refusal { code, detail: detail.into(), filter: None, stream: None, argument: None }
+        Refusal { code, detail: detail.into(), filter: None, stream: None, argument: None, accepted: None }
     }
 
     pub fn with_argument(mut self, argument: &str) -> Self {
         self.argument = Some(argument.to_string());
+        self
+    }
+
+    pub fn with_accepted(mut self, spelling: &'static str) -> Self {
+        self.accepted = Some(spelling);
         self
     }
 

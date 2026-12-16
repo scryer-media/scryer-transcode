@@ -3355,7 +3355,17 @@ fn expert_video_arguments_must_name_the_pass_encoder_and_leave_the_typed_setting
         refused(VideoEncode { expert: Some(words(&["-c:v", "hevc_nvenc"])), decode: hw(None), ..video(VideoEncoder::HevcNvenc) }),
         codes::EXPERT_ARGUMENTS
     );
-    assert_eq!(refused(VideoEncode { expert: Some(words(&["-c:v", "libx265", "-i", "x"])), ..video(VideoEncoder::X265) }), codes::EXPERT_ARGUMENTS);
+    assert_eq!(refused(VideoEncode { expert: Some(words(&["-c:v", "libx265", "-i", "x"])), ..video(VideoEncoder::X265) }), codes::EXPERT_OPTION);
+    // ffmpeg would read the word after `--` as one more output.
+    assert_eq!(
+        refused(VideoEncode { expert: Some(words(&["-c:v", "libx265", "--", "/any/writable/dir/x.mkv"])), ..video(VideoEncoder::X265) }),
+        codes::EXPERT_OPTION
+    );
+    assert_eq!(refused(VideoEncode { expert: Some(words(&["-c:v", "libx265", "-c", "libx264"])), ..video(VideoEncoder::X265) }), codes::EXPERT_SPELLING);
+    assert_eq!(
+        refused(VideoEncode { expert: Some(words(&["-c:v", "libx265", "-segment_list_entry_prefix", "../../"])), ..video(VideoEncoder::X265) }),
+        codes::EXPERT_OPTION
+    );
 }
 
 #[test]
@@ -3384,6 +3394,9 @@ fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     assert_eq!(refused(&seek), codes::BOUNDS);
     let mut output = spec.clone();
     output.audio_arguments.push("side.mka".into());
-    assert_eq!(refused(&output), codes::EXPERT_ARGUMENTS);
+    assert_eq!(refused(&output), codes::EXPERT_WORD);
+    let mut subtitles = spec.clone();
+    subtitles.audio_arguments.push("-sn".into());
+    assert_eq!(refused(&subtitles), codes::EXPERT_OPTION);
     assert_eq!(spec.fields_used(), vec![fields::EXPERT_AUDIO]);
 }
