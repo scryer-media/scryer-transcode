@@ -38,6 +38,8 @@ pub const RATE_CAP: &str = "rate_cap";
 pub const RATE_QUALITY: &str = "rate_quality";
 /// `VideoEncode.crop_even`.
 pub const CROP_EVEN: &str = "crop_even";
+/// `VideoEncode.scale`.
+pub const SCALE: &str = "scale";
 /// `PassSpec.covers`.
 pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
@@ -142,6 +144,7 @@ pub const ALL: &[&str] = &[
     RATE_CAP,
     RATE_QUALITY,
     CROP_EVEN,
+    SCALE,
     COVERS,
     VIDEOTOOLBOX_HDR,
     DOLBY_VISION,
@@ -227,6 +230,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.crop_even) {
             add(CROP_EVEN);
+        }
+        if self.video.as_ref().is_some_and(|v| v.scale.is_some()) {
+            add(SCALE);
         }
         if self.covers {
             add(COVERS);
@@ -402,6 +408,7 @@ mod tests {
             first_segment: 0,
             cut_every_us: None,
             crop_even: false,
+            scale: None,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
             expert: None,
@@ -461,6 +468,7 @@ mod tests {
                 first_segment: 0,
                 cut_every_us: None,
                 crop_even: false,
+                scale: None,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
                 expert: None,

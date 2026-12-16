@@ -64,6 +64,7 @@ mod tests {
                 first_segment: 0,
                 cut_every_us: None,
                 crop_even: false,
+                scale: None,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
                 expert: None,

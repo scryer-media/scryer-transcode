@@ -16,8 +16,22 @@ fn devices() -> HashMap<String, String> {
 }
 
 /// Every filter the translator writes: a build that lists them all.
-const EVERY_FILTER: &[&str] =
-    &["trim", "crop", "format", "hwupload", "scale_vaapi", "vpp_qsv", "scale_cuda", "scale_d3d11", "setparams", "asetpts", "atrim", "aresample", "aformat"];
+const EVERY_FILTER: &[&str] = &[
+    "trim",
+    "crop",
+    "scale",
+    "format",
+    "hwupload",
+    "scale_vaapi",
+    "vpp_qsv",
+    "scale_cuda",
+    "scale_d3d11",
+    "setparams",
+    "asetpts",
+    "atrim",
+    "aresample",
+    "aformat",
+];
 
 fn listing(without: &[&str]) -> Vec<String> {
     EVERY_FILTER.iter().filter(|f| !without.contains(f)).map(|f| f.to_string()).collect()
@@ -63,6 +77,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         first_segment: 0,
         cut_every_us: None,
         crop_even: false,
+        scale: None,
         dolby_vision_dual_layer: false,
         dolby_vision: false,
         expert: None,
@@ -1672,6 +1687,56 @@ fn an_odd_picture_is_cropped_to_an_even_size_before_x265() {
     // Frames on a device cannot be cropped in memory.
     let hw = pass(SourceFormat::Matroska, 0, Some(VideoEncode { crop_even: true, ..video(VideoEncoder::HevcVaapi) }), vec![]);
     assert_eq!(linux(&hw).map_err(|e| e.code), Err(codes::ENCODER_PARAMS));
+}
+
+#[test]
+fn a_scaled_picture_is_resized_after_the_trim_and_before_the_format_conversion() {
+    let v = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        bit_depth: BitDepth::Ten,
+        trim_us: Some(4_000_003),
+        scale: Some(Scale { width: 1920, height: 1080 }),
+        ..video(VideoEncoder::X265)
+    };
+    let spec = pass(SourceFormat::Matroska, 0, Some(v.clone()), vec![]);
+    let c = linux(&spec).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
+    assert_eq!(c.argv[vf..vf + 4], ["-vf", "trim=start=4.000003,scale=w=1920:h=1080:flags=lanczos,format=pix_fmts=yuv420p10le", "-c:v", "libx265"]);
+    assert!(spec.fields_used().contains(&fields::SCALE));
+    // Without it, no scale and no field.
+    let plain = pass(SourceFormat::Matroska, 0, Some(VideoEncode { scale: None, ..v.clone() }), vec![]);
+    assert!(!linux(&plain).unwrap().argv.iter().any(|a| a.contains("scale=")));
+    assert!(!plain.fields_used().contains(&fields::SCALE));
+    // A first pass, with no trim: the scale leads the chain.
+    let first = pass(SourceFormat::Matroska, 0, Some(VideoEncode { trim_us: None, scale: Some(Scale { width: 1280, height: 534 }), ..v.clone() }), vec![]);
+    let c = linux(&first).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
+    assert_eq!(c.argv[vf + 1], "scale=w=1280:h=534:flags=lanczos,format=pix_fmts=yuv420p10le");
+    // A build whose listing lacks the filter refuses the pass with a code.
+    let fewer = listing(&["scale"]);
+    let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&fewer)).unwrap_err();
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("scale")));
+}
+
+#[test]
+fn a_hardware_encoder_is_given_the_picture_scaled_in_memory_before_its_upload() {
+    let v = VideoEncode { scale: Some(Scale { width: 1280, height: 720 }), ..video(VideoEncoder::HevcVaapi) };
+    let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").unwrap();
+    assert_eq!(c.argv[vf + 1], "scale=w=1280:h=720:flags=lanczos,format=pix_fmts=nv12|p010le,hwupload");
+    // Frames left on the decoder's device are not scaled in memory.
+    let on_device = VideoEncode { scale: Some(Scale { width: 1280, height: 720 }), decode: hw(None), ..video(VideoEncoder::HevcVaapi) };
+    assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(on_device), vec![])).map_err(|e| e.code), Err(codes::ENCODER_PARAMS));
+}
+
+#[test]
+fn a_scale_to_an_odd_empty_or_oversized_picture_is_refused() {
+    for (width, height) in [(1279, 720), (1280, 721), (0, 720), (1280, 0), (MAX_SCALE_SIDE + 2, 720), (1280, MAX_SCALE_SIDE + 2)] {
+        let v = VideoEncode { scale: Some(Scale { width, height }), ..video(VideoEncoder::X265) };
+        assert_eq!(linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).map_err(|e| e.code), Err(codes::BOUNDS), "{width}x{height}");
+    }
+    let largest = VideoEncode { scale: Some(Scale { width: MAX_SCALE_SIDE, height: MAX_SCALE_SIDE }), ..video(VideoEncoder::X265) };
+    assert!(linux(&pass(SourceFormat::Matroska, 0, Some(largest), vec![])).is_ok());
 }
 
 #[test]
