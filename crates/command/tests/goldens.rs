@@ -447,6 +447,10 @@ const OLD_D: &[&str] = &[
     "p4",
     "-cq",
     "30",
+    "-rc-lookahead",
+    "32",
+    "-spatial-aq",
+    "1",
     "-force_key_frames",
     "2.000003",
     "-forced-idr",
@@ -1004,7 +1008,7 @@ fn encoder_settings_are_written_in_each_encoders_spelling() {
 /// A pass that carries Dolby Vision turns it on explicitly, after the
 /// encoder's own parameters; a pass without it writes no option at all.
 #[test]
-fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
+fn dolby_vision_is_turned_on_explicitly_on_svt_aom_and_x265_and_refused_elsewhere() {
     let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
     let hdr = Hdr { mastering: None, content_light: Some(ContentLight { max_cll: 1000, max_fall: 400 }) };
     let settings = |v: VideoEncode| {
@@ -1030,7 +1034,21 @@ fn dolby_vision_is_turned_on_explicitly_on_svt_and_aom_and_refused_elsewhere() {
     assert!(!without.iter().any(|a| a == "-dolbyvision"));
     let aom = VideoEncode { rate: Some(RateControl::Crf { value: 32 }), dolby_vision: true, ..video(VideoEncoder::Aom) };
     assert_eq!(settings(aom), ["-c:v", "libaom-av1", "-crf", "32", "-dolbyvision", "1"]);
-    for encoder in [VideoEncoder::X265, VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox] {
+    // x265 over the VBV its Dolby Vision profiles need.
+    let x265 = VideoEncode {
+        rate: Some(RateControl::Crf { value: 20 }),
+        cap: Some(RateCap { max_kbps: 130_000, buffer_kbits: Some(160_000) }),
+        hdr: Some(hdr),
+        dolby_vision: true,
+        ..video(VideoEncoder::X265)
+    };
+    assert_eq!(
+        settings(x265.clone()),
+        ["-c:v", "libx265", "-crf", "20", "-maxrate", "130000k", "-bufsize", "160000k", "-x265-params", "max-cll=1000,400", "-dolbyvision", "1"]
+    );
+    let uncapped = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { cap: None, ..x265.clone() }), vec![])).unwrap_err();
+    assert_eq!(uncapped.code, codes::DOLBY_VISION);
+    for encoder in [VideoEncoder::HevcNvenc, VideoEncoder::Av1Vaapi, VideoEncoder::HevcVideotoolbox, VideoEncoder::HevcQsv] {
         let refused = linux(&pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: true, ..video(encoder) }), vec![])).unwrap_err();
         assert_eq!(refused.code, codes::DOLBY_VISION, "{encoder:?}");
     }
@@ -1239,6 +1257,8 @@ fn x265_tuning_is_written_as_its_parameters() {
         (X265Tuning { deblock: Some(Deblock { tc: 1, beta: -1 }), ..Default::default() }, "deblock=1,-1"),
         (X265Tuning { bframes: Some(0), ..Default::default() }, "bframes=0"),
         (X265Tuning { bframes: Some(16), ..Default::default() }, "bframes=16"),
+        (X265Tuning { sao: Some(false), ..Default::default() }, "no-sao=1"),
+        (X265Tuning { sao: Some(true), ..Default::default() }, "sao=1"),
         (
             X265Tuning {
                 psy_rd_hundredths: Some(200),
@@ -1247,8 +1267,9 @@ fn x265_tuning_is_written_as_its_parameters() {
                 aq_strength_hundredths: Some(80),
                 deblock: Some(Deblock { tc: -1, beta: -1 }),
                 bframes: Some(8),
+                sao: Some(false),
             },
-            "psy-rd=2.00:psy-rdoq=1.00:aq-mode=3:aq-strength=0.80:deblock=-1,-1:bframes=8",
+            "psy-rd=2.00:psy-rdoq=1.00:aq-mode=3:aq-strength=0.80:deblock=-1,-1:bframes=8:no-sao=1",
         ),
     ];
     for (t, want) in cases {
@@ -1396,6 +1417,7 @@ fn tuning_out_of_range_or_on_the_wrong_encoder_is_refused() {
         (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { psy_rd_hundredths: Some(100), ..Default::default() }))), p),
         (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_mode: Some(X265AqMode::Variance), ..Default::default() }))), p),
         (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { aq_strength_hundredths: Some(50), ..Default::default() }))), p),
+        (tuned(X265, both(Box::new(tune(X265Tune::Grain)), x_t(X265Tuning { sao: Some(false), ..Default::default() }))), p),
     ];
     for (i, (spec, code)) in cases.iter().enumerate() {
         assert_eq!(linux(spec).map_err(|e| e.code), Err(*code), "case {i}: {spec:?}");
@@ -1549,13 +1571,17 @@ fn tuning_names_its_fields_and_round_trips_through_json() {
         aq_strength_hundredths: Some(100),
         deblock: Some(Deblock { tc: 0, beta: 0 }),
         bframes: Some(4),
+        sao: Some(false),
     };
     let spec = tuned(VideoEncoder::X265, |v| {
         v.preset = Some(Preset::X265 { speed: X265Speed::Slower });
         x265(x)(v);
     });
-    assert_eq!(spec.fields_used(), vec![fields::PSY_RD, fields::PSY_RDOQ, fields::AQ_MODE, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
-    assert_eq!(spec.fields_unread(&[fields::PSY_RD, fields::AQ_MODE]), vec![fields::PSY_RDOQ, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES]);
+    assert_eq!(spec.fields_used(), vec![fields::PSY_RD, fields::PSY_RDOQ, fields::AQ_MODE, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES, fields::SAO]);
+    assert_eq!(
+        spec.fields_unread(&[fields::PSY_RD, fields::AQ_MODE]),
+        vec![fields::PSY_RDOQ, fields::AQ_STRENGTH, fields::DEBLOCK, fields::BFRAMES, fields::SAO]
+    );
     let json = serde_json::to_string(&spec).unwrap();
     assert_eq!(serde_json::from_str::<PassSpec>(&json).unwrap(), spec);
 
@@ -1601,7 +1627,7 @@ fn a_rate_cap_is_written_in_each_encoders_rate_control() {
     assert_eq!(settings(capped(VideoEncoder::Aom, crf(32), 6_000, Some(12_000))), ["-c:v", "libaom-av1", "-crf", "32", "-b:v", "6000k", "-bufsize", "12000k"]);
     assert_eq!(
         settings(capped(VideoEncoder::HevcNvenc, Some(RateControl::Cq { value: 24 }), 20_000, None)),
-        ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k"]
+        ["-c:v", "hevc_nvenc", "-cq", "24", "-maxrate", "20000k", "-rc-lookahead", "32", "-spatial-aq", "1"]
     );
 }
 
@@ -3170,4 +3196,56 @@ fn lpcm_and_dual_layer_dolby_vision_need_their_fix_level() {
     // Only with Dolby Vision.
     let stray = pass(SourceFormat::Matroska, 0, Some(VideoEncode { dolby_vision: false, ..dual }), vec![]);
     assert_eq!(on_build(&stray, Some(ForkLevel(4))).map_err(|r| r.code), Err(codes::DOLBY_VISION));
+}
+
+#[test]
+fn hardware_constant_quality_is_spelled_per_encoder() {
+    use VideoEncoder::*;
+    let settings = |encoder, value| {
+        let v = VideoEncode { rate: Some(RateControl::Quality { value }), ..video(encoder) };
+        let spec = pass(SourceFormat::Matroska, 0, Some(v), vec![]);
+        assert_eq!(spec.fields_used(), vec![fields::RATE_QUALITY], "{encoder:?}");
+        let c = linux(&spec).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap() + 2;
+        let to = c.argv.iter().position(|a| a == "-avoid_negative_ts").unwrap();
+        c.argv[from..to].to_vec()
+    };
+    assert_eq!(settings(HevcQsv, 24), ["-global_quality", "24"]);
+    assert_eq!(settings(Av1Qsv, 51), ["-global_quality", "51"]);
+    assert_eq!(settings(HevcVaapi, 1), ["-global_quality", "1"]);
+    assert_eq!(settings(HevcAmf, 22), ["-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]);
+    assert_eq!(settings(Av1Amf, 120), ["-rc", "cqp", "-qp_i", "120", "-qp_p", "120", "-qp_b", "120"]);
+    assert_eq!(settings(HevcVulkan, 24), ["-rc_mode", "cqp", "-qp", "24"]);
+    assert_eq!(settings(Av1Vulkan, 255), ["-rc_mode", "cqp", "-qp", "255"]);
+    assert_eq!(settings(HevcVideotoolbox, 65), ["-q:v", "65"]);
+}
+
+#[test]
+fn hardware_constant_quality_is_refused_out_of_its_range_or_encoder() {
+    use VideoEncoder::*;
+    let refused = |encoder, value| {
+        let v = VideoEncode { rate: Some(RateControl::Quality { value }), ..video(encoder) };
+        pass(SourceFormat::Matroska, 0, Some(v), vec![]).validate().map_err(|r| r.code)
+    };
+    for (encoder, value) in [(HevcQsv, 0), (HevcQsv, 52), (HevcVaapi, 52), (HevcAmf, 52), (HevcVulkan, 52), (HevcVideotoolbox, 0), (HevcVideotoolbox, 101)] {
+        assert_eq!(refused(encoder, value), Err(codes::ENCODER_PARAMS), "{encoder:?} {value}");
+    }
+    // No such mode: software encoders and NVENC have their own, and AV1
+    // over VAAPI reads the value on two scales by the driver's mode.
+    for encoder in [X265, SvtAv1, Aom, HevcNvenc, Av1Nvenc, Av1Vaapi] {
+        assert_eq!(refused(encoder, 24), Err(codes::ENCODER_PARAMS), "{encoder:?}");
+    }
+    for (encoder, value) in [(HevcQsv, 1), (HevcAmf, 0), (Av1Amf, 255), (HevcVideotoolbox, 100)] {
+        assert_eq!(refused(encoder, value), Ok(()), "{encoder:?} {value}");
+    }
+}
+
+#[test]
+fn nvenc_looks_ahead_with_spatial_aq() {
+    for encoder in [VideoEncoder::HevcNvenc, VideoEncoder::Av1Nvenc] {
+        let v = VideoEncode { rate: Some(RateControl::Cq { value: 24 }), ..video(encoder) };
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let at = c.argv.iter().position(|a| a == "-rc-lookahead").expect("lookahead");
+        assert_eq!(&c.argv[at..at + 4], &scryer_transcode_command::NVENC_QUALITY[..], "{encoder:?}");
+    }
 }

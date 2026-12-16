@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassKind, PassSpec, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
+use crate::spec::{BitDepth, DefaultFlag, PassKind, PassSpec, RateControl, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -34,6 +34,8 @@ pub const PROBE: &str = "probe";
 pub const THREADS: &str = "threads";
 /// `VideoEncode.cap`.
 pub const RATE_CAP: &str = "rate_cap";
+/// `RateControl::Quality`.
+pub const RATE_QUALITY: &str = "rate_quality";
 /// `VideoEncode.crop_even`.
 pub const CROP_EVEN: &str = "crop_even";
 /// `PassSpec.covers`.
@@ -77,6 +79,8 @@ pub const AQ_STRENGTH: &str = "aq_strength";
 pub const DEBLOCK: &str = "deblock";
 /// `X265Tuning.bframes`.
 pub const BFRAMES: &str = "bframes";
+/// `X265Tuning.sao`.
+pub const SAO: &str = "sao";
 
 /// SVT-AV1's `film_grain` tune.
 pub const FILM_GRAIN_TUNE: &str = "film_grain_tune";
@@ -133,6 +137,7 @@ pub const ALL: &[&str] = &[
     PROBE,
     THREADS,
     RATE_CAP,
+    RATE_QUALITY,
     CROP_EVEN,
     COVERS,
     VIDEOTOOLBOX_HDR,
@@ -153,6 +158,7 @@ pub const ALL: &[&str] = &[
     AQ_STRENGTH,
     DEBLOCK,
     BFRAMES,
+    SAO,
     FILM_GRAIN_TUNE,
     PQ_VARIANCE_CURVE,
     CHROMA_QUANT_MATRICES,
@@ -211,6 +217,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.cap.is_some()) {
             add(RATE_CAP);
+        }
+        if self.video.as_ref().is_some_and(|v| matches!(v.rate, Some(RateControl::Quality { .. }))) {
+            add(RATE_QUALITY);
         }
         if self.video.as_ref().is_some_and(|v| v.crop_even) {
             add(CROP_EVEN);
@@ -282,6 +291,7 @@ impl PassSpec {
                         (t.aq_strength_hundredths.is_some(), AQ_STRENGTH),
                         (t.deblock.is_some(), DEBLOCK),
                         (t.bframes.is_some(), BFRAMES),
+                        (t.sao.is_some(), SAO),
                     ];
                     set.into_iter().filter(|(on, _)| *on).for_each(|(_, f)| add(f));
                 }

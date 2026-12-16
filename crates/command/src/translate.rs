@@ -435,6 +435,9 @@ fn x265_tuning(params: &mut Vec<String>, t: &X265Tuning) {
     if let Some(b) = t.bframes {
         params.push(format!("bframes={b}"));
     }
+    if let Some(on) = t.sao {
+        params.push(if on { "sao=1" } else { "no-sao=1" }.to_string());
+    }
 }
 
 /// `n/d` as a decimal with as many places as `d` has zeros (`d` a power of
@@ -805,6 +808,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     match v.rate {
         Some(RateControl::Crf { value }) => out.opt("-crf", value.to_string()),
         Some(RateControl::Cq { value }) => out.opt("-cq", value.to_string()),
+        Some(RateControl::Quality { value }) => quality(out, v.encoder, value),
         Some(RateControl::Bitrate { bits_per_second }) => out.opt("-b:v", bits(bits_per_second)),
         Some(RateControl::Unknown) | None => {}
     }
@@ -876,6 +880,9 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
                 out.opt("-threads", n.to_string());
             }
         }
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => {
+            out.all(NVENC_QUALITY);
+        }
         _ => {}
     }
     if v.dolby_vision {
@@ -914,6 +921,33 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     out.opt("-segment_list", SEGMENT_LIST);
     out.opt("-segment_list_type", "csv");
     out.push(SEGMENT_PATTERN);
+}
+
+/// The options every NVENC pass takes, both off by default in ffmpeg's
+/// wrapper: lookahead lets rate control and the frame types see 32 frames
+/// ahead (the wrapper trims it to its surfaces), and spatial AQ spends bits
+/// where flat areas would show blocks. The wrapper refuses to open where
+/// the GPU lacks lookahead, so the worker's encode probe passes them too.
+/// Temporal AQ stays off: the wrapper refuses it on GPUs without it, and
+/// more of them lack it.
+pub const NVENC_QUALITY: [&str; 4] = ["-rc-lookahead", "32", "-spatial-aq", "1"];
+
+/// A hardware encoder's constant quality, as its ffmpeg wrapper takes it.
+/// QSV takes `global_quality` without a maximum rate as ICQ (`qsvenc.c`);
+/// VAAPI tries ICQ and then a constant QP of the same value
+/// (`vaapi_encode.c`); AMF and Vulkan take a constant QP per frame type;
+/// VideoToolbox takes `-q:v` as its quality, a hundredth each.
+fn quality(out: &mut Out, encoder: VideoEncoder, value: u8) {
+    let v = value.to_string();
+    match encoder {
+        VideoEncoder::Av1Qsv | VideoEncoder::HevcQsv | VideoEncoder::HevcVaapi => out.opt("-global_quality", v),
+        VideoEncoder::HevcAmf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v]),
+        VideoEncoder::Av1Amf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v, "-qp_b", &v]),
+        VideoEncoder::HevcVulkan | VideoEncoder::Av1Vulkan => out.all(["-rc_mode", "cqp", "-qp", &v]),
+        VideoEncoder::HevcVideotoolbox => out.opt("-q:v", v),
+        // Refused by `PassSpec::validate`.
+        _ => {}
+    }
 }
 
 /// The frame threads x265 picks for itself on `cores` cores.

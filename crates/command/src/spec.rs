@@ -132,6 +132,21 @@ pub enum Codec {
 }
 
 impl VideoEncoder {
+    /// The values [`RateControl::Quality`] takes on the encoder, lowest to
+    /// highest as ffmpeg's options bound them; `None` for an encoder with
+    /// no such mode here. Lower is better on every encoder but
+    /// VideoToolbox. AV1 over VAAPI has none: its value is an ICQ quality
+    /// or a quantiser index by the driver's mode, two scales.
+    pub fn quality_range(self) -> Option<std::ops::RangeInclusive<u8>> {
+        match self {
+            Self::Av1Qsv | Self::HevcQsv | Self::HevcVaapi => Some(1..=51),
+            Self::HevcAmf | Self::HevcVulkan => Some(0..=51),
+            Self::Av1Amf | Self::Av1Vulkan => Some(0..=255),
+            Self::HevcVideotoolbox => Some(1..=100),
+            _ => None,
+        }
+    }
+
     pub const ALL: [VideoEncoder; 14] = [
         Self::SvtAv1,
         Self::Aom,
@@ -353,9 +368,11 @@ pub struct VideoEncode {
     pub crop_even: bool,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
-    /// cannot signal fails the pass instead of losing it. SVT-AV1 and
-    /// libaom only, never at 8 bits. A worker that does not know this field
-    /// is not given a pass that sets it.
+    /// cannot signal fails the pass instead of losing it. SVT-AV1, libaom
+    /// and x265 only, never at 8 bits; x265 only over a VBV (a cap with a
+    /// buffer), which its Dolby Vision profiles need for their HRD. A
+    /// worker that does not know this field is not given a pass that sets
+    /// it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dolby_vision: bool,
     /// The Dolby Vision source is dual layer (profile 7). The encode has no
@@ -411,6 +428,12 @@ pub enum RateControl {
     Crf { value: u8 },
     /// NVENC constant quality, 0..=63.
     Cq { value: u8 },
+    /// Another hardware encoder's constant quality, on its own scale (see
+    /// [`VideoEncoder::quality_range`]): Intel QSV's ICQ, VAAPI's quality
+    /// (ICQ where the driver has it, else a constant QP), AMF's and
+    /// Vulkan's constant QP, and VideoToolbox's quality, which only Apple
+    /// silicon takes.
+    Quality { value: u8 },
     /// Target bit rate, bits per second.
     Bitrate { bits_per_second: u32 },
     #[serde(other)]
@@ -789,6 +812,11 @@ pub struct X265Tuning {
     /// `bframes`, to [`MAX_X265_BFRAMES`] and below the preset's lookahead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bframes: Option<u8>,
+    /// `sao`: x265's sample adaptive offset loop filter, on by default. Off
+    /// keeps more fine texture and grain. Not with the grain tune, which
+    /// turns it off itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sao: Option<bool>,
 }
 
 /// x265 `aq-mode`.
@@ -1469,6 +1497,9 @@ impl X265Tuning {
         if aq && tune == Some(X265Tune::Grain) {
             return params("x265's grain tune sets adaptive quantisation itself");
         }
+        if self.sao.is_some() && tune == Some(X265Tune::Grain) {
+            return params("x265's grain tune sets SAO itself");
+        }
         if self.aq_mode == Some(X265AqMode::Unknown) {
             return params("an x265 aq mode this worker does not know");
         }
@@ -1533,6 +1564,11 @@ impl VideoEncode {
                     return params("constant quality is NVENC's, 0 to 63");
                 }
             }
+            Some(RateControl::Quality { value }) => match e.quality_range() {
+                Some(range) if range.contains(&value) => {}
+                Some(_) => return params("the constant quality is out of the encoder's range"),
+                None => return params("the encoder has no constant quality mode here"),
+            },
             Some(RateControl::Bitrate { bits_per_second }) => {
                 // ffmpeg reads 0 as "the encoder's default", not a rate.
                 if bits_per_second == 0 {
@@ -1611,13 +1647,17 @@ impl VideoEncode {
             return no(codes::DOLBY_VISION, "a dual-layer source is named only for a Dolby Vision encode");
         }
         if self.dolby_vision {
-            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom) {
-                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1 and libaom only");
+            if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::Aom | VideoEncoder::X265) {
+                return no(codes::DOLBY_VISION, "Dolby Vision is written by SVT-AV1, libaom and x265 only");
             }
-            // ffmpeg signals Dolby Vision on AV1 only for a 10-bit 4:2:0
-            // picture.
+            // ffmpeg signals Dolby Vision on AV1 and HEVC only for a 10-bit
+            // 4:2:0 picture.
             if self.bit_depth == BitDepth::Eight {
                 return no(codes::DOLBY_VISION, "Dolby Vision needs a 10-bit picture");
+            }
+            // x265 refuses its Dolby Vision profiles without VBV settings.
+            if e == VideoEncoder::X265 && self.cap.is_none_or(|c| c.buffer_kbits.is_none()) {
+                return no(codes::DOLBY_VISION, "x265 writes Dolby Vision only over a VBV: a maximum rate and a buffer");
             }
         }
         if self.trim_us.is_some_and(|t| t >= MAX_TIME_US) {
