@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use scryer_transcode_command::{Decode, Dialect, Hwaccel, Os, PassSpec};
+use scryer_transcode_command::{Decode, Dialect, Hwaccel, Os, PassSpec, VideoEncoder};
 use scryer_transcode_link::checkin::{
     EncoderDepths, Ffmpeg, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, MAX_DEVICES, MAX_PROBES, MediaKind, ProbeFailure, ProbeKind,
     VideoEncoderDetail,
@@ -258,6 +258,26 @@ fn encode_args(source: &str, encoder: &str, family: HwFamily, node: Option<&str>
     a
 }
 
+/// The value a constant-quality probe encodes at: the middle of the
+/// encoder's quality range, and 30 on NVENC's `-cq`.
+fn quality_probe_value(encoder: VideoEncoder) -> Option<u8> {
+    match encoder {
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => Some(30),
+        e => e.quality_range().map(|r| ((u16::from(*r.start()) + u16::from(*r.end())) / 2) as u8),
+    }
+}
+
+/// The constant-quality probe: the 8-bit probe encode with the options a
+/// pass writes for the encoder's constant-quality mode. None for an
+/// encoder without one.
+pub fn probe_quality_args(encoder: VideoEncoder, name: &str, family: HwFamily, node: Option<&str>, out: &Path) -> Option<Vec<String>> {
+    let quality = scryer_transcode_command::constant_quality_args(encoder, quality_probe_value(encoder)?)?;
+    let mut a = encode_args(PROBE_SOURCE, name, family, node, ProbeDepth::Eight, out);
+    let at = a.iter().position(|x| x == "-c:v")? + 2;
+    a.splice(at..at, quality);
+    Some(a)
+}
+
 /// Whether an encoder may encode 10 bits by what it lists: a 10-bit pixel
 /// format, or only hardware surfaces (no depth of their own). An encoder
 /// whose detail was not read is probed.
@@ -493,13 +513,32 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     // the device it passed on. Kept out of `probes`, which stay 8-bit.
     let mut encoder_depths = Vec::new();
     for (enc, family, node) in &proven {
-        let mut depths =
-            EncoderDepths { encoder: enc.clone(), family: *family, device: node.as_ref().map(|n| n.0.clone()), bit_depths: vec![8], ten_bit_failure: None };
+        let mut depths = EncoderDepths {
+            encoder: enc.clone(),
+            family: *family,
+            device: node.as_ref().map(|n| n.0.clone()),
+            bit_depths: vec![8],
+            ten_bit_failure: None,
+            constant_quality: false,
+            quality_failure: None,
+        };
         if claims_ten(details.iter().find(|d| &d.name == enc)) {
             let node = node.as_ref().map(|(id, path)| (id.as_str(), path.as_str()));
             match probe_encode(ffmpeg, dir, enc, *family, node, ProbeDepth::Ten).await.failure {
                 None => depths.bit_depths.push(10),
                 f => depths.ten_bit_failure = f,
+            }
+        }
+        if let Some(encoder) = dialect.as_ref().and_then(|d| d.encoder_by_name(enc)) {
+            let out = dir.join(format!("cq-{enc}-{}.mkv", node.as_ref().map_or("none", |n| n.0.as_str())));
+            let _ = std::fs::remove_file(&out);
+            if let Some(args) = probe_quality_args(encoder, enc, *family, node.as_ref().map(|n| n.1.as_str()), &out) {
+                match run(ffmpeg, &args, PROBE_TIMEOUT).await {
+                    Err(f) => depths.quality_failure = Some(f),
+                    Ok(r) if !r.success => depths.quality_failure = Some(ProbeFailure::ExitedNonZero),
+                    Ok(_) if file_len(&out) == 0 => depths.quality_failure = Some(ProbeFailure::NoOutput),
+                    Ok(_) => depths.constant_quality = true,
+                }
             }
         }
         encoder_depths.push(depths);
@@ -556,7 +595,6 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
 mod tests {
     use super::*;
     use crate::testutil::temp;
-    use scryer_transcode_command::VideoEncoder;
     use scryer_transcode_link::checkin::{FfmpegCapabilities, Listing};
 
     #[tokio::test]
@@ -693,9 +731,6 @@ esac
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The 10-bit probe hands each family the frames a 10-bit pass does
-    /// (`p010le`, uploaded where the encoder takes device frames only), and
-    /// asks an HEVC encoder for `main10`; the 8-bit probe is unchanged.
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -780,8 +815,8 @@ esac
     }
 
     /// A stand-in ffmpeg with NVENC: every encode and decode writes its
-    /// output, except a conversion through `scale_cuda` when `$FAIL_CONVERT`
-    /// names a file that exists.
+    /// output, except a conversion through `scale_cuda` while `fail-convert`
+    /// exists and a `-cq` encode while `fail-quality` exists.
     #[cfg(unix)]
     fn nvenc_ffmpeg(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -795,10 +830,12 @@ case "$*" in
 "-hide_banner -hwaccels") printf 'Hardware acceleration methods:\ncuda\n\n' ;;
 "-hide_banner -"*) exit 1 ;;
 *scale_cuda*) [ -e {fail} ] && exit 1; echo x > "$last" ;;
+*" -cq "*) [ -e {fail_quality} ] && exit 1; echo x > "$last" ;;
 *) echo x > "$last" ;;
 esac
 "#,
-            fail = fail.display()
+            fail = fail.display(),
+            fail_quality = dir.join("fail-quality").display()
         );
         let ffmpeg = dir.join("ffmpeg");
         std::fs::write(&ffmpeg, script).unwrap();
@@ -823,6 +860,45 @@ esac
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn the_quality_probe_writes_the_pass_options() {
+        let out = Path::new("/p/q.mkv");
+        let n = probe_quality_args(VideoEncoder::HevcNvenc, "hevc_nvenc", HwFamily::Nvenc, None, out).unwrap().join(" ");
+        assert!(n.contains("-c:v hevc_nvenc -cq 30 -rc-lookahead 32 -spatial-aq 1 -f matroska /p/q.mkv"), "{n}");
+        assert!(n.contains("format=nv12") && !n.contains("main10"), "8 bits: {n}");
+        let q = probe_quality_args(VideoEncoder::HevcQsv, "hevc_qsv", HwFamily::Qsv, Some("/dev/dri/renderD128"), out).unwrap().join(" ");
+        assert!(q.contains("qsv=hw@va") && q.contains("-c:v hevc_qsv -global_quality 26 -f matroska"), "{q}");
+        let a = probe_quality_args(VideoEncoder::Av1Amf, "av1_amf", HwFamily::Amf, None, out).unwrap().join(" ");
+        assert!(a.contains("-c:v av1_amf -rc cqp -qp_i 127 -qp_p 127 -qp_b 127 -f matroska"), "{a}");
+        let vt = probe_quality_args(VideoEncoder::HevcVideotoolbox, "hevc_videotoolbox", HwFamily::Videotoolbox, None, out).unwrap().join(" ");
+        assert!(vt.contains("-c:v hevc_videotoolbox -q:v 50 -f matroska"), "{vt}");
+        let vk = probe_quality_args(VideoEncoder::HevcVulkan, "hevc_vulkan", HwFamily::Vulkan, None, out).unwrap().join(" ");
+        assert!(vk.contains("-c:v hevc_vulkan -rc_mode cqp -qp 25 -f matroska"), "{vk}");
+        assert_eq!(probe_quality_args(VideoEncoder::Av1Vaapi, "av1_vaapi", HwFamily::Vaapi, Some("/dev/dri/renderD128"), out), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn constant_quality_is_reported_only_where_it_encoded() {
+        let d = temp("probe-quality");
+        let ffmpeg = nvenc_ffmpeg(&d);
+        let ran = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        let depths = &ran.hardware.encoder_depths[0];
+        assert!(depths.constant_quality && depths.quality_failure.is_none(), "{depths:?}");
+        std::fs::write(d.join("fail-quality"), "").unwrap();
+        let failed = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        let depths = &failed.hardware.encoder_depths[0];
+        assert!(!depths.constant_quality, "{depths:?}");
+        assert_eq!(depths.quality_failure, Some(ProbeFailure::ExitedNonZero));
+        // The encoder stays proven at both depths, with its conversion.
+        assert_eq!((failed.hardware_video, depths.bit_depths.as_slice()), (1, &[8u8, 10][..]));
+        assert_eq!(failed.conversions, ran.conversions);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The 10-bit probe hands each family the frames a 10-bit pass does
+    /// (`p010le`, uploaded where the encoder takes device frames only), and
+    /// asks an HEVC encoder for `main10`; the 8-bit probe is unchanged.
     #[test]
     fn the_ten_bit_probe_encodes_from_p010() {
         let out = Path::new("/w/o.mkv");
@@ -879,6 +955,8 @@ esac
                 device: Some("gpu0".into()),
                 bit_depths: vec![8],
                 ten_bit_failure: Some(ProbeFailure::ExitedNonZero),
+                constant_quality: false,
+                quality_failure: None,
             }],
             ..Hardware::default()
         };

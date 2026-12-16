@@ -3142,6 +3142,27 @@ fn hardware_constant_quality_is_spelled_per_encoder() {
     assert_eq!(settings(HevcVideotoolbox, 65), ["-q:v", "65"]);
 }
 
+/// The probe's constant-quality options are the ones a pass writes.
+#[test]
+fn constant_quality_args_are_what_a_pass_writes() {
+    use VideoEncoder::*;
+    for encoder in VideoEncoder::ALL {
+        let Some(range) = encoder.quality_range() else { continue };
+        let value = (range.start() + range.end()) / 2;
+        let v = VideoEncode { rate: Some(RateControl::Quality { value }), ..video(encoder) };
+        let c = linux(&pass(SourceFormat::Matroska, 0, Some(v), vec![])).unwrap();
+        let from = c.argv.iter().position(|a| a == "-c:v").unwrap() + 2;
+        let args = constant_quality_args(encoder, value).unwrap_or_else(|| panic!("{encoder:?}"));
+        assert_eq!(c.argv[from..from + args.len()], args[..], "{encoder:?}");
+    }
+    for encoder in [HevcNvenc, Av1Nvenc] {
+        assert_eq!(constant_quality_args(encoder, 30).unwrap(), ["-cq", "30"]);
+    }
+    for encoder in [X265, SvtAv1, Aom, Av1Vaapi] {
+        assert_eq!(constant_quality_args(encoder, 24), None, "{encoder:?}");
+    }
+}
+
 #[test]
 fn hardware_constant_quality_is_refused_out_of_its_range_or_encoder() {
     use VideoEncoder::*;
