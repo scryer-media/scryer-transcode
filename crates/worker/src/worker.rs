@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
-use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel};
+use scryer_transcode_command::trial::TRIAL_WALL_SECONDS;
+use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, TrialEnd, TrialSpec};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
@@ -56,7 +57,7 @@ use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, Ran,
-    SourceMode, SourceUse, encode_notice,
+    SourceMode, SourceUse, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
@@ -183,6 +184,8 @@ pub struct Worker {
     held: Mutex<Option<Arc<HeldJob>>>,
     /// A pass whose stopped ffmpeg has not ended.
     lingering: Mutex<Option<Lingering>>,
+    /// A trial of Expert arguments is running.
+    trialing: AtomicBool,
     /// True while a job is held: rechecks wait for false.
     busy: watch::Sender<bool>,
     recheck_now: Notify,
@@ -206,6 +209,36 @@ pub struct Worker {
     /// it is never read.
     scratch_roots: Vec<PathBuf>,
     _scratch_lock: std::fs::File,
+}
+
+/// The folder under scratch that holds trial folders, one per trial, named
+/// by [`spill_key`] of the trial's id.
+const TRIAL_ROOT: &str = "trials";
+/// The file a trial writes in its folder.
+const TRIAL_OUTPUT: &str = "trial.mkv";
+
+/// `end` with its text made fit for a notice: each line scrubbed and the
+/// log cut to what a notice carries.
+fn sendable(mut end: TrialEnd) -> TrialEnd {
+    use scryer_transcode_command::trial::TRIAL_LOG_KEEP;
+    use scryer_transcode_link::text::{cut, scrub, scrub_lines};
+    let line = |t: &mut String| {
+        scrub(t);
+        cut(t, TRIAL_LOG_KEEP);
+    };
+    match &mut end {
+        TrialEnd::Failed { log_tail, .. } | TrialEnd::TimedOut { log_tail } => {
+            scrub_lines(log_tail);
+            *log_tail = scryer_transcode_run::stderr::tail_from_line(log_tail.as_bytes(), TRIAL_LOG_KEEP);
+        }
+        TrialEnd::Refused { detail, argument, accepted, .. } => {
+            line(detail);
+            argument.iter_mut().for_each(line);
+            accepted.iter_mut().for_each(line);
+        }
+        TrialEnd::Passed { .. } | TrialEnd::Unknown => {}
+    }
+    end
 }
 
 fn rel_dir(scratch: &Path, job: &str) -> PathBuf {
@@ -328,6 +361,7 @@ impl Worker {
             caches: Mutex::new(HashMap::new()),
             held: Mutex::new(None),
             lingering: Mutex::new(None),
+            trialing: AtomicBool::new(false),
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
@@ -460,6 +494,7 @@ impl Worker {
             scratch: ScratchConfig { label: self.cfg.scratch_label.clone(), floor_bytes: self.cfg.scratch_floor_bytes },
             status,
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
+            trials: true,
         };
         c.scrub();
         c
@@ -998,8 +1033,74 @@ impl Worker {
                 Ok(false) => self.log.job(Level::Debug, "worker::job", &job, None, "a release for a job this worker has not parked"),
                 Err(e) => self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
             },
+            Push::Trial { trial, spec } => {
+                let busy = self.held.locked().is_some() || self.lingering.locked().is_some();
+                if busy || self.trialing.swap(true, Ordering::SeqCst) {
+                    let detail = "the worker is busy with a job or another trial".to_string();
+                    let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
+                    return self.notify(Notice::TrialEnded { trial, end });
+                }
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let end = me.run_trial(&trial, &spec).await;
+                    me.trialing.store(false, Ordering::SeqCst);
+                    me.notify(Notice::TrialEnded { trial, end: sendable(end) });
+                });
+            }
             Push::Recheck | Push::LogLevel { .. } | Push::Unknown => {}
         }
+    }
+
+    /// Run a trial of Expert arguments in its own folder under
+    /// [`TRIAL_ROOT`], which is removed when it ends.
+    async fn run_trial(&self, trial: &str, spec: &TrialSpec) -> TrialEnd {
+        let (release, listed) = {
+            let f = self.facts.locked();
+            let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
+            let listed = ffmpeg.filter(|x| !x.capabilities.unavailable.contains(&Listing::Filters)).map(|x| x.capabilities.filters.clone());
+            (ffmpeg.and_then(|x| x.release), listed)
+        };
+        let dialect = match Dialect::for_build(release, Platform::this_build().os) {
+            Ok(d) => d,
+            Err(r) => return TrialEnd::refused(&r),
+        };
+        if self.cfg.hardware_only {
+            let named = scryer_transcode_command::expert::video_encoder(&spec.video_arguments);
+            let software = named.and_then(|n| dialect.encoder_by_name(n)).is_some_and(|e| e.family().is_none());
+            if software {
+                return TrialEnd::refused(&scryer_transcode_command::Refusal::new(
+                    scryer_transcode_command::codes::HARDWARE_ONLY,
+                    "this worker is hardware-only and the arguments name a software encoder",
+                ));
+            }
+        }
+        let filters = match &listed {
+            Some(l) => Filters::Listed(l),
+            None => Filters::Unknown,
+        };
+        let command = match scryer_transcode_command::translate_trial(spec, &dialect, filters, TRIAL_OUTPUT) {
+            Ok(c) => c,
+            Err(r) => return TrialEnd::refused(&r),
+        };
+        let dir = self.cfg.scratch.join(TRIAL_ROOT).join(spill_key(trial));
+        let made = {
+            let d = dir.clone();
+            tokio::task::spawn_blocking(move || private_dir(&d)).await
+        };
+        if !matches!(made, Ok(Ok(()))) {
+            let detail = "the trial's scratch folder could not be made".to_string();
+            return TrialEnd::Refused { code: TRIAL_WORKER_UNABLE.into(), detail, argument: None, accepted: None };
+        }
+        self.log.with(Level::Info, "worker::trial", format!("ffmpeg {}", command.shown.join(" ")), vec![]);
+        let mut cmd = probe::ffmpeg_command(&self.cfg.ffmpeg);
+        cmd.args(&command.argv).current_dir(&dir);
+        if self.cfg.nice {
+            process::lower_priority(&mut cmd);
+        }
+        let end = scryer_transcode_run::trial::run_trial(&mut cmd, Duration::from_secs(TRIAL_WALL_SECONDS)).await;
+        let root = self.cfg.scratch.join(TRIAL_ROOT);
+        let _ = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&root, &HashSet::new())).await;
+        end
     }
 
     /// Stop the job's ffmpeg, wait for its pass to let go of its folders and
@@ -1157,6 +1258,11 @@ impl Worker {
         }
         let jobs = self.cfg.scratch.join("jobs");
         let runs = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&jobs, &keep)).await.unwrap_or(0);
+        if !self.trialing.load(Ordering::SeqCst) {
+            // Folders of trials a stopped worker process left.
+            let trials = self.cfg.scratch.join(TRIAL_ROOT);
+            let _ = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&trials, &HashSet::new())).await;
+        }
         if runs > 0 {
             self.log.info("worker::cache", format!("removed {runs} run folder(s) of jobs the core no longer lists"));
         }
@@ -1863,6 +1969,7 @@ fn push_kind(p: &Push) -> &'static str {
         Push::Recheck => "recheck",
         Push::LogLevel { .. } => "log_level",
         Push::ReleaseParked { .. } => "release_parked",
+        Push::Trial { .. } => "trial",
         Push::Unknown => "unknown",
     }
 }
@@ -2128,6 +2235,21 @@ pub fn cancel_on_signal(token: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trial_end_is_made_fit_for_its_notice() {
+        use scryer_transcode_command::trial::TRIAL_LOG_KEEP;
+        use scryer_transcode_link::messages::encode_notice;
+        let long = format!("{}\n[error] \u{1b}[31mlast\n", "[info] line\n".repeat(1000));
+        let end = sendable(TrialEnd::Failed { exit_code: Some(1), log_tail: long });
+        let TrialEnd::Failed { log_tail, .. } = &end else { panic!("{end:?}") };
+        assert!(log_tail.len() <= TRIAL_LOG_KEEP);
+        assert!(log_tail.starts_with("[info] line\n"), "starts at a line: {log_tail:?}");
+        assert!(log_tail.ends_with("[error] \u{fffd}[31mlast\n"), "{log_tail:?}");
+        assert!(encode_notice(&Notice::TrialEnded { trial: "t".into(), end }).is_ok());
+        let end = sendable(TrialEnd::Refused { code: "GUARD_X".into(), detail: "a\nb".into(), argument: Some("x".repeat(9000)), accepted: None });
+        assert!(encode_notice(&Notice::TrialEnded { trial: "t".into(), end }).is_ok());
+    }
 
     /// While a stopped ffmpeg has not ended, the status reports its pass as
     /// running and any other job is refused as holding that one.
