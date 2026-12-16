@@ -56,6 +56,7 @@ fn pass(job: &str, run: u32) -> Push {
         attachments: false,
         covers: false,
         kind: Default::default(),
+        audio_arguments: Vec::new(),
     };
     Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None }
 }

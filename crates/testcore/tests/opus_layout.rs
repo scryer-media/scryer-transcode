@@ -111,6 +111,7 @@ fn opus_pass(channels: u8) -> PassSpec {
         attachments: false,
         covers: false,
         kind: Default::default(),
+        audio_arguments: Vec::new(),
     }
 }
 

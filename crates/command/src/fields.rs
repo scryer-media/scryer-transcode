@@ -121,6 +121,11 @@ pub const ALT_SSIM: &str = "alt_ssim";
 /// `SvtAv1Tuning.noise`.
 pub const NOISE_SYNTHESIS: &str = "noise_synthesis";
 
+/// `VideoEncode.expert`: an Expert profile's video arguments.
+pub const EXPERT_VIDEO: &str = "expert_video";
+/// `PassSpec.audio_arguments`, with its `audio` side tracks.
+pub const EXPERT_AUDIO: &str = "expert_audio";
+
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
     BIT_DEPTH,
@@ -174,6 +179,8 @@ pub const ALL: &[&str] = &[
     MAX_TX_32,
     ALT_SSIM,
     NOISE_SYNTHESIS,
+    EXPERT_VIDEO,
+    EXPERT_AUDIO,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -235,6 +242,12 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.cut_every_us.is_some()) {
             add(CUT_EVERY);
+        }
+        if self.video.as_ref().is_some_and(|v| v.expert.is_some()) {
+            add(EXPERT_VIDEO);
+        }
+        if !self.audio_arguments.is_empty() || self.tracks.iter().any(|t| matches!(t, SideTrack::Audio { .. })) {
+            add(EXPERT_AUDIO);
         }
         if let Some(v) = &self.video {
             if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
@@ -337,6 +350,7 @@ mod tests {
             attachments: false,
             covers: false,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -383,6 +397,7 @@ mod tests {
             crop_even: false,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
+            expert: None,
         };
         let pass = |video: &VideoEncode| PassSpec {
             threads: None,
@@ -392,6 +407,7 @@ mod tests {
             attachments: false,
             covers: false,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
@@ -408,6 +424,7 @@ mod tests {
             attachments: false,
             covers: true,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
         assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);
@@ -437,6 +454,7 @@ mod tests {
                 crop_even: false,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
+                expert: None,
             });
             assert_eq!(p.fields_used(), named, "{encoder:?}");
         }

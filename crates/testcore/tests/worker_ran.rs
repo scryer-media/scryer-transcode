@@ -70,6 +70,7 @@ fn spec() -> PassSpec {
         attachments: false,
         covers: false,
         kind: Default::default(),
+        audio_arguments: Vec::new(),
     }
 }
 

@@ -235,6 +235,14 @@ pub struct PassSpec {
     /// or a remux.
     #[serde(default, skip_serializing_if = "PassKind::is_transcode")]
     pub kind: PassKind,
+    /// An Expert profile's audio arguments: the ffmpeg options that encode
+    /// every [`SideTrack::Audio`] track, as [`crate::expert::split`] reads
+    /// them from the operator's text. They stand among the side stream's
+    /// options before the pass's own per-track options, so a copied track
+    /// stays a copy. [`crate::expert::check`] refuses any that reach past
+    /// the encode. Empty: the pass has none, and no `Audio` track.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_arguments: Vec<String>,
 }
 
 /// What a pass makes of its source.
@@ -381,6 +389,17 @@ pub struct VideoEncode {
     /// with [`Self::dolby_vision`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dolby_vision_dual_layer: bool,
+    /// An Expert profile's video arguments: the ffmpeg options that encode
+    /// the video in place of the typed settings, as
+    /// [`crate::expert::split`] reads them from the operator's text. They
+    /// name the encoder (`-c:v`), which must be [`Self::encoder`]'s name in
+    /// the worker's dialect; a filter chain they set (`-vf`) runs after the
+    /// pass's trim and before its upload to the encoder's device. With
+    /// them, rate, cap, preset, tune, film grain, tuning, key interval,
+    /// colour, HDR, Dolby Vision and cropping stay unset, the bit depth is
+    /// the source's, and the video is decoded in software.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert: Option<Vec<String>>,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -1036,6 +1055,19 @@ pub enum SideTrack {
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
         default: DefaultFlag,
     },
+    /// A source audio stream encoded by the pass's
+    /// [`PassSpec::audio_arguments`]. Frames keep the decoder's timestamps;
+    /// the pass never resumes it from a seek.
+    Audio {
+        stream: u32,
+        /// The source stream by its container id; wins over `stream`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Title::is_keep")]
+        title: Title,
+        #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
+        default: DefaultFlag,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1220,6 +1252,22 @@ impl PassSpec {
             PassKind::Remux => self.validate_remux()?,
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
         }
+        let expert_audio = self.tracks.iter().find(|t| matches!(t, SideTrack::Audio { .. }));
+        match (expert_audio, self.audio_arguments.is_empty()) {
+            (Some(t), true) => {
+                return Err(Refusal::new(codes::EXPERT_ARGUMENTS, "an audio track encoded by audio arguments the pass does not have")
+                    .with_stream(t.source_stream().unwrap_or_default()));
+            }
+            (None, false) => return no(codes::EXPERT_ARGUMENTS, "audio arguments with no audio track to encode"),
+            (Some(t), false) if self.source.seek_cs > 0 => {
+                // Its pieces would join where the encoder restarted.
+                return Err(
+                    Refusal::new(codes::BOUNDS, "a track encoded by audio arguments is read from the start").with_stream(t.source_stream().unwrap_or_default())
+                );
+            }
+            (Some(_), false) => crate::expert::check(&self.audio_arguments, crate::expert::Side::Audio)?,
+            (None, true) => {}
+        }
         if self.video.is_none() && self.tracks.is_empty() {
             return no(codes::BOUNDS, "the pass makes no output");
         }
@@ -1278,7 +1326,7 @@ impl PassSpec {
                 SideTrack::Copy { stream_id: None, .. } => Some("names every stream by its id"),
                 SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
                 SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
-                SideTrack::Opus { .. } => Some("encodes no audio but LPCM to FLAC"),
+                SideTrack::Opus { .. } | SideTrack::Audio { .. } => Some("encodes no audio but LPCM to FLAC"),
                 SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
             };
             if let Some(why) = why {
@@ -1515,10 +1563,39 @@ impl X265Tuning {
 }
 
 impl VideoEncode {
+    /// What Expert video arguments leave out: every typed setting of the
+    /// encode, and the decode on the device.
+    fn validate_expert(&self, args: &[String]) -> Result<(), Refusal> {
+        crate::expert::check(args, crate::expert::Side::Video)?;
+        let typed = self.rate.is_some()
+            || self.cap.is_some()
+            || self.preset.is_some()
+            || self.tune.is_some()
+            || self.film_grain.is_some()
+            || self.tuning.is_some()
+            || self.key_interval.is_some()
+            || self.colour.is_some()
+            || self.hdr.is_some()
+            || self.bit_depth != BitDepth::Source
+            || self.crop_even
+            || self.dolby_vision
+            || self.dolby_vision_dual_layer;
+        if typed {
+            return no(codes::EXPERT_ARGUMENTS, "Expert video arguments stand in for every typed encoder setting");
+        }
+        if !matches!(self.decode, Decode::Software) {
+            return no(codes::EXPERT_ARGUMENTS, "Expert video arguments are given frames decoded in software");
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), Refusal> {
         let e = self.encoder;
         if e == VideoEncoder::Unknown {
             return no(codes::ENCODER, "a video encoder this worker does not know");
+        }
+        if let Some(args) = &self.expert {
+            self.validate_expert(args)?;
         }
         match &self.decode {
             Decode::Software => {}
@@ -1690,7 +1767,9 @@ impl SideTrack {
     /// else its index. None for `Unknown`.
     pub fn source_stream(&self) -> Option<u32> {
         match self {
-            SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. } => Some(stream_id.unwrap_or(*stream)),
+            SideTrack::Copy { stream, stream_id, .. } | SideTrack::Opus { stream, stream_id, .. } | SideTrack::Audio { stream, stream_id, .. } => {
+                Some(stream_id.unwrap_or(*stream))
+            }
             SideTrack::Lpcm { stream_id, .. } | SideTrack::Truehd { stream_id, .. } => Some(*stream_id),
             SideTrack::Unknown => None,
         }
@@ -1698,7 +1777,7 @@ impl SideTrack {
 
     pub fn stream_id(&self) -> Option<u32> {
         match self {
-            SideTrack::Copy { stream_id, .. } | SideTrack::Opus { stream_id, .. } => *stream_id,
+            SideTrack::Copy { stream_id, .. } | SideTrack::Opus { stream_id, .. } | SideTrack::Audio { stream_id, .. } => *stream_id,
             SideTrack::Lpcm { stream_id, .. } | SideTrack::Truehd { stream_id, .. } => Some(*stream_id),
             SideTrack::Unknown => None,
         }
@@ -1709,6 +1788,7 @@ impl SideTrack {
         match self {
             SideTrack::Copy { title, default, .. }
             | SideTrack::Opus { title, default, .. }
+            | SideTrack::Audio { title, default, .. }
             | SideTrack::Lpcm { title, default, .. }
             | SideTrack::Truehd { title, default, .. } => Some((title, *default)),
             SideTrack::Unknown => None,
@@ -1740,7 +1820,7 @@ impl SideTrack {
                     return no(codes::BOUNDS, "an Opus resume grid with no spacing or frame");
                 }
             }
-            SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } => {
+            SideTrack::Audio { title, default, .. } | SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } => {
                 check_title(title, named)?;
                 if *default == DefaultFlag::Unknown {
                     return no(codes::SPEC, "a default flag this worker does not know");

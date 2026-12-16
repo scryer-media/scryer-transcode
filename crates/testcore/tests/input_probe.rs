@@ -14,6 +14,7 @@ fn spec(probe: Option<Probe>) -> PassSpec {
         attachments: false,
         covers: false,
         kind: Default::default(),
+        audio_arguments: Vec::new(),
     }
 }
 

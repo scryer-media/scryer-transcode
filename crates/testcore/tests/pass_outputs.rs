@@ -61,11 +61,13 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
             crop_even: false,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
+            expert: None,
         }),
         tracks: vec![],
         attachments: false,
         covers: false,
         kind: Default::default(),
+        audio_arguments: Vec::new(),
     }
 }
 

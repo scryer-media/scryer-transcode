@@ -76,6 +76,15 @@ pub const AUDIO_CODEC: &str = "GUARD_AUDIO_CODEC";
 /// and the worker's ffmpeg must list the encoder's `dolbyvision` option.
 pub const DOLBY_VISION: &str = "GUARD_DOLBY_VISION";
 
+/// An Expert profile's ffmpeg arguments that cannot be read as written
+/// (an unclosed quote, an option with no value) or that reach past the
+/// side's encode: an input, an output, a container format, a stream map, a
+/// filter graph, a cut of the timeline, an option the pass sets itself, an
+/// option read from a file, video arguments that name no encoder or copy
+/// the video, or video arguments whose encoder is not the pass's
+/// ([`Refusal::argument`] names the argument at fault, when one is).
+pub const EXPERT_ARGUMENTS: &str = "GUARD_EXPERT_ARGUMENTS";
+
 pub const ALL: &[&str] = &[
     FORMAT,
     OUTPUT,
@@ -96,6 +105,7 @@ pub const ALL: &[&str] = &[
     REMUX,
     AUDIO_CODEC,
     DOLBY_VISION,
+    EXPERT_ARGUMENTS,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.
@@ -108,11 +118,18 @@ pub struct Refusal {
     /// With [`STREAM_ID`], [`SUBTITLE`], [`TITLE`], [`REMUX`] and
     /// [`AUDIO_CODEC`]: the source stream as the pass names it (its id when the pass gives one, else its index).
     pub stream: Option<u32>,
+    /// With [`EXPERT_ARGUMENTS`]: the argument at fault, as written.
+    pub argument: Option<String>,
 }
 
 impl Refusal {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        Refusal { code, detail: detail.into(), filter: None, stream: None }
+        Refusal { code, detail: detail.into(), filter: None, stream: None, argument: None }
+    }
+
+    pub fn with_argument(mut self, argument: &str) -> Self {
+        self.argument = Some(argument.to_string());
+        self
     }
 
     pub fn with_stream(mut self, stream: u32) -> Self {

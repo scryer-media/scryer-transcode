@@ -118,11 +118,27 @@ pub struct Command {
     pub segment_list: Option<&'static str>,
     /// The side stream carries the source's attachments, when it has any.
     pub attachments: bool,
+    /// For each argument of [`Self::shown`], what of it an Expert
+    /// profile's operator wrote, in place of the pass's own.
+    pub written: Vec<Written>,
+}
+
+/// What of an argument an Expert profile's operator wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Written {
+    /// None of it: the pass's own.
+    #[default]
+    None,
+    /// All of it.
+    Whole,
+    /// These bytes of it: an operator's filter chain inside the pass's.
+    Within(std::ops::Range<usize>),
 }
 
 struct Out {
     argv: Vec<String>,
     shown: Vec<String>,
+    written: Vec<Written>,
     /// The names of the filters the command uses, in order.
     used: Vec<String>,
 }
@@ -143,6 +159,13 @@ impl Out {
         let a = a.into();
         self.shown.push(a.clone());
         self.argv.push(a);
+        self.written.push(Written::None);
+    }
+
+    /// An argument an Expert profile's operator wrote.
+    fn written(&mut self, a: &str) {
+        self.push(a);
+        *self.written.last_mut().expect("pushed") = Written::Whole;
     }
 
     fn all<const N: usize>(&mut self, a: [&str; N]) {
@@ -158,6 +181,7 @@ impl Out {
     fn hidden(&mut self, real: &str, shown: &str) {
         self.argv.push(real.into());
         self.shown.push(shown.into());
+        self.written.push(Written::None);
     }
 }
 
@@ -532,7 +556,7 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     if spec.tracks.iter().any(|t| matches!(t, SideTrack::Lpcm { .. })) && !ForkLevel::LPCM_TO_FLAC.reached_by(ctx.fork) {
         return no(codes::FFMPEG_BUILD, format!("converting LPCM to FLAC needs Scryer's ffmpeg at fix level {}", ForkLevel::LPCM_TO_FLAC));
     }
-    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
     out.all(crate::progress::PROGRESS_ARGS);
@@ -547,6 +571,14 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
         None => None,
     };
+    if let (Some(args), Some(name)) = (spec.video.as_ref().and_then(|v| v.expert.as_ref()), encoder) {
+        let named = crate::expert::video_encoder(args).unwrap_or_default();
+        if named != name {
+            return Err(
+                Refusal::new(codes::EXPERT_ARGUMENTS, format!("the video arguments name {named}, and the pass encodes with {name}")).with_argument(named)
+            );
+        }
+    }
     let frames = spec.video.as_ref().map(|v| {
         let mut f = frames(v, dialect, ctx.filters);
         // Last, on the frames the encoder takes. A build without the
@@ -676,12 +708,12 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     }
     let stdout = !spec.tracks.is_empty();
     if stdout {
-        side(&mut out, &spec.tracks, spec.attachments, spec.covers, spec.kind == PassKind::Remux);
+        side(&mut out, spec);
     }
     if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
         return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
     }
-    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && (spec.attachments || spec.covers) })
+    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && (spec.attachments || spec.covers), written: out.written })
 }
 
 /// The name of the device a pass opens itself (`-init_hw_device`).
@@ -732,6 +764,11 @@ fn formats(list: &[&str]) -> String {
 fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
     let plain = Frames { open: None, download: false, steps: vec![] };
     let Some(family) = v.encoder.family() else {
+        if v.expert.is_some() {
+            // The operator's arguments choose the software encoder's
+            // format (`-pix_fmt`).
+            return plain;
+        }
         return match v.bit_depth {
             BitDepth::Ten => Frames { steps: vec![formats(SOFTWARE_TEN)], ..plain },
             BitDepth::Eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
@@ -769,6 +806,10 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
     // `1/frame rate`, rounds a mixed-rate or late-starting source's frames
     // onto one tick. Encoders still read the frame rate for rate control.
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
+    if let Some(args) = &v.expert {
+        expert_video(out, v, args, steps, dialect);
+        return;
+    }
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     if v.crop_even {
         // Before the format conversion, on the decoded picture: the last
@@ -873,6 +914,54 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // signal stops the pass instead of being written without it.
         out.opt("-dolbyvision", "1");
     }
+    segment_output(out, v, dialect);
+}
+
+/// An Expert video: the pass's trim, the operator's filter chain and the
+/// upload to the encoder's device in one `-vf`, then the operator's other
+/// options, which name the encoder. The pass's key frames and segments come
+/// after them, so the operator's options cannot move a cut.
+fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String], dialect: &Dialect) {
+    let (written, rest) = crate::expert::video_filter(args);
+    let before: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    for f in before.iter().chain(steps) {
+        let name = f.split('=').next().unwrap_or_default();
+        if !out.used.iter().any(|u| u == name) {
+            out.used.push(name.to_string());
+        }
+    }
+    let mut value = before.join(",");
+    let mut within = None;
+    if let Some(w) = written.filter(|w| !w.is_empty()) {
+        if !value.is_empty() {
+            value.push(',');
+        }
+        within = Some(value.len()..value.len() + w.len());
+        value.push_str(w);
+    }
+    if !steps.is_empty() {
+        if !value.is_empty() {
+            value.push(',');
+        }
+        value.push_str(&steps.join(","));
+    }
+    if !value.is_empty() {
+        out.push("-vf");
+        let whole = within.as_ref().is_some_and(|r| r.start == 0 && r.end == value.len());
+        out.push(value);
+        if let Some(r) = within {
+            *out.written.last_mut().expect("pushed") = if whole { Written::Whole } else { Written::Within(r) };
+        }
+    }
+    for a in rest {
+        out.written(a);
+    }
+    segment_output(out, v, dialect);
+}
+
+/// The forced key frames and the segment muxer every encoded video ends
+/// with.
+fn segment_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect) {
     if let Some(every) = v.cut_every_us {
         // `t` counts from the first frame the encoder is given: the frame
         // the segment muxer counts its cuts from.
@@ -942,7 +1031,7 @@ pub fn constant_quality_args(encoder: VideoEncoder, value: u8) -> Option<Vec<Str
         return Some(vec!["-cq".into(), value.to_string()]);
     }
     encoder.quality_range()?;
-    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     quality(&mut out, encoder, value);
     Some(out.argv)
 }
@@ -974,10 +1063,17 @@ fn svt_level_of_parallelism(cores: u16) -> u8 {
     }
 }
 
-fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, remux: bool) {
+fn side(out: &mut Out, spec: &PassSpec) {
+    let (tracks, attachments, covers, remux) = (&spec.tracks[..], spec.attachments, spec.covers, spec.kind == PassKind::Remux);
     for t in tracks {
         let Some(named) = t.source_stream() else { continue };
         out.opt("-map", if t.stream_id().is_some() { format!("0:i:{named}") } else { format!("0:{named}") });
+    }
+    // Before the pass's own codec options, which name each copied track
+    // and so win over the operator's (`-c:a`) for it: the last option that
+    // matches a stream is the one ffmpeg takes.
+    for a in &spec.audio_arguments {
+        out.written(a);
     }
     if remux {
         // The joined file gets its chapters and title from Scryer; each
@@ -1054,6 +1150,8 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
                 }
             }
             SideTrack::Lpcm { .. } => out.opt(&format!("-c:{i}"), FLAC_ENCODER),
+            // Encoded as the operator's audio arguments say.
+            SideTrack::Audio { .. } => {}
             SideTrack::Truehd { .. } => {
                 out.opt(&format!("-c:{i}"), "copy");
                 // The AC-3 core, copied for the join to leave out: never
