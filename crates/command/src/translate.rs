@@ -494,15 +494,20 @@ fn x265_mastering(m: &MasteringDisplay) -> String {
 /// primaries and matrix (stated, so an untagged source maps too) and makes
 /// the picture linear with 1.0 at 100 cd/m²; the second converts its
 /// primaries to BT.709 in linear light; `tonemap` maps it; the third makes
-/// it BT.709 with limited range. The operator is Möbius with no
+/// it BT.709 with limited range, encoded with the inverse of BT.1886's
+/// EOTF (zimg's display-referred default), so an SDR display shows the
+/// light the tone map made. The operator is Möbius with no
 /// desaturation: it keeps the picture linear up to 30 cd/m² and compresses
 /// only what is brighter, so neither the shadows are lifted nor the mid
 /// tones darkened, and bright saturated colours keep their saturation. The
 /// peak is stated: once the first `zscale` has changed the transfer, it
 /// drops the frames' colour-dependent side data (mastering display,
-/// content light, HDR10+, Dolby Vision), which is also what keeps them out
-/// of the encode, and `tonemap` would then assume 1000 cd/m² for every
-/// title.
+/// content light, HDR10+, Dolby Vision), and `tonemap` would then assume
+/// 1000 cd/m² for every title. `zscale` leaves the stream-wide copies of
+/// the mastering display and content light on the graph's links, which
+/// ffmpeg hands the encoder (`decoded_side_data`) and the encoders write
+/// into the SDR stream, so `sidedata` deletes both (`f_sidedata.c`
+/// removes them from the link as well as the frames).
 fn tonemap_chain(t: &Tonemap) -> Vec<String> {
     let transfer = match t.source {
         TonemapSource::Hlg => "arib-std-b67",
@@ -524,6 +529,8 @@ fn tonemap_chain(t: &Tonemap) -> Vec<String> {
         filter("zscale", &[("primaries", "bt709".into())]),
         filter("tonemap", &[("tonemap", "mobius".into()), ("desat", "0".into()), ("peak", decimal(t.peak().into(), 100, 2))]),
         filter("zscale", &[("transfer", "bt709".into()), ("matrix", "bt709".into()), ("range", "tv".into())]),
+        filter("sidedata", &[("mode", "delete".into()), ("type", "MASTERING_DISPLAY_METADATA".into())]),
+        filter("sidedata", &[("mode", "delete".into()), ("type", "CONTENT_LIGHT_LEVEL".into())]),
     ]
 }
 

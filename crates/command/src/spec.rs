@@ -427,8 +427,7 @@ pub struct VideoEncode {
     /// is given them again. The encode is 8 bits unless
     /// [`Self::bit_depth`] asks for ten. With it, `colour` states nothing
     /// but BT.709, and `hdr`, Dolby Vision and Expert arguments are unset.
-    /// Needs the `zscale` and `tonemap` filters; `zscale` drops the side
-    /// data that describes the source's colour. A worker that
+    /// Needs the `zscale`, `tonemap` and `sidedata` filters. A worker that
     /// does not know this field is not given a pass that sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tonemap: Option<Tonemap>,

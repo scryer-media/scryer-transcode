@@ -29,6 +29,7 @@ const EVERY_FILTER: &[&str] = &[
     "setparams",
     "zscale",
     "tonemap",
+    "sidedata",
     "asetpts",
     "atrim",
     "aresample",
@@ -3830,6 +3831,8 @@ fn a_tone_map_follows_the_scale_and_tags_the_picture_bt709() {
          zscale=primaries=bt709,\
          tonemap=tonemap=mobius:desat=0:peak=40.00,\
          zscale=transfer=bt709:matrix=bt709:range=tv,\
+         sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,\
+         sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,\
          format=pix_fmts=yuv420p,\
          setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     );
@@ -3863,7 +3866,7 @@ fn a_tone_map_runs_in_memory_around_a_hardware_encoder() {
     let line = nvenc.argv.join(" ");
     assert!(line.contains("-hwaccel cuda") && !line.contains("-hwaccel_output_format"), "{line}");
     assert!(vf(&nvenc).ends_with(
-        ",zscale=transfer=bt709:matrix=bt709:range=tv,format=pix_fmts=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        ",sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,format=pix_fmts=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     ));
     let vaapi = linux(&pass(SourceFormat::Matroska, 0, Some(mapped(VideoEncoder::HevcVaapi, hw(Some("gpu0")))), vec![])).unwrap();
     let line = vaapi.argv.join(" ");
@@ -3916,7 +3919,7 @@ fn a_tone_map_is_refused_by_code() {
     assert_eq!(linux(&spec).unwrap_err().code, codes::EXPERT_ARGUMENTS);
     // A build without the filters.
     let spec = tuned(VideoEncoder::X265, |v| v.tonemap = pq(None));
-    for missing in ["zscale", "tonemap"] {
+    for missing in ["zscale", "tonemap", "sidedata"] {
         let without = listing(&[missing]);
         let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
         assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(missing)));
