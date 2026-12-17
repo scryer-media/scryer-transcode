@@ -725,7 +725,15 @@ pub struct CompareCommands {
 /// `copied` is the absolute path the copy is written to (the pass's folder
 /// and [`crate::compare::COMPARE_SOURCE_FILE`]), which the encode reads.
 /// Both commands run in the pass's folder and write their file there.
-pub fn translate_compare(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, copied: &str) -> Result<CompareCommands, Refusal> {
+/// `bitstream_filters` is the ffmpeg's listing when it was read: the copy
+/// names its Annex B filter unless the listing is known not to have it.
+pub fn translate_compare(
+    spec: &PassSpec,
+    dialect: &Dialect,
+    ctx: &PassContext,
+    copied: &str,
+    bitstream_filters: Option<&[String]>,
+) -> Result<CompareCommands, Refusal> {
     spec.validate()?;
     if spec.kind != PassKind::Compare {
         return no(codes::SPEC, "not a comparison");
@@ -749,6 +757,17 @@ pub fn translate_compare(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
     source_input(&mut out, ctx.input);
     out.opt("-map", video_map(v));
     out.all(["-an", "-sn", "-dn", "-c:v", "copy"]);
+    // A source may carry its parameter sets only in its packets, which
+    // Matroska allows and an MP4 header cannot be written without. Through
+    // the Annex B filter the muxer finds them and writes the header.
+    let annexb = match codec {
+        crate::compare::CompareCodec::Hevc => Some("hevc_mp4toannexb"),
+        crate::compare::CompareCodec::H264 => Some("h264_mp4toannexb"),
+        _ => None,
+    };
+    if let Some(name) = annexb.filter(|name| bitstream_filters.is_none_or(|l| l.iter().any(|n| n == name))) {
+        out.opt("-bsf:v", name);
+    }
     if codec == crate::compare::CompareCodec::Hevc {
         // The tag browsers play HEVC under; the MP4 muxer's own is `hev1`.
         out.opt("-tag:v", "hvc1");
