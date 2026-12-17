@@ -13,7 +13,7 @@ use scryer_transcode_command::{PassSpec, SideTrack, Source, SourceFormat, TrialE
 use scryer_transcode_link::api::UNIT;
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::log::Level;
-use scryer_transcode_link::messages::{Notice, PassEnd, PrefetchUnit, Push, TRIAL_WORKER_BUSY};
+use scryer_transcode_link::messages::{Notice, PassEnd, PrefetchUnit, Push, TRIAL_CANCELLED, TRIAL_WORKER_BUSY};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::WorkerConfig;
@@ -140,9 +140,24 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
     std::fs::create_dir(&other).unwrap();
     std::fs::write(other.join("file"), b"kept").unwrap();
 
+    // A trial that runs on is cancelled by the core: its ffmpeg is ended,
+    // its folder goes, and the worker takes the next trial. A cancel for a
+    // trial that does not run changes nothing.
+    std::fs::write(dir.join("hold"), b"").unwrap();
+    core.push(&trial("trial-c"), &[]).await.unwrap();
+    let cancelled = PathBuf::from(take(&dir, "cwd").await);
+    let pid = take(&dir, "pid").await;
+    assert!(runs(&pid));
+    core.push(&Push::CancelTrial { trial: "trial-other".into() }, &[]).await.unwrap();
+    core.push(&Push::CancelTrial { trial: "trial-c".into() }, &[]).await.unwrap();
+    let TrialEnd::Refused { code, .. } = trial_end(&core, "trial-c").await else { panic!("the trial was not cancelled") };
+    assert_eq!(code, TRIAL_CANCELLED);
+    assert!(!runs(&pid), "the cancelled trial's ffmpeg still runs");
+    assert!(!cancelled.exists(), "{} is left", cancelled.display());
+    assert_eq!(std::fs::read(neighbour.join("file")).unwrap(), b"kept");
+
     // A trial that runs on, and a job pushed meanwhile: the trial is
     // stopped and its ffmpeg ended before the job's pass runs.
-    std::fs::write(dir.join("hold"), b"").unwrap();
     core.push(&trial("trial-2"), &[]).await.unwrap();
     let second = PathBuf::from(take(&dir, "cwd").await);
     let pid = take(&dir, "pid").await;

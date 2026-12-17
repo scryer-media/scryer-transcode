@@ -58,7 +58,7 @@ use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, Ran,
-    SourceMode, SourceUse, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
+    SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
@@ -228,7 +228,7 @@ pub struct Worker {
     /// A trial of Expert arguments is running.
     trialing: AtomicBool,
     /// The running trial: what stops it, and its task. A job taken stops it.
-    trial: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
+    trial: Mutex<Option<RunningTrial>>,
     /// True while a job is held: rechecks wait for false.
     busy: watch::Sender<bool>,
     recheck_now: Notify,
@@ -1161,13 +1161,25 @@ impl Worker {
                 }
                 let me = self.clone();
                 let stop = self.shutdown.child_token();
-                let stopped = stop.clone();
+                let cancelled = CancellationToken::new();
+                let (id, stopped, asked) = (trial.clone(), stop.clone(), cancelled.clone());
                 let task = tokio::spawn(async move {
-                    let end = me.run_trial(&trial, &spec, stopped).await;
+                    let end = me.run_trial(&trial, &spec, stopped, asked).await;
                     me.trialing.store(false, Ordering::SeqCst);
                     me.notify(Notice::TrialEnded { trial, end: sendable(end) });
                 });
-                *self.trial.locked() = Some((stop, task));
+                *self.trial.locked() = Some(RunningTrial { id, stop, cancelled, task });
+            }
+            Push::CancelTrial { trial } => {
+                let running = {
+                    let mut held = self.trial.locked();
+                    if held.as_ref().is_some_and(|t| t.id == trial) { held.take() } else { None }
+                };
+                if let Some(running) = running {
+                    self.log.info("worker::trial", "the trial was cancelled by the core");
+                    running.cancelled.cancel();
+                    self.end_trial(running).await;
+                }
             }
             Push::Recheck | Push::LogLevel { .. } | Push::Unknown => {}
         }
@@ -1177,17 +1189,25 @@ impl Worker {
     /// and its folder is gone. Its end is sent as refused, busy.
     async fn stop_trial(&self) {
         let running = self.trial.locked().take();
-        let Some((stop, task)) = running else { return };
-        stop.cancel();
-        if tokio::time::timeout(self.cfg.timeouts.request, task).await.is_err() {
+        if let Some(running) = running {
+            self.end_trial(running).await;
+        }
+    }
+
+    /// Stop `running` and wait until its ffmpeg has ended and its folder is
+    /// gone.
+    async fn end_trial(&self, running: RunningTrial) {
+        running.stop.cancel();
+        if tokio::time::timeout(self.cfg.timeouts.request, running.task).await.is_err() {
             self.log.warn("worker::trial", "the stopped trial did not end in time");
         }
     }
 
     /// Run a trial of Expert arguments in its own folder under
     /// [`TRIAL_ROOT`], which is removed when it ends. `stop` ends it early,
-    /// when the worker takes a job or shuts down.
-    async fn run_trial(&self, trial: &str, spec: &TrialSpec, stop: CancellationToken) -> TrialEnd {
+    /// when the worker takes a job or shuts down, or when the core cancelled
+    /// it (`cancelled` is then set too).
+    async fn run_trial(&self, trial: &str, spec: &TrialSpec, stop: CancellationToken, cancelled: CancellationToken) -> TrialEnd {
         let (release, listed) = {
             let f = self.facts.locked();
             let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
@@ -1234,11 +1254,13 @@ impl Worker {
         let end = scryer_transcode_run::trial::run_trial_until(&mut cmd, Duration::from_secs(TRIAL_WALL_SECONDS), stop.cancelled()).await;
         // Only this trial's folder: it was made empty for it.
         let _ = tokio::task::spawn_blocking(move || remove_trial_dir(&dir)).await;
-        end.unwrap_or_else(|| TrialEnd::Refused {
-            code: TRIAL_WORKER_BUSY.into(),
-            detail: "the trial was stopped: the worker took a job or is shutting down".into(),
-            argument: None,
-            accepted: None,
+        end.unwrap_or_else(|| {
+            let (code, detail) = if cancelled.is_cancelled() {
+                (TRIAL_CANCELLED, "the trial was cancelled")
+            } else {
+                (TRIAL_WORKER_BUSY, "the trial was stopped: the worker took a job or is shutting down")
+            };
+            TrialEnd::Refused { code: code.into(), detail: detail.into(), argument: None, accepted: None }
         })
     }
 
@@ -2148,6 +2170,15 @@ fn jitter(d: Duration) -> Duration {
     half + half.mul_f64(r as f64 / 1000.0)
 }
 
+/// The trial that runs: its id, what stops it, and its task. `cancelled` is
+/// set as well when the core asked for the stop.
+struct RunningTrial {
+    id: String,
+    stop: CancellationToken,
+    cancelled: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
 /// A push's kind for the control-push counter.
 fn push_kind(p: &Push) -> &'static str {
     match p {
@@ -2159,6 +2190,7 @@ fn push_kind(p: &Push) -> &'static str {
         Push::LogLevel { .. } => "log_level",
         Push::ReleaseParked { .. } => "release_parked",
         Push::Trial { .. } => "trial",
+        Push::CancelTrial { .. } => "cancel_trial",
         Push::Unknown => "unknown",
     }
 }

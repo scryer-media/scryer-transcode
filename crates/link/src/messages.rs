@@ -76,6 +76,11 @@ pub enum Push {
     /// [`TRIAL_WORKER_BUSY`] without running it. Sent only to a worker whose
     /// check-in sets `trials`.
     Trial { trial: String, spec: scryer_transcode_command::TrialSpec },
+    /// Stop the trial `trial` when it is the one running: its ffmpeg is
+    /// ended and it answers [`Notice::TrialEnded`] with [`TRIAL_CANCELLED`].
+    /// A trial that does not run is not affected. A worker that does not
+    /// know the push ignores it, and the trial runs to its end.
+    CancelTrial { trial: String },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
@@ -87,6 +92,9 @@ pub const TRIAL_WORKER_BUSY: &str = "TRIAL_WORKER_BUSY";
 /// [`scryer_transcode_command::TrialEnd::Refused`] code of a worker that
 /// could not run the trial: its ffmpeg or scratch is not usable.
 pub const TRIAL_WORKER_UNABLE: &str = "TRIAL_WORKER_UNABLE";
+/// [`scryer_transcode_command::TrialEnd::Refused`] code of a trial the
+/// core stopped ([`Push::CancelTrial`]).
+pub const TRIAL_CANCELLED: &str = "TRIAL_CANCELLED";
 
 /// What the worker sends up the control stream (the request body of
 /// `POST /v1/control`), framed by [`encode_notice`] and read with
@@ -878,6 +886,11 @@ mod tests {
         // An older worker reads it as a push it does not know.
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(json["push"], "trial");
+        let cancel = Push::CancelTrial { trial: "trial-1".into() };
+        let mut r = PushReader::default();
+        r.feed(&encode_push(&cancel, b"").unwrap());
+        assert_eq!(r.next_push().unwrap().unwrap().0, cancel);
+        assert_eq!(serde_json::to_value(&cancel).unwrap()["push"], "cancel_trial");
 
         let ended = |end: TrialEnd| Notice::TrialEnded { trial: "trial-1".into(), end };
         let failed = |log_tail: &str| ended(TrialEnd::Failed { exit_code: Some(1), log_tail: log_tail.into() });
@@ -886,6 +899,7 @@ mod tests {
             failed("[error] one\n[error] two\n"),
             failed(&"x".repeat(TRIAL_LOG_KEEP)),
             ended(TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail: "busy".into(), argument: None, accepted: None }),
+            ended(TrialEnd::Refused { code: TRIAL_CANCELLED.into(), detail: "stopped".into(), argument: None, accepted: None }),
         ] {
             let mut r = NoticeReader::default();
             r.feed(&encode_notice(&n).unwrap());
