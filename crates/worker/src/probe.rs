@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use scryer_transcode_command::{Decode, Dialect, Hwaccel, Os, PassSpec, VideoEncoder};
+use scryer_transcode_command::{Decode, Dialect, Hwaccel, Os, PassSpec, VideoEncode, VideoEncoder};
 use scryer_transcode_link::checkin::{
     EncoderDepths, Ffmpeg, FfmpegSource, GpuDevice, GpuVendor, Hardware, HwProbe, MAX_DEVICES, MAX_PROBES, MediaKind, ProbeFailure, ProbeKind,
     VideoEncoderDetail,
@@ -114,7 +114,8 @@ pub struct Probed {
     /// Video encoders (software listed, hardware proven) the worker can run.
     pub software_video: usize,
     pub hardware_video: usize,
-    /// Device-side conversions to P010 that ran here.
+    /// Device-side conversions (to P010, and to NV12 for H.264) that ran
+    /// here.
     pub conversions: Vec<DeviceConversion>,
 }
 
@@ -343,24 +344,69 @@ async fn probe_decode(
     HwProbe { kind: ProbeKind::Decode, name: codec.into(), family, device: node.map(|n| n.0.to_string()), failure }
 }
 
-/// A family's device-side conversion from 8 bits to P010 that ran on this
-/// machine: decoded on the device, converted there and encoded at 10 bits.
-/// `device` is the render node id it ran on, for families that need one.
+/// A family's device-side conversion that ran on this machine: decoded on
+/// the device, converted there to `format` and encoded. `device` is the
+/// render node id it ran on, for families that need one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceConversion {
     pub family: HwFamily,
     pub device: Option<String>,
+    pub format: ConversionFormat,
+}
+
+/// What a device-side converter makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversionFormat {
+    /// 10 bits, for a 10-bit pass: from an 8-bit sample, encoded by an
+    /// encoder of the family proven at 10 bits.
+    P010,
+    /// 8 bits, for an H.264 pass: from a 10-bit sample where one can be
+    /// made, encoded by an H.264 encoder of the family.
+    Nv12,
+}
+
+impl ConversionFormat {
+    fn pix_fmt(self) -> &'static str {
+        match self {
+            Self::P010 => "p010le",
+            Self::Nv12 => "nv12",
+        }
+    }
+
+    /// The format a hardware-decoded pass would have the family's
+    /// converter make: NV12 for H.264, P010 for a 10-bit pass, none for a
+    /// pass whose frames stay as decoded or are tone-mapped in memory.
+    pub fn for_pass(v: &VideoEncode) -> Option<Self> {
+        if v.tonemap.is_some() {
+            None
+        } else if v.encoder.codec() == Some(scryer_transcode_command::Codec::H264) {
+            Some(Self::Nv12)
+        } else if v.bit_depth == scryer_transcode_command::BitDepth::Ten {
+            Some(Self::P010)
+        } else {
+            None
+        }
+    }
 }
 
 /// Frames a conversion probe encodes.
 const CONVERSION_FRAMES: &str = "5";
 
-/// The conversion probe for `family`, spelled as a 10-bit pass that decodes
-/// on the device spells it: the family's decode path with frames left on
-/// the device, its converter to `p010le`, and `encoder`, one of the
-/// family's encoders proven at 10 bits. None for a family without a
-/// converter or a decode path on this OS.
-pub fn conversion_args(dialect: &Dialect, family: HwFamily, encoder: &str, node: Option<&str>, sample: &Path, out: &Path) -> Option<Vec<String>> {
+/// The conversion probe for `family`, spelled as a pass that decodes on the
+/// device spells it: the family's decode path with frames left on the
+/// device, its converter to `format`, and `encoder`: for P010 one of the
+/// family's encoders proven at 10 bits, for NV12 one of its H.264
+/// encoders. None for a family without a converter or a decode path on
+/// this OS.
+pub fn conversion_args(
+    dialect: &Dialect,
+    family: HwFamily,
+    format: ConversionFormat,
+    encoder: &str,
+    node: Option<&str>,
+    sample: &Path,
+    out: &Path,
+) -> Option<Vec<String>> {
     let converter = dialect.device_format(family)?;
     let Hwaccel { name: accel, output_format } = dialect.hwaccel(family)?;
     let mut a = strings(&["-nostdin", "-hide_banner", "-v", "error", "-y", "-hwaccel", accel]);
@@ -369,9 +415,12 @@ pub fn conversion_args(dialect: &Dialect, family: HwFamily, encoder: &str, node:
     }
     a.extend(strings(&["-hwaccel_output_format", output_format, "-i"]));
     a.push(sample.to_string_lossy().into_owned());
-    a.extend(strings(&["-frames:v", CONVERSION_FRAMES, "-vf", &format!("{converter}=format=p010le"), "-c:v", encoder]));
-    if encoder.starts_with("hevc_") {
+    a.extend(strings(&["-frames:v", CONVERSION_FRAMES, "-vf", &format!("{converter}=format={}", format.pix_fmt()), "-c:v", encoder]));
+    if format == ConversionFormat::P010 && encoder.starts_with("hevc_") {
         a.extend(strings(&["-profile:v", "main10"]));
+    }
+    if encoder.starts_with("h264_") {
+        a.extend(strings(&["-profile:v", "high"]));
     }
     if family == HwFamily::Nvenc {
         a.extend(strings(&scryer_transcode_command::NVENC_QUALITY));
@@ -382,40 +431,82 @@ pub fn conversion_args(dialect: &Dialect, family: HwFamily, encoder: &str, node:
 }
 
 /// The filter listing a pass is translated with: a family's device-side
-/// converter stays only where its conversion probe passed for the family
-/// and device the pass decodes on, so every other pass converts in memory.
+/// converter stays only where its conversion probe passed for the family,
+/// the device the pass decodes on and the format the pass converts to, so
+/// every other pass converts in memory.
 pub fn pass_filters(listed: &[String], dialect: &Dialect, spec: &PassSpec, proven: &[DeviceConversion]) -> Vec<String> {
     let pass = spec.video.as_ref().and_then(|v| match &v.decode {
-        Decode::Hardware { device } => v.encoder.family().map(|f| (f, device.as_deref())),
+        Decode::Hardware { device } => v.encoder.family().map(|f| (f, device.as_deref(), ConversionFormat::for_pass(v))),
         _ => None,
     });
-    let ran = |f: HwFamily| pass.is_some_and(|(family, device)| family == f && proven.iter().any(|c| c.family == f && c.device.as_deref() == device));
+    let ran = |f: HwFamily| {
+        pass.is_some_and(|(family, device, format)| {
+            family == f && proven.iter().any(|c| c.family == f && c.device.as_deref() == device && Some(c.format) == format)
+        })
+    };
     let unproven: Vec<&str> = HwFamily::ALL.into_iter().filter(|f| !ran(*f)).filter_map(|f| dialect.device_format(f)).collect();
     listed.iter().filter(|name| !unproven.contains(&name.as_str())).cloned().collect()
 }
 
-/// Run each family's conversion probe once per device, with an encoder of
-/// the family proven at 10 bits there. A failure leaves the family's
-/// encoders as proven as they were; its passes convert in memory.
-async fn probe_conversions(ffmpeg: &Path, dir: &Path, dialect: &Dialect, depths: &[EncoderDepths], nodes: &[(String, String)]) -> Vec<DeviceConversion> {
-    let mut tried: Vec<(HwFamily, Option<String>)> = Vec::new();
+/// Run each family's conversion probes once per device and format: to
+/// P010 with an encoder of the family proven at 10 bits there, from the
+/// 8-bit H.264 sample; to NV12 with an H.264 encoder of the family, from a
+/// 10-bit HEVC sample when `encoders` lists libx265 (else the H.264
+/// sample). A failure leaves the family's encoders as proven as they were;
+/// its passes convert in memory.
+async fn probe_conversions(
+    ffmpeg: &Path,
+    dir: &Path,
+    dialect: &Dialect,
+    depths: &[EncoderDepths],
+    nodes: &[(String, String)],
+    encoders: &[String],
+) -> Vec<DeviceConversion> {
+    let mut tried: Vec<(HwFamily, Option<String>, ConversionFormat)> = Vec::new();
     let mut passed = Vec::new();
-    let Some(sample) = make_sample(ffmpeg, dir, "h264", &[], &[]).await else { return passed };
-    for d in depths.iter().filter(|d| d.bit_depths.contains(&10)) {
-        let key = (d.family, d.device.clone());
-        if tried.contains(&key) {
-            continue;
-        }
-        let node = d.device.as_ref().and_then(|id| nodes.iter().find(|(n, _)| n == id)).map(|(_, path)| path.as_str());
-        let out = dir.join(format!("conv-{:?}-{}.mkv", d.family, d.device.as_deref().unwrap_or("none")));
-        let _ = std::fs::remove_file(&out);
-        let Some(args) = conversion_args(dialect, d.family, &d.encoder, node, &sample, &out) else { continue };
-        tried.push(key);
-        if run(ffmpeg, &args, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&out) > 0 {
-            passed.push(DeviceConversion { family: d.family, device: d.device.clone() });
+    let Some(eight) = make_sample(ffmpeg, dir, "h264", &[], &[]).await else { return passed };
+    let wants = |d: &EncoderDepths, format: ConversionFormat| match format {
+        ConversionFormat::P010 => d.bit_depths.contains(&10),
+        ConversionFormat::Nv12 => d.encoder.starts_with("h264_"),
+    };
+    let mut ten = None;
+    if depths.iter().any(|d| wants(d, ConversionFormat::Nv12)) {
+        ten = make_ten_bit_sample(ffmpeg, dir, encoders).await;
+    }
+    for format in [ConversionFormat::P010, ConversionFormat::Nv12] {
+        let sample = match format {
+            ConversionFormat::Nv12 => ten.as_ref().unwrap_or(&eight),
+            ConversionFormat::P010 => &eight,
+        };
+        for d in depths.iter().filter(|d| wants(d, format)) {
+            let key = (d.family, d.device.clone(), format);
+            if tried.contains(&key) {
+                continue;
+            }
+            let node = d.device.as_ref().and_then(|id| nodes.iter().find(|(n, _)| n == id)).map(|(_, path)| path.as_str());
+            let out = dir.join(format!("conv-{:?}-{}-{}.mkv", d.family, d.device.as_deref().unwrap_or("none"), format.pix_fmt()));
+            let _ = std::fs::remove_file(&out);
+            let Some(args) = conversion_args(dialect, d.family, format, &d.encoder, node, sample, &out) else { continue };
+            tried.push(key);
+            if run(ffmpeg, &args, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&out) > 0 {
+                passed.push(DeviceConversion { family: d.family, device: d.device.clone(), format });
+            }
         }
     }
     passed
+}
+
+/// A one-second 10-bit HEVC sample made with libx265, when `encoders`
+/// lists it.
+async fn make_ten_bit_sample(ffmpeg: &Path, dir: &Path, encoders: &[String]) -> Option<PathBuf> {
+    if !encoders.iter().any(|e| e == "libx265") {
+        return None;
+    }
+    let path = dir.join("sample-hevc-10.mkv");
+    let mut a =
+        strings(&["-nostdin", "-hide_banner", "-v", "error", "-y", "-filter_complex", &format!("{SAMPLE_SOURCE},format=yuv420p10le"), "-c:v", "libx265"]);
+    a.push(path.to_string_lossy().into_owned());
+    (run(ffmpeg, &a, PROBE_TIMEOUT).await.is_ok_and(|r| r.success) && file_len(&path) > 0).then_some(path)
 }
 
 /// A hardware encoder whose encode probe passed: name, family and the
@@ -546,7 +637,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     }
     encoder_depths.truncate(MAX_PROBES);
     if let Some(dialect) = dialect.as_ref() {
-        p.conversions = probe_conversions(ffmpeg, dir, dialect, &encoder_depths, &nodes).await;
+        p.conversions = probe_conversions(ffmpeg, dir, dialect, &encoder_depths, &nodes, &names).await;
     }
     // Decode probes: every hardware decode path of a family the worker
     // knows, spelled as passes will spell it.
@@ -758,12 +849,14 @@ esac
         let vaapi = hardware_pass(VideoEncoder::HevcVaapi, Some("renderD128"));
         // Nothing proven: every converter leaves, every other filter stays.
         assert_eq!(pass_filters(&listed, &dialect, &nvenc, &[]), names(&["format", "hwupload", "setparams"]));
-        let proven =
-            [DeviceConversion { family: HwFamily::Nvenc, device: None }, DeviceConversion { family: HwFamily::Vaapi, device: Some("renderD129".into()) }];
+        let proven = [
+            DeviceConversion { family: HwFamily::Nvenc, device: None, format: ConversionFormat::P010 },
+            DeviceConversion { family: HwFamily::Vaapi, device: Some("renderD129".into()), format: ConversionFormat::P010 },
+        ];
         assert_eq!(pass_filters(&listed, &dialect, &nvenc, &proven), names(&["format", "hwupload", "scale_cuda", "setparams"]));
         // Proven on another render node is not proven on this one.
         assert_eq!(pass_filters(&listed, &dialect, &vaapi, &proven), names(&["format", "hwupload", "setparams"]));
-        let on_d128 = [DeviceConversion { family: HwFamily::Vaapi, device: Some("renderD128".into()) }];
+        let on_d128 = [DeviceConversion { family: HwFamily::Vaapi, device: Some("renderD128".into()), format: ConversionFormat::P010 }];
         assert_eq!(pass_filters(&listed, &dialect, &vaapi, &on_d128), names(&["format", "hwupload", "scale_vaapi", "setparams"]));
     }
 
@@ -789,7 +882,7 @@ esac
         let unproven = argv(&[]);
         assert!(!unproven.contains("scale_cuda") && unproven.contains("format=pix_fmts=p010le"), "{unproven}");
         assert!(!unproven.contains("-hwaccel_output_format"), "{unproven}");
-        let proven = argv(&[DeviceConversion { family: HwFamily::Nvenc, device: None }]);
+        let proven = argv(&[DeviceConversion { family: HwFamily::Nvenc, device: None, format: ConversionFormat::P010 }]);
         assert!(proven.contains("scale_cuda=format=p010le") && proven.contains("-hwaccel_output_format cuda"), "{proven}");
     }
 
@@ -797,27 +890,29 @@ esac
     fn the_conversion_probe_decodes_converts_and_encodes_on_the_device() {
         let dialect = Dialect::for_build(Some(scryer_transcode_command::FFMPEG_FLOOR), Os::Linux).unwrap();
         let (sample, out) = (Path::new("/p/sample-h264.mkv"), Path::new("/p/conv.mkv"));
-        let a = conversion_args(&dialect, HwFamily::Nvenc, "hevc_nvenc", None, sample, out).unwrap().join(" ");
+        let a = conversion_args(&dialect, HwFamily::Nvenc, ConversionFormat::P010, "hevc_nvenc", None, sample, out).unwrap().join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda -i /p/sample-h264.mkv"), "{a}");
         assert!(a.contains("-frames:v 5 -vf scale_cuda=format=p010le -c:v hevc_nvenc -profile:v main10 -rc-lookahead 32 -spatial-aq 1"), "{a}");
         assert!(a.ends_with("-f matroska /p/conv.mkv"), "{a}");
-        let v = conversion_args(&dialect, HwFamily::Vaapi, "av1_vaapi", Some("/dev/dri/renderD128"), sample, out).unwrap().join(" ");
+        let v = conversion_args(&dialect, HwFamily::Vaapi, ConversionFormat::P010, "av1_vaapi", Some("/dev/dri/renderD128"), sample, out).unwrap().join(" ");
         assert!(v.contains("-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi"), "{v}");
         assert!(v.contains("-vf scale_vaapi=format=p010le -c:v av1_vaapi -f matroska"), "{v}");
-        let q = conversion_args(&dialect, HwFamily::Qsv, "hevc_qsv", Some("/dev/dri/renderD128"), sample, out).unwrap().join(" ");
+        let q = conversion_args(&dialect, HwFamily::Qsv, ConversionFormat::P010, "hevc_qsv", Some("/dev/dri/renderD128"), sample, out).unwrap().join(" ");
         assert!(q.contains("-hwaccel qsv -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format qsv") && q.contains("-vf vpp_qsv=format=p010le"), "{q}");
         let w = Dialect::for_build(Some(scryer_transcode_command::FFMPEG_FLOOR), Os::Windows).unwrap();
-        let amf = conversion_args(&w, HwFamily::Amf, "hevc_amf", None, sample, out).unwrap().join(" ");
+        let amf = conversion_args(&w, HwFamily::Amf, ConversionFormat::P010, "hevc_amf", None, sample, out).unwrap().join(" ");
         assert!(amf.contains("-hwaccel d3d11va -hwaccel_output_format d3d11") && amf.contains("-vf scale_d3d11=format=p010le"), "{amf}");
         // No converter: Vulkan and VideoToolbox convert in memory only.
-        assert_eq!(conversion_args(&dialect, HwFamily::Vulkan, "hevc_vulkan", None, sample, out), None);
+        assert_eq!(conversion_args(&dialect, HwFamily::Vulkan, ConversionFormat::P010, "hevc_vulkan", None, sample, out), None);
         let mac = Dialect::for_build(Some(scryer_transcode_command::FFMPEG_FLOOR), Os::Macos).unwrap();
-        assert_eq!(conversion_args(&mac, HwFamily::Videotoolbox, "hevc_videotoolbox", None, sample, out), None);
+        assert_eq!(conversion_args(&mac, HwFamily::Videotoolbox, ConversionFormat::P010, "hevc_videotoolbox", None, sample, out), None);
     }
 
     /// A stand-in ffmpeg with NVENC: every encode and decode writes its
-    /// output, except a conversion through `scale_cuda` while `fail-convert`
-    /// exists and a `-cq` encode while `fail-quality` exists.
+    /// output, except a conversion through `scale_cuda` to P010 while
+    /// `fail-convert` exists, one to NV12 while `fail-nv12` exists, and a
+    /// `-cq` encode while `fail-quality` exists. It lists h264_nvenc and
+    /// libx265 while `with-h264` exists.
     #[cfg(unix)]
     fn nvenc_ffmpeg(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -827,15 +922,18 @@ esac
 for last; do :; done
 case "$*" in
 "-hide_banner -version") echo 'ffmpeg version 8.1.1' ;;
-"-hide_banner -encoders") printf 'Encoders:\n ------\n V....D hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)\n' ;;
+"-hide_banner -encoders") printf 'Encoders:\n ------\n V....D hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)\n'; if [ -e {with_h264} ]; then printf ' V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n V....D libx265              libx265 H.265 / HEVC (codec hevc)\n'; fi ;;
 "-hide_banner -hwaccels") printf 'Hardware acceleration methods:\ncuda\n\n' ;;
 "-hide_banner -"*) exit 1 ;;
+*scale_cuda=format=nv12*) [ -e {fail_nv12} ] && exit 1; echo x > "$last" ;;
 *scale_cuda*) [ -e {fail} ] && exit 1; echo x > "$last" ;;
 *" -cq "*) [ -e {fail_quality} ] && exit 1; echo x > "$last" ;;
 *) echo x > "$last" ;;
 esac
 "#,
             fail = fail.display(),
+            fail_nv12 = dir.join("fail-nv12").display(),
+            with_h264 = dir.join("with-h264").display(),
             fail_quality = dir.join("fail-quality").display()
         );
         let ffmpeg = dir.join("ffmpeg");
@@ -850,7 +948,7 @@ esac
         let d = temp("probe-conversion");
         let ffmpeg = nvenc_ffmpeg(&d);
         let ran = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
-        assert_eq!(ran.conversions, [DeviceConversion { family: HwFamily::Nvenc, device: None }]);
+        assert_eq!(ran.conversions, [DeviceConversion { family: HwFamily::Nvenc, device: None, format: ConversionFormat::P010 }]);
         std::fs::write(d.join("fail-convert"), "").unwrap();
         let failed = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
         assert!(failed.conversions.is_empty());
@@ -859,6 +957,50 @@ esac
         assert_eq!(failed.hardware.encoder_depths[0].bit_depths, [8, 10]);
         assert_eq!(failed.hardware.probes, ran.hardware.probes, "the conversion is not one of the reported probes");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The NV12 conversion an H.264 pass makes on the device is probed
+    /// with an H.264 encoder of the family, from a 10-bit sample, and kept
+    /// apart from the P010 one: each pass keeps the converter only where
+    /// its own format ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_nv12_conversion_is_probed_for_h264_apart_from_p010() {
+        let d = temp("probe-nv12");
+        let ffmpeg = nvenc_ffmpeg(&d);
+        std::fs::write(d.join("with-h264"), "").unwrap();
+        let p010 = DeviceConversion { family: HwFamily::Nvenc, device: None, format: ConversionFormat::P010 };
+        let nv12 = DeviceConversion { family: HwFamily::Nvenc, device: None, format: ConversionFormat::Nv12 };
+        let ran = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        assert_eq!(ran.conversions, [p010.clone(), nv12.clone()]);
+        let h264 = ran.hardware.encoder_depths.iter().find(|e| e.encoder == "h264_nvenc").expect("h264_nvenc proven");
+        assert_eq!(h264.bit_depths, [8], "H.264 is not probed at 10 bits");
+        std::fs::write(d.join("fail-nv12"), "").unwrap();
+        let failed = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
+        assert_eq!(failed.conversions, [p010.clone()]);
+        assert_eq!(failed.hardware.encoder_depths, ran.hardware.encoder_depths, "the encoders stay proven");
+        // Each pass keeps the converter only where its format ran.
+        let dialect = Dialect::for_build(Some(scryer_transcode_command::FFMPEG_FLOOR), Os::Linux).unwrap();
+        let listed = names(&["format", "scale_cuda", "setparams"]);
+        let mut h264_pass = hardware_pass(VideoEncoder::H264Nvenc, None);
+        h264_pass.video.as_mut().unwrap().bit_depth = scryer_transcode_command::BitDepth::Source;
+        let ten_pass = hardware_pass(VideoEncoder::HevcNvenc, None);
+        assert_eq!(pass_filters(&listed, &dialect, &h264_pass, &failed.conversions), names(&["format", "setparams"]));
+        assert_eq!(pass_filters(&listed, &dialect, &h264_pass, &ran.conversions), listed);
+        assert_eq!(pass_filters(&listed, &dialect, &ten_pass, &[nv12]), names(&["format", "setparams"]));
+        assert_eq!(pass_filters(&listed, &dialect, &ten_pass, &[p010]), listed);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_nv12_conversion_probe_encodes_h264_at_high() {
+        let dialect = Dialect::for_build(Some(scryer_transcode_command::FFMPEG_FLOOR), Os::Linux).unwrap();
+        let (sample, out) = (Path::new("/p/sample-hevc-10.mkv"), Path::new("/p/conv.mkv"));
+        let a = conversion_args(&dialect, HwFamily::Nvenc, ConversionFormat::Nv12, "h264_nvenc", None, sample, out).unwrap().join(" ");
+        assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda -i /p/sample-hevc-10.mkv"), "{a}");
+        assert!(a.contains("-frames:v 5 -vf scale_cuda=format=nv12 -c:v h264_nvenc -profile:v high -rc-lookahead 32 -spatial-aq 1"), "{a}");
+        let q = conversion_args(&dialect, HwFamily::Qsv, ConversionFormat::Nv12, "h264_qsv", Some("/dev/dri/renderD128"), sample, out).unwrap().join(" ");
+        assert!(q.contains("-vf vpp_qsv=format=nv12 -c:v h264_qsv -profile:v high -f matroska"), "{q}");
     }
 
     #[test]
