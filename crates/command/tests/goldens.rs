@@ -27,6 +27,9 @@ const EVERY_FILTER: &[&str] = &[
     "scale_cuda",
     "scale_d3d11",
     "setparams",
+    "zscale",
+    "tonemap",
+    "sidedata",
     "asetpts",
     "atrim",
     "aresample",
@@ -78,6 +81,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         cut_every_us: None,
         crop_even: false,
         scale: None,
+        tonemap: None,
         dolby_vision_dual_layer: false,
         dolby_vision: false,
         expert: None,
@@ -105,6 +109,7 @@ fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: 
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 
@@ -1854,8 +1859,27 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
         rows.push((e, Os::Linux, Decode::Software, BitDepth::Source, vec![], None));
         rows.push((e, Os::Linux, Decode::Software, BitDepth::Ten, vec![], Some(P010)));
     }
+    // H.264 is 8 bits: the source's depth is converted to it.
+    const NV12: &str = "format=pix_fmts=nv12";
+    rows.push((X264, Os::Linux, Decode::Software, BitDepth::Source, vec![], Some("format=pix_fmts=yuv420p")));
+    rows.push((X264, Os::Linux, Decode::Software, BitDepth::Eight, vec![], Some(SW_EIGHT)));
+    rows.push((H264Vaapi, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("vaapi", true, Some("vaapi")), Some("scale_vaapi=format=nv12")));
+    rows.push((H264Vaapi, Os::Linux, Decode::Software, BitDepth::Source, open("vaapi", None), Some("format=pix_fmts=nv12,hwupload")));
+    rows.push((H264Qsv, Os::Linux, hw(Some("gpu0")), BitDepth::Source, accel("qsv", true, Some("qsv")), Some("vpp_qsv=format=nv12")));
+    rows.push((H264Qsv, Os::Linux, Decode::Software, BitDepth::Source, vec![], Some(NV12)));
+    rows.push((H264Nvenc, Os::Linux, hw(None), BitDepth::Source, accel("cuda", false, Some("cuda")), Some("scale_cuda=format=nv12")));
+    rows.push((H264Nvenc, Os::Windows, Decode::Software, BitDepth::Source, vec![], Some(NV12)));
+    rows.push((H264Videotoolbox, Os::Macos, hw(None), BitDepth::Source, accel("videotoolbox", false, None), Some(NV12)));
+    rows.push((H264Videotoolbox, Os::Macos, Decode::Software, BitDepth::Source, vec![], Some(NV12)));
+    let mut vk = open("vulkan", Some(DEVICE));
+    vk.extend(s(&["-hwaccel", "vulkan", "-hwaccel_device", "tx"]));
+    rows.push((H264Vulkan, Os::Linux, hw(Some("gpu0")), BitDepth::Source, vk, Some("format=pix_fmts=nv12,hwupload")));
+    rows.push((H264Vulkan, Os::Linux, Decode::Software, BitDepth::Source, open("vulkan", None), Some("format=pix_fmts=nv12,hwupload")));
+    rows.push((H264Amf, Os::Windows, hw(None), BitDepth::Source, accel("d3d11va", false, Some("d3d11")), Some("scale_d3d11=format=nv12")));
+    rows.push((H264Amf, Os::Linux, Decode::Software, BitDepth::Source, vec![], Some(NV12)));
     for e in VideoEncoder::ALL {
-        for d in [BitDepth::Source, BitDepth::Ten] {
+        let h264 = e.codec() == Some(Codec::H264);
+        for d in [BitDepth::Source, BitDepth::Ten].into_iter().filter(|d| !h264 || *d == BitDepth::Source) {
             assert!(rows.iter().any(|r| r.0 == e && r.2 == Decode::Software && r.3 == d), "{e:?} {d:?} in software decode");
             assert!(e.is_software() || rows.iter().any(|r| r.0 == e && r.2 != Decode::Software && r.3 == d), "{e:?} {d:?} in hardware decode");
         }
@@ -1869,6 +1893,7 @@ fn every_encoder_gets_its_bit_depth_in_its_familys_way() {
             // software decode.
             if bit_depth == BitDepth::Source
                 && !e.is_software()
+                && e.codec() != Some(Codec::H264)
                 && !(decode == Decode::Software && matches!(e.family(), Some(HwFamily::Vaapi | HwFamily::Vulkan)))
             {
                 assert!(!c.argv.iter().any(|a| a.contains("format=") || a.contains("hw_device")), "{e:?}: {:?}", c.argv);
@@ -2088,7 +2113,7 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
 #[test]
 fn eight_bits_is_refused_where_it_could_be_wrong() {
     use VideoEncoder::*;
-    for e in VideoEncoder::ALL.into_iter().filter(|e| !e.is_software()) {
+    for e in VideoEncoder::ALL.into_iter().filter(|e| !e.is_software() && e.codec() != Some(Codec::H264)) {
         assert_eq!(linux(&depth(e, Decode::Software, BitDepth::Eight)).unwrap_err().code, codes::BIT_DEPTH, "{e:?}");
     }
     let eight = |e: VideoEncoder, colour: Option<Colour>, hdr: Option<Hdr>| {
@@ -2287,9 +2312,9 @@ fn videotoolbox_hdr_needs_scryers_build_and_writes_no_option() {
 }
 
 #[test]
-fn no_pass_names_an_h264_encoder() {
+fn only_an_h264_pass_names_an_h264_encoder() {
     let mut specs: Vec<PassSpec> = CASES.map(case).into();
-    for e in VideoEncoder::ALL {
+    for e in VideoEncoder::ALL.into_iter().filter(|e| e.codec() != Some(Codec::H264)) {
         specs.push(pass(SourceFormat::Matroska, 0, Some(video(e)), vec![copy(1, None)]));
     }
     for release in RELEASES {
@@ -3201,7 +3226,7 @@ fn the_plans_colour_is_set_on_the_frames_without_converting_them() {
     let colour = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
     let vf = |c: &Command| c.argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone());
     let stated = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv";
-    for encoder in VideoEncoder::ALL.iter().copied().filter(|e| e.is_software()) {
+    for encoder in VideoEncoder::ALL.iter().copied().filter(|e| e.is_software() && e.codec() != Some(Codec::H264)) {
         let spec = tuned(encoder, |v| {
             v.colour = Some(colour);
             v.bit_depth = BitDepth::Ten;
@@ -3552,4 +3577,351 @@ fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     subtitles.audio_arguments.push("-sn".into());
     assert_eq!(refused(&subtitles), codes::EXPERT_OPTION);
     assert_eq!(spec.fields_used(), vec![fields::EXPERT_AUDIO, fields::EXPERT_LENGTH]);
+}
+
+/// A comparison of `encoder` over 30 s of an HEVC source from 61.5 s.
+fn comparison(encoder: VideoEncoder) -> PassSpec {
+    let mut spec = pass(SourceFormat::Matroska, 6150, Some(video(encoder)), vec![]);
+    spec.kind = PassKind::Compare;
+    spec.length_us = Some(30_000_000);
+    spec.compare = Some(compare::Compare { source_codec: compare::CompareCodec::Hevc });
+    spec
+}
+
+const COPIED: &str = "/scratch/compare/source.mp4";
+
+fn compare_on(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<CompareCommands, Refusal> {
+    let (d, all) = (devices(), listing(&[]));
+    translate_compare(
+        spec,
+        &Dialect::for_build(Some(release), os).unwrap(),
+        &PassContext {
+            input: Input::Link(URL),
+            devices: &d,
+            filters: Filters::Listed(&all),
+            decoders: Default::default(),
+            encoders: Default::default(),
+            fork: None,
+        },
+        COPIED,
+    )
+}
+
+/// The copy takes the source's video from the key frame at or before the
+/// seek, as it is, into an MP4 file browsers play; the encode reads that
+/// copy from its start into another MP4 file, never into segments, on
+/// every release and OS.
+#[test]
+fn a_comparison_copies_the_stretch_then_encodes_the_copy() {
+    let spec = comparison(VideoEncoder::X265);
+    assert_eq!(spec.fields_used(), vec![fields::COMPARE]);
+    let copy = words(&[
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "level+info",
+        "-progress",
+        "pipe:2",
+        "-ss",
+        "61.50",
+        "-f",
+        "matroska",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+        "-map",
+        "0:V:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-c:v",
+        "copy",
+        "-tag:v",
+        "hvc1",
+        "-t",
+        "30.000000",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        compare::COMPARE_SOURCE_FILE,
+    ]);
+    for release in RELEASES {
+        for os in OSES {
+            let c = compare_on(&spec, release, os).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            assert_eq!(c.copy.argv, copy, "{release} {os:?}");
+            assert!(!c.copy.shown.iter().any(|a| a.contains("127.0.0.1")));
+            let e = &c.encode.argv;
+            let input = e.iter().position(|a| a == "-i").expect("an input");
+            assert_eq!(e[input - 3..=input + 1], words(&["mov", "-protocol_whitelist", "file", "-i", &format!("file:{COPIED}")])[..], "{release} {os:?}");
+            assert!(!e.iter().any(|a| a == "-ss" || a == "segment" || a == "-segment_list"), "{e:?}");
+            assert_eq!(e[e.len() - 7..], words(&["-tag:v", "hvc1", "-movflags", "+faststart", "-f", "mp4", compare::COMPARE_ENCODE_FILE])[..]);
+            assert!(!c.encode.stdout && c.encode.segment_list.is_none() && !c.encode.attachments);
+        }
+    }
+    // An AV1 encode keeps the MP4 muxer's own tag.
+    let av1 = compare_on(&comparison(VideoEncoder::SvtAv1), RELEASES[1], Os::Linux).unwrap();
+    assert!(!av1.encode.argv.iter().any(|a| a == "-tag:v"));
+    assert!(av1.encode.argv.iter().any(|a| a == "libsvtav1"));
+    // An H.264 source keeps the MP4 muxer's own tag on the copy.
+    let mut h264 = comparison(VideoEncoder::X265);
+    h264.compare = Some(compare::Compare { source_codec: compare::CompareCodec::H264 });
+    assert!(!compare_on(&h264, RELEASES[1], Os::Linux).unwrap().copy.argv.iter().any(|a| a == "-tag:v"));
+}
+
+/// Expert arguments encode the copy as they would the source, into the
+/// comparison's file.
+#[test]
+fn a_comparison_runs_expert_arguments_into_its_file() {
+    let mut spec = comparison(VideoEncoder::X265);
+    spec.video.as_mut().unwrap().expert = Some(words(&["-c:v", "libx265", "-crf", "18", "-preset", "slow"]));
+    let c = compare_on(&spec, RELEASES[1], Os::Linux).unwrap();
+    let e = &c.encode.argv;
+    assert!(e.windows(2).any(|w| w == ["-crf", "18"]), "{e:?}");
+    assert_eq!(e.last().map(String::as_str), Some(compare::COMPARE_ENCODE_FILE));
+}
+
+/// What a comparison refuses, and that the job translator refuses it.
+#[test]
+fn a_comparison_carries_one_bounded_video_and_nothing_else() {
+    let refused = |s: &PassSpec| compare_on(s, RELEASES[1], Os::Linux).map(|_| ()).unwrap_err().code;
+    let ok = comparison(VideoEncoder::X265);
+    assert_eq!(linux(&ok).unwrap_err().code, codes::SPEC);
+    let mut s = ok.clone();
+    s.video = None;
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.compare = None;
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.compare = Some(compare::Compare { source_codec: compare::CompareCodec::Unknown });
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.tracks = vec![copy(1, None)];
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.attachments = true;
+    assert_eq!(refused(&s), codes::SPEC);
+    for l in [None, Some(0), Some(compare::MAX_COMPARE_US + 1)] {
+        let mut s = ok.clone();
+        s.length_us = l;
+        assert_eq!(refused(&s), codes::BOUNDS, "{l:?}");
+    }
+    let mut s = ok.clone();
+    s.video.as_mut().unwrap().cuts_us = vec![10_000_000];
+    assert_eq!(refused(&s), codes::SPEC);
+    // Comparison facts on a job's pass.
+    let mut s = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![]);
+    s.compare = ok.compare;
+    assert_eq!(linux(&s).unwrap_err().code, codes::SPEC);
+    // A comparison travels, and a build without the kind decodes it as
+    // one it does not know.
+    let json = serde_json::to_value(&ok).unwrap();
+    assert_eq!(json["kind"], "compare");
+    assert_eq!(json["compare"]["source_codec"], "hevc");
+    assert_eq!(serde_json::from_value::<PassSpec>(json).unwrap(), ok);
+}
+
+/// Every H.264 encoder is asked for the High profile, with the same rate
+/// controls as its family's HEVC encoder; libx264 takes x264's own presets
+/// and tunes, a capped rate over a buffer, and forced key frames as IDRs.
+#[test]
+fn h264_encoders_write_the_high_profile_and_their_familys_rate_control() {
+    use VideoEncoder::*;
+    let line = |e: VideoEncoder, f: &dyn Fn(&mut VideoEncode)| {
+        let mut v = video(e);
+        f(&mut v);
+        let os = match e.family() {
+            Some(HwFamily::Videotoolbox) => Os::Macos,
+            Some(HwFamily::Amf) => Os::Windows,
+            _ => Os::Linux,
+        };
+        run(&pass(SourceFormat::Matroska, 0, Some(v), vec![]), RELEASES[1], os).map(|c| c.argv.join(" ")).map_err(|r| r.code)
+    };
+    let x264 = line(X264, &|v| {
+        v.preset = Some(Preset::X264 { speed: X265Speed::Slow });
+        v.tune = Some(Tune::X264 { tune: X264Tune::Film });
+        v.rate = Some(RateControl::Crf { value: 20 });
+        v.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
+        v.key_frames_us = vec![2_000_000];
+    })
+    .unwrap();
+    assert!(x264.contains("-vf format=pix_fmts=yuv420p -c:v libx264 -preset slow -crf 20 -maxrate 8000k -bufsize 16000k -tune film -profile:v high"), "{x264}");
+    assert!(x264.contains("-force_key_frames 2.000000 -forced-idr 1"), "{x264}");
+    let quality = [
+        (H264Nvenc, RateControl::Cq { value: 23 }, "-c:v h264_nvenc -cq 23 -profile:v high -rc-lookahead 32 -spatial-aq 1"),
+        (H264Qsv, RateControl::Quality { value: 23 }, "-c:v h264_qsv -global_quality 23 -profile:v high"),
+        (H264Vaapi, RateControl::Quality { value: 23 }, "-c:v h264_vaapi -global_quality 23 -profile:v high"),
+        (H264Amf, RateControl::Quality { value: 23 }, "-c:v h264_amf -rc cqp -qp_i 23 -qp_p 23 -qp_b 23 -profile:v high"),
+        (H264Vulkan, RateControl::Quality { value: 23 }, "-c:v h264_vulkan -rc_mode cqp -qp 23 -profile:v high"),
+        (H264Videotoolbox, RateControl::Quality { value: 60 }, "-c:v h264_videotoolbox -q:v 60 -profile:v high"),
+    ];
+    for (e, rate, want) in quality {
+        let got = line(e, &|v| v.rate = Some(rate)).unwrap();
+        assert!(got.contains(want), "{e:?}: {got}");
+    }
+    assert_eq!(line(X264, &|v| v.rate = Some(RateControl::Crf { value: 52 })), Err(codes::ENCODER_PARAMS));
+    assert_eq!(line(H264Nvenc, &|v| v.rate = Some(RateControl::Cq { value: 52 })), Err(codes::ENCODER_PARAMS));
+    assert_eq!(line(X264, &|v| v.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: None })), Err(codes::ENCODER_PARAMS));
+    assert_eq!(line(X264, &|v| v.preset = Some(Preset::X265 { speed: X265Speed::Slow })), Err(codes::ENCODER_PARAMS));
+    assert_eq!(line(X265, &|v| v.tune = Some(Tune::X264 { tune: X264Tune::Film })), Err(codes::ENCODER_PARAMS));
+    for e in VideoEncoder::ALL.into_iter().filter(|e| e.codec() == Some(Codec::H264)) {
+        let named = serde_json::to_string(&e).unwrap();
+        let name = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap().encoder_name(e).unwrap();
+        assert_eq!(named.trim_matches('"'), if e == X264 { "x264" } else { name }, "{e:?}");
+        let fields = pass(SourceFormat::Matroska, 0, Some(video(e)), vec![]).fields_used();
+        assert_eq!(fields, ["h264"], "{e:?}");
+    }
+}
+
+/// H.264 is SDR at 8 bits: ten bits, HDR metadata, Dolby Vision or a picture
+/// stated as PQ, HLG or BT.2020 are refused unless a tone map makes it SDR.
+/// An unstated colour is taken as the core's to know.
+#[test]
+fn h264_is_refused_more_than_8_bit_sdr() {
+    use VideoEncoder::*;
+    let check = |e: VideoEncoder, f: &dyn Fn(&mut VideoEncode)| linux(&tuned(e, |v| f(v))).map(|_| ()).map_err(|r| r.code);
+    let pq = Colour { primaries: Some(Primaries::Bt2020), transfer: Some(Transfer::Smpte2084), matrix: Some(Matrix::Bt2020Nc), range: Some(Range::Tv) };
+    for e in [X264, H264Vaapi, H264Nvenc] {
+        assert_eq!(check(e, &|_| {}), Ok(()), "{e:?}");
+        assert_eq!(check(e, &|v| v.bit_depth = BitDepth::Eight), Ok(()), "{e:?}: 8 bits needs no statement on H.264");
+        assert_eq!(check(e, &|v| v.bit_depth = BitDepth::Ten), Err(codes::SDR_ONLY), "{e:?}");
+        assert_eq!(check(e, &|v| v.colour = Some(pq)), Err(codes::SDR_ONLY), "{e:?}");
+        for t in [Transfer::Smpte2084, Transfer::AribStdB67] {
+            assert_eq!(check(e, &|v| v.colour = Some(Colour { transfer: Some(t), ..Colour::default() })), Err(codes::SDR_ONLY), "{e:?} {t:?}");
+        }
+        assert_eq!(check(e, &|v| v.colour = Some(Colour { primaries: Some(Primaries::Bt2020), ..Colour::default() })), Err(codes::SDR_ONLY), "{e:?}");
+        assert_eq!(check(e, &|v| v.hdr = Some(Hdr::default())), Err(codes::SDR_ONLY), "{e:?}");
+        assert_eq!(check(e, &|v| v.dolby_vision = true), Err(codes::SDR_ONLY), "{e:?}");
+        let mapped = |v: &mut VideoEncode| v.tonemap = Some(Tonemap { source: TonemapSource::Pq, peak_nits: None });
+        assert_eq!(check(e, &mapped), Ok(()), "{e:?}: tone mapped");
+        assert_eq!(
+            check(e, &|v| {
+                mapped(v);
+                v.bit_depth = BitDepth::Ten;
+            }),
+            Err(codes::SDR_ONLY),
+            "{e:?}"
+        );
+    }
+}
+
+fn pq(peak_nits: Option<u16>) -> Option<Tonemap> {
+    Some(Tonemap { source: TonemapSource::Pq, peak_nits })
+}
+
+/// The tone map: after the scale, linear at 100 cd/m², BT.709 primaries,
+/// Möbius at the stated peak with no desaturation, BT.709 limited range,
+/// then the encoder's depth, tagged BT.709 throughout.
+#[test]
+fn a_tone_map_follows_the_scale_and_tags_the_picture_bt709() {
+    let spec = tuned(VideoEncoder::X265, |v| {
+        v.scale = Some(Scale { width: 1920, height: 1080 });
+        v.tonemap = pq(Some(4000));
+        v.rate = Some(RateControl::Crf { value: 20 });
+    });
+    let c = linux(&spec).unwrap();
+    let vf = c.argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone()).unwrap();
+    assert_eq!(
+        vf,
+        "scale=w=1920:h=1080:flags=lanczos,\
+         zscale=transferin=smpte2084:primariesin=bt2020:matrixin=bt2020nc:transfer=linear:npl=100,\
+         format=pix_fmts=gbrpf32le,\
+         zscale=primaries=bt709,\
+         tonemap=tonemap=mobius:desat=0:peak=40.00,\
+         zscale=transfer=bt709:matrix=bt709:range=tv,\
+         sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,\
+         sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,\
+         format=pix_fmts=yuv420p,\
+         setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    );
+    // HLG, the default peak, ten bits asked for.
+    let hlg = tuned(VideoEncoder::SvtAv1, |v| {
+        v.tonemap = Some(Tonemap { source: TonemapSource::Hlg, peak_nits: None });
+        v.bit_depth = BitDepth::Ten;
+    });
+    let vf = linux(&hlg).unwrap().argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone()).unwrap();
+    assert!(vf.starts_with("zscale=transferin=arib-std-b67:"), "{vf}");
+    assert!(vf.contains("tonemap=tonemap=mobius:desat=0:peak=10.00,") && vf.contains(",format=pix_fmts=yuv420p10le,"), "{vf}");
+    // Wire form: left out when unset, and a later source decodes and is
+    // refused.
+    assert!(!serde_json::to_string(&video(VideoEncoder::X265)).unwrap().contains("tonemap"));
+    let json = serde_json::to_string(&VideoEncode { tonemap: pq(Some(1000)), ..video(VideoEncoder::X264) }).unwrap();
+    assert!(json.contains(r#""tonemap":{"source":"pq","peak_nits":1000}"#), "{json}");
+    let newer: PassSpec =
+        serde_json::from_str(r#"{"source":{"format":"matroska"},"video":{"encoder":"x264","tonemap":{"source":"dolby_vision_profile_9"}}}"#).unwrap();
+    assert_eq!(linux(&newer).unwrap_err().code, codes::TONEMAP);
+    assert_eq!(tuned(VideoEncoder::X265, |v| v.tonemap = pq(None)).fields_used(), ["tonemap"]);
+}
+
+/// A hardware encoder is given tone-mapped frames from memory: a hardware
+/// decoder hands its frames over, and VAAPI and Vulkan encoders get them
+/// uploaded again.
+#[test]
+fn a_tone_map_runs_in_memory_around_a_hardware_encoder() {
+    let vf = |c: &Command| c.argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone()).unwrap();
+    let mapped = |e: VideoEncoder, decode: Decode| VideoEncode { tonemap: pq(Some(1000)), decode, ..video(e) };
+    let nvenc = linux(&pass(SourceFormat::Matroska, 0, Some(mapped(VideoEncoder::H264Nvenc, hw(None))), vec![])).unwrap();
+    let line = nvenc.argv.join(" ");
+    assert!(line.contains("-hwaccel cuda") && !line.contains("-hwaccel_output_format"), "{line}");
+    assert!(vf(&nvenc).ends_with(
+        ",sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,format=pix_fmts=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    ));
+    let vaapi = linux(&pass(SourceFormat::Matroska, 0, Some(mapped(VideoEncoder::HevcVaapi, hw(Some("gpu0")))), vec![])).unwrap();
+    let line = vaapi.argv.join(" ");
+    assert!(line.contains(&format!("-init_hw_device vaapi=tx:{DEVICE} -filter_hw_device tx -hwaccel vaapi -hwaccel_device tx")), "{line}");
+    assert!(!line.contains("-hwaccel_output_format"), "{line}");
+    assert!(vf(&vaapi).contains(",format=pix_fmts=nv12,hwupload,setparams="), "{}", vf(&vaapi));
+    let ten = VideoEncode { bit_depth: BitDepth::Ten, ..mapped(VideoEncoder::HevcVaapi, Decode::Software) };
+    let c = linux(&pass(SourceFormat::Matroska, 0, Some(ten), vec![])).unwrap();
+    assert!(vf(&c).contains(",format=pix_fmts=p010le,hwupload,"), "{}", vf(&c));
+    // 8 bits from a hardware HEVC encoder is the tone map's to ask for.
+    let eight = VideoEncode { bit_depth: BitDepth::Eight, ..mapped(VideoEncoder::HevcNvenc, Decode::Software) };
+    assert!(linux(&pass(SourceFormat::Matroska, 0, Some(eight), vec![])).is_ok());
+}
+
+/// What a tone map refuses, by code.
+#[test]
+fn a_tone_map_is_refused_by_code() {
+    let check = |f: &dyn Fn(&mut VideoEncode)| {
+        linux(&tuned(VideoEncoder::X265, |v| {
+            v.tonemap = pq(None);
+            f(v)
+        }))
+        .map(|_| ())
+        .map_err(|r| r.code)
+    };
+    assert_eq!(check(&|_| {}), Ok(()));
+    assert_eq!(check(&|v| v.tonemap = Some(Tonemap { source: TonemapSource::DolbyVisionProfile5, peak_nits: None })), Err(codes::TONEMAP));
+    assert_eq!(check(&|v| v.hdr = Some(Hdr::default())), Err(codes::TONEMAP));
+    assert_eq!(check(&|v| v.colour = Some(Colour { primaries: Some(Primaries::Bt2020), ..Colour::default() })), Err(codes::TONEMAP));
+    assert_eq!(check(&|v| v.colour = Some(Colour { range: Some(Range::Pc), ..Colour::default() })), Err(codes::TONEMAP));
+    assert_eq!(check(&|v| v.colour = Some(Colour { transfer: Some(Transfer::Bt709), ..Colour::default() })), Ok(()));
+    assert_eq!(
+        check(&|v| {
+            v.dolby_vision = true;
+            v.bit_depth = BitDepth::Ten;
+            v.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
+        }),
+        Err(codes::TONEMAP)
+    );
+    for peak in [99, 10_001] {
+        assert_eq!(check(&|v| v.tonemap = pq(Some(peak))), Err(codes::BOUNDS), "{peak}");
+    }
+    for peak in [100, 10_000] {
+        assert_eq!(check(&|v| v.tonemap = pq(Some(peak))), Ok(()), "{peak}");
+    }
+    // Expert arguments write their own filters.
+    let expert = VideoEncode { tonemap: pq(None), expert: Some(vec!["-c:v".into(), "libx265".into()]), ..video(VideoEncoder::X265) };
+    let mut spec = pass(SourceFormat::Matroska, 0, Some(expert), vec![]);
+    spec.length_us = Some(10_000_000);
+    assert_eq!(linux(&spec).unwrap_err().code, codes::EXPERT_ARGUMENTS);
+    // A build without the filters.
+    let spec = tuned(VideoEncoder::X265, |v| v.tonemap = pq(None));
+    for missing in ["zscale", "tonemap", "sidedata"] {
+        let without = listing(&[missing]);
+        let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
+        assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(missing)));
+    }
 }

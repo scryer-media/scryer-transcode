@@ -43,6 +43,7 @@ fn spec() -> PassSpec {
             cut_every_us: None,
             crop_even: false,
             scale: None,
+            tonemap: None,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
             expert: None,
@@ -53,6 +54,7 @@ fn spec() -> PassSpec {
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 

@@ -40,8 +40,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
+use scryer_transcode_command::compare::{COMPARE_ENCODE_FILE, COMPARE_SOURCE_FILE};
 use scryer_transcode_command::trial::TRIAL_WALL_SECONDS;
-use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, TrialEnd, TrialSpec};
+use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PassKind, TrialEnd, TrialSpec};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
@@ -1775,7 +1776,7 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, fork, listed, decoders, encoders, identity, conversions) = {
+        let (devices, release, fork, listed, decoders, encoders, identity, conversions, muxers) = {
             let f = self.facts.locked();
             // The ffmpeg this pass runs, as the check-in shows it.
             let identity = match &f.probed.ffmpeg {
@@ -1790,6 +1791,7 @@ impl Worker {
             let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
             let conversions = f.probed.conversions.clone();
+            let muxers = read(Listing::Muxers).map(|x| x.capabilities.muxers.clone());
             (
                 f.probed.proven.clone(),
                 f.probed.ffmpeg.as_ref().and_then(|x| x.release),
@@ -1799,6 +1801,7 @@ impl Worker {
                 encoders,
                 identity,
                 conversions,
+                muxers,
             )
         };
         fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
@@ -1865,24 +1868,36 @@ impl Worker {
             PassSource::Link { url, .. } => Input::Link(url),
             PassSource::Mapped(o) => Input::File(o.path()),
         };
-        let resolved =
-            match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters, decoders, encoders, fork }, self.cfg.hardware_only) {
-                Ok(r) => r,
-                Err(r) => {
-                    report.end = PassEnd::PassRefused;
-                    report.guard = Some(r.code.into());
-                    report.guard_filter = r.filter;
-                    report.guard_stream = r.stream;
-                    report.detail = r.detail;
-                    return;
-                }
-            };
+        let ctx = PassContext { input, devices: &devices, filters, decoders, encoders, fork };
+        let copied = dir.join(COMPARE_SOURCE_FILE);
+        let resolved = if spec.kind == PassKind::Compare {
+            match copied.to_str() {
+                Some(c) => guard::resolve_compare(spec, &dialect, &ctx, c, muxers.as_deref(), self.cfg.hardware_only).map(Resolved::Compare),
+                None => Err(scryer_transcode_command::Refusal::new(guard::codes::OUTPUT, "the run folder's path is not UTF-8")),
+            }
+        } else {
+            guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass)
+        };
+        let resolved = match resolved {
+            Ok(r) => r,
+            Err(r) => {
+                report.end = PassEnd::PassRefused;
+                report.guard = Some(r.code.into());
+                report.guard_filter = r.filter;
+                report.guard_stream = r.stream;
+                report.detail = r.detail;
+                return;
+            }
+        };
         // The route id is not a credential (the loopback serves only this
         // pass's ffmpeg), but it never goes into a log either.
         if let PassSource::Link { url, .. } = &source {
             self.log.add_secret(url);
         }
-        let r = self.spawn_pass(h, run, &resolved, identity, &dialect, dir, &source, report).await;
+        let r = match &resolved {
+            Resolved::Pass(c) => self.spawn_pass(h, run, c, identity, &dialect, dir, &source, report).await,
+            Resolved::Compare(c) => self.compare(h, run, c, identity, &dialect, dir, &source, report).await,
+        };
         if let PassSource::Link { url, .. } = &source {
             self.log.forget_secret(url);
         }
@@ -1891,6 +1906,37 @@ impl Worker {
             report.end = if report.end == PassEnd::PassDone { PassEnd::PassUploadFailed } else { report.end };
             report.detail = format!("{}{e:#}", report.detail);
         }
+    }
+
+    /// A comparison's two commands, one after the other, each run as a
+    /// pass's ffmpeg is: the copy, then its upload, then the encode of the
+    /// copy, then its upload. The pass is done when both files are.
+    #[allow(clippy::too_many_arguments)]
+    async fn compare(
+        &self,
+        h: &Arc<HeldJob>,
+        run: u32,
+        c: &guard::CompareCommands,
+        identity: FfmpegIdentity,
+        dialect: &Dialect,
+        dir: &Path,
+        source: &PassSource,
+        report: &mut PassReport,
+    ) -> anyhow::Result<()> {
+        let stall = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        let halves = [(&c.copy, Target::CompareSource { run }, COMPARE_SOURCE_FILE), (&c.encode, Target::CompareEncode { run }, COMPARE_ENCODE_FILE)];
+        for (command, target, file) in halves {
+            self.spawn_pass(h, run, command, identity.clone(), dialect, dir, source, report).await?;
+            if report.end != PassEnd::PassDone {
+                return Ok(());
+            }
+            let quit = h.cancel.child_token();
+            if let Err(e) = self.links.upload(&h.job, target, &dir.join(file), &quit, stall).await {
+                report.end = PassEnd::PassUploadFailed;
+                return Err(e.context(format!("upload {}", target.name())));
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2112,6 +2158,12 @@ fn push_kind(p: &Push) -> &'static str {
         Push::Trial { .. } => "trial",
         Push::Unknown => "unknown",
     }
+}
+
+/// A pass's command, or a comparison's two.
+enum Resolved {
+    Pass(guard::Command),
+    Compare(guard::CompareCommands),
 }
 
 /// Where a pass's ffmpeg reads the source: the job's loopback route (with

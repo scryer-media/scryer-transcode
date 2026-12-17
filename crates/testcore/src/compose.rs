@@ -388,6 +388,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         cut_every_us: None,
         crop_even: false,
         scale: None,
+        tonemap: None,
         dolby_vision_dual_layer: false,
         dolby_vision: false,
         expert: None,
@@ -445,6 +446,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 

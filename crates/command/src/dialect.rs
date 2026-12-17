@@ -90,19 +90,27 @@ fn base_encoder_name(e: VideoEncoder) -> Option<&'static str> {
         HevcVulkan => "hevc_vulkan",
         Av1Amf => "av1_amf",
         HevcAmf => "hevc_amf",
+        X264 => "libx264",
+        H264Vaapi => "h264_vaapi",
+        H264Qsv => "h264_qsv",
+        H264Nvenc => "h264_nvenc",
+        H264Videotoolbox => "h264_videotoolbox",
+        H264Vulkan => "h264_vulkan",
+        H264Amf => "h264_amf",
         Unknown => return None,
     })
 }
 
-/// libx265 and NVENC spell it `forced-idr` (`libx265.c`, `nvenc_hevc.c`,
-/// `nvenc_av1.c`); QSV and AMF `forced_idr` (`qsvenc.h`, `amfenc_hevc.c`,
+/// libx265, libx264 and NVENC spell it `forced-idr` (`libx265.c`,
+/// `libx264.c`, `nvenc_hevc.c`, `nvenc_h264.c`, `nvenc_av1.c`); QSV and AMF
+/// `forced_idr` (`qsvenc.h`, `amfenc_hevc.c`, `amfenc_h264.c`,
 /// `amfenc_av1.c`). SVT-AV1 and libaom make every forced key frame a key
 /// frame; VAAPI, VideoToolbox and Vulkan have no such option.
 fn base_forced_idr(e: VideoEncoder) -> Option<&'static str> {
     use VideoEncoder::*;
     match e {
-        X265 | Av1Nvenc | HevcNvenc => Some("-forced-idr"),
-        Av1Qsv | HevcQsv | Av1Amf | HevcAmf => Some("-forced_idr"),
+        X265 | X264 | Av1Nvenc | HevcNvenc | H264Nvenc => Some("-forced-idr"),
+        Av1Qsv | HevcQsv | H264Qsv | Av1Amf | HevcAmf | H264Amf => Some("-forced_idr"),
         _ => None,
     }
 }
@@ -342,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn every_encoder_has_one_name_and_none_is_h264() {
+    fn every_encoder_has_one_name() {
         let d = Dialect::for_build(Some(V91), Os::Linux).unwrap();
         let names: Vec<&str> = VideoEncoder::ALL.iter().map(|e| d.encoder_name(*e).unwrap()).collect();
         let mut sorted = names.clone();
@@ -350,12 +358,11 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), names.len());
         for (e, n) in VideoEncoder::ALL.iter().zip(&names) {
-            assert!(!n.contains("264") && !n.contains("h26"), "{n}");
             assert_eq!(d.encoder_by_name(n), Some(*e));
             assert_eq!(HwFamily::of_encoder(n), e.family(), "{n}");
         }
         assert_eq!(d.encoder_name(VideoEncoder::Unknown), None);
-        assert_eq!(d.encoder_by_name("libx264"), None);
+        assert_eq!(d.encoder_by_name("libx264rgb"), None);
     }
 
     /// The OS shim point: AMF decodes through D3D11VA, which ffmpeg builds on
@@ -393,6 +400,13 @@ mod tests {
             (HevcVaapi, None),
             (HevcVideotoolbox, None),
             (HevcVulkan, None),
+            (X264, Some("-forced-idr")),
+            (H264Nvenc, Some("-forced-idr")),
+            (H264Qsv, Some("-forced_idr")),
+            (H264Amf, Some("-forced_idr")),
+            (H264Vaapi, None),
+            (H264Videotoolbox, None),
+            (H264Vulkan, None),
         ] {
             assert_eq!(d.forced_idr(e), want, "{e:?}");
         }

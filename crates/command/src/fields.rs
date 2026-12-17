@@ -130,6 +130,14 @@ pub const EXPERT_AUDIO: &str = "expert_audio";
 /// `PassSpec.length_us`: the bound on an Expert pass's encoded outputs.
 pub const EXPERT_LENGTH: &str = "expert_length";
 
+/// `PassSpec.kind` `compare`, with `PassSpec.compare`.
+pub const COMPARE: &str = "compare";
+
+/// An H.264 `VideoEncode.encoder`, with the `x264` preset and tune.
+pub const H264: &str = "h264";
+/// `VideoEncode.tonemap`.
+pub const TONEMAP: &str = "tonemap";
+
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
     BIT_DEPTH,
@@ -187,6 +195,9 @@ pub const ALL: &[&str] = &[
     EXPERT_VIDEO,
     EXPERT_AUDIO,
     EXPERT_LENGTH,
+    COMPARE,
+    H264,
+    TONEMAP,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -234,6 +245,12 @@ impl PassSpec {
         if self.video.as_ref().is_some_and(|v| v.scale.is_some()) {
             add(SCALE);
         }
+        if self.video.as_ref().is_some_and(|v| v.encoder.codec() == Some(crate::spec::Codec::H264)) {
+            add(H264);
+        }
+        if self.video.as_ref().is_some_and(|v| v.tonemap.is_some()) {
+            add(TONEMAP);
+        }
         if self.covers {
             add(COVERS);
         }
@@ -249,6 +266,9 @@ impl PassSpec {
         if self.kind == PassKind::Remux {
             add(REMUX);
         }
+        if self.kind == PassKind::Compare {
+            add(COMPARE);
+        }
         if self.video.as_ref().is_some_and(|v| v.cut_every_us.is_some()) {
             add(CUT_EVERY);
         }
@@ -258,7 +278,8 @@ impl PassSpec {
         if !self.audio_arguments.is_empty() || self.tracks.iter().any(|t| matches!(t, SideTrack::Audio { .. })) {
             add(EXPERT_AUDIO);
         }
-        if self.length_us.is_some() {
+        // A comparison's length is part of [`COMPARE`].
+        if self.length_us.is_some() && self.kind != PassKind::Compare {
             add(EXPERT_LENGTH);
         }
         if let Some(v) = &self.video {
@@ -349,7 +370,7 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), ALL.len());
-        assert!(ALL.iter().all(|f| !f.is_empty() && f.len() <= MAX_NAME && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')));
+        assert!(ALL.iter().all(|f| !f.is_empty() && f.len() <= MAX_NAME && f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')));
     }
 
     #[test]
@@ -364,6 +385,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -409,6 +431,7 @@ mod tests {
             cut_every_us: None,
             crop_even: false,
             scale: None,
+            tonemap: None,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
             expert: None,
@@ -423,6 +446,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
@@ -441,6 +465,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
         assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);
@@ -469,6 +494,7 @@ mod tests {
                 cut_every_us: None,
                 crop_even: false,
                 scale: None,
+                tonemap: None,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
                 expert: None,

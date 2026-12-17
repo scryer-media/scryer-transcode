@@ -11,7 +11,7 @@
 //! opens them.
 
 pub use scryer_transcode_command::translate::{check_scratch_name, is_windows_device};
-pub use scryer_transcode_command::{Command, Dialect, PassContext, PassSpec, Refusal, codes};
+pub use scryer_transcode_command::{Command, CompareCommands, Dialect, PassContext, PassSpec, Refusal, codes};
 
 /// The pass as this worker's ffmpeg runs it, or why it cannot run here.
 pub fn resolve_pass(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, hardware_only: bool) -> Result<Command, Refusal> {
@@ -19,6 +19,26 @@ pub fn resolve_pass(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, hardw
         return Err(Refusal::new(codes::HARDWARE_ONLY, format!("hardware-only worker; the pass encodes video in software ({:?})", v.encoder)));
     }
     scryer_transcode_command::translate(spec, dialect, ctx)
+}
+
+/// [`resolve_pass`] for a comparison: its two commands, the copy written
+/// to `copied`. `muxers` is the ffmpeg's muxer listing when it was read;
+/// both files are MP4, so a build that lists no `mp4` muxer is refused.
+pub fn resolve_compare(
+    spec: &PassSpec,
+    dialect: &Dialect,
+    ctx: &PassContext,
+    copied: &str,
+    muxers: Option<&[String]>,
+    hardware_only: bool,
+) -> Result<CompareCommands, Refusal> {
+    if hardware_only && let Some(v) = spec.video.as_ref().filter(|v| v.encoder.is_software()) {
+        return Err(Refusal::new(codes::HARDWARE_ONLY, format!("hardware-only worker; the comparison encodes video in software ({:?})", v.encoder)));
+    }
+    if muxers.is_some_and(|m| !m.iter().any(|n| n == "mp4")) {
+        return Err(Refusal::new(codes::MUXER, "this ffmpeg has no mp4 muxer, which a comparison writes"));
+    }
+    scryer_transcode_command::translate_compare(spec, dialect, ctx, copied)
 }
 
 #[cfg(test)]
@@ -65,6 +85,7 @@ mod tests {
                 cut_every_us: None,
                 crop_even: false,
                 scale: None,
+                tonemap: None,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
                 expert: None,
@@ -82,6 +103,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         }
     }
 

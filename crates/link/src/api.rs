@@ -112,6 +112,10 @@ pub enum Target {
     Video { run: u32, index: u32 },
     /// The side stream of run `run`: `r<run>-side`.
     Side { run: u32 },
+    /// The copied source of comparison run `run`: `r<run>-cmp-source`.
+    CompareSource { run: u32 },
+    /// The encode of comparison run `run`: `r<run>-cmp-encode`.
+    CompareEncode { run: u32 },
 }
 
 impl Target {
@@ -119,6 +123,8 @@ impl Target {
         match self {
             Self::Video { run, index } => format!("r{run}-v{index}"),
             Self::Side { run } => format!("r{run}-side"),
+            Self::CompareSource { run } => format!("r{run}-cmp-source"),
+            Self::CompareEncode { run } => format!("r{run}-cmp-encode"),
         }
     }
 
@@ -126,8 +132,11 @@ impl Target {
         let rest = s.strip_prefix('r')?;
         let (run, what) = rest.split_once('-')?;
         let run = small(run, MAX_RUNS)?;
-        if what == "side" {
-            return Some(Self::Side { run });
+        match what {
+            "side" => return Some(Self::Side { run }),
+            "cmp-source" => return Some(Self::CompareSource { run }),
+            "cmp-encode" => return Some(Self::CompareEncode { run }),
+            _ => {}
         }
         let index = small(what.strip_prefix('v')?, MAX_SEGMENTS)?;
         Some(Self::Video { run, index })
@@ -135,7 +144,7 @@ impl Target {
 
     pub fn run(self) -> u32 {
         match self {
-            Self::Video { run, .. } | Self::Side { run } => run,
+            Self::Video { run, .. } | Self::Side { run } | Self::CompareSource { run } | Self::CompareEncode { run } => run,
         }
     }
 }
@@ -280,6 +289,8 @@ mod tests {
             Route::Read { handle: "h-1".into(), offset: 65536, length: MAX_READ },
             Route::UploadBlock { job: "job_1".into(), target: Target::Video { run: 2, index: 17 }, offset: 1 << 20 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Side { run: 0 } },
+            Route::UploadBlock { job: "job_1".into(), target: Target::CompareSource { run: 1 }, offset: 0 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::CompareEncode { run: 1 } },
             Route::Crcs { handle: "h".into() },
             Route::Report { job: "job_1".into(), run: 3 },
             Route::Park { job: "job_1".into() },
@@ -309,6 +320,9 @@ mod tests {
             ("GET", "/v1/read/../x?offset=0&length=1"),
             ("GET", "/v1/read/a%2Fb?offset=0&length=1"),
             ("PUT", "/v1/up/j/r0-v01?offset=0"),
+            ("PUT", "/v1/up/j/r0-cmp?offset=0"),
+            ("PUT", "/v1/up/j/r0-cmp-other?offset=0"),
+            ("PUT", "/v1/up/j/r0-cmp-source-1?offset=0"),
             ("PUT", "/v1/up/j/r0-x?offset=0"),
             ("PUT", &format!("/v1/up/j/r0-v1?offset={}", MAX_OUTPUT_BYTES + 1)),
             ("POST", "/v1/up/j/r0-side"),
