@@ -95,6 +95,27 @@ pub fn scrub_name(s: &mut String) {
     replace(s, unprintable_name);
 }
 
+/// [`scrub`] each line of `s`, keeping the line breaks (`\n`).
+pub fn scrub_lines(s: &mut String) {
+    if s.split('\n').all(is_clean) {
+        return;
+    }
+    *s = s
+        .split('\n')
+        .map(|l| {
+            let mut l = l.to_string();
+            scrub(&mut l);
+            l
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+}
+
+/// Whether each line of `s` is [`is_clean`].
+pub fn is_clean_lines(s: &str) -> bool {
+    s.split('\n').all(is_clean)
+}
+
 /// Cut `s` to at most `max` bytes at a character boundary.
 pub fn cut(s: &mut String, max: usize) {
     let mut n = max.min(s.len());

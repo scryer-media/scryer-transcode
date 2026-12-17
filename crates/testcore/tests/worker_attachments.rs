@@ -51,6 +51,9 @@ fn spec(attachments: bool) -> PassSpec {
         attachments,
         covers: false,
         kind: Default::default(),
+        audio_arguments: Vec::new(),
+        length_us: None,
+        compare: None,
     }
 }
 

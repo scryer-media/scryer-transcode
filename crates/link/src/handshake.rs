@@ -28,7 +28,6 @@
 //! `LINK_PROTOCOL_TOO_OLD` or `LINK_PROTOCOL_TOO_NEW`; neither stops the
 //! worker for good, since upgrading either side resolves it.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem1024, TryKeyInit};
@@ -344,7 +343,11 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
             && verify(reply.core_public, &[b"refuse", &hello, reply.signed], reply.sig)
         {
             let r = reply.range;
-            return Err(LinkError::new(kind, format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current)));
+            let detail = format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current);
+            return Err(match kind {
+                ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew => LinkError::with_protocol(kind, detail, ours, r),
+                _ => LinkError::new(kind, detail),
+            });
         }
         return Err(proto_err("a hello refusal that the pinned core did not sign"));
     }
@@ -408,12 +411,13 @@ pub enum WorkerRecord {
 /// The core's decisions about workers and tokens.
 pub trait ServerPolicy: Send + Sync {
     /// Whether to spend work on this hello at all, asked before any
-    /// signature check, key encapsulation or store lookup. `peer` is the
-    /// address the connection came from; `enrol` is true for an enrolling
+    /// signature check, key encapsulation or store lookup. `peer` describes
+    /// where the connection came from (an address, or the stream a worker
+    /// was started on); `enrol` is true for an enrolling
     /// worker (nothing about it is known yet). The core rate-limits here,
     /// per source address and overall; a `false` is answered with the
     /// retryable `LINK_BUSY`.
-    fn admit(&self, peer: SocketAddr, enrol: bool) -> bool {
+    fn admit(&self, peer: &str, enrol: bool) -> bool {
         let _ = (peer, enrol);
         true
     }
@@ -468,11 +472,11 @@ async fn read_frame_within<S: AsyncRead + Unpin>(io: &mut S, limit: Duration, wh
     }
 }
 
-/// Core side, for a connection from `peer`. The core caps how many of these
+/// Core side, for a connection from `peer` (see [`ServerPolicy::admit`]). The core caps how many of these
 /// run at once and answers the rest with [`refuse_busy`].
 pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
-    peer: SocketAddr,
+    peer: &str,
     me: &Identity,
     policy: &dyn ServerPolicy,
     deadlines: HandshakeDeadlines,
@@ -494,7 +498,7 @@ pub async fn refuse_busy<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, me: &Iden
 
 async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
-    peer: SocketAddr,
+    peer: &str,
     me: &Identity,
     policy: &dyn ServerPolicy,
     frame: Duration,
@@ -508,7 +512,12 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(p) => p,
         Err(kind) => {
             write_frame(&mut io, &refuse(kind)).await?;
-            return Err(LinkError::new(kind, format!("the worker speaks link protocols {} to {}", worker_range.min, worker_range.current)));
+            return Err(LinkError::with_protocol(
+                kind,
+                format!("the worker speaks link protocols {} to {}", worker_range.min, worker_range.current),
+                ours,
+                worker_range,
+            ));
         }
     };
     let hello = parse_hello(&hello_bytes)?;
@@ -593,11 +602,12 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProtocolMismatch;
     use std::sync::{Arc, Mutex};
 
     const T: Duration = Duration::from_secs(10);
     const D: HandshakeDeadlines = HandshakeDeadlines { frame: T, total: T };
-    const PEER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7)), 40_000);
+    const PEER: &str = "192.0.2.7:40000";
 
     #[derive(Default)]
     struct Policy {
@@ -606,11 +616,11 @@ mod tests {
         store_down: Mutex<bool>,
         refuse_enrol: Mutex<bool>,
         lookups: Mutex<u32>,
-        admitted_from: Mutex<Vec<SocketAddr>>,
+        admitted_from: Mutex<Vec<String>>,
     }
     impl ServerPolicy for Policy {
-        fn admit(&self, peer: SocketAddr, enrol: bool) -> bool {
-            self.admitted_from.lock().unwrap().push(peer);
+        fn admit(&self, peer: &str, enrol: bool) -> bool {
+            self.admitted_from.lock().unwrap().push(peer.to_string());
             !(enrol && *self.refuse_enrol.lock().unwrap())
         }
         fn lookup(&self, id: &str) -> WorkerRecord {
@@ -779,7 +789,10 @@ mod tests {
             assert_eq!(e.kind(), want);
             assert!(!e.is_final(), "{e}");
             assert!(e.detail().contains("2 to 3"), "{e}");
-            assert_eq!(server.unwrap_err().kind(), want);
+            assert_eq!(e.protocol(), Some(ProtocolMismatch { ours: w, peer: c }), "the worker's error names both ranges");
+            let e = server.unwrap_err();
+            assert_eq!(e.kind(), want);
+            assert_eq!(e.protocol(), Some(ProtocolMismatch { ours: c, peer: w }), "the core's error names both ranges");
         }
         // An unsigned version refusal is a transport failure, like any other.
         let e = refused_with(
@@ -788,6 +801,7 @@ mod tests {
         )
         .await;
         assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert_eq!(e.protocol(), None);
         // Overlapping ranges: the newest version both speak. Only protocol
         // 1 exists, so a newer worker still has to include it.
         let (client, server) = run_with(&core, &policy, &worker, pin(), None, r(4, 1), ProtocolRange::OURS).await;

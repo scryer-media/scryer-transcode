@@ -28,6 +28,8 @@ pub struct Timeouts {
     /// pass `PASS_STOP_TIMED_OUT`, and the worker takes no pass until it
     /// has ended.
     pub stop_wait: Duration,
+    /// How long the worker waits for its passes to end when it stops.
+    pub stopping: Duration,
     /// Any single wait of the source cache for data from the core.
     pub data_wait: Duration,
     /// One request to the core that carries no source or output data.
@@ -43,6 +45,7 @@ impl Default for Timeouts {
             ping_timeout: Duration::from_secs(20),
             pass_stall: Duration::from_secs(120),
             stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
+            stopping: scryer_transcode_link::exit::STOP_BOUND,
             data_wait: Duration::from_secs(120),
             request: Duration::from_secs(60),
         }

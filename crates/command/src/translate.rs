@@ -14,6 +14,7 @@ use crate::codes::{self, Refusal, no};
 use crate::dialect::Dialect;
 use crate::release::ForkLevel;
 use crate::spec::*;
+use crate::trial::TrialSpec;
 
 /// The segment list and segment file names in the run's scratch folder.
 pub const SEGMENT_LIST: &str = "v.csv";
@@ -118,11 +119,27 @@ pub struct Command {
     pub segment_list: Option<&'static str>,
     /// The side stream carries the source's attachments, when it has any.
     pub attachments: bool,
+    /// For each argument of [`Self::shown`], what of it an Expert
+    /// profile's operator wrote, in place of the pass's own.
+    pub written: Vec<Written>,
+}
+
+/// What of an argument an Expert profile's operator wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Written {
+    /// None of it: the pass's own.
+    #[default]
+    None,
+    /// All of it.
+    Whole,
+    /// These bytes of it: an operator's filter chain inside the pass's.
+    Within(std::ops::Range<usize>),
 }
 
 struct Out {
     argv: Vec<String>,
     shown: Vec<String>,
+    written: Vec<Written>,
     /// The names of the filters the command uses, in order.
     used: Vec<String>,
 }
@@ -143,6 +160,13 @@ impl Out {
         let a = a.into();
         self.shown.push(a.clone());
         self.argv.push(a);
+        self.written.push(Written::None);
+    }
+
+    /// An argument an Expert profile's operator wrote.
+    fn written(&mut self, a: &str) {
+        self.push(a);
+        *self.written.last_mut().expect("pushed") = Written::Whole;
     }
 
     fn all<const N: usize>(&mut self, a: [&str; N]) {
@@ -158,6 +182,7 @@ impl Out {
     fn hidden(&mut self, real: &str, shown: &str) {
         self.argv.push(real.into());
         self.shown.push(shown.into());
+        self.written.push(Written::None);
     }
 }
 
@@ -260,6 +285,20 @@ fn x265_tune(t: X265Tune) -> &'static str {
         Fastdecode => "fastdecode",
         Zerolatency => "zerolatency",
         Animation => "animation",
+    }
+}
+
+fn x264_tune(t: X264Tune) -> &'static str {
+    use X264Tune::*;
+    match t {
+        Film | Unknown => "film",
+        Animation => "animation",
+        Grain => "grain",
+        Stillimage => "stillimage",
+        Psnr => "psnr",
+        Ssim => "ssim",
+        Fastdecode => "fastdecode",
+        Zerolatency => "zerolatency",
     }
 }
 
@@ -450,6 +489,58 @@ fn x265_mastering(m: &MasteringDisplay) -> String {
     format!("G{}B{}R{}WP{}L({},{})", c(m.green), c(m.blue), c(m.red), c(m.white), m.max_luminance, m.min_luminance)
 }
 
+/// The tone map, on frames in memory after any scale (`vf_zscale.c` and
+/// `vf_tonemap.c`). The first `zscale` reads the source's transfer, BT.2020
+/// primaries and matrix (stated, so an untagged source maps too) and makes
+/// the picture linear with 1.0 at 100 cd/m²; the second converts its
+/// primaries to BT.709 in linear light; `tonemap` maps it; the third makes
+/// it BT.709 with limited range, encoded with the inverse of BT.1886's
+/// EOTF (zimg's display-referred default), so an SDR display shows the
+/// light the tone map made. The operator is Möbius with no
+/// desaturation: it keeps the picture linear up to 30 cd/m² and compresses
+/// only what is brighter, so neither the shadows are lifted nor the mid
+/// tones darkened, and bright saturated colours keep their saturation. The
+/// peak is stated: once the first `zscale` has changed the transfer, it
+/// drops the frames' colour-dependent side data (mastering display,
+/// content light, HDR10+, Dolby Vision), and `tonemap` would then assume
+/// 1000 cd/m² for every title. `zscale` leaves the stream-wide copies of
+/// the mastering display and content light on the graph's links, which
+/// ffmpeg hands the encoder (`decoded_side_data`) and the encoders write
+/// into the SDR stream, so `sidedata` deletes both (`f_sidedata.c`
+/// removes them from the link as well as the frames).
+fn tonemap_chain(t: &Tonemap) -> Vec<String> {
+    let transfer = match t.source {
+        TonemapSource::Hlg => "arib-std-b67",
+        // Refused by `PassSpec::validate`.
+        TonemapSource::Pq | TonemapSource::DolbyVisionProfile5 | TonemapSource::Unknown => "smpte2084",
+    };
+    vec![
+        filter(
+            "zscale",
+            &[
+                ("transferin", transfer.into()),
+                ("primariesin", "bt2020".into()),
+                ("matrixin", "bt2020nc".into()),
+                ("transfer", "linear".into()),
+                ("npl", "100".into()),
+            ],
+        ),
+        formats(&[LINEAR_FORMAT]),
+        filter("zscale", &[("primaries", "bt709".into())]),
+        filter("tonemap", &[("tonemap", "mobius".into()), ("desat", "0".into()), ("peak", decimal(t.peak().into(), 100, 2))]),
+        filter("zscale", &[("transfer", "bt709".into()), ("matrix", "bt709".into()), ("range", "tv".into())]),
+        filter("sidedata", &[("mode", "delete".into()), ("type", "MASTERING_DISPLAY_METADATA".into())]),
+        filter("sidedata", &[("mode", "delete".into()), ("type", "CONTENT_LIGHT_LEVEL".into())]),
+    ]
+}
+
+/// The planar float RGB `tonemap` works in.
+const LINEAR_FORMAT: &str = "gbrpf32le";
+
+/// What a tone-mapped picture is tagged: its colour is what the tone map
+/// made, whatever the pass states.
+const TONEMAPPED: Colour = Colour { primaries: Some(Primaries::Bt709), transfer: Some(Transfer::Bt709), matrix: Some(Matrix::Bt709), range: Some(Range::Tv) };
+
 /// The colour description as `setparams` writes it onto the frames: the
 /// encoder and the muxer take theirs from the frames, so the bitstream and
 /// the container both carry it. Only what the plan states is set; the rest
@@ -511,9 +602,209 @@ pub fn check_scratch_name(name: &str) -> Result<(), Refusal> {
     if ok { Ok(()) } else { no(codes::OUTPUT, format!("scratch name {name:?} is not a plain file name")) }
 }
 
+/// A trial of Expert arguments ([`crate::trial`]) as one ffmpeg command
+/// line in `dialect`'s spelling, writing `output`, a plain file name in the
+/// runner's scratch folder. `filters` is what the ffmpeg lists, as for a
+/// pass.
+pub fn translate_trial(spec: &TrialSpec, dialect: &Dialect, filters: Filters, output: &str) -> Result<Command, Refusal> {
+    use crate::trial::{TRIAL_FRAMES, TRIAL_RATE, TRIAL_SECONDS, TRIAL_SIZE};
+    check_scratch_name(output)?;
+    let video = !spec.video_arguments.is_empty();
+    let audio = !spec.audio_arguments.is_empty();
+    if !video && !audio {
+        return no(codes::BOUNDS, "a trial needs video or audio arguments");
+    }
+    let encode = if video {
+        crate::expert::check(&spec.video_arguments, crate::expert::Side::Video)?;
+        let named = crate::expert::video_encoder(&spec.video_arguments).unwrap_or_default();
+        let encoder = dialect
+            .encoder_by_name(named)
+            .ok_or_else(|| Refusal::new(codes::ENCODER, format!("{named} is not an encoder a pass may name")).with_argument(named))?;
+        Some(trial_video(encoder, &spec.video_arguments))
+    } else {
+        None
+    };
+    if audio {
+        crate::expert::check(&spec.audio_arguments, crate::expert::Side::Audio)?;
+    }
+    let length_us = u64::from(TRIAL_SECONDS) * 1_000_000;
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    let frames = encode.as_ref().map(|v| frames(v, dialect, filters));
+    if let Some(kind) = frames.as_ref().and_then(|f| f.open) {
+        out.push("-init_hw_device");
+        out.push(format!("{kind}={DEVICE_NAME}"));
+        out.opt("-filter_hw_device", DEVICE_NAME);
+    }
+    if video {
+        out.opt("-f", "lavfi");
+        out.opt("-i", format!("testsrc2=size={TRIAL_SIZE}:rate={TRIAL_RATE}:duration={TRIAL_SECONDS}"));
+    }
+    if audio {
+        out.opt("-f", "lavfi");
+        out.opt("-i", format!("sine=frequency=440:sample_rate=48000:duration={TRIAL_SECONDS}"));
+    }
+    if let (Some(v), Some(f)) = (&encode, &frames) {
+        out.opt("-map", "0:v:0");
+        expert_video(&mut out, v, &spec.video_arguments, &f.steps, Some(length_us));
+        // After the operator's options: the trial's own bound.
+        out.opt("-frames:v", TRIAL_FRAMES.to_string());
+    }
+    if audio {
+        out.opt("-map", if video { "1:a:0" } else { "0:a:0" });
+        expert_audio(&mut out, &spec.audio_arguments, Some(length_us));
+    }
+    out.opt("-f", "matroska");
+    out.push(output);
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// The video encode a trial's pieces are built from: the operator's
+/// arguments, on generated frames read in software.
+fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
+    VideoEncode {
+        encoder,
+        stream: None,
+        stream_id: None,
+        decode: Decode::Software,
+        rate: None,
+        cap: None,
+        preset: None,
+        tune: None,
+        film_grain: None,
+        tuning: None,
+        key_interval: None,
+        colour: None,
+        hdr: None,
+        bit_depth: BitDepth::Source,
+        trim_us: None,
+        key_frames_us: Vec::new(),
+        cuts_us: Vec::new(),
+        first_segment: 0,
+        cut_every_us: None,
+        crop_even: false,
+        scale: None,
+        tonemap: None,
+        dolby_vision: false,
+        dolby_vision_dual_layer: false,
+        expert: Some(args.to_vec()),
+    }
+}
+
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
+    if spec.kind == PassKind::Compare {
+        return no(codes::SPEC, "a comparison is two commands; see translate_compare");
+    }
+    translate_to(spec, dialect, ctx, VideoOut::Segments)
+}
+
+/// Where a pass's encoded video goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoOut<'a> {
+    /// Matroska segments in the run's folder, listed in [`SEGMENT_LIST`].
+    Segments,
+    /// One MP4 file by this name in the run's folder.
+    File(&'a str),
+}
+
+/// A comparison's two commands, run one after the other in the pass's
+/// folder: the copy of the source's stretch, then its encode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareCommands {
+    /// Writes [`crate::compare::COMPARE_SOURCE_FILE`] from the source.
+    pub copy: Command,
+    /// Writes [`crate::compare::COMPARE_ENCODE_FILE`] from the copy.
+    pub encode: Command,
+}
+
+/// A [`PassKind::Compare`] pass as two commands. `ctx.input` is the source;
+/// `copied` is the absolute path the copy is written to (the pass's folder
+/// and [`crate::compare::COMPARE_SOURCE_FILE`]), which the encode reads.
+/// Both commands run in the pass's folder and write their file there.
+pub fn translate_compare(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, copied: &str) -> Result<CompareCommands, Refusal> {
+    spec.validate()?;
+    if spec.kind != PassKind::Compare {
+        return no(codes::SPEC, "not a comparison");
+    }
+    let v = spec.video.as_ref().expect("validated");
+    let codec = spec.compare.expect("validated").source_codec;
+    let length = spec.length_us.expect("validated");
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    if spec.source.seek_cs > 0 {
+        // On the input, with a copy: from the key frame at or before it.
+        out.opt("-ss", centis(spec.source.seek_cs));
+    }
+    if let Some(p) = spec.source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    out.opt("-f", spec.source.format.demuxer().expect("validated"));
+    source_input(&mut out, ctx.input);
+    out.opt("-map", video_map(v));
+    out.all(["-an", "-sn", "-dn", "-c:v", "copy"]);
+    if codec == crate::compare::CompareCodec::Hevc {
+        // The tag browsers play HEVC under; the MP4 muxer's own is `hev1`.
+        out.opt("-tag:v", "hvc1");
+    }
+    out.opt("-t", micros(length));
+    out.opt("-movflags", "+faststart");
+    out.opt("-f", "mp4");
+    out.push(crate::compare::COMPARE_SOURCE_FILE);
+    let copy = Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written };
+    // The encode reads the copy from its first frame: the same frames the
+    // copy shows, with the pass's own video settings.
+    let from_copy = PassSpec {
+        source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
+        video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
+        tracks: vec![],
+        attachments: false,
+        covers: false,
+        threads: spec.threads,
+        kind: PassKind::Transcode,
+        audio_arguments: vec![],
+        length_us: spec.length_us,
+        compare: None,
+    };
+    from_copy.validate()?;
+    let encode = translate_to(&from_copy, dialect, &PassContext { input: Input::File(copied), ..*ctx }, VideoOut::File(crate::compare::COMPARE_ENCODE_FILE))?;
+    Ok(CompareCommands { copy, encode })
+}
+
+/// `-i` and its protocol whitelist for `input`.
+fn source_input(out: &mut Out, input: Input) {
+    match input {
+        Input::Link(url) => {
+            out.opt("-protocol_whitelist", "http,tcp");
+            out.push("-i");
+            out.hidden(url, SHOWN_SOURCE);
+        }
+        Input::File(path) => {
+            out.opt("-protocol_whitelist", "file");
+            out.push("-i");
+            out.hidden(&format!("{FILE_PROTOCOL}{path}"), SHOWN_SOURCE);
+        }
+    }
+}
+
+/// The `-map` of a pass's video. `V`, not `v`: an attached picture (cover
+/// art) is a video stream too.
+fn video_map(v: &VideoEncode) -> String {
+    match (v.stream_id, v.stream) {
+        (Some(id), _) => format!("0:i:{id}"),
+        (None, Some(s)) => format!("0:{s}"),
+        (None, None) => "0:V:0".to_string(),
+    }
+}
+
+/// [`translate`] of a validated pass, its video going to `to`.
+fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: VideoOut) -> Result<Command, Refusal> {
     if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
         // A stock ffmpeg writes a copied cover as a one-frame video track.
         return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
@@ -532,7 +823,7 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     if spec.tracks.iter().any(|t| matches!(t, SideTrack::Lpcm { .. })) && !ForkLevel::LPCM_TO_FLAC.reached_by(ctx.fork) {
         return no(codes::FFMPEG_BUILD, format!("converting LPCM to FLAC needs Scryer's ffmpeg at fix level {}", ForkLevel::LPCM_TO_FLAC));
     }
-    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
     out.all(crate::progress::PROGRESS_ARGS);
@@ -547,6 +838,14 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
         None => None,
     };
+    if let (Some(args), Some(name)) = (spec.video.as_ref().and_then(|v| v.expert.as_ref()), encoder) {
+        let named = crate::expert::video_encoder(args).unwrap_or_default();
+        if named != name {
+            return Err(
+                Refusal::new(codes::EXPERT_ARGUMENTS, format!("the video arguments name {named}, and the pass encodes with {name}")).with_argument(named)
+            );
+        }
+    }
     let frames = spec.video.as_ref().map(|v| {
         let mut f = frames(v, dialect, ctx.filters);
         // Last, on the frames the encoder takes. A build without the
@@ -554,7 +853,8 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
         // description, which is the source's wherever ffmpeg reads it as
         // the plan does.
         if ctx.filters.has("setparams") != Some(false) {
-            f.steps.extend(v.colour.as_ref().and_then(colour_params));
+            let colour = if v.tonemap.is_some() { Some(&TONEMAPPED) } else { v.colour.as_ref() };
+            f.steps.extend(colour.and_then(colour_params));
         }
         f
     });
@@ -635,22 +935,11 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
-    match ctx.input {
-        Input::Link(url) => {
-            out.opt("-protocol_whitelist", "http,tcp");
-            out.push("-i");
-            out.hidden(url, SHOWN_SOURCE);
-        }
-        Input::File(path) => {
-            out.opt("-protocol_whitelist", "file");
-            out.push("-i");
-            out.hidden(&format!("{FILE_PROTOCOL}{path}"), SHOWN_SOURCE);
-        }
-    }
+    source_input(&mut out, ctx.input);
     let mut segment_list = None;
     if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
-        video(&mut out, v, name, &f.steps, dialect, spec.threads);
-        segment_list = Some(SEGMENT_LIST);
+        video(&mut out, v, name, &f.steps, dialect, spec.threads, spec.length_us, to);
+        segment_list = (to == VideoOut::Segments).then_some(SEGMENT_LIST);
     }
     for t in &spec.tracks {
         if let SideTrack::Copy { subtitle: Some(Subtitle { codec, action: SubtitleAction::Srt }), .. } = t {
@@ -676,12 +965,12 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     }
     let stdout = !spec.tracks.is_empty();
     if stdout {
-        side(&mut out, &spec.tracks, spec.attachments, spec.covers, spec.kind == PassKind::Remux);
+        side(&mut out, spec);
     }
     if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
         return Err(Refusal::new(codes::FILTER, format!("the pass needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
     }
-    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && (spec.attachments || spec.covers) })
+    Ok(Command { argv: out.argv, shown: out.shown, stdout, segment_list, attachments: stdout && (spec.attachments || spec.covers), written: out.written })
 }
 
 /// The name of the device a pass opens itself (`-init_hw_device`).
@@ -723,7 +1012,13 @@ fn formats(list: &[&str]) -> String {
 /// itself where it takes frames in memory). VAAPI and Vulkan encoders take
 /// only frames on their device, so a pass decoding in software uploads to
 /// them at any depth. [`PassSpec::validate`] has refused 8 bits for every
-/// hardware encoder and a depth this build does not know.
+/// hardware encoder but H.264's and a tone map's, and a depth this build
+/// does not know.
+///
+/// H.264 is given 8-bit frames whatever the source's depth. A tone map
+/// runs in memory, so a hardware decoder hands its frames over and they are
+/// uploaded again after it; its picture is 8 bits unless the pass asks for
+/// ten.
 ///
 /// A family's device-side converter is used only when `filters` lists it;
 /// otherwise (or when the listing is not known) the frames take the path
@@ -731,50 +1026,84 @@ fn formats(list: &[&str]) -> String {
 /// encoder takes device frames only, `hwupload`.
 fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
     let plain = Frames { open: None, download: false, steps: vec![] };
+    // Frames of a known depth: H.264's and a tone map's are 8 bits
+    // unless ten is asked for (validation refuses ten for H.264).
+    let eight = v.encoder.codec() == Some(Codec::H264) || v.tonemap.is_some();
     let Some(family) = v.encoder.family() else {
+        if v.expert.is_some() {
+            // The operator's arguments choose the software encoder's
+            // format (`-pix_fmt`).
+            return plain;
+        }
         return match v.bit_depth {
             BitDepth::Ten => Frames { steps: vec![formats(SOFTWARE_TEN)], ..plain },
             BitDepth::Eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
+            BitDepth::Source if eight => Frames { steps: vec![formats(SOFTWARE_EIGHT)], ..plain },
             BitDepth::Source => Frames { steps: vec![formats(SOFTWARE_SOURCE)], ..plain },
             BitDepth::Unknown => plain,
         };
     };
     let ten = v.bit_depth == BitDepth::Ten;
+    let to = if ten { P010 } else { NV12 };
     let upload = dialect.upload_device(family);
+    let in_memory = |steps: &mut Vec<String>| steps.extend(upload.map(|_| "hwupload".to_string()));
+    if v.tonemap.is_some() {
+        let mut steps = vec![formats(&[to])];
+        in_memory(&mut steps);
+        return Frames { open: upload, download: matches!(v.decode, Decode::Hardware { .. }), steps };
+    }
     match (&v.decode, upload) {
-        (Decode::Hardware { .. }, _) if !ten => plain,
+        (Decode::Hardware { .. }, _) if !ten && !eight => plain,
         (Decode::Hardware { .. }, _) => match dialect.device_format(family).filter(|f| filters.has(f) == Some(true)) {
-            Some(on_device) => Frames { steps: vec![filter(on_device, &[("format", P010.into())])], ..plain },
+            Some(on_device) => Frames { steps: vec![filter(on_device, &[("format", to.into())])], ..plain },
             None => {
-                let mut steps = vec![formats(&[P010])];
-                steps.extend(upload.map(|_| "hwupload".to_string()));
+                let mut steps = vec![formats(&[to])];
+                in_memory(&mut steps);
                 Frames { open: upload, download: true, steps }
             }
         },
-        (_, Some(kind)) => Frames { open: Some(kind), steps: vec![formats(if ten { &[P010] } else { &[NV12, P010] }), "hwupload".into()], ..plain },
-        (_, None) if ten => Frames { steps: vec![formats(&[P010])], ..plain },
+        (_, Some(kind)) => {
+            let list: &[&str] = if ten {
+                &[P010]
+            } else if eight {
+                &[NV12]
+            } else {
+                &[NV12, P010]
+            };
+            Frames { open: Some(kind), steps: vec![formats(list), "hwupload".into()], ..plain }
+        }
+        (_, None) if ten || eight => Frames { steps: vec![formats(&[to])], ..plain },
         (_, None) => plain,
     }
 }
 
-fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>) {
-    // `V`, not `v`: an attached picture (cover art) is a video stream too.
-    let map = match (v.stream_id, v.stream) {
-        (Some(id), _) => format!("0:i:{id}"),
-        (None, Some(s)) => format!("0:{s}"),
-        (None, None) => "0:V:0".to_string(),
-    };
-    out.opt("-map", map);
+#[allow(clippy::too_many_arguments)]
+fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>, length_us: Option<u64>, to: VideoOut) {
+    out.opt("-map", video_map(v));
     // Frames keep their timestamps, in the demuxer's time base: the default,
     // `1/frame rate`, rounds a mixed-rate or late-starting source's frames
     // onto one tick. Encoders still read the frame rate for rate control.
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
+    if let Some(args) = &v.expert {
+        expert_video(out, v, args, steps, length_us);
+        video_output(out, v, dialect, to);
+        return;
+    }
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
     if v.crop_even {
         // Before the format conversion, on the decoded picture: the last
         // row or column goes, nothing is resampled and the pixel aspect
         // ratio stays; a no-op where both sides are already even.
         chain.push(filter("crop", &[("w", "floor(iw/2)*2".into()), ("h", "floor(ih/2)*2".into()), ("x", "0".into()), ("y", "0".into())]));
+    }
+    if let Some(Scale { width, height }) = v.scale {
+        // On the decoded picture, before the format conversion and any
+        // upload: only the size changes, the colour tags stay.
+        chain.push(filter("scale", &[("w", width.to_string()), ("h", height.to_string()), ("flags", "lanczos".into())]));
+    }
+    if let Some(t) = &v.tonemap {
+        // After the scale: a downscale leaves the tone map fewer pixels.
+        chain.extend(tonemap_chain(t));
     }
     chain.extend_from_slice(steps);
     if !chain.is_empty() {
@@ -786,6 +1115,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         Some(Preset::Aom { cpu_used }) => out.opt("-cpu-used", cpu_used.to_string()),
         Some(Preset::X265 { speed }) => out.opt("-preset", x265_speed(speed)),
         Some(Preset::Nvenc { level }) => out.opt("-preset", format!("p{level}")),
+        Some(Preset::X264 { speed }) => out.opt("-preset", x265_speed(speed)),
         Some(Preset::Unknown) | None => {}
     }
     match v.rate {
@@ -805,8 +1135,15 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
             out.opt("-bufsize", format!("{b}k"));
         }
     }
-    if let Some(Tune::X265 { tune }) = v.tune {
-        out.opt("-tune", x265_tune(tune));
+    match v.tune {
+        Some(Tune::X265 { tune }) => out.opt("-tune", x265_tune(tune)),
+        Some(Tune::X264 { tune }) => out.opt("-tune", x264_tune(tune)),
+        _ => {}
+    }
+    if v.encoder.codec() == Some(Codec::H264) {
+        // Every H.264 encoder names it `high`; without it some pick Main
+        // or Baseline, and none picks High 10.
+        out.opt("-profile:v", "high");
     }
     if let Some(g) = v.key_interval {
         out.opt("-g", g.to_string());
@@ -858,12 +1195,12 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
                 out.opt("-x265-params", params.join(":"));
             }
         }
-        VideoEncoder::Aom => {
+        VideoEncoder::Aom | VideoEncoder::X264 => {
             if let Some(n) = threads {
                 out.opt("-threads", n.to_string());
             }
         }
-        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => {
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc | VideoEncoder::H264Nvenc => {
             out.all(NVENC_QUALITY);
         }
         _ => {}
@@ -873,6 +1210,166 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // signal stops the pass instead of being written without it.
         out.opt("-dolbyvision", "1");
     }
+    video_output(out, v, dialect, to);
+}
+
+/// The video's output: segments, or one MP4 file.
+fn video_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect, to: VideoOut) {
+    match to {
+        VideoOut::Segments => segment_output(out, v, dialect),
+        VideoOut::File(name) => {
+            if v.encoder.codec() == Some(Codec::Hevc) {
+                // The tag browsers play HEVC under; the MP4 muxer's own is
+                // `hev1`.
+                out.opt("-tag:v", "hvc1");
+            }
+            out.opt("-movflags", "+faststart");
+            out.opt("-f", "mp4");
+            out.push(name);
+        }
+    }
+}
+
+/// An Expert video: the pass's trim, the operator's filter chain and the
+/// upload to the encoder's device in one `-vf`, then the operator's other
+/// options, which name the encoder. The pass's key frames and segments come
+/// after them, so the operator's options cannot move a cut.
+fn expert_video(out: &mut Out, v: &VideoEncode, args: &[String], steps: &[String], length_us: Option<u64>) {
+    let (written, rest) = crate::expert::video_filter(args);
+    let before: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    for f in before.iter().chain(steps) {
+        let name = f.split('=').next().unwrap_or_default();
+        if !out.used.iter().any(|u| u == name) {
+            out.used.push(name.to_string());
+        }
+    }
+    let mut value = before.join(",");
+    let mut within = None;
+    let mut ends = None;
+    if let Some(w) = written.filter(|w| !w.is_empty()) {
+        if !value.is_empty() {
+            link_into(&mut value, leading_label(w));
+        }
+        within = Some(value.len()..value.len() + w.len());
+        value.push_str(w);
+        ends = trailing_label(w);
+    }
+    if !steps.is_empty() {
+        if !value.is_empty() {
+            link_after(&mut value, ends);
+        }
+        value.push_str(&steps.join(","));
+    }
+    if !value.is_empty() {
+        out.push("-vf");
+        let whole = within.as_ref().is_some_and(|r| r.start == 0 && r.end == value.len());
+        out.push(value);
+        if let Some(r) = within {
+            *out.written.last_mut().expect("pushed") = if whole { Written::Whole } else { Written::Within(r) };
+        }
+    }
+    for a in rest {
+        out.written(a);
+    }
+    // After the operator's options: the pass's bound, whatever they ask.
+    // ffmpeg counts it from the output's first frame.
+    if let Some(length) = length_us {
+        out.opt("-t", micros(length));
+    }
+}
+
+/// The one link label an operator's filter chain starts with (`[in]` of
+/// `[in]scale=…`), if it starts with exactly one.
+fn leading_label(chain: &str) -> Option<&str> {
+    let t = chain.trim_start();
+    let end = t.strip_prefix('[')?.find(']')? + 2;
+    if t[end..].trim_start().starts_with('[') {
+        return None;
+    }
+    Some(&t[..end])
+}
+
+/// The one link label an operator's filter chain ends with (`[out]` of
+/// `…volume=2[out]`), if it ends with exactly one.
+fn trailing_label(chain: &str) -> Option<&str> {
+    let t = chain.trim_end();
+    let start = t.strip_suffix(']')?.rfind('[')?;
+    if t[..start].trim_end().ends_with(']') {
+        return None;
+    }
+    Some(&t[start..])
+}
+
+/// End `value`, Scryer's own filters, so that the operator's chain that
+/// comes next reads them: through the chain's input label when it starts
+/// with one (a comma would leave that label and Scryer's output both
+/// unlinked), else with a comma.
+fn link_into(value: &mut String, label: Option<&str>) {
+    match label {
+        Some(l) => {
+            value.push_str(l);
+            value.push(';');
+        }
+        None => value.push(','),
+    }
+}
+
+/// Follow the operator's chain in `value` with Scryer's own filters, read
+/// through the output label it ends with, if any, else after a comma.
+fn link_after(value: &mut String, label: Option<&str>) {
+    match label {
+        Some(l) => {
+            value.push(';');
+            value.push_str(l);
+        }
+        None => value.push(','),
+    }
+}
+
+/// An Expert profile's audio options, which encode every audio track of the
+/// side stream (each is encoded: a copied audio track would refuse the
+/// filter). The operator's `-af` chain goes last, with the pass's bound
+/// after it: `atrim` counts from each track's first sample, so a padding
+/// filter cannot make the audio endless. Not `-t`: under `-copyts` ffmpeg
+/// would cut the side stream's copied tracks on the source's own
+/// timestamps, which need not start near zero.
+fn expert_audio(out: &mut Out, args: &[String], length_us: Option<u64>) {
+    let (written, rest) = crate::expert::audio_filter(args);
+    for a in rest {
+        out.written(a);
+    }
+    let bound = length_us.map(|length| filter("atrim", &[("duration", micros(length))]));
+    let mut value = String::new();
+    let mut within = None;
+    let mut ends = None;
+    if let Some(w) = written.filter(|w| !w.is_empty()) {
+        within = Some(0..w.len());
+        value.push_str(w);
+        ends = trailing_label(w);
+    }
+    if let Some(bound) = bound {
+        if !value.is_empty() {
+            link_after(&mut value, ends);
+        }
+        value.push_str(&bound);
+        if !out.used.iter().any(|u| u == "atrim") {
+            out.used.push("atrim".to_string());
+        }
+    }
+    if value.is_empty() {
+        return;
+    }
+    out.push("-af");
+    let whole = within.as_ref().is_some_and(|r| r.end == value.len());
+    out.push(value);
+    if let Some(r) = within {
+        *out.written.last_mut().expect("pushed") = if whole { Written::Whole } else { Written::Within(r) };
+    }
+}
+
+/// The forced key frames and the segment muxer every encoded video ends
+/// with.
+fn segment_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect) {
     if let Some(every) = v.cut_every_us {
         // `t` counts from the first frame the encoder is given: the frame
         // the segment muxer counts its cuts from.
@@ -923,11 +1420,13 @@ pub const NVENC_QUALITY: [&str; 4] = ["-rc-lookahead", "32", "-spatial-aq", "1"]
 fn quality(out: &mut Out, encoder: VideoEncoder, value: u8) {
     let v = value.to_string();
     match encoder {
-        VideoEncoder::Av1Qsv | VideoEncoder::HevcQsv | VideoEncoder::HevcVaapi => out.opt("-global_quality", v),
+        VideoEncoder::Av1Qsv | VideoEncoder::HevcQsv | VideoEncoder::HevcVaapi | VideoEncoder::H264Qsv | VideoEncoder::H264Vaapi => {
+            out.opt("-global_quality", v)
+        }
         VideoEncoder::HevcAmf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v]),
-        VideoEncoder::Av1Amf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v, "-qp_b", &v]),
-        VideoEncoder::HevcVulkan | VideoEncoder::Av1Vulkan => out.all(["-rc_mode", "cqp", "-qp", &v]),
-        VideoEncoder::HevcVideotoolbox => out.opt("-q:v", v),
+        VideoEncoder::Av1Amf | VideoEncoder::H264Amf => out.all(["-rc", "cqp", "-qp_i", &v, "-qp_p", &v, "-qp_b", &v]),
+        VideoEncoder::HevcVulkan | VideoEncoder::Av1Vulkan | VideoEncoder::H264Vulkan => out.all(["-rc_mode", "cqp", "-qp", &v]),
+        VideoEncoder::HevcVideotoolbox | VideoEncoder::H264Videotoolbox => out.opt("-q:v", v),
         // Refused by `PassSpec::validate`.
         _ => {}
     }
@@ -938,11 +1437,11 @@ fn quality(out: &mut Out, encoder: VideoEncoder, value: u8) {
 /// [`VideoEncoder::quality_range`], and [`RateControl::Cq`] (`-cq`) on
 /// NVENC. None for any other encoder.
 pub fn constant_quality_args(encoder: VideoEncoder, value: u8) -> Option<Vec<String>> {
-    if matches!(encoder, VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc) {
+    if encoder.family() == Some(HwFamily::Nvenc) {
         return Some(vec!["-cq".into(), value.to_string()]);
     }
     encoder.quality_range()?;
-    let mut out = Out { argv: vec![], shown: vec![], used: vec![] };
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     quality(&mut out, encoder, value);
     Some(out.argv)
 }
@@ -974,10 +1473,17 @@ fn svt_level_of_parallelism(cores: u16) -> u8 {
     }
 }
 
-fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, remux: bool) {
+fn side(out: &mut Out, spec: &PassSpec) {
+    let (tracks, attachments, covers, remux) = (&spec.tracks[..], spec.attachments, spec.covers, spec.kind == PassKind::Remux);
     for t in tracks {
         let Some(named) = t.source_stream() else { continue };
         out.opt("-map", if t.stream_id().is_some() { format!("0:i:{named}") } else { format!("0:{named}") });
+    }
+    // Before the pass's own codec options, which name each copied track
+    // and so win over the operator's (`-c:a`) for it: the last option that
+    // matches a stream is the one ffmpeg takes.
+    if !spec.audio_arguments.is_empty() {
+        expert_audio(out, &spec.audio_arguments, spec.length_us);
     }
     if remux {
         // The joined file gets its chapters and title from Scryer; each
@@ -1054,6 +1560,8 @@ fn side(out: &mut Out, tracks: &[SideTrack], attachments: bool, covers: bool, re
                 }
             }
             SideTrack::Lpcm { .. } => out.opt(&format!("-c:{i}"), FLAC_ENCODER),
+            // Encoded as the operator's audio arguments say.
+            SideTrack::Audio { .. } => {}
             SideTrack::Truehd { .. } => {
                 out.opt(&format!("-c:{i}"), "copy");
                 // The AC-3 core, copied for the join to leave out: never

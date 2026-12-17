@@ -3,7 +3,9 @@
 //! The core never speaks ffmpeg. It sends a [`PassSpec`]: typed fields for
 //! the source, the video (copied, or encoded with one of a closed set of AV1
 //! and HEVC encoders and typed settings) and the side tracks. No field holds
-//! an ffmpeg option name, expression text or free text.
+//! an ffmpeg option name, expression text or free text, except an Expert
+//! profile's own arguments for its video or audio encode, which
+//! [`expert::check`] bounds to that encode.
 //!
 //! The worker turns the spec into a command line with [`translate`]. The
 //! generic translator owns the whole command: its fixed prefix, the one
@@ -19,7 +21,9 @@
 //! Pure: no IO and no runtime.
 
 pub mod codes;
+pub mod compare;
 pub mod dialect;
+pub mod expert;
 pub mod faults;
 pub mod fields;
 pub mod progress;
@@ -27,11 +31,14 @@ pub mod release;
 pub mod segments;
 pub mod spec;
 pub mod translate;
+pub mod trial;
 
 pub use codes::Refusal;
 pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
 pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
 pub use spec::*;
 pub use translate::{
-    Codecs, Command, Filters, Input, NVENC_QUALITY, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, check_scratch_name, constant_quality_args, translate,
+    Codecs, Command, CompareCommands, Filters, Input, NVENC_QUALITY, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, Written,
+    check_scratch_name, constant_quality_args, translate, translate_compare, translate_trial,
 };
+pub use trial::{TrialEnd, TrialSpec};

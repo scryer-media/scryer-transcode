@@ -69,10 +69,24 @@ pub enum Push {
     /// The operator released a job this worker parked: the worker forgets
     /// its strikes and stops reporting it, and takes it again when pushed.
     ReleaseParked { job: String },
+    /// Run a trial of an Expert profile's arguments
+    /// ([`scryer_transcode_command::trial`]) in a fresh folder in scratch,
+    /// and answer with [`Notice::TrialEnded`] for the same `trial`. A
+    /// worker that holds a job, or runs another trial, answers
+    /// [`TRIAL_WORKER_BUSY`] without running it. Sent only to a worker whose
+    /// check-in sets `trials`.
+    Trial { trial: String, spec: scryer_transcode_command::TrialSpec },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
 }
+
+/// [`scryer_transcode_command::TrialEnd::Refused`] code of a worker that
+/// was busy with a job or another trial.
+pub const TRIAL_WORKER_BUSY: &str = "TRIAL_WORKER_BUSY";
+/// [`scryer_transcode_command::TrialEnd::Refused`] code of a worker that
+/// could not run the trial: its ffmpeg or scratch is not usable.
+pub const TRIAL_WORKER_UNABLE: &str = "TRIAL_WORKER_UNABLE";
 
 /// What the worker sends up the control stream (the request body of
 /// `POST /v1/control`), framed by [`encode_notice`] and read with
@@ -94,6 +108,8 @@ pub enum Notice {
     /// µs. Sent at most every [`PROGRESS_NOTICE_EVERY_SECS`] and only when it
     /// rose. A core that does not know it ignores it.
     PassProgress { job: String, run: u32, encoded_us: u64 },
+    /// How a pushed trial ([`Push::Trial`]) ended. Its output is gone.
+    TrialEnded { trial: String, end: scryer_transcode_command::TrialEnd },
     /// A notice a newer worker sends that this build does not know.
     #[serde(other)]
     Unknown,
@@ -117,7 +133,9 @@ pub enum JobRefusal {
 }
 
 /// Largest notice JSON.
-pub const MAX_NOTICE: usize = 4096;
+/// 16 KiB since a notice carries a trial's log tail; a worker sends a
+/// notice that large only in answer to a core that pushed the trial.
+pub const MAX_NOTICE: usize = 16 * 1024;
 
 impl Notice {
     pub fn validate(&self) -> Result<(), LinkError> {
@@ -137,6 +155,28 @@ impl Notice {
                     return bad("job id");
                 }
                 Ok(())
+            }
+            Self::TrialEnded { trial, end } => {
+                use scryer_transcode_command::TrialEnd;
+                use scryer_transcode_command::trial::TRIAL_LOG_KEEP;
+                if !crate::api::valid_id(trial) {
+                    return bad("trial id");
+                }
+                let log = |t: &str| t.len() <= TRIAL_LOG_KEEP && crate::text::is_clean_lines(t);
+                let text = |t: &str| t.len() <= TRIAL_LOG_KEEP && crate::text::is_clean(t);
+                let ok = match end {
+                    TrialEnd::Passed { .. } | TrialEnd::Unknown => true,
+                    TrialEnd::Failed { log_tail, .. } | TrialEnd::TimedOut { log_tail } => log(log_tail),
+                    TrialEnd::Refused { code, detail, argument, accepted } => {
+                        !code.is_empty()
+                            && code.len() <= 64
+                            && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                            && text(detail)
+                            && argument.as_deref().is_none_or(text)
+                            && accepted.as_deref().is_none_or(text)
+                    }
+                };
+                if ok { Ok(()) } else { bad("trial end") }
             }
             Self::Unknown => Ok(()),
         }
@@ -742,6 +782,9 @@ mod tests {
             attachments: false,
             covers: false,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
+            length_us: None,
+            compare: None,
         };
         let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
         let f = encode_push(&p, b"abc").unwrap();
@@ -822,6 +865,41 @@ mod tests {
         r.feed(&frame(r#"{"notice":"job_refused","job":"j","reason":"JOB_GPU_TOO_HOT"}"#));
         assert_eq!(r.next_notice().unwrap(), Some(Notice::Unknown));
         assert_eq!(r.next_notice().unwrap(), Some(Notice::JobRefused { job: "j".into(), reason: JobRefusal::Unknown, held: None }));
+    }
+
+    #[test]
+    fn trials_travel_and_their_ends_are_checked() {
+        use scryer_transcode_command::trial::TRIAL_LOG_KEEP;
+        use scryer_transcode_command::{TrialEnd, TrialSpec};
+        let p = Push::Trial { trial: "trial-1".into(), spec: TrialSpec { video_arguments: vec!["-c:v".into(), "libsvtav1".into()], audio_arguments: vec![] } };
+        let mut r = PushReader::default();
+        r.feed(&encode_push(&p, b"").unwrap());
+        assert_eq!(r.next_push().unwrap().unwrap().0, p);
+        // An older worker reads it as a push it does not know.
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["push"], "trial");
+
+        let ended = |end: TrialEnd| Notice::TrialEnded { trial: "trial-1".into(), end };
+        let failed = |log_tail: &str| ended(TrialEnd::Failed { exit_code: Some(1), log_tail: log_tail.into() });
+        for n in [
+            ended(TrialEnd::Passed { frames: Some(48), out_time_us: Some(2_000_000) }),
+            failed("[error] one\n[error] two\n"),
+            failed(&"x".repeat(TRIAL_LOG_KEEP)),
+            ended(TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail: "busy".into(), argument: None, accepted: None }),
+        ] {
+            let mut r = NoticeReader::default();
+            r.feed(&encode_notice(&n).unwrap());
+            assert_eq!(r.next_notice().unwrap(), Some(n));
+        }
+        for n in [
+            Notice::TrialEnded { trial: "../t".into(), end: TrialEnd::Unknown },
+            failed("[error] \u{1b}[31mred\n"),
+            failed(&"x".repeat(TRIAL_LOG_KEEP + 1)),
+            ended(TrialEnd::Refused { code: "not a code".into(), detail: String::new(), argument: None, accepted: None }),
+            ended(TrialEnd::Refused { code: "GUARD_X".into(), detail: "two\nlines".into(), argument: None, accepted: None }),
+        ] {
+            assert_eq!(encode_notice(&n).unwrap_err().kind(), ErrorKind::NoticeInvalid, "{n:?}");
+        }
     }
 
     #[test]

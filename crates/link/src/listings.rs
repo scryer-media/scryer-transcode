@@ -41,11 +41,10 @@
 //!
 //! Each reader is tolerant: a line it cannot read is skipped, never an
 //! error, and a listing with no table gives an empty list. They read the
-//! listing tables, never ffmpeg's log text. No H.264 encoder is offered:
-//! the software encoders named in [`Ffmpeg::encoders`] come from
-//! [`SOFTWARE_VIDEO`] and [`SOFTWARE_AUDIO`] only, and encoder detail is
-//! read only for the encoders a pass may name ([`VideoEncoder`] has no
-//! H.264 encoder). [`FfmpegCapabilities::encoders`] still records every
+//! listing tables, never ffmpeg's log text. The software encoders named in
+//! [`Ffmpeg::encoders`] come from [`SOFTWARE_VIDEO`] and [`SOFTWARE_AUDIO`]
+//! only, and encoder detail is read only for the encoders a pass may name
+//! ([`VideoEncoder`]). [`FfmpegCapabilities::encoders`] still records every
 //! encoder the build lists, as a fact about the build.
 
 use scryer_transcode_command::{Dialect, FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os, VideoEncoder};
@@ -56,9 +55,8 @@ use crate::checkin::{
 };
 use crate::messages::HwFamily;
 
-/// Software video encoders the worker would use, in order. No H.264
-/// encoder is ever one of them.
-pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1"];
+/// Software video encoders the worker would use, in order.
+pub const SOFTWARE_VIDEO: &[&str] = &["libsvtav1", "libx265", "libaom-av1", "libx264"];
 /// Software audio encoders the worker would use.
 pub const SOFTWARE_AUDIO: &[&str] = &["libopus"];
 
@@ -1078,7 +1076,7 @@ libavutil      60. 26.101 / 60. 26.101
     }
 
     #[test]
-    fn no_h264_encoder_is_offered() {
+    fn h264_encoders_are_offered_and_their_rgb_variant_is_not() {
         let listing = "Encoders:
  V..... = Video
  ------
@@ -1094,20 +1092,27 @@ libavutil      60. 26.101 / 60. 26.101
 ";
         let version = read_version(ok(VERSION.as_bytes())).unwrap();
         let encoders = read_encoders(ok(listing.as_bytes())).unwrap();
-        let is_h264 = |n: &str| n.contains("264");
+        use VideoEncoder::*;
         for os in [Os::Linux, Os::Macos, Os::Windows] {
             let dialect = version.dialect(os).expect("a dialect for 8.1");
             let queries = encoder_help_queries(Some(&dialect), &encoders);
-            assert_eq!(queries, [Query::EncoderHelp(VideoEncoder::SvtAv1, "libsvtav1")], "{os:?}");
+            assert_eq!(
+                queries,
+                [
+                    Query::EncoderHelp(SvtAv1, "libsvtav1"),
+                    Query::EncoderHelp(X264, "libx264"),
+                    Query::EncoderHelp(H264Vaapi, "h264_vaapi"),
+                    Query::EncoderHelp(H264Qsv, "h264_qsv"),
+                    Query::EncoderHelp(H264Nvenc, "h264_nvenc"),
+                    Query::EncoderHelp(H264Videotoolbox, "h264_videotoolbox"),
+                    Query::EncoderHelp(H264Vulkan, "h264_vulkan"),
+                    Query::EncoderHelp(H264Amf, "h264_amf"),
+                ],
+                "{os:?}"
+            );
         }
-        // Help for an H.264 encoder never becomes encoder detail, even when a
-        // caller asks for it.
-        let help = "Encoder libx264 [libx264 H.264]:\n    Supported pixel formats: yuv420p\n";
-        assert_eq!(read_encoder_help(Query::Encoders, ok(help.as_bytes())), Ok(None));
         let a = assemble(FfmpegSource::Operator, &version, all_read(Ok(encoders), vec![]));
-        assert_eq!(a.ffmpeg.encoders, ["libsvtav1"]);
-        assert!(a.ffmpeg.encoders.iter().all(|n| !is_h264(n)));
-        assert!(a.ffmpeg.capabilities.video_encoders.iter().all(|d| !is_h264(&d.name)));
+        assert_eq!(a.ffmpeg.encoders, ["libsvtav1", "libx264"]);
     }
 
     #[test]

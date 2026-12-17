@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::SendResponse;
-use scryer_transcode_link::accept::{Authorized, BoxFuture, Closer, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve, take_worker_report};
+use scryer_transcode_link::accept::{
+    Authorized, BoxFuture, Closer, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve, serve_one, take_worker_report,
+};
 use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
 };
@@ -140,6 +142,29 @@ impl ServerPolicy for Policy {
     }
 }
 
+/// The policy for a worker this side started itself, on a stream it holds:
+/// there is no token to check. The first key presented is kept, and only
+/// that key is taken afterwards.
+struct Started(Arc<Policy>);
+
+impl ServerPolicy for Started {
+    fn lookup(&self, id: &str) -> WorkerRecord {
+        self.0.lookup(id)
+    }
+
+    fn enrol(&self, _token: &str, public: &[u8], name: &str) -> Result<(), ErrorKind> {
+        let mut w = self.0.worker.lock().unwrap();
+        match &*w {
+            Some((p, _)) if p == public => Ok(()),
+            Some(_) => Err(ErrorKind::WorkerUnknown),
+            None => {
+                *w = Some((public.to_vec(), name.to_string()));
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Records kept for one worker, oldest first by receive time.
 #[derive(Default)]
 struct LogStore {
@@ -221,6 +246,23 @@ impl TestCore {
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
         tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
         Ok(Self { addr, shared, policy, events: tokio::sync::Mutex::new(rx) })
+    }
+
+    /// The fingerprint of this core's key.
+    pub fn fingerprint(&self) -> String {
+        self.shared.identity.fingerprint()
+    }
+
+    /// Serve one worker on a stream that is already open, as a core does
+    /// for a worker it started itself with the link on the worker's
+    /// standard input and output. No token is checked; the first key is
+    /// kept and only it is taken again. Returns when the connection ends.
+    pub async fn serve_stream<S>(&self, io: S) -> Result<(), scryer_transcode_link::LinkError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let me = Identity::from_seed(*self.shared.identity.seed());
+        serve_one(io, "a started worker", &me, &Started(self.policy.clone()), ServeLimits::default(), self.shared.clone()).await
     }
 
     /// The enrolment string a worker takes once.
@@ -372,7 +414,7 @@ impl Shared {
 }
 
 impl Handler for Shared {
-    fn opened(&self, accepted: &Accepted, _peer: SocketAddr, closer: Closer) {
+    fn opened(&self, accepted: &Accepted, _peer: &str, closer: Closer) {
         *self.worker.lock().unwrap() = Some(accepted.worker_id.clone());
         *self.closer.lock().unwrap() = Some((conn_id(accepted), closer));
         let _ = self.events.try_send(Event::Connected(accepted.clone()));

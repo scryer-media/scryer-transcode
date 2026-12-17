@@ -7,7 +7,7 @@ use scryer_transcode_fuzz::{Wire, runtime};
 use scryer_transcode_link::handshake::{HandshakeDeadlines, ServerPolicy, WorkerRecord, server_handshake};
 use scryer_transcode_link::{ErrorKind, Identity};
 
-const PEER: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40_000);
+const PEER: &str = "127.0.0.1:40000";
 
 struct Policy;
 impl ServerPolicy for Policy {

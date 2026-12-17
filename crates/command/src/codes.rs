@@ -76,6 +76,58 @@ pub const AUDIO_CODEC: &str = "GUARD_AUDIO_CODEC";
 /// and the worker's ffmpeg must list the encoder's `dolbyvision` option.
 pub const DOLBY_VISION: &str = "GUARD_DOLBY_VISION";
 
+/// An Expert profile's ffmpeg arguments that do not fit the pass they are
+/// given to: video arguments whose encoder is not the pass's, arguments
+/// beside the typed settings or a hardware decode, or audio arguments with
+/// no audio track to encode (or an audio track with none). The arguments'
+/// own faults have the `GUARD_EXPERT_*` codes below; [`Refusal::argument`]
+/// names the argument at fault, when one is.
+pub const EXPERT_ARGUMENTS: &str = "GUARD_EXPERT_ARGUMENTS";
+/// Expert text that cannot be read: an unclosed quote, a trailing
+/// backslash, a NUL character.
+pub const EXPERT_TEXT: &str = "GUARD_EXPERT_TEXT";
+/// Expert arguments past the bounds of [`crate::expert`]: text longer than
+/// `MAX_TEXT_BYTES`, more than `MAX_ARGUMENTS` arguments, or one longer
+/// than `MAX_ARGUMENT_BYTES`.
+pub const EXPERT_TOO_LONG: &str = "GUARD_EXPERT_TOO_LONG";
+/// A word where an option belongs, which ffmpeg would take as one more
+/// output file.
+pub const EXPERT_WORD: &str = "GUARD_EXPERT_WORD";
+/// An option Expert arguments may not set: one of ffmpeg's own that the
+/// pass sets or that reaches past the encode, `--` or another name that
+/// starts with `-`, an option read from a file (`-/name`), or an option of
+/// the segment muxer.
+pub const EXPERT_OPTION: &str = "GUARD_EXPERT_OPTION";
+/// An option with no value after it.
+pub const EXPERT_NO_VALUE: &str = "GUARD_EXPERT_NO_VALUE";
+/// The encoder or the filter chain set in a spelling other than the one
+/// accepted: `-c:v` and `-vf` in video arguments, `-c:a` and `-af` in audio
+/// arguments. [`Refusal::accepted`] gives the accepted spelling.
+pub const EXPERT_SPELLING: &str = "GUARD_EXPERT_SPELLING";
+/// More than one filter chain.
+pub const EXPERT_FILTERS: &str = "GUARD_EXPERT_FILTERS";
+/// An option of the audio arguments that must name audio streams
+/// (`-metadata:s:a`, `-keep_metadata:a`) and does not.
+pub const EXPERT_STREAMS: &str = "GUARD_EXPERT_STREAMS";
+/// Video arguments that name no encoder, or arguments that copy the
+/// stream instead of encoding it.
+pub const EXPERT_ENCODER: &str = "GUARD_EXPERT_ENCODER";
+
+/// A comparison on an ffmpeg whose muxer listing has no `mp4`: both of a
+/// comparison's files are MP4.
+pub const MUXER: &str = "GUARD_MUXER";
+
+/// A tone map the pass cannot make: a source with no HDR10 base (Dolby
+/// Vision profile 5) or one this build does not know, or a tone map beside
+/// HDR metadata, Dolby Vision or a colour other than BT.709. A build
+/// without the filters is [`FILTER`].
+pub const TONEMAP: &str = "GUARD_TONEMAP";
+
+/// An encoder that writes SDR only (H.264) asked for more: 10 bits, HDR
+/// metadata, Dolby Vision, or a PQ, HLG or BT.2020 picture with no tone
+/// map.
+pub const SDR_ONLY: &str = "GUARD_SDR_ONLY";
+
 pub const ALL: &[&str] = &[
     FORMAT,
     OUTPUT,
@@ -96,6 +148,19 @@ pub const ALL: &[&str] = &[
     REMUX,
     AUDIO_CODEC,
     DOLBY_VISION,
+    EXPERT_ARGUMENTS,
+    EXPERT_TEXT,
+    EXPERT_TOO_LONG,
+    EXPERT_WORD,
+    EXPERT_OPTION,
+    EXPERT_NO_VALUE,
+    EXPERT_SPELLING,
+    EXPERT_FILTERS,
+    EXPERT_STREAMS,
+    EXPERT_ENCODER,
+    MUXER,
+    TONEMAP,
+    SDR_ONLY,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.
@@ -108,11 +173,26 @@ pub struct Refusal {
     /// With [`STREAM_ID`], [`SUBTITLE`], [`TITLE`], [`REMUX`] and
     /// [`AUDIO_CODEC`]: the source stream as the pass names it (its id when the pass gives one, else its index).
     pub stream: Option<u32>,
+    /// With [`EXPERT_ARGUMENTS`] and the `EXPERT_*` codes: the argument at
+    /// fault, as written.
+    pub argument: Option<String>,
+    /// With [`EXPERT_SPELLING`]: the spelling the arguments must use.
+    pub accepted: Option<&'static str>,
 }
 
 impl Refusal {
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        Refusal { code, detail: detail.into(), filter: None, stream: None }
+        Refusal { code, detail: detail.into(), filter: None, stream: None, argument: None, accepted: None }
+    }
+
+    pub fn with_argument(mut self, argument: &str) -> Self {
+        self.argument = Some(argument.to_string());
+        self
+    }
+
+    pub fn with_accepted(mut self, spelling: &'static str) -> Self {
+        self.accepted = Some(spelling);
+        self
     }
 
     pub fn with_stream(mut self, stream: u32) -> Self {

@@ -40,7 +40,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
-use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel};
+use scryer_transcode_command::compare::{COMPARE_ENCODE_FILE, COMPARE_SOURCE_FILE};
+use scryer_transcode_command::trial::TRIAL_WALL_SECONDS;
+use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PassKind, TrialEnd, TrialSpec};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
@@ -56,7 +58,7 @@ use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push, PushReader, Ran,
-    SourceMode, SourceUse, encode_notice,
+    SourceMode, SourceUse, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
@@ -69,6 +71,46 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+/// A failure the worker's exit code names (see
+/// [`scryer_transcode_link::exit`]). It is the context of the error it
+/// wraps, so the cause stays in the message and the kind is found with
+/// `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartFailure {
+    StateUnusable,
+    ScratchUnusable,
+    ScratchLocked,
+}
+
+impl StartFailure {
+    /// The exit code for it.
+    pub fn exit_code(self) -> u8 {
+        use scryer_transcode_link::exit;
+        match self {
+            Self::StateUnusable => exit::STATE_UNUSABLE,
+            Self::ScratchUnusable => exit::SCRATCH_UNUSABLE,
+            Self::ScratchLocked => exit::SCRATCH_LOCKED,
+        }
+    }
+
+    /// The exit code for an error that ended the worker.
+    pub fn exit_code_of(e: &anyhow::Error) -> u8 {
+        e.downcast_ref::<Self>().map_or(scryer_transcode_link::exit::FAILURE, |f| f.exit_code())
+    }
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StateUnusable => "state folder",
+            Self::ScratchUnusable => "scratch folder",
+            Self::ScratchLocked => "the scratch folder is in use by another worker process",
+        })
+    }
+}
+
+impl std::error::Error for StartFailure {}
 
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
 use crate::client::{Block, Link, Links, METRICS_EVERY};
@@ -183,6 +225,10 @@ pub struct Worker {
     held: Mutex<Option<Arc<HeldJob>>>,
     /// A pass whose stopped ffmpeg has not ended.
     lingering: Mutex<Option<Lingering>>,
+    /// A trial of Expert arguments is running.
+    trialing: AtomicBool,
+    /// The running trial: what stops it, and its task. A job taken stops it.
+    trial: Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
     /// True while a job is held: rechecks wait for false.
     busy: watch::Sender<bool>,
     recheck_now: Notify,
@@ -206,6 +252,62 @@ pub struct Worker {
     /// it is never read.
     scratch_roots: Vec<PathBuf>,
     _scratch_lock: std::fs::File,
+}
+
+/// The folder under scratch that holds trial folders, one per trial, named
+/// by [`spill_key`] of the trial's id.
+const TRIAL_ROOT: &str = "trials";
+/// The file a trial writes in its folder.
+const TRIAL_OUTPUT: &str = "trial.mkv";
+
+/// The most bytes each text of a refused trial keeps. JSON can spell a byte
+/// in two (`\"`, `\\`), so the three texts of a refusal, like a log tail of
+/// [`TRIAL_LOG_KEEP`](scryer_transcode_command::trial::TRIAL_LOG_KEEP),
+/// stay well inside a notice.
+const TRIAL_TEXT_KEEP: usize = 1024;
+
+/// `end` with its text made fit for a notice: each line scrubbed and the
+/// log cut to what a notice carries.
+fn sendable(mut end: TrialEnd) -> TrialEnd {
+    use scryer_transcode_command::trial::TRIAL_LOG_KEEP;
+    use scryer_transcode_link::text::{cut, scrub, scrub_lines};
+    let line = |t: &mut String| {
+        scrub(t);
+        cut(t, TRIAL_TEXT_KEEP);
+    };
+    match &mut end {
+        TrialEnd::Failed { log_tail, .. } | TrialEnd::TimedOut { log_tail } => {
+            scrub_lines(log_tail);
+            *log_tail = scryer_transcode_run::stderr::tail_from_line(log_tail.as_bytes(), TRIAL_LOG_KEEP);
+        }
+        TrialEnd::Refused { detail, argument, accepted, .. } => {
+            line(detail);
+            argument.iter_mut().for_each(line);
+            accepted.iter_mut().for_each(line);
+        }
+        TrialEnd::Passed { .. } | TrialEnd::Unknown => {}
+    }
+    end
+}
+
+/// Make a trial's own folder `dir` under the trial root. It must not exist
+/// yet, so everything later found in it is the trial's.
+fn new_trial_dir(dir: &Path) -> std::io::Result<()> {
+    let root = dir.parent().ok_or_else(|| std::io::Error::other("a trial folder has a parent"))?;
+    private_dir(root)?;
+    check_owned_dir(root)?;
+    std::fs::create_dir(dir)?;
+    private_dir(dir)
+}
+
+/// Remove the folder of one trial, and nothing else: only when it and the
+/// trial root are real folders of this user; links are never followed.
+fn remove_trial_dir(dir: &Path) -> bool {
+    let Some(root) = dir.parent() else { return false };
+    if check_owned_dir(root).is_err() || check_owned_dir(dir).is_err() {
+        return false;
+    }
+    std::fs::remove_dir_all(dir).is_ok()
 }
 
 fn rel_dir(scratch: &Path, job: &str) -> PathBuf {
@@ -243,7 +345,7 @@ impl Worker {
     pub async fn new(mut cfg: WorkerConfig, log: Logger, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
         let root = cfg.scratch.clone();
         let operator_root = root.clone();
-        cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context("scratch folder")?;
+        cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context(StartFailure::ScratchUnusable)?;
         // Every spelling of the operator's scratch root, which holds the
         // worker's folder: a mapped source inside it is refused.
         let mut scratch_roots = Vec::new();
@@ -256,11 +358,12 @@ impl Worker {
             }
             scratch_roots.push(canon);
         }
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.scratch.join(".lock"))?;
+        let lock =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cfg.scratch.join(".lock")).context(StartFailure::ScratchUnusable)?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => bail!("the scratch folder is in use by another worker process"),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(StartFailure::ScratchLocked.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(anyhow::Error::new(e).context(StartFailure::ScratchUnusable)),
         }
         // Both spellings of the folder: the absolute path as configured, and
         // the canonical one (links resolved; `\\?\` form on Windows) that
@@ -328,6 +431,8 @@ impl Worker {
             caches: Mutex::new(HashMap::new()),
             held: Mutex::new(None),
             lingering: Mutex::new(None),
+            trialing: AtomicBool::new(false),
+            trial: Mutex::new(None),
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
@@ -460,6 +565,7 @@ impl Worker {
             scratch: ScratchConfig { label: self.cfg.scratch_label.clone(), floor_bytes: self.cfg.scratch_floor_bytes },
             status,
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
+            trials: true,
         };
         c.scrub();
         c
@@ -474,20 +580,15 @@ impl Worker {
     /// with backoff. Returns on shutdown, or with an error when the core
     /// made a decision redialling will not change.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
-        let rechecks = self.clone();
-        tokio::spawn(async move { rechecks.recheck_loop().await });
-        if let Some(rx) = self.queue_rx.locked().take() {
-            let jobs = self.clone();
-            tokio::spawn(async move { jobs.job_queue(rx).await });
-        }
-        let saved = state::load(&self.cfg.state).context("state folder")?;
+        self.start_loops();
+        let saved = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
         let (id, mut core, saved_mac) = match saved {
             Some(s) => (s.id, s.core, s.enrol_mac),
             None => {
                 let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context("state folder")?;
+                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
                 (id, None, None)
             }
         };
@@ -540,7 +641,7 @@ impl Worker {
                 (None, None) => unreachable!("checked above"),
             };
             if let Some((_, mac)) = &pending
-                && let Some(s) = state::load(&self.cfg.state).context("state folder")?
+                && let Some(s) = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?
                 && s.core.is_some()
                 && s.enrolled_with(mac)
             {
@@ -600,11 +701,47 @@ impl Worker {
         }
     }
 
+    /// The rechecks and the job queue, started once.
+    fn start_loops(self: &Arc<Self>) {
+        let rechecks = self.clone();
+        tokio::spawn(async move { rechecks.recheck_loop().await });
+        if let Some(rx) = self.queue_rx.locked().take() {
+            let jobs = self.clone();
+            tokio::spawn(async move { jobs.job_queue(rx).await });
+        }
+    }
+
+    /// One link over a stream that is already open, for a worker the core
+    /// started itself (over SSH, with the link on the worker's standard
+    /// input and output). No address, no enrolment string and no redial:
+    /// the worker presents its key on every start and the core decides
+    /// from it whether this is the worker it started before. `core` is the
+    /// core's fingerprint, given on the command line. When the stream ends
+    /// the worker stops: its passes end and nothing waits for another link.
+    pub async fn run_on<S>(self: Arc<Self>, io: S, core: &str) -> anyhow::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.start_loops();
+        let id = match state::load(&self.cfg.state).context(StartFailure::StateUnusable)? {
+            Some(saved) => saved.id,
+            None => {
+                let id = Identity::generate();
+                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
+                id
+            }
+        };
+        let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Some(""), None).await;
+        self.shutdown.cancel();
+        self.stopping().await;
+        r.map(|_| ())
+    }
+
     /// At shutdown with no connection up: let the passes end (each reports
     /// itself cancelled if a link comes up meanwhile).
     async fn stopping(&self) {
         let mut passes = self.passes.subscribe();
-        let _ = tokio::time::timeout(self.cfg.timeouts.request, passes.wait_for(|n| *n == 0)).await;
+        let _ = tokio::time::timeout(self.cfg.timeouts.stopping, passes.wait_for(|n| *n == 0)).await;
     }
 
     /// Rechecks at the slow interval and on demand, only while no job is held.
@@ -630,14 +767,31 @@ impl Worker {
         let t = &self.cfg.timeouts;
         let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
         let _ = tcp.set_nodelay(true);
+        self.connect(tcp, id, pin, enrol.map(|e| e.0), enrol.map(|e| (addr, e.1))).await
+    }
+
+    /// The handshake and one session on `io`. With `save`, the enrolment
+    /// (the address and the enrolment string's hash) is saved once the core
+    /// welcomed the worker.
+    async fn connect<S>(
+        self: &Arc<Self>,
+        io: S,
+        id: &Identity,
+        pin: &CorePin,
+        token: Option<&str>,
+        save: Option<(&str, &str)>,
+    ) -> anyhow::Result<Option<Duration>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let t = &self.cfg.timeouts;
         let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: self.cfg.distribution };
         let name = self.cfg.name.as_deref().unwrap_or("");
-        let link = client_handshake(tcp, id, pin, ClientHello { token: enrol.map(|e| e.0), name, facts: &facts }, t.handshake)
-            .await
-            .inspect_err(|_| m::handshake_failures().inc())?;
+        let link =
+            client_handshake(io, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await.inspect_err(|_| m::handshake_failures().inc())?;
         *self.clock.locked() = Some(link.clock);
-        if let Some((_, mac)) = enrol {
-            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context("state folder")?;
+        if let Some((addr, mac)) = save {
+            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context(StartFailure::StateUnusable)?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));
@@ -998,8 +1152,94 @@ impl Worker {
                 Ok(false) => self.log.job(Level::Debug, "worker::job", &job, None, "a release for a job this worker has not parked"),
                 Err(e) => self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
             },
+            Push::Trial { trial, spec } => {
+                let busy = self.held.locked().is_some() || self.lingering.locked().is_some();
+                if busy || self.trialing.swap(true, Ordering::SeqCst) {
+                    let detail = "the worker is busy with a job or another trial".to_string();
+                    let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
+                    return self.notify(Notice::TrialEnded { trial, end });
+                }
+                let me = self.clone();
+                let stop = self.shutdown.child_token();
+                let stopped = stop.clone();
+                let task = tokio::spawn(async move {
+                    let end = me.run_trial(&trial, &spec, stopped).await;
+                    me.trialing.store(false, Ordering::SeqCst);
+                    me.notify(Notice::TrialEnded { trial, end: sendable(end) });
+                });
+                *self.trial.locked() = Some((stop, task));
+            }
             Push::Recheck | Push::LogLevel { .. } | Push::Unknown => {}
         }
+    }
+
+    /// Stop the running trial, if any, and wait until its ffmpeg has ended
+    /// and its folder is gone. Its end is sent as refused, busy.
+    async fn stop_trial(&self) {
+        let running = self.trial.locked().take();
+        let Some((stop, task)) = running else { return };
+        stop.cancel();
+        if tokio::time::timeout(self.cfg.timeouts.request, task).await.is_err() {
+            self.log.warn("worker::trial", "the stopped trial did not end in time");
+        }
+    }
+
+    /// Run a trial of Expert arguments in its own folder under
+    /// [`TRIAL_ROOT`], which is removed when it ends. `stop` ends it early,
+    /// when the worker takes a job or shuts down.
+    async fn run_trial(&self, trial: &str, spec: &TrialSpec, stop: CancellationToken) -> TrialEnd {
+        let (release, listed) = {
+            let f = self.facts.locked();
+            let ffmpeg = f.probed.ffmpeg.as_ref().filter(|x| x.found);
+            let listed = ffmpeg.filter(|x| !x.capabilities.unavailable.contains(&Listing::Filters)).map(|x| x.capabilities.filters.clone());
+            (ffmpeg.and_then(|x| x.release), listed)
+        };
+        let dialect = match Dialect::for_build(release, Platform::this_build().os) {
+            Ok(d) => d,
+            Err(r) => return TrialEnd::refused(&r),
+        };
+        if self.cfg.hardware_only {
+            let named = scryer_transcode_command::expert::video_encoder(&spec.video_arguments);
+            let software = named.and_then(|n| dialect.encoder_by_name(n)).is_some_and(|e| e.family().is_none());
+            if software {
+                return TrialEnd::refused(&scryer_transcode_command::Refusal::new(
+                    scryer_transcode_command::codes::HARDWARE_ONLY,
+                    "this worker is hardware-only and the arguments name a software encoder",
+                ));
+            }
+        }
+        let filters = match &listed {
+            Some(l) => Filters::Listed(l),
+            None => Filters::Unknown,
+        };
+        let command = match scryer_transcode_command::translate_trial(spec, &dialect, filters, TRIAL_OUTPUT) {
+            Ok(c) => c,
+            Err(r) => return TrialEnd::refused(&r),
+        };
+        let dir = self.cfg.scratch.join(TRIAL_ROOT).join(spill_key(trial));
+        let made = {
+            let d = dir.clone();
+            tokio::task::spawn_blocking(move || new_trial_dir(&d)).await
+        };
+        if !matches!(made, Ok(Ok(()))) {
+            let detail = "the trial's scratch folder could not be made".to_string();
+            return TrialEnd::Refused { code: TRIAL_WORKER_UNABLE.into(), detail, argument: None, accepted: None };
+        }
+        self.log.with(Level::Info, "worker::trial", format!("ffmpeg {}", command.shown.join(" ")), vec![]);
+        let mut cmd = probe::ffmpeg_command(&self.cfg.ffmpeg);
+        cmd.args(&command.argv).current_dir(&dir);
+        if self.cfg.nice {
+            process::lower_priority(&mut cmd);
+        }
+        let end = scryer_transcode_run::trial::run_trial_until(&mut cmd, Duration::from_secs(TRIAL_WALL_SECONDS), stop.cancelled()).await;
+        // Only this trial's folder: it was made empty for it.
+        let _ = tokio::task::spawn_blocking(move || remove_trial_dir(&dir)).await;
+        end.unwrap_or_else(|| TrialEnd::Refused {
+            code: TRIAL_WORKER_BUSY.into(),
+            detail: "the trial was stopped: the worker took a job or is shutting down".into(),
+            argument: None,
+            accepted: None,
+        })
     }
 
     /// Stop the job's ffmpeg, wait for its pass to let go of its folders and
@@ -1051,6 +1291,8 @@ impl Worker {
             self.log.job(Level::Warn, "worker::job", &job, None, format!("source size {size} is outside 1..={MAX_SOURCE_BYTES} bytes; job refused"));
             return self.notify(Notice::JobRefused { job, reason: JobRefusal::SourceSizeOutOfRange, held: None });
         }
+        // A job comes before a trial: none runs beside its passes.
+        self.stop_trial().await;
         let bounds = CacheBounds {
             cap_units: self.cfg.cache_units,
             slice_units: slice_units.map_or(DEFAULT_SLICE_UNITS, u64::from).max(1),
@@ -1157,6 +1399,11 @@ impl Worker {
         }
         let jobs = self.cfg.scratch.join("jobs");
         let runs = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&jobs, &keep)).await.unwrap_or(0);
+        if !self.trialing.load(Ordering::SeqCst) {
+            // Folders of trials a stopped worker process left.
+            let trials = self.cfg.scratch.join(TRIAL_ROOT);
+            let _ = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&trials, &HashSet::new())).await;
+        }
         if runs > 0 {
             self.log.info("worker::cache", format!("removed {runs} run folder(s) of jobs the core no longer lists"));
         }
@@ -1529,7 +1776,7 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, fork, listed, decoders, encoders, identity, conversions) = {
+        let (devices, release, fork, listed, decoders, encoders, identity, conversions, muxers) = {
             let f = self.facts.locked();
             // The ffmpeg this pass runs, as the check-in shows it.
             let identity = match &f.probed.ffmpeg {
@@ -1544,6 +1791,7 @@ impl Worker {
             let decoders = read(Listing::Decoders).map(|x| names(&x.capabilities.decoders));
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
             let conversions = f.probed.conversions.clone();
+            let muxers = read(Listing::Muxers).map(|x| x.capabilities.muxers.clone());
             (
                 f.probed.proven.clone(),
                 f.probed.ffmpeg.as_ref().and_then(|x| x.release),
@@ -1553,6 +1801,7 @@ impl Worker {
                 encoders,
                 identity,
                 conversions,
+                muxers,
             )
         };
         fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
@@ -1619,24 +1868,36 @@ impl Worker {
             PassSource::Link { url, .. } => Input::Link(url),
             PassSource::Mapped(o) => Input::File(o.path()),
         };
-        let resolved =
-            match guard::resolve_pass(spec, &dialect, &PassContext { input, devices: &devices, filters, decoders, encoders, fork }, self.cfg.hardware_only) {
-                Ok(r) => r,
-                Err(r) => {
-                    report.end = PassEnd::PassRefused;
-                    report.guard = Some(r.code.into());
-                    report.guard_filter = r.filter;
-                    report.guard_stream = r.stream;
-                    report.detail = r.detail;
-                    return;
-                }
-            };
+        let ctx = PassContext { input, devices: &devices, filters, decoders, encoders, fork };
+        let copied = dir.join(COMPARE_SOURCE_FILE);
+        let resolved = if spec.kind == PassKind::Compare {
+            match copied.to_str() {
+                Some(c) => guard::resolve_compare(spec, &dialect, &ctx, c, muxers.as_deref(), self.cfg.hardware_only).map(Resolved::Compare),
+                None => Err(scryer_transcode_command::Refusal::new(guard::codes::OUTPUT, "the run folder's path is not UTF-8")),
+            }
+        } else {
+            guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass)
+        };
+        let resolved = match resolved {
+            Ok(r) => r,
+            Err(r) => {
+                report.end = PassEnd::PassRefused;
+                report.guard = Some(r.code.into());
+                report.guard_filter = r.filter;
+                report.guard_stream = r.stream;
+                report.detail = r.detail;
+                return;
+            }
+        };
         // The route id is not a credential (the loopback serves only this
         // pass's ffmpeg), but it never goes into a log either.
         if let PassSource::Link { url, .. } = &source {
             self.log.add_secret(url);
         }
-        let r = self.spawn_pass(h, run, &resolved, identity, &dialect, dir, &source, report).await;
+        let r = match &resolved {
+            Resolved::Pass(c) => self.spawn_pass(h, run, c, identity, &dialect, dir, &source, report).await,
+            Resolved::Compare(c) => self.compare(h, run, c, identity, &dialect, dir, &source, report).await,
+        };
         if let PassSource::Link { url, .. } = &source {
             self.log.forget_secret(url);
         }
@@ -1645,6 +1906,37 @@ impl Worker {
             report.end = if report.end == PassEnd::PassDone { PassEnd::PassUploadFailed } else { report.end };
             report.detail = format!("{}{e:#}", report.detail);
         }
+    }
+
+    /// A comparison's two commands, one after the other, each run as a
+    /// pass's ffmpeg is: the copy, then its upload, then the encode of the
+    /// copy, then its upload. The pass is done when both files are.
+    #[allow(clippy::too_many_arguments)]
+    async fn compare(
+        &self,
+        h: &Arc<HeldJob>,
+        run: u32,
+        c: &guard::CompareCommands,
+        identity: FfmpegIdentity,
+        dialect: &Dialect,
+        dir: &Path,
+        source: &PassSource,
+        report: &mut PassReport,
+    ) -> anyhow::Result<()> {
+        let stall = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        let halves = [(&c.copy, Target::CompareSource { run }, COMPARE_SOURCE_FILE), (&c.encode, Target::CompareEncode { run }, COMPARE_ENCODE_FILE)];
+        for (command, target, file) in halves {
+            self.spawn_pass(h, run, command, identity.clone(), dialect, dir, source, report).await?;
+            if report.end != PassEnd::PassDone {
+                return Ok(());
+            }
+            let quit = h.cancel.child_token();
+            if let Err(e) = self.links.upload(&h.job, target, &dir.join(file), &quit, stall).await {
+                report.end = PassEnd::PassUploadFailed;
+                return Err(e.context(format!("upload {}", target.name())));
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1863,8 +2155,15 @@ fn push_kind(p: &Push) -> &'static str {
         Push::Recheck => "recheck",
         Push::LogLevel { .. } => "log_level",
         Push::ReleaseParked { .. } => "release_parked",
+        Push::Trial { .. } => "trial",
         Push::Unknown => "unknown",
     }
+}
+
+/// A pass's command, or a comparison's two.
+enum Resolved {
+    Pass(guard::Command),
+    Compare(guard::CompareCommands),
 }
 
 /// Where a pass's ffmpeg reads the source: the job's loopback route (with
@@ -2128,6 +2427,21 @@ pub fn cancel_on_signal(token: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trial_end_is_made_fit_for_its_notice() {
+        use scryer_transcode_command::trial::TRIAL_LOG_KEEP;
+        use scryer_transcode_link::messages::encode_notice;
+        let long = format!("{}\n[error] \u{1b}[31mlast\n", "[info] line\n".repeat(1000));
+        let end = sendable(TrialEnd::Failed { exit_code: Some(1), log_tail: long });
+        let TrialEnd::Failed { log_tail, .. } = &end else { panic!("{end:?}") };
+        assert!(log_tail.len() <= TRIAL_LOG_KEEP);
+        assert!(log_tail.starts_with("[info] line\n"), "starts at a line: {log_tail:?}");
+        assert!(log_tail.ends_with("[error] \u{fffd}[31mlast\n"), "{log_tail:?}");
+        assert!(encode_notice(&Notice::TrialEnded { trial: "t".into(), end }).is_ok());
+        let end = sendable(TrialEnd::Refused { code: "GUARD_X".into(), detail: "a\nb".into(), argument: Some("x".repeat(9000)), accepted: None });
+        assert!(encode_notice(&Notice::TrialEnded { trial: "t".into(), end }).is_ok());
+    }
 
     /// While a stopped ffmpeg has not ended, the status reports its pass as
     /// running and any other job is refused as holding that one.

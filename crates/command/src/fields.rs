@@ -38,6 +38,8 @@ pub const RATE_CAP: &str = "rate_cap";
 pub const RATE_QUALITY: &str = "rate_quality";
 /// `VideoEncode.crop_even`.
 pub const CROP_EVEN: &str = "crop_even";
+/// `VideoEncode.scale`.
+pub const SCALE: &str = "scale";
 /// `PassSpec.covers`.
 pub const COVERS: &str = "covers";
 /// `VideoEncode.hdr` on `hevc_videotoolbox`.
@@ -121,6 +123,21 @@ pub const ALT_SSIM: &str = "alt_ssim";
 /// `SvtAv1Tuning.noise`.
 pub const NOISE_SYNTHESIS: &str = "noise_synthesis";
 
+/// `VideoEncode.expert`: an Expert profile's video arguments.
+pub const EXPERT_VIDEO: &str = "expert_video";
+/// `PassSpec.audio_arguments`, with its `audio` side tracks.
+pub const EXPERT_AUDIO: &str = "expert_audio";
+/// `PassSpec.length_us`: the bound on an Expert pass's encoded outputs.
+pub const EXPERT_LENGTH: &str = "expert_length";
+
+/// `PassSpec.kind` `compare`, with `PassSpec.compare`.
+pub const COMPARE: &str = "compare";
+
+/// An H.264 `VideoEncode.encoder`, with the `x264` preset and tune.
+pub const H264: &str = "h264";
+/// `VideoEncode.tonemap`.
+pub const TONEMAP: &str = "tonemap";
+
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
     BIT_DEPTH,
@@ -135,6 +152,7 @@ pub const ALL: &[&str] = &[
     RATE_CAP,
     RATE_QUALITY,
     CROP_EVEN,
+    SCALE,
     COVERS,
     VIDEOTOOLBOX_HDR,
     DOLBY_VISION,
@@ -174,6 +192,12 @@ pub const ALL: &[&str] = &[
     MAX_TX_32,
     ALT_SSIM,
     NOISE_SYNTHESIS,
+    EXPERT_VIDEO,
+    EXPERT_AUDIO,
+    EXPERT_LENGTH,
+    COMPARE,
+    H264,
+    TONEMAP,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -218,6 +242,15 @@ impl PassSpec {
         if self.video.as_ref().is_some_and(|v| v.crop_even) {
             add(CROP_EVEN);
         }
+        if self.video.as_ref().is_some_and(|v| v.scale.is_some()) {
+            add(SCALE);
+        }
+        if self.video.as_ref().is_some_and(|v| v.encoder.codec() == Some(crate::spec::Codec::H264)) {
+            add(H264);
+        }
+        if self.video.as_ref().is_some_and(|v| v.tonemap.is_some()) {
+            add(TONEMAP);
+        }
         if self.covers {
             add(COVERS);
         }
@@ -233,8 +266,21 @@ impl PassSpec {
         if self.kind == PassKind::Remux {
             add(REMUX);
         }
+        if self.kind == PassKind::Compare {
+            add(COMPARE);
+        }
         if self.video.as_ref().is_some_and(|v| v.cut_every_us.is_some()) {
             add(CUT_EVERY);
+        }
+        if self.video.as_ref().is_some_and(|v| v.expert.is_some()) {
+            add(EXPERT_VIDEO);
+        }
+        if !self.audio_arguments.is_empty() || self.tracks.iter().any(|t| matches!(t, SideTrack::Audio { .. })) {
+            add(EXPERT_AUDIO);
+        }
+        // A comparison's length is part of [`COMPARE`].
+        if self.length_us.is_some() && self.kind != PassKind::Compare {
+            add(EXPERT_LENGTH);
         }
         if let Some(v) = &self.video {
             if v.tune == Some(Tune::SvtAv1 { metric: SvtAv1Tune::MsSsim }) {
@@ -324,7 +370,7 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), ALL.len());
-        assert!(ALL.iter().all(|f| !f.is_empty() && f.len() <= MAX_NAME && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')));
+        assert!(ALL.iter().all(|f| !f.is_empty() && f.len() <= MAX_NAME && f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')));
     }
 
     #[test]
@@ -337,6 +383,9 @@ mod tests {
             attachments: false,
             covers: false,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
+            length_us: None,
+            compare: None,
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -381,8 +430,11 @@ mod tests {
             first_segment: 0,
             cut_every_us: None,
             crop_even: false,
+            scale: None,
+            tonemap: None,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
+            expert: None,
         };
         let pass = |video: &VideoEncode| PassSpec {
             threads: None,
@@ -392,6 +444,9 @@ mod tests {
             attachments: false,
             covers: false,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
+            length_us: None,
+            compare: None,
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
@@ -408,6 +463,9 @@ mod tests {
             attachments: false,
             covers: true,
             kind: Default::default(),
+            audio_arguments: Vec::new(),
+            length_us: None,
+            compare: None,
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
         assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);
@@ -435,8 +493,11 @@ mod tests {
                 first_segment: 0,
                 cut_every_us: None,
                 crop_even: false,
+                scale: None,
+                tonemap: None,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
+                expert: None,
             });
             assert_eq!(p.fields_used(), named, "{encoder:?}");
         }
