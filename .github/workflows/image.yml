@@ -1,0 +1,86 @@
+name: image
+
+# Builds the worker image for both architectures and starts its programs.
+# Publishes nothing: the release workflow builds and publishes the image.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "container/**"
+      - ".github/workflows/image.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths:
+      - "container/**"
+      - ".github/workflows/image.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  image:
+    name: image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-26.04
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools zstd jq
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.3
+      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+        with:
+          tool: b3sum
+      - run: rustup target add ${{ matrix.target }}
+      - name: Build the worker
+        run: cargo build --locked --release -p scryer-transcode-worker --target "${{ matrix.target }}"
+      - name: Stage what the image is built from
+        run: sh container/prepare.sh --arch "${{ matrix.arch }}" --worker "target/${{ matrix.target }}/release/scryer-transcode-worker"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: container
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: scryer-transcode-worker:ci
+          build-args: JOBS=4
+          # The GPU user space's layers change only with its pins and script.
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+      - name: Start the worker and ffmpeg from the image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          image=scryer-transcode-worker:ci
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          docker run --rm --network none --read-only \
+            --entrypoint /usr/local/bin/scryer-transcode-worker "$image" --version
+          docker run --rm --network none --read-only \
+            --entrypoint /opt/scryer/bin/ffmpeg "$image" -hide_banner -version
