@@ -63,6 +63,8 @@ jobs:
             os: macos-26
           - name: windows-x86_64
             os: windows-2025-vs2026
+          - name: windows-arm64
+            os: windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,6 +106,10 @@ jobs:
           tool: nextest
       - run: cargo build --locked --workspace --all-targets
       - run: cargo nextest run --locked --workspace --no-fail-fast
+      - name: The release's Windows archiver is on the runner
+        if: runner.os == 'Windows'
+        shell: bash
+        run: 7z i > /dev/null
 
   msrv:
     runs-on: ubuntu-26.04

@@ -46,6 +46,18 @@ jobs:
           git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" verify-tag "$tag"
           test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
           test "$(git for-each-ref --format='%(tag)' "refs/tags/$tag")" = "$tag"
+      - name: Check that the image gets the latest Scryer ffmpeg
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --repo scryer-media/scryer-ffmpeg --json tagName --jq .tagName)
+          pinned="n$(cat container/ffmpeg-version)"
+          if [ "$pinned" != "$latest" ]; then
+            echo "container/ffmpeg-version names $pinned; the latest release is $latest." >&2
+            exit 1
+          fi
       # The release builds do not run the tests: CI on main already has.
       - name: Check that CI passed for the commit on main
         shell: bash
@@ -73,10 +85,10 @@ jobs:
             os: ubuntu-26.04-arm
           - target: aarch64-apple-darwin
             os: macos-26
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-2025-vs2026
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,7 +153,7 @@ jobs:
           prefix="scryer-transcode-worker-$version"
           entries="$RUNNER_TEMP/workers.jsonl"
           targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-                   aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc)
+                   aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
           files=(*)
           test "${#files[@]}" -eq "${#targets[@]}"
           for target in "${targets[@]}"; do
