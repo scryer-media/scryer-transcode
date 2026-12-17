@@ -2,7 +2,7 @@
 # the GPU user space ffmpeg loads at run time. Distroless: no shell, no
 # package manager.
 #
-# Before the build, in this folder:
+# Before the build, prepare.sh puts in this folder, for one architecture:
 #
 #   ffmpeg.sh    gets the released ffmpeg that ffmpeg-version names into
 #                ffmpeg/<arch>/, after verifying the release's signature and
@@ -11,7 +11,7 @@
 #                into src/
 #   bin/<arch>/  holds the worker, the release's static musl build, and
 #                bin/LICENSE its licence; rootfs/ the empty state and scratch
-#                folders. The release workflow stages these.
+#                folders
 #
 # The build stage has no network. It builds the GPU user space with Debian
 # 13's compiler (gpu.sh), so its C++ libraries need only the libstdc++ the
