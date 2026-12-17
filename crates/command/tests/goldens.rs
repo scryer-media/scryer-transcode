@@ -3591,6 +3591,10 @@ fn comparison(encoder: VideoEncoder) -> PassSpec {
 const COPIED: &str = "/scratch/compare/source.mp4";
 
 fn compare_on(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<CompareCommands, Refusal> {
+    compare_with(spec, release, os, None)
+}
+
+fn compare_with(spec: &PassSpec, release: FfmpegRelease, os: Os, bitstream_filters: Option<&[String]>) -> Result<CompareCommands, Refusal> {
     let (d, all) = (devices(), listing(&[]));
     translate_compare(
         spec,
@@ -3604,6 +3608,7 @@ fn compare_on(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<Compare
             fork: None,
         },
         COPIED,
+        bitstream_filters,
     )
 }
 
@@ -3637,6 +3642,8 @@ fn a_comparison_copies_the_stretch_then_encodes_the_copy() {
         "-dn",
         "-c:v",
         "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
         "-tag:v",
         "hvc1",
         "-t",
@@ -3667,7 +3674,22 @@ fn a_comparison_copies_the_stretch_then_encodes_the_copy() {
     // An H.264 source keeps the MP4 muxer's own tag on the copy.
     let mut h264 = comparison(VideoEncoder::X265);
     h264.compare = Some(compare::Compare { source_codec: compare::CompareCodec::H264 });
-    assert!(!compare_on(&h264, RELEASES[1], Os::Linux).unwrap().copy.argv.iter().any(|a| a == "-tag:v"));
+    let h264_copy = compare_on(&h264, RELEASES[1], Os::Linux).unwrap().copy.argv;
+    assert!(!h264_copy.iter().any(|a| a == "-tag:v"));
+    // Each copy goes through its codec's Annex B filter, so parameter sets
+    // carried only in the packets reach the MP4 header.
+    let filter_of = |argv: &[String]| argv.iter().position(|a| a == "-bsf:v").map(|i| argv[i + 1].clone());
+    assert_eq!(filter_of(&h264_copy).as_deref(), Some("h264_mp4toannexb"));
+    // An ffmpeg known not to have the filter is not asked for it.
+    let listed = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let without = compare_with(&spec, RELEASES[1], Os::Linux, Some(&listed(&["noise"]))).unwrap();
+    assert_eq!(filter_of(&without.copy.argv), None);
+    let with = compare_with(&spec, RELEASES[1], Os::Linux, Some(&listed(&["noise", "hevc_mp4toannexb"]))).unwrap();
+    assert_eq!(filter_of(&with.copy.argv).as_deref(), Some("hevc_mp4toannexb"));
+    // AV1 and VP9 copies take none.
+    let mut av1_source = comparison(VideoEncoder::X265);
+    av1_source.compare = Some(compare::Compare { source_codec: compare::CompareCodec::Av1 });
+    assert_eq!(filter_of(&compare_on(&av1_source, RELEASES[1], Os::Linux).unwrap().copy.argv), None);
 }
 
 /// Expert arguments encode the copy as they would the source, into the

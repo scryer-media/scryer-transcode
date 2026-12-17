@@ -30,6 +30,7 @@ pub fn resolve_compare(
     ctx: &PassContext,
     copied: &str,
     muxers: Option<&[String]>,
+    bitstream_filters: Option<&[String]>,
     hardware_only: bool,
 ) -> Result<CompareCommands, Refusal> {
     if hardware_only && let Some(v) = spec.video.as_ref().filter(|v| v.encoder.is_software()) {
@@ -38,7 +39,7 @@ pub fn resolve_compare(
     if muxers.is_some_and(|m| !m.iter().any(|n| n == "mp4")) {
         return Err(Refusal::new(codes::MUXER, "this ffmpeg has no mp4 muxer, which a comparison writes"));
     }
-    scryer_transcode_command::translate_compare(spec, dialect, ctx, copied)
+    scryer_transcode_command::translate_compare(spec, dialect, ctx, copied, bitstream_filters)
 }
 
 #[cfg(test)]

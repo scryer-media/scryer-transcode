@@ -1776,7 +1776,7 @@ impl Worker {
             report.problems = problems;
             return;
         }
-        let (devices, release, fork, listed, decoders, encoders, identity, conversions, muxers) = {
+        let (devices, release, fork, listed, decoders, encoders, identity, conversions, muxers, bitstream_filters) = {
             let f = self.facts.locked();
             // The ffmpeg this pass runs, as the check-in shows it.
             let identity = match &f.probed.ffmpeg {
@@ -1792,6 +1792,7 @@ impl Worker {
             let encoders = read(Listing::Encoders).map(|x| names(&x.capabilities.encoders));
             let conversions = f.probed.conversions.clone();
             let muxers = read(Listing::Muxers).map(|x| x.capabilities.muxers.clone());
+            let bitstream_filters = read(Listing::BitstreamFilters).map(|x| x.capabilities.bitstream_filters.clone());
             (
                 f.probed.proven.clone(),
                 f.probed.ffmpeg.as_ref().and_then(|x| x.release),
@@ -1802,6 +1803,7 @@ impl Worker {
                 identity,
                 conversions,
                 muxers,
+                bitstream_filters,
             )
         };
         fn codecs(l: &Option<Vec<String>>) -> Codecs<'_> {
@@ -1872,7 +1874,8 @@ impl Worker {
         let copied = dir.join(COMPARE_SOURCE_FILE);
         let resolved = if spec.kind == PassKind::Compare {
             match copied.to_str() {
-                Some(c) => guard::resolve_compare(spec, &dialect, &ctx, c, muxers.as_deref(), self.cfg.hardware_only).map(Resolved::Compare),
+                Some(c) => guard::resolve_compare(spec, &dialect, &ctx, c, muxers.as_deref(), bitstream_filters.as_deref(), self.cfg.hardware_only)
+                    .map(Resolved::Compare),
                 None => Err(scryer_transcode_command::Refusal::new(guard::codes::OUTPUT, "the run folder's path is not UTF-8")),
             }
         } else {
