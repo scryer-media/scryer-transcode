@@ -187,6 +187,66 @@ fn identify(dev: &mut GpuDevice, node: &str) {
     dev.driver = std::fs::read_link(sys.join("driver")).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
 }
 
+/// The maker whose hardware a family runs on, when the family has one.
+fn family_vendor(family: HwFamily) -> GpuVendor {
+    match family {
+        HwFamily::Qsv => GpuVendor::Intel,
+        HwFamily::Nvenc => GpuVendor::Nvidia,
+        HwFamily::Videotoolbox => GpuVendor::Apple,
+        HwFamily::Amf => GpuVendor::Amd,
+        HwFamily::Vaapi | HwFamily::Vulkan | HwFamily::Unknown => GpuVendor::Unknown,
+    }
+}
+
+/// The id of the row for a family probed with no device.
+fn family_row_id(family: HwFamily) -> Option<&'static str> {
+    Some(match family {
+        HwFamily::Vaapi => "vaapi",
+        HwFamily::Qsv => "qsv",
+        HwFamily::Nvenc => "nvenc",
+        HwFamily::Videotoolbox => "videotoolbox",
+        HwFamily::Vulkan => "vulkan",
+        HwFamily::Amf => "amf",
+        HwFamily::Unknown => return None,
+    })
+}
+
+/// List what passed with no device: NVENC, VideoToolbox, Vulkan and AMF
+/// probe without a render node, and so does every family where the system
+/// has none (macOS, Windows). A family goes on the one found device of its
+/// maker; with none or several, it gets a row of its own, named for the
+/// family, that is no render node.
+fn list_deviceless(devices: &mut Vec<GpuDevice>, probes: &[HwProbe]) {
+    for pr in probes.iter().filter(|p| p.passed() && p.device.is_none()) {
+        let vendor = family_vendor(pr.family);
+        let mut of_vendor = devices.iter().enumerate().filter(|(_, d)| vendor != GpuVendor::Unknown && d.vendor == vendor && d.vendor_id.is_some());
+        let at = match (of_vendor.next(), of_vendor.next()) {
+            (Some((at, _)), None) => at,
+            _ => {
+                let Some(id) = family_row_id(pr.family) else { continue };
+                match devices.iter().position(|d| d.id == id) {
+                    Some(at) => at,
+                    None if devices.len() < MAX_DEVICES => {
+                        let mut row = GpuDevice::new(id);
+                        row.vendor = vendor;
+                        devices.push(row);
+                        devices.len() - 1
+                    }
+                    None => continue,
+                }
+            }
+        };
+        let d = &mut devices[at];
+        if !d.families.contains(&pr.family) {
+            d.families.push(pr.family);
+        }
+        let list = if pr.kind == ProbeKind::Encode { &mut d.encoders } else { &mut d.decoders };
+        if !list.contains(&pr.name) {
+            list.push(pr.name.clone());
+        }
+    }
+}
+
 /// Render nodes for VAAPI and QSV: `/dev/dri/renderD*`, sorted, given ids
 /// `gpu0`, `gpu1`, ...
 pub fn render_nodes() -> Vec<(String, String)> {
@@ -674,6 +734,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     }
     p.hardware_video = probes.iter().filter(|p| p.kind == ProbeKind::Encode && p.passed()).count();
     p.proven = nodes.into_iter().filter(|(id, _)| devices.iter().any(|d| &d.id == id && !d.families.is_empty())).collect();
+    list_deviceless(&mut devices, &probes);
     p.hardware = Hardware { devices, probes, hwaccels, encoder_depths };
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -688,6 +749,69 @@ mod tests {
     use super::*;
     use crate::testutil::temp;
     use scryer_transcode_link::checkin::{FfmpegCapabilities, Listing};
+
+    fn passed(kind: ProbeKind, name: &str, family: HwFamily, device: Option<&str>) -> HwProbe {
+        HwProbe { kind, name: name.into(), family, device: device.map(Into::into), failure: None }
+    }
+
+    #[test]
+    fn hardware_probed_with_no_device_gets_a_row_named_for_its_family() {
+        // macOS: no render nodes, VideoToolbox encodes and decodes.
+        let mut devices = Vec::new();
+        let mut failed = passed(ProbeKind::Encode, "av1_videotoolbox", HwFamily::Videotoolbox, None);
+        failed.failure = Some(ProbeFailure::ExitedNonZero);
+        let probes = [
+            passed(ProbeKind::Encode, "hevc_videotoolbox", HwFamily::Videotoolbox, None),
+            passed(ProbeKind::Encode, "h264_videotoolbox", HwFamily::Videotoolbox, None),
+            passed(ProbeKind::Decode, "hevc", HwFamily::Videotoolbox, None),
+            failed,
+        ];
+        list_deviceless(&mut devices, &probes);
+        assert_eq!(
+            devices,
+            vec![GpuDevice {
+                families: vec![HwFamily::Videotoolbox],
+                vendor: GpuVendor::Apple,
+                encoders: vec!["hevc_videotoolbox".into(), "h264_videotoolbox".into()],
+                decoders: vec!["hevc".into()],
+                ..GpuDevice::new("videotoolbox")
+            }]
+        );
+        // Listing again adds nothing.
+        list_deviceless(&mut devices, &probes);
+        assert_eq!(devices.len(), 1);
+    }
+
+    #[test]
+    fn a_deviceless_family_goes_on_the_one_found_device_of_its_maker() {
+        let nvidia = GpuDevice { vendor: GpuVendor::Nvidia, vendor_id: Some(0x10de), ..GpuDevice::new("gpu0") };
+        let intel = GpuDevice {
+            vendor: GpuVendor::Intel,
+            vendor_id: Some(0x8086),
+            families: vec![HwFamily::Vaapi],
+            encoders: vec!["hevc_vaapi".into()],
+            ..GpuDevice::new("gpu1")
+        };
+        let probes = [
+            passed(ProbeKind::Encode, "hevc_nvenc", HwFamily::Nvenc, None),
+            passed(ProbeKind::Encode, "hevc_vulkan", HwFamily::Vulkan, None),
+            // Already listed on its node: probes with a device are left alone.
+            passed(ProbeKind::Encode, "hevc_vaapi", HwFamily::Vaapi, Some("gpu1")),
+        ];
+        let mut devices = vec![nvidia.clone(), intel.clone()];
+        list_deviceless(&mut devices, &probes);
+        assert_eq!(devices[0], GpuDevice { families: vec![HwFamily::Nvenc], encoders: vec!["hevc_nvenc".into()], ..nvidia.clone() });
+        assert_eq!(devices[1], intel);
+        // Vulkan names no maker, so it has its own row.
+        assert_eq!(devices[2], GpuDevice { families: vec![HwFamily::Vulkan], encoders: vec!["hevc_vulkan".into()], ..GpuDevice::new("vulkan") });
+
+        // Two cards of the maker: the family is not guessed onto either.
+        let mut two = vec![nvidia.clone(), GpuDevice { id: "gpu1".into(), ..nvidia.clone() }];
+        list_deviceless(&mut two, &probes[..1]);
+        assert_eq!(two[..2], [nvidia.clone(), GpuDevice { id: "gpu1".into(), ..nvidia }]);
+        assert_eq!(two[2].id, "nvenc");
+        assert_eq!(two[2].vendor, GpuVendor::Nvidia);
+    }
 
     #[tokio::test]
     async fn a_missing_ffmpeg_is_reported_not_guessed() {
