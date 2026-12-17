@@ -117,6 +117,17 @@ pub const EXPERT_ENCODER: &str = "GUARD_EXPERT_ENCODER";
 /// comparison's files are MP4.
 pub const MUXER: &str = "GUARD_MUXER";
 
+/// A tone map the pass cannot make: a source with no HDR10 base (Dolby
+/// Vision profile 5) or one this build does not know, or a tone map beside
+/// HDR metadata, Dolby Vision or a colour other than BT.709. A build
+/// without the filters is [`FILTER`].
+pub const TONEMAP: &str = "GUARD_TONEMAP";
+
+/// An encoder that writes SDR only (H.264) asked for more: 10 bits, HDR
+/// metadata, Dolby Vision, or a PQ, HLG or BT.2020 picture with no tone
+/// map.
+pub const SDR_ONLY: &str = "GUARD_SDR_ONLY";
+
 pub const ALL: &[&str] = &[
     FORMAT,
     OUTPUT,
@@ -148,6 +159,8 @@ pub const ALL: &[&str] = &[
     EXPERT_STREAMS,
     EXPERT_ENCODER,
     MUXER,
+    TONEMAP,
+    SDR_ONLY,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.

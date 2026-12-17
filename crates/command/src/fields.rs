@@ -133,6 +133,11 @@ pub const EXPERT_LENGTH: &str = "expert_length";
 /// `PassSpec.kind` `compare`, with `PassSpec.compare`.
 pub const COMPARE: &str = "compare";
 
+/// An H.264 `VideoEncode.encoder`, with the `x264` preset and tune.
+pub const H264: &str = "h264";
+/// `VideoEncode.tonemap`.
+pub const TONEMAP: &str = "tonemap";
+
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
     BIT_DEPTH,
@@ -191,6 +196,8 @@ pub const ALL: &[&str] = &[
     EXPERT_AUDIO,
     EXPERT_LENGTH,
     COMPARE,
+    H264,
+    TONEMAP,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -237,6 +244,12 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.scale.is_some()) {
             add(SCALE);
+        }
+        if self.video.as_ref().is_some_and(|v| v.encoder.codec() == Some(crate::spec::Codec::H264)) {
+            add(H264);
+        }
+        if self.video.as_ref().is_some_and(|v| v.tonemap.is_some()) {
+            add(TONEMAP);
         }
         if self.covers {
             add(COVERS);
@@ -357,7 +370,7 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(all.len(), ALL.len());
-        assert!(ALL.iter().all(|f| !f.is_empty() && f.len() <= MAX_NAME && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')));
+        assert!(ALL.iter().all(|f| !f.is_empty() && f.len() <= MAX_NAME && f.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')));
     }
 
     #[test]
@@ -418,6 +431,7 @@ mod tests {
             cut_every_us: None,
             crop_even: false,
             scale: None,
+            tonemap: None,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
             expert: None,
@@ -480,6 +494,7 @@ mod tests {
                 cut_every_us: None,
                 crop_even: false,
                 scale: None,
+                tonemap: None,
                 dolby_vision_dual_layer: false,
                 dolby_vision: false,
                 expert: None,

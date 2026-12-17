@@ -99,8 +99,8 @@ fn a_trial_is_refused_as_a_pass_would_be() {
     assert_eq!(trial("", "").unwrap_err().code, codes::BOUNDS);
     assert_eq!(trial("-crf 20", "").unwrap_err().code, codes::EXPERT_ENCODER);
     assert_eq!(trial("-c:v libsvtav1 -ss 3", "").unwrap_err().code, codes::EXPERT_OPTION);
-    let refused = trial("-c:v libx264", "").unwrap_err();
-    assert_eq!((refused.code, refused.argument.as_deref()), (codes::ENCODER, Some("libx264")));
+    let refused = trial("-c:v libx264rgb", "").unwrap_err();
+    assert_eq!((refused.code, refused.argument.as_deref()), (codes::ENCODER, Some("libx264rgb")));
     let all = vec![];
     let refused = translate_trial(
         &TrialSpec { video_arguments: words("-c:v libsvtav1"), audio_arguments: vec![] },

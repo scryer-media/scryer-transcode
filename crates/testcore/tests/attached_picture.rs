@@ -143,6 +143,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
             cut_every_us: None,
             crop_even: false,
             scale: None,
+            tonemap: None,
             dolby_vision_dual_layer: false,
             dolby_vision: false,
             expert: None,

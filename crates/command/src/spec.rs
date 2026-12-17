@@ -101,8 +101,9 @@ impl SourceFormat {
     }
 }
 
-/// The video encoders a pass may name: AV1 and HEVC only. There is no
-/// H.264 encoder here, so no pass can ask for one.
+/// The video encoders a pass may name: AV1, HEVC and H.264. H.264 is
+/// always 8-bit 4:2:0 SDR in the High profile: a pass that names an H.264
+/// encoder for an HDR picture tone maps it ([`VideoEncode::tonemap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
@@ -120,6 +121,13 @@ pub enum VideoEncoder {
     HevcVulkan,
     Av1Amf,
     HevcAmf,
+    X264,
+    H264Vaapi,
+    H264Qsv,
+    H264Nvenc,
+    H264Videotoolbox,
+    H264Vulkan,
+    H264Amf,
     /// An encoder a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -129,6 +137,7 @@ pub enum VideoEncoder {
 pub enum Codec {
     Av1,
     Hevc,
+    H264,
 }
 
 impl VideoEncoder {
@@ -139,15 +148,15 @@ impl VideoEncoder {
     /// or a quantiser index by the driver's mode, two scales.
     pub fn quality_range(self) -> Option<std::ops::RangeInclusive<u8>> {
         match self {
-            Self::Av1Qsv | Self::HevcQsv | Self::HevcVaapi => Some(1..=51),
-            Self::HevcAmf | Self::HevcVulkan => Some(0..=51),
+            Self::Av1Qsv | Self::HevcQsv | Self::HevcVaapi | Self::H264Qsv | Self::H264Vaapi => Some(1..=51),
+            Self::HevcAmf | Self::HevcVulkan | Self::H264Amf | Self::H264Vulkan => Some(0..=51),
             Self::Av1Amf | Self::Av1Vulkan => Some(0..=255),
-            Self::HevcVideotoolbox => Some(1..=100),
+            Self::HevcVideotoolbox | Self::H264Videotoolbox => Some(1..=100),
             _ => None,
         }
     }
 
-    pub const ALL: [VideoEncoder; 14] = [
+    pub const ALL: [VideoEncoder; 21] = [
         Self::SvtAv1,
         Self::Aom,
         Self::X265,
@@ -162,24 +171,31 @@ impl VideoEncoder {
         Self::HevcVulkan,
         Self::Av1Amf,
         Self::HevcAmf,
+        Self::X264,
+        Self::H264Vaapi,
+        Self::H264Qsv,
+        Self::H264Nvenc,
+        Self::H264Videotoolbox,
+        Self::H264Vulkan,
+        Self::H264Amf,
     ];
 
     /// The hardware family; None for a software encoder (and `Unknown`).
     pub fn family(self) -> Option<HwFamily> {
         use VideoEncoder::*;
         Some(match self {
-            Av1Vaapi | HevcVaapi => HwFamily::Vaapi,
-            Av1Qsv | HevcQsv => HwFamily::Qsv,
-            Av1Nvenc | HevcNvenc => HwFamily::Nvenc,
-            HevcVideotoolbox => HwFamily::Videotoolbox,
-            Av1Vulkan | HevcVulkan => HwFamily::Vulkan,
-            Av1Amf | HevcAmf => HwFamily::Amf,
-            SvtAv1 | Aom | X265 | Unknown => return None,
+            Av1Vaapi | HevcVaapi | H264Vaapi => HwFamily::Vaapi,
+            Av1Qsv | HevcQsv | H264Qsv => HwFamily::Qsv,
+            Av1Nvenc | HevcNvenc | H264Nvenc => HwFamily::Nvenc,
+            HevcVideotoolbox | H264Videotoolbox => HwFamily::Videotoolbox,
+            Av1Vulkan | HevcVulkan | H264Vulkan => HwFamily::Vulkan,
+            Av1Amf | HevcAmf | H264Amf => HwFamily::Amf,
+            SvtAv1 | Aom | X265 | X264 | Unknown => return None,
         })
     }
 
     pub fn is_software(self) -> bool {
-        matches!(self, Self::SvtAv1 | Self::Aom | Self::X265)
+        matches!(self, Self::SvtAv1 | Self::Aom | Self::X265 | Self::X264)
     }
 
     pub fn codec(self) -> Option<Codec> {
@@ -187,6 +203,7 @@ impl VideoEncoder {
         match self {
             SvtAv1 | Aom | Av1Vaapi | Av1Qsv | Av1Nvenc | Av1Vulkan | Av1Amf => Some(Codec::Av1),
             X265 | HevcVaapi | HevcQsv | HevcNvenc | HevcVideotoolbox | HevcVulkan | HevcAmf => Some(Codec::Hevc),
+            X264 | H264Vaapi | H264Qsv | H264Nvenc | H264Videotoolbox | H264Vulkan | H264Amf => Some(Codec::H264),
             Unknown => None,
         }
     }
@@ -401,6 +418,20 @@ pub struct VideoEncode {
     /// pass that sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<Scale>,
+    /// Tone map an HDR picture to SDR before the encoder, after any
+    /// [`Self::scale`]: the picture is made linear, mapped to BT.709 and
+    /// tagged BT.709 throughout (primaries, transfer, matrix, limited
+    /// range), and the source's HDR side data (mastering display, content
+    /// light, HDR10+, Dolby Vision) is dropped. The frames are converted in
+    /// memory, so a hardware decode hands them over and a hardware encoder
+    /// is given them again. The encode is 8 bits unless
+    /// [`Self::bit_depth`] asks for ten. With it, `colour` states nothing
+    /// but BT.709, and `hdr`, Dolby Vision and Expert arguments are unset.
+    /// Needs the `zscale` and `tonemap` filters; `zscale` drops the side
+    /// data that describes the source's colour. A worker that
+    /// does not know this field is not given a pass that sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tonemap: Option<Tonemap>,
     /// Carry the source's Dolby Vision into the encode: the encoder is told
     /// to write it (`-dolbyvision 1`, not its own guess), so a picture it
     /// cannot signal fails the pass instead of losing it. SVT-AV1, libaom
@@ -469,8 +500,8 @@ pub enum Decode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RateControl {
-    /// Constant rate factor (software encoders): x265 0..=51, SVT-AV1 and
-    /// libaom 0..=63.
+    /// Constant rate factor (software encoders): x265 and x264 0..=51,
+    /// SVT-AV1 and libaom 0..=63.
     Crf { value: u8 },
     /// NVENC constant quality, 0..=63.
     Cq { value: u8 },
@@ -493,6 +524,40 @@ pub const MAX_RATE_BUFFER_KBITS: u32 = 4_000_000;
 
 /// The longest side a scaled picture may have, in pixels: twice 8K.
 pub const MAX_SCALE_SIDE: u32 = 16_384;
+
+/// The lowest and highest peak a tone map takes, in cd/m².
+pub const MIN_TONEMAP_PEAK_NITS: u16 = 100;
+pub const MAX_TONEMAP_PEAK_NITS: u16 = 10_000;
+/// The peak a tone map assumes when the pass names none: the nominal peak
+/// of an HLG display, and the mastering peak of most PQ titles.
+pub const DEFAULT_TONEMAP_PEAK_NITS: u16 = 1000;
+
+/// How an HDR picture is tone mapped to SDR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tonemap {
+    /// The source picture's transfer.
+    pub source: TonemapSource,
+    /// The brightest the source gets, in cd/m²: its MaxCLL, or else its
+    /// mastering display's peak. None takes
+    /// [`DEFAULT_TONEMAP_PEAK_NITS`]. [`MIN_TONEMAP_PEAK_NITS`] to
+    /// [`MAX_TONEMAP_PEAK_NITS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_nits: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TonemapSource {
+    /// SMPTE ST 2084, HDR10 and the HDR10 base of Dolby Vision 7 and 8.1.
+    Pq,
+    /// ARIB STD-B67.
+    Hlg,
+    /// Dolby Vision profile 5: IPTPQc2 with no HDR10 base, which ffmpeg's
+    /// filters cannot map. Always refused; named so the refusal says why.
+    DolbyVisionProfile5,
+    #[serde(other)]
+    Unknown,
+}
 
 /// The size a pass resizes its picture to. Both sides are even, as 4:2:0
 /// needs, and at most [`MAX_SCALE_SIDE`].
@@ -534,6 +599,10 @@ pub enum Preset {
     Nvenc {
         level: u8,
     },
+    /// x264's presets carry x265's names.
+    X264 {
+        speed: X265Speed,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -563,6 +632,9 @@ pub enum Tune {
     },
     X265 {
         tune: X265Tune,
+    },
+    X264 {
+        tune: X264Tune,
     },
     #[serde(other)]
     Unknown,
@@ -923,6 +995,21 @@ pub enum X265Tune {
     Fastdecode,
     Zerolatency,
     Animation,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X264Tune {
+    Film,
+    Animation,
+    Grain,
+    Stillimage,
+    Psnr,
+    Ssim,
+    Fastdecode,
+    Zerolatency,
     #[serde(other)]
     Unknown,
 }
@@ -1420,8 +1507,8 @@ impl RateCap {
         }
         let crf = matches!(rate, Some(RateControl::Crf { .. }));
         match e {
-            VideoEncoder::X265 if self.buffer_kbits.is_none() => return params("x265 keeps a rate cap only with a buffer"),
-            VideoEncoder::X265 => {}
+            VideoEncoder::X265 | VideoEncoder::X264 if self.buffer_kbits.is_none() => return params("x265 and x264 keep a rate cap only with a buffer"),
+            VideoEncoder::X265 | VideoEncoder::X264 => {}
             VideoEncoder::SvtAv1 if !crf => return params("SVT-AV1 caps a constant rate factor only"),
             VideoEncoder::SvtAv1 if self.buffer_kbits.is_some() => return params("SVT-AV1 has no buffer for a capped constant rate factor"),
             VideoEncoder::SvtAv1 => {}
@@ -1632,7 +1719,59 @@ impl X265Tuning {
     }
 }
 
+impl Tonemap {
+    /// The peak the tone map assumes, in cd/m².
+    pub fn peak(self) -> u16 {
+        self.peak_nits.unwrap_or(DEFAULT_TONEMAP_PEAK_NITS)
+    }
+
+    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+        match self.source {
+            TonemapSource::Pq | TonemapSource::Hlg => {}
+            TonemapSource::DolbyVisionProfile5 => return no(codes::TONEMAP, "Dolby Vision profile 5 has no HDR10 base to tone map"),
+            TonemapSource::Unknown => return no(codes::TONEMAP, "a tone map source this worker does not know"),
+        }
+        if let Some(p) = self.peak_nits
+            && !(MIN_TONEMAP_PEAK_NITS..=MAX_TONEMAP_PEAK_NITS).contains(&p)
+        {
+            return no(codes::BOUNDS, format!("a tone map peak of {p} cd/m² is out of bounds"));
+        }
+        if v.hdr.is_some() || v.dolby_vision || v.dolby_vision_dual_layer {
+            return no(codes::TONEMAP, "a tone-mapped picture is SDR: no HDR metadata or Dolby Vision");
+        }
+        if let Some(c) = v.colour {
+            let bt709 = c.primaries.is_none_or(|p| p == Primaries::Bt709)
+                && c.transfer.is_none_or(|t| t == Transfer::Bt709)
+                && c.matrix.is_none_or(|m| m == Matrix::Bt709)
+                && c.range.is_none_or(|r| r == Range::Tv);
+            if !bt709 {
+                return no(codes::TONEMAP, "a tone-mapped picture is BT.709 with limited range");
+            }
+        }
+        Ok(())
+    }
+}
+
 impl VideoEncode {
+    /// What an SDR-only encoder (H.264) refuses: 10 bits, and, with no
+    /// tone map, anything the pass states is HDR.
+    fn validate_sdr_only(&self) -> Result<(), Refusal> {
+        if self.bit_depth == BitDepth::Ten {
+            return no(codes::SDR_ONLY, "H.264 is encoded at 8 bits");
+        }
+        if self.tonemap.is_some() {
+            return Ok(());
+        }
+        let c = self.colour.unwrap_or_default();
+        let hdr_colour = matches!(c.transfer, Some(Transfer::Smpte2084 | Transfer::AribStdB67))
+            || c.primaries == Some(Primaries::Bt2020)
+            || c.matrix == Some(Matrix::Bt2020Nc);
+        if hdr_colour || self.hdr.is_some() || self.dolby_vision || self.dolby_vision_dual_layer {
+            return no(codes::SDR_ONLY, "H.264 is SDR: an HDR picture needs a tone map");
+        }
+        Ok(())
+    }
+
     /// What Expert video arguments leave out: every typed setting of the
     /// encode, and the decode on the device.
     fn validate_expert(&self, args: &[String]) -> Result<(), Refusal> {
@@ -1649,6 +1788,7 @@ impl VideoEncode {
             || self.bit_depth != BitDepth::Source
             || self.crop_even
             || self.scale.is_some()
+            || self.tonemap.is_some()
             || self.dolby_vision
             || self.dolby_vision_dual_layer;
         if typed {
@@ -1696,7 +1836,7 @@ impl VideoEncode {
             None => {}
             Some(RateControl::Crf { value }) => {
                 let max = match e {
-                    VideoEncoder::X265 => 51,
+                    VideoEncoder::X265 | VideoEncoder::X264 => 51,
                     VideoEncoder::SvtAv1 | VideoEncoder::Aom => 63,
                     _ => return params("a constant rate factor needs a software encoder"),
                 };
@@ -1707,6 +1847,9 @@ impl VideoEncode {
             Some(RateControl::Cq { value }) => {
                 if e.family() != Some(HwFamily::Nvenc) || value > 63 {
                     return params("constant quality is NVENC's, 0 to 63");
+                }
+                if e == VideoEncoder::H264Nvenc && value > 51 {
+                    return params("H.264 NVENC's constant quality is 0 to 51");
                 }
             }
             Some(RateControl::Quality { value }) => match e.quality_range() {
@@ -1730,6 +1873,7 @@ impl VideoEncode {
             Some(Preset::SvtAv1 { level }) if e == VideoEncoder::SvtAv1 && level <= 13 => {}
             Some(Preset::Aom { cpu_used }) if e == VideoEncoder::Aom && cpu_used <= 8 => {}
             Some(Preset::X265 { speed }) if e == VideoEncoder::X265 && speed != X265Speed::Unknown => {}
+            Some(Preset::X264 { speed }) if e == VideoEncoder::X264 && speed != X265Speed::Unknown => {}
             Some(Preset::Nvenc { level }) if e.family() == Some(HwFamily::Nvenc) && (1..=7).contains(&level) => {}
             Some(_) => return params("a preset the encoder does not take"),
         }
@@ -1743,6 +1887,7 @@ impl VideoEncode {
             }
             Some(Tune::SvtAv1 { metric }) if e == VideoEncoder::SvtAv1 && metric != SvtAv1Tune::Unknown => {}
             Some(Tune::X265 { tune }) if e == VideoEncoder::X265 && tune != X265Tune::Unknown => {}
+            Some(Tune::X264 { tune }) if e == VideoEncoder::X264 && tune != X264Tune::Unknown => {}
             Some(_) => return params("a tune the encoder does not take"),
         }
         if let Some(g) = self.film_grain
@@ -1764,6 +1909,12 @@ impl VideoEncode {
         {
             return params("a colour value this worker does not know");
         }
+        if let Some(t) = self.tonemap {
+            t.validate(self)?;
+        }
+        if e.codec() == Some(Codec::H264) {
+            self.validate_sdr_only()?;
+        }
         if let Some(h) = self.hdr {
             if !matches!(e, VideoEncoder::SvtAv1 | VideoEncoder::X265 | VideoEncoder::HevcVideotoolbox) {
                 return params("HDR metadata is set on SVT-AV1, x265 and hevc_videotoolbox only");
@@ -1777,6 +1928,9 @@ impl VideoEncode {
         }
         match self.bit_depth {
             BitDepth::Source | BitDepth::Ten => {}
+            // A tone-mapped picture is SDR, and H.264 is 8 bits whatever
+            // the depth says.
+            BitDepth::Eight if self.tonemap.is_some() || e.codec() == Some(Codec::H264) => {}
             BitDepth::Eight => {
                 if !e.is_software() {
                     return no(codes::BIT_DEPTH, "8-bit output is made by software encoders only");
