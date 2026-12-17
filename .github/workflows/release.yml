@@ -259,6 +259,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Scryer transcode worker ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
             --notes 'Download the archive for your worker platform and extract it. Install FFmpeg separately. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode.' \
             dist/* provenance/scryer-transcode-worker-provenance.intoto.jsonl
 
