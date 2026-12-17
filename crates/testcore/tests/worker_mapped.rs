@@ -60,6 +60,7 @@ fn spec(seek_cs: u32) -> PassSpec {
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 

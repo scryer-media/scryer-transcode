@@ -105,6 +105,7 @@ fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: 
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 
@@ -3552,4 +3553,148 @@ fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     subtitles.audio_arguments.push("-sn".into());
     assert_eq!(refused(&subtitles), codes::EXPERT_OPTION);
     assert_eq!(spec.fields_used(), vec![fields::EXPERT_AUDIO, fields::EXPERT_LENGTH]);
+}
+
+/// A comparison of `encoder` over 30 s of an HEVC source from 61.5 s.
+fn comparison(encoder: VideoEncoder) -> PassSpec {
+    let mut spec = pass(SourceFormat::Matroska, 6150, Some(video(encoder)), vec![]);
+    spec.kind = PassKind::Compare;
+    spec.length_us = Some(30_000_000);
+    spec.compare = Some(compare::Compare { source_codec: compare::CompareCodec::Hevc });
+    spec
+}
+
+const COPIED: &str = "/scratch/compare/source.mp4";
+
+fn compare_on(spec: &PassSpec, release: FfmpegRelease, os: Os) -> Result<CompareCommands, Refusal> {
+    let (d, all) = (devices(), listing(&[]));
+    translate_compare(
+        spec,
+        &Dialect::for_build(Some(release), os).unwrap(),
+        &PassContext {
+            input: Input::Link(URL),
+            devices: &d,
+            filters: Filters::Listed(&all),
+            decoders: Default::default(),
+            encoders: Default::default(),
+            fork: None,
+        },
+        COPIED,
+    )
+}
+
+/// The copy takes the source's video from the key frame at or before the
+/// seek, as it is, into an MP4 file browsers play; the encode reads that
+/// copy from its start into another MP4 file, never into segments, on
+/// every release and OS.
+#[test]
+fn a_comparison_copies_the_stretch_then_encodes_the_copy() {
+    let spec = comparison(VideoEncoder::X265);
+    assert_eq!(spec.fields_used(), vec![fields::COMPARE]);
+    let copy = words(&[
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        "level+info",
+        "-progress",
+        "pipe:2",
+        "-ss",
+        "61.50",
+        "-f",
+        "matroska",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+        "-map",
+        "0:V:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-c:v",
+        "copy",
+        "-tag:v",
+        "hvc1",
+        "-t",
+        "30.000000",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        compare::COMPARE_SOURCE_FILE,
+    ]);
+    for release in RELEASES {
+        for os in OSES {
+            let c = compare_on(&spec, release, os).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            assert_eq!(c.copy.argv, copy, "{release} {os:?}");
+            assert!(!c.copy.shown.iter().any(|a| a.contains("127.0.0.1")));
+            let e = &c.encode.argv;
+            let input = e.iter().position(|a| a == "-i").expect("an input");
+            assert_eq!(e[input - 3..=input + 1], words(&["mov", "-protocol_whitelist", "file", "-i", &format!("file:{COPIED}")])[..], "{release} {os:?}");
+            assert!(!e.iter().any(|a| a == "-ss" || a == "segment" || a == "-segment_list"), "{e:?}");
+            assert_eq!(e[e.len() - 7..], words(&["-tag:v", "hvc1", "-movflags", "+faststart", "-f", "mp4", compare::COMPARE_ENCODE_FILE])[..]);
+            assert!(!c.encode.stdout && c.encode.segment_list.is_none() && !c.encode.attachments);
+        }
+    }
+    // An AV1 encode keeps the MP4 muxer's own tag.
+    let av1 = compare_on(&comparison(VideoEncoder::SvtAv1), RELEASES[1], Os::Linux).unwrap();
+    assert!(!av1.encode.argv.iter().any(|a| a == "-tag:v"));
+    assert!(av1.encode.argv.iter().any(|a| a == "libsvtav1"));
+    // An H.264 source keeps the MP4 muxer's own tag on the copy.
+    let mut h264 = comparison(VideoEncoder::X265);
+    h264.compare = Some(compare::Compare { source_codec: compare::CompareCodec::H264 });
+    assert!(!compare_on(&h264, RELEASES[1], Os::Linux).unwrap().copy.argv.iter().any(|a| a == "-tag:v"));
+}
+
+/// Expert arguments encode the copy as they would the source, into the
+/// comparison's file.
+#[test]
+fn a_comparison_runs_expert_arguments_into_its_file() {
+    let mut spec = comparison(VideoEncoder::X265);
+    spec.video.as_mut().unwrap().expert = Some(words(&["-c:v", "libx265", "-crf", "18", "-preset", "slow"]));
+    let c = compare_on(&spec, RELEASES[1], Os::Linux).unwrap();
+    let e = &c.encode.argv;
+    assert!(e.windows(2).any(|w| w == ["-crf", "18"]), "{e:?}");
+    assert_eq!(e.last().map(String::as_str), Some(compare::COMPARE_ENCODE_FILE));
+}
+
+/// What a comparison refuses, and that the job translator refuses it.
+#[test]
+fn a_comparison_carries_one_bounded_video_and_nothing_else() {
+    let refused = |s: &PassSpec| compare_on(s, RELEASES[1], Os::Linux).map(|_| ()).unwrap_err().code;
+    let ok = comparison(VideoEncoder::X265);
+    assert_eq!(linux(&ok).unwrap_err().code, codes::SPEC);
+    let mut s = ok.clone();
+    s.video = None;
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.compare = None;
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.compare = Some(compare::Compare { source_codec: compare::CompareCodec::Unknown });
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.tracks = vec![copy(1, None)];
+    assert_eq!(refused(&s), codes::SPEC);
+    let mut s = ok.clone();
+    s.attachments = true;
+    assert_eq!(refused(&s), codes::SPEC);
+    for l in [None, Some(0), Some(compare::MAX_COMPARE_US + 1)] {
+        let mut s = ok.clone();
+        s.length_us = l;
+        assert_eq!(refused(&s), codes::BOUNDS, "{l:?}");
+    }
+    let mut s = ok.clone();
+    s.video.as_mut().unwrap().cuts_us = vec![10_000_000];
+    assert_eq!(refused(&s), codes::SPEC);
+    // Comparison facts on a job's pass.
+    let mut s = pass(SourceFormat::Matroska, 0, Some(video(VideoEncoder::X265)), vec![]);
+    s.compare = ok.compare;
+    assert_eq!(linux(&s).unwrap_err().code, codes::SPEC);
+    // A comparison travels, and a build without the kind decodes it as
+    // one it does not know.
+    let json = serde_json::to_value(&ok).unwrap();
+    assert_eq!(json["kind"], "compare");
+    assert_eq!(json["compare"]["source_codec"], "hevc");
+    assert_eq!(serde_json::from_value::<PassSpec>(json).unwrap(), ok);
 }

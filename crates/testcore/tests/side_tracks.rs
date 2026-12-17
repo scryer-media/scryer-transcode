@@ -94,6 +94,7 @@ fn side_pass(format: SourceFormat, tracks: Vec<SideTrack>) -> PassSpec {
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 

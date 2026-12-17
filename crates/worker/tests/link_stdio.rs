@@ -118,6 +118,7 @@ fn spec() -> PassSpec {
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 

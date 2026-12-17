@@ -113,6 +113,10 @@ pub const EXPERT_STREAMS: &str = "GUARD_EXPERT_STREAMS";
 /// stream instead of encoding it.
 pub const EXPERT_ENCODER: &str = "GUARD_EXPERT_ENCODER";
 
+/// A comparison on an ffmpeg whose muxer listing has no `mp4`: both of a
+/// comparison's files are MP4.
+pub const MUXER: &str = "GUARD_MUXER";
+
 pub const ALL: &[&str] = &[
     FORMAT,
     OUTPUT,
@@ -143,6 +147,7 @@ pub const ALL: &[&str] = &[
     EXPERT_FILTERS,
     EXPERT_STREAMS,
     EXPERT_ENCODER,
+    MUXER,
 ];
 
 /// A refused pass: one of this module's codes and a sentence for people.

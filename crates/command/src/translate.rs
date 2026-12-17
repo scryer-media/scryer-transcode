@@ -629,6 +629,115 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
+    if spec.kind == PassKind::Compare {
+        return no(codes::SPEC, "a comparison is two commands; see translate_compare");
+    }
+    translate_to(spec, dialect, ctx, VideoOut::Segments)
+}
+
+/// Where a pass's encoded video goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoOut<'a> {
+    /// Matroska segments in the run's folder, listed in [`SEGMENT_LIST`].
+    Segments,
+    /// One MP4 file by this name in the run's folder.
+    File(&'a str),
+}
+
+/// A comparison's two commands, run one after the other in the pass's
+/// folder: the copy of the source's stretch, then its encode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareCommands {
+    /// Writes [`crate::compare::COMPARE_SOURCE_FILE`] from the source.
+    pub copy: Command,
+    /// Writes [`crate::compare::COMPARE_ENCODE_FILE`] from the copy.
+    pub encode: Command,
+}
+
+/// A [`PassKind::Compare`] pass as two commands. `ctx.input` is the source;
+/// `copied` is the absolute path the copy is written to (the pass's folder
+/// and [`crate::compare::COMPARE_SOURCE_FILE`]), which the encode reads.
+/// Both commands run in the pass's folder and write their file there.
+pub fn translate_compare(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, copied: &str) -> Result<CompareCommands, Refusal> {
+    spec.validate()?;
+    if spec.kind != PassKind::Compare {
+        return no(codes::SPEC, "not a comparison");
+    }
+    let v = spec.video.as_ref().expect("validated");
+    let codec = spec.compare.expect("validated").source_codec;
+    let length = spec.length_us.expect("validated");
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    if spec.source.seek_cs > 0 {
+        // On the input, with a copy: from the key frame at or before it.
+        out.opt("-ss", centis(spec.source.seek_cs));
+    }
+    if let Some(p) = spec.source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    out.opt("-f", spec.source.format.demuxer().expect("validated"));
+    source_input(&mut out, ctx.input);
+    out.opt("-map", video_map(v));
+    out.all(["-an", "-sn", "-dn", "-c:v", "copy"]);
+    if codec == crate::compare::CompareCodec::Hevc {
+        // The tag browsers play HEVC under; the MP4 muxer's own is `hev1`.
+        out.opt("-tag:v", "hvc1");
+    }
+    out.opt("-t", micros(length));
+    out.opt("-movflags", "+faststart");
+    out.opt("-f", "mp4");
+    out.push(crate::compare::COMPARE_SOURCE_FILE);
+    let copy = Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written };
+    // The encode reads the copy from its first frame: the same frames the
+    // copy shows, with the pass's own video settings.
+    let from_copy = PassSpec {
+        source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
+        video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
+        tracks: vec![],
+        attachments: false,
+        covers: false,
+        threads: spec.threads,
+        kind: PassKind::Transcode,
+        audio_arguments: vec![],
+        length_us: spec.length_us,
+        compare: None,
+    };
+    from_copy.validate()?;
+    let encode = translate_to(&from_copy, dialect, &PassContext { input: Input::File(copied), ..*ctx }, VideoOut::File(crate::compare::COMPARE_ENCODE_FILE))?;
+    Ok(CompareCommands { copy, encode })
+}
+
+/// `-i` and its protocol whitelist for `input`.
+fn source_input(out: &mut Out, input: Input) {
+    match input {
+        Input::Link(url) => {
+            out.opt("-protocol_whitelist", "http,tcp");
+            out.push("-i");
+            out.hidden(url, SHOWN_SOURCE);
+        }
+        Input::File(path) => {
+            out.opt("-protocol_whitelist", "file");
+            out.push("-i");
+            out.hidden(&format!("{FILE_PROTOCOL}{path}"), SHOWN_SOURCE);
+        }
+    }
+}
+
+/// The `-map` of a pass's video. `V`, not `v`: an attached picture (cover
+/// art) is a video stream too.
+fn video_map(v: &VideoEncode) -> String {
+    match (v.stream_id, v.stream) {
+        (Some(id), _) => format!("0:i:{id}"),
+        (None, Some(s)) => format!("0:{s}"),
+        (None, None) => "0:V:0".to_string(),
+    }
+}
+
+/// [`translate`] of a validated pass, its video going to `to`.
+fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: VideoOut) -> Result<Command, Refusal> {
     if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
         // A stock ffmpeg writes a copied cover as a one-frame video track.
         return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
@@ -758,22 +867,11 @@ pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Resul
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = spec.source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
-    match ctx.input {
-        Input::Link(url) => {
-            out.opt("-protocol_whitelist", "http,tcp");
-            out.push("-i");
-            out.hidden(url, SHOWN_SOURCE);
-        }
-        Input::File(path) => {
-            out.opt("-protocol_whitelist", "file");
-            out.push("-i");
-            out.hidden(&format!("{FILE_PROTOCOL}{path}"), SHOWN_SOURCE);
-        }
-    }
+    source_input(&mut out, ctx.input);
     let mut segment_list = None;
     if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
-        video(&mut out, v, name, &f.steps, dialect, spec.threads, spec.length_us);
-        segment_list = Some(SEGMENT_LIST);
+        video(&mut out, v, name, &f.steps, dialect, spec.threads, spec.length_us, to);
+        segment_list = (to == VideoOut::Segments).then_some(SEGMENT_LIST);
     }
     for t in &spec.tracks {
         if let SideTrack::Copy { subtitle: Some(Subtitle { codec, action: SubtitleAction::Srt }), .. } = t {
@@ -885,21 +983,16 @@ fn frames(v: &VideoEncode, dialect: &Dialect, filters: Filters) -> Frames {
     }
 }
 
-fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>, length_us: Option<u64>) {
-    // `V`, not `v`: an attached picture (cover art) is a video stream too.
-    let map = match (v.stream_id, v.stream) {
-        (Some(id), _) => format!("0:i:{id}"),
-        (None, Some(s)) => format!("0:{s}"),
-        (None, None) => "0:V:0".to_string(),
-    };
-    out.opt("-map", map);
+#[allow(clippy::too_many_arguments)]
+fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: &Dialect, threads: Option<u16>, length_us: Option<u64>, to: VideoOut) {
+    out.opt("-map", video_map(v));
     // Frames keep their timestamps, in the demuxer's time base: the default,
     // `1/frame rate`, rounds a mixed-rate or late-starting source's frames
     // onto one tick. Encoders still read the frame rate for rate control.
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-enc_time_base:v", "demux"]);
     if let Some(args) = &v.expert {
         expert_video(out, v, args, steps, length_us);
-        segment_output(out, v, dialect);
+        video_output(out, v, dialect, to);
         return;
     }
     let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
@@ -1011,7 +1104,24 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         // signal stops the pass instead of being written without it.
         out.opt("-dolbyvision", "1");
     }
-    segment_output(out, v, dialect);
+    video_output(out, v, dialect, to);
+}
+
+/// The video's output: segments, or one MP4 file.
+fn video_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect, to: VideoOut) {
+    match to {
+        VideoOut::Segments => segment_output(out, v, dialect),
+        VideoOut::File(name) => {
+            if v.encoder.codec() == Some(Codec::Hevc) {
+                // The tag browsers play HEVC under; the MP4 muxer's own is
+                // `hev1`.
+                out.opt("-tag:v", "hvc1");
+            }
+            out.opt("-movflags", "+faststart");
+            out.opt("-f", "mp4");
+            out.push(name);
+        }
+    }
 }
 
 /// An Expert video: the pass's trim, the operator's filter chain and the

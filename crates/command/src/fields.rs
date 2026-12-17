@@ -130,6 +130,9 @@ pub const EXPERT_AUDIO: &str = "expert_audio";
 /// `PassSpec.length_us`: the bound on an Expert pass's encoded outputs.
 pub const EXPERT_LENGTH: &str = "expert_length";
 
+/// `PassSpec.kind` `compare`, with `PassSpec.compare`.
+pub const COMPARE: &str = "compare";
+
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
     BIT_DEPTH,
@@ -187,6 +190,7 @@ pub const ALL: &[&str] = &[
     EXPERT_VIDEO,
     EXPERT_AUDIO,
     EXPERT_LENGTH,
+    COMPARE,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -249,6 +253,9 @@ impl PassSpec {
         if self.kind == PassKind::Remux {
             add(REMUX);
         }
+        if self.kind == PassKind::Compare {
+            add(COMPARE);
+        }
         if self.video.as_ref().is_some_and(|v| v.cut_every_us.is_some()) {
             add(CUT_EVERY);
         }
@@ -258,7 +265,8 @@ impl PassSpec {
         if !self.audio_arguments.is_empty() || self.tracks.iter().any(|t| matches!(t, SideTrack::Audio { .. })) {
             add(EXPERT_AUDIO);
         }
-        if self.length_us.is_some() {
+        // A comparison's length is part of [`COMPARE`].
+        if self.length_us.is_some() && self.kind != PassKind::Compare {
             add(EXPERT_LENGTH);
         }
         if let Some(v) = &self.video {
@@ -364,6 +372,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         };
         assert!(p.fields_used().is_empty());
         p.attachments = true;
@@ -423,6 +432,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         };
         assert!(pass(&video).fields_used().is_empty());
         video.cap = Some(RateCap { max_kbps: 8_000, buffer_kbits: Some(16_000) });
@@ -441,6 +451,7 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            compare: None,
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
         assert_eq!(p.fields_unread(&[ATTACHMENTS]), vec![COVERS]);

@@ -252,6 +252,10 @@ pub struct PassSpec {
     /// by every pass with Expert arguments; other passes leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_us: Option<u64>,
+    /// What a [`PassKind::Compare`] pass knows of its source; set on that
+    /// kind only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<crate::compare::Compare>,
 }
 
 /// What a pass makes of its source.
@@ -272,6 +276,12 @@ pub enum PassKind {
     /// layout from [`PassSpec::track_outputs`]. The source's chapters and
     /// global metadata are left out; each stream's own metadata is kept.
     Remux,
+    /// A comparison ([`crate::compare`]): the source's video from the seek,
+    /// [`PassSpec::length_us`] long, copied into one MP4 file, and that copy
+    /// encoded with the pass's video into another. Needs a video and
+    /// [`PassSpec::compare`]; no side tracks, attachments, covers or audio
+    /// arguments, and no trim, key frames or cuts on the video.
+    Compare,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -1278,7 +1288,11 @@ impl PassSpec {
                 }
             }
             PassKind::Remux => self.validate_remux()?,
+            PassKind::Compare => self.validate_compare()?,
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
+        }
+        if self.compare.is_some() && self.kind != PassKind::Compare {
+            return no(codes::SPEC, "comparison facts on a pass that is not a comparison");
         }
         let expert = self.video.as_ref().is_some_and(|v| v.expert.is_some()) || !self.audio_arguments.is_empty();
         if expert && self.length_us.is_none_or(|end| end == 0) {
@@ -1331,6 +1345,30 @@ impl PassSpec {
         }
         for t in &self.tracks {
             t.validate()?;
+        }
+        Ok(())
+    }
+
+    /// What a comparison cannot do: anything but one video, encoded from a
+    /// copy of a bounded stretch of the source.
+    fn validate_compare(&self) -> Result<(), Refusal> {
+        let refuse = |why: &str| no(codes::SPEC, format!("a comparison {why}"));
+        let Some(v) = &self.video else {
+            return refuse("encodes a video");
+        };
+        match self.compare.map(|c| c.source_codec) {
+            None => return refuse("names its source's codec"),
+            Some(crate::compare::CompareCodec::Unknown) => return refuse("copies a source codec this worker knows"),
+            Some(_) => {}
+        }
+        if !self.tracks.is_empty() || !self.audio_arguments.is_empty() || self.attachments || self.covers {
+            return refuse("carries the video only");
+        }
+        if self.length_us.is_none_or(|l| l == 0 || l > crate::compare::MAX_COMPARE_US) {
+            return no(codes::BOUNDS, "a comparison is at most a minute long");
+        }
+        if v.trim_us.is_some() || !v.key_frames_us.is_empty() || !v.cuts_us.is_empty() || v.cut_every_us.is_some() || v.first_segment != 0 {
+            return refuse("has no trim, key frames or cuts");
         }
         Ok(())
     }

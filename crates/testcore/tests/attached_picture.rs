@@ -153,6 +153,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        compare: None,
     }
 }
 
