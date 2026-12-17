@@ -30,8 +30,8 @@ use tokio::io::AsyncReadExt;
 pub use scryer_transcode_link::listings::{SOFTWARE_AUDIO, SOFTWARE_VIDEO};
 use scryer_transcode_link::messages::HwFamily;
 
-/// Output codecs the core may ask for. H.264 is never an output.
-pub const OUTPUT_CODECS: &[&str] = &["av1", "hevc"];
+/// Output codecs the core may ask for.
+pub const OUTPUT_CODECS: &[&str] = &["av1", "hevc", "h264"];
 /// Source codecs a hardware decode path is probed with.
 pub const DECODE_CODECS: &[&str] = &["av1", "hevc", "h264"];
 /// Bound on one probe run.
@@ -262,7 +262,7 @@ fn encode_args(source: &str, encoder: &str, family: HwFamily, node: Option<&str>
 /// encoder's quality range, and 30 on NVENC's `-cq`.
 fn quality_probe_value(encoder: VideoEncoder) -> Option<u8> {
     match encoder {
-        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc => Some(30),
+        VideoEncoder::HevcNvenc | VideoEncoder::Av1Nvenc | VideoEncoder::H264Nvenc => Some(30),
         e => e.quality_range().map(|r| ((u16::from(*r.start()) + u16::from(*r.end())) / 2) as u8),
     }
 }
@@ -280,9 +280,10 @@ pub fn probe_quality_args(encoder: VideoEncoder, name: &str, family: HwFamily, n
 
 /// Whether an encoder may encode 10 bits by what it lists: a 10-bit pixel
 /// format, or only hardware surfaces (no depth of their own). An encoder
-/// whose detail was not read is probed.
-fn claims_ten(detail: Option<&VideoEncoderDetail>) -> bool {
-    detail.is_none_or(|d| d.bit_depths.is_empty() || d.bit_depths.contains(&10))
+/// whose detail was not read is probed. H.264 encoders never are: passes
+/// give them 8 bits only.
+fn claims_ten(encoder: &str, detail: Option<&VideoEncoderDetail>) -> bool {
+    !encoder.starts_with("h264_") && detail.is_none_or(|d| d.bit_depths.is_empty() || d.bit_depths.contains(&10))
 }
 
 fn file_len(p: &Path) -> u64 {
@@ -522,7 +523,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
             constant_quality: false,
             quality_failure: None,
         };
-        if claims_ten(details.iter().find(|d| &d.name == enc)) {
+        if claims_ten(enc, details.iter().find(|d| &d.name == enc)) {
             let node = node.as_ref().map(|(id, path)| (id.as_str(), path.as_str()));
             match probe_encode(ffmpeg, dir, enc, *family, node, ProbeDepth::Ten).await.failure {
                 None => depths.bit_depths.push(10),
@@ -936,10 +937,12 @@ esac
             profiles: vec![],
             dolby_vision: false,
         };
-        assert!(claims_ten(None));
-        assert!(claims_ten(Some(&detail(&[]))), "a surface-only encoder");
-        assert!(claims_ten(Some(&detail(&[8, 10]))));
-        assert!(!claims_ten(Some(&detail(&[8]))));
+        assert!(claims_ten("hevc_nvenc", None));
+        assert!(claims_ten("hevc_vaapi", Some(&detail(&[]))), "a surface-only encoder");
+        assert!(claims_ten("hevc_nvenc", Some(&detail(&[8, 10]))));
+        assert!(!claims_ten("hevc_nvenc", Some(&detail(&[8]))));
+        assert!(!claims_ten("h264_nvenc", None), "H.264 is given 8 bits only");
+        assert!(!claims_ten("h264_nvenc", Some(&detail(&[8, 10]))));
     }
 
     /// A worker that probes no depths writes no `encoder_depths`, and one
