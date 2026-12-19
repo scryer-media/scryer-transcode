@@ -161,20 +161,33 @@ impl PassWatch {
 
 /// The stall rule: a pass whose [`Activity`] has not risen anywhere for the
 /// limit is stalled. A counter that falls or repeats is not work.
+///
+/// With a warm-up, the limit is the warm-up's until the first counter first
+/// rises: work that spends a long, quiet while before it starts (a disc
+/// reader opening and scanning a disc) gets its own bound for that while.
 #[derive(Debug, Clone)]
 pub struct Stall {
     best: Activity,
     quiet_since: Instant,
     limit: Duration,
+    warmup: Option<Duration>,
 }
 
 impl Stall {
     pub fn new(start: Activity, now: Instant, limit: Duration) -> Self {
-        Stall { best: start, quiet_since: now, limit }
+        Stall { best: start, quiet_since: now, limit, warmup: None }
+    }
+
+    /// `limit` applies until the first counter first rises.
+    pub fn warming_up(self, limit: Option<Duration>) -> Self {
+        Stall { warmup: limit, ..self }
     }
 
     /// Looks at the counters at `now`; true when the pass is stalled.
     pub fn stalled(&mut self, a: Activity, now: Instant) -> bool {
+        if a.0[0] > self.best.0[0] {
+            self.warmup = None;
+        }
         let rose = a.0.iter().zip(self.best.0.iter()).any(|(n, b)| n > b);
         for (b, n) in self.best.0.iter_mut().zip(a.0) {
             *b = (*b).max(n);
@@ -183,7 +196,7 @@ impl Stall {
             self.quiet_since = now;
             return false;
         }
-        now.saturating_duration_since(self.quiet_since) >= self.limit
+        now.saturating_duration_since(self.quiet_since) >= self.warmup.unwrap_or(self.limit)
     }
 }
 
@@ -192,6 +205,25 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(120);
+
+    #[test]
+    fn a_warm_up_bounds_the_quiet_start_until_the_first_counter_rises() {
+        const WARMUP: Duration = Duration::from_secs(1_800);
+        let t0 = Instant::now();
+        let at = |c: [u64; 2]| Activity([c[0], c[1], 0, 0, 0]);
+        let mut s = Stall::new(at([0, 0]), t0, LIMIT).warming_up(Some(WARMUP));
+        // A quiet start is not stalled within the warm-up, and any counter's
+        // rise holds it off.
+        assert!(!s.stalled(at([0, 0]), t0 + LIMIT * 2));
+        assert!(!s.stalled(at([0, 1]), t0 + WARMUP - LIMIT));
+        assert!(!s.stalled(at([0, 1]), t0 + WARMUP));
+        assert!(s.stalled(at([0, 1]), t0 + WARMUP * 2 - LIMIT));
+        // Once the first counter rises the ordinary limit applies.
+        let mut s = Stall::new(at([0, 0]), t0, LIMIT).warming_up(Some(WARMUP));
+        assert!(!s.stalled(at([5, 0]), t0 + LIMIT));
+        assert!(!s.stalled(at([5, 0]), t0 + LIMIT * 2 - Duration::from_secs(1)));
+        assert!(s.stalled(at([5, 0]), t0 + LIMIT * 2));
+    }
 
     #[test]
     fn only_rising_counters_hold_off_a_stall() {

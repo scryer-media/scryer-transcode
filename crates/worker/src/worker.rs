@@ -1814,18 +1814,25 @@ impl Worker {
     /// `activity`. Work that does not end within the stop bound holds the
     /// job's resource until it ends ([`Self::wait_out`]).
     /// `abort` stops it too, for a failure beside it (an upload).
+    /// `warmup`, when given, bounds the quiet before the first counter of
+    /// `activity` first rises ([`scryer_transcode_link::pass::Stall::warming_up`]).
     async fn supervise_work<T: Send + 'static>(
         &self,
         h: &HeldJob,
         what: &str,
         mut work: Work<T>,
         abort: &CancellationToken,
-        activity: impl Fn() -> u64,
+        warmup: Option<Duration>,
+        activity: impl Fn() -> [u64; 2],
     ) -> Result<T, PassEnd> {
         let (quit, watch) = (CancellationToken::new(), PassWatch::default());
-        let s = Supervision { cancel: &h.cancel, abort, quit: &quit, watch: &watch, stall: self.cfg.timeouts.pass_stall };
+        let s = Supervision { cancel: &h.cancel, abort, quit: &quit, watch: &watch, stall: self.cfg.timeouts.pass_stall, warmup };
         let stop_wait = self.cfg.timeouts.stop_wait;
-        let supervised = supervise_within(&mut work, s, stop_wait, || Activity([activity(), 0, 0, 0, 0]), || std::future::ready(())).await;
+        let counters = || {
+            let [first, second] = activity();
+            Activity([first, second, 0, 0, 0])
+        };
+        let supervised = supervise_within(&mut work, s, stop_wait, counters, || std::future::ready(())).await;
         let end = match supervised.ended {
             Ended::Exited { .. } => return work.output().ok_or(PassEnd::PassWorkerError),
             Ended::Cancelled => PassEnd::PassCancelled,
@@ -2252,7 +2259,7 @@ impl Worker {
         let stop_wait = self.cfg.timeouts.stop_wait;
         let main = async {
             let mut encoded = EncodedReport::default();
-            let watching = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall };
+            let watching = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall, warmup: None };
             let s = supervise_within(
                 &mut child,
                 watching,

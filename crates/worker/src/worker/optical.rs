@@ -138,7 +138,7 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        let data = match self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), || steps.load(Ordering::Relaxed)).await {
+        let data = match self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await {
             Ok(Ok(bytes)) => Bytes::from(bytes),
             Ok(Err(end)) | Err(end) => return end,
         };
@@ -243,7 +243,7 @@ mod tests {
             let h = worker.held.locked().job("nav").unwrap();
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let work = Work::blocking(move |_| blocked.recv().is_ok());
-            let end = worker.supervise_work(&h, "the drive read", work, &CancellationToken::new(), || 0).await;
+            let end = worker.supervise_work(&h, "the drive read", work, &CancellationToken::new(), None, || [0, 0]).await;
             assert_eq!(end, Err(PassEnd::PassStopTimedOut));
             let stuck = h.stuck.locked().take().expect("the read is held");
             assert_eq!(stuck.what, "the drive read");

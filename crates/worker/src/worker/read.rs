@@ -107,7 +107,7 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), || steps.load(Ordering::Relaxed)).await?
+        self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await?
     }
 
     /// One reader from an empty tree to its end.
@@ -180,7 +180,7 @@ impl Worker {
         let work = Work::task(|stop| adapter.copy(&target, &tree, events, stop));
         let abort = CancellationToken::new();
         let done = c.done.clone();
-        let supervised = self.supervise_work(h, "the disc reader", work, &abort, move || done.load(Ordering::Relaxed));
+        let supervised = self.supervise_work(h, "the disc reader", work, &abort, None, move || [done.load(Ordering::Relaxed), 0]);
         tokio::pin!(supervised);
         let mut failed = None;
         let copied = loop {

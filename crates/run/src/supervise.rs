@@ -129,6 +129,9 @@ pub struct Supervision<'a> {
     /// No [`Activity`] change for this long stops the pass as
     /// [`Ended::Stalled`].
     pub stall: Duration,
+    /// The bound in place of `stall` until the first counter first rises
+    /// ([`Stall::warming_up`]).
+    pub warmup: Option<Duration>,
 }
 
 /// [`supervise_within`] with the [`STOP_WAIT`] bound, for a caller whose
@@ -159,7 +162,7 @@ where
     F: Future<Output = ()>,
 {
     let mut tick = tokio::time::interval(TICK);
-    let mut stalls = Stall::new(activity(), now(), s.stall);
+    let mut stalls = Stall::new(activity(), now(), s.stall).warming_up(s.warmup);
     let (ended, stopped) = loop {
         tokio::select! {
             r = process.wait() => break (Ended::from_wait(&r), true),
@@ -255,7 +258,7 @@ mod tests {
             Self { cancel: CancellationToken::new(), abort: CancellationToken::new(), quit: CancellationToken::new(), watch: PassWatch::default() }
         }
         fn supervision(&self, stall: Duration) -> Supervision<'_> {
-            Supervision { cancel: &self.cancel, abort: &self.abort, quit: &self.quit, watch: &self.watch, stall }
+            Supervision { cancel: &self.cancel, abort: &self.abort, quit: &self.quit, watch: &self.watch, stall, warmup: None }
         }
     }
 
