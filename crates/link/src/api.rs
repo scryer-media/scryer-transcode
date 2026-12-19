@@ -40,6 +40,9 @@ pub const MAX_SOURCE_BYTES: u64 = 1 << 50;
 /// Largest video segment index (below) and run number in a target name.
 pub use scryer_transcode_command::spec::MAX_SEGMENTS;
 pub const MAX_RUNS: u32 = 1 << 16;
+/// Disc navigation payload and previews are bounded independently of encodes.
+pub const MAX_NAVIGATION_BYTES: u64 = 256 << 20;
+pub const MAX_PREVIEW_BYTES: u64 = 2 << 30;
 /// Largest job id or handle in a path.
 pub const MAX_ID: usize = 128;
 /// h2 windows: large enough that one READ never stalls on flow control.
@@ -109,13 +112,36 @@ pub fn valid_id(s: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     /// Video segment `index` of run `run`: `r<run>-v<index>`.
-    Video { run: u32, index: u32 },
+    Video {
+        run: u32,
+        index: u32,
+    },
     /// The side stream of run `run`: `r<run>-side`.
-    Side { run: u32 },
+    Side {
+        run: u32,
+    },
     /// The copied source of comparison run `run`: `r<run>-cmp-source`.
-    CompareSource { run: u32 },
+    CompareSource {
+        run: u32,
+    },
     /// The encode of comparison run `run`: `r<run>-cmp-encode`.
-    CompareEncode { run: u32 },
+    CompareEncode {
+        run: u32,
+    },
+    Navigation {
+        run: u32,
+    },
+    Disc {
+        run: u32,
+        index: u32,
+    },
+    Still {
+        run: u32,
+        index: u32,
+    },
+    Clip {
+        run: u32,
+    },
 }
 
 impl Target {
@@ -125,6 +151,10 @@ impl Target {
             Self::Side { run } => format!("r{run}-side"),
             Self::CompareSource { run } => format!("r{run}-cmp-source"),
             Self::CompareEncode { run } => format!("r{run}-cmp-encode"),
+            Self::Navigation { run } => format!("r{run}-nav"),
+            Self::Disc { run, index } => format!("r{run}-d{index}"),
+            Self::Still { run, index } => format!("r{run}-s{index}"),
+            Self::Clip { run } => format!("r{run}-clip"),
         }
     }
 
@@ -136,15 +166,29 @@ impl Target {
             "side" => return Some(Self::Side { run }),
             "cmp-source" => return Some(Self::CompareSource { run }),
             "cmp-encode" => return Some(Self::CompareEncode { run }),
+            "nav" => return Some(Self::Navigation { run }),
+            "clip" => return Some(Self::Clip { run }),
             _ => {}
         }
-        let index = small(what.strip_prefix('v')?, MAX_SEGMENTS)?;
-        Some(Self::Video { run, index })
+        if let Some(s) = what.strip_prefix('d') {
+            return Some(Self::Disc { run, index: small(s, scryer_transcode_command::MAX_DISC_FILES as u32)? });
+        }
+        if let Some(s) = what.strip_prefix('s') {
+            return Some(Self::Still { run, index: small(s, MAX_SEGMENTS)? });
+        }
+        Some(Self::Video { run, index: small(what.strip_prefix('v')?, MAX_SEGMENTS)? })
     }
 
     pub fn run(self) -> u32 {
         match self {
-            Self::Video { run, .. } | Self::Side { run } | Self::CompareSource { run } | Self::CompareEncode { run } => run,
+            Self::Video { run, .. }
+            | Self::Side { run }
+            | Self::CompareSource { run }
+            | Self::CompareEncode { run }
+            | Self::Navigation { run }
+            | Self::Disc { run, .. }
+            | Self::Still { run, .. }
+            | Self::Clip { run } => run,
         }
     }
 }
@@ -291,6 +335,10 @@ mod tests {
             Route::UploadFinish { job: "job_1".into(), target: Target::Side { run: 0 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::CompareSource { run: 1 }, offset: 0 },
             Route::UploadFinish { job: "job_1".into(), target: Target::CompareEncode { run: 1 } },
+            Route::UploadBlock { job: "job_1".into(), target: Target::Navigation { run: 2 }, offset: 0 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::Disc { run: 3, index: 99_999 } },
+            Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },
             Route::Crcs { handle: "h".into() },
             Route::Report { job: "job_1".into(), run: 3 },
             Route::Park { job: "job_1".into() },

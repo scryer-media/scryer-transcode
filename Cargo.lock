@@ -519,6 +519,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mediaprobe-disc-reader"
+version = "0.0.0"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -746,6 +750,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scryer-transcode-optical"
+version = "0.2.3"
+dependencies = [
+ "blake3",
+ "mediaprobe-disc-reader",
+ "scryer-transcode-command",
+ "scryer-transcode-link",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "scryer-transcode-run"
 version = "0.2.4"
 dependencies = [
@@ -791,6 +808,7 @@ dependencies = [
  "libc",
  "scryer-transcode-command",
  "scryer-transcode-link",
+ "scryer-transcode-optical",
  "scryer-transcode-run",
  "scryer-transcode-testcore",
  "serde",

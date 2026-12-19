@@ -8,7 +8,10 @@ use scryer_transcode_testcore::fixture::{ffmpeg_under_test, local_argv, require,
 fn spec(probe: Option<Probe>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Mpegts, seek_cs: 0, probe },
+        source: Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video: None,
         tracks: vec![SideTrack::copy(1)],
         attachments: false,

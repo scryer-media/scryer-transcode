@@ -94,7 +94,18 @@ fn job_push(handle: &str, data: &Bytes) -> (Push, Vec<u8>) {
     // The head unit pre-fetched, as a core pins the container header.
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    (Push::Job { job: "job-1".into(), handle: handle.into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) }, head.to_vec())
+    (
+        Push::Job {
+            resource: None,
+            drive: None,
+            job: "job-1".into(),
+            handle: handle.into(),
+            size: data.len() as u64,
+            prefetch: vec![unit],
+            slice_units: Some(4),
+        },
+        head.to_vec(),
+    )
 }
 
 /// Runs `run` and collects its uploads and report.
@@ -144,6 +155,174 @@ fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
     d.streams.iter().map(|s| s.codec.as_ref().map(|c| c.as_str().to_string()).unwrap_or_default()).collect()
 }
 
+#[cfg(feature = "optical-fake")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders and a video encoder"
+)]
+async fn navigation_finishes_while_the_encoder_is_uploading() {
+    use scryer_transcode_command::PassKind;
+    use scryer_transcode_link::checkin::{DriveState, JobState};
+    use scryer_transcode_link::messages::DriveSource;
+
+    let dir = temp("e2e-navigation");
+    let slot = dir.join("slot");
+    let c = compose(&dir);
+    let data = Bytes::from(std::fs::read(&c.src).unwrap());
+    let core = TestCore::start().await.unwrap();
+    core.add_source("src-1", data.clone());
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().unwrap());
+    cfg.optical.enabled = true;
+    cfg.optical.fake = Some(slot.clone());
+    cfg.enrol = Some(core.enrolment());
+    cfg.core = Some(core.addr.to_string());
+    cfg.scratch_floor_bytes = 0;
+    let stop = CancellationToken::new();
+    let worker = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.unwrap();
+    let runner = tokio::spawn(worker.clone().run());
+    tokio::time::timeout(LIMIT, async {
+        let empty = core
+            .wait_for(LIMIT, |e| match e {
+                Event::CheckIn(c) => c.optical?.drives.into_iter().find(|d| d.state == DriveState::Empty),
+                _ => None,
+            })
+            .await
+            .expect("empty drive");
+        core.hold_job("job-1");
+        let (job, att) = job_push("src-1", &data);
+        core.push(&job, &att).await.unwrap();
+        core.push(&Push::Pass { job: "job-1".into(), run: 1, spec: Box::new(c.spec), keep_from: None, mapped: None }, &[]).await.unwrap();
+        core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { job, .. } if job == "job-1").then_some(())).await.expect("encode uploading");
+
+        let payload = vec![0x2a; scryer_transcode_link::api::UPLOAD_BLOCK + 1];
+        let mut generation = empty.generation;
+        let mut first = None;
+        for n in 0..2 {
+            let fixture = dir.join(format!("disc-{n}"));
+            std::fs::create_dir_all(fixture.join("BDMV/STREAM")).unwrap();
+            std::fs::write(fixture.join("BDMV/index.bdmv"), &payload).unwrap();
+            std::fs::write(fixture.join("BDMV/STREAM/00001.m2ts"), b"stream").unwrap();
+            if n == 1 {
+                std::fs::rename(&slot, dir.join("removed")).unwrap();
+            }
+            std::fs::rename(fixture, &slot).unwrap();
+            core.push(&Push::Recheck, &[]).await.unwrap();
+            generation = core
+                .wait_for(LIMIT, |e| match e {
+                    Event::CheckIn(c) => c
+                        .optical?
+                        .drives
+                        .into_iter()
+                        .find(|d| d.id == empty.id && d.state == DriveState::Ready && d.generation != generation)
+                        .map(|d| d.generation),
+                    _ => None,
+                })
+                .await
+                .expect("new insertion while encoding");
+            first.get_or_insert(generation);
+        }
+        let drive_job = |job: &str, generation| Push::Job {
+            job: job.into(),
+            handle: String::new(),
+            size: 0,
+            prefetch: vec![],
+            slice_units: None,
+            resource: Some(format!("drive:{}", empty.id)),
+            drive: Some(DriveSource { drive: empty.id.clone(), generation, fingerprint: None }),
+        };
+        let navigation = |job: &str, run| Push::Pass {
+            job: job.into(),
+            run,
+            keep_from: None,
+            mapped: None,
+            spec: Box::new(PassSpec {
+                kind: PassKind::DiscNavigation,
+                source: None,
+                threads: None,
+                video: None,
+                tracks: vec![],
+                covers: false,
+                attachments: false,
+                audio_arguments: vec![],
+                compare: None,
+                length_us: None,
+                disc_read: None,
+                stills: None,
+                preview_clip: None,
+            }),
+        };
+        core.push(&drive_job("stale", first.unwrap()), &[]).await.unwrap();
+        core.push(&navigation("stale", 1), &[]).await.unwrap();
+        let stale = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Report { job, run: 1, report } if job == "stale" => Some(report.end),
+                Event::Uploaded { job, .. } if job == "stale" => panic!("navigation ran on the wrong disc"),
+                _ => None,
+            })
+            .await
+            .expect("stale drive refusal");
+        assert_eq!(stale, PassEnd::PassDiscChanged);
+        core.push(&Push::Cancel { job: "stale".into() }, &[]).await.unwrap();
+        core.push(&drive_job("nav", generation), &[]).await.unwrap();
+        core.push(&Push::Eject { drive: empty.id.clone(), generation, request: "busy".into() }, &[]).await.unwrap();
+        let eject = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Notice(Notice::Ejected { request, ok, reason }) if request == "busy" => Some((ok, reason)),
+                _ => None,
+            })
+            .await
+            .expect("busy drive refusal");
+        assert_eq!(eject, (false, Some("OPTICAL_DRIVE_BUSY".into())));
+        let status = worker.status().await;
+        assert_eq!(status.job, JobState::Running { job: "job-1".into(), run: Some(1) });
+        assert!(status.jobs.contains(&JobState::Running { job: "nav".into(), run: None }));
+        core.push(&navigation("nav", 2), &[]).await.unwrap();
+        let frame = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Uploaded { job, target: Target::Navigation { run: 2 }, data } if job == "nav" => Some(data),
+                Event::Report { job, report, .. } if job == "nav" => panic!("navigation failed: {:?}", report.end),
+                _ => None,
+            })
+            .await
+            .expect("navigation upload");
+        let prefix = 4 + u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(&frame[prefix..], &payload);
+        let manifest: serde_json::Value = serde_json::from_slice(&frame[4..prefix]).unwrap();
+        assert_eq!(manifest[0]["path"], "BDMV/STREAM/00001.m2ts");
+        assert_eq!(manifest[0]["length"], 6);
+        assert!(manifest[0]["blake3"].is_null());
+        assert_eq!(manifest[1]["path"], "BDMV/index.bdmv");
+        assert_eq!(manifest[1]["blake3"].as_array().unwrap().len(), 32);
+        let report = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Report { job, run: 2, report } if job == "nav" => Some(report),
+                _ => None,
+            })
+            .await
+            .expect("navigation report");
+        assert_eq!(report.end, PassEnd::PassDone);
+        assert!(report.ran.is_none() && report.source.is_none());
+        assert_eq!(worker.status().await.job, status.job);
+        core.hold_blocks(false);
+        let end = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Report { job, run: 1, report } if job == "job-1" => Some(report.end),
+                _ => None,
+            })
+            .await
+            .expect("encoder report");
+        assert_eq!(end, PassEnd::PassDone);
+        stop.cancel();
+        runner.await.unwrap().unwrap();
+    })
+    .await
+    .expect("worker completed both jobs");
+    drop(worker);
+    assert_eq!(std::fs::read(slot.join("BDMV/index.bdmv")).unwrap(), vec![0x2a; scryer_transcode_link::api::UPLOAD_BLOCK + 1]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
@@ -166,7 +345,8 @@ async fn a_composed_pass_runs_end_to_end() {
     // A second job while one is held is refused up the control stream,
     // naming both jobs; its pass is answered at once as not held, and
     // nothing of it runs. The held job is not affected.
-    let other = Push::Job { job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
+    let other =
+        Push::Job { resource: None, drive: None, job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
     core.push(&other, &[]).await.unwrap();
     core.push(&Push::Pass { job: "job-2".into(), run: 7, spec: Box::new(c.spec.clone()), keep_from: None, mapped: None }, &[]).await.unwrap();
     // The refusal and the report travel on different streams; either may come first.

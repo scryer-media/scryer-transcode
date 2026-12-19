@@ -215,7 +215,9 @@ impl VideoEncoder {
 /// that is copied, not encoded, travels as a side track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassSpec {
-    pub source: Source,
+    /// Drive passes identify their input on the job grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     #[serde(default)]
     pub video: Option<VideoEncode>,
     #[serde(default)]
@@ -273,6 +275,52 @@ pub struct PassSpec {
     /// kind only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<crate::compare::Compare>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_read: Option<DiscRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stills: Option<Stills>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_clip: Option<PreviewClip>,
+}
+
+/// Maximum number of entries in one optical navigation listing.
+pub const MAX_DISC_FILES: usize = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderKind {
+    FreeMkv,
+    MakeMkv,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A relative path within a disc, in the order used by upload indexes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscFile {
+    pub path: String,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscRead {
+    pub readers: Vec<ReaderKind>,
+    pub files: Vec<DiscFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stills {
+    /// Frame timestamps in microseconds.
+    pub frames: Vec<u64>,
+    /// Number of columns in the sheet. Omit for an individual frame.
+    pub tile: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewClip {
+    /// Start and duration in microseconds.
+    pub start: u64,
+    pub length: u64,
 }
 
 /// What a pass makes of its source.
@@ -299,6 +347,10 @@ pub enum PassKind {
     /// [`PassSpec::compare`]; no side tracks, attachments, covers or audio
     /// arguments, and no trim, key frames or cuts on the video.
     Compare,
+    DiscNavigation,
+    DiscRead,
+    Stills,
+    PreviewClip,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -1357,13 +1409,83 @@ impl PassSpec {
         track_outputs(&self.tracks).collect()
     }
 
+    fn validate_optical(&self) -> Result<(), Refusal> {
+        if self.video.is_some()
+            || !self.tracks.is_empty()
+            || self.attachments
+            || self.covers
+            || self.compare.is_some()
+            || self.length_us.is_some()
+            || !self.audio_arguments.is_empty()
+        {
+            return no(codes::SPEC, "disc and preview passes have fixed outputs");
+        }
+        if let Some(read) = &self.disc_read {
+            if !matches!(read.readers.as_slice(), [ReaderKind::FreeMkv] | [ReaderKind::MakeMkv] | [ReaderKind::FreeMkv, ReaderKind::MakeMkv]) {
+                return no(codes::SPEC, "invalid optical reader order");
+            }
+            if read.files.is_empty() || read.files.len() > MAX_DISC_FILES {
+                return no(codes::BOUNDS, "disc file count out of bounds");
+            }
+            let mut paths = std::collections::HashSet::with_capacity(read.files.len());
+            let mut total = 0u64;
+            for file in &read.files {
+                let path = &file.path;
+                if path.len() > 4096
+                    || path.contains(['\\', ':'])
+                    || path.chars().any(char::is_control)
+                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !paths.insert(path.to_ascii_lowercase())
+                {
+                    return no(codes::SPEC, "invalid or repeated disc path");
+                }
+                let Some(sum) = total.checked_add(file.length) else {
+                    return no(codes::BOUNDS, "disc file length overflow");
+                };
+                total = sum;
+            }
+        }
+        if let Some(stills) = &self.stills {
+            if stills.frames.is_empty()
+                || stills.frames.len() > 60
+                || stills.frames.iter().any(|t| *t > MAX_TIME_US)
+                || stills.frames.windows(2).any(|w| w[0] >= w[1])
+                || stills.tile.is_some_and(|cols| !(1..=60).contains(&cols))
+                || (stills.tile.is_none() && stills.frames.len() != 1)
+            {
+                return no(codes::BOUNDS, "invalid preview frames or tile width");
+            }
+        }
+        if let Some(clip) = self.preview_clip {
+            if !(1..=60_000_000).contains(&clip.length) || clip.start > MAX_TIME_US - clip.length {
+                return no(codes::BOUNDS, "preview clip out of bounds");
+            }
+        }
+        Ok(())
+    }
+
     /// What the translator cannot write correctly: kinds this worker does
     /// not know, settings the encoder does not take, contradictory fields,
     /// and values ffmpeg would read differently than the spec means. A pass
     /// that passes this translates for every dialect that has its encoder
     /// and decode path.
     pub fn validate(&self) -> Result<(), Refusal> {
-        if self.source.format.demuxer().is_none() {
+        if self.disc_read.is_some() != (self.kind == PassKind::DiscRead)
+            || self.stills.is_some() != (self.kind == PassKind::Stills)
+            || self.preview_clip.is_some() != (self.kind == PassKind::PreviewClip)
+        {
+            return no(codes::SPEC, "pass kind and optical data disagree");
+        }
+        if matches!(self.kind, PassKind::DiscNavigation | PassKind::DiscRead) {
+            if self.source.is_some() || self.threads.is_some() {
+                return no(codes::SPEC, "a drive pass cannot take a file source or encoder threads");
+            }
+            return self.validate_optical();
+        }
+        let Some(source) = self.source else {
+            return no(codes::SPEC, "missing pass source");
+        };
+        if source.format.demuxer().is_none() {
             return no(codes::FORMAT, "a source format this worker does not know");
         }
         match self.kind {
@@ -1373,8 +1495,15 @@ impl PassSpec {
                     return Err(Refusal::new(codes::REMUX, "LPCM and TrueHD tracks belong to a remux pass").with_stream(stream));
                 }
             }
-            PassKind::Remux => self.validate_remux()?,
+            PassKind::Remux => self.validate_remux(source)?,
             PassKind::Compare => self.validate_compare()?,
+            PassKind::Stills | PassKind::PreviewClip => {
+                if source.seek_cs != 0 || source.probe.is_some() || self.threads.is_some_and(|n| !(1..=MAX_THREADS).contains(&n)) {
+                    return no(codes::SPEC, "invalid preview source or thread limit");
+                }
+                return self.validate_optical();
+            }
+            PassKind::DiscNavigation | PassKind::DiscRead => return no(codes::SPEC, "unexpected drive pass"),
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
         }
         if self.compare.is_some() && self.kind != PassKind::Compare {
@@ -1391,7 +1520,7 @@ impl PassSpec {
                     .with_stream(t.source_stream().unwrap_or_default()));
             }
             (None, false) => return no(codes::EXPERT_ARGUMENTS, "audio arguments with no audio track to encode"),
-            (Some(t), false) if self.source.seek_cs > 0 => {
+            (Some(t), false) if source.seek_cs > 0 => {
                 // Its pieces would join where the encoder restarted.
                 return Err(
                     Refusal::new(codes::BOUNDS, "a track encoded by audio arguments is read from the start").with_stream(t.source_stream().unwrap_or_default())
@@ -1414,17 +1543,15 @@ impl PassSpec {
         if self.covers && self.tracks.is_empty() {
             return no(codes::BOUNDS, "cover pictures travel in the side stream, and the pass has no side tracks");
         }
-        if let Some(p) = self.source.probe
+        if let Some(p) = source.probe
             && (p.duration_us == 0 || p.duration_us > MAX_PROBE_US || !(MIN_PROBE_BYTES..=MAX_PROBE_BYTES).contains(&p.bytes))
         {
             return no(codes::BOUNDS, format!("probe of {}µs and {} bytes is out of bounds", p.duration_us, p.bytes));
         }
-        let by_id = self.source.format.addressable_by_id();
+        let by_id = source.format.addressable_by_id();
         let ids = self.video.iter().filter_map(|v| v.stream_id).chain(self.tracks.iter().filter_map(SideTrack::stream_id));
         if !by_id && let Some(id) = ids.into_iter().next() {
-            return Err(
-                Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", self.source.format)).with_stream(id)
-            );
+            return Err(Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", source.format)).with_stream(id));
         }
         if let Some(v) = &self.video {
             v.validate()?;
@@ -1461,15 +1588,15 @@ impl PassSpec {
 
     /// What a remux pass cannot do: anything but copying streams of an
     /// MPEG-TS source named by id, and LPCM to FLAC.
-    fn validate_remux(&self) -> Result<(), Refusal> {
+    fn validate_remux(&self, source: Source) -> Result<(), Refusal> {
         let refuse = |why: &str| no(codes::REMUX, format!("a remux pass {why}"));
-        if self.source.format != SourceFormat::Mpegts {
+        if source.format != SourceFormat::Mpegts {
             return refuse("reads an MPEG-TS source only");
         }
         if self.video.is_some() {
             return refuse("encodes no video");
         }
-        if self.source.seek_cs != 0 {
+        if source.seek_cs != 0 {
             return refuse("reads its source from the start");
         }
         if self.attachments || self.covers {

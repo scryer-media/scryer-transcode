@@ -165,7 +165,15 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
     assert_eq!(second.parent(), Some(root.as_path()));
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: "job-1".into(), handle: "src-job-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        resource: None,
+        drive: None,
+        job: "job-1".into(),
+        handle: "src-job-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
     let TrialEnd::Refused { code, .. } = trial_end(&core, "trial-2").await else { panic!("the trial was not stopped") };
     assert_eq!(code, TRIAL_WORKER_BUSY);
@@ -183,7 +191,10 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
 
     let spec = PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video: None,
         tracks: vec![SideTrack::copy(0)],
         attachments: false,

@@ -696,6 +696,9 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
+    if matches!(spec.kind, PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Stills | PassKind::PreviewClip) {
+        return no(codes::SPEC, "this pass needs a dedicated runner");
+    }
     if spec.kind == PassKind::Compare {
         return no(codes::SPEC, "a comparison is two commands; see translate_compare");
     }
@@ -739,21 +742,22 @@ pub fn translate_compare(
         return no(codes::SPEC, "not a comparison");
     }
     let v = spec.video.as_ref().expect("validated");
+    let source = spec.source.expect("validated comparison");
     let codec = spec.compare.expect("validated").source_codec;
     let length = spec.length_us.expect("validated");
     let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
     out.all(crate::progress::PROGRESS_ARGS);
-    if spec.source.seek_cs > 0 {
+    if source.seek_cs > 0 {
         // On the input, with a copy: from the key frame at or before it.
-        out.opt("-ss", centis(spec.source.seek_cs));
+        out.opt("-ss", centis(source.seek_cs));
     }
-    if let Some(p) = spec.source.probe {
+    if let Some(p) = source.probe {
         out.opt("-analyzeduration", p.duration_us.to_string());
         out.opt("-probesize", p.bytes.to_string());
     }
-    out.opt("-f", spec.source.format.demuxer().expect("validated"));
+    out.opt("-f", source.format.demuxer().expect("validated"));
     source_input(&mut out, ctx.input);
     out.opt("-map", video_map(v));
     out.all(["-an", "-sn", "-dn", "-c:v", "copy"]);
@@ -780,7 +784,7 @@ pub fn translate_compare(
     // The encode reads the copy from its first frame: the same frames the
     // copy shows, with the pass's own video settings.
     let from_copy = PassSpec {
-        source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
+        source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None }),
         video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
         tracks: vec![],
         attachments: false,
@@ -789,6 +793,9 @@ pub fn translate_compare(
         kind: PassKind::Transcode,
         audio_arguments: vec![],
         length_us: spec.length_us,
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         compare: None,
     };
     from_copy.validate()?;
@@ -824,6 +831,7 @@ fn video_map(v: &VideoEncode) -> String {
 
 /// [`translate`] of a validated pass, its video going to `to`.
 fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: VideoOut) -> Result<Command, Refusal> {
+    let source = spec.source.expect("validated file pass");
     if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
         // A stock ffmpeg writes a copied cover as a one-frame video track.
         return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
@@ -850,8 +858,8 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         out.opt("-filter_threads", n.to_string());
     }
     out.all(["-copyts", "-noaccurate_seek"]);
-    if spec.source.seek_cs > 0 {
-        out.opt("-ss", centis(spec.source.seek_cs));
+    if source.seek_cs > 0 {
+        out.opt("-ss", centis(source.seek_cs));
     }
     let encoder = match &spec.video {
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
@@ -927,7 +935,7 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         // decode path of the pass that made them.
         out.push("-noautorotate");
     }
-    if let Some(p) = spec.source.probe {
+    if let Some(p) = source.probe {
         out.opt("-analyzeduration", p.duration_us.to_string());
         out.opt("-probesize", p.bytes.to_string());
     }
@@ -952,7 +960,7 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         out.opt("-max_error_rate", "0");
     }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
-    let demuxer = spec.source.format.demuxer().expect("validated");
+    let demuxer = source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
     source_input(&mut out, ctx.input);
     let mut segment_list = None;

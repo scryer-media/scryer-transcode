@@ -22,6 +22,7 @@
 //! fields are ignored, later fields default, enums decode unknown values
 //! to `Unknown`, and an unknown problem keeps its code.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ use crate::error::{ErrorKind, LinkError};
 use crate::handshake::ClockReading;
 use crate::messages::HwFamily;
 use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
+pub use scryer_transcode_command::ReaderKind;
 
 /// Largest encoded check-in and heartbeat. A check-in carries the whole of
 /// what the worker's ffmpeg lists ([`FfmpegCapabilities`]): a full
@@ -635,7 +637,11 @@ pub struct Status {
     #[serde(default)]
     pub probes_age_s: Option<u64>,
     #[serde(default)]
+    /// Encoder job, retained for peers that only understand one job.
     pub job: JobState,
+    /// All held jobs, including the encoder job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobState>,
     #[serde(default)]
     pub health: Vec<Problem>,
     /// Jobs this worker parked and holds no more ([`crate::park`]), until
@@ -645,6 +651,70 @@ pub struct Status {
     /// Jobs this worker parked since its state folder was made.
     #[serde(default)]
     pub parked_total: u64,
+}
+
+pub const OPTICAL_CONTRACT: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Optical {
+    pub contract: u32,
+    pub readers: Vec<Reader>,
+    pub drives: Vec<Drive>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reader {
+    pub kind: ReaderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub ready: bool,
+    pub missing: ReaderMissing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderMissing {
+    None,
+    Keys,
+    Registration,
+    Executable,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drive {
+    /// Worker-local opaque identifier. No device paths cross the link.
+    pub id: String,
+    pub state: DriveState,
+    pub generation: u64,
+    pub formats: Vec<DiscFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveState {
+    Empty,
+    Loading,
+    Ready,
+    Reading,
+    PermissionDenied,
+    Unavailable,
+    Faulted,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscFormat {
+    BluRay,
+    Uhd,
+    Dvd,
+    #[serde(other)]
+    Unknown,
 }
 
 /// `POST /v1/checkin`.
@@ -680,6 +750,14 @@ pub struct CheckIn {
     /// (an older worker): it does not.
     #[serde(default)]
     pub trials: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optical: Option<Optical>,
+    /// Distinguish an explicitly disabled reader from an older worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optical_off: bool,
+    /// Preview generation is independent of drive support.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previews: bool,
 }
 
 /// `POST /v1/heartbeat`.
@@ -738,6 +816,12 @@ fn encode<T: Serialize>(v: &T, max: usize) -> Result<Vec<u8>, LinkError> {
 }
 
 impl Status {
+    /// New workers mirror the encoder in both fields. Older ones only
+    /// have `job`. Never count the mirror as another held job.
+    pub fn held_jobs(&self) -> &[JobState] {
+        if self.jobs.is_empty() && matches!(self.job, JobState::Running { .. }) { std::slice::from_ref(&self.job) } else { &self.jobs }
+    }
+
     pub fn validate(&self) -> Result<(), LinkError> {
         count(&self.health, MAX_PROBLEMS, "problems")?;
         count(&self.parked_jobs, MAX_PARKED_JOBS, "parked jobs")?;
@@ -748,6 +832,18 @@ impl Status {
             && !crate::api::valid_id(job)
         {
             return Err(bad("job id"));
+        }
+        count(&self.jobs, MAX_DEVICES + 2, "held jobs")?;
+        let mut seen = HashSet::new();
+        for state in &self.jobs {
+            match state {
+                JobState::Running { job, .. } if crate::api::valid_id(job) && seen.insert(job) => {}
+                JobState::Unknown => {}
+                _ => return Err(bad("invalid or duplicate held job")),
+            }
+        }
+        if matches!(self.job, JobState::Running { .. }) && !self.held_jobs().contains(&self.job) {
+            return Err(bad("encoder job missing from held jobs"));
         }
         Ok(())
     }
@@ -768,6 +864,14 @@ impl CheckIn {
         }
         scrub_text(&mut self.ffmpeg.version, MAX_TEXT);
         self.ffmpeg.capabilities.scrub();
+        if let Some(o) = &mut self.optical {
+            for d in &mut o.drives {
+                scrub_text(&mut d.label, MAX_TEXT);
+            }
+            for r in &mut o.readers {
+                scrub_text(&mut r.version, MAX_TEXT);
+            }
+        }
         for d in &mut self.hardware.devices {
             if let Some(dr) = &mut d.driver {
                 crate::text::scrub(dr);
@@ -793,6 +897,28 @@ impl CheckIn {
         text(&s.kernel, MAX_TEXT, "kernel")?;
         text(&s.cpu_model, MAX_TEXT, "CPU model")?;
         text(&self.ffmpeg.version, MAX_TEXT, "ffmpeg version")?;
+        if let Some(o) = &self.optical {
+            if self.optical_off || o.contract == 0 {
+                return Err(bad("inconsistent optical check-in"));
+            }
+            count(&o.drives, MAX_DEVICES, "drives")?;
+            count(&o.readers, MAX_DEVICES, "readers")?;
+            let mut ids = HashSet::new();
+            for d in &o.drives {
+                if !crate::api::valid_id(&d.id) || !ids.insert(&d.id) {
+                    return Err(bad("invalid or duplicate drive id"));
+                }
+                count(&d.formats, MAX_DEVICES, "disc formats")?;
+                text(&d.label, MAX_TEXT, "drive label")?;
+            }
+            let mut kinds = HashSet::new();
+            for r in &o.readers {
+                if r.kind != ReaderKind::Unknown && !kinds.insert(r.kind) {
+                    return Err(bad("duplicate reader"));
+                }
+                text(&r.version, MAX_TEXT, "reader version")?;
+            }
+        }
         count(&self.ffmpeg.encoders, MAX_ENCODERS, "encoders")?;
         self.ffmpeg.encoders.iter().try_for_each(|e| name(e, "encoder"))?;
         count(&self.hardware.devices, MAX_DEVICES, "devices")?;
@@ -873,6 +999,82 @@ impl Heartbeat {
 pub(crate) mod tests {
     use super::*;
     use crate::version::Platform;
+
+    pub(crate) fn optical() -> Optical {
+        Optical {
+            contract: OPTICAL_CONTRACT,
+            readers: vec![
+                Reader { kind: ReaderKind::FreeMkv, version: Some("1".into()), ready: true, missing: ReaderMissing::None },
+                Reader { kind: ReaderKind::MakeMkv, version: None, ready: false, missing: ReaderMissing::Registration },
+            ],
+            drives: vec![Drive {
+                id: "drive-1".into(),
+                state: DriveState::Ready,
+                generation: 7,
+                formats: vec![DiscFormat::BluRay, DiscFormat::Uhd, DiscFormat::Dvd],
+                label: Some("Synthetic".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn old_and_new_peers_see_the_same_encoder_once() {
+        #[derive(Deserialize)]
+        struct LegacyCheckIn {
+            status: LegacyStatus,
+        }
+        #[derive(Deserialize)]
+        struct LegacyStatus {
+            job: JobState,
+        }
+        let mut c = sample();
+        c.status.job = JobState::Running { job: "encode".into(), run: Some(2) };
+        let old = serde_json::to_value(&c).unwrap();
+        assert!(old.get("optical").is_none() && old.get("previews").is_none() && old.get("optical_off").is_none());
+        assert!(old["status"].get("jobs").is_none());
+        let back = CheckIn::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.status.held_jobs(), std::slice::from_ref(&c.status.job));
+
+        c.optical_off = true;
+        c.previews = true;
+        assert_eq!(CheckIn::decode(&c.encode().unwrap()).unwrap(), c);
+        c.optical_off = false;
+        c.optical = Some(optical());
+        c.status.jobs = vec![c.status.job.clone(), JobState::Running { job: "drive".into(), run: Some(1) }];
+        let bytes = c.encode().unwrap();
+        let old: LegacyCheckIn = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old.status.job, c.status.job);
+        let back = CheckIn::decode(&bytes).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.status.held_jobs(), c.status.jobs);
+        let h = Heartbeat { seq: 1, status: c.status };
+        assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
+    }
+
+    #[test]
+    fn optical_facts_and_job_mirrors_are_checked() {
+        let mut c = sample();
+        c.optical = Some(optical());
+        c.optical_off = true;
+        assert!(c.validate().is_err());
+        c.optical_off = false;
+        c.optical.as_mut().unwrap().drives[0].label = Some("label\n".into());
+        assert!(c.validate().is_err());
+        c.scrub();
+        c.validate().unwrap();
+        c.optical.as_mut().unwrap().drives[0].id = "/device".into();
+        assert!(c.validate().is_err());
+        let job = JobState::Running { job: "encode".into(), run: None };
+        let mut s = Status { job: job.clone(), jobs: vec![job.clone(), job], ..Default::default() };
+        assert!(s.validate().is_err());
+        s.jobs = vec![JobState::Running { job: "drive".into(), run: None }];
+        assert!(s.validate().is_err());
+        s.job = JobState::Idle;
+        s.validate().unwrap();
+        s.jobs = vec![JobState::Running { job: "../drive".into(), run: None }];
+        assert!(s.validate().is_err());
+    }
 
     /// Text the OS or ffmpeg reports is cleaned before sending; a check-in
     /// that still holds a control character is refused on arrival.
@@ -1011,6 +1213,9 @@ pub(crate) mod tests {
             scratch: ScratchConfig { label: Some("fast-ssd".into()), floor_bytes: 10 << 30 },
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             trials: true,
+            optical: None,
+            optical_off: false,
+            previews: false,
             status: Status {
                 checkin_rev: 1,
                 uptime_s: 3,
@@ -1024,6 +1229,7 @@ pub(crate) mod tests {
                 },
                 probes_age_s: Some(3),
                 job: JobState::Idle,
+                jobs: vec![],
                 health: vec![],
                 parked_jobs: vec![],
                 parked_total: 0,

@@ -52,7 +52,10 @@ fn make_source(dir: &Path, name: &str) -> PathBuf {
 fn spec(seek_cs: u32) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs, probe: None }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video: None,
         tracks: vec![SideTrack::Copy { stream: 0, stream_id: None, drop_before: None, subtitle: None, title: Default::default(), default: Default::default() }],
         attachments: false,
@@ -106,7 +109,10 @@ async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool
 fn job_push(job: &str, data: &Bytes) -> (Push, Vec<u8>) {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    (Push::Job { job: job.into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) }, head.to_vec())
+    (
+        Push::Job { resource: None, drive: None, job: job.into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) },
+        head.to_vec(),
+    )
 }
 
 async fn take_job(core: &TestCore, job: &str, data: &Bytes) {

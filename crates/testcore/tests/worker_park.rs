@@ -43,14 +43,20 @@ async fn start_worker(core: &TestCore, state: &Path, scratch: &Path) -> (Arc<Wor
 fn job_push(job: &str, data: &Bytes) -> (Push, Vec<u8>) {
     let head = data.slice(..UNIT as usize);
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    (Push::Job { job: job.into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: None }, head.to_vec())
+    (
+        Push::Job { resource: None, drive: None, job: job.into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: None },
+        head.to_vec(),
+    )
 }
 
 fn pass(job: &str, run: u32) -> Push {
     use scryer_transcode_command::{PassSpec, Source, SourceFormat};
     let spec = PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video: None,
         tracks: vec![],
         attachments: false,

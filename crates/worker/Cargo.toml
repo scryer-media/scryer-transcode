@@ -21,6 +21,7 @@ h2 = { workspace = true }
 http = { workspace = true }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
+scryer-transcode-optical = { workspace = true }
 scryer-transcode-run = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -36,6 +37,8 @@ windows-sys = { workspace = true }
 [features]
 # For tests only: lets a test make a pass panic (see `fault`).
 fault-injection = []
+# Synthetic folder-backed drive for tests only.
+optical-fake = ["scryer-transcode-optical/optical-fake"]
 
 [dev-dependencies]
 # The reference core, for the binary started with its link on its standard

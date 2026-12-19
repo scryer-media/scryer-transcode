@@ -71,7 +71,10 @@ esac
 fn spec() -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs: 1000, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 1000, probe: None }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video: Some(VideoEncode {
             encoder: VideoEncoder::X265,
             stream: None,
@@ -129,7 +132,15 @@ async fn compare_with(dir: &Path, ffmpeg: PathBuf) -> (Box<PassReport>, Vec<(Tar
 
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: "job-1".into(), handle: "src-job-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        resource: None,
+        drive: None,
+        job: "job-1".into(),
+        handle: "src-job-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
     core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
     let mut uploads = Vec::new();

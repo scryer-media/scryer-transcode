@@ -30,6 +30,7 @@ pub mod log;
 pub mod mapped;
 pub mod messages;
 pub mod metrics;
+pub mod navigation;
 pub mod park;
 pub mod pass;
 pub mod record;
@@ -39,3 +40,8 @@ pub mod version;
 pub use crypto::{Identity, crc64, fingerprint, worker_id};
 pub use error::{ErrorKind, LinkError};
 pub use version::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+
+/// Digest of the complete file payload for a checked upload.
+pub fn blake3_digest(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}

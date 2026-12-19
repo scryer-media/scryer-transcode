@@ -178,6 +178,7 @@ struct Shared {
     identity: Identity,
     events: mpsc::Sender<Event>,
     leases: Leases,
+    checkin: Mutex<Option<CheckIn>>,
     logs_in: LogIntake,
     logs: Mutex<HashMap<String, LogStore>>,
     sources: Mutex<HashMap<String, Bytes>>,
@@ -203,9 +204,9 @@ struct Shared {
     /// Drop the connection after this many more upload blocks are written
     /// and before they are answered, as a link lost mid-upload would.
     drop_after_blocks: Mutex<Option<u64>>,
-    /// While true, each upload block waits unanswered (after an
-    /// [`Event::BlockHeld`]); the worker, and so its ffmpeg, waits with it.
-    hold_blocks: tokio::sync::watch::Sender<bool>,
+    corrupt_digest: AtomicBool,
+    /// Hold one job's uploads, or all of them for an empty id.
+    hold_blocks: tokio::sync::watch::Sender<Option<String>>,
 }
 
 pub struct TestCore {
@@ -226,6 +227,7 @@ impl TestCore {
             identity: Identity::generate(),
             events: tx,
             leases: Leases::new(UploadLimits::default()),
+            checkin: Mutex::default(),
             logs_in: LogIntake::default(),
             logs: Default::default(),
             sources: Default::default(),
@@ -241,7 +243,8 @@ impl TestCore {
             refuse_reports: Default::default(),
             refuse_parks: Default::default(),
             drop_after_blocks: Default::default(),
-            hold_blocks: tokio::sync::watch::channel(false).0,
+            corrupt_digest: Default::default(),
+            hold_blocks: tokio::sync::watch::channel(None).0,
         });
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
         tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
@@ -302,10 +305,20 @@ impl TestCore {
         *self.shared.drop_after_blocks.lock().unwrap() = Some(n);
     }
 
+    /// Simulate a mismatch in the next whole-file digest, after block CRCs pass.
+    pub fn corrupt_next_digest(&self) {
+        self.shared.corrupt_digest.store(true, Ordering::SeqCst);
+    }
+
     /// Hold every upload block unanswered from now on (each is announced
     /// as an [`Event::BlockHeld`]), or release them.
     pub fn hold_blocks(&self, on: bool) {
-        self.shared.hold_blocks.send_replace(on);
+        self.shared.hold_blocks.send_replace(on.then(String::new));
+    }
+
+    /// Hold just this job's uploads until released by hold_blocks(false).
+    pub fn hold_job(&self, job: &str) {
+        self.shared.hold_blocks.send_replace(Some(job.into()));
     }
 
     /// Source reads served so far.
@@ -335,6 +348,12 @@ impl TestCore {
         };
         let worker = self.shared.worker.lock().unwrap().clone().unwrap_or_default();
         match p {
+            Push::Job { job, drive: Some(_), .. } => {
+                self.shared.leases.grant(
+                    &worker,
+                    JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: scryer_transcode_link::api::MAX_NAVIGATION_BYTES },
+                );
+            }
             Push::Job { job, handle, size, prefetch, .. } => {
                 self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: handle.clone(), size: *size, output_budget: MAX_ASSEMBLED });
                 // Pre-fetched units are served too: their CRCs vouch for them.
@@ -343,6 +362,17 @@ impl TestCore {
                 for u in prefetch {
                     m.insert(u.index, u.crc);
                 }
+            }
+            Push::Pass { job, run, spec, .. }
+                if matches!(spec.kind, scryer_transcode_command::PassKind::DiscNavigation | scryer_transcode_command::PassKind::DiscRead) =>
+            {
+                if let Some(read) = &spec.disc_read {
+                    let output_budget = read.files.iter().map(|f| f.length).sum();
+                    self.shared.end_job(&worker, job);
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
+                }
+                let c = self.shared.checkin.lock().unwrap();
+                anyhow::ensure!(c.as_ref().is_some_and(|c| self.shared.leases.allow_pass(&worker, job, *run, spec, c)), "drive pass was not granted");
             }
             Push::Pass { job, run, .. } => {
                 self.shared.leases.allow_run(&worker, job, *run);
@@ -527,6 +557,7 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
     match authorized {
         Authorized::CheckIn => match CheckIn::decode_for(&read_body(&mut body, MAX_CHECKIN).await?, &who) {
             Ok(c) => {
+                *s.checkin.lock().unwrap() = Some(c.clone());
                 let _ = s.events.send(Event::CheckIn(Box::new(c))).await;
                 status(&mut respond, 204, None)
             }
@@ -622,9 +653,10 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             if crc != Some(crc64(&data)) {
                 return status(&mut respond, 400, Some("TESTCORE_BLOCK_CRC"));
             }
-            if *s.hold_blocks.borrow() {
+            let held = |id: &Option<String>| id.as_ref().is_some_and(|id| id.is_empty() || id == upload.job());
+            if held(&s.hold_blocks.borrow()) {
                 let _ = s.events.send(Event::BlockHeld { job: upload.job().to_string(), target: upload.target(), offset }).await;
-                let _ = s.hold_blocks.subscribe().wait_for(|held| !*held).await;
+                let _ = s.hold_blocks.subscribe().wait_for(|id| !held(id)).await;
             }
             let block = match s.leases.admit(&upload, offset, data.len() as u64) {
                 Ok(b) => b,
@@ -689,6 +721,15 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             if data.len() as u64 != f.size || crc64(&data) != f.crc {
                 // Dropping the seal fails the target.
                 return status(&mut respond, 409, Some("TESTCORE_FILE_CRC"));
+            }
+            if let Some(digest) = f.blake3 {
+                let mut actual = scryer_transcode_link::blake3_digest(&data);
+                if s.corrupt_digest.swap(false, Ordering::SeqCst) {
+                    actual[0] ^= 1;
+                }
+                if digest != actual {
+                    return status(&mut respond, 409, Some("TESTCORE_FILE_DIGEST"));
+                }
             }
             // The "rename": the file becomes the job's output only while the
             // lease stands.

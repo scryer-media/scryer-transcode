@@ -438,7 +438,10 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         .collect();
     PassSpec {
         threads: None,
-        source: Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32, probe: None },
+        source: Some(Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32, probe: None }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video,
         tracks,
         attachments: false,

@@ -233,7 +233,10 @@ mod tests {
         use scryer_transcode_command::{SideTrack, Source, SourceFormat};
         let spec = PassSpec {
             threads: None,
-            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+            source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+            disc_read: None,
+            stills: None,
+            preview_clip: None,
             video: None,
             tracks: vec![SideTrack::Copy {
                 stream: 0,

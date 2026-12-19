@@ -3,7 +3,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-pub use scryer_transcode_command::{HwFamily, PassSpec};
+pub use scryer_transcode_command::{HwFamily, PassSpec, ReaderKind};
 
 use crate::error::{ErrorKind, LinkError};
 
@@ -13,6 +13,25 @@ pub struct PrefetchUnit {
     pub index: u64,
     pub len: u32,
     pub crc: u64,
+}
+
+/// A particular insertion in an opaque worker-local drive. Navigation
+/// discovers the fingerprint, which the read job echoes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveSource {
+    pub drive: String,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<[u8; 32]>,
+}
+
+/// A drive can only be reserved under its own name.
+pub fn valid_job_resource(resource: Option<&str>, drive: Option<&DriveSource>) -> bool {
+    match (resource.unwrap_or("encoder"), drive) {
+        ("encoder" | "preview", None) => true,
+        (resource, Some(d)) => crate::api::valid_id(&d.drive) && resource.strip_prefix("drive:") == Some(d.drive.as_str()),
+        _ => false,
+    }
 }
 
 /// What the core pushes down the control stream.
@@ -29,6 +48,11 @@ pub enum Push {
         prefetch: Vec<PrefetchUnit>,
         #[serde(default)]
         slice_units: Option<u32>,
+        /// Absent for the encoder on legacy peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive: Option<DriveSource>,
     },
     /// Run one pass of the job: one ffmpeg that reads the source once from
     /// the spec's seek on. The worker translates the spec into its own
@@ -62,7 +86,7 @@ pub enum Push {
     /// worker. Kept spill of any other job is deleted.
     Retain { jobs: Vec<String> },
     /// Run the scratch write test and the hardware probes again now (once
-    /// the worker is idle), then send a new check-in.
+    /// the encoder is idle), then send a new check-in.
     Recheck,
     /// The least severe log level the worker sends from now on.
     LogLevel { level: crate::log::Level },
@@ -72,7 +96,7 @@ pub enum Push {
     /// Run a trial of an Expert profile's arguments
     /// ([`scryer_transcode_command::trial`]) in a fresh folder in scratch,
     /// and answer with [`Notice::TrialEnded`] for the same `trial`. A
-    /// worker that holds a job, or runs another trial, answers
+    /// worker that holds an encoder job, or runs another trial, answers
     /// [`TRIAL_WORKER_BUSY`] without running it. Sent only to a worker whose
     /// check-in sets `trials`.
     Trial { trial: String, spec: scryer_transcode_command::TrialSpec },
@@ -81,6 +105,8 @@ pub enum Push {
     /// A trial that does not run is not affected. A worker that does not
     /// know the push ignores it, and the trial runs to its end.
     CancelTrial { trial: String },
+    /// Eject only the named generation. Correlated by request id.
+    Eject { drive: String, generation: u64, request: String },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
@@ -115,7 +141,21 @@ pub enum Notice {
     /// (`out_time_us`, counted from the pass's first output timestamp), in
     /// µs. Sent at most every [`PROGRESS_NOTICE_EVERY_SECS`] and only when it
     /// rose. A core that does not know it ignores it.
-    PassProgress { job: String, run: u32, encoded_us: u64 },
+    PassProgress {
+        job: String,
+        run: u32,
+        encoded_us: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+    },
+    Ejected {
+        request: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// How a pushed trial ([`Push::Trial`]) ended. Its output is gone.
     TrialEnded { trial: String, end: scryer_transcode_command::TrialEnd },
     /// A notice a newer worker sends that this build does not know.
@@ -130,12 +170,14 @@ pub const PROGRESS_NOTICE_EVERY_SECS: u64 = 2;
 /// or reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum JobRefusal {
-    /// The worker holds another job; a worker holds one at a time.
+    /// The worker holds another job on this resource.
     #[serde(rename = "JOB_WORKER_HOLDS_ANOTHER")]
     WorkerHoldsAnother,
     /// The job's source size is outside what a worker takes.
     #[serde(rename = "JOB_SOURCE_SIZE_OUT_OF_RANGE")]
     SourceSizeOutOfRange,
+    #[serde(rename = "JOB_RESOURCE_UNAVAILABLE")]
+    ResourceUnavailable,
     #[serde(other)]
     Unknown,
 }
@@ -158,7 +200,16 @@ impl Notice {
                 }
                 Ok(())
             }
-            Self::PassProgress { job, .. } => {
+            Self::Ejected { request, ok, reason } => {
+                if !crate::api::valid_id(request) || *ok != reason.is_none() || reason.as_deref().is_some_and(|c| !is_code(c)) {
+                    return bad("eject outcome");
+                }
+                Ok(())
+            }
+            Self::PassProgress { job, read_bytes, total_bytes, .. } => {
+                if matches!((read_bytes, total_bytes), (Some(done), Some(total)) if done > total) {
+                    return bad("read progress");
+                }
                 if !crate::api::valid_id(job) {
                     return bad("job id");
                 }
@@ -280,6 +331,8 @@ pub struct CrcAnswer {
 pub struct UploadFinish {
     pub size: u64,
     pub crc: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<[u8; 32]>,
 }
 
 /// Largest encoded [`UploadFinish`].
@@ -337,6 +390,15 @@ pub enum PassEnd {
     /// within the stop bound; the worker takes no pass until it has ended.
     /// A core that does not know it reads `Unknown`, a failed pass.
     PassStopTimedOut,
+    PassDiscChanged,
+    PassDiscRemoved,
+    PassDiscUnreadable,
+    PassDiscTooLarge,
+    PassReaderUnavailable,
+    PassReaderKeysMissing,
+    PassReaderRegistrationRequired,
+    PassReaderCannotOpen,
+    PassReaderFailed,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -357,6 +419,15 @@ impl PassEnd {
         PassEnd::PassWorkerPanicked,
         PassEnd::PassNotHeld,
         PassEnd::PassStopTimedOut,
+        PassEnd::PassDiscChanged,
+        PassEnd::PassDiscRemoved,
+        PassEnd::PassDiscUnreadable,
+        PassEnd::PassDiscTooLarge,
+        PassEnd::PassReaderUnavailable,
+        PassEnd::PassReaderKeysMissing,
+        PassEnd::PassReaderRegistrationRequired,
+        PassEnd::PassReaderCannotOpen,
+        PassEnd::PassReaderFailed,
         PassEnd::Unknown,
     ];
 
@@ -375,6 +446,15 @@ impl PassEnd {
             PassEnd::PassWorkerPanicked => "PASS_WORKER_PANICKED",
             PassEnd::PassNotHeld => "PASS_NOT_HELD",
             PassEnd::PassStopTimedOut => "PASS_STOP_TIMED_OUT",
+            PassEnd::PassDiscChanged => "PASS_DISC_CHANGED",
+            PassEnd::PassDiscRemoved => "PASS_DISC_REMOVED",
+            PassEnd::PassDiscUnreadable => "PASS_DISC_UNREADABLE",
+            PassEnd::PassDiscTooLarge => "PASS_DISC_TOO_LARGE",
+            PassEnd::PassReaderUnavailable => "PASS_READER_UNAVAILABLE",
+            PassEnd::PassReaderKeysMissing => "PASS_READER_KEYS_MISSING",
+            PassEnd::PassReaderRegistrationRequired => "PASS_READER_REGISTRATION_REQUIRED",
+            PassEnd::PassReaderCannotOpen => "PASS_READER_CANNOT_OPEN",
+            PassEnd::PassReaderFailed => "PASS_READER_FAILED",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -417,10 +497,29 @@ pub struct CacheFacts {
     pub peak_spill_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReaderAttempt {
+    pub reader: ReaderKind,
+    pub end: PassEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreadable {
+    pub index: u32,
+    /// None when the reader cannot locate the damage.
+    pub bytes: Option<u64>,
+}
+
 /// `POST /v1/report/{job}/{run}`: the end of a pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassReport {
     pub end: PassEnd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<ReaderKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<ReaderAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<Unreadable>,
     /// For people: the guard's reason, the upload error, the tail of
     /// ffmpeg's log.
     pub detail: String,
@@ -604,8 +703,8 @@ fn is_code(c: &str) -> bool {
 /// Longest [`PassReport::detail`], in bytes.
 pub const MAX_DETAIL: usize = 32 * 1024;
 /// Largest encoded [`PassReport`]: room for a detail and an argument list
-/// of quotes and backslashes (each escaped to two bytes), and the problems.
-pub const MAX_REPORT: usize = 1024 * 1024;
+/// of quotes and backslashes, problems and one damage record per file.
+pub const MAX_REPORT: usize = (1 << 20) + 48 * scryer_transcode_command::MAX_DISC_FILES;
 
 impl PassReport {
     /// Make `detail` fit [`PassReport::validate`]: `\r\n` and lone `\r`
@@ -652,6 +751,37 @@ impl PassReport {
         if self.problems.len() > crate::checkin::MAX_PROBLEMS {
             return bad(format!("more than {} problems", crate::checkin::MAX_PROBLEMS));
         }
+        let mut readers = std::collections::HashSet::new();
+        if self.tried.len() > crate::checkin::MAX_DEVICES || self.tried.iter().any(|a| a.reader != ReaderKind::Unknown && !readers.insert(a.reader)) {
+            return bad("invalid reader attempts".into());
+        }
+        // Once a file is accepted its producer owns the run. A later
+        // attempt cannot be credited with another reader's uploads.
+        if let Some(reader) = self.reader
+            && self.tried.last().map(|attempt| attempt.reader) != Some(reader)
+        {
+            return bad("inconsistent upload reader".into());
+        }
+        if self.end == PassEnd::PassDone {
+            if !self.unreadable.is_empty() {
+                return bad("successful pass with unreadable files".into());
+            }
+            if let Some(last) = self.tried.last()
+                && (self.reader.is_none() || last.end != PassEnd::PassDone)
+            {
+                return bad("successful pass without a successful upload reader".into());
+            }
+        }
+        let mut files = std::collections::HashSet::new();
+        if self.unreadable.len() > scryer_transcode_command::MAX_DISC_FILES
+            || self.unreadable.iter().any(|f| {
+                f.index as usize >= scryer_transcode_command::MAX_DISC_FILES
+                    || !files.insert(f.index)
+                    || f.bytes.is_some_and(|n| n == 0 || n > crate::api::MAX_OUTPUT_BYTES)
+            })
+        {
+            return bad("invalid unreadable files".into());
+        }
         if self.guard.as_deref().is_some_and(|g| !is_code(g)) {
             return bad("guard code".into());
         }
@@ -697,8 +827,31 @@ pub use scryer_transcode_command::codes as guard;
 pub const MAX_PUSH_JSON: usize = 16 << 20;
 pub const MAX_PUSH_ATTACHMENT: usize = 64 << 20;
 
+// Keep malformed optical envelopes out of both the source cache and
+// drive handling. Unsupported resources are refused by the worker.
+fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
+    match p {
+        Push::Job { drive: Some(_), handle, size, prefetch, slice_units, .. }
+            if !handle.is_empty() || *size != 0 || !prefetch.is_empty() || slice_units.is_some() || !attachment.is_empty() =>
+        {
+            Err(LinkError::new(ErrorKind::PushMalformed, "drive job carries a file source"))
+        }
+        Push::Pass { spec, keep_from, mapped, .. }
+            if matches!(spec.kind, scryer_transcode_command::PassKind::DiscNavigation | scryer_transcode_command::PassKind::DiscRead)
+                && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) =>
+        {
+            Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
+        }
+        Push::Eject { drive, request, .. } if !crate::api::valid_id(drive) || !crate::api::valid_id(request) || !attachment.is_empty() => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid eject request"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `u32 json length || json || u32 attachment length || attachment`
 pub fn encode_push(p: &Push, attachment: &[u8]) -> Result<Bytes, LinkError> {
+    validate_push(p, attachment)?;
     let json = serde_json::to_vec(p).map_err(|e| LinkError::new(ErrorKind::PushMalformed, e.to_string()))?;
     if json.len() > MAX_PUSH_JSON {
         return Err(LinkError::new(ErrorKind::PushJsonTooLarge, format!("{} bytes", json.len())));
@@ -755,6 +908,7 @@ impl PushReader {
         self.buf.advance(4);
         let att = self.buf.split_to(al).freeze();
         let push = serde_json::from_slice(&json).map_err(|e| LinkError::new(ErrorKind::PushMalformed, e.to_string()))?;
+        validate_push(&push, &att)?;
         Ok(Some((push, att)))
     }
 }
@@ -777,7 +931,10 @@ mod tests {
         use scryer_transcode_command::{SideTrack, Source, SourceFormat};
         let spec = PassSpec {
             threads: None,
-            source: Source { format: SourceFormat::Mov, seek_cs: 350, probe: None },
+            source: Some(Source { format: SourceFormat::Mov, seek_cs: 350, probe: None }),
+            disc_read: None,
+            stills: None,
+            preview_clip: None,
             video: None,
             tracks: vec![SideTrack::Copy {
                 stream: 0,
@@ -825,8 +982,100 @@ mod tests {
     }
 
     #[test]
+    fn optical_job_and_eject_messages_round_trip() {
+        let drive = DriveSource { drive: "unit".into(), generation: 4, fingerprint: Some([255; 32]) };
+        assert!(valid_job_resource(None, None));
+        assert!(valid_job_resource(Some("preview"), None));
+        assert!(valid_job_resource(Some("drive:unit"), Some(&drive)));
+        assert!(!valid_job_resource(Some("drive:other"), Some(&drive)));
+        assert!(!valid_job_resource(None, Some(&drive)));
+        assert!(!valid_job_resource(Some("drive:unit"), None));
+        let old = r#"{"push":"job","job":"j","handle":"src","size":5,"prefetch":[],"slice_units":null}"#;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<Push>(old).unwrap()).unwrap(), old);
+        let job = Push::Job {
+            job: "j".into(),
+            handle: String::new(),
+            size: 0,
+            prefetch: vec![],
+            slice_units: None,
+            resource: Some("drive:unit".into()),
+            drive: Some(drive),
+        };
+        assert!(encode_push(&job, &[1]).is_err());
+        let eject = Push::Eject { drive: "unit".into(), generation: 4, request: "r".into() };
+        for push in [job, eject] {
+            let mut reader = PushReader::default();
+            reader.feed(&encode_push(&push, &[]).unwrap());
+            assert_eq!(reader.next_push().unwrap(), Some((push, Bytes::new())));
+        }
+        for notice in [
+            Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12) },
+            Notice::JobRefused { job: "j".into(), reason: JobRefusal::ResourceUnavailable, held: None },
+            Notice::Ejected { request: "r".into(), ok: true, reason: None },
+            Notice::Ejected { request: "r".into(), ok: false, reason: Some("OPTICAL_DRIVE_BUSY".into()) },
+        ] {
+            let mut reader = NoticeReader::default();
+            reader.feed(&encode_notice(&notice).unwrap());
+            assert_eq!(reader.next_notice().unwrap(), Some(notice));
+        }
+        assert!(encode_notice(&Notice::Ejected { request: "r".into(), ok: false, reason: None }).is_err());
+        assert!(encode_notice(&Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(10), total_bytes: Some(5) }).is_err());
+    }
+
+    #[test]
+    fn optical_reports_and_digests_are_bounded() {
+        let finish = UploadFinish { size: crate::api::MAX_OUTPUT_BYTES, crc: u64::MAX, blake3: Some([255; 32]) };
+        assert_eq!(UploadFinish::decode(&serde_json::to_vec(&finish).unwrap()).unwrap(), finish);
+        assert!(UploadFinish::decode(br#"{"size":1,"crc":1,"blake3":[0]}"#).is_err());
+        let mut r = report("");
+        r.reader = Some(ReaderKind::MakeMkv);
+        r.end = PassEnd::PassDiscUnreadable;
+        r.tried =
+            vec![ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderCannotOpen }, ReaderAttempt { reader: ReaderKind::MakeMkv, end: r.end }];
+        r.unreadable = vec![Unreadable { index: 1, bytes: None }, Unreadable { index: 2, bytes: Some(2048) }];
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        r.unreadable.push(r.unreadable[0]);
+        assert!(r.encode().is_err());
+        r.unreadable.clear();
+        r.tried.push(r.tried[0]);
+        assert!(r.encode().is_err());
+    }
+
+    #[test]
+    fn optical_reports_cannot_hide_damage_or_mix_upload_producers() {
+        let invalid = |r: &PassReport| {
+            assert_eq!(r.encode().unwrap_err().kind(), ErrorKind::ReportInvalid);
+            let bytes = serde_json::to_vec(r).unwrap();
+            assert_eq!(PassReport::decode(&bytes).unwrap_err().kind(), ErrorKind::ReportInvalid);
+        };
+        let mut r = report("");
+        r.end = PassEnd::PassDone;
+        r.exit_code = Some(0);
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        r.tried.push(ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderFailed });
+        r.tried.push(ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassDone });
+        invalid(&r);
+        r.reader = Some(ReaderKind::FreeMkv);
+        invalid(&r);
+        r.reader = Some(ReaderKind::MakeMkv);
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        for bytes in [None, Some(1)] {
+            r.unreadable = vec![Unreadable { index: 0, bytes }];
+            invalid(&r);
+        }
+        r.unreadable.clear();
+        r.tried[1].end = PassEnd::PassDiscUnreadable;
+        invalid(&r);
+        r.end = PassEnd::PassDiscUnreadable;
+        for bytes in [0, crate::api::MAX_OUTPUT_BYTES + 1] {
+            r.unreadable = vec![Unreadable { index: 0, bytes: Some(bytes) }];
+            invalid(&r);
+        }
+    }
+
+    #[test]
     fn pass_progress_round_trips() {
-        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000 };
+        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000, read_bytes: None, total_bytes: None };
         let f = encode_notice(&n).unwrap();
         let mut r = NoticeReader::default();
         r.feed(&f);
@@ -928,6 +1177,9 @@ mod tests {
     fn report(detail: &str) -> PassReport {
         PassReport {
             end: PassEnd::PassFfmpegFailed,
+            reader: None,
+            tried: vec![],
+            unreadable: vec![],
             detail: detail.into(),
             exit_code: Some(1),
             wall_ms: 1,
@@ -1116,9 +1368,9 @@ mod tests {
 
     #[test]
     fn finishes_are_bounded() {
-        let ok = UploadFinish { size: 9, crc: 1 };
+        let ok = UploadFinish { size: 9, crc: 1, blake3: None };
         assert_eq!(UploadFinish::decode(&serde_json::to_vec(&ok).unwrap()).unwrap(), ok);
-        let big = UploadFinish { size: crate::api::MAX_OUTPUT_BYTES + 1, crc: 1 };
+        let big = UploadFinish { size: crate::api::MAX_OUTPUT_BYTES + 1, crc: 1, blake3: None };
         assert_eq!(UploadFinish::decode(&serde_json::to_vec(&big).unwrap()).unwrap_err().kind(), ErrorKind::UploadQuota);
         assert_eq!(UploadFinish::decode(b"{").unwrap_err().kind(), ErrorKind::ReportInvalid);
     }

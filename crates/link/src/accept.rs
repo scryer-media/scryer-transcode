@@ -18,7 +18,7 @@
 //!   tasks under a semaphore, a cap on open connections, keep-alive pings
 //!   and an idle timeout.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,10 +32,11 @@ use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
 use crate::crypto::Identity;
 use crate::error::{ErrorKind, LinkError};
 use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, server_handshake};
-use crate::messages::UploadFinish;
+use crate::messages::{PassSpec, UploadFinish};
 use crate::metrics::{MAX_METRICS_BODY, MetricsSnapshot};
 use crate::park::{MAX_PARK_REPORT, ParkReport};
 use crate::record::SecureStream;
+use scryer_transcode_command::PassKind;
 
 /// Most concurrent h2 streams one worker may open. The worker uses one
 /// control stream, a heartbeat, a log post, a few reads and four upload
@@ -185,13 +186,37 @@ impl TargetState {
     }
 }
 
+/// A legacy run never acquires optical targets just because the worker
+/// learned to name them. Only the pass the core issued opens those routes.
+#[derive(Debug, PartialEq, Eq)]
+enum RunTargets {
+    Encoder,
+    Navigation,
+    Disc(Vec<u64>),
+    Stills,
+    Clip,
+}
+
+impl RunTargets {
+    fn allows(&self, target: Target) -> bool {
+        match target {
+            Target::Video { .. } | Target::Side { .. } | Target::CompareSource { .. } | Target::CompareEncode { .. } => matches!(self, Self::Encoder),
+            Target::Navigation { .. } => matches!(self, Self::Navigation),
+            Target::Disc { index, .. } => matches!(self, Self::Disc(sizes) if (index as usize) < sizes.len()),
+            // A still pass produces a single sheet or a single frame.
+            Target::Still { index, .. } => matches!(self, Self::Stills) && index == 0,
+            Target::Clip { .. } => matches!(self, Self::Clip),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct JobLease {
     generation: u64,
     handle: String,
     size: u64,
     budget: u64,
-    runs: HashSet<u32>,
+    runs: HashMap<u32, RunTargets>,
     bytes: u64,
     targets: HashMap<Target, TargetState>,
     /// Blocks held in `ranges` across all targets.
@@ -199,6 +224,16 @@ struct JobLease {
 }
 
 impl JobLease {
+    fn allows(&self, target: Target) -> bool {
+        self.runs.get(&target.run()).is_some_and(|targets| targets.allows(target))
+    }
+
+    fn file_length(&self, target: Target) -> Option<u64> {
+        let Target::Disc { run, index } = target else { return None };
+        let RunTargets::Disc(sizes) = self.runs.get(&run)? else { return None };
+        sizes.get(index as usize).copied()
+    }
+
     /// Fail target `t` of this job and stop counting its pending blocks.
     fn fail_target(&mut self, t: &Target) {
         if let Some(t) = self.targets.get_mut(t) {
@@ -365,7 +400,7 @@ impl Leases {
                 handle: g.handle,
                 size: g.size,
                 budget: g.output_budget,
-                runs: HashSet::new(),
+                runs: HashMap::new(),
                 bytes: 0,
                 targets: HashMap::new(),
                 pending: 0,
@@ -373,16 +408,59 @@ impl Leases {
         );
     }
 
-    /// Give `worker` run `run` of a job it holds. False when it holds none.
+    /// Give the worker a legacy encoder or comparison run.
     pub fn allow_run(&self, worker: &str, job: &str, run: u32) -> bool {
-        let mut st = self.lock();
-        match st.workers.get_mut(worker).and_then(|w| w.jobs.get_mut(job)) {
-            Some(j) => {
-                j.runs.insert(run);
-                true
-            }
-            None => false,
+        self.allow_targets(worker, job, run, RunTargets::Encoder)
+    }
+
+    /// Grant a direct navigation run from the enabled optical inventory
+    /// when the caller retains only this section of the check-in.
+    pub fn allow_navigation(&self, worker: &str, job: &str, run: u32, optical: &crate::checkin::Optical) -> bool {
+        optical.contract == crate::checkin::OPTICAL_CONTRACT && self.allow_targets(worker, job, run, RunTargets::Navigation)
+    }
+
+    /// Authorize the targets of a validated pass using this worker's
+    /// check-in. Drive jobs have an empty handle, zero source bytes and a
+    /// fresh lease per run. Repeating the same grant resumes its uploads.
+    pub fn allow_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, checkin: &crate::checkin::CheckIn) -> bool {
+        if spec.validate().is_err() {
+            return false;
         }
+        let optical = !checkin.optical_off && checkin.optical.as_ref().is_some_and(|o| o.contract == crate::checkin::OPTICAL_CONTRACT);
+        let targets = match spec.kind {
+            PassKind::DiscNavigation if optical => RunTargets::Navigation,
+            PassKind::DiscRead if optical => {
+                let Some(read) = &spec.disc_read else { return false };
+                RunTargets::Disc(read.files.iter().map(|f| f.length).collect())
+            }
+            PassKind::Stills if checkin.previews => RunTargets::Stills,
+            PassKind::PreviewClip if checkin.previews => RunTargets::Clip,
+            PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
+            _ => return false,
+        };
+        self.allow_targets(worker, job, run, targets)
+    }
+
+    fn allow_targets(&self, worker: &str, job: &str, run: u32, targets: RunTargets) -> bool {
+        if run >= crate::api::MAX_RUNS {
+            return false;
+        }
+        let mut st = self.lock();
+        let Some(j) = st.workers.get_mut(worker).and_then(|w| w.jobs.get_mut(job)) else { return false };
+        if let Some(existing) = j.runs.get(&run) {
+            return existing == &targets;
+        }
+        let drive = j.handle.is_empty() && j.size == 0 && j.runs.is_empty();
+        let valid = match &targets {
+            RunTargets::Encoder => !j.handle.is_empty(),
+            RunTargets::Navigation => drive && j.budget <= crate::api::MAX_NAVIGATION_BYTES,
+            RunTargets::Disc(sizes) => drive && j.budget <= MAX_OUTPUT_BYTES && sizes.iter().sum::<u64>() == j.budget,
+            RunTargets::Stills | RunTargets::Clip => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
+        };
+        if valid {
+            j.runs.insert(run, targets);
+        }
+        valid
     }
 
     /// The job ended or was cancelled: its lease and its upload state go.
@@ -411,7 +489,7 @@ impl Leases {
     /// Whether any lease still names the source `handle`, so state kept per
     /// handle (the CRCs of units served) can go once none does.
     pub fn handle_in_use(&self, handle: &str) -> bool {
-        self.lock().workers.values().any(|w| w.jobs.values().any(|j| j.handle == handle))
+        !handle.is_empty() && self.lock().workers.values().any(|w| w.jobs.values().any(|j| j.handle == handle))
     }
 
     /// Resolve a parsed route for the authenticated `worker`. Anything that
@@ -423,7 +501,7 @@ impl Leases {
         let job = |job: &str| w.and_then(|w| w.jobs.get_key_value(job)).ok_or_else(unknown);
         let key = |job: &str, l: &JobLease| Key { worker: worker.to_string(), job: job.to_string(), generation: l.generation };
         let source = |handle: &str| {
-            w.and_then(|w| w.jobs.iter().find(|(_, l)| l.handle == handle))
+            w.and_then(|w| w.jobs.iter().find(|(_, l)| !handle.is_empty() && l.handle == handle))
                 .map(|(j, l)| SourceLease { key: key(j, l), handle: l.handle.clone(), size: l.size })
                 .ok_or_else(unknown)
         };
@@ -442,21 +520,21 @@ impl Leases {
             Route::Crcs { handle } => Authorized::Crcs { source: source(&handle)? },
             Route::UploadBlock { job: j, target, offset } => {
                 let (j, l) = job(&j)?;
-                if !l.runs.contains(&target.run()) {
+                if !l.allows(target) {
                     return Err(unknown());
                 }
                 Authorized::UploadBlock { upload: UploadLease { key: key(j, l), target }, offset }
             }
             Route::UploadFinish { job: j, target } => {
                 let (j, l) = job(&j)?;
-                if !l.runs.contains(&target.run()) {
+                if !l.allows(target) {
                     return Err(unknown());
                 }
                 Authorized::UploadFinish { upload: UploadLease { key: key(j, l), target } }
             }
             Route::Report { job: j, run } => {
                 let (j, l) = job(&j)?;
-                if !l.runs.contains(&run) {
+                if !l.runs.contains_key(&run) {
                     return Err(unknown());
                 }
                 Authorized::Report { pass: PassLease { key: key(j, l), run } }
@@ -521,6 +599,9 @@ impl Leases {
         let Some(end) = offset.checked_add(len).filter(|e| *e <= MAX_OUTPUT_BYTES) else {
             return Err(LinkError::new(ErrorKind::UploadQuota, "past the largest output"));
         };
+        if j.file_length(up.target).is_some_and(|size| end > size) {
+            return Err(LinkError::new(ErrorKind::UploadQuota, "past the listed disc file length"));
+        }
         let budget = j.budget;
         let fresh = TargetState::new();
         let t = match j.targets.get(&up.target) {
@@ -576,14 +657,17 @@ impl Leases {
     /// fails the target.
     ///
     /// A target that was sent no block is refused without keeping any
-    /// state, except for an empty side stream (a pass that wrote nothing to
-    /// its standard output): that one seals with size 0. An empty video
-    /// segment is never sealed.
+    /// state, except for an empty side stream or a listed zero-length
+    /// disc file. An empty video segment is never sealed.
     pub fn seal(&self, up: &UploadLease, fin: &UploadFinish) -> Result<Sealed, LinkError> {
         let mut st = self.lock();
         let j =
             st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
-        let may_be_empty = matches!(up.target, Target::Side { .. });
+        let file_length = j.file_length(up.target);
+        if file_length.is_some_and(|size| fin.size != size || fin.blake3.is_none()) {
+            return Err(mismatch("disc finish needs the listed length and a digest"));
+        }
+        let may_be_empty = matches!(up.target, Target::Side { .. }) || file_length == Some(0);
         let Some(t) = j.targets.get_mut(&up.target) else {
             if fin.size != 0 || !may_be_empty {
                 return Err(mismatch(&format!("no block was received, the finish says {}", fin.size)));
@@ -997,6 +1081,103 @@ mod tests {
         }
     }
 
+    fn optical_spec(json: &str) -> PassSpec {
+        use crate::messages::{Push, PushReader, encode_push};
+        let spec: PassSpec = serde_json::from_str(json).unwrap();
+        spec.validate().unwrap();
+        let push = Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec.clone()), keep_from: None, mapped: None };
+        let mut r = PushReader::default();
+        r.feed(&encode_push(&push, &[]).unwrap());
+        assert_eq!(r.next_push().unwrap(), Some((push, Bytes::new())));
+        spec
+    }
+
+    #[test]
+    fn optical_targets_require_the_contract_and_the_matching_run() {
+        let mut c = crate::checkin::tests::sample();
+        let nav = optical_spec(r#"{"kind":"disc_navigation"}"#);
+        let still = optical_spec(r#"{"kind":"stills","source":{"format":"mpegts"},"stills":{"frames":[0,100],"tile":2}}"#);
+        let clip = optical_spec(r#"{"kind":"preview_clip","source":{"format":"mpegts"},"preview_clip":{"start":0,"length":1000}}"#);
+        let l = leases();
+        let allowed = |target| {
+            let block = Route::UploadBlock { job: "job-1".into(), target, offset: 0 };
+            let finish = Route::UploadFinish { job: "job-1".into(), target };
+            assert_eq!(l.authorize(W, block).is_ok(), l.authorize(W, finish.clone()).is_ok());
+            l.authorize(W, finish).is_ok()
+        };
+        for target in [Target::Navigation { run: 0 }, Target::Disc { run: 0, index: 0 }, Target::Still { run: 0, index: 0 }, Target::Clip { run: 0 }] {
+            assert!(!allowed(target));
+        }
+        assert!(!l.allow_pass(W, "job-1", 1, &still, &c));
+        assert!(!l.allow_pass(W, "job-1", 2, &clip, &c));
+        c.previews = true;
+        assert!(!l.allow_pass(W, "job-1", 0, &clip, &c));
+        assert!(l.allow_pass(W, "job-1", 1, &still, &c));
+        assert!(l.allow_pass(W, "job-1", 2, &clip, &c));
+        assert!(allowed(Target::Still { run: 1, index: 0 }));
+        assert!(!allowed(Target::Still { run: 1, index: 1 }));
+        assert!(!allowed(Target::Clip { run: 1 }));
+        assert!(allowed(Target::Clip { run: 2 }));
+        assert!(!allowed(Target::Side { run: 2 }));
+        c.optical = Some(crate::checkin::tests::optical());
+        assert!(!l.allow_pass(W, "job-1", 3, &nav, &c));
+
+        l.grant(W, JobGrant { job: "job-1".into(), handle: String::new(), size: 0, output_budget: crate::api::MAX_NAVIGATION_BYTES });
+        assert!(!l.handle_in_use(""));
+        assert!(l.authorize(W, Route::Crcs { handle: String::new() }).is_err());
+        assert!(!l.allow_run(W, "job-1", 0));
+        assert!(!l.allow_pass(W, "job-1", 0, &clip, &c));
+        c.optical.as_mut().unwrap().contract += 1;
+        assert!(!l.allow_navigation(W, "job-1", 0, c.optical.as_ref().unwrap()));
+        assert!(!l.allow_pass(W, "job-1", 0, &nav, &c));
+        c.optical = None;
+        assert!(!l.allow_pass(W, "job-1", 0, &nav, &c));
+        c.optical = Some(crate::checkin::tests::optical());
+        assert!(l.allow_navigation(W, "job-1", 0, c.optical.as_ref().unwrap()));
+        assert!(l.allow_pass(W, "job-1", 0, &nav, &c));
+        assert!(allowed(Target::Navigation { run: 0 }));
+        assert!(!allowed(Target::Disc { run: 0, index: 0 }));
+    }
+
+    #[test]
+    fn optical_read_resumes_alongside_an_encode_and_a_new_run_requires_a_fresh_lease() {
+        let mut c = crate::checkin::tests::sample();
+        c.optical = Some(crate::checkin::tests::optical());
+        let read = optical_spec(
+            r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[
+            {"path":"BDMV/STREAM/00001.m2ts","length":5},{"path":"BDMV/STREAM/00002.m2ts","length":7}]}}"#,
+        );
+        let l = leases();
+        let video = upload(&l, Target::Video { run: 0, index: 0 });
+        l.admit(&video, 0, 10).unwrap().written();
+        let grant = JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: 12 };
+        l.grant(W, JobGrant { output_budget: 13, ..grant.clone() });
+        assert!(!l.allow_pass(W, "read", 0, &read, &c));
+        l.grant(W, grant.clone());
+        assert!(l.allow_pass(W, "read", 0, &read, &c));
+        let file = |index| Route::UploadFinish { job: "read".into(), target: Target::Disc { run: 0, index } };
+        assert!(l.authorize(W, file(2)).is_err());
+        let Authorized::UploadFinish { upload } = l.authorize(W, file(0)).unwrap() else { panic!() };
+        assert!(l.admit(&upload, 0, 6).is_err());
+        l.admit(&upload, 0, 3).unwrap().written();
+        l.grant(W, grant.clone());
+        assert!(l.allow_pass(W, "read", 0, &read, &c));
+        assert_eq!(l.received(&video), Some(10));
+        assert_eq!(l.received(&upload), Some(3));
+        l.admit(&upload, 3, 2).unwrap().written();
+        let mut finish = UploadFinish { size: 5, crc: 0, blake3: None };
+        assert!(l.seal(&upload, &finish).is_err());
+        finish.blake3 = Some([0; 32]);
+        l.commit(l.seal(&upload, &finish).unwrap(), || Ok(())).unwrap();
+        assert!(!l.allow_pass(W, "read", 1, &read, &c));
+        l.end(W, "read");
+        l.grant(W, grant);
+        assert!(l.allow_pass(W, "read", 1, &read, &c));
+        assert!(l.authorize(W, file(0)).is_err());
+        assert_eq!(l.upload_counts(W, "read").unwrap().bytes, 0);
+        assert_eq!(l.received(&video), Some(10));
+    }
+
     /// Nothing that names a job, handle, target or run resolves unless the
     /// authenticated worker holds it now.
     #[test]
@@ -1049,7 +1230,7 @@ mod tests {
         b1.written();
         // Block 0 is still in flight: a finish now would leave a hole.
         let other = upload(&l, Target::Side { run: 0 });
-        let sealed = l.seal(&other, &UploadFinish { size: 0, crc: 0 }).unwrap();
+        let sealed = l.seal(&other, &UploadFinish { size: 0, crc: 0, blake3: None }).unwrap();
         l.commit(sealed, || Ok(())).unwrap();
         assert_eq!(l.received(&up), Some(0));
         b0.written();
@@ -1057,13 +1238,13 @@ mod tests {
         assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadOffset, "below what was received");
         let b2 = l.admit(&up, 2 * m, 10).unwrap();
         b2.written();
-        let fin = UploadFinish { size: 2 * m + 10, crc: 0 };
+        let fin = UploadFinish { size: 2 * m + 10, crc: 0, blake3: None };
         let sealed = l.seal(&up, &fin).unwrap();
         assert_eq!(l.admit(&up, 2 * m + 10, 1).err().unwrap().kind(), ErrorKind::UploadMismatch, "a sealed target takes no blocks");
         let renamed = l.commit(sealed, || Ok("renamed")).unwrap();
         assert_eq!(renamed, "renamed");
         assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once; a resent finish is told so");
-        assert_eq!(l.seal(&up, &UploadFinish { size: 1, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         assert_eq!(l.received(&up), Some(2 * m + 10));
     }
 
@@ -1072,7 +1253,7 @@ mod tests {
         let l = leases();
         let up = upload(&l, Target::Video { run: 0, index: 1 });
         l.admit(&up, 10, 10).unwrap().written();
-        assert_eq!(l.seal(&up, &UploadFinish { size: 20, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&up, &UploadFinish { size: 20, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         assert_eq!(l.admit(&up, 0, 10).err().unwrap().kind(), ErrorKind::UploadMismatch, "failed for good");
     }
 
@@ -1093,7 +1274,7 @@ mod tests {
         // The same range again, written this time.
         l.admit(&up, 10, 20).unwrap().written();
         held.written();
-        l.commit(l.seal(&up, &UploadFinish { size: 30, crc: 0 }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&up, &UploadFinish { size: 30, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
 
         // Sent again shorter: the finish may not stop before the dropped
         // block's end, so none of its bytes can lie past the output.
@@ -1105,7 +1286,7 @@ mod tests {
         l.admit(&up, 0, 10).unwrap().written();
         drop(l.admit(&up, 10, 20).unwrap());
         l.admit(&up, 10, 5).unwrap().written();
-        assert_eq!(l.seal(&up, &UploadFinish { size: 15, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&up, &UploadFinish { size: 15, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
 
         // A block dropped after its target failed or its lease changed
         // changes nothing.
@@ -1188,7 +1369,7 @@ mod tests {
         assert_eq!(job_state(&l, |j| (j.pending, j.targets.len())), (MAX_JOB_PENDING_BLOCKS, targets as usize), "a refused block keeps no target");
         // A target that fails gives its pending blocks back.
         let first = target_lease(&up, Target::Video { run: 0, index: 0 });
-        assert_eq!(l.seal(&first, &UploadFinish { size: 1, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&first, &UploadFinish { size: 1, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         assert_eq!(job_state(&l, |j| j.pending), MAX_JOB_PENDING_BLOCKS - MAX_PENDING_BLOCKS);
         l.admit(&t, 1, 1).unwrap().written();
     }
@@ -1203,10 +1384,10 @@ mod tests {
         let next = target_lease(&up, Target::Video { run: 0, index: MAX_JOB_TARGETS as u32 });
         assert_eq!(l.admit(&next, 0, 1).err().unwrap().kind(), ErrorKind::UploadQuota);
         let side = target_lease(&up, Target::Side { run: 0 });
-        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadQuota);
+        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadQuota);
         assert_eq!(job_state(&l, |j| j.targets.len()), MAX_JOB_TARGETS);
         // Targets that already have state still finish.
-        l.commit(l.seal(&up, &UploadFinish { size: 1, crc: 0 }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
     }
 
     /// A finish for a target that was sent nothing keeps no state and seals
@@ -1215,16 +1396,16 @@ mod tests {
     fn a_finish_without_blocks_seals_only_an_empty_side_stream() {
         let l = leases();
         let up = upload(&l, Target::Video { run: 0, index: 7 });
-        assert_eq!(l.seal(&up, &UploadFinish { size: 10, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
-        assert_eq!(l.seal(&up, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&up, &UploadFinish { size: 10, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&up, &UploadFinish { size: 0, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         let side = upload(&l, Target::Side { run: 0 });
-        assert_eq!(l.seal(&side, &UploadFinish { size: 10, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(l.seal(&side, &UploadFinish { size: 10, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
         assert_eq!(job_state(&l, |j| j.targets.len()), 0, "refused finishes keep no state");
         // A refused finish did not fail the target: blocks still go in.
         l.admit(&up, 0, 10).unwrap().written();
-        l.commit(l.seal(&up, &UploadFinish { size: 10, crc: 0 }).unwrap(), || Ok(())).unwrap();
-        l.commit(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).unwrap(), || Ok(())).unwrap();
-        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0 }).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once");
+        l.commit(l.seal(&up, &UploadFinish { size: 10, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
+        assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once");
     }
 
     /// The rename runs only while the lease stands, under the same lock.
@@ -1233,7 +1414,7 @@ mod tests {
         let l = leases();
         let up = upload(&l, Target::Side { run: 0 });
         l.admit(&up, 0, 5).unwrap().written();
-        let sealed = l.seal(&up, &UploadFinish { size: 5, crc: 0 }).unwrap();
+        let sealed = l.seal(&up, &UploadFinish { size: 5, crc: 0, blake3: None }).unwrap();
         l.end(W, "job-1");
         let mut ran = false;
         let r = l.commit(sealed, || {

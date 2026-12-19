@@ -101,7 +101,7 @@ const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -2
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format, seek_cs, probe: None },
+        source: Some(Source { format, seek_cs, probe: None }),
         video,
         tracks,
         attachments: false,
@@ -109,6 +109,9 @@ fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: 
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         compare: None,
     }
 }
@@ -2651,7 +2654,7 @@ fn a_probe_bound_is_written_before_the_input() {
     let mut spec = pass(SourceFormat::Mpegts, 0, None, vec![copy(1, None)]);
     let plain = linux(&spec).unwrap();
     assert!(!plain.argv.iter().any(|a| a == "-analyzeduration" || a == "-probesize"));
-    spec.source.probe = Some(Probe { duration_us: 30_000_000, bytes: 50_000_000 });
+    spec.source.as_mut().unwrap().probe = Some(Probe { duration_us: 30_000_000, bytes: 50_000_000 });
     let c = linux(&spec).unwrap();
     let want = ["-analyzeduration", "30000000", "-probesize", "50000000", "-f", "mpegts"].map(String::from);
     assert!(c.argv.windows(want.len()).any(|w| w == want), "{:?}", c.argv);
@@ -2662,7 +2665,7 @@ fn a_probe_bound_is_written_before_the_input() {
         Probe { duration_us: 1, bytes: MIN_PROBE_BYTES - 1 },
         Probe { duration_us: 1, bytes: MAX_PROBE_BYTES + 1 },
     ] {
-        spec.source.probe = Some(bad);
+        spec.source.as_mut().unwrap().probe = Some(bad);
         assert_eq!(linux(&spec).unwrap_err().code, codes::BOUNDS, "{bad:?}");
     }
     let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }).unwrap();
@@ -2807,7 +2810,7 @@ fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one
 fn remux(tracks: Vec<SideTrack>) -> PassSpec {
     let mut spec = pass(SourceFormat::Mpegts, 0, None, tracks);
     spec.kind = PassKind::Remux;
-    spec.source.probe = Some(Probe { duration_us: 600_000_000, bytes: MAX_PROBE_BYTES });
+    spec.source.as_mut().unwrap().probe = Some(Probe { duration_us: 600_000_000, bytes: MAX_PROBE_BYTES });
     spec
 }
 
@@ -3147,11 +3150,11 @@ fn a_remux_pass_refuses_what_a_copy_cannot_do() {
         default: DefaultFlag::Keep,
     };
     let cases: Vec<(PassSpec, &str, Option<u32>)> = vec![
-        (with(|s| s.source.format = SourceFormat::Matroska), codes::REMUX, None),
-        (with(|s| s.source.format = SourceFormat::Mov), codes::REMUX, None),
+        (with(|s| s.source.as_mut().unwrap().format = SourceFormat::Matroska), codes::REMUX, None),
+        (with(|s| s.source.as_mut().unwrap().format = SourceFormat::Mov), codes::REMUX, None),
         (with(|s| s.video = Some(video(VideoEncoder::SvtAv1))), codes::REMUX, None),
         (with(|s| s.video = Some(VideoEncode { stream_id: Some(0x1011), ..video(VideoEncoder::X265) })), codes::REMUX, None),
-        (with(|s| s.source.seek_cs = 350), codes::REMUX, None),
+        (with(|s| s.source.as_mut().unwrap().seek_cs = 350), codes::REMUX, None),
         (with(|s| s.attachments = true), codes::REMUX, None),
         (with(|s| s.covers = true), codes::REMUX, None),
         (with(|s| s.tracks.clear()), codes::BOUNDS, None),
@@ -3568,7 +3571,7 @@ fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     endless.length_us = None;
     assert_eq!(refused(&endless), codes::BOUNDS);
     let mut seek = spec.clone();
-    seek.source.seek_cs = 500;
+    seek.source.as_mut().unwrap().seek_cs = 500;
     assert_eq!(refused(&seek), codes::BOUNDS);
     let mut output = spec.clone();
     output.audio_arguments.push("side.mka".into());

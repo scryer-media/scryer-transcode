@@ -25,7 +25,7 @@ pub struct Timeouts {
     /// stopped.
     pub pass_stall: Duration,
     /// How long a stopped ffmpeg has to end. One that does not ends its
-    /// pass `PASS_STOP_TIMED_OUT`, and the worker takes no pass until it
+    /// pass `PASS_STOP_TIMED_OUT`, and its resource remains busy until it
     /// has ended.
     pub stop_wait: Duration,
     /// How long the worker waits for its passes to end when it stops.
@@ -57,7 +57,7 @@ pub struct Intervals {
     /// A heartbeat: status only, no disk write.
     pub heartbeat: Duration,
     /// The scratch write test and hardware probes run at start, then this
-    /// often (and on `Push::Recheck`), only while no job is held.
+    /// often (and on `Push::Recheck`), only while the encoder is free.
     pub recheck: Duration,
     /// How long log records gather before a batch goes up.
     pub log_batch: Duration,
@@ -83,8 +83,31 @@ impl Default for Intervals {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OpticalConfig {
+    pub enabled: bool,
+    pub drives: Vec<PathBuf>,
+    #[cfg(feature = "optical-fake")]
+    pub fake: Option<PathBuf>,
+    #[cfg(feature = "optical-fake")]
+    pub faults: FixtureFaults,
+}
+
+/// Test controls are local to the synthetic reader, never link arguments.
+#[cfg(feature = "optical-fake")]
+#[derive(Debug, Clone, Default)]
+pub struct FixtureFaults {
+    pub fail_at: Option<u32>,
+    pub damaged_prefix: std::collections::BTreeMap<u32, u64>,
+    /// The synthetic copy has no trustworthy per-file integrity result.
+    pub unverified: bool,
+    pub defer_file_events: bool,
+    pub pause_before: Option<(u32, std::sync::Arc<tokio::sync::Notify>)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
+    pub optical: OpticalConfig,
     /// The worker name the operator set. Without one the worker sends no
     /// name (never the host name).
     pub name: Option<String>,
@@ -125,6 +148,7 @@ pub const DEFAULT_SCRATCH_FLOOR: u64 = 10 << 30;
 impl WorkerConfig {
     pub fn new(state: PathBuf, scratch: PathBuf, ffmpeg: PathBuf) -> Self {
         Self {
+            optical: OpticalConfig::default(),
             name: None,
             state,
             scratch,

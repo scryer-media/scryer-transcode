@@ -110,7 +110,10 @@ fn serve(core: Arc<TestCore>, child: &mut Child, close: CancellationToken) -> to
 fn spec() -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
         video: None,
         tracks: vec![SideTrack::copy(0)],
         attachments: false,
@@ -147,7 +150,15 @@ async fn push_job(core: &TestCore, data: &Bytes) {
     core.add_source("src-job-1", data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: "job-1".into(), handle: "src-job-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        resource: None,
+        drive: None,
+        job: "job-1".into(),
+        handle: "src-job-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
     core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
 }
@@ -172,7 +183,15 @@ async fn a_started_worker_runs_a_pass_over_its_standard_streams() {
     core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: "job-1".into(), handle: "src-job-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        resource: None,
+        drive: None,
+        job: "job-1".into(),
+        handle: "src-job-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
     core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
     let report: Box<PassReport> = core
@@ -284,8 +303,8 @@ async fn closing_the_stream_mid_pass_stops_its_ffmpeg_and_the_worker() {
     // and is not counted against it at the next start.
     let state = dir.join("scratch").join("scryer-transcode-state");
     let mut ledger = JobLedger::load(&state).unwrap();
-    assert_eq!(ledger.attempt, None, "the pass is no longer under way");
-    assert_eq!(ledger.recover(&state, 0).unwrap(), None);
+    assert!(ledger.attempts.is_empty(), "the pass is no longer under way");
+    assert!(ledger.recover(&state, 0).unwrap().is_empty());
     assert_eq!(ledger.strikes("job-1"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

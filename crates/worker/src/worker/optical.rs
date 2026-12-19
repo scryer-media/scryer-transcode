@@ -1,0 +1,168 @@
+//! Drive access and navigation stay independent of encoder health.
+use super::*;
+use crate::config::OpticalConfig;
+use scryer_transcode_link::checkin::{DriveState, Optical};
+
+#[cfg(target_os = "linux")]
+fn media_present(device: &std::path::Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    // Linux cdrom.h. O_NONBLOCK avoids waiting for the drive to spin up.
+    const CDROM_DRIVE_STATUS: u32 = 0x5326;
+    const CDSL_CURRENT: libc::c_ulong = 0x7fff_ffff;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(device).ok()?;
+    if !file.metadata().ok()?.file_type().is_block_device() {
+        return None;
+    }
+    // SAFETY: the live descriptor is borrowed for a status-only ioctl
+    // whose third argument is a slot number, never a pointer.
+    match unsafe { libc::ioctl(file.as_raw_fd(), CDROM_DRIVE_STATUS as _, CDSL_CURRENT) } {
+        1 | 2 => Some(false), // CDS_NO_DISC or CDS_TRAY_OPEN
+        4 => Some(true),      // CDS_DISC_OK
+        _ => None,
+    }
+}
+
+pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
+    if !config.enabled {
+        return None;
+    }
+    #[cfg(feature = "optical-fake")]
+    if let Some(root) = &config.fake {
+        return Some(if config.drives.is_empty() || config.drives.contains(root) { Inventory::fake(root.clone()) } else { Inventory::default() });
+    }
+    #[cfg(target_os = "linux")]
+    let native = Inventory::linux(&config.drives, media_present);
+    #[cfg(not(target_os = "linux"))]
+    let native = Inventory::default();
+    Some(native)
+}
+
+impl Worker {
+    pub(super) async fn refresh_inventory(&self, inventory: &Inventory) {
+        let inv = inventory.clone();
+        let Ok(current) = tokio::task::spawn_blocking(move || inv.checkin()).await else {
+            self.log.warn("worker::optical", "drive inventory failed");
+            return;
+        };
+        let mut facts = self.facts.locked();
+        if facts.optical.as_ref() != Some(&current) {
+            facts.optical = Some(current);
+            self.drives_changed();
+        }
+    }
+
+    pub(super) fn drives_changed(&self) {
+        self.rev.fetch_add(1, Ordering::SeqCst);
+        self.facts_changed.notify_one();
+    }
+
+    pub(super) async fn watch_drives(&self, inv: Inventory) {
+        let mut events = inv.watch();
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => break,
+                _ = self.refresh_drives.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                result = events.changed() => if result.is_err() { break },
+            }
+            self.refresh_inventory(&inv).await;
+        }
+    }
+
+    pub(super) fn drive_status(&self, optical: Option<Optical>) -> Option<Optical> {
+        let mut optical = optical?;
+        let jobs = self.held.locked();
+        for drive in &mut optical.drives {
+            if drive.state == DriveState::Ready && jobs.by_resource.contains_key(&format!("drive:{}", drive.id)) {
+                drive.state = DriveState::Reading;
+            }
+        }
+        Some(optical)
+    }
+
+    pub(super) async fn eject(&self, drive: String, generation: u64) -> Result<(), &'static str> {
+        let inv = self.inventory.clone().ok_or("OPTICAL_DISABLED")?;
+        if self.held.locked().by_resource.contains_key(&format!("drive:{drive}")) {
+            return Err("OPTICAL_DRIVE_BUSY");
+        }
+        let result = tokio::task::spawn_blocking(move || inv.eject(&drive, generation)).await.map_err(|_| "OPTICAL_DRIVE_NOT_FOUND")?;
+        self.refresh_drives.notify_one();
+        result
+    }
+
+    pub(super) async fn navigate(&self, h: &HeldJob, source: DriveSource, run: u32) -> PassEnd {
+        let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
+        let stop = h.cancel.clone();
+        let read = tokio::task::spawn_blocking(move || inv.navigation(&source, || stop.is_cancelled()));
+        let data = match read.await {
+            Ok(Ok(bytes)) => Bytes::from(bytes),
+            Ok(Err(end)) => return end,
+            Err(_) => return PassEnd::PassWorkerError,
+        };
+        if h.cancel.is_cancelled() {
+            return PassEnd::PassCancelled;
+        }
+        match self.upload_navigation(h, run, data).await {
+            Ok(()) => PassEnd::PassDone,
+            Err(_) if h.cancel.is_cancelled() => PassEnd::PassCancelled,
+            Err(_) => PassEnd::PassUploadFailed,
+        }
+    }
+
+    // The manifest and navigation bytes are already bounded and in memory.
+    // Reuse slices directly, without creating a second copy in scratch.
+    async fn upload_navigation(&self, h: &HeldJob, run: u32, data: Bytes) -> anyhow::Result<()> {
+        let target = Target::Navigation { run };
+        let limit = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        let mut crc = crc64(&[]);
+        for start in (0..data.len()).step_by(UPLOAD_BLOCK) {
+            let chunk = data.slice(start..(start + UPLOAD_BLOCK).min(data.len()));
+            let block_crc = crc64(&chunk);
+            crc = crc_turbo::checksum_combine(crc_turbo::CrcAlgorithm::Crc64Nvme, crc, block_crc, chunk.len() as u64);
+            let block = Block { offset: start as u64, data: chunk, crc: block_crc };
+            self.links.put_block(&h.job, target, block, &h.cancel, limit).await?;
+        }
+        self.links.finish(&h.job, target, data.len() as u64, crc, &h.cancel, limit).await?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "optical-fake"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn optical_requires_both_opt_in_and_an_allowed_drive_and_idle_checks_are_quiet() {
+        let dir = crate::testutil::temp("inventory");
+        let slot = dir.join("slot");
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.fake = Some(slot.clone());
+        assert!(inventory(&cfg.optical).is_none());
+        cfg.optical.enabled = true;
+        cfg.optical.drives.push(dir.join("other"));
+        assert!(inventory(&cfg.optical).unwrap().checkin().drives.is_empty());
+        cfg.optical.drives.push(slot.clone());
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            let before = worker.checkin().await;
+            let inv = worker.inventory.as_ref().unwrap();
+            let last_write = || std::fs::metadata(&worker.cfg.scratch).unwrap().modified().unwrap();
+            let initial = last_write();
+            worker.refresh_inventory(inv).await;
+            let after = worker.checkin().await;
+            assert_eq!(before.rev, after.rev);
+            assert_eq!(before.optical, after.optical);
+            assert_eq!(after.optical.unwrap().drives[0].state, DriveState::Empty);
+            assert_eq!(last_write(), initial);
+            assert!(!worker.cfg.state.exists());
+            assert!(!slot.exists());
+            stop.cancel();
+        })
+        .await
+        .expect("idle drive refresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

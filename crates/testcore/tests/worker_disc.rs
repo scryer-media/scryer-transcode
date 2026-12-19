@@ -1,0 +1,270 @@
+//! Simultaneous fixture reads through real control, upload, and report streams.
+#![cfg(feature = "optical-fake")]
+
+use std::{fs, sync::Arc, time::Duration};
+
+use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
+use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
+use scryer_transcode_link::checkin::DriveState;
+use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, Push, Unreadable};
+use scryer_transcode_testcore::fixture::temp;
+use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_worker::cache::spill_key;
+use scryer_transcode_worker::config::WorkerConfig;
+use scryer_transcode_worker::fsx::WORK_DIR;
+use scryer_transcode_worker::logging::Logger;
+use scryer_transcode_worker::worker::Worker;
+use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Resume,
+    Damage,
+    Cancel,
+    Failure,
+    DigestMismatch,
+    Changed,
+    Reordered,
+}
+
+fn job(id: &str, source: DriveSource) -> Push {
+    Push::Job {
+        job: id.into(),
+        resource: Some(format!("drive:{}", source.drive)),
+        drive: Some(source),
+        handle: String::new(),
+        size: 0,
+        prefetch: vec![],
+        slice_units: None,
+    }
+}
+
+fn pass(id: &str, read: Option<DiscRead>) -> Push {
+    Push::Pass {
+        job: id.into(),
+        run: 1,
+        keep_from: None,
+        mapped: None,
+        spec: Box::new(PassSpec {
+            kind: if read.is_some() { PassKind::DiscRead } else { PassKind::DiscNavigation },
+            source: None,
+            threads: None,
+            video: None,
+            tracks: vec![],
+            covers: false,
+            attachments: false,
+            audio_arguments: vec![],
+            compare: None,
+            length_us: None,
+            disc_read: read,
+            stills: None,
+            preview_clip: None,
+        }),
+    }
+}
+
+async fn run(case: Case, gate: Arc<Barrier>) {
+    let dir = temp(&format!("fixture-{case:?}"));
+    let slot = dir.join("slot");
+    let streams = slot.join("BDMV/STREAM");
+    fs::create_dir_all(&streams).unwrap();
+    fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
+    let first = vec![0x25; 2 * UPLOAD_BLOCK + 3];
+    let second = b"second stream";
+    fs::write(streams.join("00001.m2ts"), &first).unwrap();
+    fs::write(streams.join("00002.m2ts"), second).unwrap();
+    let core = TestCore::start().await.unwrap();
+    let scratch = dir.join("scratch");
+    let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), dir.join("missing-ffmpeg"));
+    cfg.optical.enabled = true;
+    cfg.optical.fake = Some(slot.clone());
+    if case == Case::Damage {
+        cfg.optical.faults.defer_file_events = true;
+        cfg.optical.faults.damaged_prefix.insert(1, 3);
+    }
+    if case == Case::Failure {
+        cfg.optical.faults.fail_at = Some(1);
+    }
+    cfg.scratch_floor_bytes = 0;
+    cfg.core = Some(core.addr.to_string());
+    cfg.enrol = Some(core.enrolment());
+    let stop = CancellationToken::new();
+    let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+    let runner = tokio::spawn(worker.clone().run());
+    let drive = core
+        .wait_for(LIMIT, |e| match e {
+            Event::CheckIn(c) => {
+                let optical = c.optical?;
+                assert!(optical.readers.iter().any(|r| r.kind == ReaderKind::FreeMkv && r.ready && r.version.as_deref() == Some("synthetic-fixture")));
+                optical.drives.into_iter().find(|d| d.state == DriveState::Ready)
+            }
+            _ => None,
+        })
+        .await
+        .expect("fixture ready");
+    let mut source = DriveSource { drive: drive.id, generation: drive.generation, fingerprint: None };
+    core.push(&job("nav", source.clone()), &[]).await.unwrap();
+    core.push(&pass("nav", None), &[]).await.unwrap();
+    let frame = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job, target: Target::Navigation { run: 1 }, data } if job == "nav" => Some(data),
+            _ => None,
+        })
+        .await
+        .expect("navigation bytes");
+    let nav = scryer_transcode_link::navigation::decode(&frame).unwrap();
+    source.fingerprint = Some(nav.fingerprint);
+    let mut files: Vec<_> =
+        nav.entries.into_iter().filter(|e| e.path.starts_with("BDMV/STREAM/")).map(|e| DiscFile { path: e.path, length: e.length }).collect();
+    let end = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Report { job, run: 1, report } if job == "nav" => Some(report.end),
+            _ => None,
+        })
+        .await
+        .expect("navigation report");
+    assert_eq!(end, PassEnd::PassDone);
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("navigation released its drive");
+
+    let jobs = scratch.join(WORK_DIR).join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let neighbor = jobs.join("unrelated");
+    fs::write(&neighbor, b"keep").unwrap();
+    if case == Case::Changed {
+        fs::write(slot.join("BDMV/index.bdmv"), b"changed").unwrap();
+    }
+    if case == Case::Reordered {
+        files.reverse();
+    }
+    let read = DiscRead { readers: vec![ReaderKind::FreeMkv], files };
+    core.set_retain(vec!["read".into()]);
+    core.hold_job("read");
+    core.push(&job("read", source.clone()), &[]).await.unwrap();
+    core.push(&pass("read", Some(read)), &[]).await.unwrap();
+    let run_dir = jobs.join(spill_key("read")).join("run-1");
+    if !matches!(case, Case::Changed | Case::Reordered) {
+        core.wait_for(LIMIT, |e| match e {
+            Event::BlockHeld { job, target: Target::Disc { run: 1, index: 0 }, .. } if job == "read" => Some(()),
+            Event::Report { job, report, .. } if job == "read" => panic!("{case:?} ended before upload: {:?}", report.end),
+            _ => None,
+        })
+        .await
+        .expect("first stream held");
+        assert_eq!(fs::read(run_dir.join("stream-0")).unwrap(), first);
+        assert_eq!(run_dir.join("stream-1").exists(), case == Case::Damage);
+        gate.wait().await;
+    }
+    if case == Case::Resume {
+        core.drop_link_after_blocks(1);
+    }
+    if case == Case::DigestMismatch {
+        core.corrupt_next_digest();
+    }
+    if case != Case::Cancel {
+        core.hold_blocks(false);
+        let mut uploaded = Vec::new();
+        let mut resumed = false;
+        let report = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Connected(_) => {
+                    resumed = true;
+                    None
+                }
+                Event::Uploaded { job, target: Target::Disc { run: 1, index }, data } if job == "read" => {
+                    assert_eq!(index as usize, uploaded.len());
+                    uploaded.push(data);
+                    None
+                }
+                Event::Report { job, run: 1, report } if job == "read" => Some(report),
+                _ => None,
+            })
+            .await
+            .expect("read report");
+        assert!(!run_dir.exists());
+        match case {
+            Case::Resume => {
+                assert!(resumed);
+                assert_eq!(report.end, PassEnd::PassDone);
+                assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
+                assert_eq!(report.tried.len(), 1);
+                assert_eq!(uploaded, [first.clone(), second.to_vec()]);
+            }
+            Case::Damage => {
+                assert_eq!(report.end, PassEnd::PassDiscUnreadable);
+                assert_eq!(report.unreadable, [Unreadable { index: 1, bytes: Some(3) }]);
+                let mut damaged = second.to_vec();
+                damaged[..3].fill(0);
+                assert_eq!(uploaded, [first.clone(), damaged]);
+            }
+            Case::Failure => {
+                assert_eq!(report.end, PassEnd::PassReaderFailed);
+                assert_eq!(uploaded, [first.clone()]);
+            }
+            Case::DigestMismatch => {
+                assert_eq!(report.end, PassEnd::PassUploadFailed);
+                assert!(uploaded.is_empty());
+            }
+            Case::Changed | Case::Reordered => {
+                assert_eq!(report.end, PassEnd::PassDiscChanged);
+                assert!(uploaded.is_empty());
+            }
+            Case::Cancel => unreachable!(),
+        }
+    }
+    // Eject is serialized behind cancellation, so its reply proves the
+    // worker released the drive and its run files before the assertion.
+    core.push(&Push::Cancel { job: "read".into() }, &[]).await.unwrap();
+    core.push(&Push::Eject { drive: source.drive, generation: source.generation, request: "done".into() }, &[]).await.unwrap();
+    let ok = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Notice(Notice::Ejected { request, ok, .. }) if request == "done" => Some(ok),
+            _ => None,
+        })
+        .await
+        .expect("drive released");
+    assert!(ok);
+    core.hold_blocks(false);
+    assert!(!run_dir.exists());
+    assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
+    assert_eq!(fs::read(streams.join("00001.m2ts")).unwrap(), first);
+    assert_eq!(fs::read(streams.join("00002.m2ts")).unwrap(), second);
+    assert_eq!(core.reads(), 0);
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    drop(worker);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_concurrent_disc_reads_resume_cancel_and_fail_independently() {
+    tokio::time::timeout(LIMIT, async {
+        let mut readers = tokio::task::JoinSet::new();
+        let gate = Arc::new(Barrier::new(5));
+        for case in [Case::Resume, Case::Failure, Case::Damage, Case::DigestMismatch, Case::Cancel] {
+            readers.spawn(run(case, gate.clone()));
+        }
+        while let Some(result) = readers.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .expect("all readers stopped");
+}
+
+#[tokio::test]
+async fn changed_navigation_prevents_any_stream_upload() {
+    tokio::time::timeout(LIMIT, run(Case::Changed, Arc::new(Barrier::new(1)))).await.expect("changed disc refused");
+}
+
+#[tokio::test]
+async fn a_reordered_listing_cannot_upload_streams_at_the_wrong_indices() {
+    tokio::time::timeout(LIMIT, run(Case::Reordered, Arc::new(Barrier::new(1)))).await.expect("listing refused");
+}

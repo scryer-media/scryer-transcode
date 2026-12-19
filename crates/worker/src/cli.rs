@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::config::WorkerConfig;
+use crate::config::{OpticalConfig, WorkerConfig};
 use crate::discover;
 use crate::logging::Logger;
 use crate::worker::{StartFailure, Worker, cancel_on_signal};
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--image]
+  [--optical [--optical-drive DEVICE] ...]
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
   scryer-transcode-worker --version";
 
@@ -60,6 +61,7 @@ enum Mode {
 fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
     let mut it = args.into_iter();
     let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
+    let mut optical = OpticalConfig::default();
     let (mut stdio, mut core_fingerprint) = (false, None);
     let mut rest: Vec<(String, Option<String>)> = Vec::new();
     while let Some(a) = it.next() {
@@ -72,6 +74,10 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
             "--state" => state = Some(path(&mut it)?),
             "--scratch" => scratch = Some(path(&mut it)?),
             "--ffmpeg" => ffmpeg = Some(path(&mut it)?),
+            "--optical" => optical.enabled = true,
+            "--optical-drive" => optical.drives.push(path(&mut it)?),
+            #[cfg(feature = "optical-fake")]
+            "--optical-fake" => optical.fake = Some(path(&mut it)?),
             "--link-stdio" => stdio = true,
             "--core-fingerprint" => core_fingerprint = Some(value(&mut it)?),
             "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
@@ -101,6 +107,7 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
     let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
     let search = ffmpeg.is_none();
     let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_else(discover::path_name));
+    cfg.optical = optical;
     for (k, v) in rest {
         let v = v.unwrap_or_default();
         let num = |v: &str| v.parse::<u64>().map_err(|_| format!("{k} takes a whole number"));
@@ -213,6 +220,25 @@ mod tests {
 
     fn args(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn optical_requires_an_explicit_switch_and_accepts_multiple_devices() {
+        let (c, _, _) = parse(args("--state s --scratch t --optical-drive a")).unwrap().unwrap();
+        assert!(!c.optical.enabled);
+        let (c, _, _) = parse(args("--state s --scratch t --optical --optical-drive a --optical-drive b")).unwrap().unwrap();
+        assert!(c.optical.enabled);
+        assert_eq!(c.optical.drives, [PathBuf::from("a"), PathBuf::from("b")]);
+        assert!(parse(args("--state s --scratch t --optical-drive")).is_err());
+        let fake = parse(args("--state s --scratch t --optical-fake fixture"));
+        #[cfg(feature = "optical-fake")]
+        {
+            let (c, _, _) = fake.unwrap().unwrap();
+            assert!(!c.optical.enabled);
+            assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
+        }
+        #[cfg(not(feature = "optical-fake"))]
+        assert!(fake.is_err());
     }
 
     #[test]

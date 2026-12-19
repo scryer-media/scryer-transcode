@@ -321,7 +321,7 @@ pub mod m {
     }
 
     pub fn jobs_held() -> Gauge {
-        global().gauge("scryer_worker_jobs_held", "Jobs this worker holds (0 or 1).", &[])
+        global().gauge("scryer_worker_jobs_held", "Jobs this worker holds.", &[])
     }
 
     pub fn scratch_used_bytes() -> Gauge {

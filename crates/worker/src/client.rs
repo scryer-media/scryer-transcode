@@ -369,8 +369,12 @@ impl Links {
     /// core answers. A finish the core already committed at this size (its
     /// answer was lost) counts as accepted, without an `x-keep-from`.
     pub async fn finish(&self, job: &str, target: Target, size: u64, crc: u64, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
+        self.finish_with(job, target, UploadFinish { size, crc, blake3: None }, stop, limit).await
+    }
+
+    async fn finish_with(&self, job: &str, target: Target, finish: UploadFinish, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
         let route = Route::UploadFinish { job: job.into(), target };
-        let body = Bytes::from(serde_json::to_vec(&UploadFinish { size, crc })?);
+        let body = Bytes::from(serde_json::to_vec(&finish)?);
         let mut patience = Patience::new(limit);
         Link::resend(
             self,
@@ -407,9 +411,16 @@ impl Links {
     }
 
     async fn upload_file(self: &Arc<Self>, job: &str, target: Target, path: &Path, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
-        let file = Arc::new(std::fs::File::open(path)?);
-        let size = file.metadata()?.len();
+        let path = path.to_owned();
+        let (file, size) = tokio::task::spawn_blocking(move || {
+            let file = Arc::new(std::fs::File::open(path)?);
+            let size = file.metadata()?.len();
+            std::io::Result::Ok((file, size))
+        })
+        .await??;
         let mut crc = crc64(&[]);
+        // Feed the digest in file order, before concurrent sends or retries.
+        let mut digest = matches!(target, Target::Disc { .. }).then(|| Box::new(blake3::Hasher::new()));
         let mut spare: Vec<Vec<u8>> = Vec::new();
         let mut offset = 0u64;
         let mut puts = JoinSet::new();
@@ -417,12 +428,16 @@ impl Links {
             while puts.len() < UPLOADS_IN_FLIGHT && offset < size {
                 let len = (UPLOAD_BLOCK as u64).min(size - offset) as usize;
                 let (f, mut buf, at) = (file.clone(), spare.pop().unwrap_or_default(), offset);
-                let buf = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let (buf, next_digest) = tokio::task::spawn_blocking(move || {
                     buf.resize(len, 0);
                     read_exact_at(&f, &mut buf, at)?;
-                    Ok(buf)
+                    if let Some(hash) = &mut digest {
+                        hash.update(&buf);
+                    }
+                    std::io::Result::Ok((buf, digest))
                 })
                 .await??;
+                digest = next_digest;
                 let c = crc64(&buf);
                 crc = crc_turbo::checksum_combine(crc_turbo::CrcAlgorithm::Crc64Nvme, crc, c, len as u64);
                 offset += len as u64;
@@ -439,7 +454,8 @@ impl Links {
                 Some(r) => spare.extend(r??),
             }
         }
-        self.finish(job, target, size, crc, stop, limit).await
+        let blake3 = digest.map(|hash| *hash.finalize().as_bytes());
+        self.finish_with(job, target, UploadFinish { size, crc, blake3 }, stop, limit).await
     }
 
     /// Post a pass report, sent again until the core answers it, or `stop`.
@@ -752,7 +768,7 @@ mod tests {
                 assert_eq!(*crc, crc64(body), "size {size} block {offset}");
             }
             let (old_size, old_crc) = file_crc(&path).unwrap();
-            assert_eq!(got.finish, Some(UploadFinish { size: old_size, crc: old_crc }), "size {size}");
+            assert_eq!(got.finish, Some(UploadFinish { size: old_size, crc: old_crc, blake3: None }), "size {size}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
