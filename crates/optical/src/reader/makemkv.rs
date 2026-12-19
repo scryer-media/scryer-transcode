@@ -6,11 +6,14 @@
 //! present; never for a version, a check or a probe.
 //!
 //! It reports nothing per file and documents no message or exit codes. It
-//! can exit 0 after it failed to save a file, so its exit alone decides
-//! nothing: a message code recorded in [`MESSAGE_ENDS`] ends the read
-//! whatever the exit, and otherwise the tree it leaves is taken, every file
-//! unreadable in a range it cannot tell, for the worker to check against
-//! the navigation listing. Message text is never read.
+//! can exit 0 after it failed to save a file, or after it skipped every
+//! file, so its exit alone decides nothing: a message code recorded in
+//! [`MESSAGE_ENDS`] ends the read whatever the exit, as does [`SKIPPED`]
+//! for a file the navigation lists, and otherwise the tree it leaves is
+//! taken, every file unreadable in a range it cannot tell, for the worker
+//! to check against the navigation listing. [`UNVERIFIED`] ends nothing and
+//! is carried on the pass. Message text is never read; of a message's
+//! fields only its code, and the file a [`SKIPPED`] message names, are.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -27,10 +30,13 @@ use super::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
 /// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
-/// several, a read error wins over a hash mismatch: a file it could not read
-/// also fails the hash check. Codes seen on runs that ended well (1011 the
-/// drive mode, 3007 and 3307 from `info`, 5011 done, 5072 backing up, 5085
-/// the hash table loaded) end nothing.
+/// several, a read error wins over a refused authentication, and that over
+/// a hash mismatch: a file it could not read or decrypt also fails the hash
+/// check, and a failing drive is no reason to try another reader. Codes
+/// seen on runs that ended well (1011 the drive mode, 3007 and 3307 from
+/// `info`, 5011 done, 5072 backing up, 5085 the hash table loaded) and the
+/// done messages 5070 and 5081, which it also gives after skipping every
+/// file, end nothing.
 pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[
     // An error while reading a file at an offset.
     (2003, PassEnd::PassReaderReadError),
@@ -41,7 +47,21 @@ pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[
     // The backup finished with files that failed the hash check.
     (5079, PassEnd::PassReaderHashMismatch),
     (5082, PassEnd::PassReaderHashMismatch),
+    // The drive would not give the volume id: it has revoked the host
+    // certificate MakeMKV authenticates with.
+    (3306, PassEnd::PassReaderAuthRefused),
 ];
+
+/// A file it skipped, named by the message's first parameter: a read error
+/// when the navigation lists that file, or when the file cannot be told.
+pub const SKIPPED: u32 = 5094;
+
+/// It could not load the disc's content hash table, so the files it copies
+/// are not checked against it.
+pub const UNVERIFIED: u32 = 5084;
+
+/// Longest message line whose fields are read.
+const MAX_MESSAGE: usize = 64 * 1024;
 
 /// The most files and folder levels taken from its output tree.
 const MAX_TREE_FILES: usize = 100_000;
@@ -115,9 +135,9 @@ impl ReaderAdapter for MakeMkv {
             ["backup", "--decrypt", "--noscan", "-r", "--progress=-same"].into_iter().map(OsString::from).chain([device, into.into()]).collect();
         let env: Vec<(&str, PathBuf)> = self.home.iter().map(|h| ("HOME", h.clone())).collect();
         let cmd = reader_command(&self.executable, &args, &env);
-        let (into, listed_bytes) = (into.to_path_buf(), drive.listed_bytes);
+        let (into, listed_bytes, listed) = (into.to_path_buf(), drive.listed_bytes, drive.listed.clone());
         Box::pin(async move {
-            let (mut message_end, mut copying) = (None, false);
+            let (mut said, mut copying) = (Said::default(), false);
             let ran = run(cmd, &cancel, |line| {
                 // Before the copy progresses, any robot line shows it working.
                 if !copying && is_robot(line) {
@@ -126,11 +146,8 @@ impl ReaderAdapter for MakeMkv {
                 if let Some(progress) = progress(line, listed_bytes) {
                     copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
                     let _ = events.send(progress);
-                } else if let Some(end) = message(line) {
-                    message_end = Some(match message_end {
-                        Some(PassEnd::PassReaderReadError) => PassEnd::PassReaderReadError,
-                        _ => end,
-                    });
+                } else {
+                    said.hear(line, &listed);
                 }
             })
             .await;
@@ -138,9 +155,9 @@ impl ReaderAdapter for MakeMkv {
                 Ran::Cancelled => Copied::ended(PassEnd::PassCancelled),
                 Ran::NotStarted => Copied::ended(PassEnd::PassReaderUnavailable),
                 Ran::Overlong => Copied::ended(PassEnd::PassReaderFailed),
-                Ran::Exited(_) if message_end.is_some() => Copied::ended(message_end.unwrap_or(PassEnd::PassReaderFailed)),
+                Ran::Exited(_) if said.end.is_some() => Copied::ended(said.end.unwrap_or(PassEnd::PassReaderFailed)),
                 Ran::Exited(Some(status)) if status.success() => match tokio::task::spawn_blocking(move || tree(&into)).await {
-                    Ok(Some(files)) => Copied { end: PassEnd::PassDone, files },
+                    Ok(Some(files)) => Copied { hashes_unverified: said.hashes_unverified, ..Copied::done(files) },
                     _ => Copied::ended(PassEnd::PassReaderFailed),
                 },
                 Ran::Exited(_) => Copied::ended(PassEnd::PassReaderFailed),
@@ -166,10 +183,93 @@ fn is_robot(line: &str) -> bool {
     line.split_once(':').is_some_and(|(tag, _)| (3..=4).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
+/// What the read's messages have said so far.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Said {
+    end: Option<PassEnd>,
+    hashes_unverified: bool,
+}
+
+impl Said {
+    /// Takes in one output line; `listed` is the navigation's files.
+    fn hear(&mut self, line: &str, listed: &[String]) {
+        let Some(code) = code(line) else { return };
+        let end = match code {
+            UNVERIFIED => {
+                self.hashes_unverified = true;
+                None
+            }
+            SKIPPED => {
+                let named = fields(line).and_then(|mut fields| (fields.len() > 5).then(|| fields.swap_remove(5)));
+                let listed_file = |name: &str| {
+                    let name = name.trim_start_matches('/');
+                    listed.iter().any(|path| path.eq_ignore_ascii_case(name))
+                };
+                named.is_none_or(|name| listed_file(&name)).then_some(PassEnd::PassReaderReadError)
+            }
+            _ => message(line),
+        };
+        if let Some(end) = end
+            && rank(end) > self.end.map_or(0, rank)
+        {
+            self.end = Some(end);
+        }
+    }
+}
+
+/// Which of two message ends wins.
+fn rank(end: PassEnd) -> u8 {
+    match end {
+        PassEnd::PassReaderReadError => 3,
+        PassEnd::PassReaderAuthRefused => 2,
+        _ => 1,
+    }
+}
+
+/// The code of a `MSG:<code>,...` line.
+fn code(line: &str) -> Option<u32> {
+    line.strip_prefix("MSG:")?.split(',').next()?.parse().ok()
+}
+
 /// The end a `MSG:<code>,...` line gives, when its code is recorded.
 fn message(line: &str) -> Option<PassEnd> {
-    let code: u32 = line.strip_prefix("MSG:")?.split(',').next()?.parse().ok()?;
+    let code = code(line)?;
     MESSAGE_ENDS.iter().find(|(c, _)| *c == code).map(|&(_, end)| end)
+}
+
+/// The comma-separated fields of a `MSG:` line: code, flags, count, the
+/// message, its format, then its parameters. A field may be quoted, with a
+/// quote inside written `\"` or `""`. None when malformed or overlong.
+fn fields(line: &str) -> Option<Vec<String>> {
+    let rest = line.trim_end_matches(['\r', '\n']).strip_prefix("MSG:")?;
+    if rest.len() > MAX_MESSAGE {
+        return None;
+    }
+    let (mut fields, mut field, mut chars) = (Vec::new(), String::new(), rest.chars().peekable());
+    loop {
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next()? {
+                    '\\' => field.push(chars.next()?),
+                    '"' if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        field.push('"');
+                    }
+                    '"' => break,
+                    c => field.push(c),
+                }
+            }
+        }
+        match chars.next() {
+            None => {
+                fields.push(field);
+                return Some(fields);
+            }
+            Some(',') => fields.push(std::mem::take(&mut field)),
+            Some(c) => field.push(c),
+        }
+    }
 }
 
 /// Every regular file under `into`, as unreadable in an unknown range:
@@ -370,7 +470,7 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
         assert_eq!(message("MSG:5011,0,0,\"Failed to save title\""), None);
         assert_eq!(message("MSG:5079x,0,0"), None);
         let codes: Vec<u32> = MESSAGE_ENDS.iter().map(|(c, _)| *c).collect();
-        assert_eq!(codes, [2003, 2023, 5003, 5079, 5082]);
+        assert_eq!(codes, [2003, 2023, 5003, 5079, 5082, 3306]);
     }
 
     #[test]
@@ -381,5 +481,84 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
         }
         assert!(is_robot("MSG:5010,0,0") && is_robot("PRGV:1,2,3") && !is_robot("libmkv: note") && !is_robot("no colon"));
         assert_eq!(message("MSG:5010,0,0,\"Failed to open disc\",\"\""), None);
+    }
+
+    /// The robot lines of a captured run on a failing drive that exited 0
+    /// and said the backup was done after skipping every file (texts
+    /// shortened, each code once).
+    const SKIPPED_RUN: &str = "\
+MSG:1005,0,1,\"MakeMKV started\",\"%1\",\"x\"
+MSG:1011,0,1,\"Using LibreDrive mode\",\"%1\",\"x\"
+MSG:1012,0,1,\"udf: node fe/efe failed!\",\"%1\",\"x\"
+MSG:3338,0,1,\"Downloading latest HK\",\"%1\",\"x\"
+MSG:2003,0,3,\"Error while reading the drive\",\"%1\",\"x\"
+MSG:2004,0,3,\"Error while issuing a command\",\"%1\",\"x\"
+MSG:3306,0,1,\"Can't read AACS VID from disc\",\"%1\",\"x\"
+MSG:5072,0,1,\"Backing up disc into folder\",\"%1\",\"x\"
+MSG:5084,0,1,\"Failed to load content hash table\",\"%1\",\"x\"
+MSG:5094,0,1,\"File \\\"/BDMV/index.bdmv\\\" was skipped\",\"File \\\"%1\\\" was skipped\",\"/BDMV/index.bdmv\"
+MSG:5070,0,1,\"Backup done\",\"%1\",\"x\"
+MSG:5081,0,1,\"Backup done.\",\"%1\",\"x\"
+";
+
+    fn heard(lines: &str) -> Said {
+        let listed = target().listed;
+        let mut said = Said::default();
+        for line in lines.lines() {
+            said.hear(line, &listed);
+        }
+        said
+    }
+
+    fn only(lines: &str, codes: &[&str]) -> String {
+        lines.lines().filter(|l| codes.iter().any(|c| l.starts_with(&format!("MSG:{c},")))).map(|l| format!("{l}\n")).collect()
+    }
+
+    #[tokio::test]
+    async fn a_failing_drive_that_skipped_every_file_ends_in_a_read_error_and_nothing_goes_up() {
+        assert_eq!(copy_printing("makemkv-skipped", SKIPPED_RUN).await, Copied::ended(PassEnd::PassReaderReadError));
+        // Each failure alone.
+        assert_eq!(heard(&only(SKIPPED_RUN, &["5094", "5070"])).end, Some(PassEnd::PassReaderReadError));
+        assert_eq!(heard(&only(SKIPPED_RUN, &["3306", "5070"])).end, Some(PassEnd::PassReaderAuthRefused));
+        // A read error wins over the refused authentication.
+        assert_eq!(heard(&only(SKIPPED_RUN, &["3306", "2003"])).end, Some(PassEnd::PassReaderReadError));
+        // The refused authentication wins over the hash check it causes,
+        // in either order.
+        let hash = "MSG:5079,128,1,\"x\",\"%1\",\"x\"\n";
+        assert_eq!(heard(&format!("{hash}{}", only(SKIPPED_RUN, &["3306"]))).end, Some(PassEnd::PassReaderAuthRefused));
+        assert_eq!(heard(&format!("{}{hash}", only(SKIPPED_RUN, &["3306"]))).end, Some(PassEnd::PassReaderAuthRefused));
+        // The other codes of the run end nothing.
+        assert_eq!(heard(&only(SKIPPED_RUN, &["1005", "1011", "1012", "3338", "2004", "5072", "5070", "5081"])), Said::default());
+    }
+
+    #[test]
+    fn a_skipped_file_fails_the_read_when_the_navigation_lists_it() {
+        let skipped = |name: &str| format!("MSG:5094,0,1,\"File skipped\",\"File %1 skipped\",\"{name}\"");
+        assert_eq!(heard(&skipped("/bdmv/STREAM/00001.M2TS")).end, Some(PassEnd::PassReaderReadError));
+        // A file the navigation does not list is not the read's.
+        assert_eq!(heard(&skipped("/MAKEMKV/discattd.dat")).end, None);
+        // A file it does not name could be any.
+        assert_eq!(heard("MSG:5094,0,1,\"File skipped\"").end, Some(PassEnd::PassReaderReadError));
+        assert_eq!(heard("MSG:5094,0,1,\"unterminated,\"%1\",\"/MAKEMKV/x").end, Some(PassEnd::PassReaderReadError));
+    }
+
+    #[test]
+    fn message_fields_are_split_by_their_quoting() {
+        assert_eq!(
+            fields("MSG:5094,0,1,\"File \\\"a,b\\\" was skipped\",\"\"\"%1\"\"\",/x\r\n").unwrap(),
+            ["5094", "0", "1", "File \"a,b\" was skipped", "\"%1\"", "/x"]
+        );
+        assert_eq!(fields("MSG:1,2"), Some(vec!["1".into(), "2".into()]));
+        assert_eq!(fields("MSG:1,\"open"), None);
+        assert_eq!(fields(&format!("MSG:1,{}", "x".repeat(MAX_MESSAGE))), None);
+        assert_eq!(fields("PRGV:1,2,3"), None);
+    }
+
+    #[tokio::test]
+    async fn a_tree_it_could_not_check_against_the_hash_table_goes_up_marked_unverified() {
+        let copied = copy_printing("makemkv-unverified", "MSG:5084,0,1,\"Failed to load content hash table\",\"%1\",\"x\"\n").await;
+        assert_eq!(copied.end, PassEnd::PassDone);
+        assert!(copied.hashes_unverified);
+        assert!(!copy_printing("makemkv-verified", "MSG:5085,0,0,\"x\",\"%1\",\"x\"\n").await.hashes_unverified);
     }
 }

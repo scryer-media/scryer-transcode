@@ -185,7 +185,7 @@ impl DriveBackend for Linux {
         let device = self.devices().find(|d| d.id == drive).ok_or(PassEnd::PassDiscRemoved)?;
         let current = describe(device.id.clone(), Some(self.media(&device).map_err(read_error)?));
         crate::disc_end(&current, generation)?;
-        Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic, listed_bytes: 0 })
+        Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic, listed_bytes: 0, listed: Vec::new() })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {

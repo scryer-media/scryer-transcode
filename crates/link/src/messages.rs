@@ -419,6 +419,11 @@ pub enum PassEnd {
     /// The reader found a copied file that failed the disc's own content
     /// hash; nothing of the read went up as complete.
     PassReaderHashMismatch,
+    /// The drive refused the reader's authentication, so the reader could
+    /// not take the disc's keys from it (MakeMKV: the drive has revoked its
+    /// host certificate and will not give the volume id). The disc is not
+    /// known to be damaged; another reader may still open it.
+    PassReaderAuthRefused,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -450,6 +455,7 @@ impl PassEnd {
         PassEnd::PassReaderFailed,
         PassEnd::PassReaderReadError,
         PassEnd::PassReaderHashMismatch,
+        PassEnd::PassReaderAuthRefused,
         PassEnd::Unknown,
     ];
 
@@ -479,6 +485,7 @@ impl PassEnd {
             PassEnd::PassReaderFailed => "PASS_READER_FAILED",
             PassEnd::PassReaderReadError => "PASS_READER_READ_ERROR",
             PassEnd::PassReaderHashMismatch => "PASS_READER_HASH_MISMATCH",
+            PassEnd::PassReaderAuthRefused => "PASS_READER_AUTH_REFUSED",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -590,6 +597,12 @@ pub struct PassReport {
     /// named one (a newer worker may send one this build does not know).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
+    /// With a disc read: the reader said it could not check the files it
+    /// copied against the disc's content hash table, so the files went up
+    /// unverified. Information, not a failure; false otherwise and from a
+    /// worker that does not report it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hashes_unverified: bool,
 }
 
 /// Most arguments [`Ran::argv`] holds.
@@ -1270,6 +1283,7 @@ mod tests {
             attachments: None,
             ran: None,
             fault: None,
+            hashes_unverified: false,
         }
     }
 

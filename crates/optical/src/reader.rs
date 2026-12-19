@@ -32,6 +32,9 @@ pub struct DriveTarget {
     /// The listed stream files' bytes, for a reader that counts its
     /// progress in its own units.
     pub listed_bytes: u64,
+    /// Every file the disc's navigation lists, by its disc path, for a
+    /// reader that names a file it failed.
+    pub listed: Vec<String>,
 }
 
 /// How long a reader may go without a sign of work before its copy starts:
@@ -76,11 +79,19 @@ pub struct FileResult {
 pub struct Copied {
     pub end: PassEnd,
     pub files: Vec<FileResult>,
+    /// The reader said it could not check its files against the disc's
+    /// content hash table: information carried on the pass, not a failure.
+    pub hashes_unverified: bool,
 }
 
 impl Copied {
     pub fn ended(end: PassEnd) -> Self {
-        Self { end, files: Vec::new() }
+        Self { end, files: Vec::new(), hashes_unverified: false }
+    }
+
+    /// Ended by itself with `files`.
+    pub fn done(files: Vec<FileResult>) -> Self {
+        Self { end: PassEnd::PassDone, files, hashes_unverified: false }
     }
 }
 
@@ -126,9 +137,19 @@ pub fn format_of<'a>(paths: impl IntoIterator<Item = &'a str>) -> DiscFormat {
     format
 }
 
-/// Whether `end` lets the next reader try the same disc.
+/// Whether `end` lets the next reader try the same disc. A drive that
+/// refused one reader's authentication may still let another take the
+/// keys (FreeMKV opens a Blu-ray with key files, not with the vendor's
+/// host certificate), and nothing says the disc is damaged.
 pub fn falls_back(end: PassEnd) -> bool {
-    matches!(end, PassEnd::PassReaderUnavailable | PassEnd::PassReaderKeysMissing | PassEnd::PassReaderCannotOpen | PassEnd::PassReaderFailed)
+    matches!(
+        end,
+        PassEnd::PassReaderUnavailable
+            | PassEnd::PassReaderKeysMissing
+            | PassEnd::PassReaderCannotOpen
+            | PassEnd::PassReaderFailed
+            | PassEnd::PassReaderAuthRefused
+    )
 }
 
 #[cfg(all(test, unix))]
@@ -156,6 +177,7 @@ pub(crate) mod test_support {
             device: "/dev/sr-synthetic-fixture".into(),
             generic: Some("/dev/sg-synthetic-fixture".into()),
             listed_bytes: 8_192,
+            listed: vec!["BDMV/index.bdmv".into(), "BDMV/STREAM/00001.m2ts".into()],
         }
     }
 }
@@ -175,7 +197,13 @@ mod tests {
 
     #[test]
     fn only_a_reader_failure_falls_back() {
-        for end in [PassEnd::PassReaderUnavailable, PassEnd::PassReaderKeysMissing, PassEnd::PassReaderCannotOpen, PassEnd::PassReaderFailed] {
+        for end in [
+            PassEnd::PassReaderUnavailable,
+            PassEnd::PassReaderKeysMissing,
+            PassEnd::PassReaderCannotOpen,
+            PassEnd::PassReaderFailed,
+            PassEnd::PassReaderAuthRefused,
+        ] {
             assert!(falls_back(end));
         }
         for end in [

@@ -153,7 +153,7 @@ impl Lines {
             return Copied::ended(PassEnd::PassReaderFailed);
         }
         let end = match self.end {
-            Some(End::Done) if exited_clean => return Copied { end: PassEnd::PassDone, files: self.files },
+            Some(End::Done) if exited_clean => return Copied::done(self.files),
             Some(End::Cancelled) => PassEnd::PassCancelled,
             Some(End::CannotOpen) => PassEnd::PassReaderCannotOpen,
             Some(End::KeysMissing) => PassEnd::PassReaderKeysMissing,

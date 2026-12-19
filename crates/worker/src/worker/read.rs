@@ -252,6 +252,7 @@ impl Worker {
     /// file must be there, complete and of its listed length, before the
     /// rest go up. A file with unreadable bytes still goes up, and is listed.
     async fn finish(&self, h: &HeldJob, run: u32, copied: Copied, c: &mut Copying<'_>, report: &mut PassReport) -> PassEnd {
+        report.hashes_unverified = copied.hashes_unverified;
         if copied.end != PassEnd::PassDone {
             return copied.end;
         }

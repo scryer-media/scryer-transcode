@@ -133,7 +133,7 @@ impl DriveBackend for Fake {
 
     fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
         drop(self.acquire(drive, generation)?);
-        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0 })
+        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0, listed: Vec::new() })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
@@ -273,12 +273,12 @@ async fn copy_tree(
     let mut results = Vec::new();
     for (path, length) in files {
         if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
-            return Ok(Copied { end: faults.end_before.unwrap().1, files: results });
+            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false });
         }
         if let Some(gate) = faults.gate.as_ref().filter(|g| g.path == path) {
             gate.reached.notify_one();
             tokio::select! {
-                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results }),
+                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results, hashes_unverified: false }),
                 _ = gate.open.notified() => {}
             }
         }
@@ -302,7 +302,7 @@ async fn copy_tree(
         .await
         .map_err(|_| PassEnd::PassWorkerError)?;
         if let Err(end) = copied {
-            return Ok(Copied { end, files: results });
+            return Ok(Copied { end, files: results, hashes_unverified: false });
         }
         done += length;
         let bytes_unreadable = (!faults.unknown_damage).then_some(damaged);
@@ -312,7 +312,7 @@ async fn copy_tree(
         let complete = faults.retract.as_deref() != Some(path.as_str());
         results.push(FileResult { path, complete, bytes_unreadable });
     }
-    Ok(Copied { end: PassEnd::PassDone, files: results })
+    Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false })
 }
 
 /// Every file of the disc's tree, in path order, as a reader that walks
