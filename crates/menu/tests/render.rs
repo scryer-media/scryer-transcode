@@ -2,8 +2,8 @@
 //! matrix, composite placement, and refusals within bounds.
 
 use scryer_transcode_menu::{
-    ButtonState, ColourMatrix, DiscMenu, IMAGE_SIDE_LIMIT, MENU_BYTES, MenuButton, MenuImage, MenuPage, MenuRect, MenuTarget, PALETTE_BYTES, RenderError,
-    codes, describe_menu, palette_rgba, render_composite, render_image, render_page,
+    ButtonState, ColourMatrix, DiscMenu, IMAGE_SIDE_LIMIT, MENU_BYTES, MenuButton, MenuColours, MenuHighlight, MenuImage, MenuPage, MenuRect, MenuSubpicture,
+    MenuTarget, PALETTE_BYTES, RenderError, codes, decode_subpicture, describe_menu, palette_rgba, render_composite, render_image, render_page,
 };
 
 /// A palette with `entries` as (index, Y, Cr, Cb, alpha); the rest zero.
@@ -26,7 +26,15 @@ fn image(width: u16, height: u16, pixels: Vec<u8>, palette: Vec<u8>) -> MenuImag
 
 fn button(id: u16, x: u16, y: u16, normal: Option<MenuImage>, selected: Option<MenuImage>) -> MenuButton {
     let (width, height) = normal.as_ref().map_or((0, 0), |i| (i.width, i.height));
-    MenuButton { id, rect: MenuRect { x, y, width, height }, image: normal, selected_image: selected, targets: Vec::new() }
+    MenuButton {
+        id,
+        rect: MenuRect { x, y, width, height },
+        image: normal,
+        selected_image: selected,
+        activated_image: None,
+        highlight: None,
+        targets: Vec::new(),
+    }
 }
 
 fn page(width: u16, height: u16, buttons: Vec<MenuButton>) -> MenuPage {
@@ -116,6 +124,7 @@ fn the_composite_places_each_button_at_its_rectangle() {
     let states: Vec<_> = rendered.buttons.iter().map(|b| (b.id, b.state, b.x, b.y)).collect();
     assert_eq!(states, [(10, ButtonState::Normal, 1, 1), (10, ButtonState::Selected, 1, 1), (11, ButtonState::Normal, 6, 3)]);
     assert_eq!(rendered.composites[0].picture, normal);
+    assert_eq!(rendered.composites.len(), 3);
     let sel = &rendered.composites[1];
     assert_eq!(sel.state, ButtonState::Selected);
     // The second button has no selected image, so draws nothing selected.
@@ -170,4 +179,149 @@ fn oversized_and_malformed_input_is_refused() {
     // A button placed past the page draws nothing and is not an error.
     let off = page(8, 8, vec![button(1, 200, 200, Some(ok()), None)]);
     assert!(render_composite(&off, ButtonState::Normal).unwrap().rgba.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn an_activated_image_is_drawn_in_the_activated_state() {
+    let mut b = button(4, 0, 0, Some(image(1, 1, vec![1], grey_palette())), None);
+    b.activated_image = Some(image(1, 1, vec![2], grey_palette()));
+    let p = page(2, 1, vec![b]);
+    let rendered = render_page(&p).unwrap();
+    let states: Vec<_> = rendered.buttons.iter().map(|b| b.state).collect();
+    assert_eq!(states, [ButtonState::Normal, ButtonState::Activated]);
+    let activated = render_composite(&p, ButtonState::Activated).unwrap();
+    assert_eq!(rgba_at(&activated.rgba, 2, 0, 0), [0, 0, 0, 128]);
+    assert_eq!(rendered.composites[2].picture, activated);
+}
+
+/// 16 colours of Y, Cr and Cb: 1 white, 2 black, 3 grey, 5 BT.601 red.
+fn dvd_palette() -> Vec<u8> {
+    let mut p = vec![16, 128, 128].repeat(16);
+    for (i, ycrcb) in [(1, [235, 128, 128]), (2, [16, 128, 128]), (3, [126, 128, 128]), (5, [81, 240, 90])] {
+        p[3 * i..][..3].copy_from_slice(&ycrcb);
+    }
+    p
+}
+
+/// A unit drawing 4x2 at (2, 1): the top line 1, 1, 2, 2 and the bottom
+/// line 3 to its end, pixel values 0 to 3 taking colours 0 to 3, value 0
+/// transparent and the rest opaque. `area` replaces the display area's
+/// six bytes, `extra` goes before the end command.
+fn unit(area: [u8; 6], extra: &[u8]) -> Vec<u8> {
+    // Two pixels of 1 (code 9), two of 2 (code 10); then 3 to the end of
+    // the line (code 3, in four nibbles).
+    let mut data = vec![0, 0, 0, 0, 0x9a, 0x00, 0x03];
+    let at = data.len() as u16;
+    data.extend([0, 0]);
+    data.extend(at.to_be_bytes());
+    data.extend([0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05]);
+    data.extend(area);
+    data.extend([0x06, 0, 4, 0, 5]);
+    data.extend(extra);
+    data.push(0xff);
+    let size = data.len() as u16;
+    data[..2].copy_from_slice(&size.to_be_bytes());
+    data[2..4].copy_from_slice(&at.to_be_bytes());
+    data
+}
+
+const AREA: [u8; 6] = [0x00, 0x20, 0x05, 0x00, 0x10, 0x02];
+
+fn colours(colours: [u8; 4], contrasts: [u8; 4]) -> MenuColours {
+    MenuColours { colours, contrasts }
+}
+
+fn dvd_page(data: Vec<u8>, palette: Vec<u8>) -> MenuPage {
+    let highlight = MenuHighlight { selected: colours([0, 5, 5, 5], [0, 15, 15, 15]), activated: colours([0, 2, 2, 2], [0, 8, 8, 8]) };
+    let lit = MenuButton { highlight: Some(highlight), ..button(1, 2, 1, None, None) };
+    let mut lit = lit;
+    lit.rect = MenuRect { x: 2, y: 1, width: 2, height: 2 };
+    let mut plain = button(2, 4, 1, None, None);
+    plain.rect = MenuRect { x: 4, y: 1, width: 2, height: 2 };
+    let mut outside = button(3, 0, 0, None, None);
+    outside.rect = MenuRect { x: 0, y: 4, width: 2, height: 1 };
+    MenuPage { id: 7, width: 720, height: 480, buttons: vec![lit, plain, outside], subpicture: Some(MenuSubpicture { data, palette }), ..Default::default() }
+}
+
+#[test]
+fn a_dvd_subpicture_decodes_by_field_and_colours_by_its_control_sequence() {
+    let p = dvd_page(unit(AREA, &[]), dvd_palette());
+    let decoded = decode_subpicture(7, p.subpicture.as_ref().unwrap()).unwrap();
+    assert_eq!(decoded.rect, MenuRect { x: 2, y: 1, width: 4, height: 2 });
+    assert_eq!(decoded.pixels, [1, 1, 2, 2, 3, 3, 3, 3]);
+    assert_eq!(decoded.colours, colours([0, 1, 2, 3], [0, 15, 15, 15]));
+
+    let white = [255, 255, 255, 255];
+    let black = [0, 0, 0, 255];
+    let grey = [128, 128, 128, 255];
+    let red = [254, 0, 0, 255];
+    let dark = [0, 0, 0, 136];
+    let clear = [0, 0, 0, 0];
+    let at = |picture: &scryer_transcode_menu::Picture, x, y| rgba_at(&picture.rgba, 720, x, y);
+    let normal = render_composite(&p, ButtonState::Normal).unwrap();
+    let row = |picture, y| (1..7).map(|x| at(picture, x, y)).collect::<Vec<_>>();
+    assert_eq!(row(&normal, 1), [clear, white, white, black, black, clear]);
+    assert_eq!(row(&normal, 2), [clear, grey, grey, grey, grey, clear]);
+    assert_eq!(at(&normal, 2, 0), clear);
+    assert_eq!(at(&normal, 2, 3), clear);
+    // The lit button takes its selected and activated colours; the other,
+    // with no highlight, stays as the unit draws it.
+    let selected = render_composite(&p, ButtonState::Selected).unwrap();
+    assert_eq!(row(&selected, 1), [clear, red, red, black, black, clear]);
+    assert_eq!(row(&selected, 2), [clear, red, red, grey, grey, clear]);
+    let activated = render_composite(&p, ButtonState::Activated).unwrap();
+    assert_eq!(row(&activated, 1), [clear, dark, dark, black, black, clear]);
+
+    let rendered = render_page(&p).unwrap();
+    let states: Vec<_> = rendered.buttons.iter().map(|b| (b.id, b.state, b.x, b.y, b.picture.width, b.picture.height)).collect();
+    assert_eq!(
+        states,
+        [
+            (1, ButtonState::Normal, 2, 1, 2, 2),
+            (1, ButtonState::Selected, 2, 1, 2, 2),
+            (1, ButtonState::Activated, 2, 1, 2, 2),
+            (2, ButtonState::Normal, 4, 1, 2, 2)
+        ]
+    );
+    assert_eq!(rendered.buttons[1].picture.rgba, [red; 4].concat());
+    assert_eq!(rendered.composites[1].picture, selected);
+    assert_eq!(rendered.layout.matrix, ColourMatrix::Bt601);
+}
+
+#[test]
+fn malformed_dvd_subpictures_are_refused() {
+    let refused = |p: &MenuPage| {
+        let data = &p.subpicture.as_ref().unwrap().data;
+        assert_eq!(render_page(p).err().map(|e| e.code()), Some(codes::MENU_SUBPICTURE), "{data:02x?}");
+        assert_eq!(render_composite(p, ButtonState::Normal).unwrap_err().code(), codes::MENU_SUBPICTURE);
+    };
+    // Too short, and a zero size (4-byte offsets).
+    refused(&dvd_page(vec![0, 9, 0, 4, 0, 0, 0, 4, 0xff], dvd_palette()));
+    let mut zero = unit(AREA, &[]);
+    zero[..2].fill(0);
+    refused(&dvd_page(zero, dvd_palette()));
+    // A palette not of 16 colours.
+    refused(&dvd_page(unit(AREA, &[]), dvd_palette()[..45].to_vec()));
+    // An empty area, and one a line long only.
+    refused(&dvd_page(unit([0x00, 0x50, 0x02, 0, 0x10, 0x02], &[]), dvd_palette()));
+    refused(&dvd_page(unit([0x00, 0x20, 0x05, 0, 0x10, 0x01], &[]), dvd_palette()));
+    // Three wide: the runs of the top line pass its end.
+    refused(&dvd_page(unit([0x00, 0x20, 0x04, 0, 0x10, 0x02], &[]), dvd_palette()));
+    // 8-bit pixels.
+    refused(&dvd_page(unit(AREA, &[0x83]), dvd_palette()));
+    // Lines past the end of the unit.
+    refused(&dvd_page(unit([0x00, 0x20, 0x05, 0, 0x10, 0x09], &[]), dvd_palette()));
+    // A sequence without field offsets, that names itself next: no picture.
+    let mut unplaced = unit(AREA, &[]);
+    let at = unplaced.len() - 6;
+    unplaced[at] = 0xff;
+    refused(&dvd_page(unplaced, dvd_palette()));
+    // The area is counted before its pixels are decoded: the largest one fits
+    // the bound, but not with its page.
+    let big = dvd_page(unit([0x00, 0x0f, 0xff, 0, 0x0f, 0xff], &[]), dvd_palette());
+    let big = MenuPage { width: IMAGE_SIDE_LIMIT, height: IMAGE_SIDE_LIMIT, ..big };
+    assert_eq!(render_page(&big).unwrap_err().code(), codes::MENU_BUDGET);
+    // A unit off the page draws nothing.
+    let far = MenuPage { width: 2, height: 1, ..dvd_page(unit(AREA, &[]), dvd_palette()) };
+    assert!(render_composite(&far, ButtonState::Selected).unwrap().rgba.iter().all(|&b| b == 0));
 }

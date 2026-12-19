@@ -1,7 +1,7 @@
-//! Pictures of a Blu-ray disc's HDMV menu, from what mediaprobe's
-//! `read_disc_menu` reads: each button in each state as an RGBA picture and
-//! a PNG with alpha, each page's buttons composed at page size over a
-//! transparent background, and each page's hot zones.
+//! Pictures of a disc's menu, a Blu-ray's HDMV menu or a DVD's, from what
+//! mediaprobe's `read_disc_menu` reads: each button in each state as an
+//! RGBA picture and a PNG with alpha, each page's buttons composed at page
+//! size over a transparent background, and each page's hot zones.
 //!
 //! Nothing here runs a process or touches a file: the caller hands in the
 //! menu and takes the pictures back.
@@ -22,14 +22,42 @@
 //!   the entries in that order). The matrix is BT.601 for standard
 //!   definition pages, 576 lines or fewer, and BT.709 above.
 //!
-//! The reader gives no activated state, so there is none here. It also lists
-//! every button of a page, the alternatives of one button group included,
-//! without saying which of them the disc enables; a composite draws them
-//! all, in the disc's order.
+//! The reader lists every button of a page, the alternatives of one button
+//! group included, without saying which of them the disc enables; a
+//! composite draws them all, in the disc's order.
+//!
+//! # DVD pages
+//!
+//! A DVD page carries a subpicture unit instead of button images. Its
+//! decoding follows ffmpeg's DVD subtitle decoder (`libavcodec/dvdsubdec.c`);
+//! no code is copied.
+//!
+//! - The control sequences are walked from the offset in the unit's
+//!   second and third bytes, each to its `0xff` end, then to the next one
+//!   until a sequence names itself (`decode_dvd_subtitles`). The colours and
+//!   contrasts set so far hold for the first sequence that sets both a
+//!   display area and the two field offsets; that sequence is the picture.
+//! - Each line is runs of two-bit pixels, coded in one to four nibbles; a
+//!   run of length zero fills the rest of the line, a run past the line's
+//!   end is refused, and each line ends on a byte boundary. The top field
+//!   holds the even lines from the first offset, the bottom field the odd
+//!   lines from the second (`decode_run_2bit`, `decode_rle`).
+//! - A pixel value's colour is an entry of the program chain's 16 Y, Cr and
+//!   Cb colours, and its contrast, 0 to 15, is its opacity in fifteenths
+//!   (`alpha[i] * 17` in `guess_palette`). DVD pages are standard
+//!   definition, so the matrix is BT.601.
+//! - The whole unit is drawn in its own colours. A button is the unit's
+//!   pixels inside its rectangle, in the unit's colours when normal and in
+//!   its highlight's selected or activated colours otherwise; a composite in
+//!   one of those states draws the unit, then every button in that state.
+//!
+//! Units with 8-bit pixels or 4-byte offsets (`0x83` to `0x86`) are
+//! refused.
 
+use std::borrow::Cow;
 use std::fmt;
 
-pub use mediaprobe::{DiscMenu, MenuButton, MenuImage, MenuPage, MenuRect, MenuTarget};
+pub use mediaprobe::{DiscMenu, MenuButton, MenuColours, MenuHighlight, MenuImage, MenuPage, MenuRect, MenuSubpicture, MenuTarget};
 use serde::Serialize;
 
 /// The largest width or height of a page or an image, as the reader's.
@@ -41,6 +69,10 @@ pub const MENU_BYTES: usize = 64 << 20;
 pub const PALETTE_BYTES: usize = 1024;
 /// The palette entry that is always transparent.
 pub const TRANSPARENT_ENTRY: u8 = 0xff;
+/// A DVD subpicture's palette: 16 colours of Y, Cr and Cb.
+pub const SUBPICTURE_PALETTE_BYTES: usize = 48;
+/// Control sequences walked in one subpicture unit.
+const CONTROL_SEQUENCE_LIMIT: usize = 256;
 
 /// Stable codes for [`RenderError`]. A released code is never renamed or
 /// reused.
@@ -57,9 +89,12 @@ pub mod codes {
     pub const MENU_BUDGET: &str = "MENU_BUDGET";
     /// The PNG encoder refused a picture.
     pub const MENU_PNG: &str = "MENU_PNG";
+    /// A DVD page's subpicture is malformed, not a two-bit unit, or its
+    /// palette is not 16 colours of three bytes.
+    pub const MENU_SUBPICTURE: &str = "MENU_SUBPICTURE";
 
     /// Every code.
-    pub const ALL: [&str; 6] = [MENU_PAGE_SIZE, MENU_IMAGE_SIZE, MENU_IMAGE_PIXELS, MENU_PALETTE_SIZE, MENU_BUDGET, MENU_PNG];
+    pub const ALL: [&str; 7] = [MENU_PAGE_SIZE, MENU_IMAGE_SIZE, MENU_IMAGE_PIXELS, MENU_PALETTE_SIZE, MENU_BUDGET, MENU_PNG, MENU_SUBPICTURE];
 }
 
 /// Why a menu could not be drawn. Malformed or oversized input is refused
@@ -78,6 +113,9 @@ pub enum RenderError {
     Budget { bytes: usize },
     /// The PNG encoder refused a picture.
     Png,
+    /// Page `page`'s subpicture is malformed, not a two-bit unit, or its
+    /// palette is not [`SUBPICTURE_PALETTE_BYTES`].
+    Subpicture { page: u8 },
 }
 
 impl RenderError {
@@ -90,6 +128,7 @@ impl RenderError {
             Self::PaletteSize { .. } => codes::MENU_PALETTE_SIZE,
             Self::Budget { .. } => codes::MENU_BUDGET,
             Self::Png => codes::MENU_PNG,
+            Self::Subpicture { .. } => codes::MENU_SUBPICTURE,
         }
     }
 }
@@ -103,6 +142,7 @@ impl fmt::Display for RenderError {
             Self::PaletteSize { bytes } => write!(f, "a menu palette holds {bytes} bytes, not {PALETTE_BYTES}"),
             Self::Budget { bytes } => write!(f, "the menu's pictures would take {bytes} bytes, past {MENU_BYTES}"),
             Self::Png => f.write_str("the PNG encoder refused a menu picture"),
+            Self::Subpicture { page } => write!(f, "the subpicture of menu page {page} cannot be drawn"),
         }
     }
 }
@@ -117,18 +157,26 @@ pub enum ButtonState {
     Normal,
     /// Selected: the button's `selected_image`.
     Selected,
+    /// Activated: the button's `activated_image`.
+    Activated,
 }
 
 impl ButtonState {
-    /// Both states, normal first.
-    pub const ALL: [ButtonState; 2] = [ButtonState::Normal, ButtonState::Selected];
+    /// Every state: normal, selected, activated.
+    pub const ALL: [ButtonState; 3] = [ButtonState::Normal, ButtonState::Selected, ButtonState::Activated];
 
-    /// The button's image in this state, if it has one.
+    /// The button's own image in this state, if it has one. A DVD button
+    /// has none; it is drawn from its page's subpicture.
     pub fn image(self, button: &MenuButton) -> Option<&MenuImage> {
         match self {
             Self::Normal => button.image.as_ref(),
             Self::Selected => button.selected_image.as_ref(),
+            Self::Activated => button.activated_image.as_ref(),
         }
+    }
+
+    fn at(self) -> usize {
+        self as usize
     }
 }
 
@@ -245,9 +293,9 @@ pub struct RenderedPage {
     /// The page's size and hot zones.
     pub layout: PageLayout,
     /// Each button in each state it has an image for: per button in the
-    /// disc's order, normal then selected.
+    /// disc's order, normal, selected, then activated.
     pub buttons: Vec<RenderedButton>,
-    /// The composite in each state, normal then selected.
+    /// The composite in each state, normal, selected, then activated.
     pub composites: Vec<RenderedComposite>,
 }
 
@@ -304,16 +352,17 @@ pub fn render_image(image: &MenuImage, matrix: ColourMatrix) -> Result<Picture, 
 
 /// The page's buttons in `state`, each at its position over a transparent
 /// page, in the disc's order; a later button replaces what an earlier one
-/// drew under it.
+/// drew under it. A DVD page's subpicture is drawn first.
 pub fn render_composite(page: &MenuPage, state: ButtonState) -> Result<Picture, RenderError> {
     check_page(page)?;
     let mut budget = Budget::default();
     budget.charge(picture_bytes(page.width, page.height))?;
-    compose(page, state, palettes(page, state)?)
+    let looks = looks(page, &mut budget)?;
+    compose(page, &looks, state)
 }
 
 /// Everything for one page: its layout, each button in each state it has an
-/// image for, and the composite in both states, every picture with its PNG.
+/// image for, and the composite in every state, each picture with its PNG.
 /// The whole page is checked and its bytes counted against [`MENU_BYTES`]
 /// before any picture is drawn.
 pub fn render_page(page: &MenuPage) -> Result<RenderedPage, RenderError> {
@@ -322,36 +371,177 @@ pub fn render_page(page: &MenuPage) -> Result<RenderedPage, RenderError> {
     for _ in ButtonState::ALL {
         budget.charge(picture_bytes(page.width, page.height))?;
     }
-    for button in &page.buttons {
-        for state in ButtonState::ALL {
-            if let Some(image) = state.image(button) {
-                budget.charge(picture_bytes(image.width, image.height))?;
-            }
-        }
+    let looks = looks(page, &mut budget)?;
+    for placed in looks.buttons.iter().flatten().flatten() {
+        budget.charge(picture_bytes(placed.image.width, placed.image.height))?;
     }
     let matrix = ColourMatrix::for_page(page);
     let mut buttons = Vec::new();
-    for button in &page.buttons {
-        for state in ButtonState::ALL {
-            if let Some(image) = state.image(button) {
-                let picture = draw_image(image, matrix)?;
+    for (button, states) in page.buttons.iter().zip(&looks.buttons) {
+        for (state, placed) in ButtonState::ALL.into_iter().zip(states) {
+            if let Some(placed) = placed {
+                let picture = draw_image(&placed.image, matrix)?;
                 let png = picture.to_png()?;
-                buttons.push(RenderedButton { id: button.id, state, x: button.rect.x, y: button.rect.y, picture, png });
+                buttons.push(RenderedButton { id: button.id, state, x: placed.x, y: placed.y, picture, png });
             }
         }
     }
     let mut composites = Vec::with_capacity(ButtonState::ALL.len());
     for state in ButtonState::ALL {
-        let picture = compose(page, state, palettes(page, state)?)?;
+        let picture = compose(page, &looks, state)?;
         let png = picture.to_png()?;
         composites.push(RenderedComposite { state, picture, png });
     }
     Ok(RenderedPage { layout: describe_page(page), buttons, composites })
 }
 
+/// A DVD subpicture unit decoded: where it is drawn and its two-bit pixel
+/// values, with the colours its control sequences give them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedSubpicture {
+    /// Its display area on the page.
+    pub rect: MenuRect,
+    /// `width * height` pixel values, 0 to 3, row by row from the top.
+    pub pixels: Vec<u8>,
+    /// The palette entry and contrast of each pixel value.
+    pub colours: MenuColours,
+}
+
+/// Decodes page `page`'s subpicture unit `subpicture`.
+pub fn decode_subpicture(page: u8, subpicture: &MenuSubpicture) -> Result<DecodedSubpicture, RenderError> {
+    let buf = subpicture.data.as_slice();
+    control(buf).and_then(|unit| decode_pixels(buf, unit)).ok_or(RenderError::Subpicture { page })
+}
+
+/// What a unit's picture control sequence sets.
+struct Control {
+    rect: MenuRect,
+    offsets: (usize, usize),
+    colours: MenuColours,
+}
+
+/// The control sequence that sets a picture, with the colours set up to
+/// it; `None` when the unit is malformed or has none.
+fn control(buf: &[u8]) -> Option<Control> {
+    let word = |at: usize| buf.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])));
+    // Below ten bytes the unit holds no control sequence; a zero size marks
+    // 4-byte offsets.
+    if buf.len() < 10 || word(0)? == 0 {
+        return None;
+    }
+    let mut colours = MenuColours::default();
+    let mut at = word(2)?;
+    for _ in 0..CONTROL_SEQUENCE_LIMIT {
+        if at == 0 || at >= buf.len() - 4 {
+            return None;
+        }
+        let next = word(at + 2)?;
+        let mut pos = at + 4;
+        let (mut area, mut offsets) = (None, None);
+        while let Some(&command) = buf.get(pos) {
+            pos += 1;
+            let width = match command {
+                0x03 | 0x04 => 2,
+                0x05 => 6,
+                0x06 => 4,
+                _ => 0,
+            };
+            let b = buf.get(pos..pos + width)?;
+            pos += width;
+            match command {
+                0x00..=0x02 => {}
+                0x03 => colours.colours = [b[1] & 0x0f, b[1] >> 4, b[0] & 0x0f, b[0] >> 4],
+                0x04 => colours.contrasts = [b[1] & 0x0f, b[1] >> 4, b[0] & 0x0f, b[0] >> 4],
+                0x05 => {
+                    let x1 = u16::from(b[0]) << 4 | u16::from(b[1] >> 4);
+                    let x2 = u16::from(b[1] & 0x0f) << 8 | u16::from(b[2]);
+                    let y1 = u16::from(b[3]) << 4 | u16::from(b[4] >> 4);
+                    let y2 = u16::from(b[4] & 0x0f) << 8 | u16::from(b[5]);
+                    area = Some((x1, y1, (x2 + 1).saturating_sub(x1), (y2 + 1).saturating_sub(y1)));
+                }
+                0x06 => offsets = Some((usize::from(u16::from_be_bytes([b[0], b[1]])), usize::from(u16::from_be_bytes([b[2], b[3]])))),
+                0x83..=0x86 => return None,
+                _ => break,
+            }
+        }
+        if let (Some((x, y, width, height)), Some((top, bottom))) = (area, offsets)
+            && width > 0
+            && height > 1
+        {
+            if top >= buf.len() || bottom >= buf.len() {
+                return None;
+            }
+            return Some(Control { rect: MenuRect { x, y, width, height }, offsets: (top, bottom), colours });
+        }
+        if next <= at {
+            return None;
+        }
+        at = next;
+    }
+    None
+}
+
+/// The unit's two fields, interleaved.
+fn decode_pixels(buf: &[u8], unit: Control) -> Option<DecodedSubpicture> {
+    let (w, h) = (usize::from(unit.rect.width), usize::from(unit.rect.height));
+    let mut pixels = vec![0; w * h];
+    decode_field(buf, unit.offsets.0, w, h.div_ceil(2), &mut pixels, 0)?;
+    decode_field(buf, unit.offsets.1, w, h / 2, &mut pixels, 1)?;
+    Some(DecodedSubpicture { rect: unit.rect, pixels, colours: unit.colours })
+}
+
+/// Decodes `rows` lines of `width` two-bit pixels from byte `start` of
+/// `buf` into every second line of `pixels` from line `first`; `None` when
+/// the data runs out or a run passes a line's end.
+fn decode_field(buf: &[u8], start: usize, width: usize, rows: usize, pixels: &mut [u8], first: usize) -> Option<()> {
+    let mut nibble = 2 * start;
+    for row in 0..rows {
+        let line = &mut pixels[(first + 2 * row) * width..][..width];
+        let mut x = 0;
+        while x < width {
+            let mut v = 0u32;
+            let mut t = 1u32;
+            while v < t && t <= 0x40 {
+                let byte = *buf.get(nibble / 2)?;
+                v = v << 4 | u32::from(if nibble % 2 == 0 { byte >> 4 } else { byte & 0x0f });
+                nibble += 1;
+                t <<= 2;
+            }
+            let run = if v < 4 { width - x } else { (v >> 2) as usize };
+            if run > width - x {
+                return None;
+            }
+            line[x..x + run].fill((v & 3) as u8);
+            x += run;
+        }
+        nibble = nibble.next_multiple_of(2);
+    }
+    Some(())
+}
+
+/// A palette for a DVD image: pixel values 0 to 3 take the colours and
+/// contrasts `colours` names from the 16 colours of `palette`.
+pub fn subpicture_palette(palette: &[u8], colours: &MenuColours) -> Option<Vec<u8>> {
+    if palette.len() != SUBPICTURE_PALETTE_BYTES {
+        return None;
+    }
+    let mut out = vec![0; PALETTE_BYTES];
+    for (value, entry) in out.as_chunks_mut::<4>().0.iter_mut().take(4).enumerate() {
+        let colour = usize::from(colours.colours[value] & 0x0f) * 3;
+        let contrast = colours.contrasts[value] & 0x0f;
+        *entry = [palette[colour], palette[colour + 1], palette[colour + 2], contrast * 17];
+    }
+    Some(out)
+}
+
 /// Bytes counted for one picture: its RGBA pixels and its PNG.
 fn picture_bytes(width: u16, height: u16) -> usize {
     2 * 4 * usize::from(width) * usize::from(height)
+}
+
+/// Bytes counted for one palette image.
+fn image_bytes(width: u16, height: u16) -> usize {
+    usize::from(width) * usize::from(height) + PALETTE_BYTES
 }
 
 #[derive(Default)]
@@ -390,6 +580,9 @@ fn check_page(page: &MenuPage) -> Result<(), RenderError> {
     if !check_side(page.width) || !check_side(page.height) {
         return Err(RenderError::PageSize { page: page.id, width: page.width, height: page.height });
     }
+    if page.subpicture.is_some() {
+        return Ok(());
+    }
     for button in &page.buttons {
         for state in ButtonState::ALL {
             if let Some(image) = state.image(button) {
@@ -400,10 +593,78 @@ fn check_page(page: &MenuPage) -> Result<(), RenderError> {
     Ok(())
 }
 
-/// Each button's converted palette in `state`, `None` where it has no image.
-fn palettes(page: &MenuPage, state: ButtonState) -> Result<Vec<Option<[[u8; 4]; 256]>>, RenderError> {
-    let matrix = ColourMatrix::for_page(page);
-    page.buttons.iter().map(|b| state.image(b).map(|i| palette_rgba(&i.palette, matrix)).transpose()).collect()
+/// An image and where its top left corner goes on the page.
+struct Placed<'a> {
+    x: u16,
+    y: u16,
+    image: Cow<'a, MenuImage>,
+}
+
+/// What a page draws: a DVD page's whole subpicture, and each button's
+/// image in each state.
+struct Looks<'a> {
+    base: Option<Placed<'a>>,
+    buttons: Vec<[Option<Placed<'a>>; 3]>,
+}
+
+/// The checked page's looks. A DVD page's are cut from its subpicture, and
+/// their bytes counted on `budget` as they are made.
+fn looks<'a>(page: &'a MenuPage, budget: &mut Budget) -> Result<Looks<'a>, RenderError> {
+    let Some(subpicture) = &page.subpicture else {
+        let buttons = page
+            .buttons
+            .iter()
+            .map(|b| ButtonState::ALL.map(|state| state.image(b).map(|image| Placed { x: b.rect.x, y: b.rect.y, image: Cow::Borrowed(image) })))
+            .collect();
+        return Ok(Looks { base: None, buttons });
+    };
+    let refused = RenderError::Subpicture { page: page.id };
+    let buf = subpicture.data.as_slice();
+    let unit = control(buf).ok_or_else(|| refused.clone())?;
+    let rect = unit.rect;
+    if !check_side(rect.width) || !check_side(rect.height) {
+        return Err(refused);
+    }
+    budget.charge(image_bytes(rect.width, rect.height))?;
+    let unit = decode_pixels(buf, unit).ok_or_else(|| refused.clone())?;
+    let normal = subpicture_palette(&subpicture.palette, &unit.colours).ok_or_else(|| refused.clone())?;
+    let mut buttons = Vec::with_capacity(page.buttons.len());
+    for button in &page.buttons {
+        let Some(cut) = intersect(button.rect, rect) else {
+            buttons.push([None, None, None]);
+            continue;
+        };
+        let (dx, dy) = (usize::from(cut.x - rect.x), usize::from(cut.y - rect.y));
+        let (w, h) = (usize::from(cut.width), usize::from(cut.height));
+        let mut pixels = Vec::with_capacity(w * h);
+        for row in 0..h {
+            pixels.extend_from_slice(&unit.pixels[(dy + row) * usize::from(rect.width) + dx..][..w]);
+        }
+        let mut states = [None, None, None];
+        for state in ButtonState::ALL {
+            let palette = match (state, &button.highlight) {
+                (ButtonState::Normal, _) => normal.clone(),
+                (ButtonState::Selected, Some(highlight)) => subpicture_palette(&subpicture.palette, &highlight.selected).ok_or_else(|| refused.clone())?,
+                (ButtonState::Activated, Some(highlight)) => subpicture_palette(&subpicture.palette, &highlight.activated).ok_or_else(|| refused.clone())?,
+                (_, None) => continue,
+            };
+            budget.charge(image_bytes(cut.width, cut.height))?;
+            let image = MenuImage { width: cut.width, height: cut.height, palette, pixels: pixels.clone() };
+            states[state.at()] = Some(Placed { x: cut.x, y: cut.y, image: Cow::Owned(image) });
+        }
+        buttons.push(states);
+    }
+    let base = MenuImage { width: rect.width, height: rect.height, palette: normal, pixels: unit.pixels };
+    Ok(Looks { base: Some(Placed { x: rect.x, y: rect.y, image: Cow::Owned(base) }), buttons })
+}
+
+/// The part of `a` inside `b`, `None` when they do not overlap.
+fn intersect(a: MenuRect, b: MenuRect) -> Option<MenuRect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (u32::from(a.x) + u32::from(a.width)).min(u32::from(b.x) + u32::from(b.width));
+    let bottom = (u32::from(a.y) + u32::from(a.height)).min(u32::from(b.y) + u32::from(b.height));
+    (right > u32::from(x) && bottom > u32::from(y)).then(|| MenuRect { x, y, width: (right - u32::from(x)) as u16, height: (bottom - u32::from(y)) as u16 })
 }
 
 fn draw_image(image: &MenuImage, matrix: ColourMatrix) -> Result<Picture, RenderError> {
@@ -415,16 +676,16 @@ fn draw_image(image: &MenuImage, matrix: ColourMatrix) -> Result<Picture, Render
     Ok(Picture { width: image.width, height: image.height, rgba })
 }
 
-/// The checked page's buttons drawn over a transparent page, each clipped
-/// to the page.
-fn compose(page: &MenuPage, state: ButtonState, palettes: Vec<Option<[[u8; 4]; 256]>>) -> Result<Picture, RenderError> {
+/// The checked page drawn over a transparent page in `state`: a DVD
+/// page's subpicture, then each button's image, each clipped to the page.
+fn compose(page: &MenuPage, looks: &Looks<'_>, state: ButtonState) -> Result<Picture, RenderError> {
+    let matrix = ColourMatrix::for_page(page);
     let (page_w, page_h) = (usize::from(page.width), usize::from(page.height));
     let mut rgba = vec![0u8; 4 * page_w * page_h];
-    for (button, palette) in page.buttons.iter().zip(palettes) {
-        let (Some(image), Some(palette)) = (state.image(button), palette) else {
-            continue;
-        };
-        let (x, y) = (usize::from(button.rect.x), usize::from(button.rect.y));
+    for placed in looks.base.iter().chain(looks.buttons.iter().filter_map(|states| states[state.at()].as_ref())) {
+        let palette = palette_rgba(&placed.image.palette, matrix)?;
+        let image = &placed.image;
+        let (x, y) = (usize::from(placed.x), usize::from(placed.y));
         if x >= page_w || y >= page_h {
             continue;
         }
