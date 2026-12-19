@@ -1,10 +1,14 @@
-//! The Linux drive backend. It has no change events of its own: its
-//! [`DriveBackend::watch`] never fires, and the worker finds insertions and
-//! removals by its bounded inventory poll, which runs on a blocking thread.
+//! The Linux drive backend. Its change events are the kernel's uevents for
+//! optical block devices, read from a netlink socket once the worker first
+//! watches. Where none arrive (a container outside the host's network
+//! namespace, or a socket the worker may not open), the worker's bounded
+//! inventory poll, which runs on a blocking thread, still finds insertions
+//! and removals.
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -24,6 +28,8 @@ struct Linux {
     allowed: HashSet<PathBuf>,
     ops: DriveOps,
     changes: watch::Sender<u64>,
+    #[cfg(target_os = "linux")]
+    listening: std::sync::Once,
 }
 
 impl Inventory {
@@ -31,7 +37,13 @@ impl Inventory {
     /// The worker supplies the device operations: a nonblocking drive-status
     /// check, for containers without a udev database, and the tray.
     pub fn linux(devices: &[PathBuf], ops: DriveOps) -> Self {
-        Self::new(Arc::new(Linux { ops, allowed: devices.iter().cloned().collect(), changes: watch::Sender::default() }))
+        Self::new(Arc::new(Linux {
+            ops,
+            allowed: devices.iter().cloned().collect(),
+            changes: watch::Sender::default(),
+            #[cfg(target_os = "linux")]
+            listening: std::sync::Once::new(),
+        }))
     }
 }
 
@@ -136,6 +148,8 @@ impl DriveBackend for Linux {
     }
 
     fn watch(&self) -> watch::Receiver<u64> {
+        #[cfg(target_os = "linux")]
+        self.listening.call_once(|| uevents::listen(self.changes.clone()));
         self.changes.subscribe()
     }
 
@@ -181,6 +195,97 @@ impl DriveBackend for Linux {
     }
 }
 
+/// Whether a kernel uevent is about an optical block device: a block
+/// device named `srN`, added, removed or changed (a disc in or out).
+fn optical_event(message: &[u8]) -> bool {
+    let mut fields = message.split(|&b| b == 0);
+    // The header is `<action>@<devpath>`; the fields follow it.
+    if !fields.next().is_some_and(|header| header.contains(&b'@')) {
+        return false;
+    }
+    let (mut block, mut optical) = (false, false);
+    for field in fields {
+        match field {
+            b"SUBSYSTEM=block" => block = true,
+            _ => {
+                if let Some(name) = field.strip_prefix(b"DEVNAME=") {
+                    let name = name.rsplit(|&b| b == b'/').next().unwrap_or(name);
+                    optical = linux::numbered(std::ffi::OsStr::from_bytes(name), b"sr");
+                }
+            }
+        }
+    }
+    block && optical
+}
+
+#[cfg(target_os = "linux")]
+mod uevents {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use tokio::sync::watch;
+
+    /// The kernel's own uevent group; udev's rebroadcasts are another.
+    const KERNEL_GROUP: u32 = 1;
+    /// Longer messages are cut short by the kernel's own limit of 8 KiB.
+    const MESSAGE: usize = 8 * 1024;
+
+    fn socket() -> Option<OwnedFd> {
+        // SAFETY: plain socket calls on a descriptor this function owns;
+        // the address is zeroed, then filled as the kernel expects.
+        unsafe {
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::NETLINK_KOBJECT_UEVENT);
+            if fd < 0 {
+                return None;
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
+            let mut address: libc::sockaddr_nl = std::mem::zeroed();
+            address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            address.nl_groups = KERNEL_GROUP;
+            let size = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            (libc::bind(fd.as_raw_fd(), (&raw const address).cast(), size) == 0).then_some(fd)
+        }
+    }
+
+    /// Ring `changes` for each optical uevent, on a thread that waits in
+    /// the kernel between them. Without a socket, nothing runs.
+    pub(super) fn listen(changes: watch::Sender<u64>) {
+        let Some(fd) = socket() else { return };
+        let _ = std::thread::Builder::new().name("optical-uevents".into()).spawn(move || {
+            let mut buffer = vec![0u8; MESSAGE];
+            loop {
+                // SAFETY: receives into a buffer of the stated size; the
+                // sender's address is written into a zeroed sockaddr_nl.
+                let (n, sender) = unsafe {
+                    let mut from: libc::sockaddr_nl = std::mem::zeroed();
+                    let mut size = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+                    let n = libc::recvfrom(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), libc::MSG_TRUNC, (&raw mut from).cast(), &mut size);
+                    (n, from.nl_pid)
+                };
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    // A full receive queue (ENOBUFS) lost events: ring once
+                    // so the inventory looks again, and go on.
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOBUFS) {
+                        changes.send_modify(|rev| *rev = rev.wrapping_add(1));
+                        continue;
+                    }
+                    return;
+                }
+                let n = n as usize;
+                // Only the kernel's own messages, whole.
+                if sender != 0 || n > buffer.len() {
+                    continue;
+                }
+                if super::optical_event(&buffer[..n]) {
+                    changes.send_modify(|rev| *rev = rev.wrapping_add(1));
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +318,34 @@ mod tests {
         assert_eq!(&prefix, b"0200");
         assert_eq!(first.read(&mut prefix).unwrap(), 0);
         assert_eq!(crate::navigation::encode(&folder, Some([0; 32]), &|| false), Err(PassEnd::PassDiscChanged));
+    }
+
+    #[test]
+    fn only_kernel_events_for_optical_block_devices_count() {
+        let event = |fields: &[&str]| fields.join("\0").into_bytes();
+        let sr = event(&[
+            "change@/devices/synthetic/block/sr0",
+            "ACTION=change",
+            "DEVPATH=/devices/synthetic/block/sr0",
+            "SUBSYSTEM=block",
+            "DEVNAME=sr0",
+            "DISK_MEDIA_CHANGE=1",
+        ]);
+        assert!(optical_event(&sr));
+        assert!(optical_event(&event(&["add@/devices/synthetic/block/sr12", "SUBSYSTEM=block", "DEVNAME=/dev/sr12"])));
+        assert!(optical_event(&event(&["remove@/devices/synthetic/block/sr1", "SUBSYSTEM=block", "DEVNAME=sr1"])));
+        for other in [
+            event(&["change@/devices/synthetic/block/sda", "SUBSYSTEM=block", "DEVNAME=sda"]),
+            event(&["add@/devices/synthetic/scsi_generic/sg0", "SUBSYSTEM=scsi_generic", "DEVNAME=sg0"]),
+            event(&["change@/devices/synthetic/block/sr0", "SUBSYSTEM=bdi", "DEVNAME=sr0"]),
+            event(&["change@/devices/synthetic/block/srx", "SUBSYSTEM=block", "DEVNAME=srx"]),
+            // udev's own rebroadcast format, and a header-less message.
+            b"libudev\0\xfe\xed\xca\xfeSUBSYSTEM=block\0DEVNAME=sr0".to_vec(),
+            event(&["SUBSYSTEM=block", "DEVNAME=sr0"]),
+            Vec::new(),
+        ] {
+            assert!(!optical_event(&other), "{:?}", String::from_utf8_lossy(&other));
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub fn list() -> io::Result<Vec<LinuxDrive>> {
     inventory(Path::new("/sys/block"))
 }
 
-fn numbered(name: &OsStr, prefix: &[u8]) -> bool {
+pub(crate) fn numbered(name: &OsStr, prefix: &[u8]) -> bool {
     match name.as_bytes().strip_prefix(prefix) {
         Some(n) => !n.is_empty() && n.iter().all(u8::is_ascii_digit),
         None => false,
