@@ -111,9 +111,31 @@ pub struct Media {
     pub access: Access,
     /// Unknown when udev is unavailable (for example in a container).
     pub present: Option<bool>,
+    /// The drive-status check's answer, when udev had none.
+    pub tray: Option<Tray>,
     pub blu_ray: bool,
     pub dvd: bool,
     pub label: Option<String>,
+}
+
+/// What the drive's own status check reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tray {
+    /// No disc, or the tray is open.
+    Empty,
+    /// A disc is in and the drive is not ready yet.
+    Loading,
+    Ready,
+    /// The check itself failed with an I/O error.
+    Faulted,
+}
+
+/// The device operations the worker supplies: a status check that does
+/// not spin the disc, and opening the tray.
+#[derive(Debug, Clone, Copy)]
+pub struct DriveOps {
+    pub status: fn(&Path) -> Option<Tray>,
+    pub eject: fn(&Path) -> io::Result<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +178,7 @@ impl LinuxDrive {
             Access::Allowed => self.generic.as_deref().map_or(Access::Unavailable, access_to),
             other => other,
         };
-        let mut media = Media { generation, access, present: None, label: None, blu_ray: false, dvd: false };
+        let mut media = Media { generation, access, present: None, tray: None, label: None, blu_ray: false, dvd: false };
         // A drive can report a nonzero sector count while empty. Only use
         // the kernel change sequence and the media-specific udev properties.
         if let Ok(file) = fs::File::open(format!("/run/udev/data/b{dev}")) {
@@ -207,7 +229,7 @@ mod tests {
 
     #[test]
     fn media_is_independent_of_drive_capabilities_and_permissions() {
-        let mut media = Media { generation: 42, access: Access::Denied, present: None, label: None, blu_ray: false, dvd: false };
+        let mut media = Media { generation: 42, access: Access::Denied, present: None, tray: None, label: None, blu_ray: false, dvd: false };
         media.properties("E:ID_CDROM=1\nE:ID_CDROM_BD=1\nE:ID_FS_LABEL=old");
         assert_eq!(media.present, Some(false));
         assert!(!media.blu_ray);

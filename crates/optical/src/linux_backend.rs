@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,22 +16,22 @@ use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES}
 use scryer_transcode_link::messages::PassEnd;
 use tokio::sync::watch;
 
-use crate::linux::{self, Access, Media};
+use crate::linux::{self, Access, DriveOps, Media, Tray};
 use crate::reader::DriveTarget;
 use crate::{DiscFolder, DriveBackend, Inventory, navigation::contents_required};
 
 struct Linux {
     allowed: HashSet<PathBuf>,
-    status: fn(&Path) -> Option<bool>,
+    ops: DriveOps,
     changes: watch::Sender<u64>,
 }
 
 impl Inventory {
     /// Construction does no I/O. Only the opted-in worker polls this backend.
-    /// The worker supplies a nonblocking drive-status check for containers
-    /// without a udev database.
-    pub fn linux(devices: &[PathBuf], status: fn(&Path) -> Option<bool>) -> Self {
-        Self::new(Arc::new(Linux { status, allowed: devices.iter().cloned().collect(), changes: watch::Sender::default() }))
+    /// The worker supplies the device operations: a nonblocking drive-status
+    /// check, for containers without a udev database, and the tray.
+    pub fn linux(devices: &[PathBuf], ops: DriveOps) -> Self {
+        Self::new(Arc::new(Linux { ops, allowed: devices.iter().cloned().collect(), changes: watch::Sender::default() }))
     }
 }
 
@@ -46,10 +46,12 @@ fn describe(id: String, media: Option<Media>) -> Drive {
         if media.dvd {
             drive.formats.push(DiscFormat::Dvd);
         }
-        drive.state = match (media.access, media.present) {
-            (Access::Denied, _) => DriveState::PermissionDenied,
-            (Access::Allowed, Some(false)) => DriveState::Empty,
-            (Access::Allowed, Some(true)) => DriveState::Ready,
+        drive.state = match (media.access, media.present, media.tray) {
+            (Access::Denied, _, _) => DriveState::PermissionDenied,
+            (Access::Allowed, Some(false), _) | (Access::Allowed, None, Some(Tray::Empty)) => DriveState::Empty,
+            (Access::Allowed, Some(true), _) | (Access::Allowed, None, Some(Tray::Ready)) => DriveState::Ready,
+            (Access::Allowed, None, Some(Tray::Loading)) => DriveState::Loading,
+            (Access::Allowed, None, Some(Tray::Faulted)) => DriveState::Faulted,
             _ => DriveState::Unavailable,
         };
     }
@@ -113,7 +115,7 @@ impl Linux {
     fn media(&self, device: &linux::LinuxDrive) -> io::Result<Media> {
         let mut media = device.media()?;
         if media.access == Access::Allowed && media.present.is_none() {
-            media.present = (self.status)(&device.device);
+            media.tray = (self.ops.status)(&device.device);
         }
         Ok(media)
     }
@@ -173,20 +175,37 @@ impl DriveBackend for Linux {
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
-        let current = self.state(drive).ok_or("OPTICAL_DRIVE_NOT_FOUND")?;
-        if current.generation != generation {
-            return Err("OPTICAL_DISC_CHANGED");
-        }
-        if current.state == DriveState::PermissionDenied {
-            return Err("OPTICAL_DRIVE_PERMISSION_DENIED");
-        }
-        Err("OPTICAL_READER_UNAVAILABLE")
+        let device = self.devices().find(|d| d.id == drive).ok_or("OPTICAL_DRIVE_NOT_FOUND")?;
+        let current = describe(device.id.clone(), self.media(&device).ok());
+        eject_checked(&current, generation, || (self.ops.eject)(&device.device))
     }
+}
+
+/// Open the tray only for a ready drive holding the disc the caller saw.
+fn eject_checked(current: &Drive, generation: u64, eject: impl FnOnce() -> io::Result<()>) -> Result<(), &'static str> {
+    match current.state {
+        DriveState::Empty => return Err("OPTICAL_DISC_REMOVED"),
+        DriveState::PermissionDenied => return Err("OPTICAL_DRIVE_PERMISSION_DENIED"),
+        _ => {}
+    }
+    if current.generation != generation {
+        return Err("OPTICAL_DISC_CHANGED");
+    }
+    if current.state != DriveState::Ready {
+        return Err("OPTICAL_DISC_UNREADABLE");
+    }
+    eject().map_err(|e| match e.kind() {
+        // Mounted or locked by another program.
+        io::ErrorKind::ResourceBusy => "OPTICAL_DRIVE_BUSY",
+        io::ErrorKind::PermissionDenied => "OPTICAL_DRIVE_PERMISSION_DENIED",
+        _ => "OPTICAL_DRIVE_NOT_FOUND",
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn native_navigation_reads_metadata_and_never_opens_streams() {
@@ -219,7 +238,7 @@ mod tests {
 
     #[test]
     fn checkin_keeps_media_facts_separate_from_access() {
-        let mut media = Media { generation: 4, access: Access::Allowed, present: Some(false), label: None, dvd: false, blu_ray: false };
+        let mut media = Media { generation: 4, access: Access::Allowed, present: Some(false), tray: None, label: None, dvd: false, blu_ray: false };
         assert_eq!(describe("drive".into(), Some(media.clone())).state, DriveState::Empty);
         media.generation += 1;
         media.present = Some(true);
@@ -232,5 +251,55 @@ mod tests {
         assert_eq!(drive.label.as_deref(), Some("FIXTURE"));
         assert_eq!(drive.formats, [DiscFormat::BluRay]);
         assert_eq!(drive.state, DriveState::PermissionDenied);
+    }
+
+    #[test]
+    fn the_status_check_reports_loading_and_faulted_drives() {
+        let mut media = Media { generation: 1, access: Access::Allowed, present: None, tray: None, label: None, dvd: false, blu_ray: false };
+        for (tray, state) in [
+            (None, DriveState::Unavailable),
+            (Some(Tray::Empty), DriveState::Empty),
+            (Some(Tray::Loading), DriveState::Loading),
+            (Some(Tray::Ready), DriveState::Ready),
+            (Some(Tray::Faulted), DriveState::Faulted),
+        ] {
+            media.tray = tray;
+            assert_eq!(describe("drive".into(), Some(media.clone())).state, state);
+        }
+        // udev's answer, when there is one, decides.
+        media.present = Some(true);
+        assert_eq!(describe("drive".into(), Some(media.clone())).state, DriveState::Ready);
+        media.access = Access::Denied;
+        assert_eq!(describe("drive".into(), Some(media)).state, DriveState::PermissionDenied);
+    }
+
+    #[test]
+    fn the_tray_opens_only_for_the_ready_disc_the_caller_saw() {
+        let drive = |state, generation| Drive { id: "drive".into(), state, generation, formats: vec![], label: None };
+        let opened = Cell::new(0);
+        let open = |r: io::Result<()>| {
+            opened.set(opened.get() + 1);
+            r
+        };
+        assert_eq!(eject_checked(&drive(DriveState::Ready, 3), 3, || open(Ok(()))), Ok(()));
+        assert_eq!(opened.get(), 1);
+        for (state, generation, code) in [
+            (DriveState::Empty, 3, "OPTICAL_DISC_REMOVED"),
+            (DriveState::Ready, 2, "OPTICAL_DISC_CHANGED"),
+            (DriveState::PermissionDenied, 3, "OPTICAL_DRIVE_PERMISSION_DENIED"),
+            (DriveState::Loading, 3, "OPTICAL_DISC_UNREADABLE"),
+            (DriveState::Faulted, 3, "OPTICAL_DISC_UNREADABLE"),
+            (DriveState::Unavailable, 3, "OPTICAL_DISC_UNREADABLE"),
+        ] {
+            assert_eq!(eject_checked(&drive(state, 3), generation, || open(Ok(()))), Err(code));
+        }
+        assert_eq!(opened.get(), 1, "a refused eject never touches the tray");
+        for (kind, code) in [
+            (io::ErrorKind::ResourceBusy, "OPTICAL_DRIVE_BUSY"),
+            (io::ErrorKind::PermissionDenied, "OPTICAL_DRIVE_PERMISSION_DENIED"),
+            (io::ErrorKind::NotFound, "OPTICAL_DRIVE_NOT_FOUND"),
+        ] {
+            assert_eq!(eject_checked(&drive(DriveState::Ready, 3), 3, || open(Err(kind.into()))), Err(code));
+        }
     }
 }

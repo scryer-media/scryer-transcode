@@ -3,25 +3,50 @@ use super::*;
 use crate::config::OpticalConfig;
 use scryer_transcode_link::checkin::{DriveState, Optical};
 
+/// The drive's status, by the cdrom driver's status ioctl on the block
+/// device opened without blocking, so the disc does not spin up.
 #[cfg(target_os = "linux")]
-fn media_present(device: &std::path::Path) -> Option<bool> {
+fn tray_status(device: &std::path::Path) -> Option<scryer_transcode_optical::linux::Tray> {
+    use scryer_transcode_optical::linux::Tray;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
-    // Linux cdrom.h. O_NONBLOCK avoids waiting for the drive to spin up.
+    // Linux cdrom.h.
     const CDROM_DRIVE_STATUS: u32 = 0x5326;
     const CDSL_CURRENT: libc::c_ulong = 0x7fff_ffff;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(device).ok()?;
-    if !file.metadata().ok()?.file_type().is_block_device() {
-        return None;
-    }
+    let file = open_drive(device)?;
     // SAFETY: the live descriptor is borrowed for a status-only ioctl
     // whose third argument is a slot number, never a pointer.
     match unsafe { libc::ioctl(file.as_raw_fd(), CDROM_DRIVE_STATUS as _, CDSL_CURRENT) } {
-        1 | 2 => Some(false), // CDS_NO_DISC or CDS_TRAY_OPEN
-        4 => Some(true),      // CDS_DISC_OK
+        1 | 2 => Some(Tray::Empty), // CDS_NO_DISC or CDS_TRAY_OPEN
+        3 => Some(Tray::Loading),   // CDS_DRIVE_NOT_READY
+        4 => Some(Tray::Ready),     // CDS_DISC_OK
+        -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO) => Some(Tray::Faulted),
         _ => None,
     }
+}
+
+/// Open the tray, by the cdrom driver's eject ioctl.
+#[cfg(target_os = "linux")]
+fn open_tray(device: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    const CDROMEJECT: u32 = 0x5309;
+    let file = open_drive(device).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    // SAFETY: the live descriptor is borrowed for an ioctl that takes no
+    // argument.
+    if unsafe { libc::ioctl(file.as_raw_fd(), CDROMEJECT as _) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The block device, read-only and without blocking, never through a link.
+#[cfg(target_os = "linux")]
+fn open_drive(device: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(device).ok()?;
+    file.metadata().ok()?.file_type().is_block_device().then_some(file)
 }
 
 pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
@@ -42,7 +67,7 @@ pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
         });
     }
     #[cfg(target_os = "linux")]
-    let native = Inventory::linux(&config.drives, media_present);
+    let native = Inventory::linux(&config.drives, scryer_transcode_optical::linux::DriveOps { status: tray_status, eject: open_tray });
     #[cfg(not(target_os = "linux"))]
     let native = Inventory::default();
     Some(native)
