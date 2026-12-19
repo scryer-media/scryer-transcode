@@ -1,19 +1,20 @@
-//! Simultaneous fixture reads through real control, upload, and report streams.
+//! Simultaneous fixture reads through real control, upload, and report
+//! streams, with the fake reader as one reader or two.
 
 use std::{fs, sync::Arc, time::Duration};
 
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
-use scryer_transcode_link::checkin::DriveState;
-use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, Push, Unreadable};
+use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
+use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::cache::spill_key;
-use scryer_transcode_worker::config::WorkerConfig;
+use scryer_transcode_worker::config::{FakeGate, FakeReader, WorkerConfig};
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -27,6 +28,60 @@ enum Case {
     DigestMismatch,
     Changed,
     Reordered,
+    /// FreeMKV cannot open the disc; MakeMKV reads it in the same pass.
+    FallBack,
+    /// FreeMKV fails after a file was accepted: no fallback.
+    FailAfterAccepted,
+    /// FreeMKV cannot open the disc and MakeMKV has no registration.
+    Unregistered,
+    /// FreeMKV exits clean without a listed file; MakeMKV reads it.
+    Incomplete,
+    /// The disc is taken out while FreeMKV reads: no fallback.
+    Removed,
+    /// FreeMKV reports the disc damaged: no fallback.
+    Damaged,
+    /// The worker has no reader at all.
+    NoReader,
+}
+
+const FIRST: &str = "BDMV/STREAM/00001.m2ts";
+const SECOND: &str = "BDMV/STREAM/00002.m2ts";
+
+impl Case {
+    /// The fake readers, when not the default one.
+    fn readers(self, gate: &FakeGate) -> Option<Vec<FakeReader>> {
+        let mut free = FakeReader::new(ReaderKind::FreeMkv);
+        let mut make = FakeReader::new(ReaderKind::MakeMkv);
+        make.dvd = false;
+        match self {
+            Case::Damage => {
+                free.faults.no_file_events = true;
+                free.faults.damaged.insert(SECOND.into(), 3);
+            }
+            Case::Failure => free.faults.end_before = Some((SECOND.into(), PassEnd::PassReaderFailed)),
+            Case::FallBack => free.faults.refuse = Some(PassEnd::PassReaderCannotOpen),
+            Case::FailAfterAccepted => free.faults.end_before = Some((SECOND.into(), PassEnd::PassReaderFailed)),
+            Case::Unregistered => {
+                free.faults.refuse = Some(PassEnd::PassReaderCannotOpen);
+                make.ready = false;
+                make.missing = ReaderMissing::Registration;
+            }
+            Case::Incomplete => {
+                free.faults.no_file_events = true;
+                free.faults.skip = Some(SECOND.into());
+            }
+            Case::Removed => free.faults.gate = Some(gate.clone()),
+            Case::Damaged => free.faults.refuse = Some(PassEnd::PassDiscUnreadable),
+            Case::NoReader => return Some(vec![]),
+            _ => return None,
+        }
+        Some(vec![free, make])
+    }
+
+    /// Whether the first stream goes up before the test lets uploads run.
+    fn uploads_first(self) -> bool {
+        !matches!(self, Case::Changed | Case::Reordered | Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader)
+    }
 }
 
 fn job(id: &str, source: DriveSource) -> Push {
@@ -80,13 +135,8 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), dir.join("missing-ffmpeg"));
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
-    if case == Case::Damage {
-        cfg.optical.faults.defer_file_events = true;
-        cfg.optical.faults.damaged_prefix.insert(1, 3);
-    }
-    if case == Case::Failure {
-        cfg.optical.faults.fail_at = Some(1);
-    }
+    let held = FakeGate { path: FIRST.into(), reached: Arc::new(Notify::new()), open: Arc::new(Notify::new()) };
+    cfg.optical.fake_readers = case.readers(&held);
     cfg.scratch_floor_bytes = 0;
     cfg.core = Some(core.addr.to_string());
     cfg.enrol = Some(core.enrolment());
@@ -97,7 +147,10 @@ async fn run(case: Case, gate: Arc<Barrier>) {
         .wait_for(LIMIT, |e| match e {
             Event::CheckIn(c) => {
                 let optical = c.optical?;
-                assert!(optical.readers.iter().any(|r| r.kind == ReaderKind::FreeMkv && r.ready && r.version.as_deref() == Some("synthetic-fixture")));
+                assert_eq!(
+                    optical.readers.iter().any(|r| r.kind == ReaderKind::FreeMkv && r.ready && r.version.as_deref() == Some("synthetic-fixture")),
+                    case != Case::NoReader
+                );
                 optical.drives.into_iter().find(|d| d.state == DriveState::Ready)
             }
             _ => None,
@@ -143,13 +196,19 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     if case == Case::Reordered {
         files.reverse();
     }
-    let read = DiscRead { readers: vec![ReaderKind::FreeMkv], files };
+    let read = DiscRead { readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv], files };
     core.set_retain(vec!["read".into()]);
     core.hold_job("read");
     core.push(&job("read", source.clone()), &[]).await.unwrap();
     core.push(&pass("read", Some(read)), &[]).await.unwrap();
     let run_dir = jobs.join(spill_key("read")).join("run-1");
-    if !matches!(case, Case::Changed | Case::Reordered) {
+    let tree = run_dir.join("tree/BDMV/STREAM");
+    if case == Case::Removed {
+        held.reached.notified().await;
+        fs::rename(&slot, dir.join("away")).unwrap();
+        held.open.notify_one();
+    }
+    if case.uploads_first() {
         core.wait_for(LIMIT, |e| match e {
             Event::BlockHeld { job, target: Target::Disc { run: 1, index: 0 }, .. } if job == "read" => Some(()),
             Event::Report { job, report, .. } if job == "read" => panic!("{case:?} ended before upload: {:?}", report.end),
@@ -157,8 +216,11 @@ async fn run(case: Case, gate: Arc<Barrier>) {
         })
         .await
         .expect("first stream held");
-        assert_eq!(fs::read(run_dir.join("stream-0")).unwrap(), first);
-        assert_eq!(run_dir.join("stream-1").exists(), case == Case::Damage);
+        assert_eq!(fs::read(tree.join("00001.m2ts")).unwrap(), first);
+        if case == Case::Damage {
+            // A reader without file events holds every file until it ends.
+            assert!(tree.join("00002.m2ts").exists());
+        }
         gate.wait().await;
     }
     if case == Case::Resume {
@@ -193,8 +255,37 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert!(resumed);
                 assert_eq!(report.end, PassEnd::PassDone);
                 assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
-                assert_eq!(report.tried.len(), 1);
+                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
+            }
+            Case::FallBack | Case::Incomplete => {
+                let free = if case == Case::FallBack { PassEnd::PassReaderCannotOpen } else { PassEnd::PassReaderFailed };
+                assert_eq!(report.end, PassEnd::PassDone);
+                assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
+                assert_eq!(
+                    report.tried,
+                    [ReaderAttempt { reader: ReaderKind::FreeMkv, end: free }, ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassDone }]
+                );
+                assert_eq!(uploaded, [first.clone(), second.to_vec()]);
+            }
+            Case::FailAfterAccepted => {
+                assert_eq!(report.end, PassEnd::PassReaderFailed);
+                assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
+                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderFailed }]);
+                assert_eq!(uploaded, [first.clone()]);
+            }
+            Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader => {
+                let end = match case {
+                    Case::Unregistered => PassEnd::PassReaderCannotOpen,
+                    Case::Removed => PassEnd::PassDiscRemoved,
+                    Case::Damaged => PassEnd::PassDiscUnreadable,
+                    _ => PassEnd::PassReaderUnavailable,
+                };
+                assert_eq!(report.end, end);
+                assert_eq!(report.reader, None);
+                // MakeMKV never started.
+                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end }]);
+                assert!(uploaded.is_empty());
             }
             Case::Damage => {
                 assert_eq!(report.end, PassEnd::PassDiscUnreadable);
@@ -205,6 +296,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
             }
             Case::Failure => {
                 assert_eq!(report.end, PassEnd::PassReaderFailed);
+                assert_eq!(report.tried.len(), 1);
                 assert_eq!(uploaded, [first.clone()]);
             }
             Case::DigestMismatch => {
@@ -220,16 +312,23 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     }
     // Eject is serialized behind cancellation, so its reply proves the
     // worker released the drive and its run files before the assertion.
+    // A disc that was taken out cannot be ejected: the refusal still comes
+    // after the cancel.
     core.push(&Push::Cancel { job: "read".into() }, &[]).await.unwrap();
     core.push(&Push::Eject { drive: source.drive, generation: source.generation, request: "done".into() }, &[]).await.unwrap();
-    let ok = core
+    let (ok, reason) = core
         .wait_for(LIMIT, |e| match e {
-            Event::Notice(Notice::Ejected { request, ok, .. }) if request == "done" => Some(ok),
+            Event::Notice(Notice::Ejected { request, ok, reason }) if request == "done" => Some((ok, reason)),
             _ => None,
         })
         .await
         .expect("drive released");
-    assert!(ok);
+    if case == Case::Removed {
+        assert_eq!((ok, reason.as_deref()), (false, Some("OPTICAL_DISC_REMOVED")));
+        fs::rename(dir.join("away"), &slot).unwrap();
+    } else {
+        assert!(ok, "{reason:?}");
+    }
     core.hold_blocks(false);
     assert!(!run_dir.exists());
     assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
@@ -248,6 +347,24 @@ async fn five_concurrent_disc_reads_resume_cancel_and_fail_independently() {
         let mut readers = tokio::task::JoinSet::new();
         let gate = Arc::new(Barrier::new(5));
         for case in [Case::Resume, Case::Failure, Case::Damage, Case::DigestMismatch, Case::Cancel] {
+            readers.spawn(run(case, gate.clone()));
+        }
+        while let Some(result) = readers.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .expect("all readers stopped");
+}
+
+/// The fallback rule, each case on its own worker, all at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_falls_back_only_when_it_failed_and_nothing_was_accepted() {
+    tokio::time::timeout(LIMIT, async {
+        let cases = [Case::FallBack, Case::FailAfterAccepted, Case::Unregistered, Case::Incomplete, Case::Removed, Case::Damaged, Case::NoReader];
+        let gate = Arc::new(Barrier::new(cases.iter().filter(|c| c.uploads_first()).count()));
+        let mut readers = tokio::task::JoinSet::new();
+        for case in cases {
             readers.spawn(run(case, gate.clone()));
         }
         while let Some(result) = readers.join_next().await {

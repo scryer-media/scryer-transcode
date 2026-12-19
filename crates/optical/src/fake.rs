@@ -1,18 +1,20 @@
 //! Explicit test backend. The directory itself is the medium. Rename a
 //! complete fixture into place to insert it and move it away to remove it.
 //! Poll only the root's identity, never the disc's contents.
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Read};
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Reader, ReaderMissing};
-use scryer_transcode_link::messages::DriveSource;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
-use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
+use crate::reader::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
 use crate::{DiscFolder, DriveBackend, navigation::contents_required};
 
 const ID: &str = "fake";
@@ -58,25 +60,6 @@ impl Fake {
         state.open += 1;
         self.notify();
         Ok(Folder(self.clone()))
-    }
-
-    pub(crate) fn start_read(&self, source: &DriveSource, files: Vec<DiscFile>, cancelled: &dyn Fn() -> bool) -> Result<FakeRead, PassEnd> {
-        if source.fingerprint.is_none() || files.is_empty() {
-            return Err(PassEnd::PassRefused);
-        }
-        let folder = self.acquire(&source.drive, source.generation)?;
-        let frame = crate::navigation::encode(&folder, source.fingerprint, cancelled)?;
-        let nav = crate::navigation::decode(&frame)?;
-        let expected = nav.entries.iter().filter(|entry| {
-            let path = entry.path.to_ascii_uppercase();
-            path.starts_with("BDMV/STREAM/") || (path.starts_with("VIDEO_TS/") && path.ends_with(".VOB"))
-        });
-        if !expected.map(|e| (&e.path, e.length)).eq(files.iter().map(|f| (&f.path, f.length))) {
-            return Err(PassEnd::PassDiscChanged);
-        }
-        let read = FakeRead { folder, files, generation: source.generation };
-        read.check_media()?;
-        Ok(read)
     }
 
     pub(crate) fn new(root: PathBuf) -> Self {
@@ -125,10 +108,6 @@ impl DriveBackend for Fake {
         self.state(ID).into_iter().collect()
     }
 
-    fn readers(&self) -> Vec<Reader> {
-        vec![Reader { kind: ReaderKind::FreeMkv, version: Some("synthetic-fixture".into()), ready: true, missing: ReaderMissing::None }]
-    }
-
     fn state(&self, drive: &str) -> Option<Drive> {
         if drive != ID {
             return None;
@@ -151,6 +130,11 @@ impl DriveBackend for Fake {
         Ok(Box::new(self.acquire(drive, generation)?))
     }
 
+    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
+        drop(self.acquire(drive, generation)?);
+        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None })
+    }
+
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
         if drive != ID {
             return Err("OPTICAL_DRIVE_NOT_FOUND");
@@ -160,11 +144,12 @@ impl DriveBackend for Fake {
         if state.open > 0 {
             return Err("OPTICAL_DRIVE_BUSY");
         }
-        if state.generation != generation {
-            return Err("OPTICAL_DISC_CHANGED");
-        }
+        // As a pass's end: an empty drive is a removed disc first.
         if current == DriveState::Empty {
             return Err("OPTICAL_DISC_REMOVED");
+        }
+        if state.generation != generation {
+            return Err("OPTICAL_DISC_CHANGED");
         }
         if current != DriveState::Ready {
             return Err("OPTICAL_DISC_UNREADABLE");
@@ -236,66 +221,172 @@ impl DiscFolder for Folder {
     }
 }
 
-/// A fixture read holds the device until every copy finishes or is cancelled.
-pub struct FakeRead {
-    folder: Folder,
-    files: Vec<DiscFile>,
-    generation: u64,
+/// What the fake reader does wrong. Paths are disc paths.
+#[derive(Debug, Clone, Default)]
+pub struct FakeFaults {
+    /// End at once with this, writing nothing (a reader that cannot open
+    /// the disc or lacks its keys).
+    pub refuse: Option<PassEnd>,
+    /// End with this just before copying this file.
+    pub end_before: Option<(String, PassEnd)>,
+    /// Zero-fill this many leading bytes of a file and report them.
+    pub damaged: BTreeMap<String, u64>,
+    /// Report no file's unreadable bytes, as a reader that cannot tell.
+    pub unknown_damage: bool,
+    /// Report no file events; the files are taken when the copy ends.
+    pub no_file_events: bool,
+    /// Stop before copying a file until told (a slow reader).
+    pub gate: Option<FakeGate>,
+    /// Leave this file out, finishing as if it had copied everything.
+    pub skip: Option<String>,
 }
 
-impl FakeRead {
-    pub fn check_media(&self) -> Result<(), PassEnd> {
-        let drive = self.folder.0.state(ID).ok_or(PassEnd::PassDiscRemoved)?;
-        if drive.state == DriveState::Empty {
-            return Err(PassEnd::PassDiscRemoved);
-        }
-        if drive.generation != self.generation {
-            return Err(PassEnd::PassDiscChanged);
-        }
-        if drive.state != DriveState::Reading {
-            return Err(Invalid);
-        }
-        Ok(())
+/// The fake reader rings `reached` before copying `path`, then waits for
+/// `open`.
+#[derive(Debug, Clone)]
+pub struct FakeGate {
+    pub path: String,
+    pub reached: Arc<Notify>,
+    pub open: Arc<Notify>,
+}
+
+/// The test reader: copies the synthetic disc's tree from the fake drive's
+/// folder. It is the only reader adapter there is.
+#[derive(Debug, Clone)]
+pub struct FakeReader {
+    pub kind: ReaderKind,
+    pub ready: bool,
+    pub missing: ReaderMissing,
+    /// Whether it is used for DVDs (MakeMKV is not).
+    pub dvd: bool,
+    pub faults: FakeFaults,
+}
+
+impl FakeReader {
+    pub fn new(kind: ReaderKind) -> Self {
+        Self { kind, ready: true, missing: ReaderMissing::None, dvd: true, faults: FakeFaults::default() }
+    }
+}
+
+impl ReaderAdapter for FakeReader {
+    fn kind(&self) -> ReaderKind {
+        self.kind
     }
 
-    /// Copy a verified listing entry, never a caller-supplied path. A
-    /// synthetic damaged prefix is zero-filled and its length returned.
-    pub fn copy_file(
-        &self,
-        index: usize,
-        mut output: impl std::io::Write,
-        damaged: u64,
-        mut progress: impl FnMut(u64) -> Result<(), PassEnd>,
-    ) -> Result<u64, PassEnd> {
-        self.check_media()?;
-        let file = self.files.get(index).ok_or(PassEnd::PassRefused)?;
-        let mut path = self.folder.0.root.clone();
-        // A test can replace a fixture between files. Recheck every path
-        // component below the fixture root before opening the next stream.
-        let mut parts = file.path.split('/').peekable();
-        while let Some(component) = parts.next() {
-            path.push(component);
-            let metadata = fs::symlink_metadata(&path).map_err(|_| Invalid)?;
-            if !(if parts.peek().is_some() { metadata.is_dir() } else { metadata.is_file() }) {
-                return Err(Invalid);
+    fn check(&self) -> Reader {
+        Reader { kind: self.kind, version: Some("synthetic-fixture".into()), ready: self.ready, missing: self.missing }
+    }
+
+    fn reads(&self, format: DiscFormat) -> bool {
+        format != DiscFormat::Dvd || self.dvd
+    }
+
+    fn per_file(&self) -> bool {
+        !self.faults.no_file_events
+    }
+
+    fn copy(&self, drive: &DriveTarget, into: &Path, events: mpsc::UnboundedSender<ReaderEvent>, cancel: CancellationToken) -> Copy {
+        let (root, into, faults) = (drive.device.clone(), into.to_owned(), self.faults.clone());
+        Box::pin(async move { copy_tree(root, into, faults, events, cancel).await.unwrap_or_else(Copied::ended) })
+    }
+}
+
+async fn copy_tree(
+    root: PathBuf,
+    into: PathBuf,
+    faults: FakeFaults,
+    events: mpsc::UnboundedSender<ReaderEvent>,
+    cancel: CancellationToken,
+) -> Result<Copied, PassEnd> {
+    if let Some(end) = faults.refuse {
+        return Ok(Copied::ended(end));
+    }
+    let tree = root.clone();
+    let files = tokio::task::spawn_blocking(move || walk(&tree)).await.map_err(|_| PassEnd::PassWorkerError)??;
+    let total = files.iter().map(|(_, length)| length).sum::<u64>();
+    let mut done = 0;
+    let mut results = Vec::new();
+    for (path, length) in files {
+        if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
+            return Ok(Copied { end: faults.end_before.unwrap().1, files: results });
+        }
+        if let Some(gate) = faults.gate.as_ref().filter(|g| g.path == path) {
+            gate.reached.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results }),
+                _ = gate.open.notified() => {}
             }
         }
-        let mut input = fs::File::open(path).map_err(|_| Invalid)?;
-        let mut written = 0;
-        let mut buffer = vec![0; 128 * 1024];
-        while written < file.length {
-            progress(written)?;
-            let n = (file.length - written).min(buffer.len() as u64) as usize;
-            input.read_exact(&mut buffer[..n]).map_err(|_| Invalid)?;
-            buffer[..damaged.saturating_sub(written).min(n as u64) as usize].fill(0);
-            output.write_all(&buffer[..n]).map_err(|_| PassEnd::PassReaderFailed)?;
-            written += n as u64;
+        if faults.skip.as_deref() == Some(path.as_str()) {
+            continue;
         }
-        if input.read(&mut [0]).map_err(|_| Invalid)? != 0 {
-            return Err(PassEnd::PassDiscChanged);
+        let damaged = faults.damaged.get(&path).copied().unwrap_or(0).min(length);
+        let (source, target, stop, sink) = (root.join(&path), into.join(&path), cancel.clone(), events.clone());
+        let base = done;
+        let copied = tokio::task::spawn_blocking(move || {
+            copy_file(&source, &target, length, damaged, &stop, |n| {
+                let _ = sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
+            })
+        })
+        .await
+        .map_err(|_| PassEnd::PassWorkerError)?;
+        if let Err(end) = copied {
+            return Ok(Copied { end, files: results });
         }
-        progress(written)?;
-        self.check_media()?;
-        Ok(damaged.min(written))
+        done += length;
+        let bytes_unreadable = (!faults.unknown_damage).then_some(damaged);
+        if !faults.no_file_events {
+            let _ = events.send(ReaderEvent::FileDone { path: path.clone(), bytes_unreadable });
+        }
+        results.push(FileResult { path, complete: true, bytes_unreadable });
     }
+    Ok(Copied { end: PassEnd::PassDone, files: results })
+}
+
+/// Every file of the disc's tree, in path order, as a reader that walks
+/// the whole disc.
+fn walk(root: &Path) -> Result<Vec<(String, u64)>, PassEnd> {
+    let mut pending = vec![String::new()];
+    let mut files = Vec::new();
+    while let Some(prefix) = pending.pop() {
+        for entry in fs::read_dir(root.join(&prefix)).map_err(|_| PassEnd::PassReaderCannotOpen)? {
+            let entry = entry.map_err(|_| PassEnd::PassReaderFailed)?;
+            let name = entry.file_name().into_string().map_err(|_| PassEnd::PassReaderFailed)?;
+            let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let kind = entry.file_type().map_err(|_| PassEnd::PassReaderFailed)?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                files.push((path, entry.metadata().map_err(|_| PassEnd::PassReaderFailed)?.len()));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Copy as a reader does: into `<name>.partial`, renamed when complete.
+fn copy_file(source: &Path, target: &Path, length: u64, damaged: u64, stop: &CancellationToken, progress: impl Fn(u64)) -> Result<(), PassEnd> {
+    let failed = |_| PassEnd::PassReaderFailed;
+    fs::create_dir_all(target.parent().ok_or(PassEnd::PassReaderFailed)?).map_err(failed)?;
+    let mut partial = target.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let mut input = fs::File::open(source).map_err(failed)?;
+    let mut output = fs::File::create_new(&partial).map_err(failed)?;
+    let mut written = 0;
+    let mut buffer = vec![0; 128 * 1024];
+    while written < length {
+        if stop.is_cancelled() {
+            return Err(PassEnd::PassCancelled);
+        }
+        let n = (length - written).min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..n]).map_err(failed)?;
+        buffer[..damaged.saturating_sub(written).min(n as u64) as usize].fill(0);
+        output.write_all(&buffer[..n]).map_err(failed)?;
+        written += n as u64;
+        progress(written);
+    }
+    drop(output);
+    fs::rename(partial, target).map_err(failed)
 }

@@ -1,120 +1,286 @@
-//! A synthetic disc read holds the same drive reservation as navigation.
-//! Only worker-generated run and index names are ever used in scratch.
+//! The disc read pass: the pass's readers in order, with one fallback rule.
+//! A reader moves on to the next only after it ended unavailable, without
+//! keys, unable to open the disc or failed, when the next one is usable for
+//! the disc and no file of this run has been accepted. Each reader is tried
+//! at most once and starts on an empty tree, so two readers' output never
+//! mixes. A damaged, removed or changed disc is never a reason to fall back.
+//!
+//! The reader writes the disc's tree under the run folder. Only files of
+//! the pass's listing are uploaded, from the listing's own paths, never
+//! from a path the reader names.
 use super::*;
-use scryer_transcode_command::{DiscRead, ReaderKind};
+use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
+use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
-use scryer_transcode_optical::FakeRead;
+use scryer_transcode_optical::reader::{Copied, DriveTarget, ReaderAdapter, ReaderEvent, falls_back, format_of};
+
+/// The reader's tree within the run folder.
+const TREE: &str = "tree";
+
+/// One reader's copy as it goes.
+struct Copying<'a> {
+    files: &'a [DiscFile],
+    tree: PathBuf,
+    kind: ReaderKind,
+    uploaded: Vec<bool>,
+    /// Unreadable bytes by index; None inside: the reader cannot tell.
+    unreadable: BTreeMap<u32, Option<u64>>,
+    /// Bytes the reader has copied, for its stall bound.
+    done: Arc<AtomicU64>,
+    removed: u64,
+    notice: Option<(u64, Instant)>,
+}
+
+impl Copying<'_> {
+    /// The listing index of a path the reader named.
+    fn index(&self, path: &str) -> Option<usize> {
+        self.files.iter().position(|f| f.path == path).or_else(|| self.files.iter().position(|f| f.path.eq_ignore_ascii_case(path)))
+    }
+
+    fn set_unreadable(&mut self, index: usize, bytes: Option<u64>) {
+        if bytes == Some(0) {
+            self.unreadable.remove(&(index as u32));
+        } else {
+            self.unreadable.insert(index as u32, bytes);
+        }
+    }
+}
 
 impl Worker {
     pub(super) async fn read_disc(self: &Arc<Self>, h: &HeldJob, run: u32, read: &DiscRead, dir: &Path, report: &mut PassReport) -> PassEnd {
         let JobSource::Drive(source) = &h.source else { return PassEnd::PassRefused };
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
-        if read.readers.first() != Some(&ReaderKind::FreeMkv) {
-            return PassEnd::PassReaderUnavailable;
-        }
-        let (source, files, stop) = (source.clone(), read.files.clone(), h.cancel.clone());
-        let reader = match tokio::task::spawn_blocking(move || inv.fake_read(&source, files, || stop.is_cancelled())).await {
-            Ok(Ok(reader)) => reader,
-            Ok(Err(end)) => return end,
+        let target = match self.prepare_read(h, &inv, source, &read.files).await {
+            Ok(target) => target,
+            Err(end) => return end,
+        };
+        // The whole disc must fit at once: a reader without file events
+        // holds every file until it ends.
+        let need = read.files.iter().fold(self.cfg.scratch_floor_bytes, |n, f| n.saturating_add(f.length));
+        let scratch = self.cfg.scratch.clone();
+        match tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await {
+            Ok(Some((_, free))) if free >= need => {}
+            Ok(_) => return PassEnd::PassScratchLow,
             Err(_) => return PassEnd::PassWorkerError,
-        };
-        let end = match self.copy_files(reader, h, run, read, dir, report).await {
-            Ok(()) if report.unreadable.is_empty() => PassEnd::PassDone,
-            Ok(()) => PassEnd::PassDiscUnreadable,
-            Err(end) => end,
-        };
-        report.tried.push(ReaderAttempt { reader: ReaderKind::FreeMkv, end });
-        end
+        }
+        let format = format_of(read.files.iter().map(|f| f.path.as_str()));
+        let mut order: Vec<ReaderKind> = Vec::new();
+        for kind in &read.readers {
+            if !order.contains(kind) {
+                order.push(*kind);
+            }
+        }
+        let mut end: Option<PassEnd> = None;
+        for kind in order {
+            if let Some(e) = end
+                && (!falls_back(e) || report.reader.is_some())
+            {
+                break;
+            }
+            let adapter = match usable(&inv, kind, format).await {
+                Ok(adapter) => adapter,
+                // The first reader's own end; a later one that cannot be
+                // used is never started and leaves the end as it was.
+                Err(e) if end.is_none() => {
+                    report.tried.push(ReaderAttempt { reader: kind, end: e });
+                    end = Some(e);
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let e = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, report).await;
+            report.tried.push(ReaderAttempt { reader: kind, end: e });
+            end = Some(e);
+        }
+        end.unwrap_or(PassEnd::PassReaderUnavailable)
     }
 
-    async fn copy_files(
-        self: &Arc<Self>,
-        mut reader: FakeRead,
+    /// The disc is the job's by generation and fingerprint, and its stream
+    /// files are the pass's listing, before any reader starts.
+    async fn prepare_read(&self, h: &HeldJob, inv: &Inventory, source: &DriveSource, files: &[DiscFile]) -> Result<DriveTarget, PassEnd> {
+        let (inv, source, files) = (inv.clone(), source.clone(), files.to_vec());
+        let steps = Arc::new(AtomicU64::new(0));
+        let counted = steps.clone();
+        let work = Work::blocking(move |stop| {
+            inv.prepare_read(&source, &files, || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                stop.is_cancelled()
+            })
+        });
+        self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), || steps.load(Ordering::Relaxed)).await?
+    }
+
+    /// One reader from an empty tree to its end.
+    #[allow(clippy::too_many_arguments)]
+    async fn with_reader(
+        &self,
         h: &HeldJob,
         run: u32,
         read: &DiscRead,
+        inv: &Inventory,
+        source: &DriveSource,
+        target: &DriveTarget,
+        adapter: Arc<dyn ReaderAdapter>,
         dir: &Path,
         report: &mut PassReport,
-    ) -> Result<(), PassEnd> {
-        let faults = &self.cfg.optical.faults;
-        let total = read.files.iter().map(|file| file.length).sum::<u64>();
-        let mut copied = 0;
-        let mut last = None;
-        let root = dir.to_owned();
-        tokio::task::spawn_blocking(move || private_dir(&root)).await.map_err(|_| PassEnd::PassWorkerError)?.map_err(|_| PassEnd::PassScratchLow)?;
-        for (index, file) in read.files.iter().enumerate() {
-            let final_file = index + 1 == read.files.len();
-            let index = index as u32;
-            if let Some((at, gate)) = &faults.pause_before
-                && *at == index
-            {
-                tokio::select! {
-                    _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
-                    ready = tokio::time::timeout(self.cfg.timeouts.pass_stall, gate.notified()) => ready.map_err(|_| PassEnd::PassStalled)?,
-                }
+    ) -> PassEnd {
+        let tree = dir.join(TREE);
+        let fresh = tree.clone();
+        let cleared = tokio::task::spawn_blocking(move || {
+            match std::fs::remove_dir_all(&fresh) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
             }
-            if h.cancel.is_cancelled() {
-                return Err(PassEnd::PassCancelled);
-            }
-            if faults.fail_at == Some(index) {
-                return Err(PassEnd::PassReaderFailed);
-            }
-            let damaged = faults.damaged_prefix.get(&index).copied().unwrap_or(0);
-            let path = dir.join(format!("stream-{index}"));
-            let (worker, job, stop, length) = (self.clone(), h.job.clone(), h.cancel.clone(), file.length);
-            let result = tokio::task::spawn_blocking(move || {
-                let need = worker.cfg.scratch_floor_bytes.saturating_add(length);
-                if sysinfo::disk_space(&worker.cfg.scratch).is_none_or(|(_, free)| free < need) {
-                    return Err(PassEnd::PassScratchLow);
-                }
-                let output = std::fs::File::create_new(path).map_err(|_| PassEnd::PassReaderFailed)?;
-                let bytes = reader.copy_file(index as usize, output, damaged, |done| {
-                    if stop.is_cancelled() {
-                        return Err(PassEnd::PassCancelled);
-                    }
-                    let bytes = copied + done;
-                    let finished = final_file && done == length;
-                    if last.is_none_or(|(previous, at): (u64, Instant)| {
-                        bytes > previous && (finished || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS))
-                    }) {
-                        worker.notify(Notice::PassProgress { job: job.clone(), run, encoded_us: 0, read_bytes: Some(bytes), total_bytes: Some(total) });
-                        last = Some((bytes, Instant::now()));
-                    }
-                    Ok(())
-                })?;
-                Ok((reader, bytes, last))
-            })
-            .await
-            .map_err(|_| PassEnd::PassWorkerError)??;
-            let damaged;
-            (reader, damaged, last) = result;
-            copied += file.length;
-            let retained = if faults.defer_file_events { copied } else { file.length };
-            report.peak_scratch_bytes = report.peak_scratch_bytes.max(retained);
-            if faults.unverified {
-                report.unreadable.push(Unreadable { index, bytes: None });
-            } else if damaged != 0 {
-                report.unreadable.push(Unreadable { index, bytes: Some(damaged) });
-            }
-            if !faults.defer_file_events {
-                self.upload_stream(h, run, index, dir, report).await?;
-            }
+            private_dir(&fresh)
+        });
+        match cleared.await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return PassEnd::PassScratchLow,
+            Err(_) => return PassEnd::PassWorkerError,
         }
-        drop(reader);
-        if faults.defer_file_events {
-            for index in 0..read.files.len() as u32 {
-                self.upload_stream(h, run, index, dir, report).await?;
-            }
+        let mut c = Copying {
+            files: &read.files,
+            tree: tree.clone(),
+            kind: adapter.kind(),
+            uploaded: vec![false; read.files.len()],
+            unreadable: BTreeMap::new(),
+            done: Arc::default(),
+            removed: 0,
+            notice: None,
+        };
+        let end = match self.copy(h, run, target, adapter.as_ref(), &mut c, report).await {
+            Ok(copied) => self.finish(h, run, copied, &mut c, report).await,
+            Err(end) => end,
+        };
+        if matches!(end, PassEnd::PassCancelled | PassEnd::PassUploadFailed | PassEnd::PassWorkerError | PassEnd::PassStopTimedOut) {
+            return end;
         }
-        Ok(())
+        // A disc taken out or swapped explains any reader's end.
+        let (inv, source) = (inv.clone(), source.clone());
+        match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
+            Ok(Ok(())) => end,
+            Ok(Err(disc)) => disc,
+            Err(_) => PassEnd::PassWorkerError,
+        }
     }
 
-    async fn upload_stream(&self, h: &HeldJob, run: u32, index: u32, dir: &Path, report: &mut PassReport) -> Result<(), PassEnd> {
+    /// Run the reader, supervised like ffmpeg, uploading each file it
+    /// reports done.
+    async fn copy(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        target: &DriveTarget,
+        adapter: &dyn ReaderAdapter,
+        c: &mut Copying<'_>,
+        report: &mut PassReport,
+    ) -> Result<Copied, PassEnd> {
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (target, tree) = (target.clone(), c.tree.clone());
+        let work = Work::task(|stop| adapter.copy(&target, &tree, events, stop));
+        let abort = CancellationToken::new();
+        let done = c.done.clone();
+        let supervised = self.supervise_work(h, "the disc reader", work, &abort, move || done.load(Ordering::Relaxed));
+        tokio::pin!(supervised);
+        let mut failed = None;
+        let copied = loop {
+            tokio::select! {
+                copied = &mut supervised => break copied,
+                Some(event) = received.recv(), if failed.is_none() => {
+                    if let Err(end) = self.on_event(h, run, event, c, report).await {
+                        failed = Some(end);
+                        abort.cancel();
+                    }
+                }
+            }
+        };
+        // Events sent before the reader ended.
+        while failed.is_none()
+            && let Ok(event) = received.try_recv()
+        {
+            if let Err(end) = self.on_event(h, run, event, c, report).await {
+                failed = Some(end);
+            }
+        }
+        match failed {
+            Some(end) => Err(end),
+            None => copied,
+        }
+    }
+
+    async fn on_event(&self, h: &HeldJob, run: u32, event: ReaderEvent, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
+        match event {
+            ReaderEvent::Progress { bytes_done, bytes_total } => {
+                c.done.fetch_max(bytes_done, Ordering::Relaxed);
+                report.peak_scratch_bytes = report.peak_scratch_bytes.max(bytes_done.saturating_sub(c.removed));
+                let due = c.notice.is_none_or(|(previous, at)| {
+                    bytes_done > previous && (bytes_done == bytes_total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS))
+                });
+                if due {
+                    self.notify(Notice::PassProgress { job: h.job.clone(), run, encoded_us: 0, read_bytes: Some(bytes_done), total_bytes: Some(bytes_total) });
+                    c.notice = Some((bytes_done, Instant::now()));
+                }
+                Ok(())
+            }
+            ReaderEvent::FileDone { path, bytes_unreadable } => {
+                // Files outside the listing stay in scratch and go with it.
+                let Some(index) = c.index(&path) else { return Ok(()) };
+                if c.uploaded[index] {
+                    return Ok(());
+                }
+                c.set_unreadable(index, bytes_unreadable);
+                self.upload_file(h, run, index, c, report).await
+            }
+        }
+    }
+
+    /// The reader ended by itself, which alone is not success: every listed
+    /// file must be there, complete and of its listed length, before the
+    /// rest go up. A file with unreadable bytes still goes up, and is listed.
+    async fn finish(&self, h: &HeldJob, run: u32, copied: Copied, c: &mut Copying<'_>, report: &mut PassReport) -> PassEnd {
+        if copied.end != PassEnd::PassDone {
+            return copied.end;
+        }
+        let mut results = vec![None; c.files.len()];
+        for file in &copied.files {
+            if let Some(index) = c.index(&file.path) {
+                results[index] = Some((file.complete, file.bytes_unreadable));
+            }
+        }
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Some((true, bytes)) => c.set_unreadable(index, bytes),
+                _ if c.uploaded[index] => {}
+                _ => return PassEnd::PassReaderFailed,
+            }
+        }
+        for index in 0..c.files.len() {
+            if !c.uploaded[index]
+                && let Err(end) = self.upload_file(h, run, index, c, report).await
+            {
+                return end;
+            }
+        }
+        report.unreadable = c.unreadable.iter().map(|(&index, &bytes)| Unreadable { index, bytes }).collect();
+        if report.unreadable.is_empty() { PassEnd::PassDone } else { PassEnd::PassDiscUnreadable }
+    }
+
+    /// Upload listed file `index` from the reader's tree and remove it once
+    /// Scryer has accepted it.
+    async fn upload_file(&self, h: &HeldJob, run: u32, index: usize, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
         if h.cancel.is_cancelled() {
             return Err(PassEnd::PassCancelled);
         }
-        let path = dir.join(format!("stream-{index}"));
-        let target = Target::Disc { run, index };
+        let file = &c.files[index];
+        let path = file.path.split('/').fold(c.tree.clone(), |p, part| p.join(part));
+        let check = path.clone();
+        let length = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(check).ok().filter(|m| m.is_file()).map(|m| m.len()))
+            .await
+            .map_err(|_| PassEnd::PassWorkerError)?;
+        if length != Some(file.length) {
+            return Err(PassEnd::PassReaderFailed);
+        }
+        let target = Target::Disc { run, index: index as u32 };
         tokio::select! {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
             result = self.links.upload(&h.job, target, &path, &h.cancel, self.cfg.timeouts.pass_stall) => {
@@ -124,7 +290,28 @@ impl Worker {
             }
         }
         // The receiver has accepted the file even if local cleanup fails.
-        report.reader = Some(ReaderKind::FreeMkv);
+        c.uploaded[index] = true;
+        c.removed += file.length;
+        report.reader = Some(c.kind);
         tokio::fs::remove_file(path).await.map_err(|_| PassEnd::PassWorkerError)
     }
+}
+
+/// The adapter for `kind`, when it can be used for this disc.
+async fn usable(inv: &Inventory, kind: ReaderKind, format: DiscFormat) -> Result<Arc<dyn ReaderAdapter>, PassEnd> {
+    let adapter = inv.reader(kind).ok_or(PassEnd::PassReaderUnavailable)?;
+    let checked = adapter.clone();
+    // A check reads files only, never the reader.
+    let state = tokio::task::spawn_blocking(move || checked.check()).await.map_err(|_| PassEnd::PassWorkerError)?;
+    if !state.ready {
+        return Err(match state.missing {
+            ReaderMissing::Keys => PassEnd::PassReaderKeysMissing,
+            ReaderMissing::Registration => PassEnd::PassReaderRegistrationRequired,
+            _ => PassEnd::PassReaderUnavailable,
+        });
+    }
+    if !adapter.reads(format) {
+        return Err(PassEnd::PassReaderUnavailable);
+    }
+    Ok(adapter)
 }

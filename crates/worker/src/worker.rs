@@ -154,7 +154,6 @@ const NOTICE_QUEUE: usize = 16;
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
 mod optical;
-#[cfg(any(test, feature = "optical-fake"))]
 mod read;
 
 struct Facts {
@@ -1814,9 +1813,17 @@ impl Worker {
     /// on the job's cancel, or after the stall limit with no change in
     /// `activity`. Work that does not end within the stop bound holds the
     /// job's resource until it ends ([`Self::wait_out`]).
-    async fn supervise_work<T: Send + 'static>(&self, h: &HeldJob, what: &str, mut work: Work<T>, activity: impl Fn() -> u64) -> Result<T, PassEnd> {
-        let (abort, quit, watch) = (CancellationToken::new(), CancellationToken::new(), PassWatch::default());
-        let s = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall: self.cfg.timeouts.pass_stall };
+    /// `abort` stops it too, for a failure beside it (an upload).
+    async fn supervise_work<T: Send + 'static>(
+        &self,
+        h: &HeldJob,
+        what: &str,
+        mut work: Work<T>,
+        abort: &CancellationToken,
+        activity: impl Fn() -> u64,
+    ) -> Result<T, PassEnd> {
+        let (quit, watch) = (CancellationToken::new(), PassWatch::default());
+        let s = Supervision { cancel: &h.cancel, abort, quit: &quit, watch: &watch, stall: self.cfg.timeouts.pass_stall };
         let stop_wait = self.cfg.timeouts.stop_wait;
         let supervised = supervise_within(&mut work, s, stop_wait, || Activity([activity(), 0, 0, 0, 0]), || std::future::ready(())).await;
         let end = match supervised.ended {
@@ -1953,9 +1960,10 @@ impl Worker {
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run).await,
-                        #[cfg(any(test, feature = "optical-fake"))]
-                        PassKind::DiscRead if let Some(read) = &spec.disc_read => self.read_disc(h, run, read, dir, report).await,
-                        PassKind::DiscRead => PassEnd::PassReaderUnavailable,
+                        PassKind::DiscRead => match &spec.disc_read {
+                            Some(read) => self.read_disc(h, run, read, dir, report).await,
+                            None => PassEnd::PassRefused,
+                        },
                         _ => PassEnd::PassRefused,
                     }
                 };

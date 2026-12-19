@@ -1,0 +1,148 @@
+//! Disc readers. A reader writes a disc's decrypted file tree (`BDMV` or
+//! `VIDEO_TS`) under a folder it is given and reports what it did as typed
+//! events and a typed outcome; nothing is ever inferred from its text.
+//!
+//! An adapter that runs a child process (a helper, a vendor executable)
+//! returns a future that starts it, supervises nothing itself and ends when
+//! the child has: the worker supervises the future as it supervises ffmpeg,
+//! stopping it on a cancel or a stall through the token it was given.
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+
+use scryer_transcode_command::ReaderKind;
+use scryer_transcode_link::checkin::{DiscFormat, Reader};
+use scryer_transcode_link::messages::PassEnd;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// The drive a reader reads. Paths stay on the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveTarget {
+    pub drive: String,
+    pub generation: u64,
+    /// The block device, mounted volume or drive letter.
+    pub device: PathBuf,
+    /// The generic SCSI node, where the platform has one (Linux `/dev/sgN`).
+    pub generic: Option<PathBuf>,
+}
+
+/// What a reader reports while it copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderEvent {
+    Progress {
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    /// A file is written in full under its disc path. `bytes_unreadable` is
+    /// None when the reader cannot tell.
+    FileDone {
+        path: String,
+        bytes_unreadable: Option<u64>,
+    },
+}
+
+/// A reader's result for one file it wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileResult {
+    /// The path within the disc, as the reader names it: untrusted until
+    /// matched against the navigation listing.
+    pub path: String,
+    pub complete: bool,
+    /// Bytes it could not read (zero-filled). None when it cannot tell.
+    pub bytes_unreadable: Option<u64>,
+}
+
+/// How a copy ended. `end` is [`PassEnd::PassDone`] when the reader
+/// finished by itself, which alone is not success: the files decide that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Copied {
+    pub end: PassEnd,
+    pub files: Vec<FileResult>,
+}
+
+impl Copied {
+    pub fn ended(end: PassEnd) -> Self {
+        Self { end, files: Vec::new() }
+    }
+}
+
+pub type Copy = Pin<Box<dyn Future<Output = Copied> + Send>>;
+
+pub trait ReaderAdapter: Send + Sync {
+    fn kind(&self) -> ReaderKind;
+
+    /// Installed and has what it needs (key file, registration). Reads files
+    /// only; it never executes a reader. Whether it can open a given disc is
+    /// learned from the read itself.
+    fn check(&self) -> Reader;
+
+    /// Whether it is used for a disc of this format at all.
+    fn reads(&self, format: DiscFormat) -> bool;
+
+    /// Whether it reports [`ReaderEvent::FileDone`]. Without that, its files
+    /// are taken when it ends.
+    fn per_file(&self) -> bool;
+
+    /// Write the disc's file tree under `into`, emitting events, until done
+    /// or `cancel` is cancelled.
+    fn copy(&self, drive: &DriveTarget, into: &Path, events: mpsc::UnboundedSender<ReaderEvent>, cancel: CancellationToken) -> Copy;
+}
+
+/// The format of a disc from its stream listing.
+pub fn format_of<'a>(paths: impl IntoIterator<Item = &'a str>) -> DiscFormat {
+    let mut format = DiscFormat::Unknown;
+    for path in paths {
+        let top = path.split('/').next().unwrap_or_default();
+        let this = if top.eq_ignore_ascii_case("BDMV") {
+            DiscFormat::BluRay
+        } else if top.eq_ignore_ascii_case("VIDEO_TS") {
+            DiscFormat::Dvd
+        } else {
+            return DiscFormat::Unknown;
+        };
+        if format != DiscFormat::Unknown && format != this {
+            return DiscFormat::Unknown;
+        }
+        format = this;
+    }
+    format
+}
+
+/// Whether `end` lets the next reader try the same disc.
+pub fn falls_back(end: PassEnd) -> bool {
+    matches!(end, PassEnd::PassReaderUnavailable | PassEnd::PassReaderKeysMissing | PassEnd::PassReaderCannotOpen | PassEnd::PassReaderFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disc_is_one_format_or_unknown() {
+        assert_eq!(format_of(["BDMV/STREAM/00001.m2ts", "bdmv/STREAM/00002.m2ts"]), DiscFormat::BluRay);
+        assert_eq!(format_of(["VIDEO_TS/VTS_01_1.VOB"]), DiscFormat::Dvd);
+        assert_eq!(format_of(["BDMV/STREAM/00001.m2ts", "VIDEO_TS/VTS_01_1.VOB"]), DiscFormat::Unknown);
+        assert_eq!(format_of(["OTHER/x"]), DiscFormat::Unknown);
+        assert_eq!(format_of([]), DiscFormat::Unknown);
+    }
+
+    #[test]
+    fn only_a_reader_failure_falls_back() {
+        for end in [PassEnd::PassReaderUnavailable, PassEnd::PassReaderKeysMissing, PassEnd::PassReaderCannotOpen, PassEnd::PassReaderFailed] {
+            assert!(falls_back(end));
+        }
+        for end in [
+            PassEnd::PassDone,
+            PassEnd::PassDiscChanged,
+            PassEnd::PassDiscRemoved,
+            PassEnd::PassDiscUnreadable,
+            PassEnd::PassReaderRegistrationRequired,
+            PassEnd::PassCancelled,
+            PassEnd::PassStalled,
+            PassEnd::PassUploadFailed,
+        ] {
+            assert!(!falls_back(end));
+        }
+    }
+}

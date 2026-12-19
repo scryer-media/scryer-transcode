@@ -88,6 +88,10 @@ impl Default for Intervals {
     }
 }
 
+/// The synthetic drive's readers, for tests that configure them.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeReader};
+
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {
     /// `--optical`: without it nothing else here has any effect.
@@ -105,20 +109,10 @@ pub struct OpticalConfig {
     pub makemkv_registered: bool,
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake: Option<PathBuf>,
+    /// The fake readers of the synthetic drive, in place of its default
+    /// one. Test controls, never link arguments.
     #[cfg(any(test, feature = "optical-fake"))]
-    pub faults: FixtureFaults,
-}
-
-/// Test controls are local to the synthetic reader, never link arguments.
-#[cfg(any(test, feature = "optical-fake"))]
-#[derive(Debug, Clone, Default)]
-pub struct FixtureFaults {
-    pub fail_at: Option<u32>,
-    pub damaged_prefix: std::collections::BTreeMap<u32, u64>,
-    /// The synthetic copy has no trustworthy per-file integrity result.
-    pub unverified: bool,
-    pub defer_file_events: bool,
-    pub pause_before: Option<(u32, std::sync::Arc<tokio::sync::Notify>)>,
+    pub fake_readers: Option<Vec<FakeReader>>,
 }
 
 #[derive(Debug, Clone)]

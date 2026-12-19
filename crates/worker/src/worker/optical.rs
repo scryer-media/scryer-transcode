@@ -30,7 +30,16 @@ pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
     }
     #[cfg(any(test, feature = "optical-fake"))]
     if let Some(root) = &config.fake {
-        return Some(if config.drives.is_empty() || config.drives.contains(root) { Inventory::fake(root.clone()) } else { Inventory::default() });
+        if !config.drives.is_empty() && !config.drives.contains(root) {
+            return Some(Inventory::default());
+        }
+        let fake = Inventory::fake(root.clone());
+        return Some(match &config.fake_readers {
+            Some(readers) => {
+                fake.with_readers(readers.iter().map(|r| Arc::new(r.clone()) as Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>).collect())
+            }
+            None => fake,
+        });
     }
     #[cfg(target_os = "linux")]
     let native = Inventory::linux(&config.drives, media_present);
@@ -104,7 +113,7 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        let data = match self.supervise_work(h, "the drive's navigation read", work, || steps.load(Ordering::Relaxed)).await {
+        let data = match self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), || steps.load(Ordering::Relaxed)).await {
             Ok(Ok(bytes)) => Bytes::from(bytes),
             Ok(Err(end)) | Err(end) => return end,
         };
@@ -209,7 +218,7 @@ mod tests {
             let h = worker.held.locked().job("nav").unwrap();
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let work = Work::blocking(move |_| blocked.recv().is_ok());
-            let end = worker.supervise_work(&h, "the drive read", work, || 0).await;
+            let end = worker.supervise_work(&h, "the drive read", work, &CancellationToken::new(), || 0).await;
             assert_eq!(end, Err(PassEnd::PassStopTimedOut));
             let stuck = h.stuck.locked().take().expect("the read is held");
             assert_eq!(stuck.what, "the drive read");

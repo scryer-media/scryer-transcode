@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use mediaprobe::DiscReader;
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
-use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES, Reader};
+use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
 use scryer_transcode_link::messages::PassEnd;
 use tokio::sync::watch;
 
 use crate::linux::{self, Access, Media};
+use crate::reader::DriveTarget;
 use crate::{DiscFolder, DriveBackend, Inventory, navigation::contents_required};
 
 struct Linux {
@@ -127,10 +128,6 @@ impl DriveBackend for Linux {
         self.devices().map(|d| describe(d.id.clone(), self.media(&d).ok())).collect()
     }
 
-    fn readers(&self) -> Vec<Reader> {
-        Vec::new()
-    }
-
     fn state(&self, drive: &str) -> Option<Drive> {
         let d = self.devices().find(|d| d.id == drive)?;
         Some(describe(d.id.clone(), self.media(&d).ok()))
@@ -166,6 +163,13 @@ impl DriveBackend for Linux {
             return Err(PassEnd::PassDiscChanged);
         }
         Ok(Box::new(Folder(Rc::new(RefCell::new(reader.map_err(read_error)?)))))
+    }
+
+    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
+        let device = self.devices().find(|d| d.id == drive).ok_or(PassEnd::PassDiscRemoved)?;
+        let current = describe(device.id.clone(), Some(self.media(&device).map_err(read_error)?));
+        crate::disc_end(&current, generation)?;
+        Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
