@@ -423,25 +423,30 @@ impl Leases {
     /// check-in. Drive jobs have an empty handle, zero source bytes and a
     /// fresh lease per run. Repeating the same grant resumes its uploads.
     pub fn allow_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, checkin: &crate::checkin::CheckIn) -> bool {
-        if spec.validate().is_err() {
-            return false;
-        }
         let optical = !checkin.optical_off && checkin.optical.as_ref().is_some_and(|o| o.contract == crate::checkin::OPTICAL_CONTRACT);
-        let targets = match spec.kind {
+        Self::pass_targets(spec, optical, checkin.previews).is_some_and(|t| self.allow_targets(worker, job, run, t))
+    }
+
+    /// Authorize a validated disc read pass from the enabled optical
+    /// inventory when the caller retains only this section of the check-in,
+    /// as [`allow_pass`](Self::allow_pass) would grant it.
+    pub fn allow_disc_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
+        spec.kind == PassKind::DiscRead
+            && Self::pass_targets(spec, optical.contract == crate::checkin::OPTICAL_CONTRACT, false).is_some_and(|t| self.allow_targets(worker, job, run, t))
+    }
+
+    /// The targets a validated pass opens, given whether the worker reads
+    /// discs and makes previews; `None` when it opens none.
+    fn pass_targets(spec: &PassSpec, optical: bool, previews: bool) -> Option<RunTargets> {
+        spec.validate().ok()?;
+        Some(match spec.kind {
             PassKind::DiscNavigation if optical => RunTargets::Navigation,
-            PassKind::DiscRead if optical => {
-                let Some(read) = &spec.disc_read else { return false };
-                RunTargets::Disc(read.files.iter().map(|f| f.length).collect())
-            }
-            PassKind::Stills if checkin.previews => match &spec.stills {
-                Some(s) => RunTargets::Stills(s.sheets()),
-                None => return false,
-            },
-            PassKind::PreviewClip if checkin.previews => RunTargets::Clip,
+            PassKind::DiscRead if optical => RunTargets::Disc(spec.disc_read.as_ref()?.files.iter().map(|f| f.length).collect()),
+            PassKind::Stills if previews => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
+            PassKind::PreviewClip if previews => RunTargets::Clip,
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
-            _ => return false,
-        };
-        self.allow_targets(worker, job, run, targets)
+            _ => return None,
+        })
     }
 
     fn allow_targets(&self, worker: &str, job: &str, run: u32, targets: RunTargets) -> bool {
@@ -1185,6 +1190,33 @@ mod tests {
         assert!(l.authorize(W, file(0)).is_err());
         assert_eq!(l.upload_counts(W, "read").unwrap().bytes, 0);
         assert_eq!(l.received(&video), Some(10));
+    }
+
+    /// The optical section alone grants a disc read as the whole check-in
+    /// does, and nothing else.
+    #[test]
+    fn a_disc_read_is_granted_from_the_optical_section_alone() {
+        let optical = crate::checkin::tests::optical();
+        let read = optical_spec(r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[{"path":"BDMV/STREAM/00001.m2ts","length":5}]}}"#);
+        let nav = optical_spec(r#"{"kind":"disc_navigation"}"#);
+        let l = leases();
+        let grant = |budget| l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: budget });
+        let file = Route::UploadFinish { job: "read".into(), target: Target::Disc { run: 0, index: 0 } };
+        assert!(!l.allow_disc_read(W, "read", 0, &read, &optical));
+        grant(6);
+        assert!(!l.allow_disc_read(W, "read", 0, &read, &optical));
+        grant(5);
+        assert!(!l.allow_disc_read(W, "read", 0, &nav, &optical));
+        let mut stale = optical.clone();
+        stale.contract += 1;
+        assert!(!l.allow_disc_read(W, "read", 0, &read, &stale));
+        assert!(l.authorize(W, file.clone()).is_err());
+        assert!(l.allow_disc_read(W, "read", 0, &read, &optical));
+        assert!(l.authorize(W, file).is_ok());
+        // The same grant through the check-in resumes it.
+        let mut c = crate::checkin::tests::sample();
+        c.optical = Some(optical);
+        assert!(l.allow_pass(W, "read", 0, &read, &c));
     }
 
     /// Nothing that names a job, handle, target or run resolves unless the
