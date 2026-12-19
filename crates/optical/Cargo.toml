@@ -3,7 +3,8 @@ name = "scryer-transcode-optical"
 description = "Optical drive inventory and bounded disc navigation for the Scryer transcode worker."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# mediaprobe needs 1.97.1.
+rust-version = "1.97.1"
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,11 +13,13 @@ repository.workspace = true
 # Synthetic directories are only available in explicit test builds.
 optical-fake = []
 
-[target.'cfg(unix)'.dependencies]
-mediaprobe-disc-reader = { path = "../../../mediaprobe/disc-reader" }
+# The disc filesystem reader alone, without the parser. Only the Linux
+# backend reads a device's filesystem; its tests run on every Unix host.
+[target.'cfg(target_os = "linux")'.dependencies]
+mediaprobe = { version = "0.4.2", default-features = false, features = ["disc-reader"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-mediaprobe-disc-reader = { path = "../../../mediaprobe/disc-reader", features = ["test-images"] }
+mediaprobe = { version = "0.4.2", default-features = false, features = ["disc-reader"] }
 
 [dependencies]
 blake3 = { workspace = true }

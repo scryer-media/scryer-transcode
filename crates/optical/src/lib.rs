@@ -18,6 +18,8 @@ pub mod linux;
 mod linux_backend;
 pub mod navigation;
 
+#[cfg(all(test, unix))]
+mod iso_fixture;
 #[cfg(test)]
 mod tests;
 

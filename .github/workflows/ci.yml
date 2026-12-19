@@ -117,9 +117,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.89 --profile minimal
-      # The test core needs 1.97.1 (mediaprobe) and ships nowhere.
-      - run: cargo +1.89 check --locked --workspace --exclude scryer-transcode-testcore
+      - run: rustup toolchain install 1.89 1.97.1 --profile minimal
+      # The worker and its optical crate need 1.97.1 (mediaprobe). The test
+      # core needs 1.98 (opus1) and ships nowhere.
+      - run: cargo +1.97.1 check --locked --workspace --exclude scryer-transcode-testcore
+      - run: cargo +1.89 check --locked -p scryer-transcode-command -p scryer-transcode-run
       # The link crate on its own, with only its own features, as an
       # application that pulls it in as a git dependency builds it.
       - run: cargo +1.89 check --locked -p scryer-transcode-link

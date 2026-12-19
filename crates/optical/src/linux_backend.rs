@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use mediaprobe_disc_reader::DiscReader;
+use mediaprobe::DiscReader;
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES, Reader};
 use scryer_transcode_link::messages::PassEnd;
@@ -187,7 +187,7 @@ mod tests {
         let index = "BDMV/INDEX.BDMV";
         let stream = "BDMV/STREAM/00001.M2TS";
         let unrelated = "OTHER/FILE.BIN";
-        let bytes = mediaprobe_disc_reader::udf_image::udf(&[(index, b"INDX0200".to_vec()), (stream, vec![7; 4096]), (unrelated, vec![1])], true);
+        let bytes = crate::iso_fixture::iso(&[(index, b"INDX0200".to_vec()), (stream, vec![7; 4096]), (unrelated, vec![1])]);
         let disc = DiscReader::open(io::Cursor::new(bytes), 0).unwrap();
         let folder = Folder(Rc::new(RefCell::new(disc)));
         assert_eq!(folder.list(&|| true), Err(PassEnd::PassCancelled));

@@ -57,7 +57,7 @@ fuzz_target!(|data: &[u8]| {
             }
             4 => {
                 let Some(up) = lease(&l, target(op[1])) else { continue };
-                if let Ok(s) = l.seal(&up, &UploadFinish { size: n % (2 * WINDOW), crc: 0 }) {
+                if let Ok(s) = l.seal(&up, &UploadFinish { size: n % (2 * WINDOW), crc: 0, blake3: (op[4] & 2 != 0).then_some([op[3]; 32]) }) {
                     assert!(s.size() > 0 || matches!(up.target(), Target::Side { .. }), "an empty video segment sealed");
                     seals.push(s);
                 }

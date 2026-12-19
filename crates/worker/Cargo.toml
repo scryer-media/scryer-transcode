@@ -3,7 +3,8 @@ name = "scryer-transcode-worker"
 description = "The Scryer transcode worker: dials the core, serves the source to its own ffmpeg and uploads what ffmpeg writes."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The optical crate needs 1.97.1 (mediaprobe).
+rust-version = "1.97.1"
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
