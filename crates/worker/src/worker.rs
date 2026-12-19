@@ -154,7 +154,7 @@ const NOTICE_QUEUE: usize = 16;
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
 mod optical;
-#[cfg(feature = "optical-fake")]
+#[cfg(any(test, feature = "optical-fake"))]
 mod read;
 
 struct Facts {
@@ -1887,7 +1887,7 @@ impl Worker {
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run).await,
-                        #[cfg(feature = "optical-fake")]
+                        #[cfg(any(test, feature = "optical-fake"))]
                         PassKind::DiscRead if let Some(read) = &spec.disc_read => self.read_disc(h, run, read, dir, report).await,
                         PassKind::DiscRead => PassEnd::PassReaderUnavailable,
                         _ => PassEnd::PassRefused,

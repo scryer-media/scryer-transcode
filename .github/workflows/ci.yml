@@ -125,6 +125,14 @@ jobs:
       # The link crate on its own, with only its own features, as an
       # application that pulls it in as a git dependency builds it.
       - run: cargo +1.89 check --locked -p scryer-transcode-link
+      - name: The synthetic drive cannot be built into an optimized binary
+        shell: bash
+        run: |
+          if cargo +1.97.1 check --locked --release -p scryer-transcode-worker --features optical-fake 2> guard.log; then
+            echo "an optimized build with optical-fake compiled" >&2
+            exit 1
+          fi
+          grep -q "never built into an optimized binary" guard.log
 
   fuzz:
     runs-on: ubuntu-26.04

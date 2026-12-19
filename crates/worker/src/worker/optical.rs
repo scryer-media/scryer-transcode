@@ -28,7 +28,7 @@ pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
     if !config.enabled {
         return None;
     }
-    #[cfg(feature = "optical-fake")]
+    #[cfg(any(test, feature = "optical-fake"))]
     if let Some(root) = &config.fake {
         return Some(if config.drives.is_empty() || config.drives.contains(root) { Inventory::fake(root.clone()) } else { Inventory::default() });
     }
@@ -129,7 +129,7 @@ impl Worker {
     }
 }
 
-#[cfg(all(test, feature = "optical-fake"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1,5 +1,4 @@
 //! Simultaneous fixture reads through real control, upload, and report streams.
-#![cfg(feature = "optical-fake")]
 
 use std::{fs, sync::Arc, time::Duration};
 

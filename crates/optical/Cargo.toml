@@ -10,7 +10,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Synthetic directories are only available in explicit test builds.
+# Synthetic directories are only available in explicit test builds. An
+# optimized build with this feature does not compile.
 optical-fake = []
 
 # The disc filesystem reader alone, without the parser. Only the Linux

@@ -8,6 +8,12 @@ use scryer_transcode_link::checkin::{Drive, DriveState, OPTICAL_CONTRACT, Optica
 use scryer_transcode_link::messages::{DriveSource, PassEnd};
 use tokio::sync::watch;
 
+// The synthetic drive and reader exist for tests. A release is built with
+// optimizations and without debug assertions, so a build that unified this
+// feature into one (through a dependent's features) stops here.
+#[cfg(all(feature = "optical-fake", not(debug_assertions)))]
+compile_error!("the optical-fake feature is for test builds only and is never built into an optimized binary");
+
 #[cfg(any(test, feature = "optical-fake"))]
 mod fake;
 #[cfg(any(test, feature = "optical-fake"))]

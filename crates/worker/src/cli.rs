@@ -76,7 +76,7 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
             "--ffmpeg" => ffmpeg = Some(path(&mut it)?),
             "--optical" => optical.enabled = true,
             "--optical-drive" => optical.drives.push(path(&mut it)?),
-            #[cfg(feature = "optical-fake")]
+            #[cfg(any(test, feature = "optical-fake"))]
             "--optical-fake" => optical.fake = Some(path(&mut it)?),
             "--link-stdio" => stdio = true,
             "--core-fingerprint" => core_fingerprint = Some(value(&mut it)?),
@@ -230,15 +230,9 @@ mod tests {
         assert!(c.optical.enabled);
         assert_eq!(c.optical.drives, [PathBuf::from("a"), PathBuf::from("b")]);
         assert!(parse(args("--state s --scratch t --optical-drive")).is_err());
-        let fake = parse(args("--state s --scratch t --optical-fake fixture"));
-        #[cfg(feature = "optical-fake")]
-        {
-            let (c, _, _) = fake.unwrap().unwrap();
-            assert!(!c.optical.enabled);
-            assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
-        }
-        #[cfg(not(feature = "optical-fake"))]
-        assert!(fake.is_err());
+        let (c, _, _) = parse(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
+        assert!(!c.optical.enabled);
+        assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
     }
 
     #[test]

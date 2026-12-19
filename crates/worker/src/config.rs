@@ -87,14 +87,14 @@ impl Default for Intervals {
 pub struct OpticalConfig {
     pub enabled: bool,
     pub drives: Vec<PathBuf>,
-    #[cfg(feature = "optical-fake")]
+    #[cfg(any(test, feature = "optical-fake"))]
     pub fake: Option<PathBuf>,
-    #[cfg(feature = "optical-fake")]
+    #[cfg(any(test, feature = "optical-fake"))]
     pub faults: FixtureFaults,
 }
 
 /// Test controls are local to the synthetic reader, never link arguments.
-#[cfg(feature = "optical-fake")]
+#[cfg(any(test, feature = "optical-fake"))]
 #[derive(Debug, Clone, Default)]
 pub struct FixtureFaults {
     pub fail_at: Option<u32>,

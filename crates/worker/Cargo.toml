@@ -38,10 +38,13 @@ windows-sys = { workspace = true }
 [features]
 # For tests only: lets a test make a pass panic (see `fault`).
 fault-injection = []
-# Synthetic folder-backed drive for tests only.
+# Synthetic folder-backed drive for tests only. An optimized build with it
+# does not compile (see the optical crate).
 optical-fake = ["scryer-transcode-optical/optical-fake"]
 
 [dev-dependencies]
+# The synthetic drive for the worker's own tests.
+scryer-transcode-optical = { workspace = true, features = ["optical-fake"] }
 # The reference core, for the binary started with its link on its standard
 # streams.
 scryer-transcode-testcore = { path = "../testcore" }

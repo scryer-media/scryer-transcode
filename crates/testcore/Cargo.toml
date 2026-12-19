@@ -25,9 +25,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "syn
 [build-dependencies]
 scryer-transcode-link = { workspace = true }
 
-[features]
-optical-fake = ["scryer-transcode-worker/optical-fake"]
-
 [dev-dependencies]
-scryer-transcode-worker = { workspace = true, features = ["fault-injection"] }
+scryer-transcode-worker = { workspace = true, features = ["fault-injection", "optical-fake"] }
 tokio-util = { workspace = true }

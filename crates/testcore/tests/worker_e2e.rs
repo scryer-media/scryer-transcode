@@ -155,7 +155,6 @@ fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
     d.streams.iter().map(|s| s.codec.as_ref().map(|c| c.as_str().to_string()).unwrap_or_default()).collect()
 }
 
-#[cfg(feature = "optical-fake")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
