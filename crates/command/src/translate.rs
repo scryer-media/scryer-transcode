@@ -939,6 +939,79 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
     Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
 }
 
+/// Whether a pass first learns which of its streams the source carries
+/// ([`translate_presence`]): a remux of an MPEG program stream. A DVD's IFO
+/// declares streams the title's bytes need not hold, and ffmpeg's program
+/// stream demuxer makes a stream only for what it reads.
+pub fn needs_presence(spec: &PassSpec) -> bool {
+    spec.kind == PassKind::Remux && spec.source.is_some_and(|s| s.format == SourceFormat::Mpeg)
+}
+
+/// The most bytes of ffmpeg's log [`present_streams`] reads.
+pub const MAX_PRESENCE_LOG: usize = 256 * 1024;
+
+/// The command that lists the streams ffmpeg finds in a pass's source, read
+/// with the pass's own probe limits, demuxer and video codec: ffmpeg opens
+/// the input, logs its streams at the `info` level and stops, as it has no
+/// output. Read with [`present_streams`]. Only for a pass
+/// [`needs_presence`] names.
+pub fn translate_presence(spec: &PassSpec, ctx: &PassContext) -> Result<Command, Refusal> {
+    spec.validate()?;
+    if !needs_presence(spec) {
+        return no(codes::SPEC, "only a program stream's remux lists its streams first");
+    }
+    let source = spec.source.expect("validated");
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-hide_banner", "-loglevel", "info"]);
+    if let Some(p) = source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    out.opt("-f", source.format.demuxer().expect("validated"));
+    source_video(&mut out, source, ctx)?;
+    source_input(&mut out, ctx.input);
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// The stream ids of input 0 in the log of [`translate_presence`]'s
+/// command, in the order ffmpeg lists them: the `[0x1e0]` of each
+/// `Stream #0:N[0x1e0]: ...` line. Only the first [`MAX_PRESENCE_LOG`]
+/// bytes are read; a line that does not parse names nothing.
+pub fn present_streams(log: &[u8]) -> Vec<u32> {
+    let log = &log[..log.len().min(MAX_PRESENCE_LOG)];
+    let mut ids = Vec::new();
+    for line in log.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(rest) = line.trim_start().strip_prefix("Stream #0:") else {
+            continue;
+        };
+        let Some((_, rest)) = rest.split_once("[0x") else {
+            continue;
+        };
+        let Some((hex, _)) = rest.split_once(']') else {
+            continue;
+        };
+        if let Ok(id) = u32::from_str_radix(hex, 16)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// `spec` with the tracks named by an id that `present` does not hold left
+/// out, and the ids of the tracks kept, in spec order: what the pass
+/// carries.
+pub fn keep_present(spec: &PassSpec, present: &[u32]) -> (PassSpec, Vec<u32>) {
+    let mut kept = spec.clone();
+    kept.tracks.retain(|t| t.stream_id().is_none_or(|id| present.contains(&id)));
+    let carried = kept.tracks.iter().filter_map(SideTrack::stream_id).collect();
+    (kept, carried)
+}
+
 /// `-c:v` of a program stream source that names its video codec, which
 /// must be among the listed decoders: forcing it is what lets ffmpeg read
 /// the video without probing it.

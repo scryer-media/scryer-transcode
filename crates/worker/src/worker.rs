@@ -1173,6 +1173,7 @@ impl Worker {
             ran: None,
             fault: None,
             hashes_unverified: false,
+            carried: None,
             reader: None,
             tried: vec![],
             unreadable: vec![],
@@ -1747,6 +1748,7 @@ impl Worker {
                 ran: None,
                 fault: None,
                 hashes_unverified: false,
+                carried: None,
                 reader: None,
                 tried: vec![],
                 unreadable: vec![],
@@ -1787,6 +1789,7 @@ impl Worker {
                 ran: None,
                 fault: None,
                 hashes_unverified: false,
+                carried: None,
                 reader: None,
                 tried: vec![],
                 unreadable: vec![],
@@ -1955,6 +1958,7 @@ impl Worker {
             ran: None,
             fault: None,
             hashes_unverified: false,
+            carried: None,
             reader: None,
             tried: vec![],
             unreadable: vec![],
@@ -2158,6 +2162,36 @@ impl Worker {
             PassSource::Mapped(o) => Input::File(o.path()),
         };
         let ctx = PassContext { input, devices: &devices, filters, decoders, encoders, fork };
+        // A DVD title's remux copies only the streams its bytes hold: the
+        // IFO declares streams a title need not carry.
+        let present;
+        let spec = if scryer_transcode_command::needs_presence(spec) {
+            let listed = match scryer_transcode_command::translate_presence(spec, &ctx) {
+                Ok(c) => probe::presence(&self.cfg.ffmpeg, &c.argv).await.map_err(|e| format!("listing the source's streams failed: {e:?}")),
+                Err(r) => {
+                    report.end = PassEnd::PassRefused;
+                    report.guard = Some(r.code.into());
+                    report.guard_stream = r.stream;
+                    report.detail = r.detail;
+                    return;
+                }
+            };
+            match listed {
+                Ok(ids) => {
+                    let (kept, carried) = scryer_transcode_command::keep_present(spec, &ids);
+                    report.carried = Some(carried);
+                    present = kept;
+                    &present
+                }
+                Err(detail) => {
+                    report.end = PassEnd::PassWorkerError;
+                    report.detail = detail;
+                    return;
+                }
+            }
+        } else {
+            spec
+        };
         let copied = dir.join(COMPARE_SOURCE_FILE);
         let resolved = match spec.kind {
             PassKind::Compare => match copied.to_str() {

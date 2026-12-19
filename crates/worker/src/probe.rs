@@ -100,6 +100,36 @@ pub async fn run(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<Ra
     }
 }
 
+/// Bound on listing a pass source's streams ([`presence`]): ffmpeg reads
+/// at most the pass's probe limits of it.
+pub const PRESENCE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The stream ids ffmpeg finds in a pass's source, from
+/// `scryer_transcode_command::translate_presence`'s command run to its end
+/// within [`PRESENCE_TIMEOUT`]. ffmpeg exits non-zero, as the command has
+/// no output; what counts is the stream list it logged, of which at most
+/// [`scryer_transcode_command::MAX_PRESENCE_LOG`] bytes are kept and the
+/// rest dropped so ffmpeg never stalls on a full pipe.
+pub async fn presence(ffmpeg: &Path, args: &[String]) -> Result<Vec<u32>, ProbeFailure> {
+    let mut child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
+    let _ = scryer_transcode_run::child::after_spawn(&child);
+    let mut pipe = child.stderr.take();
+    let finish = async {
+        let mut log = Vec::new();
+        if let Some(pipe) = pipe.as_mut() {
+            (&mut *pipe).take(scryer_transcode_command::MAX_PRESENCE_LOG as u64).read_to_end(&mut log).await?;
+            tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
+        }
+        child.wait().await?;
+        Ok::<_, std::io::Error>(log)
+    };
+    match tokio::time::timeout(PRESENCE_TIMEOUT, finish).await {
+        Err(_) => Err(ProbeFailure::Timeout),
+        Ok(Err(_)) => Err(ProbeFailure::SpawnFailed),
+        Ok(Ok(log)) => Ok(scryer_transcode_command::present_streams(&log)),
+    }
+}
+
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }

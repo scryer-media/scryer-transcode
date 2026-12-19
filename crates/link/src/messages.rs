@@ -603,7 +603,18 @@ pub struct PassReport {
     /// worker that does not report it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hashes_unverified: bool,
+    /// With a pass that lists its source's streams before it runs (a
+    /// remux of a DVD title, see `needs_presence`): the source stream ids
+    /// of the tracks its side stream carries, in the pass's track order.
+    /// A track the pass named and this leaves out was not in the source,
+    /// and the side stream has no track for it. `None` for other passes
+    /// and for a pass that ended before the list was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<Vec<u32>>,
 }
+
+/// Most stream ids [`PassReport::carried`] holds.
+pub const MAX_CARRIED: usize = 1024;
 
 /// Most arguments [`Ran::argv`] holds.
 pub const MAX_RAN_ARGS: usize = 4096;
@@ -807,6 +818,12 @@ impl PassReport {
                 && (self.reader.is_none() || last.end != PassEnd::PassDone)
             {
                 return bad("successful pass without a successful upload reader".into());
+            }
+        }
+        if let Some(carried) = &self.carried {
+            let mut seen = std::collections::HashSet::new();
+            if carried.len() > MAX_CARRIED || !carried.iter().all(|id| seen.insert(*id)) {
+                return bad("invalid carried streams".into());
             }
         }
         let mut files = std::collections::HashSet::new();
@@ -1284,6 +1301,7 @@ mod tests {
             ran: None,
             fault: None,
             hashes_unverified: false,
+            carried: None,
         }
     }
 

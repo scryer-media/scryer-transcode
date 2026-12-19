@@ -4021,3 +4021,67 @@ fn a_tone_map_is_refused_by_code() {
         assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(missing)));
     }
 }
+
+/// A DVD title's remux first lists the streams its source holds, with the
+/// pass's own probe limits, demuxer and video codec; the copy then leaves
+/// out the declared streams ffmpeg did not find, by id.
+#[test]
+fn a_program_stream_remux_lists_its_streams_first_and_keeps_what_it_found() {
+    let mut spec = remux(vec![by_id(0x1e0), by_id(0x81), by_id(0x80), by_id(0x20), by_id(0x21)]);
+    let source = spec.source.as_mut().unwrap();
+    source.format = SourceFormat::Mpeg;
+    source.video_codec = Some(InputVideoCodec::Mpeg2video);
+    assert!(needs_presence(&spec));
+    let d = devices();
+    let decoders = ["mpeg2video".to_string()];
+    let ctx = PassContext {
+        input: Input::Link(URL),
+        devices: &d,
+        filters: Filters::Unknown,
+        decoders: Codecs::Listed(&decoders),
+        encoders: Codecs::Unknown,
+        fork: None,
+    };
+    let c = translate_presence(&spec, &ctx).unwrap();
+    let want: Vec<String> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-analyzeduration",
+        "600000000",
+        "-probesize",
+        &MAX_PROBE_BYTES.to_string(),
+        "-f",
+        "mpeg",
+        "-c:v",
+        "mpeg2video",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(c.argv, want);
+    assert!(!c.stdout);
+    // Its video decoder is held to the listing as the copy's is.
+    let none: [String; 0] = [];
+    let unlisted = PassContext { decoders: Codecs::Listed(&none), ..ctx };
+    assert_eq!(translate_presence(&spec, &unlisted).unwrap_err().code, codes::VIDEO_DECODER);
+
+    // What ffmpeg logs of the input: the second subpicture stream has no
+    // packet, and an output's streams are not the input's.
+    let log = b"Input #0, mpeg, from 'file:x':\n  Duration: 00:22:11.16, start: 0.066633, bitrate: 1 kb/s\n  Stream #0:0[0x1e0]: Video: mpeg2video (Main), yuv420p(tv, top first), 720x480 [SAR 8:9 DAR 4:3], 29.97 fps\n  Stream #0:1[0x80]: Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s\n  Stream #0:2[0x81]: Audio: ac3, 48000 Hz, 5.1(side), fltp, 448 kb/s\n  Stream #0:3[0x20]: Subtitle: dvd_subtitle\n  Stream #0:4: Data: none\nStream #1:0[0x21]: Subtitle: dvd_subtitle\n  Stream #0:5[0xzz]: Audio: ac3\nAt least one output file must be specified\n";
+    let present = present_streams(log);
+    assert_eq!(present, [0x1e0, 0x80, 0x81, 0x20]);
+    let (kept, carried) = keep_present(&spec, &present);
+    // In the spec's order, not ffmpeg's; the absent one is gone.
+    assert_eq!(carried, [0x1e0, 0x81, 0x80, 0x20]);
+    assert_eq!(kept.tracks.len(), 4);
+    kept.validate().unwrap();
+    // Not for MPEG-TS, nor for a transcode.
+    let ts = remux(vec![by_id(0x1011)]);
+    assert!(!needs_presence(&ts));
+    assert_eq!(translate_presence(&ts, &ctx).unwrap_err().code, codes::SPEC);
+}
