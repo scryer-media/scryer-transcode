@@ -1,0 +1,285 @@
+//! One worker through a whole disc import, against the reference core: it
+//! checks in with the fake drive and its readers, holds the key files it is
+//! handed, lists the disc, reads every stream file up as it was listed,
+//! makes a contact sheet and a clip from what it read when the ffmpeg under
+//! test can, and ejects the disc.
+
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, PreviewClip, ReaderKind, Source, SourceFormat, Stills};
+use scryer_transcode_link::api::{Target, UNIT, UPLOAD_BLOCK};
+use scryer_transcode_link::checkin::DriveState;
+use scryer_transcode_link::crc64;
+use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, PrefetchUnit, Push, ReaderAttempt};
+use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, temp};
+use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_worker::config::WorkerConfig;
+use scryer_transcode_worker::fsx::WORK_DIR;
+use scryer_transcode_worker::logging::Logger;
+use scryer_transcode_worker::worker::Worker;
+use tokio_util::sync::CancellationToken;
+
+const LIMIT: Duration = Duration::from_secs(180);
+const S: u64 = 1_000_000;
+const FIRST: &str = "BDMV/STREAM/00001.m2ts";
+const SECOND: &str = "BDMV/STREAM/00002.m2ts";
+
+/// Whether the fixture ffmpeg can make the source and the ffmpeg under
+/// test can make stills and a clip of it.
+const PREVIEWS: bool = cfg!(all(
+    under_test_found,
+    under_test_floor,
+    fixture_has = "libx264",
+    fixture_has = "ac3",
+    under_test_has = "mjpeg",
+    under_test_has = "libx264",
+    under_test_has = "aac",
+    under_test_filter = "select",
+    under_test_filter = "tile",
+    under_test_filter = "scale",
+    under_test_filter = "format"
+));
+
+fn spec(kind: PassKind) -> PassSpec {
+    PassSpec {
+        kind,
+        source: None,
+        threads: None,
+        video: None,
+        tracks: vec![],
+        covers: false,
+        attachments: false,
+        audio_arguments: vec![],
+        compare: None,
+        length_us: None,
+        disc_read: None,
+        stills: None,
+        preview_clip: None,
+    }
+}
+
+fn drive_job(id: &str, source: DriveSource) -> Push {
+    Push::Job {
+        job: id.into(),
+        resource: Some(format!("drive:{}", source.drive)),
+        drive: Some(source),
+        handle: String::new(),
+        size: 0,
+        prefetch: vec![],
+        slice_units: None,
+    }
+}
+
+fn pass(job: &str, run: u32, spec: PassSpec) -> Push {
+    Push::Pass { job: job.into(), run, keep_from: None, mapped: None, spec: Box::new(spec) }
+}
+
+/// Every upload of `job` until its report.
+async fn uploads_until_report(core: &TestCore, job: &str) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+    let mut uploads = Vec::new();
+    let report = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job: j, target, data } if j == job => {
+                uploads.push((target, data));
+                None
+            }
+            Event::Report { job: j, report, .. } if j == job => Some(report),
+            Event::Parked { report, .. } => panic!("a job was parked: {report:?}"),
+            _ => None,
+        })
+        .await
+        .expect("a report");
+    (report, uploads)
+}
+
+/// A preview pass over `data`, a job of its own on the preview resource.
+async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+    core.add_source(&format!("src-{job}"), data.clone());
+    let head = data.slice(..(UNIT as usize).min(data.len()));
+    let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
+    let push = Push::Job {
+        resource: Some("preview".into()),
+        drive: None,
+        job: job.into(),
+        handle: format!("src-{job}"),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
+    core.push(&push, &head).await.unwrap();
+    core.push(&pass(job, 1, spec), &[]).await.unwrap();
+    uploads_until_report(core, job).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
+    let dir = temp("optical-flow");
+    // The synthetic disc: an index and two stream files, the first a
+    // playable transport stream when the fixture ffmpeg can make one.
+    let slot = dir.join("slot");
+    let streams = slot.join("BDMV/STREAM");
+    fs::create_dir_all(&streams).unwrap();
+    fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
+    let first =
+        if PREVIEWS { fs::read(av_source(&dir, "playable", &["-c:a", "ac3", "-b:a", "192k"], 48000, "ts")).unwrap() } else { vec![0x47; 2 * UPLOAD_BLOCK + 3] };
+    let second = b"second stream".to_vec();
+    fs::write(slot.join(FIRST), &first).unwrap();
+    fs::write(slot.join(SECOND), &second).unwrap();
+
+    let core = TestCore::start().await.unwrap();
+    let scratch = dir.join("scratch");
+    let ffmpeg = ffmpeg_under_test().filter(|_| PREVIEWS).unwrap_or_else(|| dir.join("missing-ffmpeg"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), ffmpeg);
+    cfg.optical.enabled = true;
+    cfg.optical.fake = Some(slot.clone());
+    cfg.scratch_floor_bytes = 0;
+    cfg.cache_units = 16;
+    cfg.nice = false;
+    cfg.intervals.heartbeat = Duration::from_millis(200);
+    cfg.core = Some(core.addr.to_string());
+    cfg.enrol = Some(core.enrolment());
+    let stop = CancellationToken::new();
+    let worker: Arc<Worker> = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+    let runner = tokio::spawn(worker.clone().run());
+
+    // Check-in: the drive, ready, and the reader.
+    let (drive, previews) = core
+        .wait_for(LIMIT, |e| match e {
+            Event::CheckIn(c) => {
+                let optical = c.optical?;
+                let reader = optical.readers.iter().find(|r| r.kind == ReaderKind::FreeMkv)?;
+                assert!(reader.ready);
+                assert_eq!(reader.version.as_deref(), Some("synthetic-fixture"));
+                optical.drives.into_iter().find(|d| d.state == DriveState::Ready).map(|d| (d, c.previews))
+            }
+            _ => None,
+        })
+        .await
+        .expect("the drive checked in ready");
+
+    // Key files: handed, verified, held, and named in the next check-in.
+    let key = Bytes::from_static(b"; synthetic key file\n");
+    core.announce_key_files(&[("k-1", key.clone())]).await.unwrap();
+    let held = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Notice(Notice::KeyFilesHeld { ids }) => Some(ids),
+            _ => None,
+        })
+        .await
+        .expect("the key files are answered");
+    assert_eq!(held, ["k-1"]);
+    let keys = scratch.join(WORK_DIR).join("keys");
+    let kept: Vec<Vec<u8>> = fs::read_dir(&keys).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap()).collect();
+    assert_eq!(kept, [key.to_vec()]);
+    core.drop_link();
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) if c.key_files_held.as_deref() == Some(&["k-1".to_string()][..]) => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("the check-in names the held key file");
+
+    // Navigation: the listing, with every file at its length.
+    let mut source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
+    core.push(&drive_job("nav", source.clone()), &[]).await.unwrap();
+    core.push(&pass("nav", 1, spec(PassKind::DiscNavigation)), &[]).await.unwrap();
+    let frame = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job, target: Target::Navigation { run: 1 }, data } if job == "nav" => Some(data),
+            _ => None,
+        })
+        .await
+        .expect("the navigation listing");
+    let nav = scryer_transcode_link::navigation::decode(&frame).unwrap();
+    source.fingerprint = Some(nav.fingerprint);
+    let listed: Vec<(String, u64)> = nav.entries.iter().map(|e| (e.path.clone(), e.length)).collect();
+    for (path, bytes) in [("BDMV/index.bdmv", 10), (FIRST, first.len() as u64), (SECOND, second.len() as u64)] {
+        assert!(listed.contains(&(path.to_string(), bytes)), "{path} listed at {bytes}: {listed:?}");
+    }
+    let end = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Report { job, run: 1, report } if job == "nav" => Some(report.end),
+            _ => None,
+        })
+        .await
+        .expect("the navigation report");
+    assert_eq!(end, PassEnd::PassDone);
+
+    // The read: every stream file up as a disc file, in listing order, its
+    // bytes and BLAKE3 as on the disc (the core checks the worker's digest
+    // of each file before it counts as uploaded).
+    let files: Vec<DiscFile> =
+        nav.entries.into_iter().filter(|e| e.path.starts_with("BDMV/STREAM/")).map(|e| DiscFile { path: e.path, length: e.length }).collect();
+    assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [FIRST, SECOND]);
+    let mut read = spec(PassKind::DiscRead);
+    read.disc_read = Some(DiscRead { readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv], files });
+    core.push(&drive_job("read", source.clone()), &[]).await.unwrap();
+    core.push(&pass("read", 1, read), &[]).await.unwrap();
+    let (report, uploads) = uploads_until_report(&core, "read").await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
+    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
+    assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Disc { run: 1, index: 0 }, Target::Disc { run: 1, index: 1 }]);
+    for ((_, got), want) in uploads.iter().zip([&first, &second]) {
+        assert_eq!(got.len(), want.len());
+        assert_eq!(scryer_transcode_link::blake3_digest(got), scryer_transcode_link::blake3_digest(want));
+    }
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("the read released its drive");
+
+    // Previews of what was read, where the ffmpeg under test can make them.
+    if PREVIEWS {
+        assert!(previews, "the worker offers previews on an ffmpeg that can make them");
+        let data = Bytes::from(uploads[0].1.clone());
+        let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None });
+        let mut stills = PassSpec { source: source.clone(), ..spec(PassKind::Stills) };
+        stills.stills = Some(Stills { frames: vec![S, 3 * S, 5 * S, 8 * S], tile: Some(2), width: Some(64), tonemap: None });
+        let (report, uploads) = preview(&core, "still", &data, stills).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 1, index: 0 }]);
+        assert_eq!(&uploads[0].1[..2], [0xff, 0xd8], "a JPEG");
+        let mut clip = PassSpec { source, ..spec(PassKind::PreviewClip) };
+        clip.preview_clip = Some(PreviewClip { start: 2 * S, length: 3 * S, tonemap: None });
+        let (report, uploads) = preview(&core, "clip", &data, clip).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Clip { run: 1 }]);
+        assert!(uploads[0].1.windows(4).any(|w| w == b"moov"), "an MP4");
+        eprintln!("optical flow: the stills and clip passes ran");
+    } else {
+        eprintln!(
+            "optical flow: the stills and clip passes were skipped: they need libx264 and ac3 in the fixture ffmpeg, and mjpeg, libx264, aac, select, tile, scale and format in the ffmpeg under test"
+        );
+    }
+
+    // Eject: answered, and the fake drive holds the tray open after it.
+    core.push(&Push::Eject { drive: source.drive.clone(), generation: source.generation, request: "done".into() }, &[]).await.unwrap();
+    let (ok, reason) = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Notice(Notice::Ejected { request, ok, reason }) if request == "done" => Some((ok, reason)),
+            _ => None,
+        })
+        .await
+        .expect("the eject is answered");
+    assert!(ok, "{reason:?}");
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) if c.optical.as_ref()?.drives.iter().any(|d| d.id == source.drive && d.state == DriveState::Empty) => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("the drive reports the disc ejected");
+    // The disc itself is untouched.
+    assert_eq!(fs::read(slot.join(FIRST)).unwrap(), first);
+    assert_eq!(fs::read(slot.join(SECOND)).unwrap(), second);
+
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    drop(worker);
+    let _ = fs::remove_dir_all(dir);
+}

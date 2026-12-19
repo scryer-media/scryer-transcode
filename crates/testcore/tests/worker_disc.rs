@@ -48,6 +48,14 @@ enum Case {
     /// FreeMKV reports a file done, then its final result calls it
     /// incomplete: the uploaded file stands, damaged in an unknown range.
     Retracted,
+    /// FreeMKV lacks the disc's keys; MakeMKV reads it in the same pass.
+    KeysMissing,
+    /// FreeMKV hits a read error before any file: no fallback, nothing
+    /// goes up.
+    ReadError,
+    /// The only reader leaves a file short but calls it complete: nothing
+    /// of its tree goes up.
+    ShortOnly,
 }
 
 const FIRST: &str = "BDMV/STREAM/00001.m2ts";
@@ -84,6 +92,13 @@ impl Case {
             Case::Damaged => free.faults.refuse = Some(PassEnd::PassDiscUnreadable),
             Case::NoReader => return Some(vec![]),
             Case::Retracted => free.faults.retract = Some(SECOND.into()),
+            Case::KeysMissing => free.faults.refuse = Some(PassEnd::PassReaderKeysMissing),
+            Case::ReadError => free.faults.refuse = Some(PassEnd::PassReaderReadError),
+            Case::ShortOnly => {
+                free.faults.no_file_events = true;
+                free.faults.short = Some(SECOND.into());
+                return Some(vec![free]);
+            }
             _ => return None,
         }
         Some(vec![free, make])
@@ -91,7 +106,10 @@ impl Case {
 
     /// Whether the first stream goes up before the test lets uploads run.
     fn uploads_first(self) -> bool {
-        !matches!(self, Case::Changed | Case::Reordered | Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader)
+        !matches!(
+            self,
+            Case::Changed | Case::Reordered | Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader | Case::ReadError | Case::ShortOnly
+        )
     }
 }
 
@@ -275,8 +293,12 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
-            Case::FallBack | Case::Incomplete | Case::Short => {
-                let free = if case == Case::FallBack { PassEnd::PassReaderCannotOpen } else { PassEnd::PassReaderFailed };
+            Case::FallBack | Case::Incomplete | Case::Short | Case::KeysMissing => {
+                let free = match case {
+                    Case::FallBack => PassEnd::PassReaderCannotOpen,
+                    Case::KeysMissing => PassEnd::PassReaderKeysMissing,
+                    _ => PassEnd::PassReaderFailed,
+                };
                 assert_eq!(report.end, PassEnd::PassDone);
                 assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
                 assert_eq!(
@@ -298,9 +320,11 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDiscUnreadable }]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
-            Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader => {
+            Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader | Case::ReadError | Case::ShortOnly => {
                 let end = match case {
                     Case::Unregistered => PassEnd::PassReaderCannotOpen,
+                    Case::ReadError => PassEnd::PassReaderReadError,
+                    Case::ShortOnly => PassEnd::PassReaderFailed,
                     Case::Removed => PassEnd::PassDiscRemoved,
                     Case::Damaged => PassEnd::PassDiscUnreadable,
                     _ => PassEnd::PassReaderUnavailable,
@@ -395,6 +419,9 @@ async fn a_reader_falls_back_only_when_it_failed_and_nothing_was_accepted() {
             Case::Damaged,
             Case::NoReader,
             Case::Retracted,
+            Case::KeysMissing,
+            Case::ReadError,
+            Case::ShortOnly,
         ];
         let gate = Arc::new(Barrier::new(cases.iter().filter(|c| c.uploads_first()).count()));
         let mut readers = tokio::task::JoinSet::new();
