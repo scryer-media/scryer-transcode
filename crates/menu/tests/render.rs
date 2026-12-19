@@ -34,6 +34,7 @@ fn button(id: u16, x: u16, y: u16, normal: Option<MenuImage>, selected: Option<M
         activated_image: None,
         highlight: None,
         targets: Vec::new(),
+        auto_action: false,
     }
 }
 
