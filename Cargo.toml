@@ -5,6 +5,8 @@ exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"
+# The floor of the crates that keep it: command, link and run. The optical
+# crate and the worker declare 1.97.1 (mediaprobe), the test core 1.98.
 rust-version = "1.89"
 version = "0.2.4"
 publish = false
