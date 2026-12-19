@@ -88,10 +88,20 @@ pub struct LibFile {
 }
 
 /// Why the library stopped, with its error code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stopped {
     pub end: End,
     pub code: Option<u16>,
+    /// The library's own account of the error, for people: written to
+    /// standard error, never into an event, and never read back.
+    pub said: Option<String>,
+}
+
+impl Stopped {
+    /// A stop with no library error behind it.
+    pub fn at(end: End) -> Self {
+        Self { end, code: None, said: None }
+    }
 }
 
 /// Where the library reports how the run goes: each step as it begins, and
@@ -127,13 +137,18 @@ pub trait Library {
     fn extract(&self, args: &Args, report: &Report) -> Result<Vec<LibFile>, Stopped>;
 }
 
-/// Run one copy, writing its events to `out`. Returns the end it wrote.
-pub fn run(library: &dyn Library, args: &Args, out: impl Write + Send + 'static) -> io::Result<End> {
+/// Run one copy, writing its events to `out` and what the library said of
+/// an error that stopped it to `err`. Returns the end it wrote.
+pub fn run(library: &dyn Library, args: &Args, out: impl Write + Send + 'static, mut err: impl Write) -> io::Result<End> {
     let report = Report(Arc::new(Mutex::new(Writer { out: Box::new(out), error: None, written: 0 })));
     let (files, stopped) = match library.extract(args, &report) {
-        Ok(files) => (files, Stopped { end: End::Done, code: None }),
+        Ok(files) => (files, Stopped::at(End::Done)),
         Err(stopped) => (Vec::new(), stopped),
     };
+    // For people only; the outcome is the end event's.
+    if let Some(said) = &stopped.said {
+        let _ = writeln!(err, "{said}").and_then(|()| err.flush());
+    }
     let mut w = report.lock();
     for file in files {
         w.write(&Event::File { path: file.path, bytes_unreadable: file.bytes_unreadable, complete: file.complete });
@@ -222,8 +237,8 @@ mod tests {
                 report.progress(done, total);
                 results.push(LibFile { path: path.into(), bytes_unreadable: if unreadable { length } else { 0 }, complete: true });
             }
-            match self.stop {
-                Some(stopped) => Err(stopped),
+            match &self.stop {
+                Some(stopped) => Err(stopped.clone()),
                 None => Ok(results),
             }
         }
@@ -240,7 +255,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let library = FakeLibrary { files: vec![("BDMV/STREAM/00001.m2ts", 3 * PROGRESS_STEP, false), ("BDMV/STREAM/00002.m2ts", 6_144, true)], stop: None };
         let out = Out::default();
-        assert_eq!(run(&library, &args(&dir), out.clone()).unwrap(), End::Done);
+        let err = Out::default();
+        assert_eq!(run(&library, &args(&dir), out.clone(), err.clone()).unwrap(), End::Done);
         let damaged = dir.join("BDMV/STREAM/00002.m2ts");
         assert_eq!(fs::metadata(&damaged).unwrap().len(), 6_144);
         assert!(fs::read(&damaged).unwrap().iter().all(|&b| b == 0));
@@ -259,6 +275,7 @@ mod tests {
                 Event::End { end: End::Done, code: None },
             ]
         );
+        assert!(err.0.lock().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -267,11 +284,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("scryer-optical-freemkv-{}-stopped", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let stop = Stopped { end: End::KeysMissing, code: Some(7000) };
+        let stop = Stopped { end: End::KeysMissing, code: Some(7000), said: Some("E7000: synthetic".into()) };
         let library = FakeLibrary { files: vec![("BDMV/STREAM/00001.m2ts", 2_048, false)], stop: Some(stop) };
-        let out = Out::default();
-        assert_eq!(run(&library, &args(&dir), out.clone()).unwrap(), End::KeysMissing);
+        let (out, err) = (Out::default(), Out::default());
+        assert_eq!(run(&library, &args(&dir), out.clone(), err.clone()).unwrap(), End::KeysMissing);
         assert_eq!(out.events()[4..], [Event::Progress { done: 2_048, total: 2_048 }, Event::End { end: End::KeysMissing, code: Some(7000) }]);
+        // What the library said goes to standard error alone.
+        assert_eq!(*err.0.lock().unwrap(), b"E7000: synthetic\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 

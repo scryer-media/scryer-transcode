@@ -31,7 +31,7 @@ scryer-optical-freemkv = { workspace = true }
 scryer-transcode-run = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros", "process", "io-util", "fs"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "process", "io-util", "fs", "time"] }
 tokio-util = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

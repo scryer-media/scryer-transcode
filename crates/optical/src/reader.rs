@@ -85,16 +85,19 @@ pub struct Copied {
     /// The reader said it could not check its files against the disc's
     /// content hash table: information carried on the pass, not a failure.
     pub hashes_unverified: bool,
+    /// The end of what the reader wrote to standard error, for the log
+    /// only: never read for an outcome.
+    pub said: String,
 }
 
 impl Copied {
     pub fn ended(end: PassEnd) -> Self {
-        Self { end, files: Vec::new(), hashes_unverified: false }
+        Self { end, files: Vec::new(), hashes_unverified: false, said: String::new() }
     }
 
     /// Ended by itself with `files`.
     pub fn done(files: Vec<FileResult>) -> Self {
-        Self { end: PassEnd::PassDone, files, hashes_unverified: false }
+        Self { end: PassEnd::PassDone, files, hashes_unverified: false, said: String::new() }
     }
 }
 

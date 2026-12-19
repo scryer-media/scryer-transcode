@@ -57,13 +57,13 @@ impl Library for FreeMkv {
         report.phase(Phase::Keys);
         let sources: KeySourceFactory = Arc::new(move || keydb.iter().map(source).collect());
         let keys = session.acquire_keys(KeyScope::WholeDisc, &sources, AcquireOptions::default(), &ctx).map_err(|e| stopped(&e, false))?.keys;
-        let disc = session.take_disc().ok_or(Stopped { end: End::Failed, code: None })?;
+        let disc = session.take_disc().ok_or(Stopped::at(End::Failed))?;
         check_decryptable(&disc, false, Some(&keys), &KeyScope::WholeDisc).map_err(|e| stopped(&e, false))?;
-        let reader = session.source_mut().ok_or(Stopped { end: End::CannotOpen, code: None })?;
+        let reader = session.source_mut().ok_or(Stopped::at(End::CannotOpen))?;
         report.phase(Phase::Copying);
         let result = disc.extract_tree(reader, &args.into, &ExtractOptions { force: false, keys: Some(&keys) }, &ctx).map_err(|e| stopped(&e, false))?;
         if result.halted {
-            return Err(Stopped { end: End::Cancelled, code: None });
+            return Err(Stopped::at(End::Cancelled));
         }
         Ok(result.files.into_iter().map(|f| LibFile { path: tree_path(&f.path), bytes_unreadable: f.bytes_unreadable, complete: f.complete }).collect())
     }
@@ -74,7 +74,8 @@ impl Library for FreeMkv {
 const KEYS_MISSING: &[u16] =
     &[E_AACS_NO_KEYS, E_NO_DISC_KEY, E_CSS_NO_DISC_KEY, E_KEYDB_LOAD, E_AACS_VUK_NOT_IN_KEYDB, E_FMTS_KEY_MISSING, E_WHOLE_DISC_KEY_MISSING];
 
-/// The end for a library error, from its type and code only.
+/// The end for a library error, from its type and code only, with the
+/// library's account of it for people.
 fn stopped(e: &Error, opening: bool) -> Stopped {
     let code = Some(e.code());
     let end = match e {
@@ -89,7 +90,7 @@ fn stopped(e: &Error, opening: bool) -> Stopped {
         _ if opening => End::CannotOpen,
         _ => End::Failed,
     };
-    Stopped { end, code }
+    Stopped { end, code, said: Some(format!("libfreemkv: {e} ({e:?})")) }
 }
 
 /// A host-relative path as the worker names tree paths.
@@ -135,11 +136,21 @@ mod tests {
         // phases opening, scanning, keys, then failed with 7032.
         for (error, code) in [(Error::WholeDiscKeyMissing, 7032), (Error::AacsVukNotInKeydb, 7019), (Error::FmtsKeyMissing, 7026), (Error::AacsNoKeys, 7000)] {
             for opening in [false, true] {
-                assert_eq!(stopped(&error, opening), Stopped { end: End::KeysMissing, code: Some(code) }, "{error:?}");
+                let s = stopped(&error, opening);
+                assert_eq!((s.end, s.code), (End::KeysMissing, Some(code)), "{error:?}");
             }
         }
         // A key file that cannot be read is no missing key.
         assert_eq!(stopped(&Error::AacsKeyFileUnreadable, false).end, End::Failed);
+    }
+
+    #[test]
+    fn an_error_s_account_is_kept_for_people() {
+        let e = Error::IoError { source: std::io::Error::from_raw_os_error(22) };
+        let s = stopped(&e, false);
+        assert_eq!((s.end, s.code), (End::Failed, Some(5000)));
+        let said = s.said.unwrap();
+        assert!(said.starts_with("libfreemkv: E5000: 22 (IoError"), "{said}");
     }
 
     fn listing(dir: &Path) -> Vec<String> {

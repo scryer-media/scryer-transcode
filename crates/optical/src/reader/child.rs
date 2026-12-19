@@ -1,7 +1,8 @@
 //! A reader's child process: started with typed arguments and a cleared
 //! environment, never through a shell, its standard output read line by
-//! line within a bound, and its whole process tree killed on a stop, when
-//! it exits and when the run is dropped. While it runs it is recorded in
+//! line within a bound, the end of its standard error kept for the log, and
+//! its whole process tree killed on a stop, when it exits and when the run
+//! is dropped. While it runs it is recorded in
 //! its run folder ([`super::leftover`]), so a worker started again after
 //! this one was killed can end it.
 
@@ -15,6 +16,14 @@ use tokio_util::sync::CancellationToken;
 
 /// The longest output line a reader may write. A longer one ends the read.
 pub(crate) const MAX_LINE: usize = scryer_optical_freemkv::wire::MAX_LINE;
+
+/// The most of a reader's standard error kept: its last bytes.
+pub(crate) const MAX_SAID: usize = 4096;
+
+/// How long, once a reader's tree is gone, its standard error may take to
+/// close. Only a process that left the tree holds it longer; what was read
+/// by then is dropped rather than wait on it.
+const SAID_CLOSES: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How a child ended.
 #[derive(Debug)]
@@ -30,8 +39,8 @@ pub(crate) enum Ran {
 }
 
 /// A command for `program` with only the variables a reader keeps, plus
-/// `env`. Standard error is discarded: outcomes come from standard output
-/// and the exit only. With `parent_pipe`, its standard input is a pipe
+/// `env`. Standard error is kept only for people to read: outcomes come
+/// from standard output and the exit only. With `parent_pipe`, its standard input is a pipe
 /// this process holds until the child is reaped, for a reader that ends
 /// itself when the pipe closes because this process is gone.
 pub(crate) fn reader_command(program: &Path, args: &[std::ffi::OsString], env: &[(&str, PathBuf)], parent_pipe: bool) -> tokio::process::Command {
@@ -40,7 +49,7 @@ pub(crate) fn reader_command(program: &Path, args: &[std::ffi::OsString], env: &
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdout(Stdio::piped()).stderr(Stdio::null());
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
     if parent_pipe {
         c.stdin(Stdio::piped());
     }
@@ -74,9 +83,33 @@ impl Drop for Recorded {
 }
 
 /// Run `cmd`, handing each line of its standard output to `on_line`, until
-/// it exits or `cancel` is cancelled. A child that cannot be recorded in
-/// `recording` is not run.
-pub(crate) async fn run(mut cmd: tokio::process::Command, recording: Option<Recording>, cancel: &CancellationToken, mut on_line: impl FnMut(&str)) -> Ran {
+/// it exits or `cancel` is cancelled; how it ended, and the last
+/// [`MAX_SAID`] bytes of its standard error. A child that cannot be
+/// recorded in `recording` is not run.
+pub(crate) async fn run(cmd: tokio::process::Command, recording: Option<Recording>, cancel: &CancellationToken, on_line: impl FnMut(&str)) -> (Ran, String) {
+    let mut said = None;
+    let ran = supervise(cmd, recording, cancel, on_line, &mut said).await;
+    let said = match said {
+        // Its tree is gone, so the pipe has closed or soon will.
+        Some(mut task) => match tokio::time::timeout(SAID_CLOSES, &mut task).await {
+            Ok(said) => said.unwrap_or_default(),
+            Err(_) => {
+                task.abort();
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
+    (ran, said)
+}
+
+async fn supervise(
+    mut cmd: tokio::process::Command,
+    recording: Option<Recording>,
+    cancel: &CancellationToken,
+    mut on_line: impl FnMut(&str),
+    said: &mut Option<tokio::task::JoinHandle<String>>,
+) -> Ran {
     if cancel.is_cancelled() {
         return Ran::Cancelled;
     }
@@ -102,6 +135,9 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, recording: Option<Reco
     }
     // Held until the child is reaped; it closes when this process goes.
     let _parent_pipe = child.stdin.take();
+    if let Some(stderr) = child.stderr.take() {
+        *said = Some(tokio::spawn(tail(stderr)));
+    }
     let Some(stdout) = child.stdout.take() else {
         stop(&mut child, &mut tree).await;
         return Ran::NotStarted;
@@ -140,6 +176,27 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, recording: Option<Reco
     let status = child.wait().await;
     tree.reaped();
     Ran::Exited(status.ok())
+}
+
+/// The last [`MAX_SAID`] bytes of `input`, read to its end so a reader
+/// never blocks on its standard error.
+async fn tail(mut input: impl tokio::io::AsyncRead + Unpin) -> String {
+    let (mut kept, mut buffer) = (Vec::new(), [0u8; 4096]);
+    loop {
+        match input.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                kept.extend_from_slice(&buffer[..n]);
+                if kept.len() > 2 * MAX_SAID {
+                    kept.drain(..kept.len() - MAX_SAID);
+                }
+            }
+        }
+    }
+    if kept.len() > MAX_SAID {
+        kept.drain(..kept.len() - MAX_SAID);
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// Kill the child's whole tree and wait for the child.

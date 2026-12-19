@@ -158,7 +158,10 @@ impl Worker {
             notice: None,
         };
         let end = match self.copy(h, run, target, adapter.as_ref(), &mut c, report).await {
-            Ok(copied) => self.finish(h, run, copied, &mut c, report).await,
+            Ok(copied) => {
+                self.log_said(h, run, &copied);
+                self.finish(h, run, copied, &mut c, report).await
+            }
             Err(end) => end,
         };
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassUploadFailed | PassEnd::PassWorkerError | PassEnd::PassStopTimedOut) {
@@ -170,6 +173,15 @@ impl Worker {
             Ok(Ok(())) => end,
             Ok(Err(disc)) => disc,
             Err(_) => PassEnd::PassWorkerError,
+        }
+    }
+
+    /// Log what the reader wrote to standard error, a line a record: for
+    /// people reading why a pass went as it did, never for its outcome.
+    fn log_said(&self, h: &HeldJob, run: u32, copied: &Copied) {
+        let level = if copied.end == PassEnd::PassDone { Level::Info } else { Level::Warn };
+        for line in said_lines(&copied.said) {
+            self.log.job(level, "worker::optical::reader", &h.job, Some(run), line);
         }
     }
 
@@ -353,4 +365,28 @@ async fn usable(inv: &Inventory, kind: ReaderKind, format: DiscFormat) -> Result
         return Err(PassEnd::PassReaderKeysMissing);
     }
     Ok(adapter)
+}
+
+/// The most lines of a reader's standard error logged for one copy.
+const SAID_LINES: usize = 16;
+
+/// The last [`SAID_LINES`] lines of `said` that hold anything.
+fn said_lines(said: &str) -> impl Iterator<Item = &str> {
+    let lines: Vec<&str> = said.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let skip = lines.len().saturating_sub(SAID_LINES);
+    lines.into_iter().skip(skip)
+}
+
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_lines_a_reader_wrote_are_logged() {
+        assert_eq!(said_lines("").count(), 0);
+        assert_eq!(said_lines("\n  \nlibfreemkv: E5000: 22 (IoError)\r\n").collect::<Vec<_>>(), ["libfreemkv: E5000: 22 (IoError)"]);
+        let many: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        let kept: Vec<_> = said_lines(&many).collect();
+        assert_eq!((kept.len(), kept[0], kept[SAID_LINES - 1]), (SAID_LINES, "line 24", "line 39"));
+    }
 }

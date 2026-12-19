@@ -138,7 +138,7 @@ impl ReaderAdapter for MakeMkv {
         let (into, listed_bytes, listed) = (into.to_path_buf(), drive.listed_bytes, drive.listed.clone());
         Box::pin(async move {
             let (mut said, mut copying) = (Said::default(), false);
-            let ran = run(cmd, recording, &cancel, |line| {
+            let (ran, stderr) = run(cmd, recording, &cancel, |line| {
                 // Before the copy progresses, any robot line shows it working.
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
@@ -151,7 +151,7 @@ impl ReaderAdapter for MakeMkv {
                 }
             })
             .await;
-            match ran {
+            let copied = match ran {
                 Ran::Cancelled => Copied::ended(PassEnd::PassCancelled),
                 Ran::NotStarted => Copied::ended(PassEnd::PassReaderUnavailable),
                 Ran::Overlong => Copied::ended(PassEnd::PassReaderFailed),
@@ -161,7 +161,8 @@ impl ReaderAdapter for MakeMkv {
                     _ => Copied::ended(PassEnd::PassReaderFailed),
                 },
                 Ran::Exited(_) => Copied::ended(PassEnd::PassReaderFailed),
-            }
+            };
+            Copied { said: stderr, ..copied }
         })
     }
 }

@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     if args.parent_pipe && watch_parent(std::io::stdin(), || std::process::exit(1)).is_err() {
         return ExitCode::FAILURE;
     }
-    match run(&FreeMkv, &args, std::io::stdout()) {
+    match run(&FreeMkv, &args, std::io::stdout(), std::io::stderr()) {
         Ok(End::Done) => ExitCode::SUCCESS,
         Ok(_) | Err(_) => ExitCode::FAILURE,
     }

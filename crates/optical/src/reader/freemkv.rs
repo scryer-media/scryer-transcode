@@ -101,8 +101,8 @@ impl ReaderAdapter for FreeMkv {
         let recording = Recording::of(into, &drive.drive);
         Box::pin(async move {
             let mut lines = Lines::default();
-            let ran = run(cmd, recording, &cancel, |line| lines.take(line, &events)).await;
-            lines.copied(ran)
+            let (ran, said) = run(cmd, recording, &cancel, |line| lines.take(line, &events)).await;
+            Copied { said, ..lines.copied(ran) }
         })
     }
 }
@@ -300,6 +300,24 @@ mod tests {
             assert_eq!(copied.end, end, "case {i}");
             assert!(copied.files.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn what_the_helper_writes_to_standard_error_is_kept_for_the_log_alone() {
+        let end = Event::End { end: End::Failed, code: Some(5000) }.line();
+        let (dir, helper) = stand_in("freemkv-said", &format!("printf '%s' '{end}'\necho 'libfreemkv: E5000: 22' >&2\nexit 1\n"));
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        let copied = adapter(helper, None).copy(&target(), &into, crate::reader::events().0, CancellationToken::new()).await;
+        assert_eq!((copied.end, copied.said.as_str()), (PassEnd::PassReaderFailed, "libfreemkv: E5000: 22\n"));
+
+        // However much it writes, only the end is kept, and it never blocks.
+        let (_, helper) =
+            stand_in("freemkv-said-long", &format!("head -c 1000000 /dev/zero | tr '\\0' x >&2\necho ' last' >&2\nprintf '%s' '{end}'\nexit 1\n"));
+        let copied = adapter(helper, None).copy(&target(), &into, crate::reader::events().0, CancellationToken::new()).await;
+        assert_eq!(copied.end, PassEnd::PassReaderFailed);
+        assert_eq!(copied.said.len(), super::super::child::MAX_SAID);
+        assert!(copied.said.ends_with("xxx last\n"), "{}", &copied.said[copied.said.len() - 20..]);
     }
 
     #[test]
