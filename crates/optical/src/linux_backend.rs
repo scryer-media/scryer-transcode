@@ -1,4 +1,6 @@
-//! Linux enumeration runs on the worker's existing blocking inventory poll.
+//! The Linux drive backend. It has no change events of its own: its
+//! [`DriveBackend::watch`] never fires, and the worker finds insertions and
+//! removals by its bounded inventory poll, which runs on a blocking thread.
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;

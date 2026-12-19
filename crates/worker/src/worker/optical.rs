@@ -64,7 +64,7 @@ impl Worker {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
                 _ = self.refresh_drives.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = tokio::time::sleep(self.cfg.intervals.drive_poll) => {}
                 result = events.changed() => if result.is_err() { break },
             }
             self.refresh_inventory(&inv).await;
@@ -132,6 +132,25 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// Every path under `root` with its length and last write, so a write
+    /// anywhere below it shows.
+    fn tree(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+        let mut out = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let meta = std::fs::symlink_metadata(&dir).unwrap();
+            out.push((dir.clone(), meta.len(), meta.modified().unwrap()));
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
 
     #[tokio::test]
     async fn optical_requires_both_opt_in_and_an_allowed_drive_and_idle_checks_are_quiet() {
@@ -149,20 +168,54 @@ mod tests {
             let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
             let before = worker.checkin().await;
             let inv = worker.inventory.as_ref().unwrap();
-            let last_write = || std::fs::metadata(&worker.cfg.scratch).unwrap().modified().unwrap();
-            let initial = last_write();
-            worker.refresh_inventory(inv).await;
+            let initial = tree(&dir);
+            for _ in 0..5 {
+                worker.refresh_inventory(inv).await;
+            }
             let after = worker.checkin().await;
             assert_eq!(before.rev, after.rev);
             assert_eq!(before.optical, after.optical);
             assert_eq!(after.optical.unwrap().drives[0].state, DriveState::Empty);
-            assert_eq!(last_write(), initial);
+            assert_eq!(tree(&dir), initial, "an idle drive check wrote nothing");
             assert!(!worker.cfg.state.exists());
             assert!(!slot.exists());
             stop.cancel();
         })
         .await
         .expect("idle drive refresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_drive_poll_finds_an_inserted_disc_by_itself() {
+        let dir = crate::testutil::temp("drive-poll");
+        let slot = dir.join("slot");
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.enabled = true;
+        cfg.optical.fake = Some(slot.clone());
+        cfg.intervals.drive_poll = Duration::from_millis(10);
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            let inv = worker.inventory.clone().unwrap();
+            worker.refresh_inventory(&inv).await;
+            let state = |w: &Worker| w.facts.locked().optical.as_ref().map(|o| o.drives[0].state);
+            assert_eq!(state(&worker), Some(DriveState::Empty));
+            let watcher = tokio::spawn({
+                let worker = worker.clone();
+                async move { worker.watch_drives(inv).await }
+            });
+            std::fs::create_dir_all(slot.join("BDMV")).unwrap();
+            // Nothing but the poll looks at the drive: the change is the
+            // watcher's own.
+            while state(&worker) != Some(DriveState::Ready) {
+                worker.facts_changed.notified().await;
+            }
+            stop.cancel();
+            watcher.await.unwrap();
+        })
+        .await
+        .expect("the poll saw the disc");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

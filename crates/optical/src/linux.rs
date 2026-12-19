@@ -1,4 +1,8 @@
-//! Linux drive inventory. Discovery reads sysfs only and never opens a device.
+//! Linux drive inventory. Discovery and media facts read sysfs and the udev
+//! database and open no device. Where udev has no record of the media (a
+//! container), the backend asks the worker's status check instead, which
+//! opens the block device without blocking for the drive-status ioctl; that
+//! does not spin the disc.
 
 use std::ffi::OsStr;
 use std::fs;

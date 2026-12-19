@@ -68,6 +68,10 @@ pub struct Intervals {
     /// signed refusal that does not stop the worker): slow, since only an
     /// upgrade of one side changes the answer.
     pub refused_retry: Duration,
+    /// With disc reading on, the drive inventory is looked at this often,
+    /// besides the backend's own change events. A look reads drive status
+    /// only: it does not spin a disc or write anything.
+    pub drive_poll: Duration,
 }
 
 impl Default for Intervals {
@@ -79,6 +83,7 @@ impl Default for Intervals {
             backoff_min: Duration::from_millis(200),
             backoff_max: Duration::from_secs(30),
             refused_retry: Duration::from_secs(15 * 60),
+            drive_poll: Duration::from_secs(3),
         }
     }
 }
