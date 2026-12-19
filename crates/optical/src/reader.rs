@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 mod child;
 pub mod freemkv;
+pub mod makemkv;
 
 /// The drive a reader reads. Paths stay on the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]

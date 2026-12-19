@@ -73,13 +73,20 @@ pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
     Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref())))
 }
 
-/// The real readers: FreeMKV's helper beside the worker's executable. It is
-/// not started here.
+/// The real readers: FreeMKV's helper beside the worker's executable, and
+/// MakeMKV when `--makemkv` names it. Neither is started here.
 fn readers(config: &OpticalConfig, worker: Option<&std::path::Path>) -> Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> {
     use scryer_transcode_optical::reader::freemkv::FreeMkv;
+    use scryer_transcode_optical::reader::makemkv::MakeMkv;
     let mut readers: Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> = Vec::new();
     if let Some(worker) = worker {
         readers.push(Arc::new(FreeMkv::beside(worker, config.keydb.clone())));
+    }
+    if let Some(executable) = &config.makemkv {
+        // HOME is the worker's own: the settings file read for the
+        // registration is the one MakeMKV is then given.
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        readers.push(Arc::new(MakeMkv { executable: executable.clone(), home, stated_registered: config.makemkv_registered }));
     }
     readers
 }
@@ -219,22 +226,27 @@ mod tests {
     #[test]
     fn with_disc_reading_off_no_reader_exists_and_checks_never_start_one() {
         let dir = crate::testutil::temp("readers");
+        let (makemkv, makemkv_ran) = marking(&dir, "makemkvcon");
         let (_, helper_ran) = marking(&dir, scryer_transcode_optical::reader::freemkv::HELPER);
         std::fs::write(dir.join("keydb.cfg"), b"").unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         cfg.optical.keydb = Some(dir.join("keydb.cfg"));
+        cfg.optical.makemkv = Some(makemkv.clone());
+        cfg.optical.makemkv_registered = true;
         // Off: no inventory, so no adapter that could start anything.
         assert!(inventory(&cfg.optical).is_none());
-        // On: the helper beside the worker, with the key file it was given.
+        // On: both readers, from the worker's arguments and its own folder.
         let worker = dir.join("scryer-transcode-worker");
         let found = readers(&cfg.optical, Some(&worker));
         use scryer_transcode_command::ReaderKind;
-        assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv]);
+        assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
         for reader in &found {
             assert_eq!(reader.check().version, None);
         }
         assert!(found[0].check().ready, "the helper beside the worker");
-        assert!(!helper_ran.exists(), "a check started a reader");
+        assert!(!makemkv_ran.exists() && !helper_ran.exists(), "a check started a reader");
+        cfg.optical.makemkv = None;
+        assert_eq!(readers(&cfg.optical, Some(&worker)).len(), 1);
     }
 
     #[tokio::test]
