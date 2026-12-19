@@ -4,6 +4,12 @@
 //! changes with every insertion. There is no change notification: the
 //! worker's bounded inventory poll finds insertions. The disc is read
 //! through its mounted drive letter, and a reader is given that letter.
+//!
+//! A drive letter of type CD-ROM that a file or memory stands behind (a
+//! mounted disc image) is no drive and is not listed: the device
+//! descriptor (`IOCTL_STORAGE_QUERY_PROPERTY`, `StorageDeviceProperty`)
+//! names a `STORAGE_BUS_TYPE` of `BusTypeVirtual` or
+//! `BusTypeFileBackedVirtual`. A drive that does not answer stays listed.
 use std::path::PathBuf;
 
 use crate::volume::Medium;
@@ -20,6 +26,22 @@ const ERROR_IO_DEVICE: u32 = 1117;
 /// The drive letters set in a `GetLogicalDrives` mask.
 pub(crate) fn letters(mask: u32) -> Vec<char> {
     (0..26u8).filter(|bit| mask & (1 << bit) != 0).map(|bit| char::from(b'A' + bit)).collect()
+}
+
+/// `STORAGE_BUS_TYPE` values (`ntddstor.h`) of a device a file or memory
+/// stands behind.
+const BUS_TYPE_VIRTUAL: u32 = 0xE;
+const BUS_TYPE_FILE_BACKED_VIRTUAL: u32 = 0xF;
+/// Where `BusType` sits in a `STORAGE_DEVICE_DESCRIPTOR`: after `Version`,
+/// `Size`, four one-byte fields and four offsets.
+const BUS_TYPE_AT: usize = 28;
+
+/// Whether a `STORAGE_DEVICE_DESCRIPTOR` of `returned` bytes describes a
+/// device a file or memory stands behind; None when it is too short to say.
+pub(crate) fn virtual_bus(descriptor: &[u8], returned: usize) -> Option<bool> {
+    let bus = descriptor.get(BUS_TYPE_AT..BUS_TYPE_AT + 4).filter(|_| returned >= BUS_TYPE_AT + 4)?;
+    let bus = u32::from_ne_bytes(bus.try_into().ok()?);
+    Some(matches!(bus, BUS_TYPE_VIRTUAL | BUS_TYPE_FILE_BACKED_VIRTUAL))
 }
 
 /// What the media check's answer means for the drive.
@@ -54,7 +76,7 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    use super::{letters, medium};
+    use super::{letters, medium, virtual_bus};
     use crate::volume::{Platform, Seen};
 
     const DRIVE_CDROM: u32 = 5;
@@ -64,6 +86,8 @@ mod platform {
     const OPEN_EXISTING: u32 = 3;
     const IOCTL_STORAGE_CHECK_VERIFY2: u32 = 0x002D_0800;
     const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+    /// `CTL_CODE(IOCTL_STORAGE_BASE, 0x500, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 
     fn wide(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
@@ -86,11 +110,17 @@ mod platform {
         }
 
         fn control(&self, code: u32, out: &mut [u8]) -> Result<u32, u32> {
+            self.control_with(code, &[], out)
+        }
+
+        fn control_with(&self, code: u32, input: &[u8], out: &mut [u8]) -> Result<u32, u32> {
             let mut returned = 0u32;
-            // SAFETY: a live handle, no input, and an output buffer of the
-            // stated size; the call is synchronous.
-            let ok =
-                unsafe { DeviceIoControl(self.0, code, std::ptr::null(), 0, out.as_mut_ptr().cast(), out.len() as u32, &mut returned, std::ptr::null_mut()) };
+            let input_ptr = if input.is_empty() { std::ptr::null() } else { input.as_ptr().cast() };
+            // SAFETY: a live handle, and input and output buffers of the
+            // stated sizes; the call is synchronous.
+            let ok = unsafe {
+                DeviceIoControl(self.0, code, input_ptr, input.len() as u32, out.as_mut_ptr().cast(), out.len() as u32, &mut returned, std::ptr::null_mut())
+            };
             if ok == 0 {
                 // SAFETY: reads this thread's last error.
                 return Err(unsafe { GetLastError() });
@@ -118,6 +148,19 @@ mod platform {
         }
     }
 
+    /// Whether a file or memory stands behind the drive, from its device
+    /// descriptor's bus type. A drive that cannot be asked is taken to be
+    /// one.
+    fn virtual_drive(letter: char) -> bool {
+        let Ok(device) = Device::open(letter, FILE_READ_ATTRIBUTES) else { return false };
+        // STORAGE_PROPERTY_QUERY: PropertyId StorageDeviceProperty (0),
+        // QueryType PropertyStandardQuery (0), one byte of parameters,
+        // padded to the structure's alignment.
+        let query = [0u8; 12];
+        let mut descriptor = [0u8; 256];
+        device.control_with(IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut descriptor).ok().and_then(|n| virtual_bus(&descriptor, n as usize)).unwrap_or(false)
+    }
+
     pub(crate) struct Win;
 
     impl Platform for Win {
@@ -128,6 +171,7 @@ mod platform {
                 .into_iter()
                 // SAFETY: a NUL-terminated root path.
                 .filter(|l| unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) } == DRIVE_CDROM)
+                .filter(|&l| !virtual_drive(l))
                 .map(|l| Seen { key: format!("{l}:"), name: Some(format!("{l}:")), medium: medium(l, check(l)) })
                 .collect()
         }
@@ -189,5 +233,23 @@ mod tests {
         ] {
             assert_eq!(medium('E', Err(error)), expected);
         }
+    }
+
+    #[test]
+    fn a_drive_a_file_or_memory_stands_behind_is_told_by_its_bus_type() {
+        let descriptor = |bus: u32| {
+            let mut d = [0u8; 40];
+            d[BUS_TYPE_AT..BUS_TYPE_AT + 4].copy_from_slice(&bus.to_ne_bytes());
+            d
+        };
+        // Atapi, Sata, Usb, Sas: drives.
+        for bus in [0x2, 0xB, 0x7, 0xA] {
+            assert_eq!(virtual_bus(&descriptor(bus), 40), Some(false), "{bus:#x}");
+        }
+        assert_eq!(virtual_bus(&descriptor(BUS_TYPE_VIRTUAL), 40), Some(true));
+        assert_eq!(virtual_bus(&descriptor(BUS_TYPE_FILE_BACKED_VIRTUAL), 40), Some(true));
+        // A short answer says nothing.
+        assert_eq!(virtual_bus(&descriptor(BUS_TYPE_VIRTUAL), BUS_TYPE_AT + 3), None);
+        assert_eq!(virtual_bus(&[0u8; 8], 8), None);
     }
 }

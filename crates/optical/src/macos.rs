@@ -9,6 +9,15 @@
 //! With one drive, a disc whose drive could not be found is that drive's;
 //! with several, every drive holding no disc it could be found in reports
 //! itself unavailable while such a disc is present, and the others work.
+//! A disc the registry shows is in no drive, and every disc in and every
+//! device that is a file or memory made to look like a drive (a mounted
+//! disc image), is no drive's and is never ejected: the device's
+//! `Protocol Characteristics` name a `Physical Interconnect` of
+//! `Virtual Interface` (`IOStorageProtocolCharacteristics.h`,
+//! `kIOPropertyPhysicalInterconnectTypeVirtual`), searched from the device
+//! up through its providers (`IORegistryEntrySearchCFProperty`,
+//! `kIORegistryIterateParents`, `IOKitLib.h`). A disc whose providers reach
+//! the root of the service plane with no drive among them is in none.
 //!
 //! The worker never mounts, and unmounts only to eject: an eject request,
 //! once the inventory has checked the drive is ready, holds the disc the
@@ -53,6 +62,24 @@ struct Disc {
     drive: Option<String>,
 }
 
+/// Where a disc was found to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Placed {
+    /// In the drive at this registry path.
+    In(String),
+    /// The registry could not tell.
+    NotFound,
+    /// In no drive: no drive is among its providers, or the one there is a
+    /// file or memory made to look like one.
+    NotInDrive,
+}
+
+impl From<Option<String>> for Placed {
+    fn from(drive: Option<String>) -> Self {
+        drive.map_or(Self::NotFound, Self::In)
+    }
+}
+
 /// The discs present, kept from Disk Arbitration's callbacks. In memory.
 #[derive(Default)]
 pub(crate) struct Discs {
@@ -63,7 +90,13 @@ pub(crate) struct Discs {
 impl Discs {
     /// A disk appeared: a new optical disc gets a new serial. Returns
     /// whether the drive's state may have changed.
-    pub(crate) fn appeared(&mut self, name: &str, description: Description, drive: Option<String>) -> bool {
+    /// A disc in no drive is not kept.
+    pub(crate) fn appeared(&mut self, name: &str, description: Description, placed: impl Into<Placed>) -> bool {
+        let drive = match placed.into() {
+            Placed::In(drive) => Some(drive),
+            Placed::NotFound => None,
+            Placed::NotInDrive => return false,
+        };
         if !description.optical() || name.is_empty() {
             return false;
         }
@@ -74,17 +107,19 @@ impl Discs {
 
     /// Its description changed: mounted, unmounted or renamed. The drive
     /// found when it appeared stays unless this one found it.
-    pub(crate) fn changed(&mut self, name: &str, description: Description, drive: Option<String>) -> bool {
+    pub(crate) fn changed(&mut self, name: &str, description: Description, placed: impl Into<Placed>) -> bool {
+        let placed = placed.into();
         match self.by_name.get_mut(name) {
+            Some(_) if placed == Placed::NotInDrive => self.by_name.remove(name).is_some(),
             Some(disc) if description.optical() => {
                 disc.description = description;
-                if drive.is_some() {
-                    disc.drive = drive;
+                if let Placed::In(drive) = placed {
+                    disc.drive = Some(drive);
                 }
                 true
             }
             Some(_) => self.by_name.remove(name).is_some(),
-            None => self.appeared(name, description, drive),
+            None => self.appeared(name, description, placed),
         }
     }
 
@@ -180,7 +215,7 @@ mod platform {
 
     use tokio::sync::watch;
 
-    use super::{Description, Discs};
+    use super::{Description, Discs, Placed};
     use crate::volume::{Platform, Seen};
 
     type CFTypeRef = *const c_void;
@@ -214,6 +249,8 @@ mod platform {
         fn CFBooleanGetTypeID() -> usize;
         fn CFBooleanGetValue(b: CFTypeRef) -> u8;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringCreateWithCString(allocator: CFAllocatorRef, s: *const c_char, encoding: u32) -> CFStringRef;
         fn CFStringGetCString(s: CFStringRef, buffer: *mut c_char, size: CFIndex, encoding: u32) -> u8;
         fn CFURLGetFileSystemRepresentation(url: CFTypeRef, resolve: u8, buffer: *mut u8, size: CFIndex) -> u8;
     }
@@ -264,44 +301,97 @@ mod platform {
         fn IOServiceGetMatchingService(main_port: u32, matching: CFDictionaryRef) -> IoObject;
         fn IORegistryEntryGetParentEntry(entry: IoObject, plane: *const c_char, parent: *mut IoObject) -> KernReturn;
         fn IOObjectConformsTo(object: IoObject, class_name: *const c_char) -> u32;
+        fn IORegistryGetRootEntry(main_port: u32) -> IoObject;
+        fn IOObjectIsEqualTo(object: IoObject, other: IoObject) -> u32;
+        fn IORegistryEntrySearchCFProperty(entry: IoObject, plane: *const c_char, key: CFStringRef, allocator: CFAllocatorRef, options: u32) -> CFTypeRef;
+    }
+
+    /// `kIORegistryIterateRecursively | kIORegistryIterateParents`
+    /// (`IOKitLib.h`): an entry's own properties first, then its providers'.
+    const SEARCH_PROVIDERS: u32 = 0x1 | 0x2;
+
+    /// Whether registry entry `entry` is a device the system made from a
+    /// file or memory: its `Protocol Characteristics`, its own or its
+    /// nearest provider's, name a `Physical Interconnect` of
+    /// `Virtual Interface` (`IOStorageProtocolCharacteristics.h`). Without
+    /// the property it is taken to be a drive.
+    ///
+    /// SAFETY: `entry` is a live registry entry.
+    unsafe fn virtual_device(entry: IoObject) -> bool {
+        unsafe {
+            let key = CFStringCreateWithCString(std::ptr::null(), c"Protocol Characteristics".as_ptr(), UTF8);
+            if key.is_null() {
+                return false;
+            }
+            let found = IORegistryEntrySearchCFProperty(entry, c"IOService".as_ptr(), key, std::ptr::null(), SEARCH_PROVIDERS);
+            CFRelease(key);
+            if found.is_null() {
+                return false;
+            }
+            let mut virtual_device = false;
+            if CFGetTypeID(found) == CFDictionaryGetTypeID() {
+                let inner = CFStringCreateWithCString(std::ptr::null(), c"Physical Interconnect".as_ptr(), UTF8);
+                if !inner.is_null() {
+                    virtual_device = string(CFDictionaryGetValue(found, inner)).as_deref() == Some("Virtual Interface");
+                    CFRelease(inner);
+                }
+            }
+            CFRelease(found);
+            virtual_device
+        }
     }
 
     /// The most providers walked up from a disc to its drive.
     const PROVIDER_DEPTH: usize = 32;
 
-    /// The registry path of the drive holding the disc with BSD name
-    /// `name`: its media object's nearest `IOCDBlockStorageDevice`
-    /// provider. Reads the registry only.
-    fn drive_of(name: &str) -> Option<String> {
-        let name = std::ffi::CString::new(name).ok()?;
+    /// Where the disc with BSD name `name` is: in the drive that is its
+    /// media object's nearest `IOCDBlockStorageDevice` provider, or in none
+    /// when the walk reaches the root of the plane without one or that
+    /// device is virtual ([`virtual_device`]). Reads the registry only.
+    fn drive_of(name: &str) -> Placed {
+        let Ok(name) = std::ffi::CString::new(name) else { return Placed::NotFound };
         // SAFETY: the matching dictionary is consumed by the lookup; every
         // entry taken is released once, the current one at each step.
         unsafe {
             let matching = IOBSDNameMatching(0, 0, name.as_ptr());
             if matching.is_null() {
-                return None;
+                return Placed::NotFound;
             }
             let mut entry = IOServiceGetMatchingService(0, matching);
-            for _ in 0..PROVIDER_DEPTH {
-                if entry == 0 {
-                    return None;
-                }
-                if IOObjectConformsTo(entry, c"IOCDBlockStorageDevice".as_ptr()) != 0 {
-                    let mut path = [0 as c_char; 512];
-                    let found = (IORegistryEntryGetPath(entry, c"IOService".as_ptr(), path.as_mut_ptr()) == 0)
-                        .then(|| CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned());
+            let root = IORegistryGetRootEntry(0);
+            let placed = 'walk: {
+                for _ in 0..PROVIDER_DEPTH {
+                    if entry == 0 {
+                        break 'walk Placed::NotFound;
+                    }
+                    // The root of the plane, reached with no drive on the way.
+                    if root != 0 && IOObjectIsEqualTo(entry, root) != 0 {
+                        break 'walk Placed::NotInDrive;
+                    }
+                    if IOObjectConformsTo(entry, c"IOCDBlockStorageDevice".as_ptr()) != 0 {
+                        break 'walk if virtual_device(entry) {
+                            Placed::NotInDrive
+                        } else {
+                            let mut path = [0 as c_char; 512];
+                            (IORegistryEntryGetPath(entry, c"IOService".as_ptr(), path.as_mut_ptr()) == 0)
+                                .then(|| CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned())
+                                .into()
+                        };
+                    }
+                    let mut parent: IoObject = 0;
+                    let got = IORegistryEntryGetParentEntry(entry, c"IOService".as_ptr(), &mut parent);
                     IOObjectRelease(entry);
-                    return found;
+                    entry = if got == 0 { parent } else { 0 };
                 }
-                let mut parent: IoObject = 0;
-                let got = IORegistryEntryGetParentEntry(entry, c"IOService".as_ptr(), &mut parent);
-                IOObjectRelease(entry);
-                entry = if got == 0 { parent } else { 0 };
-            }
+                Placed::NotFound
+            };
             if entry != 0 {
                 IOObjectRelease(entry);
             }
-            None
+            if root != 0 {
+                IOObjectRelease(root);
+            }
+            placed
         }
     }
 
@@ -420,8 +510,8 @@ mod platform {
         // SAFETY: the callback's disk and the leaked context.
         let (shared, name, description) = unsafe { (shared(context), name(disk), describe(disk)) };
         let Some(name) = name else { return };
-        let drive = description.optical().then(|| drive_of(&name)).flatten();
-        let changed = shared.discs().appeared(&name, description, drive);
+        let placed = if description.optical() { drive_of(&name) } else { Placed::NotFound };
+        let changed = shared.discs().appeared(&name, description, placed);
         shared.ring(changed);
     }
 
@@ -430,8 +520,8 @@ mod platform {
         let (shared, name, description) = unsafe { (shared(context), name(disk), describe(disk)) };
         let Some(name) = name else { return };
         let known = shared.discs().by_name.get(&name).is_some_and(|d| d.drive.is_some());
-        let drive = (description.optical() && !known).then(|| drive_of(&name)).flatten();
-        let changed = shared.discs().changed(&name, description, drive);
+        let placed = if description.optical() && !known { drive_of(&name) } else { Placed::NotFound };
+        let changed = shared.discs().changed(&name, description, placed);
         shared.ring(changed);
     }
 
@@ -464,7 +554,8 @@ mod platform {
                     break;
                 }
                 let mut path = [0 as c_char; 512];
-                if IORegistryEntryGetPath(entry, c"IOService".as_ptr(), path.as_mut_ptr()) == 0 {
+                // A disc image is no drive.
+                if !virtual_device(entry) && IORegistryEntryGetPath(entry, c"IOService".as_ptr(), path.as_mut_ptr()) == 0 {
                     found.push(CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned());
                 }
                 IOObjectRelease(entry);
@@ -607,6 +698,27 @@ mod tests {
         alone.appeared("disk6", disc("IOBDMedia", Some("/Volumes/THREE")), None);
         assert_eq!(device(alone.medium(D, 1)), PathBuf::from("/dev/disk6"));
         assert_eq!(alone.newest(D, 1).as_deref(), Some("disk6"));
+    }
+
+    #[test]
+    fn a_disc_in_no_drive_is_never_a_drive_s_and_never_ejected() {
+        // One drive, empty, and a mounted disc image of the same media
+        // class: the image is not that drive's disc.
+        let mut discs = Discs::default();
+        assert!(!discs.appeared("disk7", disc("IODVDMedia", Some("/Volumes/IMAGE")), Placed::NotInDrive));
+        assert_eq!(discs.medium(D, 1), Medium::Empty);
+        assert_eq!(discs.newest(D, 1), None);
+        // With several drives it leaves none of them unavailable.
+        assert_eq!(discs.medium(D, 2), Medium::Empty);
+        // A disc found in no drive when its description changes goes.
+        assert!(discs.appeared("disk8", disc("IOBDMedia", Some("/Volumes/LATER")), None));
+        assert_eq!(discs.newest(D, 1).as_deref(), Some("disk8"));
+        assert!(discs.changed("disk8", disc("IOBDMedia", Some("/Volumes/LATER")), Placed::NotInDrive));
+        assert_eq!(discs.newest(D, 1), None);
+        // The drive's own disc is still its own.
+        assert!(discs.appeared("disk9", disc("IOBDMedia", Some("/Volumes/REAL")), Placed::In(D.into())));
+        assert!(!discs.appeared("disk10", disc("IOBDMedia", Some("/Volumes/IMAGE")), Placed::NotInDrive));
+        assert_eq!(discs.newest(D, 1).as_deref(), Some("disk9"));
     }
 
     /// Records each request and answers from a script; touches nothing.
