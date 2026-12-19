@@ -6,13 +6,14 @@
 //! library is called: no update check, no profile sharing, no network
 //! source or sink.
 //!
-//! Keys: libfreemkv reads no key file itself. The helper's one key source is
-//! freemkv-keysources' `KeydbSource` over the file at `--keydb` alone: it
-//! reads that file and keeps its index in this process only. Nothing of
-//! that crate's online source, its keydb download or save, or its default
-//! key file locations is called. The same source serves the drive
-//! handshake its host certificates from that file. With no key file, or no
-//! usable entry for the disc, a disc that needs AACS keys ends
+//! Keys: libfreemkv reads no key file itself. The helper's key sources are
+//! freemkv-keysources' `KeydbSource`, one over each `--keydb` file in the
+//! order given (libfreemkv asks file sources in that order): each reads
+//! its file and keeps its index in this process only. Nothing of that
+//! crate's online source, its keydb download or save, or its default key
+//! file locations is called. The same sources serve the drive handshake
+//! its host certificates from those files. With no key file, or no usable
+//! entry for the disc, a disc that needs AACS keys ends
 //! [`End::KeysMissing`]. A DVD needs no key file.
 
 use std::path::Path;
@@ -39,9 +40,9 @@ impl Library for FreeMkv {
             }
         };
         let ctx = Ctx::new(halt.clone()).with_events(Arc::new(events));
-        // One source over the operator's file, its parse shared by the
-        // handshake and the key lookup of this run.
-        let keydb = args.keydb.as_deref().map(KeydbSource::new);
+        // One source per key file, each parse shared by the handshake and
+        // the key lookup of this run.
+        let keydb: Vec<KeydbSource> = args.keydb.iter().map(|k| KeydbSource::new(k)).collect();
         let source = |k: &KeydbSource| Box::new(k.clone()) as Box<dyn KeySource>;
         let spec = KeySpec { key_sources: keydb.iter().map(source).collect(), ..KeySpec::default() };
         report.phase(Phase::Opening);

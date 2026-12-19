@@ -16,19 +16,32 @@ pub struct Args {
     pub device: PathBuf,
     /// An existing, empty folder the tree is written into.
     pub into: PathBuf,
-    /// FreeMKV's key file, for Blu-ray and UHD. Never looked for elsewhere.
-    pub keydb: Option<PathBuf>,
+    /// FreeMKV key files, for Blu-ray and UHD, looked up in this order.
+    /// Never looked for elsewhere.
+    pub keydb: Vec<PathBuf>,
 }
 
-/// `--device <path> --into <path> [--keydb <path>]`, each once, nothing else.
+/// Key files one run takes.
+pub const MAX_KEY_FILES: usize = 32;
+
+/// `--device <path> --into <path> [--keydb <path>]...`: the device and the
+/// folder once each, any number of key files up to [`MAX_KEY_FILES`],
+/// nothing else.
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static str> {
-    let (mut device, mut into, mut keydb) = (None, None, None);
+    let (mut device, mut into, mut keydb) = (None, None, Vec::new());
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--device") => &mut device,
             Some("--into") => &mut into,
-            Some("--keydb") => &mut keydb,
+            Some("--keydb") => {
+                let value = args.next().filter(|v| !v.is_empty()).ok_or("an argument has no value")?;
+                if keydb.len() == MAX_KEY_FILES {
+                    return Err("too many key files");
+                }
+                keydb.push(PathBuf::from(value));
+                continue;
+            }
             _ => return Err("unknown argument"),
         };
         let value = args.next().filter(|v| !v.is_empty()).ok_or("an argument has no value")?;
@@ -191,7 +204,7 @@ mod tests {
     }
 
     fn args(into: &Path) -> Args {
-        Args { device: "/dev/sg-synthetic-fixture".into(), into: into.to_path_buf(), keydb: None }
+        Args { device: "/dev/sg-synthetic-fixture".into(), into: into.to_path_buf(), keydb: vec![] }
     }
 
     #[test]
@@ -240,10 +253,14 @@ mod tests {
     fn arguments_are_typed_and_given_once() {
         let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
-            parse_args(os(&["--device", "/dev/sg1", "--into", "/scratch/tree", "--keydb", "/keys/keydb.cfg"])),
-            Ok(Args { device: "/dev/sg1".into(), into: "/scratch/tree".into(), keydb: Some("/keys/keydb.cfg".into()) })
+            parse_args(os(&["--device", "/dev/sg1", "--keydb", "/own/keydb.cfg", "--into", "/scratch/tree", "--keydb", "/scratch/keys/kf.cfg"])),
+            Ok(Args { device: "/dev/sg1".into(), into: "/scratch/tree".into(), keydb: vec!["/own/keydb.cfg".into(), "/scratch/keys/kf.cfg".into()] }),
+            "key files repeat, in order"
         );
-        assert_eq!(parse_args(os(&["--into", "t", "--device", "d"])), Ok(Args { device: "d".into(), into: "t".into(), keydb: None }));
+        assert_eq!(parse_args(os(&["--into", "t", "--device", "d"])), Ok(Args { device: "d".into(), into: "t".into(), keydb: vec![] }));
+        let mut many = os(&["--device", "d", "--into", "t"]);
+        many.extend((0..=MAX_KEY_FILES).flat_map(|i| [OsString::from("--keydb"), OsString::from(format!("k{i}"))]));
+        assert_eq!(parse_args(many), Err("too many key files"));
         for bad in [
             &["--device", "d"][..],
             &["--into", "t"],
@@ -251,6 +268,8 @@ mod tests {
             &["--device", "d", "--into", "t", "--device", "e"],
             &["--device", "d", "--into", "t", "--update"],
             &["--device", "", "--into", "t"],
+            &["--device", "d", "--into", "t", "--keydb"],
+            &["--device", "d", "--into", "t", "--keydb", ""],
         ] {
             assert!(parse_args(os(bad)).is_err(), "{bad:?}");
         }
