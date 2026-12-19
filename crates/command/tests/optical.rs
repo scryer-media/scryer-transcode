@@ -44,6 +44,8 @@ fn disc_listing_has_unambiguous_paths_and_bounded_lengths() {
         "VIDEO_TS/VTS_01_0.IFO",
         "OTHER/00001.m2ts",
         "BDMV/STREAM/00002.m2ts.",
+        "BDMV/STREAM/CON",
+        "VIDEO_TS/nul.VOB",
         &long,
     ] {
         let mut bad = read.clone();
@@ -56,6 +58,49 @@ fn disc_listing_has_unambiguous_paths_and_bounded_lengths() {
     let mut unknown = read;
     unknown.disc_read.as_mut().unwrap().readers.push(ReaderKind::Unknown);
     assert!(unknown.validate().is_err());
+}
+
+#[test]
+fn disc_paths_refuse_windows_device_names_in_every_part() {
+    for name in [
+        "CON",
+        "con",
+        "Prn",
+        "AUX",
+        "nul",
+        "CONIN$",
+        "conout$",
+        "COM1",
+        "com9",
+        "COM0",
+        "LPT1",
+        "lpt9",
+        "COM¹",
+        "LPT³",
+        "CON.txt",
+        "aux.m2ts",
+        "NUL.tar.gz",
+        "CON .txt",
+        "Com1  .m2ts",
+        "LPT2..x",
+    ] {
+        for path in [format!("BDMV/STREAM/{name}"), format!("BDMV/{name}/00001.m2ts"), format!("{name}/VIDEO_TS")] {
+            assert!(!scryer_transcode_command::valid_disc_path(&path), "{path}");
+        }
+    }
+    for path in [
+        "BDMV/STREAM/00001.m2ts",
+        "VIDEO_TS/VTS_01_1.VOB",
+        "BDMV/STREAM/CONSOLE.m2ts",
+        "BDMV/STREAM/COM10",
+        "BDMV/STREAM/LPT",
+        "BDMV/STREAM/xCON",
+        "BDMV/STREAM/NULL.m2ts",
+        "BDMV/STREAM/COM1x.m2ts",
+        "BDMV/AUXDATA/00001.m2ts",
+    ] {
+        assert!(scryer_transcode_command::valid_disc_path(path), "{path}");
+    }
 }
 
 #[test]

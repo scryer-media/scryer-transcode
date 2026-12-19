@@ -300,14 +300,29 @@ pub const MAX_DISC_PATH: usize = 255;
 
 /// A relative path within a disc, as the worker lists it and the core
 /// names it: at most [`MAX_DISC_PATH`] bytes, `/`-separated, with no empty,
-/// `.` or `..` part, no part ending in a dot or a space, and no `\`, `:`
-/// or control character. One rule for the navigation listing and for a
-/// read's file list.
+/// `.` or `..` part, no part ending in a dot or a space, no part that is a
+/// Windows device name, and no `\`, `:` or control character. One rule for
+/// the navigation listing and for a read's file list, on every platform.
 pub fn valid_disc_path(path: &str) -> bool {
     path.len() <= MAX_DISC_PATH
         && !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
-        && !path.split('/').any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']))
+        && !path.split('/').any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']) || windows_device_name(s))
+}
+
+/// A name Windows opens as a device rather than a file: `CON`, `PRN`,
+/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, or `COM`/`LPT` with one digit or a
+/// superscript one, two or three, in any case, whatever follows the first
+/// dot and with any spaces before it.
+fn windows_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ').to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")),
+    }
 }
 
 /// A stream file a disc read copies: `BDMV/STREAM/<name>`, or a
