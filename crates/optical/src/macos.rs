@@ -4,10 +4,12 @@
 //! read through the volume the system mounted under `/Volumes`. One drive
 //! is supported, so every disc Disk Arbitration reports belongs to it.
 //!
-//! The worker never mounts or unmounts. Eject asks Disk Arbitration to
-//! eject the disc; while the system has its volume mounted that is
-//! refused as busy.
+//! The worker never mounts, and unmounts only to eject: an eject request,
+//! once the inventory has checked the drive is ready, holds the disc the
+//! caller saw and no job holds the drive, asks Disk Arbitration to unmount
+//! that disc's own volumes, then to eject it. Nothing else unmounts.
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 
 use scryer_transcode_link::checkin::DiscFormat;
@@ -99,6 +101,46 @@ impl Discs {
     }
 }
 
+const DA_RETURN_BUSY: u32 = 0xF8DA_0002;
+const DA_RETURN_EXCLUSIVE_ACCESS: u32 = 0xF8DA_0004;
+const DA_RETURN_NOT_FOUND: u32 = 0xF8DA_0006;
+const DA_RETURN_NOT_MOUNTED: u32 = 0xF8DA_0007;
+const DA_RETURN_NOT_PERMITTED: u32 = 0xF8DA_0008;
+const DA_RETURN_NOT_PRIVILEGED: u32 = 0xF8DA_0009;
+
+/// The two Disk Arbitration requests an eject makes, each on one whole
+/// disk by its BSD name, answering 0 or the dissenter's status.
+pub(crate) trait Arbitration {
+    /// Unmount every volume of the whole disk.
+    fn unmount_whole(&self, name: &str) -> u32;
+    fn eject(&self, name: &str) -> u32;
+}
+
+/// Eject the drive's disc: its volumes unmounted first, then the disc
+/// ejected. `name` is the disc's whole disk as Disk Arbitration reported
+/// it, never a name from a request. A disc with nothing mounted goes
+/// straight to the eject; an unmount refused stops there.
+pub(crate) fn unmount_and_eject(da: &impl Arbitration, name: Option<String>) -> io::Result<()> {
+    let name = name.ok_or(io::ErrorKind::NotFound)?;
+    match da.unmount_whole(&name) {
+        0 | DA_RETURN_NOT_MOUNTED => {}
+        status => return Err(eject_error(status)),
+    }
+    match da.eject(&name) {
+        0 => Ok(()),
+        status => Err(eject_error(status)),
+    }
+}
+
+fn eject_error(status: u32) -> io::Error {
+    match status {
+        DA_RETURN_BUSY | DA_RETURN_EXCLUSIVE_ACCESS => io::ErrorKind::ResourceBusy.into(),
+        DA_RETURN_NOT_PERMITTED | DA_RETURN_NOT_PRIVILEGED => io::ErrorKind::PermissionDenied.into(),
+        DA_RETURN_NOT_FOUND => io::ErrorKind::NotFound.into(),
+        _ => io::Error::other("the disc was not ejected"),
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use platform::Mac;
 
@@ -130,11 +172,10 @@ mod platform {
     type KernReturn = i32;
 
     const UTF8: u32 = 0x0800_0100;
-    const DA_RETURN_BUSY: u32 = 0xF8DA_0002;
-    const DA_RETURN_EXCLUSIVE_ACCESS: u32 = 0xF8DA_0004;
-    const DA_RETURN_NOT_FOUND: u32 = 0xF8DA_0006;
-    const DA_RETURN_NOT_PERMITTED: u32 = 0xF8DA_0008;
-    const DA_RETURN_NOT_PRIVILEGED: u32 = 0xF8DA_0009;
+    /// `kDADiskUnmountOptionWhole`: every volume of the whole disk.
+    const DA_UNMOUNT_WHOLE: u32 = 0x0000_0001;
+    /// What a request reports when the system never answers it.
+    const DA_RETURN_NO_ANSWER: u32 = 0xF8DA_0001;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -183,6 +224,7 @@ mod platform {
         fn DADiskGetBSDName(disk: DADiskRef) -> *const c_char;
         fn DADiskCreateFromBSDName(allocator: CFAllocatorRef, session: DASessionRef, name: *const c_char) -> DADiskRef;
         fn DADiskEject(disk: DADiskRef, options: u32, callback: extern "C" fn(DADiskRef, DADissenterRef, *mut c_void), context: *mut c_void);
+        fn DADiskUnmount(disk: DADiskRef, options: u32, callback: extern "C" fn(DADiskRef, DADissenterRef, *mut c_void), context: *mut c_void);
         fn DADissenterGetStatus(dissenter: DADissenterRef) -> DAReturn;
     }
 
@@ -362,20 +404,47 @@ mod platform {
         found
     }
 
-    extern "C" fn ejected(_disk: DADiskRef, dissenter: DADissenterRef, context: *mut c_void) {
-        // SAFETY: `context` is the boxed sender `eject` made, taken once
+    extern "C" fn answered(_disk: DADiskRef, dissenter: DADissenterRef, context: *mut c_void) {
+        // SAFETY: `context` is the boxed sender `request` made, taken once
         // here; the dissenter is null or live during the callback.
         let done = unsafe { Box::from_raw(context as *mut mpsc::Sender<u32>) };
         let status = if dissenter.is_null() { 0 } else { unsafe { DADissenterGetStatus(dissenter) as u32 } };
         let _ = done.send(status);
     }
 
-    fn eject_error(status: u32) -> io::Error {
-        match status {
-            DA_RETURN_BUSY | DA_RETURN_EXCLUSIVE_ACCESS => io::ErrorKind::ResourceBusy.into(),
-            DA_RETURN_NOT_PERMITTED | DA_RETURN_NOT_PRIVILEGED => io::ErrorKind::PermissionDenied.into(),
-            DA_RETURN_NOT_FOUND => io::ErrorKind::NotFound.into(),
-            _ => io::Error::other("the disc was not ejected"),
+    type Request = unsafe extern "C" fn(DADiskRef, u32, extern "C" fn(DADiskRef, DADissenterRef, *mut c_void), *mut c_void);
+
+    /// Disk Arbitration on the session the callbacks run on.
+    struct Session(usize);
+
+    impl Session {
+        /// One request on the whole disk `name`, waiting for its answer.
+        fn request(&self, name: &str, call: Request, options: u32) -> u32 {
+            let Ok(name) = std::ffi::CString::new(name) else { return DA_RETURN_NO_ANSWER };
+            let (done, result) = mpsc::channel::<u32>();
+            // SAFETY: the session lives for the process; the disk object is
+            // released after the request; the callback takes the sender.
+            unsafe {
+                let disk = DADiskCreateFromBSDName(std::ptr::null(), self.0 as DASessionRef, name.as_ptr());
+                if disk.is_null() {
+                    return super::DA_RETURN_NOT_FOUND;
+                }
+                call(disk, options, answered, Box::into_raw(Box::new(done)) as *mut c_void);
+                CFRelease(disk);
+            }
+            // The answer comes on the Disk Arbitration thread. Failure bound
+            // only: a request the system never answers is reported as failed.
+            result.recv_timeout(Duration::from_secs(120)).unwrap_or(DA_RETURN_NO_ANSWER)
+        }
+    }
+
+    impl super::Arbitration for Session {
+        fn unmount_whole(&self, name: &str) -> u32 {
+            self.request(name, DADiskUnmount, DA_UNMOUNT_WHOLE)
+        }
+
+        fn eject(&self, name: &str) -> u32 {
+            self.request(name, DADiskEject, 0)
         }
     }
 
@@ -389,27 +458,9 @@ mod platform {
         }
 
         fn eject(&self, _key: &str) -> io::Result<()> {
-            let session = *self.shared.session.get().ok_or(io::ErrorKind::NotFound)?;
-            let name = self.shared.discs().newest().ok_or(io::ErrorKind::NotFound)?;
-            let name = std::ffi::CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
-            let (done, result) = mpsc::channel::<u32>();
-            // SAFETY: the session lives for the process; the disk object is
-            // released after the request; the callback takes the sender.
-            unsafe {
-                let disk = DADiskCreateFromBSDName(std::ptr::null(), session as DASessionRef, name.as_ptr());
-                if disk.is_null() {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-                DADiskEject(disk, 0, ejected, Box::into_raw(Box::new(done)) as *mut c_void);
-                CFRelease(disk);
-            }
-            // The answer comes on the Disk Arbitration thread. Failure bound
-            // only: an eject the system never answers is reported as failed.
-            match result.recv_timeout(Duration::from_secs(120)) {
-                Ok(0) => Ok(()),
-                Ok(status) => Err(eject_error(status)),
-                Err(_) => Err(io::Error::other("the system did not answer the eject")),
-            }
+            let session = Session(*self.shared.session.get().ok_or(io::ErrorKind::NotFound)?);
+            let name = self.shared.discs().newest();
+            super::unmount_and_eject(&session, name)
         }
     }
 }
@@ -451,5 +502,58 @@ mod tests {
         // A description that stops being an optical disc drops it.
         assert!(discs.changed("disk4", disc("IOMedia", None)));
         assert_eq!(discs.medium(), Medium::Empty);
+    }
+
+    /// Records each request and answers from a script; touches nothing.
+    #[derive(Default)]
+    struct Script {
+        unmount: u32,
+        eject: u32,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Arbitration for Script {
+        fn unmount_whole(&self, name: &str) -> u32 {
+            self.calls.lock().unwrap().push(format!("unmount {name}"));
+            self.unmount
+        }
+        fn eject(&self, name: &str) -> u32 {
+            self.calls.lock().unwrap().push(format!("eject {name}"));
+            self.eject
+        }
+    }
+
+    #[test]
+    fn an_eject_unmounts_the_drives_own_disc_first_and_stops_if_refused() {
+        let calls = |s: &Script| std::mem::take(&mut *s.calls.lock().unwrap());
+        let mut discs = Discs::default();
+        // Another disk is never the one named.
+        discs.appeared("disk2", disc("IOMedia", Some("/Volumes/Other")));
+        let ok = Script::default();
+        assert_eq!(unmount_and_eject(&ok, discs.newest()).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(calls(&ok).is_empty());
+
+        discs.appeared("disk4", disc("IOBDMedia", Some("/Volumes/SYNTHETIC")));
+        unmount_and_eject(&ok, discs.newest()).unwrap();
+        assert_eq!(calls(&ok), ["unmount disk4", "eject disk4"]);
+
+        // Nothing mounted: straight on to the eject.
+        let unmounted = Script { unmount: DA_RETURN_NOT_MOUNTED, ..Default::default() };
+        unmount_and_eject(&unmounted, discs.newest()).unwrap();
+        assert_eq!(calls(&unmounted), ["unmount disk4", "eject disk4"]);
+
+        // Another program holds the volume: no eject is asked for.
+        let busy = Script { unmount: DA_RETURN_BUSY, ..Default::default() };
+        assert_eq!(unmount_and_eject(&busy, discs.newest()).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(calls(&busy), ["unmount disk4"]);
+        let denied = Script { unmount: DA_RETURN_NOT_PRIVILEGED, ..Default::default() };
+        assert_eq!(unmount_and_eject(&denied, discs.newest()).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // Unmounted but the eject is refused.
+        let stuck = Script { eject: DA_RETURN_EXCLUSIVE_ACCESS, ..Default::default() };
+        assert_eq!(unmount_and_eject(&stuck, discs.newest()).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(calls(&stuck), ["unmount disk4", "eject disk4"]);
+        let lost = Script { eject: 0xF8DA_0001, ..Default::default() };
+        assert_eq!(unmount_and_eject(&lost, discs.newest()).unwrap_err().kind(), io::ErrorKind::Other);
     }
 }
