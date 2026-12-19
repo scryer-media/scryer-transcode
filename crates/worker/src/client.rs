@@ -227,6 +227,19 @@ impl Link {
         Ok(a.body)
     }
 
+    /// Part of an announced key file; the caller verifies the whole file.
+    pub async fn key_file(&self, id: &str, offset: u64, length: u64) -> anyhow::Result<Bytes> {
+        let route = Route::KeyFile { id: id.into(), offset, length };
+        let a = self.call(&route, &[], Bytes::new(), scryer_transcode_link::keys::KEY_FILE_CHUNK as usize).await?;
+        if a.status != 200 {
+            return Err(a.fail(&format!("key file {offset}+{length}")));
+        }
+        if a.body.len() as u64 != length {
+            bail!("key file {offset}+{length}: {} bytes came back", a.body.len());
+        }
+        Ok(a.body)
+    }
+
     /// One request on whichever link is up, sent again after a growing pause
     /// while the connection fails or the core is busy, until `stop` or until
     /// `patience` has passed without an answer that settles it. `settled`
@@ -553,6 +566,7 @@ fn route_name(route: &Route) -> &'static str {
         Route::Report { .. } => "report",
         Route::Park { .. } => "park",
         Route::Metrics => "metrics",
+        Route::KeyFile { .. } => "key file",
     }
 }
 

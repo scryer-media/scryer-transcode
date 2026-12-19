@@ -98,9 +98,11 @@ pub struct OpticalConfig {
     pub enabled: bool,
     /// `--optical-drive`: only these drives; empty means every one found.
     pub drives: Vec<PathBuf>,
-    /// `--keydb`: FreeMKV's key file. Its path comes from here only, never
-    /// from a job or a search of the system.
-    pub keydb: Option<PathBuf>,
+    /// `--keydb`, repeatable: the worker's own FreeMKV key files, asked
+    /// before any Scryer hands it. None is needed for disc reading to be
+    /// on. Their paths come from here only, never from a job or a search
+    /// of the system.
+    pub keydb: Vec<PathBuf>,
     /// `--makemkv`: the MakeMKV executable. Without it MakeMKV does not
     /// exist for this worker.
     pub makemkv: Option<PathBuf>,

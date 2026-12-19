@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use scryer_optical_freemkv::wire::{End, Event};
 use scryer_transcode_command::ReaderKind;
@@ -24,14 +25,34 @@ pub const HELPER: &str = if cfg!(windows) { "scryer-optical-freemkv.exe" } else 
 #[derive(Debug, Clone)]
 pub struct FreeMkv {
     pub helper: PathBuf,
-    /// `--keydb`: needed for Blu-ray and UHD, never for a DVD.
-    pub keydb: Option<PathBuf>,
+    /// The worker's own `--keydb` files, asked first. Key files are needed
+    /// for Blu-ray and UHD, never for a DVD, and never for the reader to be
+    /// ready.
+    pub keydb: Vec<PathBuf>,
+    /// The key files Scryer handed this worker, asked after its own.
+    pub handed: HandedKeys,
 }
 
 impl FreeMkv {
     /// The helper beside `worker`, the running worker's executable.
-    pub fn beside(worker: &Path, keydb: Option<PathBuf>) -> Self {
-        Self { helper: worker.with_file_name(HELPER), keydb }
+    pub fn beside(worker: &Path, keydb: Vec<PathBuf>, handed: HandedKeys) -> Self {
+        Self { helper: worker.with_file_name(HELPER), keydb, handed }
+    }
+}
+
+/// The key files Scryer handed this worker, verified, in the order it
+/// announced them. The worker replaces the list after each announcement;
+/// a read takes the list as it is when the read starts.
+#[derive(Debug, Clone, Default)]
+pub struct HandedKeys(Arc<Mutex<Vec<PathBuf>>>);
+
+impl HandedKeys {
+    pub fn set(&self, files: Vec<PathBuf>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = files;
+    }
+
+    pub fn get(&self) -> Vec<PathBuf> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -40,12 +61,13 @@ impl ReaderAdapter for FreeMkv {
         ReaderKind::FreeMkv
     }
 
-    /// Ready when the helper is there. A missing key file is reported, but
-    /// leaves it ready: a DVD needs none.
+    /// Ready when the helper is there. Having no key file at all, of its
+    /// own or handed, is reported, but leaves it ready: a DVD needs none,
+    /// and a disc it has no key for ends `PASS_READER_KEYS_MISSING`.
     fn check(&self) -> Reader {
         let missing = if !is_file(&self.helper) {
             ReaderMissing::Executable
-        } else if !self.keydb.as_deref().is_some_and(is_file) {
+        } else if self.handed.get().is_empty() && !self.keydb.iter().any(|k| is_file(k)) {
             ReaderMissing::Keys
         } else {
             ReaderMissing::None
@@ -65,7 +87,9 @@ impl ReaderAdapter for FreeMkv {
         // Linux names the drive by its generic SCSI node.
         let device = drive.generic.clone().unwrap_or_else(|| drive.device.clone());
         let mut args: Vec<OsString> = vec!["--device".into(), device.into(), "--into".into(), into.into()];
-        if let Some(keydb) = &self.keydb {
+        // Only paths go on the command line: the worker's own first, then
+        // the handed ones.
+        for keydb in self.keydb.iter().cloned().chain(self.handed.get()) {
             args.extend(["--keydb".into(), keydb.into()]);
         }
         let cmd = reader_command(&self.helper, &args, &[]);
@@ -146,7 +170,7 @@ mod tests {
     use scryer_optical_freemkv::wire::Phase;
 
     fn adapter(helper: PathBuf, keydb: Option<PathBuf>) -> FreeMkv {
-        FreeMkv { helper, keydb }
+        FreeMkv { helper, keydb: keydb.into_iter().collect(), handed: HandedKeys::default() }
     }
 
     /// Run the adapter over a stand-in helper printing `out` and exiting
@@ -157,7 +181,9 @@ mod tests {
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let copied = adapter(helper.clone(), Some(dir.join("keydb.cfg"))).copy(&target(), &into, tx, CancellationToken::new()).await;
+        let reader = adapter(helper.clone(), Some(dir.join("keydb.cfg")));
+        reader.handed.set(vec![dir.join("handed-1.cfg"), dir.join("handed-2.cfg")]);
+        let copied = reader.copy(&target(), &into, tx, CancellationToken::new()).await;
         let mut events = Vec::new();
         while let Ok(e) = rx.try_recv() {
             events.push(e);
@@ -204,7 +230,14 @@ mod tests {
         let dir = helper.parent().unwrap();
         assert_eq!(
             args.trim_end(),
-            format!("--device /dev/sg-synthetic-fixture --into {} --keydb {}", dir.join("tree").display(), dir.join("keydb.cfg").display())
+            format!(
+                "--device /dev/sg-synthetic-fixture --into {} --keydb {} --keydb {} --keydb {}",
+                dir.join("tree").display(),
+                dir.join("keydb.cfg").display(),
+                dir.join("handed-1.cfg").display(),
+                dir.join("handed-2.cfg").display()
+            ),
+            "the worker's own key file first, then the handed ones in order"
         );
     }
 
@@ -283,14 +316,17 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_key_file_leaves_dvds_readable() {
+    fn no_key_file_leaves_the_reader_ready() {
         let (dir, helper) = stand_in("freemkv-check", "exit 0\n");
-        let no_keys = adapter(helper.clone(), Some(dir.join("absent.cfg"))).check();
-        assert!(no_keys.ready);
-        assert_eq!(no_keys.missing, ReaderMissing::Keys);
+        for no_keys in [adapter(helper.clone(), None).check(), adapter(helper.clone(), Some(dir.join("absent.cfg"))).check()] {
+            assert_eq!((no_keys.ready, no_keys.missing), (true, ReaderMissing::Keys));
+        }
         std::fs::write(dir.join("keydb.cfg"), b"").unwrap();
         let keys = adapter(helper.clone(), Some(dir.join("keydb.cfg"))).check();
         assert_eq!((keys.ready, keys.missing), (true, ReaderMissing::None));
+        let handed = adapter(helper.clone(), None);
+        handed.handed.set(vec![dir.join("handed.cfg")]);
+        assert_eq!((handed.check().ready, handed.check().missing), (true, ReaderMissing::None), "a handed key file alone is enough");
         // The check never ran it.
         assert!(!helper.with_extension("sh.args").exists());
     }

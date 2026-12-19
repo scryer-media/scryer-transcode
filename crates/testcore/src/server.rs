@@ -207,6 +207,10 @@ struct Shared {
     corrupt_digest: AtomicBool,
     /// Hold one job's uploads, or all of them for an empty id.
     hold_blocks: tokio::sync::watch::Sender<Option<String>>,
+    /// Announced key files by id, and whether to serve their first byte
+    /// changed.
+    key_files: Mutex<HashMap<String, Bytes>>,
+    corrupt_key_files: AtomicBool,
 }
 
 pub struct TestCore {
@@ -245,6 +249,8 @@ impl TestCore {
             drop_after_blocks: Default::default(),
             corrupt_digest: Default::default(),
             hold_blocks: tokio::sync::watch::channel(None).0,
+            key_files: Default::default(),
+            corrupt_key_files: Default::default(),
         });
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
         tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
@@ -389,6 +395,21 @@ impl TestCore {
             _ => {}
         }
         tx.send(frame).await.map_err(|_| anyhow::anyhow!("the control stream closed"))
+    }
+
+    /// Announce `files` as the whole set of key files for the connected
+    /// worker, and serve them.
+    pub async fn announce_key_files(&self, files: &[(&str, Bytes)]) -> anyhow::Result<()> {
+        let worker = self.shared.worker.lock().unwrap().clone().unwrap_or_default();
+        let announced = files.iter().map(|(id, data)| scryer_transcode_link::keys::KeyFile::new(*id, data)).collect();
+        let push = self.shared.leases.announce_key_files(&worker, announced).ok_or_else(|| anyhow::anyhow!("key file set out of bounds"))?;
+        *self.shared.key_files.lock().unwrap() = files.iter().map(|(id, data)| (id.to_string(), data.clone())).collect();
+        self.push(&push, &[]).await
+    }
+
+    /// Serve every key file with its first byte changed.
+    pub fn corrupt_key_files(&self, on: bool) {
+        self.shared.corrupt_key_files.store(on, Ordering::SeqCst);
     }
 
     /// Drop the current connection, as a network failure would.
@@ -639,6 +660,16 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             s.reads.fetch_add(1, Ordering::Relaxed);
             let c = crc64(&data);
             with_body(&mut respond, &[(CRC_HEADER, crc_header_value(c))], data).await
+        }
+        Authorized::KeyFile { id, offset, length } => {
+            let file = s.key_files.lock().unwrap().get(&id).cloned();
+            let Some(file) = file else { return status(&mut respond, 404, Some("TESTCORE_NO_KEY_FILE")) };
+            // The lease bounded the range by the announced length.
+            let mut data = file.slice(offset as usize..(offset + length) as usize).to_vec();
+            if offset == 0 && s.corrupt_key_files.load(Ordering::SeqCst) {
+                data[0] ^= 1;
+            }
+            with_body(&mut respond, &[], Bytes::from(data)).await
         }
         Authorized::Crcs { source } => {
             let q: CrcQuery = match serde_json::from_slice(&read_body(&mut body, MAX_JSON_BODY).await?) {

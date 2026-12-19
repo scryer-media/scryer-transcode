@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--image]
-  [--optical [--optical-drive DEVICE] ... [--keydb PATH] [--makemkv PATH] [--makemkv-registered]]
+  [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]]
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
   scryer-transcode-worker --version";
 
@@ -76,7 +76,7 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
             "--ffmpeg" => ffmpeg = Some(path(&mut it)?),
             "--optical" => optical.enabled = true,
             "--optical-drive" => optical.drives.push(path(&mut it)?),
-            "--keydb" => optical.keydb = Some(path(&mut it)?),
+            "--keydb" => optical.keydb.push(path(&mut it)?),
             "--makemkv" => optical.makemkv = Some(path(&mut it)?),
             "--makemkv-registered" => optical.makemkv_registered = true,
             #[cfg(any(test, feature = "optical-fake"))]
@@ -233,9 +233,12 @@ mod tests {
         assert!(c.optical.enabled);
         assert_eq!(c.optical.drives, [PathBuf::from("a"), PathBuf::from("b")]);
         assert!(parse(args("--state s --scratch t --optical-drive")).is_err());
-        assert!(c.optical.keydb.is_none() && c.optical.makemkv.is_none() && !c.optical.makemkv_registered);
-        let (c, _, _) = parse(args("--state s --scratch t --optical --keydb keys/keydb.cfg --makemkv bin/makemkvcon --makemkv-registered")).unwrap().unwrap();
-        assert_eq!(c.optical.keydb, Some(PathBuf::from("keys/keydb.cfg")));
+        assert!(c.optical.keydb.is_empty() && c.optical.makemkv.is_none() && !c.optical.makemkv_registered);
+        let (c, _, _) =
+            parse(args("--state s --scratch t --optical --keydb keys/keydb.cfg --keydb keys/more.cfg --makemkv bin/makemkvcon --makemkv-registered"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(c.optical.keydb, [PathBuf::from("keys/keydb.cfg"), PathBuf::from("keys/more.cfg")]);
         assert_eq!(c.optical.makemkv, Some(PathBuf::from("bin/makemkvcon")));
         assert!(c.optical.makemkv_registered);
         for missing in ["--keydb", "--makemkv"] {

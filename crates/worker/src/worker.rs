@@ -153,6 +153,7 @@ const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
+mod keys;
 mod optical;
 mod read;
 
@@ -272,6 +273,11 @@ pub struct Worker {
     started: Instant,
     facts: Mutex<Facts>,
     inventory: Option<Inventory>,
+    /// The key files Scryer handed, given to FreeMKV after the worker's own.
+    handed_keys: scryer_transcode_optical::reader::freemkv::HandedKeys,
+    /// The newest key file announcement, and the one sync running.
+    key_generation: AtomicU64,
+    key_sync: tokio::sync::Mutex<()>,
     refresh_drives: Notify,
     rev: AtomicU64,
     clock: Mutex<Option<ClockReading>>,
@@ -477,8 +483,12 @@ impl Worker {
             write_failure: None,
             write_at: now,
         };
+        let handed_keys = scryer_transcode_optical::reader::freemkv::HandedKeys::default();
         let me = Arc::new(Self {
-            inventory: optical::inventory(&cfg.optical),
+            inventory: optical::inventory(&cfg.optical, &handed_keys),
+            handed_keys,
+            key_generation: AtomicU64::new(0),
+            key_sync: tokio::sync::Mutex::new(()),
             refresh_drives: Notify::new(),
             cfg,
             log,
@@ -1272,6 +1282,7 @@ impl Worker {
                 self.log.job(Level::Info, "worker::job", &job, None, "cancelled by the core");
             }
             Push::Retain { jobs } => self.retain(jobs).await,
+            Push::KeyFiles { files } => self.take_key_files(files),
             Push::ReleaseParked { job } => match self.ledger.locked().release(&self.cfg.state, &job) {
                 Ok(true) => self.log.job(Level::Info, "worker::job", &job, None, "released by the operator; taken again when pushed"),
                 Ok(false) => self.log.job(Level::Debug, "worker::job", &job, None, "a release for a job this worker has not parked"),
@@ -2458,6 +2469,7 @@ fn push_kind(p: &Push) -> &'static str {
         Push::Trial { .. } => "trial",
         Push::CancelTrial { .. } => "cancel_trial",
         Push::Eject { .. } => "eject",
+        Push::KeyFiles { .. } => "key_files",
         Push::Unknown => "unknown",
     }
 }
