@@ -138,13 +138,70 @@ async fn fetch_to(part: &Path, f: &KeyFile, fetch: &dyn FetchKeys) -> Result<(),
     file.sync_all().await.map_err(|_| Missed::Write)
 }
 
+/// How many times a set's missing files are fetched again after the first
+/// try, each on a later link to the core.
+pub(super) const KEY_RETRIES: u32 = 5;
+
+/// The last set Scryer announced and how far this worker got with it.
+pub(super) struct KeySet {
+    files: Vec<KeyFile>,
+    /// The ids held, in announced order; `None` until the first sync ends.
+    held: Option<Vec<String>>,
+    /// Syncs that ended with a file missing.
+    failed: u32,
+    /// Links that came up since the last sync.
+    links: u32,
+}
+
+impl KeySet {
+    /// Whether a link coming up now should fetch the missing files again:
+    /// the 1st, 2nd, 4th, 8th and 16th link after the first failure, then
+    /// never, until Scryer announces a set again.
+    fn due(&self) -> bool {
+        let missing = self.held.as_ref().is_some_and(|h| h.len() < self.files.len());
+        missing && (1..=KEY_RETRIES).contains(&self.failed) && self.links >= 1 << (self.failed - 1)
+    }
+}
+
 impl Worker {
+    /// The ids held of the last set announced, for the check-in.
+    pub(super) fn key_files_held(&self) -> Option<Vec<String>> {
+        self.key_set.locked().as_ref().and_then(|k| k.held.clone())
+    }
+
     /// [`Push::KeyFiles`]: only with disc reading on. The newest set wins;
     /// one still being fetched is finished first.
     pub(super) fn take_key_files(self: &Arc<Self>, files: Vec<KeyFile>) {
         if self.inventory.is_none() {
             return self.log.debug("worker::keys", "key files were announced while disc reading is off; ignored");
         }
+        // Until the new set is synced, the check-in names what is still
+        // held of the old one and the new one names too.
+        let mut set = self.key_set.locked();
+        let held = set.take().and_then(|k| k.held).map(|h| h.into_iter().filter(|id| files.iter().any(|f| &f.id == id)).collect());
+        *set = Some(KeySet { files: files.clone(), held, failed: 0, links: 0 });
+        drop(set);
+        self.sync_key_files(files);
+    }
+
+    /// At each link to the core: fetch again what the last set is missing,
+    /// when [`KeySet::due`]. Nothing runs between links.
+    pub(super) fn retry_key_files(self: &Arc<Self>) {
+        let files = {
+            let mut set = self.key_set.locked();
+            let Some(k) = set.as_mut() else { return };
+            k.links = k.links.saturating_add(1);
+            if !k.due() {
+                return;
+            }
+            k.links = 0;
+            k.files.clone()
+        };
+        self.log.debug("worker::keys", "fetching the missing key files again");
+        self.sync_key_files(files);
+    }
+
+    fn sync_key_files(self: &Arc<Self>, files: Vec<KeyFile>) {
         let generation = self.key_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let me = self.clone();
         tokio::spawn(async move {
@@ -158,18 +215,27 @@ impl Worker {
                 let dir = dir.clone();
                 tokio::task::spawn_blocking(move || private_dir(&dir).and_then(|()| prune(&dir, &keep))).await
             };
-            match prepared {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return me.log.warn("worker::keys", format!("the key file folder is not usable: {e}")),
+            let (held, missed) = match prepared {
+                Ok(Ok(_)) => sync(&dir, &files, &*me.links).await,
+                Ok(Err(e)) => {
+                    me.log.warn("worker::keys", format!("the key file folder is not usable: {e}"));
+                    (Vec::new(), files.iter().map(|f| (f.id.clone(), Missed::Write)).collect())
+                }
                 Err(_) => return,
-            }
-            let (held, missed) = sync(&dir, &files, &*me.links).await;
+            };
             for (_, why) in &missed {
                 me.log.warn("worker::keys", format!("a key file Scryer handed was not taken: {why:?}"));
             }
             me.log.info("worker::keys", format!("holds {} of the {} key files Scryer handed", held.len(), files.len()));
-            me.handed_keys.set(held.iter().map(|(_, p)| p.clone()).collect());
-            me.notify(Notice::KeyFilesHeld { ids: held.into_iter().map(|(id, _)| id).collect() });
+            let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+            if let Some(k) = me.key_set.locked().as_mut()
+                && me.key_generation.load(Ordering::SeqCst) == generation
+            {
+                k.held = Some(ids.clone());
+                k.failed = if missed.is_empty() { 0 } else { k.failed.saturating_add(1) };
+            }
+            me.handed_keys.set(held.into_iter().map(|(_, p)| p).collect());
+            me.notify(Notice::KeyFilesHeld { ids });
         });
     }
 }
@@ -272,6 +338,31 @@ mod tests {
         expected.sort();
         assert_eq!(listing(&dir), expected);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_files_are_retried_on_the_1st_2nd_4th_8th_and_16th_link() {
+        let files = vec![KeyFile::new("k-1", b"one"), KeyFile::new("k-2", b"two")];
+        let mut k = KeySet { files, held: Some(vec!["k-1".into()]), failed: 1, links: 0 };
+        let mut retried_at = Vec::new();
+        for link in 1..=64u32 {
+            k.links += 1;
+            if k.due() {
+                retried_at.push(link);
+                k.links = 0;
+                k.failed += 1;
+            }
+        }
+        assert_eq!(retried_at, [1, 3, 7, 15, 31], "each wait twice the one before, five retries in all");
+        k.held = Some(vec!["k-1".into(), "k-2".into()]);
+        k.failed = 1;
+        k.links = 8;
+        assert!(!k.due(), "nothing missing, nothing fetched");
+        k.held = None;
+        assert!(!k.due(), "a first sync still under way is not retried");
+        k.held = Some(Vec::new());
+        k.failed = 0;
+        assert!(!k.due(), "a new set not yet synced is not retried");
     }
 
     #[test]

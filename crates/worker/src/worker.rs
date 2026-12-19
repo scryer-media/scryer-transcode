@@ -278,6 +278,8 @@ pub struct Worker {
     /// The newest key file announcement, and the one sync running.
     key_generation: AtomicU64,
     key_sync: tokio::sync::Mutex<()>,
+    /// The last set Scryer announced, what of it is held, and its retries.
+    key_set: Mutex<Option<keys::KeySet>>,
     refresh_drives: Notify,
     rev: AtomicU64,
     clock: Mutex<Option<ClockReading>>,
@@ -489,6 +491,7 @@ impl Worker {
             handed_keys,
             key_generation: AtomicU64::new(0),
             key_sync: tokio::sync::Mutex::new(()),
+            key_set: Mutex::new(None),
             refresh_drives: Notify::new(),
             cfg,
             log,
@@ -643,6 +646,7 @@ impl Worker {
             previews: self.makes_previews(&f),
             optical: self.drive_status(f.optical.clone()),
             optical_off: self.inventory.is_none(),
+            key_files_held: self.key_files_held(),
         };
         c.scrub();
         c
@@ -940,6 +944,7 @@ impl Worker {
 
     async fn session_up(self: &Arc<Self>, link: &Link, session: &CancellationToken) -> anyhow::Result<()> {
         self.links.set(Some(link.clone()));
+        self.retry_key_files();
         let me = self.clone();
         let (l, s) = (link.clone(), session.clone());
         tokio::spawn(async move { me.heartbeats(&l, &s).await });

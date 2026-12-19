@@ -28,6 +28,15 @@ async fn held(core: &TestCore) -> Vec<String> {
     .expect("the worker answers the announcement")
 }
 
+async fn checkin(core: &TestCore) -> Option<Vec<String>> {
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) => Some(c.key_files_held),
+        _ => None,
+    })
+    .await
+    .expect("the worker checks in again")
+}
+
 fn listing(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
@@ -112,6 +121,32 @@ async fn a_worker_with_disc_reading_off_passes_key_files_by() {
         .expect("the eject is answered");
     assert!(matches!(first, Notice::Ejected { .. }), "{first:?}");
     assert!(!dir.join("scratch").join(WORK_DIR).join("keys").exists());
+    stop.cancel();
+    let _ = runner.await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_file_that_failed_is_fetched_again_on_the_next_link_and_the_check_in_names_what_is_held() {
+    let dir = temp("keys-retry");
+    let core = TestCore::start().await.unwrap();
+    let (stop, runner) = worker(&core, &dir, true).await;
+
+    core.corrupt_key_files(true);
+    core.announce_key_files(&[("k-1", Bytes::from_static(b"; synthetic key file one\n"))]).await.unwrap();
+    assert!(held(&core).await.is_empty());
+
+    // The next link fetches it again; its check-in still names what was
+    // held before that fetch.
+    core.corrupt_key_files(false);
+    core.drop_link();
+    assert_eq!(checkin(&core).await, Some(Vec::new()));
+    assert_eq!(held(&core).await, ["k-1"]);
+
+    // A core that reconnects learns it from the check-in.
+    core.drop_link();
+    assert_eq!(checkin(&core).await, Some(vec!["k-1".to_string()]));
+
     stop.cancel();
     let _ = runner.await;
     let _ = fs::remove_dir_all(dir);

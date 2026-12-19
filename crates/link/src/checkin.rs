@@ -758,6 +758,13 @@ pub struct CheckIn {
     /// Preview generation is independent of drive support.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub previews: bool,
+    /// The ids of the key files Scryer handed ([`crate::keys`]) that the
+    /// worker holds and uses, as its last [`crate::messages::Notice::KeyFilesHeld`]
+    /// said, so a core that reconnects knows them without waiting for one.
+    /// Absent when no set was announced since the worker started, when disc
+    /// reading is off, and from an older worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_files_held: Option<Vec<String>>,
 }
 
 /// `POST /v1/heartbeat`.
@@ -897,6 +904,11 @@ impl CheckIn {
         text(&s.kernel, MAX_TEXT, "kernel")?;
         text(&s.cpu_model, MAX_TEXT, "CPU model")?;
         text(&self.ffmpeg.version, MAX_TEXT, "ffmpeg version")?;
+        if let Some(ids) = &self.key_files_held
+            && (self.optical_off || !crate::keys::valid_held(ids))
+        {
+            return Err(bad("key files held"));
+        }
         if let Some(o) = &self.optical {
             if self.optical_off || o.contract == 0 {
                 return Err(bad("inconsistent optical check-in"));
@@ -1031,6 +1043,7 @@ pub(crate) mod tests {
         c.status.job = JobState::Running { job: "encode".into(), run: Some(2) };
         let old = serde_json::to_value(&c).unwrap();
         assert!(old.get("optical").is_none() && old.get("previews").is_none() && old.get("optical_off").is_none());
+        assert!(old.get("key_files_held").is_none());
         assert!(old["status"].get("jobs").is_none());
         let back = CheckIn::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(back, c);
@@ -1041,6 +1054,7 @@ pub(crate) mod tests {
         assert_eq!(CheckIn::decode(&c.encode().unwrap()).unwrap(), c);
         c.optical_off = false;
         c.optical = Some(optical());
+        c.key_files_held = Some(vec!["k-1".into(), "k-2".into()]);
         c.status.jobs = vec![c.status.job.clone(), JobState::Running { job: "drive".into(), run: Some(1) }];
         let bytes = c.encode().unwrap();
         let old: LegacyCheckIn = serde_json::from_slice(&bytes).unwrap();
@@ -1050,6 +1064,22 @@ pub(crate) mod tests {
         assert_eq!(back.status.held_jobs(), c.status.jobs);
         let h = Heartbeat { seq: 1, status: c.status };
         assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
+    }
+
+    #[test]
+    fn key_files_held_are_checked() {
+        let mut c = sample();
+        c.optical = Some(optical());
+        c.key_files_held = Some(vec!["k-1".into()]);
+        assert!(c.validate().is_ok());
+        c.key_files_held = Some(vec!["k-1".into(), "k-1".into()]);
+        assert!(c.validate().is_err(), "a repeated id");
+        c.key_files_held = Some(vec!["a/b".into()]);
+        assert!(c.validate().is_err(), "a malformed id");
+        c.key_files_held = Some(Vec::new());
+        c.optical = None;
+        c.optical_off = true;
+        assert!(c.validate().is_err(), "disc reading off holds none");
     }
 
     #[test]
@@ -1216,6 +1246,7 @@ pub(crate) mod tests {
             optical: None,
             optical_off: false,
             previews: false,
+            key_files_held: None,
             status: Status {
                 checkin_rev: 1,
                 uptime_s: 3,
