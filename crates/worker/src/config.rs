@@ -85,8 +85,19 @@ impl Default for Intervals {
 
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {
+    /// `--optical`: without it nothing else here has any effect.
     pub enabled: bool,
+    /// `--optical-drive`: only these drives; empty means every one found.
     pub drives: Vec<PathBuf>,
+    /// `--keydb`: FreeMKV's key file. Its path comes from here only, never
+    /// from a job or a search of the system.
+    pub keydb: Option<PathBuf>,
+    /// `--makemkv`: the MakeMKV executable. Without it MakeMKV does not
+    /// exist for this worker.
+    pub makemkv: Option<PathBuf>,
+    /// `--makemkv-registered`: the operator states a MakeMKV registration is
+    /// present, where the worker cannot detect one (macOS and Windows).
+    pub makemkv_registered: bool,
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake: Option<PathBuf>,
     #[cfg(any(test, feature = "optical-fake"))]
