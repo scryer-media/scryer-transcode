@@ -271,6 +271,15 @@ impl Worker {
                 _ => return PassEnd::PassReaderFailed,
             }
         }
+        // Every file still to go up is there at its listed length before any
+        // does: a tree with one missing or short is never sent in part.
+        let pending: Vec<(PathBuf, u64)> =
+            (0..c.files.len()).filter(|&index| !c.uploaded[index]).map(|index| (tree_file(&c.tree, &c.files[index].path), c.files[index].length)).collect();
+        match tokio::task::spawn_blocking(move || pending.iter().all(|(path, length)| file_length(path) == Some(*length))).await {
+            Ok(true) => {}
+            Ok(false) => return PassEnd::PassReaderFailed,
+            Err(_) => return PassEnd::PassWorkerError,
+        }
         for index in 0..c.files.len() {
             if !c.uploaded[index]
                 && let Err(end) = self.upload_file(h, run, index, c, report).await
@@ -289,11 +298,9 @@ impl Worker {
             return Err(PassEnd::PassCancelled);
         }
         let file = &c.files[index];
-        let path = file.path.split('/').fold(c.tree.clone(), |p, part| p.join(part));
+        let path = tree_file(&c.tree, &file.path);
         let check = path.clone();
-        let length = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(check).ok().filter(|m| m.is_file()).map(|m| m.len()))
-            .await
-            .map_err(|_| PassEnd::PassWorkerError)?;
+        let length = tokio::task::spawn_blocking(move || file_length(&check)).await.map_err(|_| PassEnd::PassWorkerError)?;
         if length != Some(file.length) {
             return Err(PassEnd::PassReaderFailed);
         }
@@ -312,6 +319,16 @@ impl Worker {
         report.reader = Some(c.kind);
         tokio::fs::remove_file(path).await.map_err(|_| PassEnd::PassWorkerError)
     }
+}
+
+/// Listed file `path` in the reader's tree.
+fn tree_file(tree: &Path, path: &str) -> PathBuf {
+    path.split('/').fold(tree.to_path_buf(), |p, part| p.join(part))
+}
+
+/// The length of a regular file, not followed through a link.
+fn file_length(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())
 }
 
 /// The adapter for `kind`, when it can be used for this disc.

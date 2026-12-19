@@ -36,6 +36,9 @@ enum Case {
     Unregistered,
     /// FreeMKV exits clean without a listed file; MakeMKV reads it.
     Incomplete,
+    /// FreeMKV leaves a later file short but calls it complete: nothing of
+    /// its tree goes up, and MakeMKV reads the disc.
+    Short,
     /// The disc is taken out while FreeMKV reads: no fallback.
     Removed,
     /// FreeMKV reports the disc damaged: no fallback.
@@ -72,6 +75,10 @@ impl Case {
             Case::Incomplete => {
                 free.faults.no_file_events = true;
                 free.faults.skip = Some(SECOND.into());
+            }
+            Case::Short => {
+                free.faults.no_file_events = true;
+                free.faults.short = Some(SECOND.into());
             }
             Case::Removed => free.faults.gate = Some(gate.clone()),
             Case::Damaged => free.faults.refuse = Some(PassEnd::PassDiscUnreadable),
@@ -268,7 +275,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
-            Case::FallBack | Case::Incomplete => {
+            Case::FallBack | Case::Incomplete | Case::Short => {
                 let free = if case == Case::FallBack { PassEnd::PassReaderCannotOpen } else { PassEnd::PassReaderFailed };
                 assert_eq!(report.end, PassEnd::PassDone);
                 assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
@@ -378,8 +385,17 @@ async fn five_concurrent_disc_reads_resume_cancel_and_fail_independently() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_falls_back_only_when_it_failed_and_nothing_was_accepted() {
     tokio::time::timeout(LIMIT, async {
-        let cases =
-            [Case::FallBack, Case::FailAfterAccepted, Case::Unregistered, Case::Incomplete, Case::Removed, Case::Damaged, Case::NoReader, Case::Retracted];
+        let cases = [
+            Case::FallBack,
+            Case::FailAfterAccepted,
+            Case::Unregistered,
+            Case::Incomplete,
+            Case::Short,
+            Case::Removed,
+            Case::Damaged,
+            Case::NoReader,
+            Case::Retracted,
+        ];
         let gate = Arc::new(Barrier::new(cases.iter().filter(|c| c.uploads_first()).count()));
         let mut readers = tokio::task::JoinSet::new();
         for case in cases {

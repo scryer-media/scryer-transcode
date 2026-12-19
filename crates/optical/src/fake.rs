@@ -202,6 +202,8 @@ pub struct FakeFaults {
     pub skip: Option<String>,
     /// Report this file done, then call it incomplete in the final result.
     pub retract: Option<String>,
+    /// Leave this file one byte short of its length, calling it complete.
+    pub short: Option<String>,
 }
 
 /// The fake reader rings `reached` before copying `path`, then waits for
@@ -286,10 +288,16 @@ async fn copy_tree(
         let damaged = faults.damaged.get(&path).copied().unwrap_or(0).min(length);
         let (source, target, stop, sink) = (root.join(&path), into.join(&path), cancel.clone(), events.clone());
         let base = done;
+        let short = faults.short.as_deref() == Some(path.as_str());
         let copied = tokio::task::spawn_blocking(move || {
             copy_file(&source, &target, length, damaged, &stop, |n| {
                 let _ = sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
-            })
+            })?;
+            if short {
+                let file = std::fs::OpenOptions::new().write(true).open(&target).map_err(|_| PassEnd::PassReaderFailed)?;
+                file.set_len(length.saturating_sub(1)).map_err(|_| PassEnd::PassReaderFailed)?;
+            }
+            Ok(())
         })
         .await
         .map_err(|_| PassEnd::PassWorkerError)?;
