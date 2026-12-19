@@ -804,6 +804,139 @@ pub fn translate_compare(
 }
 
 /// `-i` and its protocol whitelist for `input`.
+/// The names a [`PassKind::Stills`] pass writes its sheets under, in the
+/// run's folder: sheet `i` is `s<i>.jpg` (see [`still_file`]).
+pub const STILL_PATTERN: &str = "s%d.jpg";
+/// The file a [`PassKind::PreviewClip`] pass writes in the run's folder.
+pub const PREVIEW_CLIP_FILE: &str = "clip.mp4";
+
+/// Sheet `index` of a [`PassKind::Stills`] pass, as [`STILL_PATTERN`]
+/// names it.
+pub fn still_file(index: u32) -> String {
+    format!("s{index}.jpg")
+}
+
+/// The filters, encoder and muxer every [`PassKind::Stills`] pass needs:
+/// a build that lists them all makes previews.
+pub const STILL_FILTERS: [&str; 2] = ["select", "tile"];
+pub const STILL_ENCODER: &str = "mjpeg";
+pub const STILL_MUXER: &str = "image2";
+/// What a [`PassKind::PreviewClip`] pass encodes and writes with.
+pub const CLIP_VIDEO_ENCODER: &str = "libx264";
+pub const CLIP_AUDIO_ENCODER: &str = "aac";
+pub const CLIP_MUXER: &str = "mp4";
+
+/// A [`PassKind::Stills`] or [`PassKind::PreviewClip`] pass as one ffmpeg
+/// command line in `dialect`'s spelling, writing [`STILL_PATTERN`] or
+/// [`PREVIEW_CLIP_FILE`] in the run's folder. `ctx.input` is the source.
+/// Refused with [`codes::FILTER`], [`codes::ENCODER`] or [`codes::MUXER`]
+/// when a listing the caller read lacks what the pass needs; an unread
+/// listing refuses nothing.
+///
+/// A pass decodes its source from its first frame time to its last (or
+/// the clip's end): the frames between are read and dropped.
+pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Command, Refusal> {
+    spec.validate()?;
+    let source = spec.source.expect("validated preview");
+    let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
+    let (encoders, muxer): (&[&str], &str) = match spec.kind {
+        PassKind::Stills => (&[STILL_ENCODER], STILL_MUXER),
+        PassKind::PreviewClip => (&[CLIP_VIDEO_ENCODER, CLIP_AUDIO_ENCODER], CLIP_MUXER),
+        _ => return no(codes::SPEC, "not a preview"),
+    };
+    if let Codecs::Listed(_) = ctx.encoders
+        && let Some(missing) = encoders.iter().find(|e| !ctx.encoders.lists(e))
+    {
+        return no(codes::ENCODER, format!("the preview needs the {missing} encoder, which this ffmpeg does not list"));
+    }
+    if muxers.is_some_and(|m| !m.iter().any(|n| n == muxer)) {
+        return no(codes::MUXER, format!("this ffmpeg has no {muxer} muxer, which the preview writes"));
+    }
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    if let Some(n) = spec.threads {
+        out.opt("-filter_threads", n.to_string());
+    }
+    // On the input, decoded: the output's time 0 is the first frame at or
+    // after it.
+    let (start, length) = match (&spec.stills, spec.preview_clip) {
+        (Some(s), _) => {
+            let first = s.frames[0];
+            // Past the last frame time, so its frame is decoded.
+            (first, s.frames[s.frames.len() - 1] - first + 1_000_000)
+        }
+        (None, Some(c)) => (c.start, c.length),
+        (None, None) => unreachable!("validated preview"),
+    };
+    if start > 0 {
+        out.opt("-ss", micros(start));
+    }
+    out.opt("-t", micros(length));
+    out.opt("-f", demuxer);
+    if let Some(n) = spec.threads {
+        out.opt("-threads", n.to_string());
+    }
+    source_input(&mut out, ctx.input);
+    // `V`: an attached picture is a video stream too.
+    out.opt("-map", "0:V:0");
+    let tonemap = spec.stills.as_ref().map_or(spec.preview_clip.and_then(|c| c.tonemap), |s| s.tonemap);
+    if let Some(s) = &spec.stills {
+        out.all(["-an", "-sn", "-dn"]);
+        // The first frame at or after each time, once.
+        let picks: Vec<String> = s
+            .frames
+            .iter()
+            .map(|t| {
+                let at = micros(t - s.frames[0]);
+                format!("gte(t,{at})*not(gte(prev_t,{at}))")
+            })
+            .collect();
+        let mut chain = vec![filter("select", &[("expr", picks.join("+"))])];
+        chain.extend(tonemap.as_ref().map(tonemap_chain).unwrap_or_default());
+        // Square pixels at the picture's shape, in the full range a JPEG
+        // holds.
+        let (w, h) = match s.width {
+            Some(w) => (w.to_string(), format!("trunc({w}/dar/2)*2")),
+            None => ("trunc(ih*dar/2)*2".to_string(), "ih".to_string()),
+        };
+        chain.push(filter("scale", &[("w", w), ("h", h), ("out_range", "full".into())]));
+        chain.push(formats(&["yuv420p"]));
+        let (columns, rows) = s.layout();
+        if s.tile.is_some() {
+            chain.push(filter("tile", &[("layout", format!("{columns}x{rows}"))]));
+        }
+        out.chain("-vf", &chain);
+        out.all(["-fps_mode", "passthrough"]);
+        out.opt("-frames:v", s.sheets().to_string());
+        out.opt("-c:v", STILL_ENCODER);
+        out.opt("-q:v", "3");
+        out.opt("-f", STILL_MUXER);
+        out.opt("-start_number", "0");
+        out.push(STILL_PATTERN);
+    } else {
+        out.opt("-map", "0:a:0?");
+        out.all(["-sn", "-dn"]);
+        let mut chain = tonemap.as_ref().map(tonemap_chain).unwrap_or_default();
+        let height = crate::spec::PREVIEW_CLIP_HEIGHT;
+        chain.push(filter("scale", &[("w", format!("trunc({height}*dar/2)*2")), ("h", height.to_string())]));
+        chain.push(formats(&["yuv420p"]));
+        out.chain("-vf", &chain);
+        out.opt("-c:v", CLIP_VIDEO_ENCODER);
+        out.all(["-preset", "veryfast", "-crf", "23"]);
+        out.opt("-c:a", CLIP_AUDIO_ENCODER);
+        out.all(["-ac", "2", "-b:a", "128k"]);
+        out.opt("-movflags", "+faststart");
+        out.opt("-f", CLIP_MUXER);
+        out.push(PREVIEW_CLIP_FILE);
+    }
+    if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(Refusal::new(codes::FILTER, format!("the preview needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
+    }
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
 fn source_input(out: &mut Out, input: Input) {
     match input {
         Input::Link(url) => {

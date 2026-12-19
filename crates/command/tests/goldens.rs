@@ -34,6 +34,8 @@ const EVERY_FILTER: &[&str] = &[
     "atrim",
     "aresample",
     "aformat",
+    "select",
+    "tile",
 ];
 
 fn listing(without: &[&str]) -> Vec<String> {

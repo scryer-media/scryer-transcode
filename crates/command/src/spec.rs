@@ -337,19 +337,73 @@ pub struct DiscRead {
     pub files: Vec<DiscFile>,
 }
 
+/// The most frames one [`Stills`] pass takes: a scrub strip, one frame
+/// every 2 seconds for the first 4 minutes and the last 2.
+pub const MAX_STILL_FRAMES: usize = 180;
+/// The most frames one sheet holds.
+pub const MAX_SHEET_FRAMES: usize = 60;
+/// The narrowest a still may be scaled to, in pixels.
+pub const MIN_STILL_WIDTH: u32 = 16;
+/// The longest a [`PreviewClip`] runs, in microseconds.
+pub const MAX_PREVIEW_CLIP_US: u64 = 60_000_000;
+/// The height a preview clip is scaled to.
+pub const PREVIEW_CLIP_HEIGHT: u32 = 480;
+
+/// Frames of the source's first video stream at given times, as JPEG.
+/// Each time takes the first frame at or after it. Without `tile` the pass
+/// takes one frame and writes it alone (a menu background); with it, the
+/// frames are laid out in sheets `tile` columns wide, in order, each sheet
+/// holding at most [`MAX_SHEET_FRAMES`] (chapter frames, a scrub strip).
+/// Sheet `i` uploads as `Target::Still { run, index: i }`. A time that
+/// takes the same frame as the time before it, or lies past the source's
+/// end, takes none, so the pass then writes fewer frames, and may write
+/// fewer sheets, than [`Stills::sheets`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stills {
-    /// Frame timestamps in microseconds.
+    /// Frame times in microseconds from the source's start, rising; at most
+    /// [`MAX_STILL_FRAMES`].
     pub frames: Vec<u64>,
-    /// Number of columns in the sheet. Omit for an individual frame.
+    /// Number of columns in a sheet, 1 to [`MAX_SHEET_FRAMES`]. Omit for an
+    /// individual frame.
     pub tile: Option<u32>,
+    /// The width each frame is scaled to, even, [`MIN_STILL_WIDTH`] to
+    /// [`MAX_SCALE_SIDE`], its height following the picture's shape. Omit
+    /// for the source's own size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Tone map an HDR source to SDR for the stills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tonemap: Option<Tonemap>,
 }
 
+impl Stills {
+    /// A sheet's columns and rows.
+    pub fn layout(&self) -> (u32, u32) {
+        let columns = self.tile.unwrap_or(1).max(1);
+        let frames = self.frames.len().clamp(1, MAX_SHEET_FRAMES) as u32;
+        (columns, frames.div_ceil(columns))
+    }
+
+    /// How many sheets (or, without `tile`, frames) the pass writes.
+    pub fn sheets(&self) -> u32 {
+        let (columns, rows) = self.layout();
+        (self.frames.len() as u32).div_ceil(columns * rows)
+    }
+}
+
+/// A stretch of the source as a clip a browser plays: H.264 (libx264)
+/// [`PREVIEW_CLIP_HEIGHT`] pixels high, AAC stereo from its first audio
+/// stream when it has one, MP4 with the index at the front, no subtitles.
+/// It uploads as `Target::Clip { run }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewClip {
-    /// Start and duration in microseconds.
+    /// Start and duration in microseconds; at most
+    /// [`MAX_PREVIEW_CLIP_US`] long.
     pub start: u64,
     pub length: u64,
+    /// Tone map an HDR source to SDR for the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tonemap: Option<Tonemap>,
 }
 
 /// What a pass makes of its source.
@@ -1470,18 +1524,31 @@ impl PassSpec {
         }
         if let Some(stills) = &self.stills {
             if stills.frames.is_empty()
-                || stills.frames.len() > 60
+                || stills.frames.len() > MAX_STILL_FRAMES
                 || stills.frames.iter().any(|t| *t > MAX_TIME_US)
                 || stills.frames.windows(2).any(|w| w[0] >= w[1])
-                || stills.tile.is_some_and(|cols| !(1..=60).contains(&cols))
+                || stills.tile.is_some_and(|cols| !(1..=MAX_SHEET_FRAMES as u32).contains(&cols))
                 || (stills.tile.is_none() && stills.frames.len() != 1)
             {
                 return no(codes::BOUNDS, "invalid preview frames or tile width");
             }
+            let (columns, rows) = stills.layout();
+            if (columns * rows) as usize > MAX_SHEET_FRAMES {
+                return no(codes::BOUNDS, format!("a sheet of {columns} by {rows} holds more than {MAX_SHEET_FRAMES} frames"));
+            }
+            if stills.width.is_some_and(|w| w % 2 != 0 || !(MIN_STILL_WIDTH..=MAX_SCALE_SIDE).contains(&w)) {
+                return no(codes::BOUNDS, "a still width out of bounds");
+            }
+            if let Some(t) = stills.tonemap {
+                t.validate_source()?;
+            }
         }
         if let Some(clip) = self.preview_clip {
-            if !(1..=60_000_000).contains(&clip.length) || clip.start > MAX_TIME_US - clip.length {
+            if !(1..=MAX_PREVIEW_CLIP_US).contains(&clip.length) || clip.start > MAX_TIME_US - clip.length {
                 return no(codes::BOUNDS, "preview clip out of bounds");
+            }
+            if let Some(t) = clip.tonemap {
+                t.validate_source()?;
             }
         }
         Ok(())
@@ -1874,7 +1941,9 @@ impl Tonemap {
         self.peak_nits.unwrap_or(DEFAULT_TONEMAP_PEAK_NITS)
     }
 
-    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+    /// What a tone map refuses whatever it is applied to: a source it
+    /// cannot map, and a peak out of bounds.
+    fn validate_source(self) -> Result<(), Refusal> {
         match self.source {
             TonemapSource::Pq | TonemapSource::Hlg => {}
             TonemapSource::DolbyVisionProfile5 => return no(codes::TONEMAP, "Dolby Vision profile 5 has no HDR10 base to tone map"),
@@ -1885,6 +1954,11 @@ impl Tonemap {
         {
             return no(codes::BOUNDS, format!("a tone map peak of {p} cd/m² is out of bounds"));
         }
+        Ok(())
+    }
+
+    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+        self.validate_source()?;
         if v.hdr.is_some() || v.dolby_vision || v.dolby_vision_dual_layer {
             return no(codes::TONEMAP, "a tone-mapped picture is SDR: no HDR metadata or Dolby Vision");
         }

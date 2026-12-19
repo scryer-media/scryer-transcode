@@ -1,4 +1,4 @@
-use scryer_transcode_command::{DiscFile, PassSpec, ReaderKind, Source, SourceFormat};
+use scryer_transcode_command::{DiscFile, PassSpec, ReaderKind, Source, SourceFormat, Tonemap, TonemapSource, codes};
 use serde_json::{Value, json};
 
 fn pass(value: Value) -> PassSpec {
@@ -65,6 +65,28 @@ fn previews_require_matching_parameters_and_a_bounded_timeline() {
     valid_roundtrip(&stills);
     stills.stills.as_mut().unwrap().frames = vec![1; 61];
     assert!(stills.validate().is_err());
+    // Up to a scrub strip's 180 rising frames, a sheet holding at most 60.
+    let rising = |n: u64| (1..=n).map(|i| i * 2_000_000).collect::<Vec<u64>>();
+    let strip = |frames: Vec<u64>, tile: u32| {
+        pass(json!({"kind":"stills","source":source,"stills":{"frames":frames,"tile":tile,"width":320,"tonemap":{"source":"pq"}}}))
+    };
+    valid_roundtrip(&strip(rising(180), 10));
+    assert_eq!(strip(rising(181), 10).validate().unwrap_err().code, codes::BOUNDS);
+    // 7 columns of 60 frames take 9 rows: 63 a sheet.
+    assert_eq!(strip(rising(60), 7).validate().unwrap_err().code, codes::BOUNDS);
+    valid_roundtrip(&strip(rising(60), 6));
+    for width in [0, 14, 321, 16_386] {
+        let mut s = strip(rising(4), 2);
+        s.stills.as_mut().unwrap().width = Some(width);
+        assert_eq!(s.validate().unwrap_err().code, codes::BOUNDS, "{width}");
+    }
+    let mut dv = strip(rising(4), 2);
+    dv.stills.as_mut().unwrap().tonemap = Some(Tonemap { source: TonemapSource::DolbyVisionProfile5, peak_nits: None });
+    assert_eq!(dv.validate().unwrap_err().code, codes::TONEMAP);
+    let mut dim = pass(json!({"kind":"preview_clip","source":source,"preview_clip":{"start":0,"length":1,"tonemap":{"source":"hlg","peak_nits":99}}}));
+    assert_eq!(dim.validate().unwrap_err().code, codes::BOUNDS);
+    dim.preview_clip.as_mut().unwrap().tonemap = Some(Tonemap { source: TonemapSource::Hlg, peak_nits: Some(1000) });
+    valid_roundtrip(&dim);
     let mut clip = pass(json!({"kind":"preview_clip","source":source,"preview_clip":{"start":0,"length":60_000_000}}));
     valid_roundtrip(&clip);
     clip.preview_clip.as_mut().unwrap().length += 1;

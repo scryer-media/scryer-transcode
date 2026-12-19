@@ -38,7 +38,8 @@ pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
 pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
 pub use spec::*;
 pub use translate::{
-    Codecs, Command, CompareCommands, Filters, Input, NVENC_QUALITY, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, Written,
-    check_scratch_name, constant_quality_args, translate, translate_compare, translate_trial,
+    CLIP_AUDIO_ENCODER, CLIP_MUXER, CLIP_VIDEO_ENCODER, Codecs, Command, CompareCommands, Filters, Input, NVENC_QUALITY, PREVIEW_CLIP_FILE, PassContext,
+    SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, STILL_ENCODER, STILL_FILTERS, STILL_MUXER, STILL_PATTERN, Written, check_scratch_name,
+    constant_quality_args, still_file, translate, translate_compare, translate_preview, translate_trial,
 };
 pub use trial::{TrialEnd, TrialSpec};
