@@ -413,6 +413,12 @@ pub enum PassEnd {
     PassReaderRegistrationRequired,
     PassReaderCannotOpen,
     PassReaderFailed,
+    /// The reader could not read part of the disc and left a file out, or
+    /// said it did; nothing of the read went up as complete.
+    PassReaderReadError,
+    /// The reader found a copied file that failed the disc's own content
+    /// hash; nothing of the read went up as complete.
+    PassReaderHashMismatch,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -442,6 +448,8 @@ impl PassEnd {
         PassEnd::PassReaderRegistrationRequired,
         PassEnd::PassReaderCannotOpen,
         PassEnd::PassReaderFailed,
+        PassEnd::PassReaderReadError,
+        PassEnd::PassReaderHashMismatch,
         PassEnd::Unknown,
     ];
 
@@ -469,6 +477,8 @@ impl PassEnd {
             PassEnd::PassReaderRegistrationRequired => "PASS_READER_REGISTRATION_REQUIRED",
             PassEnd::PassReaderCannotOpen => "PASS_READER_CANNOT_OPEN",
             PassEnd::PassReaderFailed => "PASS_READER_FAILED",
+            PassEnd::PassReaderReadError => "PASS_READER_READ_ERROR",
+            PassEnd::PassReaderHashMismatch => "PASS_READER_HASH_MISMATCH",
             PassEnd::Unknown => "UNKNOWN",
         }
     }

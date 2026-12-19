@@ -183,6 +183,8 @@ mod tests {
             PassEnd::PassDiscChanged,
             PassEnd::PassDiscRemoved,
             PassEnd::PassDiscUnreadable,
+            PassEnd::PassReaderReadError,
+            PassEnd::PassReaderHashMismatch,
             PassEnd::PassReaderRegistrationRequired,
             PassEnd::PassCancelled,
             PassEnd::PassStalled,

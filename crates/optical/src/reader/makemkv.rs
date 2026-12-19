@@ -5,10 +5,12 @@
 //! the registration. It is run only for a read, only with a registration
 //! present; never for a version, a check or a probe.
 //!
-//! It reports nothing per file and documents no message or exit codes, so
-//! the outcome comes from its exit and from the tree it leaves, and every
-//! file it writes is unreadable in a range it cannot tell, until a message
-//! code recorded in [`MESSAGE_ENDS`] says otherwise.
+//! It reports nothing per file and documents no message or exit codes. It
+//! can exit 0 after it failed to save a file, so its exit alone decides
+//! nothing: a message code recorded in [`MESSAGE_ENDS`] ends the read
+//! whatever the exit, and otherwise the tree it leaves is taken, every file
+//! unreadable in a range it cannot tell, for the worker to check against
+//! the navigation listing. Message text is never read.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -24,9 +26,22 @@ use super::child::{Ran, reader_command, run};
 use super::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
-/// gives the read. Filled only from captured runs; until a code is here,
-/// MakeMKV's messages decide nothing.
-pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[];
+/// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
+/// several, a read error wins over a hash mismatch: a file it could not read
+/// also fails the hash check. Codes seen on runs that ended well (1011 the
+/// drive mode, 3007 and 3307 from `info`, 5011 done, 5072 backing up, 5085
+/// the hash table loaded) end nothing.
+pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[
+    // An error while reading a file at an offset.
+    (2003, PassEnd::PassReaderReadError),
+    // A count of read errors of one kind.
+    (2023, PassEnd::PassReaderReadError),
+    // A file it failed to save.
+    (5003, PassEnd::PassReaderReadError),
+    // The backup finished with files that failed the hash check.
+    (5079, PassEnd::PassReaderHashMismatch),
+    (5082, PassEnd::PassReaderHashMismatch),
+];
 
 /// The most files and folder levels taken from its output tree.
 const MAX_TREE_FILES: usize = 100_000;
@@ -112,7 +127,10 @@ impl ReaderAdapter for MakeMkv {
                     copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
                     let _ = events.send(progress);
                 } else if let Some(end) = message(line) {
-                    message_end.get_or_insert(end);
+                    message_end = Some(match message_end {
+                        Some(PassEnd::PassReaderReadError) => PassEnd::PassReaderReadError,
+                        _ => end,
+                    });
                 }
             })
             .await;
@@ -299,13 +317,68 @@ mod tests {
         }
     }
 
+    /// The robot lines of a captured run that exited 0 although a stream
+    /// file failed to read and was left out of the tree (texts shortened).
+    const FAILED_RUN: &str = "\
+MSG:1011,0,1,\"Using LibreDrive mode\",\"%1\",\"x\"
+MSG:5085,0,0,\"Loaded content hash table, will verify integrity of M2TS files.\",\"%1\",\"x\"
+MSG:5072,0,1,\"Backing up disc into folder\",\"%1\",\"x\"
+PRGV:100,32768,65536
+MSG:2003,0,3,\"Error occurred while reading\",\"%1\",\"x\"
+MSG:5003,16777216,2,\"Failed to save title\",\"%1\",\"x\"
+MSG:2023,131072,3,\"Encountered 8 errors of type 'Read Error'\",\"%1\",\"x\"
+MSG:5079,128,1,\"Backup done but 1 files failed hash check\",\"%1\",\"x\"
+MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
+";
+
+    /// A stand-in that prints `lines`, writes the second stream only and
+    /// exits 0.
+    fn stand_in_printing(name: &str, lines: &str) -> (PathBuf, PathBuf) {
+        let script =
+            format!("for into; do :; done\ncat <<'EOF'\n{lines}EOF\nmkdir -p \"$into/BDMV/STREAM\"\nprintf 'abc' > \"$into/BDMV/STREAM/00002.m2ts\"\nexit 0\n");
+        stand_in(name, &script)
+    }
+
+    async fn copy_printing(name: &str, lines: &str) -> Copied {
+        let (dir, exe) = stand_in_printing(name, lines);
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        adapter.copy(&target(), &into, tx, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn a_clean_exit_after_a_failed_file_ends_by_its_message_codes() {
+        // Read errors win over the hash check they cause, and no tree goes up.
+        let copied = copy_printing("makemkv-read-error", FAILED_RUN).await;
+        assert_eq!(copied, Copied::ended(PassEnd::PassReaderReadError));
+        // A hash mismatch alone is its own end.
+        let hash_only: String = FAILED_RUN.lines().filter(|l| !l.starts_with("MSG:2") && !l.starts_with("MSG:5003")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(copy_printing("makemkv-hash", &hash_only).await, Copied::ended(PassEnd::PassReaderHashMismatch));
+        // Codes of a good run end nothing: the tree is taken for the worker
+        // to check against the listing.
+        let good = "MSG:3007,0,0,\"x\",\"%1\",\"x\"\nMSG:3307,0,0,\"x\",\"%1\",\"x\"\nMSG:5011,0,0,\"Operation successfully completed\",\"%1\",\"x\"\n";
+        let copied = copy_printing("makemkv-good", good).await;
+        assert_eq!(copied.end, PassEnd::PassDone);
+        assert_eq!(copied.files, [FileResult { path: "BDMV/STREAM/00002.m2ts".into(), complete: true, bytes_unreadable: None }]);
+    }
+
     #[test]
-    fn robot_lines_are_parsed_strictly_and_the_message_table_is_empty() {
+    fn message_ends_are_read_by_code_only() {
+        assert_eq!(message("MSG:5003,0,0,\"Operation successfully completed\""), Some(PassEnd::PassReaderReadError));
+        assert_eq!(message("MSG:5011,0,0,\"Failed to save title\""), None);
+        assert_eq!(message("MSG:5079x,0,0"), None);
+        let codes: Vec<u32> = MESSAGE_ENDS.iter().map(|(c, _)| *c).collect();
+        assert_eq!(codes, [2003, 2023, 5003, 5079, 5082]);
+    }
+
+    #[test]
+    fn robot_lines_are_parsed_strictly() {
         assert_eq!(progress("PRGV:5,16384,65536\n", 1 << 30), Some(ReaderEvent::Progress { bytes_done: 1 << 28, bytes_total: 1 << 30 }));
         for line in ["PRGV:1,2", "PRGV:1,3,2", "PRGV:1,2,0", "PRGV:a,b,c", "PRGV:1,2,3,4", "PRGC:1,2,3"] {
             assert_eq!(progress(line, 100), None, "{line}");
         }
-        assert!(MESSAGE_ENDS.is_empty());
         assert!(is_robot("MSG:5010,0,0") && is_robot("PRGV:1,2,3") && !is_robot("libmkv: note") && !is_robot("no colon"));
         assert_eq!(message("MSG:5010,0,0,\"Failed to open disc\",\"\""), None);
     }
