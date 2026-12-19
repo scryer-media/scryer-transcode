@@ -197,9 +197,16 @@ struct HeldJob {
     /// The ffmpeg of the pass that just ended, when it was stopped and did
     /// not end in time; the pass's end hands it to [`Worker::wait_out`].
     stuck: Mutex<Option<tokio::process::Child>>,
-    /// Test passes can announce their start and wait for cancellation.
-    #[cfg(test)]
-    started: std::sync::OnceLock<Notify>,
+    /// The cancelled job this one replaced while a pass of it was still
+    /// running: no pass of this one starts until that pass has ended.
+    replaced: Option<Arc<HeldJob>>,
+}
+
+impl HeldJob {
+    /// A pass of this job, or of the job it replaced, is still running.
+    fn running(&self) -> bool {
+        self.run.borrow().is_some() || self.replaced.as_ref().is_some_and(|old| old.run.borrow().is_some())
+    }
 }
 
 /// Both indexes change together under the held lock. A job id owns one
@@ -1214,7 +1221,7 @@ impl Worker {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
                     return self.not_started(job, run, PassEnd::PassNotHeld);
                 };
-                if h.run.borrow().is_some() {
+                if h.running() {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
                     return self.not_started(job, run, PassEnd::PassNotHeld);
                 }
@@ -1401,12 +1408,15 @@ impl Worker {
                 self.log.job(Level::Warn, "worker::job", &job, None, format!("job refused: this resource holds {held}"));
                 return self.notify(Notice::JobRefused { job, reason: JobRefusal::WorkerHoldsAnother, held: Some(held) });
             }
-            let compatible = match (&h.source, &drive) {
-                (JobSource::File(cache), None) => h.run.borrow().is_none() || (cache.handle() == handle && cache.size() == size && !cache.is_closed()),
-                (JobSource::Drive(current), Some(requested)) => current == requested,
-                _ => false,
+            // A file job pushed again is taken again, as on a single-job
+            // worker: a changed source replaces it (see `hold`), and so does
+            // a push after a cancel. A drive job names its disc and keeps it.
+            let refused = match (&h.source, &drive) {
+                (JobSource::File(_), None) => false,
+                (JobSource::Drive(current), Some(requested)) => h.cancel.is_cancelled() || current != requested,
+                _ => true,
             };
-            if h.cancel.is_cancelled() || !compatible {
+            if refused {
                 return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
             }
         }
@@ -1462,13 +1472,17 @@ impl Worker {
         );
         // The job again on a new connection: the held job, and any pass of
         // it, go on.
-        if now.as_ref().and_then(|h| h.source.cache()).is_some_and(|current| Arc::ptr_eq(current, &cache)) {
+        if now.as_ref().filter(|h| !h.cancel.is_cancelled()).and_then(|h| h.source.cache()).is_some_and(|current| Arc::ptr_eq(current, &cache)) {
             return;
         }
         self.hold(resource, job, JobSource::File(cache));
     }
 
+    /// Hold `job` on `resource`. A job it replaces is cancelled; while a
+    /// pass of that one still runs, the new one starts none.
     fn hold(&self, resource: &str, job: String, source: JobSource) {
+        let mut jobs = self.held.locked();
+        let replaced = jobs.by_resource.get(resource).filter(|old| old.running()).cloned();
         let held = Arc::new(HeldJob {
             job: job.clone(),
             source,
@@ -1476,10 +1490,8 @@ impl Worker {
             run: watch::channel(None).0,
             mapped_failed: AtomicBool::new(false),
             stuck: Mutex::new(None),
-            #[cfg(test)]
-            started: std::sync::OnceLock::new(),
+            replaced: replaced.map(|old| old.replaced.clone().filter(|older| older.running()).unwrap_or(old)),
         });
-        let mut jobs = self.held.locked();
         jobs.resource_of.insert(job, resource.to_string());
         if let Some(old) = jobs.by_resource.insert(resource.to_string(), held) {
             old.cancel.cancel();
@@ -1489,10 +1501,19 @@ impl Worker {
 
     async fn retain(&self, listed: Vec<String>) {
         let mut listed: HashSet<String> = listed.into_iter().collect();
-        let unlisted: Vec<_> = self.held.locked().resource_of.keys().filter(|j| !listed.contains(*j)).cloned().collect();
-        for j in unlisted {
-            self.drop_job(&j).await;
-            self.log.job(Level::Info, "worker::job", &j, None, "dropped: the core no longer lists it");
+        // A job already cancelled is left to end by itself: its resource
+        // is released when its pass has ended. The others are all cancelled
+        // first, so their passes stop together and the waits overlap.
+        let unlisted: Vec<Arc<HeldJob>> = {
+            let held = self.held.locked();
+            held.by_resource.values().filter(|h| !listed.contains(&h.job) && !h.cancel.is_cancelled()).cloned().collect()
+        };
+        for h in &unlisted {
+            h.cancel.cancel();
+        }
+        for h in unlisted {
+            self.drop_job(&h.job).await;
+            self.log.job(Level::Info, "worker::job", &h.job, None, "dropped: the core no longer lists it");
         }
         // Keep the folders of any cancelled job whose child has yet to stop.
         listed.extend(self.held.locked().resource_of.keys().cloned());
@@ -1649,10 +1670,8 @@ impl Worker {
                 tried: vec![],
                 unreadable: vec![],
             };
-            #[cfg(feature = "fault-injection")]
-            me.injected_fault(&hh.job);
-            #[cfg(test)]
-            if let Some(started) = hh.started.get() {
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(started) = me.injected_fault(&hh.job) {
                 started.notify_one();
                 hh.cancel.cancelled().await;
                 report.end = PassEnd::PassCancelled;
@@ -1831,8 +1850,10 @@ impl Worker {
         }
     }
 
-    #[cfg(feature = "fault-injection")]
-    fn injected_fault(&self, job: &str) {
+    /// Hit the fault a test set for this job's pass. A held pass gets the
+    /// notify to wake as it starts.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn injected_fault(&self, job: &str) -> Option<Arc<Notify>> {
         match crate::fault::take(job) {
             Some(crate::fault::Fault::Panic) => panic!("injected fault"),
             Some(crate::fault::Fault::PanicHoldingLocks) => {
@@ -1842,7 +1863,8 @@ impl Worker {
                 let _notices = self.notices.locked();
                 panic!("injected fault while holding the worker's locks");
             }
-            None => {}
+            Some(crate::fault::Fault::HoldUntilCancelled(started)) => Some(started),
+            None => None,
         }
     }
 
@@ -2701,8 +2723,8 @@ mod tests {
                 // Exercise the scheduler with a synthetic second resource
                 // without advertising preview support to a real peer.
                 worker.take_job(resource, job.into(), None, job.into(), 1, &[], None, &Bytes::new()).await;
-                let h = worker.held.locked().job(job).unwrap();
-                let started = h.started.get_or_init(Notify::new);
+                let started = Arc::new(Notify::new());
+                crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
                 let pass = Push::Pass { job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None };
                 worker.on_job_push(pass, Bytes::new()).await;
                 started.notified().await;
@@ -2744,6 +2766,69 @@ mod tests {
         })
         .await
         .expect("concurrent passes stopped");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_job_pushed_again_is_taken_again_and_retain_does_not_wait_on_a_cancelled_one() {
+        use scryer_transcode_command::{SideTrack, Source, SourceFormat};
+
+        let dir = crate::testutil::temp("job-again");
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        // A wait on the request bound would outlast the test's own bound.
+        cfg.timeouts.request = Duration::from_secs(3600);
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            *worker.notices.locked() = Some(tx);
+            let spec = PassSpec {
+                threads: None,
+                source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+                video: None,
+                tracks: vec![SideTrack::copy(0)],
+                attachments: false,
+                covers: false,
+                kind: Default::default(),
+                audio_arguments: Vec::new(),
+                length_us: None,
+                compare: None,
+                disc_read: None,
+                stills: None,
+                preview_clip: None,
+            };
+            worker.take_job(ENCODER, "encode".into(), None, "first".into(), 1, &[], None, &Bytes::new()).await;
+            let started = Arc::new(Notify::new());
+            crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
+            let pass = Push::Pass { job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None };
+            worker.on_job_push(pass, Bytes::new()).await;
+            started.notified().await;
+            let first = worker.held.locked().job("encode").unwrap();
+            // The same job with another source while its pass runs replaces
+            // it, as on a single-job worker; nothing is refused.
+            worker.take_job(ENCODER, "encode".into(), None, "second".into(), 1, &[], None, &Bytes::new()).await;
+            assert!(rx.try_recv().is_err(), "the job was taken again");
+            let second = worker.held.locked().job("encode").unwrap();
+            assert!(!Arc::ptr_eq(&first, &second));
+            assert_eq!(second.source.cache().unwrap().handle(), "second");
+            assert!(first.cancel.is_cancelled());
+            // No pass of the new one starts before the replaced pass ends.
+            assert!(second.running());
+            first.run.subscribe().wait_for(Option::is_none).await.unwrap();
+            assert!(!second.running());
+            // A cancelled job whose pass has not ended is not waited on again.
+            second.cancel.cancel();
+            second.run.send_replace(Some(2));
+            worker.retain(vec![]).await;
+            assert!(worker.held.locked().job("encode").is_some_and(|h| Arc::ptr_eq(&h, &second)));
+            second.run.send_replace(None);
+            worker.drop_job("encode").await;
+            assert!(worker.status().await.jobs.is_empty());
+            stop.cancel();
+            worker.stopping().await;
+        })
+        .await
+        .expect("the job was taken again");
         let _ = std::fs::remove_dir_all(dir);
     }
 

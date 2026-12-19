@@ -5,7 +5,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod discover;
-#[cfg(feature = "fault-injection")]
+#[cfg(any(test, feature = "fault-injection"))]
 pub mod fault;
 pub mod fsx;
 pub mod guard;
