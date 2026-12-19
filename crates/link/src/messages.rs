@@ -827,9 +827,11 @@ pub use scryer_transcode_command::codes as guard;
 pub const MAX_PUSH_JSON: usize = 16 << 20;
 pub const MAX_PUSH_ATTACHMENT: usize = 64 << 20;
 
-// Keep malformed optical envelopes out of both the source cache and
-// drive handling. Unsupported resources are refused by the worker.
-fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
+/// Whether a drive job, drive pass or eject push is well formed: a drive's
+/// job and passes carry no file source, and an eject names valid ids. The
+/// sender checks it before encoding. The receiver checks it per push and
+/// refuses that push alone, so a malformed one does not end the session.
+pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
     match p {
         Push::Job { drive: Some(_), handle, size, prefetch, slice_units, .. }
             if !handle.is_empty() || *size != 0 || !prefetch.is_empty() || slice_units.is_some() || !attachment.is_empty() =>
@@ -908,7 +910,6 @@ impl PushReader {
         self.buf.advance(4);
         let att = self.buf.split_to(al).freeze();
         let push = serde_json::from_slice(&json).map_err(|e| LinkError::new(ErrorKind::PushMalformed, e.to_string()))?;
-        validate_push(&push, &att)?;
         Ok(Some((push, att)))
     }
 }
@@ -1002,6 +1003,19 @@ mod tests {
             drive: Some(drive),
         };
         assert!(encode_push(&job, &[1]).is_err());
+        // A malformed push decodes and is refused alone; the pushes after
+        // it on the same stream still arrive.
+        let mut reader = PushReader::default();
+        let json = serde_json::to_vec(&job).unwrap();
+        let mut raw = (json.len() as u32).to_be_bytes().to_vec();
+        raw.extend_from_slice(&json);
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.push(1);
+        reader.feed(&raw);
+        reader.feed(&encode_push(&Push::Cancel { job: "j".into() }, &[]).unwrap());
+        let (malformed, attachment) = reader.next_push().unwrap().unwrap();
+        assert!(validate_push(&malformed, &attachment).is_err());
+        assert_eq!(reader.next_push().unwrap(), Some((Push::Cancel { job: "j".into() }, Bytes::new())));
         let eject = Push::Eject { drive: "unit".into(), generation: 4, request: "r".into() };
         for push in [job, eject] {
             let mut reader = PushReader::default();

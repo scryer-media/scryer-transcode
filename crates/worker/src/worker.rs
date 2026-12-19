@@ -1073,9 +1073,11 @@ impl Worker {
 
     /// Tell the core at once that a pass did not run, rather than leaving it
     /// to wait for the pass's timeout.
-    fn not_held(&self, job: String, run: u32) {
+    /// Report a pass that did not start: `PassNotHeld`, or `PassRefused`
+    /// for a malformed push.
+    fn not_started(&self, job: String, run: u32, end: PassEnd) {
         let report = PassReport {
-            end: PassEnd::PassNotHeld,
+            end,
             detail: String::new(),
             exit_code: None,
             wall_ms: 0,
@@ -1176,6 +1178,15 @@ impl Worker {
     }
 
     async fn on_job_push(self: &Arc<Self>, push: Push, att: Bytes) {
+        if let Err(e) = scryer_transcode_link::messages::validate_push(&push, &att) {
+            self.log.warn("worker::job", format!("a malformed push was refused: {e}"));
+            return match push {
+                Push::Job { job, .. } => self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None }),
+                Push::Pass { job, run, .. } => self.not_started(job, run, PassEnd::PassRefused),
+                Push::Eject { request, .. } => self.notify(Notice::Ejected { request, ok: false, reason: Some("OPTICAL_DRIVE_NOT_FOUND".into()) }),
+                _ => {}
+            };
+        }
         match push {
             Push::Job { job, handle, size, prefetch, slice_units, resource, drive } => {
                 let supported = match drive.as_ref() {
@@ -1201,11 +1212,11 @@ impl Worker {
                 let held = self.held.locked().job(&job);
                 let Some(h) = held.filter(|h| !h.cancel.is_cancelled()) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
-                    return self.not_held(job, run);
+                    return self.not_started(job, run, PassEnd::PassNotHeld);
                 };
                 if h.run.borrow().is_some() {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
-                    return self.not_held(job, run);
+                    return self.not_started(job, run, PassEnd::PassNotHeld);
                 }
                 h.run.send_replace(Some(run));
                 if let Some(cache) = h.source.cache() {
@@ -2627,6 +2638,20 @@ mod tests {
                 notices.feed(&rx.recv().await.unwrap());
                 assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: name.into(), reason: JobRefusal::ResourceUnavailable, held: None }));
             }
+            // Malformed drive pushes are refused one by one.
+            let mut malformed = job("bad-read", Some("drive:slot"), Some(DriveSource { drive: "slot".into(), generation: 1, fingerprint: None }));
+            if let Push::Job { handle, .. } = &mut malformed {
+                *handle = "file".into();
+            }
+            worker.on_job_push(malformed, Bytes::new()).await;
+            notices.feed(&rx.recv().await.unwrap());
+            assert_eq!(
+                notices.next_notice().unwrap(),
+                Some(Notice::JobRefused { job: "bad-read".into(), reason: JobRefusal::ResourceUnavailable, held: None })
+            );
+            worker.on_job_push(Push::Eject { drive: "../slot".into(), generation: 1, request: "bad".into() }, Bytes::new()).await;
+            notices.feed(&rx.recv().await.unwrap());
+            assert!(matches!(notices.next_notice().unwrap(), Some(Notice::Ejected { request, ok: false, .. }) if request == "bad"));
             worker.on_job_push(Push::Eject { drive: "slot".into(), generation: 1, request: "request".into() }, Bytes::new()).await;
             notices.feed(&rx.recv().await.unwrap());
             assert_eq!(notices.next_notice().unwrap(), Some(Notice::Ejected { request: "request".into(), ok: false, reason: Some("OPTICAL_DISABLED".into()) }));

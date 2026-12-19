@@ -27,13 +27,31 @@ fn disc_listing_has_unambiguous_paths_and_bounded_lengths() {
     let read = pass(json!({"kind":"disc_read","disc_read":{"readers":["free_mkv"],
         "files":[{"path":"BDMV/STREAM/00001.m2ts","length":20}]}}));
     valid_roundtrip(&read);
-    for path in ["", "/root", "a/../b", "a/./b", "a//b", "a\\b", "C:/data", "bdmv/stream/00001.M2TS"] {
+    valid_roundtrip(&pass(json!({"kind":"disc_read","disc_read":{"readers":["free_mkv"],
+        "files":[{"path":"VIDEO_TS/VTS_01_1.VOB","length":20}]}})));
+    let long = format!("BDMV/STREAM/{}.m2ts", "1".repeat(255));
+    for path in [
+        "",
+        "/root",
+        "a/../b",
+        "a/./b",
+        "a//b",
+        "a\\b",
+        "C:/data",
+        "bdmv/stream/00001.M2TS",
+        "BDMV/index.bdmv",
+        "BDMV/STREAM/x/y.m2ts",
+        "VIDEO_TS/VTS_01_0.IFO",
+        "OTHER/00001.m2ts",
+        "BDMV/STREAM/00002.m2ts.",
+        &long,
+    ] {
         let mut bad = read.clone();
         bad.disc_read.as_mut().unwrap().files.push(DiscFile { path: path.into(), length: 10 });
         assert!(bad.validate().is_err(), "{path}");
     }
     let mut bad = read.clone();
-    bad.disc_read.as_mut().unwrap().files.push(DiscFile { path: "more".into(), length: u64::MAX });
+    bad.disc_read.as_mut().unwrap().files.push(DiscFile { path: "BDMV/STREAM/00002.m2ts".into(), length: u64::MAX });
     assert!(bad.validate().is_err());
     let mut unknown = read;
     unknown.disc_read.as_mut().unwrap().readers.push(ReaderKind::Unknown);

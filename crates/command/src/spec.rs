@@ -295,6 +295,35 @@ pub enum ReaderKind {
     Unknown,
 }
 
+/// Longest path within a disc, in bytes.
+pub const MAX_DISC_PATH: usize = 255;
+
+/// A relative path within a disc, as the worker lists it and the core
+/// names it: at most [`MAX_DISC_PATH`] bytes, `/`-separated, with no empty,
+/// `.` or `..` part, no part ending in a dot or a space, and no `\`, `:`
+/// or control character. One rule for the navigation listing and for a
+/// read's file list.
+pub fn valid_disc_path(path: &str) -> bool {
+    path.len() <= MAX_DISC_PATH
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']))
+}
+
+/// A stream file a disc read copies: `BDMV/STREAM/<name>`, or a
+/// `VIDEO_TS/<name>.VOB`, compared without case.
+pub fn disc_stream_file(path: &str) -> bool {
+    if !valid_disc_path(path) {
+        return false;
+    }
+    let path = path.to_ascii_uppercase();
+    match path.split_once('/') {
+        Some(("BDMV", rest)) => rest.strip_prefix("STREAM/").is_some_and(|leaf| !leaf.contains('/')),
+        Some(("VIDEO_TS", leaf)) => !leaf.contains('/') && leaf.ends_with(".VOB"),
+        _ => false,
+    }
+}
+
 /// A relative path within a disc, in the order used by upload indexes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscFile {
@@ -1430,14 +1459,8 @@ impl PassSpec {
             let mut paths = std::collections::HashSet::with_capacity(read.files.len());
             let mut total = 0u64;
             for file in &read.files {
-                let path = &file.path;
-                if path.len() > 4096
-                    || path.contains(['\\', ':'])
-                    || path.chars().any(char::is_control)
-                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-                    || !paths.insert(path.to_ascii_lowercase())
-                {
-                    return no(codes::SPEC, "invalid or repeated disc path");
+                if !disc_stream_file(&file.path) || !paths.insert(file.path.to_ascii_lowercase()) {
+                    return no(codes::SPEC, "invalid or repeated disc stream path");
                 }
                 let Some(sum) = total.checked_add(file.length) else {
                     return no(codes::BOUNDS, "disc file length overflow");

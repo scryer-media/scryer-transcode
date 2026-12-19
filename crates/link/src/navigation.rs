@@ -30,12 +30,8 @@ impl<'a> Navigation<'a> {
     }
 }
 
-pub fn valid_path(path: &str) -> bool {
-    path.len() <= 255
-        && !path.contains(['\\', ':'])
-        && !path.chars().any(char::is_control)
-        && !path.split('/').any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']))
-}
+/// The disc path rule, shared with a read's file list.
+pub use scryer_transcode_command::valid_disc_path as valid_path;
 
 /// Some(true) includes the bytes, Some(false) includes only name and
 /// length. Nothing outside the navigation contract is uploaded.
