@@ -97,7 +97,9 @@ impl Inventory {
         if !streams.map(|e| (e.path.as_str(), e.length)).eq(files.iter().map(|f| (f.path.as_str(), f.length))) {
             return Err(PassEnd::PassDiscChanged);
         }
-        self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)
+        let mut target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
+        target.listed_bytes = files.iter().map(|f| f.length).sum();
+        Ok(target)
     }
 
     /// After a reader ends: the disc is still there and still the same one.

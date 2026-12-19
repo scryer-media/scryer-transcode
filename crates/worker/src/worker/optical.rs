@@ -70,7 +70,18 @@ pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
     let native = Inventory::linux(&config.drives, scryer_transcode_optical::linux::DriveOps { status: tray_status, eject: open_tray });
     #[cfg(not(target_os = "linux"))]
     let native = Inventory::default();
-    Some(native)
+    Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref())))
+}
+
+/// The real readers: FreeMKV's helper beside the worker's executable. It is
+/// not started here.
+fn readers(config: &OpticalConfig, worker: Option<&std::path::Path>) -> Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> {
+    use scryer_transcode_optical::reader::freemkv::FreeMkv;
+    let mut readers: Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> = Vec::new();
+    if let Some(worker) = worker {
+        readers.push(Arc::new(FreeMkv::beside(worker, config.keydb.clone())));
+    }
+    readers
 }
 
 impl Worker {
@@ -138,10 +149,11 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        let data = match self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await {
-            Ok(Ok(bytes)) => Bytes::from(bytes),
-            Ok(Err(end)) | Err(end) => return end,
-        };
+        let data =
+            match self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await {
+                Ok(Ok(bytes)) => Bytes::from(bytes),
+                Ok(Err(end)) | Err(end) => return end,
+            };
         if h.cancel.is_cancelled() {
             return PassEnd::PassCancelled;
         }
@@ -191,6 +203,38 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// A stand-in reader executable that leaves `ran` behind when started.
+    #[cfg(unix)]
+    fn marking(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (exe, ran) = (dir.join(name), dir.join(format!("{name}.ran")));
+        std::fs::write(&exe, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (exe, ran)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_disc_reading_off_no_reader_exists_and_checks_never_start_one() {
+        let dir = crate::testutil::temp("readers");
+        let (_, helper_ran) = marking(&dir, scryer_transcode_optical::reader::freemkv::HELPER);
+        std::fs::write(dir.join("keydb.cfg"), b"").unwrap();
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.keydb = Some(dir.join("keydb.cfg"));
+        // Off: no inventory, so no adapter that could start anything.
+        assert!(inventory(&cfg.optical).is_none());
+        // On: the helper beside the worker, with the key file it was given.
+        let worker = dir.join("scryer-transcode-worker");
+        let found = readers(&cfg.optical, Some(&worker));
+        use scryer_transcode_command::ReaderKind;
+        assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv]);
+        for reader in &found {
+            assert_eq!(reader.check().version, None);
+        }
+        assert!(found[0].check().ready, "the helper beside the worker");
+        assert!(!helper_ran.exists(), "a check started a reader");
     }
 
     #[tokio::test]

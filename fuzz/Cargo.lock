@@ -600,6 +600,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "scryer-optical-freemkv"
+version = "0.2.4"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "scryer-transcode-command"
 version = "0.2.4"
 dependencies = [
@@ -642,9 +650,12 @@ name = "scryer-transcode-optical"
 version = "0.2.4"
 dependencies = [
  "blake3",
+ "libc",
  "mediaprobe",
+ "scryer-optical-freemkv",
  "scryer-transcode-command",
  "scryer-transcode-link",
+ "scryer-transcode-run",
  "serde",
  "serde_json",
  "tokio",

@@ -12,7 +12,7 @@ use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
-use scryer_transcode_optical::reader::{Copied, DriveTarget, ReaderAdapter, ReaderEvent, falls_back, format_of};
+use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, falls_back, format_of};
 
 /// The reader's tree within the run folder.
 const TREE: &str = "tree";
@@ -27,12 +27,17 @@ struct Copying<'a> {
     unreadable: BTreeMap<u32, Option<u64>>,
     /// Bytes the reader has copied, for its stall bound.
     done: Arc<AtomicU64>,
+    /// Signs of work before the copy started, for the pre-copy bound.
+    preparing: Arc<AtomicU64>,
     removed: u64,
     notice: Option<(u64, Instant)>,
 }
 
 impl Copying<'_> {
-    /// The listing index of a path the reader named.
+    /// The listing index of a path the reader named. Matching is by the
+    /// listed stream paths only: a file the reader renamed or sanitized
+    /// (FreeMKV's decrypted folder names, its host-safe file names) is not
+    /// in the listing and stays in scratch.
     fn index(&self, path: &str) -> Option<usize> {
         self.files.iter().position(|f| f.path == path).or_else(|| self.files.iter().position(|f| f.path.eq_ignore_ascii_case(path)))
     }
@@ -145,6 +150,7 @@ impl Worker {
             uploaded: vec![false; read.files.len()],
             unreadable: BTreeMap::new(),
             done: Arc::default(),
+            preparing: Arc::default(),
             removed: 0,
             notice: None,
         };
@@ -179,8 +185,10 @@ impl Worker {
         let (target, tree) = (target.clone(), c.tree.clone());
         let work = Work::task(|stop| adapter.copy(&target, &tree, events, stop));
         let abort = CancellationToken::new();
-        let done = c.done.clone();
-        let supervised = self.supervise_work(h, "the disc reader", work, &abort, None, move || [done.load(Ordering::Relaxed), 0]);
+        let (done, preparing) = (c.done.clone(), c.preparing.clone());
+        let supervised = self.supervise_work(h, "the disc reader", work, &abort, Some(PRE_COPY_STALL), move || {
+            [done.load(Ordering::Relaxed), preparing.load(Ordering::Relaxed)]
+        });
         tokio::pin!(supervised);
         let mut failed = None;
         let copied = loop {
@@ -210,6 +218,12 @@ impl Worker {
 
     async fn on_event(&self, h: &HeldJob, run: u32, event: ReaderEvent, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
         match event {
+            ReaderEvent::Preparing => {
+                if c.done.load(Ordering::Relaxed) == 0 {
+                    c.preparing.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
             ReaderEvent::Progress { bytes_done, bytes_total } => {
                 c.done.fetch_max(bytes_done, Ordering::Relaxed);
                 report.peak_scratch_bytes = report.peak_scratch_bytes.max(bytes_done.saturating_sub(c.removed));
@@ -315,6 +329,10 @@ async fn usable(inv: &Inventory, kind: ReaderKind, format: DiscFormat) -> Result
     }
     if !adapter.reads(format) {
         return Err(PassEnd::PassReaderUnavailable);
+    }
+    // A reader ready without its key file still reads a DVD.
+    if state.missing == ReaderMissing::Keys && format != DiscFormat::Dvd {
+        return Err(PassEnd::PassReaderKeysMissing);
     }
     Ok(adapter)
 }

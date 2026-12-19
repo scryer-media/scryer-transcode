@@ -26,7 +26,16 @@ mediaprobe = { version = "0.4.2", default-features = false, features = ["disc-re
 blake3 = { workspace = true }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
+# The FreeMKV helper's event format only; the helper links the library.
+scryer-optical-freemkv = { workspace = true }
+scryer-transcode-run = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "process", "io-util", "fs"] }
 tokio-util = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }

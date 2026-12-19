@@ -1,0 +1,265 @@
+//! The helper's arguments and its run, over the [`Library`] seam.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::wire::{End, Event, Phase};
+
+/// Progress is written at most once per this many bytes, and at the end.
+pub const PROGRESS_STEP: u64 = 8 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    /// The drive: the generic SCSI node on Linux, the drive letter on Windows.
+    pub device: PathBuf,
+    /// An existing, empty folder the tree is written into.
+    pub into: PathBuf,
+    /// FreeMKV's key file, for Blu-ray and UHD. Never looked for elsewhere.
+    pub keydb: Option<PathBuf>,
+}
+
+/// `--device <path> --into <path> [--keydb <path>]`, each once, nothing else.
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static str> {
+    let (mut device, mut into, mut keydb) = (None, None, None);
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let slot = match flag.to_str() {
+            Some("--device") => &mut device,
+            Some("--into") => &mut into,
+            Some("--keydb") => &mut keydb,
+            _ => return Err("unknown argument"),
+        };
+        let value = args.next().filter(|v| !v.is_empty()).ok_or("an argument has no value")?;
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err("an argument is given twice");
+        }
+    }
+    Ok(Args { device: device.ok_or("--device is required")?, into: into.ok_or("--into is required")?, keydb })
+}
+
+/// One file the library wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibFile {
+    /// `/`-separated, relative to the output folder.
+    pub path: String,
+    pub bytes_unreadable: u64,
+    pub complete: bool,
+}
+
+/// Why the library stopped, with its error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped {
+    pub end: End,
+    pub code: Option<u16>,
+}
+
+/// Where the library reports how the run goes: each step as it begins, and
+/// the bytes copied. Cheap to clone; every clone writes to the same output.
+#[derive(Clone)]
+pub struct Report(Arc<Mutex<Writer>>);
+
+impl Report {
+    /// A step has begun.
+    pub fn phase(&self, phase: Phase) {
+        self.lock().write(&Event::Phase { phase });
+    }
+
+    /// Bytes copied so far of `total`, written at most once per
+    /// [`PROGRESS_STEP`] and when the copy reaches its total.
+    pub fn progress(&self, done: u64, total: u64) {
+        let mut w = self.lock();
+        if done >= w.written.saturating_add(PROGRESS_STEP) || (done == total && done > w.written) {
+            w.written = done;
+            w.write(&Event::Progress { done, total });
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// What the helper needs of libfreemkv: copy the disc in `args.device` to a
+/// decrypted tree under `args.into`, reporting its steps and progress, and
+/// give each file's result.
+pub trait Library {
+    fn extract(&self, args: &Args, report: &Report) -> Result<Vec<LibFile>, Stopped>;
+}
+
+/// Run one copy, writing its events to `out`. Returns the end it wrote.
+pub fn run(library: &dyn Library, args: &Args, out: impl Write + Send + 'static) -> io::Result<End> {
+    let report = Report(Arc::new(Mutex::new(Writer { out: Box::new(out), error: None, written: 0 })));
+    let (files, stopped) = match library.extract(args, &report) {
+        Ok(files) => (files, Stopped { end: End::Done, code: None }),
+        Err(stopped) => (Vec::new(), stopped),
+    };
+    let mut w = report.lock();
+    for file in files {
+        w.write(&Event::File { path: file.path, bytes_unreadable: file.bytes_unreadable, complete: file.complete });
+    }
+    w.write(&Event::End { end: stopped.end, code: stopped.code });
+    match w.error.take() {
+        Some(e) => Err(e),
+        None => Ok(stopped.end),
+    }
+}
+
+/// Refuse the arguments: the one `End` line a run without a copy writes.
+pub fn refuse(mut out: impl Write) -> io::Result<()> {
+    out.write_all(Event::End { end: End::Usage, code: None }.line().as_bytes())?;
+    out.flush()
+}
+
+struct Writer {
+    out: Box<dyn Write + Send>,
+    error: Option<io::Error>,
+    written: u64,
+}
+
+impl Writer {
+    /// Each line is flushed as it is written. After a write error nothing
+    /// more is written; the run reports the error at its end.
+    fn write(&mut self, event: &Event) {
+        if self.error.is_some() {
+            return;
+        }
+        let line = event.line();
+        if let Err(e) = self.out.write_all(line.as_bytes()).and_then(|()| self.out.flush()) {
+            self.error = Some(e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    /// A shared buffer the run writes into.
+    #[derive(Clone, Default)]
+    struct Out(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Out {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Out {
+        fn events(&self) -> Vec<Event> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines().map(|l| Event::parse(l).unwrap_or_else(|| panic!("not an event: {l}"))).collect()
+        }
+    }
+
+    /// Writes each file in full, the unreadable ones as zeros, as the
+    /// library does with a range it cannot read.
+    struct FakeLibrary {
+        files: Vec<(&'static str, u64, bool)>,
+        stop: Option<Stopped>,
+    }
+
+    impl Library for FakeLibrary {
+        fn extract(&self, args: &Args, report: &Report) -> Result<Vec<LibFile>, Stopped> {
+            for phase in [Phase::Opening, Phase::Scanning, Phase::Keys, Phase::Copying] {
+                report.phase(phase);
+            }
+            let total = self.files.iter().map(|f| f.1).sum();
+            let mut done = 0;
+            let mut results = Vec::new();
+            for &(path, length, unreadable) in &self.files {
+                let file = args.into.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let byte = if unreadable { 0 } else { 0x47 };
+                fs::write(&file, vec![byte; length as usize]).unwrap();
+                done += length;
+                report.progress(done, total);
+                results.push(LibFile { path: path.into(), bytes_unreadable: if unreadable { length } else { 0 }, complete: true });
+            }
+            match self.stop {
+                Some(stopped) => Err(stopped),
+                None => Ok(results),
+            }
+        }
+    }
+
+    fn args(into: &Path) -> Args {
+        Args { device: "/dev/sg-synthetic-fixture".into(), into: into.to_path_buf(), keydb: None }
+    }
+
+    #[test]
+    fn a_zero_filled_file_is_reported_damaged_though_full_length() {
+        let dir = std::env::temp_dir().join(format!("scryer-optical-freemkv-{}-damaged", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let library = FakeLibrary { files: vec![("BDMV/STREAM/00001.m2ts", 3 * PROGRESS_STEP, false), ("BDMV/STREAM/00002.m2ts", 6_144, true)], stop: None };
+        let out = Out::default();
+        assert_eq!(run(&library, &args(&dir), out.clone()).unwrap(), End::Done);
+        let damaged = dir.join("BDMV/STREAM/00002.m2ts");
+        assert_eq!(fs::metadata(&damaged).unwrap().len(), 6_144);
+        assert!(fs::read(&damaged).unwrap().iter().all(|&b| b == 0));
+        let total = 3 * PROGRESS_STEP + 6_144;
+        assert_eq!(
+            out.events(),
+            [
+                Event::Phase { phase: Phase::Opening },
+                Event::Phase { phase: Phase::Scanning },
+                Event::Phase { phase: Phase::Keys },
+                Event::Phase { phase: Phase::Copying },
+                Event::Progress { done: 3 * PROGRESS_STEP, total },
+                Event::Progress { done: total, total },
+                Event::File { path: "BDMV/STREAM/00001.m2ts".into(), bytes_unreadable: 0, complete: true },
+                Event::File { path: "BDMV/STREAM/00002.m2ts".into(), bytes_unreadable: 6_144, complete: true },
+                Event::End { end: End::Done, code: None },
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_copy_ends_with_its_reason_and_no_file_results() {
+        let dir = std::env::temp_dir().join(format!("scryer-optical-freemkv-{}-stopped", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stop = Stopped { end: End::KeysMissing, code: Some(7000) };
+        let library = FakeLibrary { files: vec![("BDMV/STREAM/00001.m2ts", 2_048, false)], stop: Some(stop) };
+        let out = Out::default();
+        assert_eq!(run(&library, &args(&dir), out.clone()).unwrap(), End::KeysMissing);
+        assert_eq!(out.events()[4..], [Event::Progress { done: 2_048, total: 2_048 }, Event::End { end: End::KeysMissing, code: Some(7000) }]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn arguments_are_typed_and_given_once() {
+        let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_args(os(&["--device", "/dev/sg1", "--into", "/scratch/tree", "--keydb", "/keys/keydb.cfg"])),
+            Ok(Args { device: "/dev/sg1".into(), into: "/scratch/tree".into(), keydb: Some("/keys/keydb.cfg".into()) })
+        );
+        assert_eq!(parse_args(os(&["--into", "t", "--device", "d"])), Ok(Args { device: "d".into(), into: "t".into(), keydb: None }));
+        for bad in [
+            &["--device", "d"][..],
+            &["--into", "t"],
+            &["--device", "d", "--into"],
+            &["--device", "d", "--into", "t", "--device", "e"],
+            &["--device", "d", "--into", "t", "--update"],
+            &["--device", "", "--into", "t"],
+        ] {
+            assert!(parse_args(os(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_one_end_line() {
+        let out = Out::default();
+        refuse(out.clone()).unwrap();
+        assert_eq!(out.events(), [Event::End { end: End::Usage, code: None }]);
+    }
+}

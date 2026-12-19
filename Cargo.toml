@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/command", "crates/link", "crates/optical", "crates/run", "crates/worker", "crates/testcore"]
+members = ["crates/command", "crates/link", "crates/optical", "crates/optical-freemkv", "crates/run", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -38,9 +38,18 @@ zeroize = "1.9.2"
 
 scryer-transcode-command = { path = "crates/command" }
 scryer-transcode-link = { path = "crates/link" }
+scryer-optical-freemkv = { path = "crates/optical-freemkv", default-features = false }
 scryer-transcode-optical = { path = "crates/optical" }
 scryer-transcode-run = { path = "crates/run" }
 scryer-transcode-worker = { path = "crates/worker" }
+
+# libfreemkv takes freemkv-unlock, and freemkv-keysources takes libfreemkv,
+# from crates.io by name and patch them to their git tags; a dependency's
+# patch does not apply here, so they are repeated. Tags v1.8.12, pinned by
+# their revisions; libfreemkv's is the helper's own.
+[patch.crates-io]
+freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", rev = "4ad0f41a2ef3823875609458ac8b8fb3340b42ba" }
+libfreemkv = { git = "https://github.com/freemkv/libfreemkv", rev = "6ee5b5f08b1840db16027378fe93565fa55940ab" }
 
 [profile.release]
 lto = "thin"

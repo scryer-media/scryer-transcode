@@ -132,7 +132,7 @@ impl DriveBackend for Fake {
 
     fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
         drop(self.acquire(drive, generation)?);
-        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None })
+        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0 })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {

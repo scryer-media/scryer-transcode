@@ -16,6 +16,9 @@ use scryer_transcode_link::messages::PassEnd;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod child;
+pub mod freemkv;
+
 /// The drive a reader reads. Paths stay on the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveTarget {
@@ -25,11 +28,24 @@ pub struct DriveTarget {
     pub device: PathBuf,
     /// The generic SCSI node, where the platform has one (Linux `/dev/sgN`).
     pub generic: Option<PathBuf>,
+    /// The listed stream files' bytes, for a reader that counts its
+    /// progress in its own units.
+    pub listed_bytes: u64,
 }
+
+/// How long a reader may go without a sign of work before its copy starts:
+/// a drive spinning up, and a scan of a damaged disc, can take many minutes
+/// before the first byte is copied. From the first copy progress on, the
+/// worker's ordinary stall bound applies.
+pub const PRE_COPY_STALL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// What a reader reports while it copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReaderEvent {
+    /// Before its copy starts, the reader showed it is working (opening the
+    /// drive, scanning the disc, taking keys). Held to [`PRE_COPY_STALL`];
+    /// not sent once the copy has progressed.
+    Preparing,
     Progress {
         bytes_done: u64,
         bytes_total: u64,
@@ -112,6 +128,35 @@ pub fn format_of<'a>(paths: impl IntoIterator<Item = &'a str>) -> DiscFormat {
 /// Whether `end` lets the next reader try the same disc.
 pub fn falls_back(end: PassEnd) -> bool {
     matches!(end, PassEnd::PassReaderUnavailable | PassEnd::PassReaderKeysMissing | PassEnd::PassReaderCannotOpen | PassEnd::PassReaderFailed)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::DriveTarget;
+
+    /// A stand-in reader executable, `<dir>/<name>.sh`, running `body`.
+    pub(crate) fn stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("scryer-txc-reader-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, path)
+    }
+
+    pub(crate) fn target() -> DriveTarget {
+        DriveTarget {
+            drive: "sr0".into(),
+            generation: 1,
+            device: "/dev/sr-synthetic-fixture".into(),
+            generic: Some("/dev/sg-synthetic-fixture".into()),
+            listed_bytes: 8_192,
+        }
+    }
 }
 
 #[cfg(test)]
