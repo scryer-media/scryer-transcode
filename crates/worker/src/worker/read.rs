@@ -7,12 +7,15 @@
 //!
 //! The reader writes the disc's tree under the run folder. Only files of
 //! the pass's listing are uploaded, from the listing's own paths, never
-//! from a path the reader names.
+//! from a path the reader names, and never through a link the reader left
+//! in its tree ([`in_tree`]).
 use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
-use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, falls_back, format_of};
+use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
+
+use super::in_tree;
 
 /// The reader's tree within the run folder.
 const TREE: &str = "tree";
@@ -181,7 +184,9 @@ impl Worker {
         c: &mut Copying<'_>,
         report: &mut PassReport,
     ) -> Result<Copied, PassEnd> {
-        let (events, mut received) = mpsc::unbounded_channel();
+        // Bounded however fast the reader reports: progress is coalesced
+        // while a file goes up.
+        let (events, mut received) = events();
         let (target, tree) = (target.clone(), c.tree.clone());
         let work = Work::task(|stop| adapter.copy(&target, &tree, events, stop));
         let abort = CancellationToken::new();
@@ -204,7 +209,7 @@ impl Worker {
         };
         // Events sent before the reader ended.
         while failed.is_none()
-            && let Ok(event) = received.try_recv()
+            && let Some(event) = received.try_recv()
         {
             if let Err(end) = self.on_event(h, run, event, c, report).await {
                 failed = Some(end);
@@ -274,9 +279,10 @@ impl Worker {
         }
         // Every file still to go up is there at its listed length before any
         // does: a tree with one missing or short is never sent in part.
-        let pending: Vec<(PathBuf, u64)> =
-            (0..c.files.len()).filter(|&index| !c.uploaded[index]).map(|index| (tree_file(&c.tree, &c.files[index].path), c.files[index].length)).collect();
-        match tokio::task::spawn_blocking(move || pending.iter().all(|(path, length)| file_length(path) == Some(*length))).await {
+        let pending: Vec<(String, u64)> =
+            (0..c.files.len()).filter(|&index| !c.uploaded[index]).map(|index| (c.files[index].path.clone(), c.files[index].length)).collect();
+        let tree = c.tree.clone();
+        match tokio::task::spawn_blocking(move || pending.iter().all(|(path, length)| in_tree::length(&tree, path) == Some(*length))).await {
             Ok(true) => {}
             Ok(false) => return PassEnd::PassReaderFailed,
             Err(_) => return PassEnd::PassWorkerError,
@@ -299,16 +305,16 @@ impl Worker {
             return Err(PassEnd::PassCancelled);
         }
         let file = &c.files[index];
-        let path = tree_file(&c.tree, &file.path);
-        let check = path.clone();
-        let length = tokio::task::spawn_blocking(move || file_length(&check)).await.map_err(|_| PassEnd::PassWorkerError)?;
-        if length != Some(file.length) {
-            return Err(PassEnd::PassReaderFailed);
-        }
+        let (tree, path) = (c.tree.clone(), file.path.clone());
+        let opened = tokio::task::spawn_blocking(move || in_tree::open(&tree, &path)).await.map_err(|_| PassEnd::PassWorkerError)?;
+        let opened = match opened {
+            Ok((opened, length)) if length == file.length => opened,
+            _ => return Err(PassEnd::PassReaderFailed),
+        };
         let target = Target::Disc { run, index: index as u32 };
         tokio::select! {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
-            result = self.links.upload(&h.job, target, &path, &h.cancel, self.cfg.timeouts.pass_stall) => {
+            result = self.links.upload_open(&h.job, target, opened, file.length, &h.cancel, self.cfg.timeouts.pass_stall) => {
                 if result.is_err() {
                     return Err(if h.cancel.is_cancelled() { PassEnd::PassCancelled } else { PassEnd::PassUploadFailed });
                 }
@@ -318,18 +324,12 @@ impl Worker {
         c.uploaded[index] = true;
         c.removed += file.length;
         report.reader = Some(c.kind);
-        tokio::fs::remove_file(path).await.map_err(|_| PassEnd::PassWorkerError)
+        let (tree, path) = (c.tree.clone(), file.path.clone());
+        match tokio::task::spawn_blocking(move || in_tree::remove(&tree, &path)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(PassEnd::PassWorkerError),
+        }
     }
-}
-
-/// Listed file `path` in the reader's tree.
-fn tree_file(tree: &Path, path: &str) -> PathBuf {
-    path.split('/').fold(tree.to_path_buf(), |p, part| p.join(part))
-}
-
-/// The length of a regular file, not followed through a link.
-fn file_length(path: &Path) -> Option<u64> {
-    std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())
 }
 
 /// The adapter for `kind`, when it can be used for this disc.

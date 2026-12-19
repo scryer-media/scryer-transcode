@@ -21,6 +21,7 @@ use crate::logging::Logger;
 use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::exit;
 use scryer_transcode_link::log::Level;
+use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
@@ -76,7 +77,13 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
             "--ffmpeg" => ffmpeg = Some(path(&mut it)?),
             "--optical" => optical.enabled = true,
             "--optical-drive" => optical.drives.push(path(&mut it)?),
-            "--keydb" => optical.keydb.push(path(&mut it)?),
+            "--keydb" => {
+                // The FreeMKV helper takes so many in all, Scryer's included.
+                if optical.keydb.len() == MAX_OWN_KEY_FILES {
+                    return Err(format!("--keydb is given at most {MAX_OWN_KEY_FILES} times"));
+                }
+                optical.keydb.push(path(&mut it)?);
+            }
             "--makemkv" => optical.makemkv = Some(path(&mut it)?),
             "--makemkv-registered" => optical.makemkv_registered = true,
             #[cfg(any(test, feature = "optical-fake"))]
@@ -244,6 +251,14 @@ mod tests {
         for missing in ["--keydb", "--makemkv"] {
             assert!(parse(args(&format!("--state s --scratch t --optical {missing}"))).is_err(), "{missing}");
         }
+        // Room is kept for every key file Scryer may hand.
+        let keys = |n: usize| (0..n).map(|i| format!(" --keydb k{i}.cfg")).collect::<String>();
+        let (c, _, _) = parse(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES)))).unwrap().unwrap();
+        assert_eq!(c.optical.keydb.len(), MAX_OWN_KEY_FILES);
+        assert_eq!(
+            parse(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES + 1)))).err(),
+            Some(format!("--keydb is given at most {MAX_OWN_KEY_FILES} times"))
+        );
         let (c, _, _) = parse(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
         assert!(!c.optical.enabled);
         assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
@@ -277,6 +292,17 @@ mod tests {
         assert!(parse(args("--link-stdio --scratch t")).is_err(), "no core fingerprint");
         assert!(parse(args("--link-stdio --core-fingerprint abc --scratch t --core h:1")).is_err());
         assert!(parse(args("--core-fingerprint abc --state s --scratch t")).is_err());
+    }
+
+    #[test]
+    fn a_stdio_worker_reads_discs_only_when_switched_on() {
+        let (c, _, mode) = parse(args("--link-stdio --core-fingerprint abc --scratch t")).unwrap().unwrap();
+        assert_eq!(mode, Mode::Stdio { core: "abc".into() });
+        assert!(!c.optical.enabled);
+        let (c, _, mode) = parse(args("--link-stdio --core-fingerprint abc --scratch t --optical")).unwrap().unwrap();
+        assert_eq!(mode, Mode::Stdio { core: "abc".into() });
+        assert!(c.optical.enabled);
+        assert!(c.optical.drives.is_empty() && c.optical.keydb.is_empty() && c.optical.makemkv.is_none());
     }
 
     #[cfg(unix)]

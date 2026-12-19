@@ -423,6 +423,23 @@ impl Links {
         r
     }
 
+    /// [`upload`](Self::upload) of a file already open, `size` bytes long.
+    pub async fn upload_open(
+        self: &Arc<Self>,
+        job: &str,
+        target: Target,
+        file: std::fs::File,
+        size: u64,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> anyhow::Result<Option<u64>> {
+        let r = self.upload_from(job, target, Arc::new(file), size, stop, limit).await;
+        if r.is_err() {
+            metrics::m::upload_failures().inc();
+        }
+        r
+    }
+
     async fn upload_file(self: &Arc<Self>, job: &str, target: Target, path: &Path, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
         let path = path.to_owned();
         let (file, size) = tokio::task::spawn_blocking(move || {
@@ -431,6 +448,18 @@ impl Links {
             std::io::Result::Ok((file, size))
         })
         .await??;
+        self.upload_from(job, target, file, size, stop, limit).await
+    }
+
+    async fn upload_from(
+        self: &Arc<Self>,
+        job: &str,
+        target: Target,
+        file: Arc<std::fs::File>,
+        size: u64,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> anyhow::Result<Option<u64>> {
         let mut crc = crc64(&[]);
         // Feed the digest in file order, before concurrent sends or retries.
         let mut digest = matches!(target, Target::Disc { .. }).then(|| Box::new(blake3::Hasher::new()));

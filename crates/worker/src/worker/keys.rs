@@ -7,9 +7,12 @@
 //! ([`file_name`]); no name from Scryer is ever used. A file is fetched to
 //! `<name>.part`, checked against its announced length and BLAKE3, and only
 //! then renamed into place, so a file under its final name is one that
-//! verified. When a set is announced, files under names of this form that
-//! the set does not name are removed from this folder; nothing else in it,
-//! and nothing outside it, is touched. The bytes are never logged.
+//! verified, and one already there is hashed again before its first use in
+//! a process. When a set is announced, files under names of this form that
+//! the set does not name are removed from this folder; with disc reading
+//! off, all of them are, at start-up and at an announcement
+//! ([`remove_all`]). Nothing else in it, and nothing outside it, is
+//! touched. The bytes are never logged.
 
 use super::*;
 use crate::cache::BoxFuture;
@@ -59,6 +62,18 @@ pub(super) fn prune(dir: &Path, keep: &HashSet<String>) -> std::io::Result<usize
     Ok(removed)
 }
 
+/// Remove every key file of ours from the key file folder in `scratch`, for
+/// a worker with disc reading off: it holds none. A folder that is not a
+/// real folder of this user is not entered. How many were removed.
+pub(super) fn remove_all(scratch: &Path) -> std::io::Result<usize> {
+    let dir = scratch.join(KEYS_ROOT);
+    match crate::fsx::check_owned_dir(&dir) {
+        Ok(()) => prune(&dir, &HashSet::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 /// Where the bytes of an announced key file come from.
 pub(super) trait FetchKeys: Send + Sync {
     fn fetch<'a>(&'a self, id: &'a str, offset: u64, length: u64) -> BoxFuture<'a, anyhow::Result<Bytes>>;
@@ -83,20 +98,49 @@ pub(super) enum Missed {
 
 /// Bring `dir` to the announced `files`: what is not named goes, what is
 /// missing is fetched and verified. The files held, in announced order.
-pub(super) async fn sync(dir: &Path, files: &[KeyFile], fetch: &dyn FetchKeys) -> (Vec<(String, PathBuf)>, Vec<(String, Missed)>) {
+/// `verified` holds the names verified in this process: a file already
+/// there is hashed once, before it is first used, and fetched again when it
+/// does not match.
+pub(super) async fn sync(
+    dir: &Path,
+    files: &[KeyFile],
+    fetch: &dyn FetchKeys,
+    verified: &Mutex<HashSet<String>>,
+) -> (Vec<(String, PathBuf)>, Vec<(String, Missed)>) {
     let mut held = Vec::new();
     let mut missed = Vec::new();
     for f in files {
-        let path = dir.join(file_name(f));
-        // A file under its final name verified when it was written.
+        let name = file_name(f);
+        let path = dir.join(&name);
         let present = tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file() && m.len() == f.length);
-        let got = if present { Ok(()) } else { fetch_one(&path, f, fetch).await };
+        let checked = present && (verified.locked().contains(&name) || matches_digest(&path, f).await);
+        let got = if checked { Ok(()) } else { fetch_one(&path, f, fetch).await };
         match got {
-            Ok(()) => held.push((f.id.clone(), path)),
+            Ok(()) => {
+                verified.locked().insert(name);
+                held.push((f.id.clone(), path));
+            }
             Err(why) => missed.push((f.id.clone(), why)),
         }
     }
     (held, missed)
+}
+
+/// Whether the file at `path` is `f`'s length and BLAKE3, read without
+/// following a link.
+async fn matches_digest(path: &Path, f: &KeyFile) -> bool {
+    let (path, length, digest) = (path.to_path_buf(), f.length, f.blake3.clone());
+    let hashed = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.len() != length {
+            return Ok(None);
+        }
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(&mut std::io::Read::take(std::fs::File::open(&path)?, length + 1), &mut hasher)?;
+        std::io::Result::Ok(Some(hasher.finalize()))
+    })
+    .await;
+    matches!(hashed, Ok(Ok(Some(h))) if h.to_hex().as_str() == digest)
 }
 
 async fn fetch_one(path: &Path, f: &KeyFile, fetch: &dyn FetchKeys) -> Result<(), Missed> {
@@ -173,7 +217,8 @@ impl Worker {
     /// one still being fetched is finished first.
     pub(super) fn take_key_files(self: &Arc<Self>, files: Vec<KeyFile>) {
         if self.inventory.is_none() {
-            return self.log.debug("worker::keys", "key files were announced while disc reading is off; ignored");
+            self.log.debug("worker::keys", "key files were announced while disc reading is off; none are taken");
+            return self.remove_key_files_while_off();
         }
         // Until the new set is synced, the check-in names what is still
         // held of the old one and the new one names too.
@@ -182,6 +227,22 @@ impl Worker {
         *set = Some(KeySet { files: files.clone(), held, failed: 0, links: 0 });
         drop(set);
         self.sync_key_files(files);
+    }
+
+    /// With disc reading off the worker holds no key file, and its
+    /// check-in says so (`optical_off`): remove any an earlier process with
+    /// disc reading on left, by the names this worker builds.
+    pub(super) fn remove_key_files_while_off(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _one = me.key_sync.lock().await;
+            let scratch = me.cfg.scratch.clone();
+            match tokio::task::spawn_blocking(move || remove_all(&scratch)).await {
+                Ok(Ok(0)) | Err(_) => {}
+                Ok(Ok(n)) => me.log.info("worker::keys", format!("disc reading is off: removed {n} key files Scryer handed earlier")),
+                Ok(Err(e)) => me.log.warn("worker::keys", format!("disc reading is off, and the key file folder could not be cleared: {e}")),
+            }
+        });
     }
 
     /// At each link to the core: fetch again what the last set is missing,
@@ -216,7 +277,7 @@ impl Worker {
                 tokio::task::spawn_blocking(move || private_dir(&dir).and_then(|()| prune(&dir, &keep))).await
             };
             let (held, missed) = match prepared {
-                Ok(Ok(_)) => sync(&dir, &files, &*me.links).await,
+                Ok(Ok(_)) => sync(&dir, &files, &*me.links, &me.key_verified).await,
                 Ok(Err(e)) => {
                     me.log.warn("worker::keys", format!("the key file folder is not usable: {e}"));
                     (Vec::new(), files.iter().map(|f| (f.id.clone(), Missed::Write)).collect())
@@ -282,7 +343,7 @@ mod tests {
         // Larger than one chunk, so it takes three fetches.
         let big: Vec<u8> = (0..(2 * KEY_FILE_CHUNK + 5)).map(|i| (i % 251) as u8).collect();
         let (served, announced) = served(&[("k-1", b"synthetic key file one".to_vec()), ("k-2", big.clone())], &[]);
-        let (held, missed) = sync(&dir, &announced, &served).await;
+        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default()).await;
         assert!(missed.is_empty());
         assert_eq!(held.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["k-1", "k-2"]);
         assert_eq!(served.fetches.load(Ordering::SeqCst), 4);
@@ -298,7 +359,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&held[0].1).unwrap().permissions().mode() & 0o777, 0o600);
         }
         // Held files are not fetched again.
-        let (again, _) = sync(&dir, &announced, &served).await;
+        let (again, _) = sync(&dir, &announced, &served, &Mutex::default()).await;
         assert_eq!(again, held);
         assert_eq!(served.fetches.load(Ordering::SeqCst), 4);
         let _ = std::fs::remove_dir_all(dir);
@@ -308,11 +369,69 @@ mod tests {
     async fn a_corrupt_transfer_is_refused_and_leaves_nothing() {
         let dir = crate::testutil::temp("keys-corrupt");
         let (served, announced) = served(&[("k-1", b"synthetic key file one".to_vec()), ("k-2", b"synthetic key file two".to_vec())], &["k-1"]);
-        let (held, missed) = sync(&dir, &announced, &served).await;
+        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default()).await;
         assert_eq!(missed, [("k-1".to_string(), Missed::Mismatch)]);
         assert_eq!(held.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["k-2"]);
         assert_eq!(listing(&dir), [file_name(&announced[1])], "no partial or unverified file is left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_already_there_is_hashed_once_before_use_and_fetched_again_when_wrong() {
+        let dir = crate::testutil::temp("keys-reverify");
+        let (served, announced) = served(&[("k-1", b"synthetic key file one".to_vec())], &[]);
+        let path = dir.join(file_name(&announced[0]));
+        // Left by an earlier process: the right name and length, other bytes.
+        std::fs::write(&path, b"synthetic key file ONE").unwrap();
+        let verified = Mutex::default();
+        let (held, missed) = sync(&dir, &announced, &served, &verified).await;
+        assert!(missed.is_empty());
+        assert_eq!(held[0].1, path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic key file one", "fetched again");
+        assert_eq!(served.fetches.load(Ordering::SeqCst), 1);
+        // A process that starts again checks it once, and fetches nothing.
+        let verified = Mutex::default();
+        sync(&dir, &announced, &served, &verified).await;
+        assert_eq!(served.fetches.load(Ordering::SeqCst), 1);
+        // Once verified in this process, it is not read again.
+        std::fs::write(&path, b"synthetic key file TWO").unwrap();
+        sync(&dir, &announced, &served, &verified).await;
+        assert_eq!(served.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"synthetic key file TWO");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn with_disc_reading_off_every_key_file_of_ours_goes_and_nothing_else() {
+        let scratch = crate::testutil::temp("keys-off");
+        assert_eq!(remove_all(&scratch).unwrap(), 0, "no folder, nothing to do");
+        let dir = scratch.join(KEYS_ROOT);
+        std::fs::create_dir(&dir).unwrap();
+        let ours = [KeyFile::new("k-1", b"one"), KeyFile::new("k-2", b"two")];
+        for f in &ours {
+            std::fs::write(dir.join(file_name(f)), b"x").unwrap();
+        }
+        std::fs::write(dir.join(format!("{}.part", file_name(&ours[0]))), b"x").unwrap();
+        let neighbours = ["keydb.cfg", "kf-short-name.cfg"];
+        for n in neighbours {
+            std::fs::write(dir.join(n), b"operator").unwrap();
+        }
+        std::fs::write(scratch.join(file_name(&ours[0])), b"outside the folder").unwrap();
+        assert_eq!(remove_all(&scratch).unwrap(), 3);
+        assert_eq!(listing(&dir), neighbours);
+        assert!(scratch.join(file_name(&ours[0])).exists());
+        // A key folder that is a link is not entered.
+        #[cfg(unix)]
+        {
+            let other = crate::testutil::temp("keys-off-other");
+            std::fs::write(other.join(file_name(&ours[0])), b"x").unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(&other, &dir).unwrap();
+            assert!(remove_all(&scratch).is_err());
+            assert!(other.join(file_name(&ours[0])).exists());
+            let _ = std::fs::remove_dir_all(other);
+        }
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     #[test]

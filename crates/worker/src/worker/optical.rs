@@ -263,6 +263,30 @@ mod tests {
         assert!(!absent[1].check().ready);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_worker_finds_the_helper_in_its_own_folder_and_nowhere_else() {
+        use scryer_transcode_optical::reader::freemkv::HELPER;
+        let dir = crate::testutil::temp("managed-layout");
+        let install = dir.join("managed-transcode-worker").join("scryer-transcode-worker-0.0.0");
+        let elsewhere = dir.join("bin");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let worker = install.join("scryer-transcode-worker");
+        let (_, elsewhere_ran) = marking(&elsewhere, HELPER);
+        let cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        let makemkv = dir.join("absent").join("makemkvcon");
+        // A helper only in another folder (as on PATH) is not used.
+        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), makemkv.clone());
+        assert_eq!(found[0].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
+        assert!(!found[0].check().ready);
+        // The helper the release puts beside the worker is.
+        let (_, beside_ran) = marking(&install, HELPER);
+        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), makemkv);
+        assert!(found[0].check().ready, "the helper beside the managed worker");
+        assert!(!beside_ran.exists() && !elsewhere_ran.exists(), "a check started a reader");
+    }
+
     #[tokio::test]
     async fn optical_requires_both_opt_in_and_an_allowed_drive_and_idle_checks_are_quiet() {
         let dir = crate::testutil::temp("inventory");

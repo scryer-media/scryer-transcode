@@ -752,7 +752,10 @@ pub struct CheckIn {
     pub trials: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical: Option<Optical>,
-    /// Distinguish an explicitly disabled reader from an older worker.
+    /// Distinguish an explicitly disabled reader from an older worker. A
+    /// worker with disc reading off holds no key file Scryer handed: it
+    /// removes any an earlier process left, at start-up and when a set is
+    /// announced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optical_off: bool,
     /// Preview generation is independent of drive support.

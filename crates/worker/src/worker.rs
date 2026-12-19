@@ -153,6 +153,7 @@ const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
+mod in_tree;
 mod keys;
 mod optical;
 mod read;
@@ -280,6 +281,8 @@ pub struct Worker {
     key_sync: tokio::sync::Mutex<()>,
     /// The last set Scryer announced, what of it is held, and its retries.
     key_set: Mutex<Option<keys::KeySet>>,
+    /// The names of the key files verified in this process.
+    key_verified: Mutex<HashSet<String>>,
     refresh_drives: Notify,
     rev: AtomicU64,
     clock: Mutex<Option<ClockReading>>,
@@ -399,6 +402,41 @@ fn remove_unlisted_job_dirs(jobs: &Path, keep: &HashSet<String>) -> usize {
     n
 }
 
+/// Remove the run folders a previous process of this worker left under
+/// `jobs`, only real folders of this user, never through a link. A disc
+/// reader one recorded as still running is ended first; one that cannot be
+/// ended keeps its run folder, and is returned so its drive is refused
+/// while it runs.
+fn remove_run_folders(jobs: &Path, log: &Logger) -> Vec<scryer_transcode_optical::reader::leftover::Recorded> {
+    use scryer_transcode_optical::reader::leftover::{Left, end_left_reader};
+    let mut running = Vec::new();
+    let Ok(rd) = check_owned_dir(jobs).and_then(|()| std::fs::read_dir(jobs)) else { return running };
+    for job in rd.flatten() {
+        if check_owned_dir(&job.path()).is_err() {
+            continue;
+        }
+        for e in std::fs::read_dir(job.path()).into_iter().flatten().flatten() {
+            if !(e.file_name().to_string_lossy().starts_with("run-") && e.file_type().is_ok_and(|t| t.is_dir())) {
+                continue;
+            }
+            match end_left_reader(&e.path()) {
+                Left::Running(r) => {
+                    log.warn(
+                        "worker::optical",
+                        format!("a disc reader left by the previous process (pid {}) could not be ended; its drive is unavailable while it runs", r.pid),
+                    );
+                    running.push(r);
+                    continue;
+                }
+                Left::Ended(r) => log.warn("worker::optical", format!("ended a disc reader left running by the previous process (pid {})", r.pid)),
+                Left::Gone | Left::None => {}
+            }
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    running
+}
+
 impl Worker {
     /// Lock the scratch, run the write test and the probes. Nothing is sent.
     /// The worker works in its own folder inside the operator's scratch
@@ -443,20 +481,9 @@ impl Worker {
         // Run folders of a previous process of this worker; this process
         // holds the lock, so nothing uses them. Spill is kept for a job the
         // core gives back.
-        // Only real folders of this user; links are never followed.
         let jobs = cfg.scratch.join("jobs");
-        if let Ok(rd) = check_owned_dir(&jobs).and_then(|()| std::fs::read_dir(&jobs)) {
-            for job in rd.flatten() {
-                if check_owned_dir(&job.path()).is_err() {
-                    continue;
-                }
-                for e in std::fs::read_dir(job.path()).into_iter().flatten().flatten() {
-                    if e.file_name().to_string_lossy().starts_with("run-") && e.file_type().is_ok_and(|t| t.is_dir()) {
-                        let _ = std::fs::remove_dir_all(e.path());
-                    }
-                }
-            }
-        }
+        let sweep_log = log.clone();
+        let left_readers = tokio::task::spawn_blocking(move || remove_run_folders(&jobs, &sweep_log)).await?;
         let loopback = Loopback::start(shutdown.clone(), log.clone()).await?;
         // A pass the ledger still marks as under way stopped with the
         // previous process: one failure of its job. A ledger that cannot be
@@ -492,6 +519,7 @@ impl Worker {
             key_generation: AtomicU64::new(0),
             key_sync: tokio::sync::Mutex::new(()),
             key_set: Mutex::new(None),
+            key_verified: Mutex::default(),
             refresh_drives: Notify::new(),
             cfg,
             log,
@@ -517,6 +545,10 @@ impl Worker {
             scratch_roots,
             _scratch_lock: lock,
         });
+        match &me.inventory {
+            Some(inv) => inv.hold_for_left_readers(left_readers),
+            None => me.remove_key_files_while_off(),
+        }
         me.recheck().await;
         if let Some(inv) = &me.inventory {
             me.refresh_inventory(inv).await;
@@ -3020,6 +3052,33 @@ mod tests {
         assert_eq!(r.due(Some(1_000_000), t0 + every), None);
         assert_eq!(r.due(Some(3_000_000), t0 + every), Some(3_000_000));
         assert_eq!(r.due(Some(2_000_000), t0 + every * 3), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disc_reader_left_by_the_previous_process_is_ended_before_its_run_folder_goes() {
+        use std::os::unix::process::CommandExt;
+        let d = crate::testutil::temp("left-reader");
+        let jobs = d.join("jobs");
+        let job = jobs.join(spill_key("disc-job"));
+        std::fs::create_dir_all(job.join("run-1/tree")).unwrap();
+        std::fs::create_dir_all(job.join("spill")).unwrap();
+        std::fs::write(job.join("spill/kept"), b"x").unwrap();
+        // A reader that outlived its worker, leading its own group.
+        let mut left = std::process::Command::new("sleep");
+        left.arg("600").stdin(std::process::Stdio::null()).process_group(0);
+        let mut left = left.spawn().unwrap();
+        let record = job.join("run-1").join(scryer_transcode_optical::reader::leftover::RECORD);
+        assert!(scryer_transcode_optical::reader::leftover::record(&record, left.id(), "sr0").unwrap());
+
+        let running = remove_run_folders(&jobs, &Logger::new(Level::Info, None));
+        assert!(running.is_empty(), "it was ended");
+        // Ended: the signal is what it exited of.
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(left.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!job.join("run-1").exists());
+        assert!(job.join("spill/kept").exists(), "spill stays");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
