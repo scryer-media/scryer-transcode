@@ -238,7 +238,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     if PREVIEWS {
         assert!(previews, "the worker offers previews on an ffmpeg that can make them");
         let data = Bytes::from(uploads[0].1.clone());
-        let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None });
+        let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
         let mut stills = PassSpec { source: source.clone(), ..spec(PassKind::Stills) };
         stills.stills = Some(Stills { frames: vec![S, 3 * S, 5 * S, 8 * S], tile: Some(2), width: Some(64), tonemap: None });
         let (report, uploads) = preview(&core, "still", &data, stills).await;

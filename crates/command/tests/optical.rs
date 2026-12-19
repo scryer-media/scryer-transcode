@@ -15,7 +15,7 @@ fn only_drive_passes_omit_the_file_source() {
     let mut nav = pass(json!({"kind":"disc_navigation"}));
     valid_roundtrip(&nav);
     assert!(serde_json::to_value(&nav).unwrap().get("source").is_none());
-    nav.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None });
+    nav.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
     assert!(nav.validate().is_err());
     for kind in ["transcode", "remux", "compare", "stills", "preview_clip", "disc_read", "future"] {
         assert!(pass(json!({"kind":kind})).validate().is_err());
@@ -105,7 +105,7 @@ fn disc_paths_refuse_windows_device_names_in_every_part() {
 
 #[test]
 fn previews_require_matching_parameters_and_a_bounded_timeline() {
-    let source = Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None };
+    let source = Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None };
     let mut stills = pass(json!({"kind":"stills","source":source,"stills":{"frames":[100,200],"tile":2}}));
     valid_roundtrip(&stills);
     stills.stills.as_mut().unwrap().frames = vec![1; 61];

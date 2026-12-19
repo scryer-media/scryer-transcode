@@ -478,6 +478,33 @@ pub struct Source {
     /// parameters, and copying it fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<Probe>,
+    /// What an MPEG program stream's video is read as (`-c:v` before
+    /// `-i`). ffmpeg's program stream demuxer otherwise learns the video's
+    /// codec by probing it with the raw video demuxers, which a build may
+    /// leave out; a DVD's IFO says which codec it is. Program streams only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<InputVideoCodec>,
+}
+
+/// The video codecs a program stream source can be read as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputVideoCodec {
+    Mpeg1video,
+    Mpeg2video,
+    #[serde(other)]
+    Unknown,
+}
+
+impl InputVideoCodec {
+    /// ffmpeg's decoder name, which `-c:v` names; None for `Unknown`.
+    pub fn decoder(self) -> Option<&'static str> {
+        match self {
+            Self::Mpeg1video => Some("mpeg1video"),
+            Self::Mpeg2video => Some("mpeg2video"),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// `-analyzeduration` and `-probesize`. ffmpeg stops reading as soon as
@@ -1604,6 +1631,13 @@ impl PassSpec {
         };
         if source.format.demuxer().is_none() {
             return no(codes::FORMAT, "a source format this worker does not know");
+        }
+        match source.video_codec {
+            Some(_) if source.format != SourceFormat::Mpeg => {
+                return no(codes::FORMAT, "only an MPEG program stream source names its video codec");
+            }
+            Some(InputVideoCodec::Unknown) => return no(codes::FORMAT, "a source video codec this worker does not know"),
+            _ => {}
         }
         match self.kind {
             PassKind::Transcode => {

@@ -20,7 +20,7 @@ fn spec() -> PassSpec {
     let q = quality(VideoEncoder::X265);
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None }),
+        source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         stills: None,
         preview_clip: None,

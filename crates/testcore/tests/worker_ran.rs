@@ -64,7 +64,7 @@ esac
 fn spec() -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         stills: None,
         preview_clip: None,

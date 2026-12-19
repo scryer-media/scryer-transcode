@@ -2895,7 +2895,7 @@ mod tests {
             let mut notices = NoticeReader::default();
             let spec = PassSpec {
                 threads: None,
-                source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+                source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
                 video: None,
                 tracks: vec![SideTrack::copy(0)],
                 attachments: false,
@@ -2974,7 +2974,7 @@ mod tests {
             *worker.notices.locked() = Some(tx);
             let spec = PassSpec {
                 threads: None,
-                source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+                source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
                 video: None,
                 tracks: vec![SideTrack::copy(0)],
                 attachments: false,

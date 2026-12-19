@@ -71,6 +71,11 @@ pub const REMUX: &str = "GUARD_REMUX";
 /// `flac` ([`Refusal::stream`] names the stream).
 pub const AUDIO_CODEC: &str = "GUARD_AUDIO_CODEC";
 
+/// A program stream source whose video is read as a codec this ffmpeg
+/// lists no decoder for, or whose decoder listing was not read: a DVD's
+/// MPEG-2 video needs `mpeg2video`, its MPEG-1 video `mpeg1video`.
+pub const VIDEO_DECODER: &str = "GUARD_VIDEO_DECODER";
+
 /// A video encode that must carry the source's Dolby Vision, on an encoder
 /// that cannot write it: only SVT-AV1 and libaom are given it, at 10 bits,
 /// and the worker's ffmpeg must list the encoder's `dolbyvision` option.
@@ -147,6 +152,7 @@ pub const ALL: &[&str] = &[
     FFMPEG_BUILD,
     REMUX,
     AUDIO_CODEC,
+    VIDEO_DECODER,
     DOLBY_VISION,
     EXPERT_ARGUMENTS,
     EXPERT_TEXT,

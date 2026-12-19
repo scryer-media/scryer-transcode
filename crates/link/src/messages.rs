@@ -972,7 +972,7 @@ mod tests {
         use scryer_transcode_command::{SideTrack, Source, SourceFormat};
         let spec = PassSpec {
             threads: None,
-            source: Some(Source { format: SourceFormat::Mov, seek_cs: 350, probe: None }),
+            source: Some(Source { format: SourceFormat::Mov, seek_cs: 350, probe: None, video_codec: None }),
             disc_read: None,
             stills: None,
             preview_clip: None,

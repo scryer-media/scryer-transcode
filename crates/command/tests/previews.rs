@@ -27,7 +27,7 @@ fn without(list: &[&str], name: &str) -> Vec<String> {
 fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }),
+        source: Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None }),
         video: None,
         tracks: vec![],
         attachments: false,

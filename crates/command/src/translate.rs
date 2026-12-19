@@ -758,6 +758,7 @@ pub fn translate_compare(
         out.opt("-probesize", p.bytes.to_string());
     }
     out.opt("-f", source.format.demuxer().expect("validated"));
+    source_video(&mut out, source, ctx)?;
     source_input(&mut out, ctx.input);
     out.opt("-map", video_map(v));
     out.all(["-an", "-sn", "-dn", "-c:v", "copy"]);
@@ -784,7 +785,7 @@ pub fn translate_compare(
     // The encode reads the copy from its first frame: the same frames the
     // copy shows, with the pass's own video settings.
     let from_copy = PassSpec {
-        source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None }),
+        source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
         video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
         tracks: vec![],
         attachments: false,
@@ -878,6 +879,7 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
     if let Some(n) = spec.threads {
         out.opt("-threads", n.to_string());
     }
+    source_video(&mut out, source, ctx)?;
     source_input(&mut out, ctx.input);
     // `V`: an attached picture is a video stream too.
     out.opt("-map", "0:V:0");
@@ -935,6 +937,22 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
         return Err(Refusal::new(codes::FILTER, format!("the preview needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing));
     }
     Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// `-c:v` of a program stream source that names its video codec, which
+/// must be among the listed decoders: forcing it is what lets ffmpeg read
+/// the video without probing it.
+fn source_video(out: &mut Out, source: Source, ctx: &PassContext) -> Result<(), Refusal> {
+    let Some(codec) = source.video_codec else {
+        return Ok(());
+    };
+    let name = codec.decoder().expect("validated");
+    if !ctx.decoders.lists(name) {
+        let known = if ctx.decoders == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
+        return no(codes::VIDEO_DECODER, format!("reading the program stream's video needs the {name} decoder, {known}"));
+    }
+    out.opt("-c:v", name);
+    Ok(())
 }
 
 fn source_input(out: &mut Out, input: Input) {
@@ -1102,6 +1120,7 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
     // Pin the demuxer: ffmpeg must not probe the source into another one.
     let demuxer = source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
+    source_video(&mut out, source, ctx)?;
     source_input(&mut out, ctx.input);
     let mut segment_list = None;
     if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {

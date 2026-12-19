@@ -8,7 +8,7 @@ use scryer_transcode_testcore::fixture::{ffmpeg_under_test, local_argv, require,
 fn spec(probe: Option<Probe>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe }),
+        source: Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe, video_codec: None }),
         disc_read: None,
         stills: None,
         preview_clip: None,

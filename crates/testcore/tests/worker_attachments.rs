@@ -45,7 +45,7 @@ fn make_source(dir: &Path, name: &str, attach: bool) -> PathBuf {
 fn spec(attachments: bool) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         stills: None,
         preview_clip: None,

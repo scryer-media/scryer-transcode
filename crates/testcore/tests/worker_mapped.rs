@@ -52,7 +52,7 @@ fn make_source(dir: &Path, name: &str) -> PathBuf {
 fn spec(seek_cs: u32) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Matroska, seek_cs, probe: None }),
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs, probe: None, video_codec: None }),
         disc_read: None,
         stills: None,
         preview_clip: None,

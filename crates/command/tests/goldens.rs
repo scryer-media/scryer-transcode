@@ -103,7 +103,7 @@ const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -2
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format, seek_cs, probe: None }),
+        source: Some(Source { format, seek_cs, probe: None, video_codec: None }),
         video,
         tracks,
         attachments: false,
@@ -2670,7 +2670,7 @@ fn a_probe_bound_is_written_before_the_input() {
         spec.source.as_mut().unwrap().probe = Some(bad);
         assert_eq!(linux(&spec).unwrap_err().code, codes::BOUNDS, "{bad:?}");
     }
-    let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }).unwrap();
+    let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None }).unwrap();
     assert_eq!(json, r#"{"format":"mpegts","seek_cs":0}"#);
 }
 
@@ -2968,6 +2968,7 @@ fn a_remux_pass_turns_lpcm_into_flac_and_copies_the_rest() {
 fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
     let mut spec = remux(vec![by_id(0x1e0), by_id(0x80), lpcm(0xa0), by_id(0x88), by_id(0x20)]);
     spec.source.as_mut().unwrap().format = SourceFormat::Mpeg;
+    spec.source.as_mut().unwrap().video_codec = Some(InputVideoCodec::Mpeg2video);
     let decoders = ["pcm_dvd", "ac3", "mpeg2video"].map(String::from);
     let encoders = ["flac"].map(String::from);
     let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
@@ -2977,6 +2978,9 @@ fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
     // Its B-pictures have no PTS until the demuxer generates them.
     let flags = want.iter().position(|a| a == "+discardcorrupt").unwrap();
     want[flags] = "+discardcorrupt+genpts".into();
+    // The IFO's codec, so the video is read without probing it.
+    let input = want.iter().position(|a| a == "-protocol_whitelist").unwrap();
+    want.splice(input..input, ["-c:v".to_string(), "mpeg2video".into()]);
     for id in ["480", "128", "160", "136", "32"] {
         want.extend(["-map".into(), format!("0:i:{id}")]);
     }
@@ -2987,9 +2991,29 @@ fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
     want.extend(REMUX_TAIL.map(String::from));
     assert_eq!(c.argv, want);
     // The Blu-ray decoder is not the one it needs.
-    let bluray = ["pcm_bluray".to_string()];
+    let bluray = ["pcm_bluray", "mpeg2video"].map(String::from);
     let r = with_codecs(&spec, Codecs::Listed(&bluray), Codecs::Listed(&encoders)).unwrap_err();
     assert_eq!((r.code, r.stream), (codes::AUDIO_CODEC, Some(0xa0)));
+    // Its video decoder must be listed, and its listing read.
+    let mpeg1 = ["pcm_dvd", "mpeg1video"].map(String::from);
+    let r = with_codecs(&spec, Codecs::Listed(&mpeg1), Codecs::Listed(&encoders)).unwrap_err();
+    assert_eq!(r.code, codes::VIDEO_DECODER);
+    assert_eq!(with_codecs(&spec, Codecs::Unknown, Codecs::Listed(&encoders)).unwrap_err().code, codes::VIDEO_DECODER);
+    let mut mpeg1_spec = spec.clone();
+    mpeg1_spec.source.as_mut().unwrap().video_codec = Some(InputVideoCodec::Mpeg1video);
+    let c = with_codecs(&mpeg1_spec, Codecs::Listed(&mpeg1), Codecs::Listed(&encoders)).unwrap();
+    assert!(c.argv.windows(2).any(|w| w == ["-c:v", "mpeg1video"]));
+    // Only a program stream names its video codec, and only these two.
+    let mut ts = spec.clone();
+    ts.source.as_mut().unwrap().format = SourceFormat::Mpegts;
+    ts.tracks.clear();
+    ts.tracks.push(by_id(0x1011));
+    assert_eq!(ts.validate().unwrap_err().code, codes::FORMAT);
+    let mut unknown = spec.clone();
+    unknown.source.as_mut().unwrap().video_codec = Some(InputVideoCodec::Unknown);
+    assert_eq!(unknown.validate().unwrap_err().code, codes::FORMAT);
+    let read: Source = serde_json::from_str(r#"{"format":"mpeg","video_codec":"vc1"}"#).unwrap();
+    assert_eq!(read.video_codec, Some(InputVideoCodec::Unknown));
 
     let mut truehd_spec = spec.clone();
     truehd_spec.tracks[1] = truehd(0x80);
@@ -3001,6 +3025,7 @@ fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
     assert_eq!(linux(&transcode).unwrap_err().code, codes::STREAM_ID);
     let mut other = spec;
     other.source.as_mut().unwrap().format = SourceFormat::Avi;
+    other.source.as_mut().unwrap().video_codec = None;
     assert_eq!(linux(&other).unwrap_err().code, codes::REMUX);
 }
 

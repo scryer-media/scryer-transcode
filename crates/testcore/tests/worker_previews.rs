@@ -24,7 +24,7 @@ const S: u64 = 1_000_000;
 fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None }),
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         video: None,
         tracks: if kind == PassKind::Transcode { vec![SideTrack::copy(0)] } else { vec![] },
         attachments: false,
