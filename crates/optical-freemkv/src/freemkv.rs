@@ -14,12 +14,17 @@
 //! file locations is called. The same sources serve the drive handshake
 //! its host certificates from those files. With no key file, or no usable
 //! entry for the disc, a disc that needs AACS keys ends
-//! [`End::KeysMissing`]. A DVD needs no key file.
+//! [`End::KeysMissing`]: libfreemkv's disc-level key codes, and those that
+//! say a held key file has no key a file of this disc needs (no VUK for the
+//! disc, no segment key, a stream file no held key opens). A DVD needs no
+//! key file.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use libfreemkv::error::{E_AACS_NO_KEYS, E_CSS_NO_DISC_KEY, E_KEYDB_LOAD, E_NO_DISC_KEY};
+use libfreemkv::error::{
+    E_AACS_NO_KEYS, E_AACS_VUK_NOT_IN_KEYDB, E_CSS_NO_DISC_KEY, E_FMTS_KEY_MISSING, E_KEYDB_LOAD, E_NO_DISC_KEY, E_WHOLE_DISC_KEY_MISSING,
+};
 use libfreemkv::keys::{AcquireOptions, KeyScope, check_decryptable};
 use libfreemkv::{Ctx, DeviceTarget, DiscSession, Error, Event, ExtractOptions, Halt, KeySource, KeySourceFactory, KeySpec, ScanOptions};
 
@@ -64,6 +69,11 @@ impl Library for FreeMkv {
     }
 }
 
+/// The libfreemkv codes that mean the key files held open nothing this
+/// disc needs: another reader, or another key file, may still read it.
+const KEYS_MISSING: &[u16] =
+    &[E_AACS_NO_KEYS, E_NO_DISC_KEY, E_CSS_NO_DISC_KEY, E_KEYDB_LOAD, E_AACS_VUK_NOT_IN_KEYDB, E_FMTS_KEY_MISSING, E_WHOLE_DISC_KEY_MISSING];
+
 /// The end for a library error, from its type and code only.
 fn stopped(e: &Error, opening: bool) -> Stopped {
     let code = Some(e.code());
@@ -75,7 +85,7 @@ fn stopped(e: &Error, opening: bool) -> Stopped {
         | Error::DeviceLocked { .. }
         | Error::UnsupportedDrive { .. }
         | Error::UnsupportedPlatform { .. } => End::CannotOpen,
-        _ if matches!(e.code(), E_AACS_NO_KEYS | E_NO_DISC_KEY | E_CSS_NO_DISC_KEY | E_KEYDB_LOAD) => End::KeysMissing,
+        _ if KEYS_MISSING.contains(&e.code()) => End::KeysMissing,
         _ if opening => End::CannotOpen,
         _ => End::Failed,
     };
@@ -117,6 +127,19 @@ mod tests {
         fn samples(&self, _n: usize) -> Result<Vec<Vec<u8>>, Error> {
             Ok(Vec::new())
         }
+    }
+
+    #[test]
+    fn a_disc_no_held_key_opens_ends_keys_missing_with_its_code() {
+        // As a run against a key file with no entry for the disc reported:
+        // phases opening, scanning, keys, then failed with 7032.
+        for (error, code) in [(Error::WholeDiscKeyMissing, 7032), (Error::AacsVukNotInKeydb, 7019), (Error::FmtsKeyMissing, 7026), (Error::AacsNoKeys, 7000)] {
+            for opening in [false, true] {
+                assert_eq!(stopped(&error, opening), Stopped { end: End::KeysMissing, code: Some(code) }, "{error:?}");
+            }
+        }
+        // A key file that cannot be read is no missing key.
+        assert_eq!(stopped(&Error::AacsKeyFileUnreadable, false).end, End::Failed);
     }
 
     fn listing(dir: &Path) -> Vec<String> {
