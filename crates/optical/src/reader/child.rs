@@ -1,10 +1,11 @@
 //! A reader's child process: started with typed arguments and a cleared
 //! environment, never through a shell, its standard output read line by
-//! line within a bound, and its whole process group killed on a stop.
+//! line within a bound, and its whole process tree killed on a stop.
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
+use scryer_transcode_run::child::{Tree, own_tree, tree};
 use scryer_transcode_run::process::{READER_ENV, command, start};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
@@ -35,9 +36,8 @@ pub(crate) fn reader_command(program: &Path, args: &[std::ffi::OsString], env: &
         c.env(k, v);
     }
     c.stdout(Stdio::piped()).stderr(Stdio::null());
-    // Its own group, so a stop reaches anything it starts.
-    #[cfg(unix)]
-    c.process_group(0);
+    // Its own tree, so a stop reaches anything it starts.
+    own_tree(&mut c);
     c
 }
 
@@ -48,8 +48,13 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationT
         return Ran::Cancelled;
     }
     let Ok(mut child) = start(&mut cmd) else { return Ran::NotStarted };
+    let Ok(tree) = tree(&child) else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Ran::NotStarted;
+    };
     let Some(stdout) = child.stdout.take() else {
-        stop(&mut child).await;
+        stop(&mut child, &tree).await;
         return Ran::NotStarted;
     };
     let mut out = BufReader::new(stdout);
@@ -59,7 +64,7 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationT
         let mut bounded = (&mut out).take(MAX_LINE as u64 + 1);
         let read = tokio::select! {
             _ = cancel.cancelled() => {
-                stop(&mut child).await;
+                stop(&mut child, &tree).await;
                 return Ran::Cancelled;
             }
             read = bounded.read_until(b'\n', &mut line) => read,
@@ -67,7 +72,7 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationT
         match read {
             Ok(0) | Err(_) => break,
             Ok(_) if !line.ends_with(b"\n") && line.len() > MAX_LINE => {
-                stop(&mut child).await;
+                stop(&mut child, &tree).await;
                 return Ran::Overlong;
             }
             Ok(_) => on_line(&String::from_utf8_lossy(&line)),
@@ -75,24 +80,16 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationT
     }
     tokio::select! {
         _ = cancel.cancelled() => {
-            stop(&mut child).await;
+            stop(&mut child, &tree).await;
             Ran::Cancelled
         }
         status = child.wait() => Ran::Exited(status.ok()),
     }
 }
 
-/// Kill the child's process group (the child alone where there is none)
-/// and wait for it.
-async fn stop(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // SAFETY: killpg only sends a signal. The group is the child's own:
-        // it was started as the leader of a new one.
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
+/// Kill the child's whole tree and wait for the child.
+async fn stop(child: &mut tokio::process::Child, tree: &Tree) {
+    tree.kill();
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
