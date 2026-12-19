@@ -2974,6 +2974,9 @@ fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
     let mut want = remux_head();
     let format = want.iter().position(|a| a == "mpegts").unwrap();
     want[format] = "mpeg".into();
+    // Its B-pictures have no PTS until the demuxer generates them.
+    let flags = want.iter().position(|a| a == "+discardcorrupt").unwrap();
+    want[flags] = "+discardcorrupt+genpts".into();
     for id in ["480", "128", "160", "136", "32"] {
         want.extend(["-map".into(), format!("0:i:{id}")]);
     }

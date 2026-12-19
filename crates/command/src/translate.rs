@@ -1088,8 +1088,15 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         // decodes): a rate of 0 fails the pass at the first one, where
         // ffmpeg otherwise drops the frame and exits 0. `-xerror` is not
         // used: it also stops on the corrupt edge packets and on the
-        // muxer's timestamp warnings.
-        out.opt("-fflags", "+discardcorrupt");
+        // muxer's timestamp warnings. A program stream (a DVD's video
+        // objects) stamps a PES only where a picture starts in it, and its
+        // B-pictures carry no PTS at all; the Matroska muxer refuses a
+        // packet without one, so the demuxer fills them in from the DTS.
+        if source.format == SourceFormat::Mpeg {
+            out.opt("-fflags", "+discardcorrupt+genpts");
+        } else {
+            out.opt("-fflags", "+discardcorrupt");
+        }
         out.opt("-max_error_rate", "0");
     }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
