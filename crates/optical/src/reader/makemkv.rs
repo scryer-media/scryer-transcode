@@ -49,6 +49,10 @@ pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[
     // The drive would not give the volume id: it has revoked the host
     // certificate MakeMKV authenticates with.
     (3306, PassEnd::PassReaderAuthRefused),
+    // The backup failed, with no reason given: seen alone after the start
+    // message when the drive would not open, on a run that exited 0.
+    (5069, PassEnd::PassReaderFailed),
+    (5080, PassEnd::PassReaderFailed),
 ];
 
 /// A file it skipped, named by the message's first parameter: a read error
@@ -157,7 +161,8 @@ impl ReaderAdapter for MakeMkv {
                 Ran::Overlong => Copied::ended(PassEnd::PassReaderFailed),
                 Ran::Exited(_) if said.end.is_some() => Copied::ended(said.end.unwrap_or(PassEnd::PassReaderFailed)),
                 Ran::Exited(Some(status)) if status.success() => match tokio::task::spawn_blocking(move || tree(&into)).await {
-                    Ok(Some(files)) => Copied { hashes_unverified: said.hashes_unverified, ..Copied::done(files) },
+                    // An empty tree is no copy, whatever the exit status says.
+                    Ok(Some(files)) if !files.is_empty() => Copied { hashes_unverified: said.hashes_unverified, ..Copied::done(files) },
                     _ => Copied::ended(PassEnd::PassReaderFailed),
                 },
                 Ran::Exited(_) => Copied::ended(PassEnd::PassReaderFailed),
@@ -467,7 +472,7 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
         assert_eq!(message("MSG:5011,0,0,\"Failed to save title\""), None);
         assert_eq!(message("MSG:5079x,0,0"), None);
         let codes: Vec<u32> = MESSAGE_ENDS.iter().map(|(c, _)| *c).collect();
-        assert_eq!(codes, [2003, 2023, 5003, 5079, 5082, 3306]);
+        assert_eq!(codes, [2003, 2023, 5003, 5079, 5082, 3306, 5069, 5080]);
     }
 
     #[test]
@@ -557,5 +562,32 @@ MSG:5081,0,1,\"Backup done.\",\"%1\",\"x\"
         assert_eq!(copied.end, PassEnd::PassDone);
         assert!(copied.hashes_unverified);
         assert!(!copy_printing("makemkv-verified", "MSG:5085,0,0,\"x\",\"%1\",\"x\"\n").await.hashes_unverified);
+    }
+
+    /// The robot lines of a captured run that exited 0 with no tree when
+    /// the drive would not open (texts shortened).
+    const FAILED_OPEN_RUN: &str = "\
+MSG:1005,0,1,\"MakeMKV started\",\"%1\",\"x\"
+MSG:5069,0,1,\"Backup failed\",\"%1\",\"x\"
+MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
+";
+
+    #[tokio::test]
+    async fn a_failed_backup_that_exits_cleanly_is_a_reader_failure_never_a_copy() {
+        // Its messages end it, even beside a tree.
+        assert_eq!(copy_printing("makemkv-backup-failed", FAILED_OPEN_RUN).await, Copied::ended(PassEnd::PassReaderFailed));
+        assert_eq!(heard(&only(FAILED_OPEN_RUN, &["5069"])).end, Some(PassEnd::PassReaderFailed));
+        assert_eq!(heard(&only(FAILED_OPEN_RUN, &["5080"])).end, Some(PassEnd::PassReaderFailed));
+        assert_eq!(heard(&only(FAILED_OPEN_RUN, &["1005"])), Said::default());
+        // A read error it gives too still wins.
+        assert_eq!(heard(&format!("{}{FAILED_OPEN_RUN}", only(FAILED_RUN, &["2003"]))).end, Some(PassEnd::PassReaderReadError));
+        // With no message at all, an empty or missing tree is no copy.
+        for (name, body) in [("makemkv-empty-tree", "for into; do :; done\nmkdir -p \"$into\"\nexit 0\n"), ("makemkv-no-tree", "exit 0\n")] {
+            let (dir, exe) = stand_in(name, body);
+            let into = dir.join("tree");
+            let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true };
+            let (tx, _rx) = crate::reader::events();
+            assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await, Copied::ended(PassEnd::PassReaderFailed), "{name}");
+        }
     }
 }
