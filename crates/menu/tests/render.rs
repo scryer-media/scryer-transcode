@@ -3,7 +3,8 @@
 
 use scryer_transcode_menu::{
     ButtonState, ColourMatrix, DiscMenu, IMAGE_SIDE_LIMIT, MENU_BYTES, MenuButton, MenuColours, MenuHighlight, MenuImage, MenuPage, MenuRect, MenuSubpicture,
-    MenuTarget, PALETTE_BYTES, RenderError, codes, decode_subpicture, describe_menu, palette_rgba, render_composite, render_image, render_page,
+    MenuTarget, PALETTE_BYTES, RenderError, SubpictureTime, codes, decode_subpicture, decode_subpicture_at, describe_menu, palette_rgba, render_composite,
+    render_image, render_page,
 };
 
 /// A palette with `entries` as (index, Y, Cr, Cb, alpha); the rest zero.
@@ -287,6 +288,65 @@ fn a_dvd_subpicture_decodes_by_field_and_colours_by_its_control_sequence() {
     assert_eq!(rendered.buttons[1].picture.rgba, [red; 4].concat());
     assert_eq!(rendered.composites[1].picture, selected);
     assert_eq!(rendered.layout.matrix, ColourMatrix::Bt601);
+}
+
+/// The pixels of [`unit`], then control sequences of `(date, commands)`
+/// chained in order, the last naming itself; each gets its `0xff` end.
+fn dated_unit(sequences: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut data = vec![0, 0, 0, 0, 0x9a, 0x00, 0x03];
+    let first = data.len();
+    let mut at = first;
+    for (index, (date, commands)) in sequences.iter().enumerate() {
+        let next = if index + 1 == sequences.len() { at } else { at + 4 + commands.len() + 1 };
+        data.extend(date.to_be_bytes());
+        data.extend((next as u16).to_be_bytes());
+        data.extend(commands);
+        data.push(0xff);
+        at = next;
+    }
+    let size = data.len() as u16;
+    data[..2].copy_from_slice(&size.to_be_bytes());
+    data[2..4].copy_from_slice(&(first as u16).to_be_bytes());
+    data
+}
+
+#[test]
+fn a_dvd_subpicture_shows_its_sequences_up_to_the_time_and_a_menu_its_first_date() {
+    let mut picture = vec![0x00, 0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05];
+    picture.extend(AREA);
+    picture.extend([0x06, 0, 4, 0, 5]);
+    let data = dated_unit(&[
+        (0, picture),
+        // Same date: applies as the menu appears.
+        (0, vec![0x03, 0x45, 0x67]),
+        // Later: a colour change, then the picture stops.
+        (100, vec![0x03, 0x01, 0x23]),
+        (200, vec![0x02]),
+    ]);
+    let subpicture = MenuSubpicture { data, palette: dvd_palette() };
+    let at = |time| decode_subpicture_at(7, &subpicture, time).map(|d| d.colours.colours);
+    assert_eq!(decode_subpicture(7, &subpicture).unwrap().colours.colours, [7, 6, 5, 4]);
+    assert_eq!(at(SubpictureTime::Menu), Ok([7, 6, 5, 4]));
+    assert_eq!(at(SubpictureTime::At(99)), Ok([7, 6, 5, 4]));
+    assert_eq!(at(SubpictureTime::At(100)), Ok([3, 2, 1, 0]));
+    assert_eq!(at(SubpictureTime::At(199)).unwrap(), [3, 2, 1, 0]);
+    // Stopped by then: nothing is shown.
+    assert_eq!(at(SubpictureTime::At(200)).unwrap_err().code(), codes::MENU_SUBPICTURE);
+    // The area and offsets of a later sequence of the first date win, as
+    // its later dates do for a time past them.
+    let mut moved = vec![0x05];
+    moved.extend([0x00, 0x30, 0x06, 0x00, 0x10, 0x02]);
+    let data = dated_unit(&[(0, dated_picture()), (0, moved.clone()), (5, vec![0x05, 0x00, 0x40, 0x07, 0x00, 0x10, 0x02])]);
+    let subpicture = MenuSubpicture { data, palette: dvd_palette() };
+    assert_eq!(decode_subpicture(7, &subpicture).unwrap().rect, MenuRect { x: 3, y: 1, width: 4, height: 2 });
+    assert_eq!(decode_subpicture_at(7, &subpicture, SubpictureTime::At(5)).unwrap().rect, MenuRect { x: 4, y: 1, width: 4, height: 2 });
+}
+
+fn dated_picture() -> Vec<u8> {
+    let mut picture = vec![0x01, 0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05];
+    picture.extend(AREA);
+    picture.extend([0x06, 0, 4, 0, 5]);
+    picture
 }
 
 #[test]

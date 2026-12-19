@@ -34,9 +34,16 @@
 //!
 //! - The control sequences are walked from the offset in the unit's
 //!   second and third bytes, each to its `0xff` end, then to the next one
-//!   until a sequence names itself (`decode_dvd_subtitles`). The colours and
-//!   contrasts set so far hold for the first sequence that sets both a
-//!   display area and the two field offsets; that sequence is the picture.
+//!   until a sequence names itself (`decode_dvd_subtitles`). Each sequence
+//!   takes effect at its date, and what is shown at a time is every
+//!   sequence up to it applied in order: the last area, field offsets,
+//!   colours and contrasts set, shown unless the last start or stop
+//!   command stopped it. ffmpeg instead flattens the whole unit into one
+//!   picture, so its last area wins whatever its date; libdvdnav decodes no
+//!   subpicture and leaves the timing to the player's decoder, which
+//!   applies sequences as their dates come. A menu is shown as it appears:
+//!   every sequence of the first date, so a later change of colours is not
+//!   drawn ([`SubpictureTime`]).
 //! - Each line is runs of two-bit pixels, coded in one to four nibbles; a
 //!   run of length zero fills the rest of the line, a run past the line's
 //!   end is refused, and each line ends on a byte boundary. The top field
@@ -407,10 +414,26 @@ pub struct DecodedSubpicture {
     pub colours: MenuColours,
 }
 
-/// Decodes page `page`'s subpicture unit `subpicture`.
+/// When a subpicture unit is looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubpictureTime {
+    /// As a menu appears: the sequences of the unit's first date.
+    Menu,
+    /// This many 1024/90000 s ticks after the unit's presentation time:
+    /// every sequence dated up to it.
+    At(u16),
+}
+
+/// Decodes page `page`'s subpicture unit `subpicture` as the menu shows it.
 pub fn decode_subpicture(page: u8, subpicture: &MenuSubpicture) -> Result<DecodedSubpicture, RenderError> {
+    decode_subpicture_at(page, subpicture, SubpictureTime::Menu)
+}
+
+/// Decodes page `page`'s subpicture unit `subpicture` as it is shown at
+/// `time`; refused when nothing is shown then.
+pub fn decode_subpicture_at(page: u8, subpicture: &MenuSubpicture, time: SubpictureTime) -> Result<DecodedSubpicture, RenderError> {
     let buf = subpicture.data.as_slice();
-    control(buf).and_then(|unit| decode_pixels(buf, unit)).ok_or(RenderError::Subpicture { page })
+    control(buf, time).and_then(|unit| decode_pixels(buf, unit)).ok_or(RenderError::Subpicture { page })
 }
 
 /// What a unit's picture control sequence sets.
@@ -420,9 +443,9 @@ struct Control {
     colours: MenuColours,
 }
 
-/// The control sequence that sets a picture, with the colours set up to
-/// it; `None` when the unit is malformed or has none.
-fn control(buf: &[u8]) -> Option<Control> {
+/// What the unit's control sequences set for `time`; `None` when the unit
+/// is malformed or shows no picture then.
+fn control(buf: &[u8], time: SubpictureTime) -> Option<Control> {
     let word = |at: usize| buf.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])));
     // Below ten bytes the unit holds no control sequence; a zero size marks
     // 4-byte offsets.
@@ -430,14 +453,24 @@ fn control(buf: &[u8]) -> Option<Control> {
         return None;
     }
     let mut colours = MenuColours::default();
+    let (mut area, mut offsets, mut stopped) = (None, None, false);
+    let mut first_date = None;
     let mut at = word(2)?;
     for _ in 0..CONTROL_SEQUENCE_LIMIT {
         if at == 0 || at >= buf.len() - 4 {
             return None;
         }
+        let date = word(at)?;
+        let first = *first_date.get_or_insert(date);
+        let applies = match time {
+            SubpictureTime::Menu => date == first,
+            SubpictureTime::At(ticks) => date <= usize::from(ticks),
+        };
+        if !applies {
+            break;
+        }
         let next = word(at + 2)?;
         let mut pos = at + 4;
-        let (mut area, mut offsets) = (None, None);
         while let Some(&command) = buf.get(pos) {
             pos += 1;
             let width = match command {
@@ -449,7 +482,8 @@ fn control(buf: &[u8]) -> Option<Control> {
             let b = buf.get(pos..pos + width)?;
             pos += width;
             match command {
-                0x00..=0x02 => {}
+                0x00 | 0x01 => stopped = false,
+                0x02 => stopped = true,
                 0x03 => colours.colours = [b[1] & 0x0f, b[1] >> 4, b[0] & 0x0f, b[0] >> 4],
                 0x04 => colours.contrasts = [b[1] & 0x0f, b[1] >> 4, b[0] & 0x0f, b[0] >> 4],
                 0x05 => {
@@ -464,21 +498,17 @@ fn control(buf: &[u8]) -> Option<Control> {
                 _ => break,
             }
         }
-        if let (Some((x, y, width, height)), Some((top, bottom))) = (area, offsets)
-            && width > 0
-            && height > 1
-        {
-            if top >= buf.len() || bottom >= buf.len() {
-                return None;
-            }
-            return Some(Control { rect: MenuRect { x, y, width, height }, offsets: (top, bottom), colours });
-        }
+        // The last sequence names itself; one that points back ends the walk.
         if next <= at {
-            return None;
+            break;
         }
         at = next;
     }
-    None
+    let (Some((x, y, width, height)), Some((top, bottom))) = (area, offsets) else { return None };
+    if stopped || width == 0 || height < 2 || top >= buf.len() || bottom >= buf.len() {
+        return None;
+    }
+    Some(Control { rect: MenuRect { x, y, width, height }, offsets: (top, bottom), colours })
 }
 
 /// The unit's two fields, interleaved.
@@ -620,7 +650,7 @@ fn looks<'a>(page: &'a MenuPage, budget: &mut Budget) -> Result<Looks<'a>, Rende
     };
     let refused = RenderError::Subpicture { page: page.id };
     let buf = subpicture.data.as_slice();
-    let unit = control(buf).ok_or_else(|| refused.clone())?;
+    let unit = control(buf, SubpictureTime::Menu).ok_or_else(|| refused.clone())?;
     let rect = unit.rect;
     if !check_side(rect.width) || !check_side(rect.height) {
         return Err(refused);
