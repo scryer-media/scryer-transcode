@@ -75,25 +75,31 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys) -> Option<I
     let native = Inventory::windows(&config.drives);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let native = Inventory::default();
-    Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref(), handed)))
+    // makemkvcon is looked for once, at start-up, by file metadata only.
+    let makemkv = config.makemkv.clone().unwrap_or_else(crate::discover::makemkv);
+    Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref(), handed, makemkv)))
 }
 
 /// The real readers: FreeMKV's helper beside the worker's executable, with
-/// the worker's own key files and those Scryer hands it, and MakeMKV when
-/// `--makemkv` names it. Neither is started here.
-fn readers(config: &OpticalConfig, worker: Option<&std::path::Path>, handed: &HandedKeys) -> Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> {
+/// the worker's own key files and those Scryer hands it, and MakeMKV at
+/// `makemkv`, named by `--makemkv` or found ([`crate::discover::makemkv`]);
+/// a missing one is reported missing. Neither is started here.
+fn readers(
+    config: &OpticalConfig,
+    worker: Option<&std::path::Path>,
+    handed: &HandedKeys,
+    makemkv: std::path::PathBuf,
+) -> Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> {
     use scryer_transcode_optical::reader::freemkv::FreeMkv;
     use scryer_transcode_optical::reader::makemkv::MakeMkv;
     let mut readers: Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> = Vec::new();
     if let Some(worker) = worker {
         readers.push(Arc::new(FreeMkv::beside(worker, config.keydb.clone(), handed.clone())));
     }
-    if let Some(executable) = &config.makemkv {
-        // HOME is the worker's own: the settings file read for the
-        // registration is the one MakeMKV is then given.
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        readers.push(Arc::new(MakeMkv { executable: executable.clone(), home, stated_registered: config.makemkv_registered }));
-    }
+    // HOME is the worker's own: the settings file read for the
+    // registration is the one MakeMKV is then given.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    readers.push(Arc::new(MakeMkv { executable: makemkv, home, stated_registered: config.makemkv_registered }));
     readers
 }
 
@@ -242,7 +248,7 @@ mod tests {
         assert!(inventory(&cfg.optical, &HandedKeys::default()).is_none());
         // On: both readers, from the worker's arguments and its own folder.
         let worker = dir.join("scryer-transcode-worker");
-        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default());
+        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), makemkv.clone());
         use scryer_transcode_command::ReaderKind;
         assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
         for reader in &found {
@@ -251,8 +257,10 @@ mod tests {
         assert!(found[0].check().ready, "the helper beside the worker, with no key file");
         assert_eq!(found[0].check().missing, scryer_transcode_link::checkin::ReaderMissing::Keys);
         assert!(!makemkv_ran.exists() && !helper_ran.exists(), "a check started a reader");
-        cfg.optical.makemkv = None;
-        assert_eq!(readers(&cfg.optical, Some(&worker), &HandedKeys::default()).len(), 1);
+        // No makemkvcon found: MakeMKV is listed, missing its executable.
+        let absent = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), dir.join("absent").join("makemkvcon"));
+        assert_eq!(absent[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
+        assert!(!absent[1].check().ready);
     }
 
     #[tokio::test]

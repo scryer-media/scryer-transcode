@@ -18,6 +18,12 @@
 //!
 //! The check-in reports which one was chosen through `ffmpeg.source`; the
 //! path stays in the worker's own log.
+//!
+//! MakeMKV's `makemkvcon`, when `--makemkv` does not name it
+//! ([`makemkv`]): the first file of its name in a `PATH` folder, then in
+//! the platform's install folder. Only file metadata is read; makemkvcon is
+//! never run to find it. With none found, the `PATH` name stands, and the
+//! check-in reports MakeMKV's executable missing.
 
 use std::path::PathBuf;
 
@@ -79,9 +85,65 @@ pub async fn discover() -> (PathBuf, FfmpegSource) {
     c.swap_remove(i)
 }
 
+/// makemkvcon's file names on this platform, preferred first.
+pub fn makemkv_names() -> &'static [&'static str] {
+    if cfg!(windows) { &["makemkvcon64.exe", "makemkvcon.exe"] } else { &["makemkvcon"] }
+}
+
+/// The folders MakeMKV's installer puts makemkvcon in, after `PATH`.
+pub fn makemkv_install_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return vec![PathBuf::from("/Applications/MakeMKV.app/Contents/MacOS")];
+    #[cfg(windows)]
+    return ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(std::env::var_os).map(|d| PathBuf::from(d).join("MakeMKV")).collect();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    vec![PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")]
+}
+
+/// The first `names` file in the folders of `path` (a `PATH` value), then
+/// in `install`; `is_file` is the only look at each.
+pub fn find_makemkv(path: Option<&std::ffi::OsStr>, install: &[PathBuf], names: &[&str], is_file: impl Fn(&std::path::Path) -> bool) -> Option<PathBuf> {
+    let dirs = path.map(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).collect::<Vec<_>>()).unwrap_or_default();
+    dirs.iter().chain(install).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|c| is_file(c))
+}
+
+/// makemkvcon by the search above, or its `PATH` name when none is found.
+pub fn makemkv() -> PathBuf {
+    let is_file = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file());
+    find_makemkv(std::env::var_os("PATH").as_deref(), &makemkv_install_dirs(), makemkv_names(), is_file).unwrap_or_else(|| PathBuf::from(makemkv_names()[0]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makemkvcon_is_found_on_path_first_then_in_the_install_folder() {
+        let dir = crate::testutil::temp("makemkv-search");
+        let (a, b, install) = (dir.join("a"), dir.join("b"), dir.join("install"));
+        for d in [&a, &b, &install] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let path = std::env::join_paths([&a, std::path::Path::new("relative"), &b]).unwrap();
+        let is_file = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file());
+        let find = || find_makemkv(Some(&path), std::slice::from_ref(&install), &["makemkvcon"], is_file);
+        assert_eq!(find(), None);
+        std::fs::write(install.join("makemkvcon"), b"").unwrap();
+        assert_eq!(find(), Some(install.join("makemkvcon")), "the install folder after PATH");
+        std::fs::write(b.join("makemkvcon"), b"").unwrap();
+        assert_eq!(find(), Some(b.join("makemkvcon")), "PATH first");
+        std::fs::create_dir(a.join("makemkvcon")).unwrap();
+        assert_eq!(find(), Some(b.join("makemkvcon")), "a folder of that name is not it");
+        assert_eq!(find_makemkv(None, &[], &["makemkvcon"], is_file), None, "no PATH, no install folder");
+        // Windows' 64-bit build is preferred in the same folder.
+        std::fs::write(install.join("makemkvcon64.exe"), b"").unwrap();
+        std::fs::write(install.join("makemkvcon.exe"), b"").unwrap();
+        assert_eq!(
+            find_makemkv(None, std::slice::from_ref(&install), &["makemkvcon64.exe", "makemkvcon.exe"], is_file),
+            Some(install.join("makemkvcon64.exe"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     const OLD: FfmpegRelease = FfmpegRelease { major: 7, minor: 1 };
     const NEW: FfmpegRelease = FfmpegRelease { major: 8, minor: 1 };

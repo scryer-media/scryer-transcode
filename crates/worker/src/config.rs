@@ -103,8 +103,9 @@ pub struct OpticalConfig {
     /// on. Their paths come from here only, never from a job or a search
     /// of the system.
     pub keydb: Vec<PathBuf>,
-    /// `--makemkv`: the MakeMKV executable. Without it MakeMKV does not
-    /// exist for this worker.
+    /// `--makemkv`: the MakeMKV executable. Without it the worker looks
+    /// for makemkvcon on `PATH` and in MakeMKV's install folder
+    /// ([`crate::discover::makemkv`]).
     pub makemkv: Option<PathBuf>,
     /// `--makemkv-registered`: the operator states a MakeMKV registration is
     /// present, where the worker cannot detect one (macOS and Windows).
