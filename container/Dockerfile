@@ -9,9 +9,10 @@
 #                the archive's checksums
 #   fetch.sh     fetches the GPU user space's pinned sources (sources.txt)
 #                into src/
-#   bin/<arch>/  holds the worker, the release's static musl build, and
-#                bin/LICENSE its licence; rootfs/ the empty state and scratch
-#                folders
+#   bin/<arch>/  holds the worker, the release's static musl build, its
+#                FreeMKV helper scryer-optical-freemkv and the helper's
+#                THIRD-PARTY-NOTICES.txt, and bin/LICENSE the worker's
+#                licence; rootfs/ the empty state and scratch folders
 #
 # The build stage has no network. It builds the GPU user space with Debian
 # 13's compiler (gpu.sh), so its C++ libraries need only the libstdc++ the
@@ -92,8 +93,11 @@ COPY --chmod=0644 ffmpeg/${TARGETARCH}/COPYING.GPLv3 ffmpeg/${TARGETARCH}/SOURCE
      /usr/share/licenses/scryer-ffmpeg/
 COPY ffmpeg/${TARGETARCH}/licenses/ /usr/share/licenses/scryer-ffmpeg/licenses/
 COPY --chmod=0755 bin/${TARGETARCH}/scryer-transcode-worker /usr/local/bin/scryer-transcode-worker
-# The worker's licence.
+# The FreeMKV helper, which the worker runs from beside itself.
+COPY --chmod=0755 bin/${TARGETARCH}/scryer-optical-freemkv /usr/local/bin/scryer-optical-freemkv
+# The worker's licence, and the licences of the crates the helper links.
 COPY --chmod=0644 bin/LICENSE /usr/share/licenses/scryer-transcode/LICENSE
+COPY --chmod=0644 bin/${TARGETARCH}/THIRD-PARTY-NOTICES.txt /usr/share/licenses/scryer-transcode/THIRD-PARTY-NOTICES.txt
 # The state and scratch folders, owned by the user the image runs as.
 COPY --chown=65532:65532 --chmod=0700 rootfs/ /
 

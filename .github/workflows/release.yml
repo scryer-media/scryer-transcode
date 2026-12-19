@@ -101,38 +101,7 @@ jobs:
             mkdir -p "notices/$target"
             cargo metadata --locked --format-version 1 --filter-platform "$target" \
               --features scryer-optical-freemkv/library > "$RUNNER_TEMP/metadata.json"
-            python3 - "$RUNNER_TEMP/metadata.json" "notices/$target/THIRD-PARTY-NOTICES.txt" <<'EOF'
-          import json, os, re, sys
-
-          meta = json.load(open(sys.argv[1]))
-          packages = {p["id"]: p for p in meta["packages"]}
-          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-          members = set(meta["workspace_members"])
-          root = next(i for i in members if packages[i]["name"] == "scryer-optical-freemkv")
-          # Normal dependencies only: build scripts and dev tools are not shipped.
-          seen, todo = set(), [root]
-          while todo:
-              for dep in nodes[todo.pop()]["deps"]:
-                  if any(k["kind"] is None for k in dep["dep_kinds"]) and dep["pkg"] not in seen:
-                      seen.add(dep["pkg"])
-                      todo.append(dep["pkg"])
-          licence = re.compile(r"^(licen[cs]e|copying|notice|unlicense)([-_.].*)?$", re.I)
-          out = ["Third-party software in scryer-optical-freemkv", ""]
-          for pkg in sorted((packages[i] for i in seen - members), key=lambda p: (p["name"], p["version"])):
-              out += ["=" * 78, f'{pkg["name"]} {pkg["version"]}', f'License: {pkg.get("license") or "see below"}']
-              if pkg.get("repository"):
-                  out.append(f'Source: {pkg["repository"]}')
-              root_dir = os.path.dirname(pkg["manifest_path"])
-              files = sorted(f for f in os.listdir(root_dir) if licence.match(f) and os.path.isfile(os.path.join(root_dir, f)))
-              if pkg.get("license_file"):
-                  files = sorted(set(files) | {pkg["license_file"]})
-              if not files:
-                  sys.exit(f'{pkg["name"]} {pkg["version"]} ships no licence file')
-              for f in files:
-                  out += ["", f"--- {f}", "", open(os.path.join(root_dir, f), encoding="utf-8", errors="replace").read().rstrip()]
-              out.append("")
-          open(sys.argv[2], "w", encoding="utf-8").write("\n".join(out) + "\n")
-          EOF
+            python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" "notices/$target/THIRD-PARTY-NOTICES.txt"
             test -s "notices/$target/THIRD-PARTY-NOTICES.txt"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -413,7 +382,8 @@ jobs:
           set -eu
           name="scryer-transcode-worker-${GITHUB_REF_NAME#v}-$TARGET"
           tar -xzf "dist/$name.tar.gz" -C dist
-          sh container/prepare.sh --arch "$ARCH" --worker "dist/$name/scryer-transcode-worker"
+          sh container/prepare.sh --arch "$ARCH" --worker "dist/$name/scryer-transcode-worker" \
+            --helper "dist/$name/scryer-optical-freemkv" --notices "dist/$name/THIRD-PARTY-NOTICES.txt"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
