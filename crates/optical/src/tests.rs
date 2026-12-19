@@ -58,7 +58,9 @@ fn insertion_watch_busy_swap_and_eject_preserve_both_media() {
     let result = inv.navigation(&old, || {
         if inv.checkin().drives[0].state == DriveState::Reading && !switched.replace(true) {
             assert_eq!(inv.eject(&old.drive, old.generation), Err("OPTICAL_DRIVE_BUSY"));
-            assert_eq!(inv.navigation(&old, || false), Err(PassEnd::PassNotHeld));
+            // A second view of a disc being read is a read like any other.
+            assert_eq!(decode(&inv.navigation(&old, || false).unwrap()).unwrap().contents(0), Some(b"first".as_slice()));
+            assert_eq!(inv.checkin().drives[0].state, DriveState::Reading);
             fs::rename(fixture.tray(), fixture.0.join("first")).unwrap();
             fixture.insert(b"second");
         }

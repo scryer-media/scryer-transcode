@@ -4,7 +4,9 @@
 //! - [`process`]: start ffmpeg with a cleared environment, at a lower
 //!   priority when asked, tied to its parent ([`child`]).
 //! - [`supervise`]: wait for ffmpeg's end, stopping it on a cancel, an
-//!   abort or a stall, and mark the pass's watch when it has ended.
+//!   abort or a stall, and mark the pass's watch when it has ended. Work
+//!   that is not a child (a blocking device read, a disc reader's task) is
+//!   supervised the same way through [`supervise::Work`].
 //! - [`segments`]: take each segment ffmpeg has closed, through a
 //!   [`segments::SegmentSite`] that says where they are and what taking one
 //!   means, and stop the pass when the scratch falls below its floor.

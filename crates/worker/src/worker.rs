@@ -61,13 +61,13 @@ use scryer_transcode_link::messages::{
     PushReader, Ran, SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
-use scryer_transcode_link::pass::{Around, Ended, PassWatch, end_of};
+use scryer_transcode_link::pass::{Activity, Around, Ended, PassWatch, end_of};
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
 use scryer_transcode_optical::Inventory;
 use scryer_transcode_run::process::{self, StartError};
 use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch_segments};
 use scryer_transcode_run::stderr::{LineCut, read_log};
-use scryer_transcode_run::supervise::{Supervision, supervise_within};
+use scryer_transcode_run::supervise::{Supervision, Work, supervise_within};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
@@ -194,9 +194,10 @@ struct HeldJob {
     /// A mapped read failed in a pass of this job: later passes read over
     /// the link.
     mapped_failed: AtomicBool,
-    /// The ffmpeg of the pass that just ended, when it was stopped and did
-    /// not end in time; the pass's end hands it to [`Worker::wait_out`].
-    stuck: Mutex<Option<tokio::process::Child>>,
+    /// The ffmpeg or other work of the pass that just ended, when it was
+    /// stopped and did not end in time; the pass's end hands it to
+    /// [`Worker::wait_out`].
+    stuck: Mutex<Option<Stuck>>,
     /// The cancelled job this one replaced while a pass of it was still
     /// running: no pass of this one starts until that pass has ended.
     replaced: Option<Arc<HeldJob>>,
@@ -206,6 +207,25 @@ impl HeldJob {
     /// A pass of this job, or of the job it replaced, is still running.
     fn running(&self) -> bool {
         self.run.borrow().is_some() || self.replaced.as_ref().is_some_and(|old| old.run.borrow().is_some())
+    }
+}
+
+/// Work of a pass that was stopped and did not end within the stop bound.
+struct Stuck {
+    /// What it is, for the log: "ffmpeg (pid 12)", "the drive read".
+    what: String,
+    ended: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Stuck {
+    fn ffmpeg(mut child: tokio::process::Child) -> Self {
+        let what = format!("ffmpeg (pid {})", child.id().map_or_else(|| "unknown".into(), |p| p.to_string()));
+        Self {
+            what,
+            ended: Box::pin(async move {
+                let _ = child.wait().await;
+            }),
+        }
     }
 }
 
@@ -1713,7 +1733,7 @@ impl Worker {
         let stuck = h.stuck.locked().take();
         let lingers = stuck.is_some();
         match stuck {
-            Some(child) => self.wait_out(&h, run, child, dir.clone()),
+            Some(stuck) => self.wait_out(&h, run, stuck, dir.clone()),
             None => {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
             }
@@ -1776,27 +1796,40 @@ impl Worker {
         self.passes.send_modify(|n| *n = n.saturating_sub(1));
     }
 
-    /// Reserve this resource until the stopped ffmpeg of `h`'s pass `run` has
+    /// Reserve this resource until the stopped work of `h`'s pass `run` has
     /// ended, then remove its run folder and mark the job idle.
-    fn wait_out(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, mut child: tokio::process::Child, dir: PathBuf) {
-        let pid = child.id();
-        self.log.job(
-            Level::Warn,
-            "worker::pass",
-            &h.job,
-            Some(run),
-            format!(
-                "ffmpeg (pid {}) did not end after it was stopped; its resource stays busy until it has",
-                pid.map_or_else(|| "unknown".into(), |p| p.to_string())
-            ),
-        );
+    fn wait_out(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, stuck: Stuck, dir: PathBuf) {
+        let Stuck { what, ended } = stuck;
+        self.log.job(Level::Warn, "worker::pass", &h.job, Some(run), format!("{what} did not end after it was stopped; its resource stays busy until it has"));
         let (me, h) = (self.clone(), h.clone());
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            ended.await;
             let _ = tokio::fs::remove_dir_all(&dir).await;
             me.finish_run(&h);
-            me.log.job(Level::Info, "worker::pass", &h.job, Some(run), "the stopped ffmpeg has ended; passes are taken again");
+            me.log.job(Level::Info, "worker::pass", &h.job, Some(run), format!("{what} has ended; passes are taken again"));
         });
+    }
+
+    /// Supervise `work` of a pass of `h` as ffmpeg is supervised: stopped
+    /// on the job's cancel, or after the stall limit with no change in
+    /// `activity`. Work that does not end within the stop bound holds the
+    /// job's resource until it ends ([`Self::wait_out`]).
+    async fn supervise_work<T: Send + 'static>(&self, h: &HeldJob, what: &str, mut work: Work<T>, activity: impl Fn() -> u64) -> Result<T, PassEnd> {
+        let (abort, quit, watch) = (CancellationToken::new(), CancellationToken::new(), PassWatch::default());
+        let s = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall: self.cfg.timeouts.pass_stall };
+        let stop_wait = self.cfg.timeouts.stop_wait;
+        let supervised = supervise_within(&mut work, s, stop_wait, || Activity([activity(), 0, 0, 0, 0]), || std::future::ready(())).await;
+        let end = match supervised.ended {
+            Ended::Exited { .. } => return work.output().ok_or(PassEnd::PassWorkerError),
+            Ended::Cancelled => PassEnd::PassCancelled,
+            Ended::Stalled => PassEnd::PassStalled,
+            Ended::WaitFailed(_) | Ended::Aborted => PassEnd::PassWorkerError,
+        };
+        if supervised.lingering {
+            *h.stuck.locked() = Some(Stuck { what: what.to_string(), ended: Box::pin(work.into_ended()) });
+            return Err(lingering_end(end, stop_wait).0);
+        }
+        Err(end)
     }
 
     /// The pass panicked. Its cache and route may have been left half
@@ -2279,7 +2312,7 @@ impl Worker {
             let (e, n) = lingering_end(end, stop_wait);
             end = e;
             note.push_str(&n);
-            *h.stuck.locked() = Some(child);
+            *h.stuck.locked() = Some(Stuck::ffmpeg(child));
         }
         report.end = end;
         if report.end == PassEnd::PassFfmpegFailed {

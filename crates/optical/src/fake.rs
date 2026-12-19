@@ -28,7 +28,9 @@ pub(crate) struct Fake {
 struct State {
     stamp: Option<Stamp>,
     generation: u64,
-    busy: bool,
+    /// Open views of the disc. A device opens more than once, so this
+    /// counts them for the drive's state and never refuses one.
+    open: u32,
     ejected: bool,
 }
 
@@ -50,13 +52,10 @@ impl Fake {
         if state.generation != generation {
             return Err(PassEnd::PassDiscChanged);
         }
-        if state.busy {
-            return Err(PassEnd::PassNotHeld);
-        }
-        if current != DriveState::Ready {
+        if !matches!(current, DriveState::Ready | DriveState::Reading) {
             return Err(Invalid);
         }
-        state.busy = true;
+        state.open += 1;
         self.notify();
         Ok(Folder(self.clone()))
     }
@@ -113,7 +112,7 @@ impl Fake {
         }
         if state.stamp.is_none() || state.ejected {
             DriveState::Empty
-        } else if state.busy {
+        } else if state.open > 0 {
             DriveState::Reading
         } else {
             DriveState::Ready
@@ -158,7 +157,7 @@ impl DriveBackend for Fake {
         }
         let mut state = self.lock();
         let current = self.refresh(&mut state);
-        if state.busy {
+        if state.open > 0 {
             return Err("OPTICAL_DRIVE_BUSY");
         }
         if state.generation != generation {
@@ -180,7 +179,9 @@ struct Folder(Fake);
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        self.0.lock().busy = false;
+        let mut state = self.0.lock();
+        state.open = state.open.saturating_sub(1);
+        drop(state);
         self.0.notify();
     }
 }

@@ -94,12 +94,19 @@ impl Worker {
 
     pub(super) async fn navigate(&self, h: &HeldJob, source: DriveSource, run: u32) -> PassEnd {
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
-        let stop = h.cancel.clone();
-        let read = tokio::task::spawn_blocking(move || inv.navigation(&source, || stop.is_cancelled()));
-        let data = match read.await {
+        // The read looks at its stop between chunks; each look counts as
+        // progress, so a read blocked on the device stalls.
+        let steps = Arc::new(AtomicU64::new(0));
+        let counted = steps.clone();
+        let work = Work::blocking(move |stop| {
+            inv.navigation(&source, || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                stop.is_cancelled()
+            })
+        });
+        let data = match self.supervise_work(h, "the drive's navigation read", work, || steps.load(Ordering::Relaxed)).await {
             Ok(Ok(bytes)) => Bytes::from(bytes),
-            Ok(Err(end)) => return end,
-            Err(_) => return PassEnd::PassWorkerError,
+            Ok(Err(end)) | Err(end) => return end,
         };
         if h.cancel.is_cancelled() {
             return PassEnd::PassCancelled;
@@ -183,6 +190,35 @@ mod tests {
         })
         .await
         .expect("idle drive refresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A drive read blocked on the device stalls, and the drive stays held
+    /// until the read has ended.
+    #[tokio::test]
+    async fn a_blocked_drive_read_stalls_and_holds_its_drive_until_it_ends() {
+        let dir = crate::testutil::temp("drive-stall");
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.timeouts.pass_stall = Duration::from_millis(50);
+        cfg.timeouts.stop_wait = Duration::from_millis(10);
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            let source = DriveSource { drive: "slot".into(), generation: 1, fingerprint: None };
+            worker.hold("drive:slot", "nav".into(), JobSource::Drive(source));
+            let h = worker.held.locked().job("nav").unwrap();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let work = Work::blocking(move |_| blocked.recv().is_ok());
+            let end = worker.supervise_work(&h, "the drive read", work, || 0).await;
+            assert_eq!(end, Err(PassEnd::PassStopTimedOut));
+            let stuck = h.stuck.locked().take().expect("the read is held");
+            assert_eq!(stuck.what, "the drive read");
+            release.send(()).unwrap();
+            stuck.ended.await;
+            stop.cancel();
+        })
+        .await
+        .expect("the stalled read was held and ended");
         let _ = std::fs::remove_dir_all(dir);
     }
 
