@@ -252,6 +252,8 @@ struct WorkerLeases {
 struct State {
     workers: HashMap<String, WorkerLeases>,
     next_generation: u64,
+    /// The key files last announced to each worker.
+    key_files: HashMap<String, Vec<crate::keys::KeyFile>>,
 }
 
 fn unknown() -> LinkError {
@@ -354,6 +356,13 @@ pub enum Authorized {
     },
     /// A metrics snapshot (see [`take_worker_report`]).
     Metrics,
+    /// Part of a key file announced to this worker, within its length. The
+    /// core answers with those bytes of the file it announced as `id`.
+    KeyFile {
+        id: String,
+        offset: u64,
+        length: u64,
+    },
 }
 
 /// The core's record of which jobs and runs each worker holds, and of what
@@ -486,7 +495,25 @@ impl Leases {
 
     /// The worker was revoked: every lease it held goes.
     pub fn end_worker(&self, worker: &str) {
-        self.lock().workers.remove(worker);
+        let mut st = self.lock();
+        st.workers.remove(worker);
+        st.key_files.remove(worker);
+    }
+
+    /// Record the key files announced to `worker` and give the push that
+    /// announces them; `None` for a set outside its bounds. Only these can
+    /// be fetched from then on; an empty set ends every fetch.
+    pub fn announce_key_files(&self, worker: &str, files: Vec<crate::keys::KeyFile>) -> Option<crate::messages::Push> {
+        if !crate::keys::valid_key_files(&files) {
+            return None;
+        }
+        let mut st = self.lock();
+        if files.is_empty() {
+            st.key_files.remove(worker);
+        } else {
+            st.key_files.insert(worker.to_string(), files.clone());
+        }
+        Some(crate::messages::Push::KeyFiles { files })
     }
 
     /// Jobs the worker holds.
@@ -549,6 +576,13 @@ impl Leases {
             }
             Route::Park { job } => Authorized::Park { job },
             Route::Metrics => Authorized::Metrics,
+            Route::KeyFile { id, offset, length } => {
+                let file = st.key_files.get(worker).and_then(|files| files.iter().find(|f| f.id == id)).ok_or_else(unknown)?;
+                if offset.checked_add(length).is_none_or(|e| e > file.length) {
+                    return Err(LinkError::new(ErrorKind::Protocol, "read past the end of the key file"));
+                }
+                Authorized::KeyFile { id, offset, length }
+            }
         })
     }
 
@@ -1217,6 +1251,29 @@ mod tests {
         let mut c = crate::checkin::tests::sample();
         c.optical = Some(optical);
         assert!(l.allow_pass(W, "read", 0, &read, &c));
+    }
+
+    /// A key file is fetched only by the worker it was announced to, only
+    /// within its length, and not once a later set leaves it out.
+    #[test]
+    fn a_key_file_is_fetched_only_as_announced() {
+        let l = Leases::new(UploadLimits::default());
+        let file = crate::keys::KeyFile::new("k-1", &[7u8; 100]);
+        let fetch = |offset, length| Route::KeyFile { id: "k-1".into(), offset, length };
+        assert!(l.authorize(W, fetch(0, 1)).is_err());
+        let push = l.announce_key_files(W, vec![file.clone()]).unwrap();
+        assert_eq!(push, crate::messages::Push::KeyFiles { files: vec![file.clone()] });
+        assert_eq!(l.authorize(W, fetch(60, 40)).unwrap(), Authorized::KeyFile { id: "k-1".into(), offset: 60, length: 40 });
+        assert!(l.authorize(W, fetch(60, 41)).is_err());
+        assert!(l.authorize("worker-b", fetch(0, 1)).is_err());
+        assert!(l.authorize(W, Route::KeyFile { id: "k-2".into(), offset: 0, length: 1 }).is_err());
+        assert!(l.announce_key_files(W, vec![file.clone(), file.clone()]).is_none());
+        assert!(l.authorize(W, fetch(0, 1)).is_ok(), "a refused set changes nothing");
+        l.announce_key_files(W, vec![]).unwrap();
+        assert!(l.authorize(W, fetch(0, 1)).is_err());
+        l.announce_key_files(W, vec![file]).unwrap();
+        l.end_worker(W);
+        assert!(l.authorize(W, fetch(0, 1)).is_err());
     }
 
     /// Nothing that names a job, handle, target or run resolves unless the

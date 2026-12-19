@@ -107,6 +107,11 @@ pub enum Push {
     CancelTrial { trial: String },
     /// Eject only the named generation. Correlated by request id.
     Eject { drive: String, generation: u64, request: String },
+    /// The whole set of the operator's key files the core hands this
+    /// worker ([`crate::keys`]), sent only to a worker with disc reading
+    /// on. The worker fetches what it lacks, drops what is no longer
+    /// named, and answers with [`Notice::KeyFilesHeld`].
+    KeyFiles { files: Vec<crate::keys::KeyFile> },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
@@ -158,6 +163,9 @@ pub enum Notice {
     },
     /// How a pushed trial ([`Push::Trial`]) ended. Its output is gone.
     TrialEnded { trial: String, end: scryer_transcode_command::TrialEnd },
+    /// The answer to [`Push::KeyFiles`]: the announced ids whose files this
+    /// worker holds, verified, and gives its reader.
+    KeyFilesHeld { ids: Vec<String> },
     /// A notice a newer worker sends that this build does not know.
     #[serde(other)]
     Unknown,
@@ -212,6 +220,12 @@ impl Notice {
                 }
                 if !crate::api::valid_id(job) {
                     return bad("job id");
+                }
+                Ok(())
+            }
+            Self::KeyFilesHeld { ids } => {
+                if !crate::keys::valid_held(ids) {
+                    return bad("held key files");
                 }
                 Ok(())
             }
@@ -847,6 +861,9 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         Push::Eject { drive, request, .. } if !crate::api::valid_id(drive) || !crate::api::valid_id(request) || !attachment.is_empty() => {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid eject request"))
         }
+        Push::KeyFiles { files } if !crate::keys::valid_key_files(files) || !attachment.is_empty() => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid key file set"))
+        }
         _ => Ok(()),
     }
 }
@@ -1136,6 +1153,42 @@ mod tests {
         r.feed(&frame(r#"{"notice":"job_refused","job":"j","reason":"JOB_GPU_TOO_HOT"}"#));
         assert_eq!(r.next_notice().unwrap(), Some(Notice::Unknown));
         assert_eq!(r.next_notice().unwrap(), Some(Notice::JobRefused { job: "j".into(), reason: JobRefusal::Unknown, held: None }));
+    }
+
+    #[test]
+    fn key_files_travel_and_older_peers_pass_them_by() {
+        let file = crate::keys::KeyFile::new("k-1", b"synthetic key file");
+        let p = Push::KeyFiles { files: vec![file.clone()] };
+        let mut r = PushReader::default();
+        r.feed(&encode_push(&p, b"").unwrap());
+        assert_eq!(r.next_push().unwrap().unwrap().0, p);
+        assert!(encode_push(&Push::KeyFiles { files: vec![file.clone(), file.clone()] }, b"").is_err());
+        assert!(encode_push(&p, b"x").is_err());
+        let n = Notice::KeyFilesHeld { ids: vec!["k-1".into()] };
+        let mut r = NoticeReader::default();
+        r.feed(&encode_notice(&n).unwrap());
+        assert_eq!(r.next_notice().unwrap(), Some(n.clone()));
+        assert!(encode_notice(&Notice::KeyFilesHeld { ids: vec!["a/b".into()] }).is_err());
+        // Builds from before the key files decode both the way every build
+        // decodes a message it does not know.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum OlderPush {
+            Recheck,
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "notice", rename_all = "snake_case")]
+        enum OlderNotice {
+            Ejected {
+                request: String,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(serde_json::from_str::<OlderPush>(&serde_json::to_string(&p).unwrap()).unwrap(), OlderPush::Unknown);
+        assert_eq!(serde_json::from_str::<OlderNotice>(&serde_json::to_string(&n).unwrap()).unwrap(), OlderNotice::Unknown);
     }
 
     #[test]

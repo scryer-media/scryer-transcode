@@ -7,7 +7,8 @@
 //! source as a file on the worker's host ([`mapped`]). The worker checks
 //! in after the handshake and sends heartbeats ([`checkin`]) and its log
 //! records ([`log`]); what its ffmpeg lists is read by [`listings`]; the
-//! protocol and worker versions are judged with [`version`].
+//! protocol and worker versions are judged with [`version`]. The
+//! operator's own disc key files reach workers through [`keys`].
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -25,6 +26,7 @@ pub mod enrol;
 pub mod error;
 pub mod exit;
 pub mod handshake;
+pub mod keys;
 pub mod listings;
 pub mod log;
 pub mod mapped;

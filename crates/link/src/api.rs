@@ -236,6 +236,12 @@ pub enum Route {
     },
     /// A metrics snapshot ([`crate::metrics::MetricsSnapshot`]).
     Metrics,
+    /// Part of an announced key file ([`crate::keys`]).
+    KeyFile {
+        id: String,
+        offset: u64,
+        length: u64,
+    },
 }
 
 impl Route {
@@ -253,12 +259,13 @@ impl Route {
             Self::Report { job, run } => format!("/v1/report/{job}/{run}"),
             Self::Park { job } => format!("/v1/park/{job}"),
             Self::Metrics => "/v1/metrics".into(),
+            Self::KeyFile { id, offset, length } => format!("/v1/keys/{id}?offset={offset}&length={length}"),
         }
     }
 
     pub fn method(&self) -> &'static str {
         match self {
-            Self::Read { .. } => "GET",
+            Self::Read { .. } | Self::KeyFile { .. } => "GET",
             Self::UploadBlock { .. } => "PUT",
             _ => "POST",
         }
@@ -309,6 +316,16 @@ impl Route {
             ("POST", ["report", j, r], None) => Self::Report { job: id(j)?, run: small(r, MAX_RUNS).ok_or_else(bad)? },
             ("POST", ["park", j], None) => Self::Park { job: id(j)? },
             ("POST", ["metrics"], None) => Self::Metrics,
+            ("GET", ["keys", k], Some(q)) => {
+                let (offset, length) = match query_pairs(q).as_deref() {
+                    Some([("offset", o), ("length", l)]) => (parse_u64(o).ok_or_else(bad)?, parse_u64(l).ok_or_else(bad)?),
+                    _ => return Err(bad()),
+                };
+                if length == 0 || length > crate::keys::KEY_FILE_CHUNK || offset >= crate::keys::MAX_KEY_FILE_BYTES {
+                    return Err(bad());
+                }
+                Self::KeyFile { id: id(k)?, offset, length }
+            }
             _ => return Err(bad()),
         };
         Ok(route)
@@ -343,6 +360,7 @@ mod tests {
             Route::Report { job: "job_1".into(), run: 3 },
             Route::Park { job: "job_1".into() },
             Route::Metrics,
+            Route::KeyFile { id: "k-1".into(), offset: 4 << 20, length: crate::keys::KEY_FILE_CHUNK },
         ];
         for r in all {
             assert_eq!(Route::parse(r.method(), &r.path()).unwrap(), r);
@@ -381,6 +399,11 @@ mod tests {
             ("POST", "/v1/metrics?x=1"),
             ("POST", "/v1/park/"),
             ("POST", "/v1/park/a/b"),
+            ("POST", "/v1/keys/k?offset=0&length=1"),
+            ("GET", "/v1/keys/k?offset=0&length=0"),
+            ("GET", &format!("/v1/keys/k?offset=0&length={}", crate::keys::KEY_FILE_CHUNK + 1)),
+            ("GET", &format!("/v1/keys/k?offset={}&length=1", crate::keys::MAX_KEY_FILE_BYTES)),
+            ("GET", "/v1/keys/../k?offset=0&length=1"),
         ] {
             assert!(Route::parse(m, p).is_err(), "{m} {p}");
         }
