@@ -75,14 +75,15 @@ impl Inventory {
     }
 
     /// The macOS drive, through Disk Arbitration and its mounted volume.
-    /// One drive is supported. `--optical-drive` names no macOS drive, so
-    /// a list of them leaves none. Construction does no I/O; Disk
-    /// Arbitration starts on the first poll.
+    /// Every optical drive, each with the discs found in it.
+    /// `--optical-drive` names no macOS drive, so a list of them leaves
+    /// none. Construction does no I/O; Disk Arbitration starts on the first
+    /// poll.
     #[cfg(target_os = "macos")]
     pub fn macos(drives: &[std::path::PathBuf]) -> Self {
         let changes = watch::Sender::default();
         let allowed = drives.iter().map(|d| d.to_string_lossy().into_owned()).collect();
-        Self::new(Arc::new(volume::Volumes::new(macos::Mac::new(changes.clone()), allowed, true, changes)))
+        Self::new(Arc::new(volume::Volumes::new(macos::Mac::new(changes.clone()), allowed, changes)))
     }
 
     /// The Windows drives of type CD-ROM, read through their drive
@@ -91,7 +92,7 @@ impl Inventory {
     #[cfg(windows)]
     pub fn windows(drives: &[std::path::PathBuf]) -> Self {
         let allowed = drives.iter().map(|d| d.to_string_lossy().into_owned()).collect();
-        Self::new(Arc::new(volume::Volumes::new(windows::Win, allowed, false, watch::Sender::default())))
+        Self::new(Arc::new(volume::Volumes::new(windows::Win, allowed, watch::Sender::default())))
     }
 
     pub fn with_readers(self, readers: Vec<Arc<dyn reader::ReaderAdapter>>) -> Self {

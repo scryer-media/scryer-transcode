@@ -137,8 +137,6 @@ struct Track {
 pub(crate) struct Volumes<P> {
     platform: P,
     allowed: Vec<String>,
-    /// macOS: one drive only, as no reader can be told which of several.
-    single: bool,
     tracks: Mutex<HashMap<String, Track>>,
     changes: watch::Sender<u64>,
 }
@@ -183,8 +181,8 @@ fn same_name(allowed: &str, name: &str) -> bool {
 impl<P: Platform> Volumes<P> {
     /// No I/O here: the platform is first asked on the first poll. The
     /// platform rings `changes` for its own change events.
-    pub(crate) fn new(platform: P, allowed: Vec<String>, single: bool, changes: watch::Sender<u64>) -> Self {
-        Self { platform, allowed, single, tracks: Mutex::default(), changes }
+    pub(crate) fn new(platform: P, allowed: Vec<String>, changes: watch::Sender<u64>) -> Self {
+        Self { platform, allowed, tracks: Mutex::default(), changes }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Track>> {
@@ -197,17 +195,16 @@ impl<P: Platform> Volumes<P> {
             seen.retain(|s| s.name.as_deref().is_some_and(|n| self.allowed.iter().any(|a| same_name(a, n))));
         }
         seen.truncate(MAX_DEVICES);
-        let several = self.single && seen.len() > 1;
         let mut tracks = self.lock();
         let before = tracks.values().map(|t| t.generation).sum::<u64>();
-        let out = seen.into_iter().map(|s| self.describe(&mut tracks, s, several)).collect();
+        let out = seen.into_iter().map(|s| self.describe(&mut tracks, s)).collect();
         if tracks.values().map(|t| t.generation).sum::<u64>() != before {
             self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
         }
         out
     }
 
-    fn describe(&self, tracks: &mut HashMap<String, Track>, seen: Seen, several: bool) -> Current {
+    fn describe(&self, tracks: &mut HashMap<String, Track>, seen: Seen) -> Current {
         let id = opaque_id(seen.key.as_bytes());
         let track = tracks.entry(seen.key.clone()).or_default();
         let mut drive = Drive { id, state: DriveState::Unavailable, generation: track.generation, formats: Vec::new(), label: None };
@@ -252,10 +249,6 @@ impl<P: Platform> Volumes<P> {
                 }
             }
         };
-        if several {
-            drive.state = DriveState::Unavailable;
-            mounted = None;
-        }
         Current { drive, key: seen.key, mounted }
     }
 
@@ -353,7 +346,7 @@ mod tests {
         fs::write(disc.join("BDMV/STREAM/00001.m2ts"), vec![0; 64]).unwrap();
         let platform = Arc::new(Synthetic::default());
         *platform.drives.lock().unwrap() = vec![seen("synthetic-drive-key", Some("E:"), Medium::Empty)];
-        let volumes = Volumes::new(platform.clone(), Vec::new(), false, watch::Sender::default());
+        let volumes = Volumes::new(platform.clone(), Vec::new(), watch::Sender::default());
         let mut changes = volumes.watch();
 
         let empty = volumes.list();
@@ -409,7 +402,7 @@ mod tests {
             // Mounted where nothing is yet: still loading, looked at again.
             seen("e", None, mounted(1, &dir.join("not-there-yet"))),
         ];
-        let volumes = Volumes::new(platform.clone(), Vec::new(), false, watch::Sender::default());
+        let volumes = Volumes::new(platform.clone(), Vec::new(), watch::Sender::default());
         let states: Vec<_> = volumes.list().into_iter().map(|d| d.state).collect();
         assert_eq!(states, [DriveState::PermissionDenied, DriveState::Unavailable, DriveState::Faulted, DriveState::Loading, DriveState::Loading]);
         fs::create_dir_all(dir.join("not-there-yet/VIDEO_TS")).unwrap();
@@ -432,19 +425,16 @@ mod tests {
     }
 
     #[test]
-    fn a_single_drive_platform_refuses_several_and_the_allow_list_uses_names() {
-        let dir = temp("single");
+    fn several_drives_each_report_their_own_disc_and_the_allow_list_uses_names() {
+        let dir = temp("several");
         let platform = Arc::new(Synthetic::default());
         *platform.drives.lock().unwrap() = vec![seen("a", None, mounted(1, &dir)), seen("b", None, Medium::Empty)];
-        let single = Volumes::new(platform.clone(), Vec::new(), true, watch::Sender::default());
-        assert!(single.list().iter().all(|d| d.state == DriveState::Unavailable));
-        assert!(single.open(&opaque_id(b"a"), 1).is_err());
-        platform.drives.lock().unwrap().pop();
-        assert_eq!(single.list()[0].state, DriveState::Ready);
+        let volumes = Volumes::new(platform.clone(), Vec::new(), watch::Sender::default());
+        assert_eq!(volumes.list().iter().map(|d| d.state).collect::<Vec<_>>(), [DriveState::Ready, DriveState::Empty]);
+        assert!(volumes.open(&opaque_id(b"a"), 1).is_ok());
 
         *platform.drives.lock().unwrap() = vec![seen("a", Some("D:"), Medium::Empty), seen("b", Some("E:"), Medium::Empty), seen("c", None, Medium::Empty)];
-        let listed =
-            |allowed: &[&str]| Volumes::new(platform.clone(), allowed.iter().map(|s| s.to_string()).collect(), false, watch::Sender::default()).list().len();
+        let listed = |allowed: &[&str]| Volumes::new(platform.clone(), allowed.iter().map(|s| s.to_string()).collect(), watch::Sender::default()).list().len();
         assert_eq!(listed(&[]), 3);
         assert_eq!(listed(&["e:\\"]), 1);
         assert_eq!(listed(&["D:", "E:"]), 2);
@@ -457,7 +447,7 @@ mod tests {
         let dir = temp("eject");
         let platform = Arc::new(Synthetic::default());
         *platform.drives.lock().unwrap() = vec![seen("synthetic-key", None, mounted(1, &dir))];
-        let volumes = Volumes::new(platform.clone(), Vec::new(), false, watch::Sender::default());
+        let volumes = Volumes::new(platform.clone(), Vec::new(), watch::Sender::default());
         let id = volumes.list()[0].id.clone();
         assert_eq!(volumes.eject(&id, 0), Err("OPTICAL_DISC_CHANGED"));
         assert_eq!(volumes.eject("other", 1), Err("OPTICAL_DRIVE_NOT_FOUND"));
