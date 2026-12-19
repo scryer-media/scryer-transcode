@@ -2,7 +2,8 @@ name: release
 
 # Builds the standalone binaries and the all-in-one image for a version tag.
 # Tags are `v<major>.<minor>.<patch>`; assets are named
-# `scryer-transcode-worker-<version>-<target>.<tar.gz|zip>`.
+# `scryer-transcode-worker-<version>-<target>.tar.gz`, Windows targets
+# included: Scryer's installer reads tar archives only.
 #
 # Each archive holds the worker, its FreeMKV helper `scryer-optical-freemkv`
 # (built with the `library` feature), LICENSE and THIRD-PARTY-NOTICES.txt,
@@ -161,11 +162,10 @@ jobs:
           cp "notices/${TARGET}/THIRD-PARTY-NOTICES.txt" "dist/$name/"
           if [ "${RUNNER_OS}" = "Windows" ]; then
             cp "target/${TARGET}/release/scryer-transcode-worker.exe" "target/${TARGET}/release/scryer-optical-freemkv.exe" "dist/$name/"
-            (cd dist && 7z a "$name.zip" "$name" >/dev/null)
           else
             cp "target/${TARGET}/release/scryer-transcode-worker" "target/${TARGET}/release/scryer-optical-freemkv" "dist/$name/"
-            tar -C dist -czf "dist/$name.tar.gz" "$name"
           fi
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -rf "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -212,16 +212,11 @@ jobs:
             if [[ $target == *-windows-* ]]; then
               binary+=.exe
               helper+=.exe
-              archive="$name.zip"
-              for file in "$binary" "$helper" "$notices"; do
-                unzip -p "$archive" "$name/$file" > "$RUNNER_TEMP/$file"
-              done
-            else
-              archive="$name.tar.gz"
-              for file in "$binary" "$helper" "$notices"; do
-                tar -xOzf "$archive" "$name/$file" > "$RUNNER_TEMP/$file"
-              done
             fi
+            archive="$name.tar.gz"
+            for file in "$binary" "$helper" "$notices"; do
+              tar -xOzf "$archive" "$name/$file" > "$RUNNER_TEMP/$file"
+            done
             for file in "$binary" "$helper" "$notices"; do test -s "$RUNNER_TEMP/$file"; done
             "$SYFT" "file:$RUNNER_TEMP/$binary" -o "spdx-json=$name.spdx.json"
             jq -n --arg target "$target" --arg archive "$archive" --arg binary "$name/$binary" \
@@ -242,7 +237,7 @@ jobs:
           jq -s --arg version "$version" --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
             '{schema: "scryer.transcode.worker.release.v1", version: $version, tag: $tag,
               commit: $commit, artifacts: .}' "$entries" > scryer-transcode-worker.json
-          b3sum -- *.tar.gz *.zip > "$prefix.b3sums"
+          b3sum -- *.tar.gz > "$prefix.b3sums"
       - name: Record SHA-256 subjects
         id: subjects
         working-directory: dist
@@ -316,7 +311,6 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
-            dist/*.zip
       - name: Sign and verify the manifest and checksums
         working-directory: dist
         shell: bash
