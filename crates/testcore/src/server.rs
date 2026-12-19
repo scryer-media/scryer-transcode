@@ -354,8 +354,10 @@ impl TestCore {
                     JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: scryer_transcode_link::api::MAX_NAVIGATION_BYTES },
                 );
             }
-            Push::Job { job, handle, size, prefetch, .. } => {
-                self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: handle.clone(), size: *size, output_budget: MAX_ASSEMBLED });
+            Push::Job { job, handle, size, prefetch, resource, .. } => {
+                // A preview job's budget is the previews' bound.
+                let output_budget = if resource.as_deref() == Some("preview") { scryer_transcode_link::api::MAX_PREVIEW_BYTES } else { MAX_ASSEMBLED };
+                self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: handle.clone(), size: *size, output_budget });
                 // Pre-fetched units are served too: their CRCs vouch for them.
                 let mut served = self.shared.served.lock().unwrap();
                 let m = served.entry(handle.clone()).or_default();
@@ -373,6 +375,12 @@ impl TestCore {
                 }
                 let c = self.shared.checkin.lock().unwrap();
                 anyhow::ensure!(c.as_ref().is_some_and(|c| self.shared.leases.allow_pass(&worker, job, *run, spec, c)), "drive pass was not granted");
+            }
+            Push::Pass { job, run, spec, .. }
+                if matches!(spec.kind, scryer_transcode_command::PassKind::Stills | scryer_transcode_command::PassKind::PreviewClip) =>
+            {
+                let c = self.shared.checkin.lock().unwrap();
+                anyhow::ensure!(c.as_ref().is_some_and(|c| self.shared.leases.allow_pass(&worker, job, *run, spec, c)), "preview pass was not granted");
             }
             Push::Pass { job, run, .. } => {
                 self.shared.leases.allow_run(&worker, job, *run);

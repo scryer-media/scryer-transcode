@@ -42,7 +42,7 @@ use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use scryer_transcode_command::compare::{COMPARE_ENCODE_FILE, COMPARE_SOURCE_FILE};
 use scryer_transcode_command::trial::TRIAL_WALL_SECONDS;
-use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PassKind, TrialEnd, TrialSpec};
+use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PREVIEW_CLIP_FILE, PassKind, TrialEnd, TrialSpec, still_file};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
@@ -167,6 +167,8 @@ struct Facts {
 }
 
 const ENCODER: &str = "encoder";
+/// Stills and preview clips: ffmpeg only, beside the encoder.
+const PREVIEW: &str = "preview";
 
 enum JobSource {
     File(Arc<JobCache>),
@@ -603,6 +605,12 @@ impl Worker {
         }
     }
 
+    /// Whether this worker takes preview passes: its ffmpeg lists what a
+    /// stills pass needs. Independent of disc reading.
+    fn makes_previews(&self, f: &Facts) -> bool {
+        f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.capabilities.makes_previews())
+    }
+
     pub async fn checkin(&self) -> CheckIn {
         let status = self.status().await;
         let f = self.facts.locked();
@@ -622,7 +630,7 @@ impl Worker {
             status,
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             trials: true,
-            previews: false,
+            previews: self.makes_previews(&f),
             optical: self.drive_status(f.optical.clone()),
             optical_off: self.inventory.is_none(),
         };
@@ -1216,7 +1224,11 @@ impl Worker {
         match push {
             Push::Job { job, handle, size, prefetch, slice_units, resource, drive } => {
                 let supported = match drive.as_ref() {
-                    None => resource.as_deref().unwrap_or(ENCODER) == ENCODER,
+                    None => match resource.as_deref().unwrap_or(ENCODER) {
+                        ENCODER => true,
+                        PREVIEW => self.makes_previews(&self.facts.locked()),
+                        _ => false,
+                    },
                     Some(source) => {
                         handle.is_empty()
                             && size == 0
@@ -1978,7 +1990,7 @@ impl Worker {
             }
             JobSource::File(cache) => cache,
         };
-        if matches!(spec.kind, PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Stills | PassKind::PreviewClip) {
+        if matches!(spec.kind, PassKind::DiscNavigation | PassKind::DiscRead) {
             report.end = PassEnd::PassRefused;
             return;
         }
@@ -2095,14 +2107,17 @@ impl Worker {
         };
         let ctx = PassContext { input, devices: &devices, filters, decoders, encoders, fork };
         let copied = dir.join(COMPARE_SOURCE_FILE);
-        let resolved = if spec.kind == PassKind::Compare {
-            match copied.to_str() {
+        let resolved = match spec.kind {
+            PassKind::Compare => match copied.to_str() {
                 Some(c) => guard::resolve_compare(spec, &dialect, &ctx, c, muxers.as_deref(), bitstream_filters.as_deref(), self.cfg.hardware_only)
                     .map(Resolved::Compare),
                 None => Err(scryer_transcode_command::Refusal::new(guard::codes::OUTPUT, "the run folder's path is not UTF-8")),
+            },
+            PassKind::Stills | PassKind::PreviewClip => {
+                let outputs = spec.stills.as_ref().map_or(1, |s| s.sheets());
+                scryer_transcode_command::translate_preview(spec, &dialect, &ctx, muxers.as_deref()).map(|c| Resolved::Preview(c, outputs))
             }
-        } else {
-            guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass)
+            _ => guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass),
         };
         let resolved = match resolved {
             Ok(r) => r,
@@ -2123,6 +2138,7 @@ impl Worker {
         let r = match &resolved {
             Resolved::Pass(c) => self.spawn_pass(h, run, c, identity, &dialect, dir, &source, report).await,
             Resolved::Compare(c) => self.compare(h, run, c, identity, &dialect, dir, &source, report).await,
+            Resolved::Preview(c, outputs) => self.preview(h, run, c, *outputs, identity, &dialect, dir, &source, report).await,
         };
         if let PassSource::Link { url, .. } = &source {
             self.log.forget_secret(url);
@@ -2158,6 +2174,55 @@ impl Worker {
             }
             let quit = h.cancel.child_token();
             if let Err(e) = self.links.upload(&h.job, target, &dir.join(file), &quit, stall).await {
+                report.end = PassEnd::PassUploadFailed;
+                return Err(e.context(format!("upload {}", target.name())));
+            }
+        }
+        Ok(())
+    }
+
+    /// A preview's command, run as a pass's ffmpeg is, then its files
+    /// uploaded in order: a clip as [`Target::Clip`], each sheet of stills
+    /// as [`Target::Still`]. A stills pass whose last times found no frame
+    /// writes fewer sheets than `outputs`, and uploads those it wrote; one
+    /// that wrote none failed.
+    #[allow(clippy::too_many_arguments)]
+    async fn preview(
+        &self,
+        h: &Arc<HeldJob>,
+        run: u32,
+        c: &guard::Command,
+        outputs: u32,
+        identity: FfmpegIdentity,
+        dialect: &Dialect,
+        dir: &Path,
+        source: &PassSource,
+        report: &mut PassReport,
+    ) -> anyhow::Result<()> {
+        self.spawn_pass(h, run, c, identity, dialect, dir, source, report).await?;
+        if report.end != PassEnd::PassDone {
+            return Ok(());
+        }
+        let files: Vec<(Target, PathBuf)> = if c.argv.last().is_some_and(|a| a == PREVIEW_CLIP_FILE) {
+            vec![(Target::Clip { run }, dir.join(PREVIEW_CLIP_FILE))]
+        } else {
+            let d = dir.to_path_buf();
+            // One listing of the run's own folder, not a probe per sheet.
+            let written: HashSet<String> = tokio::task::spawn_blocking(move || {
+                std::fs::read_dir(&d).map(|r| r.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default()
+            })
+            .await?;
+            (0..outputs).map_while(|i| written.contains(&still_file(i)).then(|| (Target::Still { run, index: i }, dir.join(still_file(i))))).collect()
+        };
+        if files.is_empty() {
+            report.end = PassEnd::PassFfmpegFailed;
+            report.detail = format!("{}no frame was found at the times given\n", report.detail);
+            return Ok(());
+        }
+        let stall = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
+        for (target, path) in files {
+            let quit = h.cancel.child_token();
+            if let Err(e) = self.links.upload(&h.job, target, &path, &quit, stall).await {
                 report.end = PassEnd::PassUploadFailed;
                 return Err(e.context(format!("upload {}", target.name())));
             }
@@ -2401,6 +2466,8 @@ fn push_kind(p: &Push) -> &'static str {
 enum Resolved {
     Pass(guard::Command),
     Compare(guard::CompareCommands),
+    /// A preview's command and the most files it writes.
+    Preview(guard::Command, u32),
 }
 
 /// Where a pass's ffmpeg reads the source: the job's loopback route (with
@@ -2730,6 +2797,28 @@ mod tests {
             assert_eq!(checkin.status.job, JobState::Running { job: "encode".into(), run: None });
             assert_eq!(checkin.status.jobs, [checkin.status.job]);
             assert_eq!(worker.caches.locked().len(), 1);
+            // An ffmpeg that lists what stills need makes previews, with disc
+            // reading off, and the preview resource then takes a job.
+            let mut ffmpeg = Ffmpeg::missing(checkin::FfmpegSource::Path);
+            ffmpeg.found = true;
+            let c = &mut ffmpeg.capabilities;
+            c.filters = vec!["select".into(), "tile".into()];
+            c.encoders = vec![checkin::CodecEntry { name: "mjpeg".into(), ..Default::default() }];
+            c.muxers = vec!["image2".into()];
+            worker.facts.locked().probed.ffmpeg = Some(ffmpeg.clone());
+            let checkin = worker.checkin().await;
+            assert!(checkin.previews && checkin.optical_off);
+            worker.on_job_push(job("still", Some(PREVIEW), None), Bytes::new()).await;
+            assert_eq!(worker.held.locked().job("still").map(|h| h.job.clone()).as_deref(), Some("still"));
+            assert_eq!(worker.caches.locked().len(), 2);
+            worker.drop_job("still").await;
+            // Without one of them, it does not.
+            ffmpeg.capabilities.muxers.clear();
+            worker.facts.locked().probed.ffmpeg = Some(ffmpeg);
+            assert!(!worker.checkin().await.previews);
+            worker.on_job_push(job("still-2", Some(PREVIEW), None), Bytes::new()).await;
+            notices.feed(&rx.recv().await.unwrap());
+            assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: "still-2".into(), reason: JobRefusal::ResourceUnavailable, held: None }));
             worker.drop_job("encode").await;
             stop.cancel();
         })
