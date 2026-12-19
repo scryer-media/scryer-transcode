@@ -2960,6 +2960,47 @@ fn a_remux_pass_turns_lpcm_into_flac_and_copies_the_rest() {
     }
 }
 
+/// A DVD title's video objects remux like a Blu-ray clip: the program
+/// stream demuxer, each stream by the id ffmpeg gives it, and DVD LPCM to
+/// FLAC where this ffmpeg lists `pcm_dvd` and `flac`. A program stream has
+/// no TrueHD, and only a remux names its streams by id.
+#[test]
+fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
+    let mut spec = remux(vec![by_id(0x1e0), by_id(0x80), lpcm(0xa0), by_id(0x88), by_id(0x20)]);
+    spec.source.as_mut().unwrap().format = SourceFormat::Mpeg;
+    let decoders = ["pcm_dvd", "ac3", "mpeg2video"].map(String::from);
+    let encoders = ["flac"].map(String::from);
+    let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+    let mut want = remux_head();
+    let format = want.iter().position(|a| a == "mpegts").unwrap();
+    want[format] = "mpeg".into();
+    for id in ["480", "128", "160", "136", "32"] {
+        want.extend(["-map".into(), format!("0:i:{id}")]);
+    }
+    want.extend(["-map_metadata:g", "-1", "-map_chapters", "-1"].map(String::from));
+    for (i, codec) in ["copy", "copy", "flac", "copy", "copy"].into_iter().enumerate() {
+        want.extend([format!("-c:{i}"), codec.into()]);
+    }
+    want.extend(REMUX_TAIL.map(String::from));
+    assert_eq!(c.argv, want);
+    // The Blu-ray decoder is not the one it needs.
+    let bluray = ["pcm_bluray".to_string()];
+    let r = with_codecs(&spec, Codecs::Listed(&bluray), Codecs::Listed(&encoders)).unwrap_err();
+    assert_eq!((r.code, r.stream), (codes::AUDIO_CODEC, Some(0xa0)));
+
+    let mut truehd_spec = spec.clone();
+    truehd_spec.tracks[1] = truehd(0x80);
+    let r = with_codecs(&truehd_spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap_err();
+    assert_eq!((r.code, r.stream), (codes::REMUX, Some(0x80)));
+    let mut transcode = spec.clone();
+    transcode.kind = PassKind::Transcode;
+    transcode.tracks.retain(|t| !matches!(t, SideTrack::Lpcm { .. }));
+    assert_eq!(linux(&transcode).unwrap_err().code, codes::STREAM_ID);
+    let mut other = spec;
+    other.source.as_mut().unwrap().format = SourceFormat::Avi;
+    assert_eq!(linux(&other).unwrap_err().code, codes::REMUX);
+}
+
 /// A track with a title and a default flag.
 fn labelled(mut t: SideTrack, text: &str, flag: DefaultFlag) -> SideTrack {
     if let SideTrack::Copy { title, default, .. } | SideTrack::Lpcm { title, default, .. } | SideTrack::Truehd { title, default, .. } = &mut t {

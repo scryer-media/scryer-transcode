@@ -1115,7 +1115,7 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
             }
         }
         if let SideTrack::Lpcm { stream_id, .. } = t {
-            for (listing, name, what) in [(ctx.decoders, LPCM_DECODER, "decoder"), (ctx.encoders, FLAC_ENCODER, "encoder")] {
+            for (listing, name, what) in [(ctx.decoders, lpcm_decoder(source.format), "decoder"), (ctx.encoders, FLAC_ENCODER, "encoder")] {
                 if !listing.lists(name) {
                     let known = if listing == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
                     return Err(Refusal::new(codes::AUDIO_CODEC, format!("converting LPCM to FLAC needs the {name} {what}, {known}")).with_stream(*stream_id));

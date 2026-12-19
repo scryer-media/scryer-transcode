@@ -428,12 +428,17 @@ pub enum PassKind {
     /// The pass as [`PassSpec`] describes it.
     #[default]
     Transcode,
-    /// The chosen streams of an MPEG-TS source copied into one Matroska
-    /// stream on standard output, with their own timestamps: no video
-    /// encode, no filter, no seek, no attachments or covers. Every stream
-    /// is named by its id (the PID): [`SideTrack::Copy`] with a
-    /// `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
-    /// (the one conversion, lossless, to FLAC) and [`SideTrack::Truehd`],
+    /// The chosen streams of an MPEG-TS source (a Blu-ray clip) or an MPEG
+    /// program stream (DVD video objects) copied into one Matroska stream
+    /// on standard output, with their own timestamps: no video encode, no
+    /// filter, no seek, no attachments or covers. Every stream is named by
+    /// its id: the PID in MPEG-TS, and in a program stream the id ffmpeg's
+    /// demuxer gives it (the stream id, `0x1e0` for the first video, or for
+    /// private stream 1 the substream id: `0x80` AC-3, `0x88` DTS, `0xa0`
+    /// LPCM, `0x20` a subpicture). The tracks are [`SideTrack::Copy`] with
+    /// a `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
+    /// (the one conversion, lossless, to FLAC) and, from MPEG-TS only,
+    /// [`SideTrack::Truehd`],
     /// which gives two output streams, the TrueHD and then its AC-3 core,
     /// so every later track's output index moves up by one; read the
     /// layout from [`PassSpec::track_outputs`]. The source's chapters and
@@ -1302,9 +1307,9 @@ pub enum SideTrack {
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
         default: DefaultFlag,
     },
-    /// A remux pass's LPCM audio stream (Blu-ray `pcm_bluray`, which
-    /// Matroska cannot hold as it is), decoded and encoded losslessly to
-    /// FLAC.
+    /// A remux pass's LPCM audio stream (Blu-ray `pcm_bluray` or DVD
+    /// `pcm_dvd`, which Matroska cannot hold as they are), decoded and
+    /// encoded losslessly to FLAC.
     Lpcm {
         /// The source stream by its container id.
         stream_id: u32,
@@ -1446,9 +1451,16 @@ impl SubtitleCodec {
 /// The ffmpeg encoder a conversion to SRT uses.
 pub const SRT_ENCODER: &str = "subrip";
 
-/// The ffmpeg decoder and encoder an LPCM track's conversion to FLAC uses.
+/// The ffmpeg decoder and encoder an LPCM track's conversion to FLAC uses:
+/// Blu-ray LPCM in MPEG-TS, DVD LPCM in a program stream.
 pub const LPCM_DECODER: &str = "pcm_bluray";
+pub const DVD_LPCM_DECODER: &str = "pcm_dvd";
 pub const FLAC_ENCODER: &str = "flac";
+
+/// The decoder of an LPCM track read from a `format` source.
+pub fn lpcm_decoder(format: SourceFormat) -> &'static str {
+    if format == SourceFormat::Mpeg { DVD_LPCM_DECODER } else { LPCM_DECODER }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1653,7 +1665,9 @@ impl PassSpec {
         {
             return no(codes::BOUNDS, format!("probe of {}µs and {} bytes is out of bounds", p.duration_us, p.bytes));
         }
-        let by_id = source.format.addressable_by_id();
+        // A remux names a program stream's streams by the ids ffmpeg's
+        // demuxer gives them (see `PassKind::Remux`).
+        let by_id = source.format.addressable_by_id() || (self.kind == PassKind::Remux && source.format == SourceFormat::Mpeg);
         let ids = self.video.iter().filter_map(|v| v.stream_id).chain(self.tracks.iter().filter_map(SideTrack::stream_id));
         if !by_id && let Some(id) = ids.into_iter().next() {
             return Err(Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", source.format)).with_stream(id));
@@ -1692,11 +1706,12 @@ impl PassSpec {
     }
 
     /// What a remux pass cannot do: anything but copying streams of an
-    /// MPEG-TS source named by id, and LPCM to FLAC.
+    /// MPEG-TS source or an MPEG program stream named by id, and LPCM to
+    /// FLAC.
     fn validate_remux(&self, source: Source) -> Result<(), Refusal> {
         let refuse = |why: &str| no(codes::REMUX, format!("a remux pass {why}"));
-        if source.format != SourceFormat::Mpegts {
-            return refuse("reads an MPEG-TS source only");
+        if !matches!(source.format, SourceFormat::Mpegts | SourceFormat::Mpeg) {
+            return refuse("reads an MPEG-TS source or an MPEG program stream only");
         }
         if self.video.is_some() {
             return refuse("encodes no video");
@@ -1715,6 +1730,8 @@ impl PassSpec {
                 SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
                 SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
                 SideTrack::Opus { .. } | SideTrack::Audio { .. } => Some("encodes no audio but LPCM to FLAC"),
+                // A program stream carries no HDMV TrueHD.
+                SideTrack::Truehd { .. } if source.format == SourceFormat::Mpeg => Some("reads TrueHD from MPEG-TS only"),
                 SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
             };
             if let Some(why) = why {
