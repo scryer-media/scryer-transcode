@@ -193,7 +193,8 @@ enum RunTargets {
     Encoder,
     Navigation,
     Disc(Vec<u64>),
-    Stills,
+    /// A stills pass of this many sheets (or, untiled, one frame).
+    Stills(u32),
     Clip,
 }
 
@@ -203,8 +204,7 @@ impl RunTargets {
             Target::Video { .. } | Target::Side { .. } | Target::CompareSource { .. } | Target::CompareEncode { .. } => matches!(self, Self::Encoder),
             Target::Navigation { .. } => matches!(self, Self::Navigation),
             Target::Disc { index, .. } => matches!(self, Self::Disc(sizes) if (index as usize) < sizes.len()),
-            // A still pass produces a single sheet or a single frame.
-            Target::Still { index, .. } => matches!(self, Self::Stills) && index == 0,
+            Target::Still { index, .. } => matches!(self, Self::Stills(sheets) if index < *sheets),
             Target::Clip { .. } => matches!(self, Self::Clip),
         }
     }
@@ -433,7 +433,10 @@ impl Leases {
                 let Some(read) = &spec.disc_read else { return false };
                 RunTargets::Disc(read.files.iter().map(|f| f.length).collect())
             }
-            PassKind::Stills if checkin.previews => RunTargets::Stills,
+            PassKind::Stills if checkin.previews => match &spec.stills {
+                Some(s) => RunTargets::Stills(s.sheets()),
+                None => return false,
+            },
             PassKind::PreviewClip if checkin.previews => RunTargets::Clip,
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
             _ => return false,
@@ -455,7 +458,7 @@ impl Leases {
             RunTargets::Encoder => !j.handle.is_empty(),
             RunTargets::Navigation => drive && j.budget <= crate::api::MAX_NAVIGATION_BYTES,
             RunTargets::Disc(sizes) => drive && j.budget <= MAX_OUTPUT_BYTES && sizes.iter().sum::<u64>() == j.budget,
-            RunTargets::Stills | RunTargets::Clip => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
+            RunTargets::Stills(_) | RunTargets::Clip => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
         };
         if valid {
             j.runs.insert(run, targets);
@@ -1116,6 +1119,12 @@ mod tests {
         assert!(l.allow_pass(W, "job-1", 2, &clip, &c));
         assert!(allowed(Target::Still { run: 1, index: 0 }));
         assert!(!allowed(Target::Still { run: 1, index: 1 }));
+        // A scrub strip of 121 frames, 10 a row: sheets of 60, three in all.
+        let frames: Vec<String> = (0..121).map(|i| (i * 2_000_000).to_string()).collect();
+        let strip = optical_spec(&format!(r#"{{"kind":"stills","source":{{"format":"mpegts"}},"stills":{{"frames":[{}],"tile":10}}}}"#, frames.join(",")));
+        assert!(l.allow_pass(W, "job-1", 4, &strip, &c));
+        assert!((0..3).all(|index| allowed(Target::Still { run: 4, index })));
+        assert!(!allowed(Target::Still { run: 4, index: 3 }));
         assert!(!allowed(Target::Clip { run: 1 }));
         assert!(allowed(Target::Clip { run: 2 }));
         assert!(!allowed(Target::Side { run: 2 }));

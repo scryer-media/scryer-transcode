@@ -1135,6 +1135,32 @@ libavutil      60. 26.101 / 60. 26.101
         assert!(caps.encoders.is_empty());
     }
 
+    /// Previews are made by a build that lists `select`, `tile`, `mjpeg`
+    /// and `image2`, and by no other.
+    #[test]
+    fn previews_follow_the_listed_components() {
+        let version = read_version(ok(VERSION.as_bytes())).unwrap();
+        let filters = "Filters:\n  T.. = Timeline support\n  ------\n TS select            V->N       Select video frames to pass in output.\n .. tile              V->V       Tile several successive frames together.\n .. scale             V->V       Scale the input video size.\n";
+        let encoders = "Encoders:\n ------\n VFS..D mjpeg                MJPEG (Motion JPEG)\n V....D libx264              libx264 H.264 (codec h264)\n";
+        let muxers =
+            "File formats:\n D. = Demuxing supported\n .E = Muxing supported\n --\n  E image2          image2 sequence\n DE matroska        Matroska\n";
+        let caps = |filters: &str, encoders: &str, muxers: &str| {
+            let mut l = all_read(read_encoders(ok(encoders.as_bytes())), vec![]);
+            l.filters = read_filters(ok(filters.as_bytes()));
+            l.muxers = read_muxers(ok(muxers.as_bytes()));
+            assemble(FfmpegSource::Operator, &version, l).ffmpeg.capabilities
+        };
+        assert!(caps(filters, encoders, muxers).makes_previews());
+        assert!(!caps(&filters.replace(" tile ", " tilex "), encoders, muxers).makes_previews());
+        assert!(!caps(&filters.replace(" select ", " aselect "), encoders, muxers).makes_previews());
+        assert!(!caps(filters, &encoders.replace(" mjpeg ", " ljpeg "), muxers).makes_previews());
+        assert!(!caps(filters, encoders, &muxers.replace(" image2 ", " image2pipe ")).makes_previews());
+        let mut unread = all_read(read_encoders(ok(encoders.as_bytes())), vec![]);
+        unread.filters = read_filters(None);
+        unread.muxers = read_muxers(ok(muxers.as_bytes()));
+        assert!(!assemble(FfmpegSource::Operator, &version, unread).ffmpeg.capabilities.makes_previews());
+    }
+
     #[test]
     fn the_version_facts_follow_the_version_listing() {
         let v = read_version(ok(VERSION.as_bytes())).unwrap();
