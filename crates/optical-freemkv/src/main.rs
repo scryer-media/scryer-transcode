@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use scryer_optical_freemkv::freemkv::FreeMkv;
-use scryer_optical_freemkv::helper::{parse_args, refuse, run};
+use scryer_optical_freemkv::helper::{parse_args, refuse, run, watch_parent};
 use scryer_optical_freemkv::wire::End;
 
 fn main() -> ExitCode {
@@ -11,6 +11,11 @@ fn main() -> ExitCode {
         let _ = refuse(std::io::stdout());
         return ExitCode::from(2);
     };
+    // A worker that is gone reads nothing more: end at once, with the
+    // status of a copy that did not finish.
+    if args.parent_pipe && watch_parent(std::io::stdin(), || std::process::exit(1)).is_err() {
+        return ExitCode::FAILURE;
+    }
     match run(&FreeMkv, &args, std::io::stdout()) {
         Ok(End::Done) => ExitCode::SUCCESS,
         Ok(_) | Err(_) => ExitCode::FAILURE,

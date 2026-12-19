@@ -1,0 +1,172 @@
+//! The way a reader's events reach the read, within a bound whatever the
+//! reader writes and however long the read is busy uploading.
+//!
+//! Progress and signs of work are coalesced: only the newest progress and
+//! whether a sign came wait to be taken. File events wait in order, at most
+//! [`MAX_READER_FILES`] of them: a reader names each file once, and one
+//! naming more files than a disc can have is past what is kept.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
+
+use super::ReaderEvent;
+
+/// The most files a reader's events and results are taken for, the bound
+/// of a disc's listing.
+pub const MAX_READER_FILES: usize = scryer_transcode_command::MAX_DISC_FILES;
+
+#[derive(Default)]
+struct Waiting {
+    preparing: bool,
+    progress: Option<ReaderEvent>,
+    files: VecDeque<ReaderEvent>,
+}
+
+#[derive(Default)]
+struct Shared {
+    waiting: Mutex<Waiting>,
+    ready: Notify,
+    senders: AtomicUsize,
+    /// Every event sent, for a test of what a reader sends.
+    #[cfg(test)]
+    sent: Mutex<Vec<ReaderEvent>>,
+}
+
+impl Shared {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A reader's side. Sending never waits.
+pub struct EventSender(Arc<Shared>);
+
+/// The read's side.
+pub struct EventReceiver(Arc<Shared>);
+
+/// A new pair.
+pub fn events() -> (EventSender, EventReceiver) {
+    let shared = Arc::new(Shared { senders: AtomicUsize::new(1), ..Shared::default() });
+    (EventSender(shared.clone()), EventReceiver(shared))
+}
+
+impl EventSender {
+    pub fn send(&self, event: ReaderEvent) {
+        #[cfg(test)]
+        self.0.sent.lock().unwrap().push(event.clone());
+        let mut w = self.0.waiting();
+        match event {
+            ReaderEvent::Preparing => w.preparing = true,
+            progress @ ReaderEvent::Progress { .. } => w.progress = Some(progress),
+            file @ ReaderEvent::FileDone { .. } if w.files.len() < MAX_READER_FILES => w.files.push_back(file),
+            ReaderEvent::FileDone { .. } => {}
+        }
+        drop(w);
+        self.0.ready.notify_one();
+    }
+}
+
+impl Clone for EventSender {
+    fn clone(&self) -> Self {
+        self.0.senders.fetch_add(1, Ordering::SeqCst);
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for EventSender {
+    fn drop(&mut self) {
+        if self.0.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.ready.notify_one();
+        }
+    }
+}
+
+impl EventReceiver {
+    /// Every event sent so far, in order, coalesced or not.
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code, reason = "the reader tests that read it run on unix"))]
+    pub(crate) fn sent(&self) -> Vec<ReaderEvent> {
+        self.0.sent.lock().unwrap().clone()
+    }
+
+    /// The next event waiting, if any: a sign of work, then the newest
+    /// progress, then the files in order.
+    pub fn try_recv(&mut self) -> Option<ReaderEvent> {
+        let mut w = self.0.waiting();
+        if std::mem::take(&mut w.preparing) {
+            return Some(ReaderEvent::Preparing);
+        }
+        w.progress.take().or_else(|| w.files.pop_front())
+    }
+
+    /// The next event, or None once every sender is gone and nothing waits.
+    pub async fn recv(&mut self) -> Option<ReaderEvent> {
+        loop {
+            let shared = self.0.clone();
+            let ready = shared.ready.notified();
+            if let Some(event) = self.try_recv() {
+                return Some(event);
+            }
+            if self.0.senders.load(Ordering::SeqCst) == 0 {
+                return self.try_recv();
+            }
+            ready.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(n: usize) -> ReaderEvent {
+        ReaderEvent::FileDone { path: format!("BDMV/STREAM/{n:05}.m2ts"), bytes_unreadable: None }
+    }
+
+    #[tokio::test]
+    async fn progress_and_signs_of_work_are_coalesced_and_files_keep_their_order() {
+        let (tx, mut rx) = events();
+        for n in 0..10_000u64 {
+            tx.send(ReaderEvent::Preparing);
+            tx.send(ReaderEvent::Progress { bytes_done: n, bytes_total: 10_000 });
+        }
+        tx.send(file(1));
+        tx.send(file(2));
+        tx.send(ReaderEvent::Progress { bytes_done: 10_000, bytes_total: 10_000 });
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(e) = rx.recv().await {
+            got.push(e);
+        }
+        assert_eq!(got, [ReaderEvent::Preparing, ReaderEvent::Progress { bytes_done: 10_000, bytes_total: 10_000 }, file(1), file(2)]);
+    }
+
+    #[tokio::test]
+    async fn file_events_past_a_disc_s_bound_are_not_kept() {
+        let (tx, mut rx) = events();
+        for n in 0..=MAX_READER_FILES {
+            tx.send(file(n));
+        }
+        let other = tx.clone();
+        drop(tx);
+        drop(other);
+        let mut count = 0;
+        while let Some(e) = rx.recv().await {
+            assert_eq!(e, file(count));
+            count += 1;
+        }
+        assert_eq!(count, MAX_READER_FILES);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_waits_for_the_next_event() {
+        let (tx, mut rx) = events();
+        let waiting = tokio::spawn(async move { rx.recv().await });
+        tokio::task::yield_now().await;
+        tx.send(file(7));
+        assert_eq!(waiting.await.unwrap(), Some(file(7)));
+    }
+}

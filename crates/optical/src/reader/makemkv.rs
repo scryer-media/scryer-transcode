@@ -22,11 +22,10 @@ use std::path::{Path, PathBuf};
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing};
 use scryer_transcode_link::messages::PassEnd;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::child::{Ran, reader_command, run};
-use super::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
+use super::child::{Ran, Recording, reader_command, run};
+use super::{Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
 /// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
@@ -63,8 +62,8 @@ pub const UNVERIFIED: u32 = 5084;
 /// Longest message line whose fields are read.
 const MAX_MESSAGE: usize = 64 * 1024;
 
-/// The most files and folder levels taken from its output tree.
-const MAX_TREE_FILES: usize = 100_000;
+/// The most folder levels taken from its output tree; the most files is
+/// [`MAX_READER_FILES`].
 const MAX_TREE_DEPTH: usize = 32;
 
 /// The largest settings file read for the registration.
@@ -124,7 +123,7 @@ impl ReaderAdapter for MakeMkv {
         false
     }
 
-    fn copy(&self, drive: &DriveTarget, into: &Path, events: mpsc::UnboundedSender<ReaderEvent>, cancel: CancellationToken) -> Copy {
+    fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {
         // Never started without a registration, by any path.
         if !self.registered() {
             return Box::pin(async { Copied::ended(PassEnd::PassReaderRegistrationRequired) });
@@ -134,18 +133,19 @@ impl ReaderAdapter for MakeMkv {
         let args: Vec<OsString> =
             ["backup", "--decrypt", "--noscan", "-r", "--progress=-same"].into_iter().map(OsString::from).chain([device, into.into()]).collect();
         let env: Vec<(&str, PathBuf)> = self.home.iter().map(|h| ("HOME", h.clone())).collect();
-        let cmd = reader_command(&self.executable, &args, &env);
+        let cmd = reader_command(&self.executable, &args, &env, false);
+        let recording = Recording::of(into, &drive.drive);
         let (into, listed_bytes, listed) = (into.to_path_buf(), drive.listed_bytes, drive.listed.clone());
         Box::pin(async move {
             let (mut said, mut copying) = (Said::default(), false);
-            let ran = run(cmd, &cancel, |line| {
+            let ran = run(cmd, recording, &cancel, |line| {
                 // Before the copy progresses, any robot line shows it working.
                 if !copying && is_robot(line) {
-                    let _ = events.send(ReaderEvent::Preparing);
+                    events.send(ReaderEvent::Preparing);
                 }
                 if let Some(progress) = progress(line, listed_bytes) {
                     copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
-                    let _ = events.send(progress);
+                    events.send(progress);
                 } else {
                     said.hear(line, &listed);
                 }
@@ -290,7 +290,7 @@ fn tree(into: &Path) -> Option<Vec<FileResult>> {
                 }
                 folders.push((entry.path(), path, depth + 1));
             } else if kind.is_file() {
-                if files.len() == MAX_TREE_FILES {
+                if files.len() == MAX_READER_FILES {
                     return None;
                 }
                 files.push(FileResult { path, complete: true, bytes_unreadable: None });
@@ -336,7 +336,7 @@ mod tests {
         std::fs::create_dir_all(&into).unwrap();
         let home = registered_home(&dir);
         let adapter = MakeMkv { executable: exe.clone(), home: Some(home.clone()), stated_registered: true };
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = crate::reader::events();
         let copied = adapter.copy(&target(), &into, tx, CancellationToken::new()).await;
         assert_eq!(copied.end, PassEnd::PassDone);
         // Listed or not, every regular file; the link is not one.
@@ -347,12 +347,8 @@ mod tests {
                 FileResult { path: "BDMV/index.bdmv".into(), complete: true, bytes_unreadable: None },
             ]
         );
-        let mut progress = Vec::new();
-        while let Ok(e) = rx.try_recv() {
-            progress.push(e);
-        }
         assert_eq!(
-            progress,
+            rx.sent(),
             [
                 ReaderEvent::Preparing,
                 ReaderEvent::Preparing,
@@ -380,7 +376,7 @@ mod tests {
     async fn a_failed_exit_or_a_cancel_is_typed_and_no_registration_never_starts_it() {
         let (dir, exe) = stand_in_makemkv("makemkv-failed", 3);
         let home = registered_home(&dir);
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::reader::events();
         let adapter = MakeMkv { executable: exe.clone(), home: Some(home.clone()), stated_registered: true };
         assert_eq!(adapter.copy(&target(), &dir.join("tree"), tx.clone(), CancellationToken::new()).await.end, PassEnd::PassReaderFailed);
 
@@ -444,7 +440,7 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
         let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true };
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::reader::events();
         adapter.copy(&target(), &into, tx, CancellationToken::new()).await
     }
 

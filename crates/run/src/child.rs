@@ -71,12 +71,14 @@ pub fn own_tree(cmd: &mut tokio::process::Command) {
     let _ = cmd;
 }
 
-/// A started child's whole process tree, stopped as one.
+/// A started child's whole process tree, stopped as one. Dropping it ends
+/// whatever of the tree is left.
 ///
-/// - unix: the child's process group, from [`own_tree`].
+/// - unix: the child's process group, from [`own_tree`], killed on drop
+///   until [`Tree::reaped`]: the group's id is the child's pid, which the
+///   system may give another process once the child is reaped.
 /// - Windows: a job object of its own with kill-on-close, nested in the one
-///   that ties every child to this process. Dropping it closes the job,
-///   which ends whatever of the tree is left.
+///   that ties every child to this process. Dropping it closes the job.
 #[derive(Debug)]
 pub struct Tree {
     #[cfg(unix)]
@@ -113,13 +115,53 @@ impl Tree {
         #[cfg(unix)]
         if let Some(group) = self.group {
             // SAFETY: killpg only sends a signal. The group is the child's
-            // own: it was started as the leader of a new one.
+            // own: it was started as the leader of a new one, and is not
+            // reaped yet (see [`Tree::reaped`]).
             unsafe {
                 libc::killpg(group as libc::pid_t, libc::SIGKILL);
             }
         }
         #[cfg(windows)]
         self.job.terminate();
+    }
+
+    /// Wait until the child has exited, without reaping it, so the rest of
+    /// its tree can still be killed by the group's id (unix: `waitid` with
+    /// `WNOWAIT`). Returns at once elsewhere, where the tree is a job.
+    pub async fn exited(&self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            let _ = tokio::task::spawn_blocking(move || {
+                // SAFETY: waitid writes only the zeroed siginfo it is
+                // given; WNOWAIT leaves the child to be reaped by its
+                // owner.
+                unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    while libc::waitid(libc::P_PID, group as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) != 0 {
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// The child has been reaped: its pid, and with it the group's id, may
+    /// now belong to another process, so nothing is killed by it again.
+    pub fn reaped(&mut self) {
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 

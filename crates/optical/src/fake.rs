@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use scryer_transcode_command::{DiscFile, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Reader, ReaderMissing};
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::reader::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
@@ -250,19 +250,13 @@ impl ReaderAdapter for FakeReader {
         !self.faults.no_file_events
     }
 
-    fn copy(&self, drive: &DriveTarget, into: &Path, events: mpsc::UnboundedSender<ReaderEvent>, cancel: CancellationToken) -> Copy {
+    fn copy(&self, drive: &DriveTarget, into: &Path, events: crate::reader::EventSender, cancel: CancellationToken) -> Copy {
         let (root, into, faults) = (drive.device.clone(), into.to_owned(), self.faults.clone());
         Box::pin(async move { copy_tree(root, into, faults, events, cancel).await.unwrap_or_else(Copied::ended) })
     }
 }
 
-async fn copy_tree(
-    root: PathBuf,
-    into: PathBuf,
-    faults: FakeFaults,
-    events: mpsc::UnboundedSender<ReaderEvent>,
-    cancel: CancellationToken,
-) -> Result<Copied, PassEnd> {
+async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: crate::reader::EventSender, cancel: CancellationToken) -> Result<Copied, PassEnd> {
     if let Some(end) = faults.refuse {
         return Ok(Copied::ended(end));
     }
@@ -291,7 +285,7 @@ async fn copy_tree(
         let short = faults.short.as_deref() == Some(path.as_str());
         let copied = tokio::task::spawn_blocking(move || {
             copy_file(&source, &target, length, damaged, &stop, |n| {
-                let _ = sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
+                sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
             })?;
             if short {
                 let file = std::fs::OpenOptions::new().write(true).open(&target).map_err(|_| PassEnd::PassReaderFailed)?;
@@ -307,7 +301,7 @@ async fn copy_tree(
         done += length;
         let bytes_unreadable = (!faults.unknown_damage).then_some(damaged);
         if !faults.no_file_events {
-            let _ = events.send(ReaderEvent::FileDone { path: path.clone(), bytes_unreadable });
+            events.send(ReaderEvent::FileDone { path: path.clone(), bytes_unreadable });
         }
         let complete = faults.retract.as_deref() != Some(path.as_str());
         results.push(FileResult { path, complete, bytes_unreadable });

@@ -19,21 +19,28 @@ pub struct Args {
     /// FreeMKV key files, for Blu-ray and UHD, looked up in this order.
     /// Never looked for elsewhere.
     pub keydb: Vec<PathBuf>,
+    /// `--parent-pipe`: standard input is a pipe the worker holds while it
+    /// waits for this run; the run ends when it closes ([`watch_parent`]).
+    pub parent_pipe: bool,
 }
 
 /// Key files one run takes.
 pub const MAX_KEY_FILES: usize = 32;
 
-/// `--device <path> --into <path> [--keydb <path>]...`: the device and the
-/// folder once each, any number of key files up to [`MAX_KEY_FILES`],
-/// nothing else.
+/// `--device <path> --into <path> [--keydb <path>]... [--parent-pipe]`:
+/// the device and the folder once each, any number of key files up to
+/// [`MAX_KEY_FILES`], nothing else.
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static str> {
-    let (mut device, mut into, mut keydb) = (None, None, Vec::new());
+    let (mut device, mut into, mut keydb, mut parent_pipe) = (None, None, Vec::new(), false);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--device") => &mut device,
             Some("--into") => &mut into,
+            Some("--parent-pipe") if !parent_pipe => {
+                parent_pipe = true;
+                continue;
+            }
             Some("--keydb") => {
                 let value = args.next().filter(|v| !v.is_empty()).ok_or("an argument has no value")?;
                 if keydb.len() == MAX_KEY_FILES {
@@ -49,7 +56,26 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'st
             return Err("an argument is given twice");
         }
     }
-    Ok(Args { device: device.ok_or("--device is required")?, into: into.ok_or("--into is required")?, keydb })
+    Ok(Args { device: device.ok_or("--device is required")?, into: into.ok_or("--into is required")?, keydb, parent_pipe })
+}
+
+/// Read `input` until it closes or fails, then call `gone`, on a thread of
+/// its own. With `--parent-pipe` the input is the pipe the worker holds
+/// while it waits for the run: the system closes it when the worker ends,
+/// however it ends, so a copy never outlives the worker that started it.
+pub fn watch_parent(mut input: impl io::Read + Send + 'static, gone: impl FnOnce() + Send + 'static) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("parent-pipe".into()).spawn(move || {
+        let mut buffer = [0u8; 64];
+        loop {
+            match input.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        gone();
+    })
 }
 
 /// One file the library wrote.
@@ -204,7 +230,7 @@ mod tests {
     }
 
     fn args(into: &Path) -> Args {
-        Args { device: "/dev/sg-synthetic-fixture".into(), into: into.to_path_buf(), keydb: vec![] }
+        Args { device: "/dev/sg-synthetic-fixture".into(), into: into.to_path_buf(), keydb: vec![], parent_pipe: false }
     }
 
     #[test]
@@ -254,10 +280,16 @@ mod tests {
         let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
             parse_args(os(&["--device", "/dev/sg1", "--keydb", "/own/keydb.cfg", "--into", "/scratch/tree", "--keydb", "/scratch/keys/kf.cfg"])),
-            Ok(Args { device: "/dev/sg1".into(), into: "/scratch/tree".into(), keydb: vec!["/own/keydb.cfg".into(), "/scratch/keys/kf.cfg".into()] }),
+            Ok(Args {
+                device: "/dev/sg1".into(),
+                into: "/scratch/tree".into(),
+                keydb: vec!["/own/keydb.cfg".into(), "/scratch/keys/kf.cfg".into()],
+                parent_pipe: false
+            }),
             "key files repeat, in order"
         );
-        assert_eq!(parse_args(os(&["--into", "t", "--device", "d"])), Ok(Args { device: "d".into(), into: "t".into(), keydb: vec![] }));
+        assert_eq!(parse_args(os(&["--into", "t", "--device", "d"])), Ok(Args { device: "d".into(), into: "t".into(), keydb: vec![], parent_pipe: false }));
+        assert!(parse_args(os(&["--parent-pipe", "--into", "t", "--device", "d"])).unwrap().parent_pipe);
         let mut many = os(&["--device", "d", "--into", "t"]);
         many.extend((0..=MAX_KEY_FILES).flat_map(|i| [OsString::from("--keydb"), OsString::from(format!("k{i}"))]));
         assert_eq!(parse_args(many), Err("too many key files"));
@@ -270,9 +302,30 @@ mod tests {
             &["--device", "", "--into", "t"],
             &["--device", "d", "--into", "t", "--keydb"],
             &["--device", "d", "--into", "t", "--keydb", ""],
+            &["--device", "d", "--into", "t", "--parent-pipe", "--parent-pipe"],
         ] {
             assert!(parse_args(os(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_run_ends_when_the_parent_pipe_closes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut writer, reader) = pipe();
+        let watching = watch_parent(reader, move || tx.send(()).unwrap()).unwrap();
+        // Whatever the worker writes is read past; only the close counts.
+        writer.write_all(b"still here").unwrap();
+        writer.flush().unwrap();
+        assert!(rx.try_recv().is_err());
+        drop(writer);
+        rx.recv().unwrap();
+        watching.join().unwrap();
+    }
+
+    /// A pipe: its write end and its read end.
+    fn pipe() -> (std::io::PipeWriter, std::io::PipeReader) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        (writer, reader)
     }
 
     #[test]

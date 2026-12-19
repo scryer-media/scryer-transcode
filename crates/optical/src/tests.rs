@@ -193,3 +193,36 @@ fn size_and_count_limits_stop_before_content_reads() {
         assert_eq!(navigation::encode(&disc, None, &|| false), Err(PassEnd::PassDiscTooLarge));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_drive_a_left_reader_holds_is_unavailable_until_that_reader_is_gone() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new();
+    fixture.insert(b"index");
+    let inv = Inventory::fake(fixture.tray());
+    let disc = source(&inv);
+    // A process standing for a reader an earlier worker left, which leads
+    // its own group, recorded as reading this drive.
+    let mut left = std::process::Command::new("sleep");
+    left.arg("600").stdin(std::process::Stdio::null()).process_group(0);
+    let mut left = left.spawn().unwrap();
+    let record = fixture.0.join(reader::leftover::RECORD);
+    assert!(reader::leftover::record(&record, left.id(), &disc.drive).unwrap());
+    let recorded = reader::leftover::read_record(&record).unwrap();
+    inv.hold_for_left_readers(vec![recorded.clone(), reader::leftover::Recorded { drive: "other".into(), ..recorded }]);
+
+    assert_eq!(inv.checkin().drives[0].state, DriveState::Unavailable);
+    assert_eq!(inv.eject(&disc.drive, disc.generation), Err("OPTICAL_DRIVE_BUSY"));
+    assert_eq!(inv.navigation(&disc, || false), Err(PassEnd::PassDiscUnreadable));
+    let files = [DiscFile { path: "BDMV/STREAM/00001.m2ts".into(), length: 1 }];
+    let read = DriveSource { fingerprint: Some([0; 32]), ..disc.clone() };
+    assert_eq!(inv.prepare_read(&read, &files, || false).err(), Some(PassEnd::PassDiscUnreadable));
+    assert_eq!(fs::read(fixture.tray().join("BDMV/index.bdmv")).unwrap(), b"index", "the disc is left as it is");
+
+    // Once it is gone the drive is the worker's again.
+    left.kill().unwrap();
+    left.wait().unwrap();
+    assert_eq!(inv.checkin().drives[0].state, DriveState::Ready);
+    assert_eq!(decode(&inv.navigation(&disc, || false).unwrap()).unwrap().contents(0), Some(b"index".as_slice()));
+}

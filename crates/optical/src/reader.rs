@@ -13,12 +13,15 @@ use std::pin::Pin;
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::checkin::{DiscFormat, Reader};
 use scryer_transcode_link::messages::PassEnd;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 mod child;
+mod events;
 pub mod freemkv;
+pub mod leftover;
 pub mod makemkv;
+
+pub use events::{EventReceiver, EventSender, MAX_READER_FILES, events};
 
 /// The drive a reader reads. Paths stay on the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +117,7 @@ pub trait ReaderAdapter: Send + Sync {
 
     /// Write the disc's file tree under `into`, emitting events, until done
     /// or `cancel` is cancelled.
-    fn copy(&self, drive: &DriveTarget, into: &Path, events: mpsc::UnboundedSender<ReaderEvent>, cancel: CancellationToken) -> Copy;
+    fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy;
 }
 
 /// The format of a disc from its stream listing.

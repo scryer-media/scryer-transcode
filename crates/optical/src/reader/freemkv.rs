@@ -13,14 +13,18 @@ use scryer_optical_freemkv::wire::{End, Event};
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing};
 use scryer_transcode_link::messages::PassEnd;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::child::{Ran, reader_command, run};
-use super::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
+use super::child::{Ran, Recording, reader_command, run};
+use super::{Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
 
 /// The helper's file name, beside the worker's own executable.
 pub const HELPER: &str = if cfg!(windows) { "scryer-optical-freemkv.exe" } else { "scryer-optical-freemkv" };
+
+/// The most `--keydb` files of the worker's own: the helper takes
+/// [`scryer_optical_freemkv::helper::MAX_KEY_FILES`] in all, and Scryer may
+/// hand [`scryer_transcode_link::keys::MAX_KEY_FILES`] more.
+pub const MAX_OWN_KEY_FILES: usize = scryer_optical_freemkv::helper::MAX_KEY_FILES - scryer_transcode_link::keys::MAX_KEY_FILES;
 
 #[derive(Debug, Clone)]
 pub struct FreeMkv {
@@ -83,19 +87,21 @@ impl ReaderAdapter for FreeMkv {
         false
     }
 
-    fn copy(&self, drive: &DriveTarget, into: &Path, events: mpsc::UnboundedSender<ReaderEvent>, cancel: CancellationToken) -> Copy {
+    fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {
         // Linux names the drive by its generic SCSI node.
         let device = drive.generic.clone().unwrap_or_else(|| drive.device.clone());
-        let mut args: Vec<OsString> = vec!["--device".into(), device.into(), "--into".into(), into.into()];
+        // It ends itself when this process is gone and the pipe closes.
+        let mut args: Vec<OsString> = vec!["--device".into(), device.into(), "--into".into(), into.into(), "--parent-pipe".into()];
         // Only paths go on the command line: the worker's own first, then
         // the handed ones.
         for keydb in self.keydb.iter().cloned().chain(self.handed.get()) {
             args.extend(["--keydb".into(), keydb.into()]);
         }
-        let cmd = reader_command(&self.helper, &args, &[]);
+        let cmd = reader_command(&self.helper, &args, &[], true);
+        let recording = Recording::of(into, &drive.drive);
         Box::pin(async move {
             let mut lines = Lines::default();
-            let ran = run(cmd, &cancel, |line| lines.take(line, &events)).await;
+            let ran = run(cmd, recording, &cancel, |line| lines.take(line, &events)).await;
             lines.copied(ran)
         })
     }
@@ -110,28 +116,30 @@ fn is_file(path: &Path) -> bool {
 struct Lines {
     files: Vec<FileResult>,
     end: Option<End>,
-    /// A line that is not an event, or one after the end.
+    /// A line that is not an event, one after the end, or a file past
+    /// [`MAX_READER_FILES`].
     garbled: bool,
     /// The copy has reported progress.
     copying: bool,
 }
 
 impl Lines {
-    fn take(&mut self, line: &str, events: &mpsc::UnboundedSender<ReaderEvent>) {
+    fn take(&mut self, line: &str, events: &EventSender) {
         let event = Event::parse(line);
         // Before the copy progresses, every well-formed line shows the
         // helper working: its phase lines bound the quiet of opening,
         // scanning and keys.
         if event.is_some() && !self.copying && self.end.is_none() {
-            let _ = events.send(ReaderEvent::Preparing);
+            events.send(ReaderEvent::Preparing);
         }
         match event {
             _ if self.end.is_some() => self.garbled = true,
             Some(Event::Phase { .. }) => {}
             Some(Event::Progress { done, total }) => {
                 self.copying |= done > 0;
-                let _ = events.send(ReaderEvent::Progress { bytes_done: done, bytes_total: total });
+                events.send(ReaderEvent::Progress { bytes_done: done, bytes_total: total });
             }
+            Some(Event::File { .. }) if self.files.len() == MAX_READER_FILES => self.garbled = true,
             Some(Event::File { path, bytes_unreadable, complete }) => {
                 self.files.push(FileResult { path, complete, bytes_unreadable: Some(bytes_unreadable) });
             }
@@ -157,7 +165,10 @@ impl Lines {
             Some(End::Cancelled) => PassEnd::PassCancelled,
             Some(End::CannotOpen) => PassEnd::PassReaderCannotOpen,
             Some(End::KeysMissing) => PassEnd::PassReaderKeysMissing,
-            Some(End::Done | End::Usage | End::Failed) | None => PassEnd::PassReaderFailed,
+            // It refused how it was started: a helper this worker cannot
+            // use, so another reader may be tried.
+            Some(End::Usage) => PassEnd::PassReaderUnavailable,
+            Some(End::Done | End::Failed) | None => PassEnd::PassReaderFailed,
         };
         Copied::ended(end)
     }
@@ -166,29 +177,55 @@ impl Lines {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::reader::EventReceiver;
     use crate::reader::test_support::{stand_in, target};
     use scryer_optical_freemkv::wire::Phase;
+    use std::io::Read;
 
     fn adapter(helper: PathBuf, keydb: Option<PathBuf>) -> FreeMkv {
         FreeMkv { helper, keydb: keydb.into_iter().collect(), handed: HandedKeys::default() }
     }
 
     /// Run the adapter over a stand-in helper printing `out` and exiting
-    /// `status`; the events it sent and its result.
-    async fn copy(name: &str, out: &[Event], status: i32) -> (Vec<ReaderEvent>, Copied, PathBuf) {
+    /// `status`; what it sent and its result.
+    async fn copy(name: &str, out: &[Event], status: i32) -> (EventReceiver, Copied, PathBuf) {
         let lines: String = out.iter().map(Event::line).collect();
         let (dir, helper) = stand_in(name, &format!("printf '%s' '{lines}'\necho \"$@\" > \"$0.args\"\nexit {status}\n"));
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = crate::reader::events();
         let reader = adapter(helper.clone(), Some(dir.join("keydb.cfg")));
         reader.handed.set(vec![dir.join("handed-1.cfg"), dir.join("handed-2.cfg")]);
         let copied = reader.copy(&target(), &into, tx, CancellationToken::new()).await;
-        let mut events = Vec::new();
-        while let Ok(e) = rx.try_recv() {
-            events.push(e);
-        }
-        (events, copied, helper)
+        (rx, copied, helper)
+    }
+
+    /// A pipe the stand-in's background process holds open for writing
+    /// (`3>"$0.fifo"`): reading it to its end returns when that process
+    /// has gone, whoever reaps it, with no pid to look up.
+    fn fifo(helper: &Path) -> PathBuf {
+        let path = helper.with_extension("sh.fifo");
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        path
+    }
+
+    /// Open the pipe once the process has, then wait for it to close.
+    fn opened(fifo: PathBuf) -> (std::fs::File, tokio::sync::oneshot::Receiver<()>) {
+        let file = std::fs::File::open(fifo).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut reading = file.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let _ = reading.read_to_end(&mut Vec::new());
+            let _ = tx.send(());
+        });
+        (file, rx)
+    }
+
+    /// The bound only fails the test.
+    async fn closes(closed: tokio::sync::oneshot::Receiver<()>, what: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), closed).await.unwrap_or_else(|_| panic!("{what}")).unwrap();
     }
 
     #[tokio::test]
@@ -207,7 +244,7 @@ mod tests {
         // Every line before the copy progresses is a sign of work; after it,
         // only progress counts.
         assert_eq!(
-            events,
+            events.sent(),
             [
                 ReaderEvent::Preparing,
                 ReaderEvent::Preparing,
@@ -231,7 +268,7 @@ mod tests {
         assert_eq!(
             args.trim_end(),
             format!(
-                "--device /dev/sg-synthetic-fixture --into {} --keydb {} --keydb {} --keydb {}",
+                "--device /dev/sg-synthetic-fixture --into {} --parent-pipe --keydb {} --keydb {} --keydb {}",
                 dir.join("tree").display(),
                 dir.join("keydb.cfg").display(),
                 dir.join("handed-1.cfg").display(),
@@ -239,6 +276,7 @@ mod tests {
             ),
             "the worker's own key file first, then the handed ones in order"
         );
+        assert!(!dir.join(crate::reader::leftover::RECORD).exists(), "the record goes with the helper");
     }
 
     #[tokio::test]
@@ -248,6 +286,8 @@ mod tests {
             (vec![Event::End { end: End::CannotOpen, code: None }], 1, PassEnd::PassReaderCannotOpen),
             (vec![Event::End { end: End::Failed, code: Some(1) }], 1, PassEnd::PassReaderFailed),
             (vec![Event::End { end: End::Cancelled, code: None }], 1, PassEnd::PassCancelled),
+            // It refused its arguments: this helper cannot be used here.
+            (vec![Event::End { end: End::Usage, code: None }], 2, PassEnd::PassReaderUnavailable),
             // Done, but the process failed.
             (vec![Event::End { end: End::Done, code: None }], 1, PassEnd::PassReaderFailed),
             // A clean exit with no end line.
@@ -262,57 +302,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_helper_naming_more_files_than_a_disc_can_have_fails() {
+        let (tx, _rx) = crate::reader::events();
+        let mut lines = Lines::default();
+        for n in 0..=MAX_READER_FILES {
+            lines.take(&Event::File { path: format!("BDMV/STREAM/{n:06}.m2ts"), bytes_unreadable: 0, complete: true }.line(), &tx);
+        }
+        lines.take(&Event::End { end: End::Done, code: None }.line(), &tx);
+        assert_eq!(lines.files.len(), MAX_READER_FILES);
+        let copied = lines.copied(Ran::Exited(std::process::Command::new("true").status().ok()));
+        assert_eq!(copied.end, PassEnd::PassReaderFailed);
+    }
+
     #[tokio::test]
     async fn a_missing_helper_is_unavailable_and_a_garbled_or_overlong_line_fails() {
         let (dir, _) = stand_in("freemkv-missing", "exit 0\n");
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let into = dir.join("tree");
         let missing = adapter(dir.join("absent"), None);
         assert_eq!(missing.check().missing, ReaderMissing::Executable);
-        assert_eq!(missing.copy(&target(), &dir, tx.clone(), CancellationToken::new()).await.end, PassEnd::PassReaderUnavailable);
+        assert_eq!(missing.copy(&target(), &into, crate::reader::events().0, CancellationToken::new()).await.end, PassEnd::PassReaderUnavailable);
 
         let (_, garbled) = stand_in("freemkv-garbled", "echo 'E1234 something went wrong'\nexit 0\n");
-        assert_eq!(adapter(garbled, None).copy(&target(), &dir, tx.clone(), CancellationToken::new()).await.end, PassEnd::PassReaderFailed);
+        let end = adapter(garbled, None).copy(&target(), &into, crate::reader::events().0, CancellationToken::new()).await.end;
+        assert_eq!(end, PassEnd::PassReaderFailed);
 
         let (_, long) = stand_in("freemkv-long", &format!("head -c {} /dev/zero | tr '\\0' x\nexit 0\n", MAX_LINE_TEST));
-        assert_eq!(adapter(long, None).copy(&target(), &dir, tx, CancellationToken::new()).await.end, PassEnd::PassReaderFailed);
+        let end = adapter(long, None).copy(&target(), &into, crate::reader::events().0, CancellationToken::new()).await.end;
+        assert_eq!(end, PassEnd::PassReaderFailed);
     }
 
     const MAX_LINE_TEST: usize = super::super::child::MAX_LINE + 2;
 
-    #[tokio::test]
-    async fn a_cancel_stops_the_helper_s_process_group() {
-        let (dir, helper) = stand_in("freemkv-cancel", "sleep 600 &\necho $! > \"$0.child\"\nwait\n");
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        let copying = tokio::spawn(adapter(helper.clone(), None).copy(&target(), &dir, tx, cancel.clone()));
-        let pid_file = helper.with_extension("sh.child");
-        // Wait for the grandchild to be started, then stop.
-        let pid = loop {
-            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
-                break pid;
-            }
-            tokio::task::yield_now().await;
-        };
-        cancel.cancel();
-        assert_eq!(copying.await.unwrap().end, PassEnd::PassCancelled);
-        // The grandchild goes with the group. The kill is delivered
-        // asynchronously, so wait for it to be gone: no such process, or a
-        // zombie waiting to be reaped. The bound only fails the test.
-        let gone = async {
-            // SAFETY: signal 0 only checks that the process exists.
-            while unsafe { libc::kill(pid, 0) } == 0 && !is_zombie(pid) {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(60), gone).await.expect("the helper's child outlived the stop");
+    /// A stand-in helper that starts a process of its own holding the pipe,
+    /// then runs `rest`.
+    fn starting_a_child(name: &str, rest: &str) -> (PathBuf, PathBuf, PathBuf) {
+        // The record is there before anything is started; the helper goes
+        // on once its process holds the pipe.
+        let script = format!(
+            "until [ -e \"$(dirname \"$0\")/{record}\" ]; do :; done\n\
+             (: > \"$0.up\"; exec sleep 600) >/dev/null 3>\"$0.fifo\" &\n\
+             until [ -e \"$0.up\" ]; do :; done\n{rest}",
+            record = crate::reader::leftover::RECORD
+        );
+        let (dir, helper) = stand_in(name, &script);
+        let pipe = fifo(&helper);
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        (helper, pipe, into)
     }
 
-    fn is_zombie(pid: i32) -> bool {
-        std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim_start().starts_with('Z'))
-            .unwrap_or(true)
+    #[tokio::test]
+    async fn a_cancel_stops_the_helper_s_process_group() {
+        let (helper, pipe, into) = starting_a_child("freemkv-cancel", "wait\n");
+        let cancel = CancellationToken::new();
+        let copying = tokio::spawn(adapter(helper.clone(), None).copy(&target(), &into, crate::reader::events().0, cancel.clone()));
+        let (_held, closed) = tokio::task::spawn_blocking(move || opened(pipe)).await.unwrap();
+        // While it runs, its run folder records it.
+        let record = into.parent().unwrap().join(crate::reader::leftover::RECORD);
+        assert!(crate::reader::leftover::read_record(&record).is_some_and(|r| r.drive == "sr0"));
+        cancel.cancel();
+        assert_eq!(copying.await.unwrap().end, PassEnd::PassCancelled);
+        closes(closed, "the helper's child outlived the stop").await;
+        assert!(!record.exists());
+    }
+
+    #[tokio::test]
+    async fn what_the_helper_started_is_ended_when_it_exits() {
+        let out = Event::End { end: End::Done, code: None }.line();
+        let (helper, pipe, into) = starting_a_child("freemkv-exit", &format!("printf '%s' '{out}'\nexit 0\n"));
+        let copying = tokio::spawn(adapter(helper, None).copy(&target(), &into, crate::reader::events().0, CancellationToken::new()));
+        let (_held, closed) = tokio::task::spawn_blocking(move || opened(pipe)).await.unwrap();
+        assert_eq!(copying.await.unwrap().end, PassEnd::PassDone);
+        closes(closed, "the helper's child outlived the helper").await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_ends_the_helper_s_tree() {
+        let (helper, pipe, into) = starting_a_child("freemkv-drop", "wait\n");
+        let copying = tokio::spawn(adapter(helper, None).copy(&target(), &into, crate::reader::events().0, CancellationToken::new()));
+        let (_held, closed) = tokio::task::spawn_blocking(move || opened(pipe)).await.unwrap();
+        copying.abort();
+        let _ = copying.await;
+        closes(closed, "the helper's child outlived the dropped read").await;
     }
 
     #[test]

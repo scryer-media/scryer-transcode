@@ -1,6 +1,9 @@
 //! A reader's child process: started with typed arguments and a cleared
 //! environment, never through a shell, its standard output read line by
-//! line within a bound, and its whole process tree killed on a stop.
+//! line within a bound, and its whole process tree killed on a stop, when
+//! it exits and when the run is dropped. While it runs it is recorded in
+//! its run folder ([`super::leftover`]), so a worker started again after
+//! this one was killed can end it.
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -28,33 +31,79 @@ pub(crate) enum Ran {
 
 /// A command for `program` with only the variables a reader keeps, plus
 /// `env`. Standard error is discarded: outcomes come from standard output
-/// and the exit only.
-pub(crate) fn reader_command(program: &Path, args: &[std::ffi::OsString], env: &[(&str, PathBuf)]) -> tokio::process::Command {
+/// and the exit only. With `parent_pipe`, its standard input is a pipe
+/// this process holds until the child is reaped, for a reader that ends
+/// itself when the pipe closes because this process is gone.
+pub(crate) fn reader_command(program: &Path, args: &[std::ffi::OsString], env: &[(&str, PathBuf)], parent_pipe: bool) -> tokio::process::Command {
     let mut c = command(program, READER_ENV);
     c.args(args);
     for (k, v) in env {
         c.env(k, v);
     }
     c.stdout(Stdio::piped()).stderr(Stdio::null());
+    if parent_pipe {
+        c.stdin(Stdio::piped());
+    }
     // Its own tree, so a stop reaches anything it starts.
     own_tree(&mut c);
     c
 }
 
+/// Where a run is recorded while its child runs, and the drive it reads.
+pub(crate) struct Recording {
+    pub(crate) record: PathBuf,
+    pub(crate) drive: String,
+}
+
+impl Recording {
+    /// The record for a reader writing its tree into `into`, of `drive`.
+    pub(crate) fn of(into: &Path, drive: &str) -> Option<Self> {
+        super::leftover::record_for(into).map(|record| Self { record, drive: drive.to_owned() })
+    }
+}
+
+/// The record of a running child, removed when the child is reaped.
+struct Recorded(Option<PathBuf>);
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Run `cmd`, handing each line of its standard output to `on_line`, until
-/// it exits or `cancel` is cancelled.
-pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationToken, mut on_line: impl FnMut(&str)) -> Ran {
+/// it exits or `cancel` is cancelled. A child that cannot be recorded in
+/// `recording` is not run.
+pub(crate) async fn run(mut cmd: tokio::process::Command, recording: Option<Recording>, cancel: &CancellationToken, mut on_line: impl FnMut(&str)) -> Ran {
     if cancel.is_cancelled() {
         return Ran::Cancelled;
     }
     let Ok(mut child) = start(&mut cmd) else { return Ran::NotStarted };
-    let Ok(tree) = tree(&child) else {
+    // Declared after the child, so dropped first: the tree is killed while
+    // the child is not yet reaped.
+    let Ok(mut tree) = tree(&child) else {
         let _ = child.start_kill();
         let _ = child.wait().await;
         return Ran::NotStarted;
     };
+    // Dropped after the child is reaped: the record outlives the process.
+    let mut recorded = Recorded(None);
+    if let (Some(r), Some(pid)) = (recording, child.id()) {
+        match super::leftover::record(&r.record, pid, &r.drive) {
+            Ok(true) => recorded.0 = Some(r.record),
+            Ok(false) => {}
+            Err(_) => {
+                stop(&mut child, &mut tree).await;
+                return Ran::NotStarted;
+            }
+        }
+    }
+    // Held until the child is reaped; it closes when this process goes.
+    let _parent_pipe = child.stdin.take();
     let Some(stdout) = child.stdout.take() else {
-        stop(&mut child, &tree).await;
+        stop(&mut child, &mut tree).await;
         return Ran::NotStarted;
     };
     let mut out = BufReader::new(stdout);
@@ -64,7 +113,7 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationT
         let mut bounded = (&mut out).take(MAX_LINE as u64 + 1);
         let read = tokio::select! {
             _ = cancel.cancelled() => {
-                stop(&mut child, &tree).await;
+                stop(&mut child, &mut tree).await;
                 return Ran::Cancelled;
             }
             read = bounded.read_until(b'\n', &mut line) => read,
@@ -72,24 +121,31 @@ pub(crate) async fn run(mut cmd: tokio::process::Command, cancel: &CancellationT
         match read {
             Ok(0) | Err(_) => break,
             Ok(_) if !line.ends_with(b"\n") && line.len() > MAX_LINE => {
-                stop(&mut child, &tree).await;
+                stop(&mut child, &mut tree).await;
                 return Ran::Overlong;
             }
             Ok(_) => on_line(&String::from_utf8_lossy(&line)),
         }
     }
+    // Once the child has exited, whatever it started is ended with its
+    // tree before the child is reaped.
     tokio::select! {
         _ = cancel.cancelled() => {
-            stop(&mut child, &tree).await;
-            Ran::Cancelled
+            stop(&mut child, &mut tree).await;
+            return Ran::Cancelled;
         }
-        status = child.wait() => Ran::Exited(status.ok()),
+        () = tree.exited() => {}
     }
+    tree.kill();
+    let status = child.wait().await;
+    tree.reaped();
+    Ran::Exited(status.ok())
 }
 
 /// Kill the child's whole tree and wait for the child.
-async fn stop(child: &mut tokio::process::Child, tree: &Tree) {
+async fn stop(child: &mut tokio::process::Child, tree: &mut Tree) {
     tree.kill();
     let _ = child.start_kill();
     let _ = child.wait().await;
+    tree.reaped();
 }

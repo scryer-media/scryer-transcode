@@ -1,7 +1,7 @@
 //! Optical drives and navigation. Device access is blocking. Callers use
 //! a blocking task for inventory, navigation and tray operations.
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use scryer_transcode_command::DiscFile;
 use scryer_transcode_link::checkin::{Drive, DriveState, OPTICAL_CONTRACT, Optical};
@@ -61,6 +61,9 @@ pub struct Inventory {
     backend: Option<Arc<dyn DriveBackend>>,
     readers: Vec<Arc<dyn reader::ReaderAdapter>>,
     idle: watch::Sender<u64>,
+    /// Readers an earlier process of this worker left running that could
+    /// not be ended: each drive one holds is unavailable until it is gone.
+    left: Arc<Mutex<Vec<reader::leftover::Recorded>>>,
 }
 
 impl Inventory {
@@ -99,6 +102,25 @@ impl Inventory {
         Self { readers, ..self }
     }
 
+    /// Readers left running by an earlier process of this worker that
+    /// could not be ended ([`reader::leftover::Left::Running`]). Each drive
+    /// one holds is reported unavailable, and is not read, opened or
+    /// ejected, until that reader is gone; nothing else is done to it.
+    pub fn hold_for_left_readers(&self, left: Vec<reader::leftover::Recorded>) {
+        *self.left.lock().unwrap_or_else(|e| e.into_inner()) = left;
+    }
+
+    /// Whether a left reader still holds `drive`. Readers that are gone are
+    /// forgotten.
+    fn held_by_left_reader(&self, drive: &str) -> bool {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        if left.is_empty() {
+            return false;
+        }
+        left.retain(reader::leftover::Recorded::alive);
+        left.iter().any(|r| r.drive == drive)
+    }
+
     /// The adapter for a reader kind.
     pub fn reader(&self, kind: scryer_transcode_command::ReaderKind) -> Option<Arc<dyn reader::ReaderAdapter>> {
         self.readers.iter().find(|r| r.kind() == kind).cloned()
@@ -107,7 +129,13 @@ impl Inventory {
     pub fn checkin(&self) -> Optical {
         Optical {
             contract: OPTICAL_CONTRACT,
-            drives: self.backend.as_ref().map_or_else(Vec::new, |b| b.list()),
+            drives: self
+                .backend
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.list())
+                .into_iter()
+                .map(|d| if self.held_by_left_reader(&d.id) { Drive { state: DriveState::Unavailable, ..d } } else { d })
+                .collect(),
             readers: self.readers.iter().map(|r| r.check()).collect(),
         }
     }
@@ -124,6 +152,9 @@ impl Inventory {
         let streams = nav.entries.iter().filter(|e| scryer_transcode_command::disc_stream_file(&e.path));
         if !streams.map(|e| (e.path.as_str(), e.length)).eq(files.iter().map(|f| (f.path.as_str(), f.length))) {
             return Err(PassEnd::PassDiscChanged);
+        }
+        if self.held_by_left_reader(&source.drive) {
+            return Err(PassEnd::PassDiscUnreadable);
         }
         let mut target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
         target.listed_bytes = files.iter().map(|f| f.length).sum();
@@ -142,6 +173,9 @@ impl Inventory {
     }
 
     pub fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
+        if self.held_by_left_reader(drive) {
+            return Err("OPTICAL_DRIVE_BUSY");
+        }
         self.backend.as_ref().ok_or("OPTICAL_DRIVE_NOT_FOUND")?.eject(drive, generation)
     }
 
@@ -150,6 +184,10 @@ impl Inventory {
             return Err(PassEnd::PassCancelled);
         }
         let backend = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?;
+        // As for a drive reported unavailable (see `disc_end`).
+        if self.held_by_left_reader(&source.drive) {
+            return Err(PassEnd::PassDiscUnreadable);
+        }
         let folder = backend.open(&source.drive, source.generation)?;
         let result = navigation::encode(folder.as_ref(), source.fingerprint, &cancelled);
         let state = backend.state(&source.drive).ok_or(PassEnd::PassDiscRemoved)?;
