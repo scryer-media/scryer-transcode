@@ -65,13 +65,7 @@ fn drive_id(target: &Path) -> String {
             identity = port.join(rest);
         }
     }
-    // Fixed FNV-1a, independent of the standard library's hash version.
-    // This is a local resource key, never an authentication token.
-    let mut hash = 0xcbf29ce484222325_u64;
-    for &byte in identity.as_os_str().as_bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
+    crate::opaque_id(identity.as_os_str().as_bytes())
 }
 
 fn inventory(block: &Path) -> io::Result<Vec<LinuxDrive>> {

@@ -177,29 +177,8 @@ impl DriveBackend for Linux {
     fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
         let device = self.devices().find(|d| d.id == drive).ok_or("OPTICAL_DRIVE_NOT_FOUND")?;
         let current = describe(device.id.clone(), self.media(&device).ok());
-        eject_checked(&current, generation, || (self.ops.eject)(&device.device))
+        crate::eject_checked(&current, generation, || (self.ops.eject)(&device.device))
     }
-}
-
-/// Open the tray only for a ready drive holding the disc the caller saw.
-fn eject_checked(current: &Drive, generation: u64, eject: impl FnOnce() -> io::Result<()>) -> Result<(), &'static str> {
-    match current.state {
-        DriveState::Empty => return Err("OPTICAL_DISC_REMOVED"),
-        DriveState::PermissionDenied => return Err("OPTICAL_DRIVE_PERMISSION_DENIED"),
-        _ => {}
-    }
-    if current.generation != generation {
-        return Err("OPTICAL_DISC_CHANGED");
-    }
-    if current.state != DriveState::Ready {
-        return Err("OPTICAL_DISC_UNREADABLE");
-    }
-    eject().map_err(|e| match e.kind() {
-        // Mounted or locked by another program.
-        io::ErrorKind::ResourceBusy => "OPTICAL_DRIVE_BUSY",
-        io::ErrorKind::PermissionDenied => "OPTICAL_DRIVE_PERMISSION_DENIED",
-        _ => "OPTICAL_DRIVE_NOT_FOUND",
-    })
 }
 
 #[cfg(test)]
@@ -281,7 +260,7 @@ mod tests {
             opened.set(opened.get() + 1);
             r
         };
-        assert_eq!(eject_checked(&drive(DriveState::Ready, 3), 3, || open(Ok(()))), Ok(()));
+        assert_eq!(crate::eject_checked(&drive(DriveState::Ready, 3), 3, || open(Ok(()))), Ok(()));
         assert_eq!(opened.get(), 1);
         for (state, generation, code) in [
             (DriveState::Empty, 3, "OPTICAL_DISC_REMOVED"),
@@ -291,7 +270,7 @@ mod tests {
             (DriveState::Faulted, 3, "OPTICAL_DISC_UNREADABLE"),
             (DriveState::Unavailable, 3, "OPTICAL_DISC_UNREADABLE"),
         ] {
-            assert_eq!(eject_checked(&drive(state, 3), generation, || open(Ok(()))), Err(code));
+            assert_eq!(crate::eject_checked(&drive(state, 3), generation, || open(Ok(()))), Err(code));
         }
         assert_eq!(opened.get(), 1, "a refused eject never touches the tray");
         for (kind, code) in [
@@ -299,7 +278,7 @@ mod tests {
             (io::ErrorKind::PermissionDenied, "OPTICAL_DRIVE_PERMISSION_DENIED"),
             (io::ErrorKind::NotFound, "OPTICAL_DRIVE_NOT_FOUND"),
         ] {
-            assert_eq!(eject_checked(&drive(DriveState::Ready, 3), 3, || open(Err(kind.into()))), Err(code));
+            assert_eq!(crate::eject_checked(&drive(DriveState::Ready, 3), 3, || open(Err(kind.into()))), Err(code));
         }
     }
 }

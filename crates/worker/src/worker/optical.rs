@@ -68,7 +68,11 @@ pub(super) fn inventory(config: &OpticalConfig) -> Option<Inventory> {
     }
     #[cfg(target_os = "linux")]
     let native = Inventory::linux(&config.drives, scryer_transcode_optical::linux::DriveOps { status: tray_status, eject: open_tray });
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let native = Inventory::macos(&config.drives);
+    #[cfg(windows)]
+    let native = Inventory::windows(&config.drives);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let native = Inventory::default();
     Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref())))
 }

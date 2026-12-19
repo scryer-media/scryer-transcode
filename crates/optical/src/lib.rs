@@ -22,8 +22,15 @@ pub use fake::{FakeFaults, FakeGate, FakeReader};
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_backend;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 pub mod navigation;
 pub mod reader;
+#[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "the fake drive uses only the tree walk here"))]
+mod volume;
+#[cfg(any(windows, test))]
+mod windows;
 
 #[cfg(all(test, unix))]
 mod iso_fixture;
@@ -65,6 +72,26 @@ impl Inventory {
     #[cfg(any(test, feature = "optical-fake"))]
     pub fn fake(root: std::path::PathBuf) -> Self {
         Self::new(Arc::new(fake::Fake::new(root))).with_readers(vec![Arc::new(FakeReader::new(scryer_transcode_command::ReaderKind::FreeMkv))])
+    }
+
+    /// The macOS drive, through Disk Arbitration and its mounted volume.
+    /// One drive is supported. `--optical-drive` names no macOS drive, so
+    /// a list of them leaves none. Construction does no I/O; Disk
+    /// Arbitration starts on the first poll.
+    #[cfg(target_os = "macos")]
+    pub fn macos(drives: &[std::path::PathBuf]) -> Self {
+        let changes = watch::Sender::default();
+        let allowed = drives.iter().map(|d| d.to_string_lossy().into_owned()).collect();
+        Self::new(Arc::new(volume::Volumes::new(macos::Mac::new(changes.clone()), allowed, true, changes)))
+    }
+
+    /// The Windows drives of type CD-ROM, read through their drive
+    /// letters. `--optical-drive` takes letters (`E:`). Construction does
+    /// no I/O.
+    #[cfg(windows)]
+    pub fn windows(drives: &[std::path::PathBuf]) -> Self {
+        let allowed = drives.iter().map(|d| d.to_string_lossy().into_owned()).collect();
+        Self::new(Arc::new(volume::Volumes::new(windows::Win, allowed, false, watch::Sender::default())))
     }
 
     pub fn with_readers(self, readers: Vec<Arc<dyn reader::ReaderAdapter>>) -> Self {
@@ -143,4 +170,37 @@ fn disc_end(state: &Drive, generation: u64) -> Result<(), PassEnd> {
         return Err(PassEnd::PassDiscUnreadable);
     }
     Ok(())
+}
+
+/// Open the tray only for a ready drive holding the disc the caller saw.
+fn eject_checked(current: &Drive, generation: u64, eject: impl FnOnce() -> std::io::Result<()>) -> Result<(), &'static str> {
+    match current.state {
+        DriveState::Empty => return Err("OPTICAL_DISC_REMOVED"),
+        DriveState::PermissionDenied => return Err("OPTICAL_DRIVE_PERMISSION_DENIED"),
+        _ => {}
+    }
+    if current.generation != generation {
+        return Err("OPTICAL_DISC_CHANGED");
+    }
+    if current.state != DriveState::Ready {
+        return Err("OPTICAL_DISC_UNREADABLE");
+    }
+    eject().map_err(|e| match e.kind() {
+        // Mounted or locked by another program.
+        std::io::ErrorKind::ResourceBusy => "OPTICAL_DRIVE_BUSY",
+        std::io::ErrorKind::PermissionDenied => "OPTICAL_DRIVE_PERMISSION_DENIED",
+        _ => "OPTICAL_DRIVE_NOT_FOUND",
+    })
+}
+
+/// A drive's opaque id: a fixed FNV-1a hash of a platform identity that
+/// never leaves the worker, independent of the standard library's hash
+/// version. A local resource key, never a secret.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows, test)), allow(dead_code))]
+fn opaque_id(identity: &[u8]) -> String {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for &byte in identity {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }

@@ -660,6 +660,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "windows-sys",
 ]
 
 [[package]]

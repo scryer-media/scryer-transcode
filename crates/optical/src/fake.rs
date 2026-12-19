@@ -8,14 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use scryer_transcode_command::{DiscFile, MAX_DISC_FILES, ReaderKind};
+use scryer_transcode_command::{DiscFile, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Reader, ReaderMissing};
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::reader::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
-use crate::{DiscFolder, DriveBackend, navigation::contents_required};
+use crate::volume::Tree;
+use crate::{DiscFolder, DriveBackend};
 
 const ID: &str = "fake";
 
@@ -171,53 +172,13 @@ impl Drop for Folder {
     }
 }
 
-fn selected_directory(path: &str) -> bool {
-    let p = path.to_ascii_uppercase();
-    matches!(p.as_str(), "BDMV" | "VIDEO_TS" | "BDMV/PLAYLIST" | "BDMV/CLIPINF" | "BDMV/META" | "BDMV/STREAM" | "BDMV/BDJO") || p.starts_with("BDMV/META/")
-}
-
 impl DiscFolder for Folder {
     fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, PassEnd> {
-        let mut pending = vec![String::new()];
-        let mut files = Vec::new();
-        let mut directories = 0;
-        while let Some(prefix) = pending.pop() {
-            for file in fs::read_dir(self.0.root.join(&prefix)).map_err(|_| Invalid)? {
-                if cancelled() {
-                    return Err(PassEnd::PassCancelled);
-                }
-                let file = file.map_err(|_| Invalid)?;
-                let name = file.file_name().into_string().map_err(|_| Invalid)?;
-                let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-                let kind = file.file_type().map_err(|_| Invalid)?;
-                if kind.is_symlink() || !crate::navigation::valid_path(&path) {
-                    return Err(Invalid);
-                }
-                if kind.is_dir() && selected_directory(&path) {
-                    directories += 1;
-                    if directories > MAX_DISC_FILES {
-                        return Err(PassEnd::PassDiscTooLarge);
-                    }
-                    pending.push(path);
-                } else if !kind.is_dir() && contents_required(&path).is_some() {
-                    if !kind.is_file() {
-                        return Err(Invalid);
-                    }
-                    if files.len() == MAX_DISC_FILES {
-                        return Err(PassEnd::PassDiscTooLarge);
-                    }
-                    files.push(DiscFile { path, length: file.metadata().map_err(|_| Invalid)?.len() });
-                }
-            }
-        }
-        Ok(files)
+        Tree { root: self.0.root.clone() }.list(cancelled)
     }
 
     fn read(&self, path: &str) -> Result<Box<dyn Read>, PassEnd> {
-        if contents_required(path) != Some(true) {
-            return Err(Invalid);
-        }
-        Ok(Box::new(fs::File::open(self.0.root.join(path)).map_err(|_| Invalid)?))
+        Tree { root: self.0.root.clone() }.read(path)
     }
 }
 
