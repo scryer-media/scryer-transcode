@@ -239,6 +239,8 @@ pub struct FakeFaults {
     pub gate: Option<FakeGate>,
     /// Leave this file out, finishing as if it had copied everything.
     pub skip: Option<String>,
+    /// Report this file done, then call it incomplete in the final result.
+    pub retract: Option<String>,
 }
 
 /// The fake reader rings `reached` before copying `path`, then waits for
@@ -338,7 +340,8 @@ async fn copy_tree(
         if !faults.no_file_events {
             let _ = events.send(ReaderEvent::FileDone { path: path.clone(), bytes_unreadable });
         }
-        results.push(FileResult { path, complete: true, bytes_unreadable });
+        let complete = faults.retract.as_deref() != Some(path.as_str());
+        results.push(FileResult { path, complete, bytes_unreadable });
     }
     Ok(Copied { end: PassEnd::PassDone, files: results })
 }

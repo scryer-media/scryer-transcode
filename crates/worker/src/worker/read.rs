@@ -247,10 +247,13 @@ impl Worker {
                 results[index] = Some((file.complete, file.bytes_unreadable));
             }
         }
+        // The final result wins over a file event. A file already up that
+        // it does not call complete stands, damaged in an unknown range;
+        // one not up yet fails the read.
         for (index, result) in results.into_iter().enumerate() {
             match result {
                 Some((true, bytes)) => c.set_unreadable(index, bytes),
-                _ if c.uploaded[index] => {}
+                _ if c.uploaded[index] => c.set_unreadable(index, None),
                 _ => return PassEnd::PassReaderFailed,
             }
         }

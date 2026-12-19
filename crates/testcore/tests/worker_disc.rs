@@ -42,6 +42,9 @@ enum Case {
     Damaged,
     /// The worker has no reader at all.
     NoReader,
+    /// FreeMKV reports a file done, then its final result calls it
+    /// incomplete: the uploaded file stands, damaged in an unknown range.
+    Retracted,
 }
 
 const FIRST: &str = "BDMV/STREAM/00001.m2ts";
@@ -73,6 +76,7 @@ impl Case {
             Case::Removed => free.faults.gate = Some(gate.clone()),
             Case::Damaged => free.faults.refuse = Some(PassEnd::PassDiscUnreadable),
             Case::NoReader => return Some(vec![]),
+            Case::Retracted => free.faults.retract = Some(SECOND.into()),
             _ => return None,
         }
         Some(vec![free, make])
@@ -209,13 +213,19 @@ async fn run(case: Case, gate: Arc<Barrier>) {
         held.open.notify_one();
     }
     if case.uploads_first() {
-        core.wait_for(LIMIT, |e| match e {
-            Event::BlockHeld { job, target: Target::Disc { run: 1, index: 0 }, .. } if job == "read" => Some(()),
-            Event::Report { job, report, .. } if job == "read" => panic!("{case:?} ended before upload: {:?}", report.end),
-            _ => None,
+        // The drive reports Reading while the read job holds it.
+        let (mut reading, mut first_held) = (false, false);
+        core.wait_for(LIMIT, |e| {
+            match e {
+                Event::CheckIn(c) => reading |= c.optical.is_some_and(|o| o.drives.iter().any(|d| d.id == source.drive && d.state == DriveState::Reading)),
+                Event::BlockHeld { job, target: Target::Disc { run: 1, index: 0 }, .. } if job == "read" => first_held = true,
+                Event::Report { job, report, .. } if job == "read" => panic!("{case:?} ended before upload: {:?}", report.end),
+                _ => {}
+            }
+            (reading && first_held).then_some(())
         })
         .await
-        .expect("first stream held");
+        .expect("first stream held while the drive reads");
         assert_eq!(fs::read(tree.join("00001.m2ts")).unwrap(), first);
         if case == Case::Damage {
             // A reader without file events holds every file until it ends.
@@ -273,6 +283,13 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderFailed }]);
                 assert_eq!(uploaded, [first.clone()]);
+            }
+            Case::Retracted => {
+                assert_eq!(report.end, PassEnd::PassDiscUnreadable);
+                assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
+                assert_eq!(report.unreadable, [Unreadable { index: 1, bytes: None }]);
+                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDiscUnreadable }]);
+                assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
             Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader => {
                 let end = match case {
@@ -361,7 +378,8 @@ async fn five_concurrent_disc_reads_resume_cancel_and_fail_independently() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_falls_back_only_when_it_failed_and_nothing_was_accepted() {
     tokio::time::timeout(LIMIT, async {
-        let cases = [Case::FallBack, Case::FailAfterAccepted, Case::Unregistered, Case::Incomplete, Case::Removed, Case::Damaged, Case::NoReader];
+        let cases =
+            [Case::FallBack, Case::FailAfterAccepted, Case::Unregistered, Case::Incomplete, Case::Removed, Case::Damaged, Case::NoReader, Case::Retracted];
         let gate = Arc::new(Barrier::new(cases.iter().filter(|c| c.uploads_first()).count()));
         let mut readers = tokio::task::JoinSet::new();
         for case in cases {
