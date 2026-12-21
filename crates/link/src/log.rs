@@ -437,30 +437,56 @@ impl Ring {
 
 /// Text cleaning at the source. Every record the worker builds goes
 /// through [`Redactor::clean`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Redactor {
-    /// Longest first, so a secret containing another is replaced whole.
-    secrets: Vec<String>,
+    /// Each secret once, with how many registrations hold it; longest
+    /// first, so a secret containing another is replaced whole. Zeroed when
+    /// forgotten and when dropped.
+    secrets: Vec<(zeroize::Zeroizing<String>, usize)>,
     /// Spellings of the scratch folder, longest first.
     scratch_roots: Vec<String>,
 }
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Redactor").field("secrets", &self.secrets.len()).field("scratch_roots", &self.scratch_roots).finish()
+    }
+}
+
+/// Shortest text [`Redactor::add_secret`] takes as a secret: shorter is too
+/// likely to match ordinary text and too short to be a secret worth the
+/// name.
+pub const MIN_SECRET: usize = 8;
 
 /// What a secret becomes.
 pub const REDACTED: &str = "[redacted]";
 
 impl Redactor {
-    /// Text that must never appear in a record (shorter than 8 bytes is
-    /// refused: too likely to match ordinary text and too short to be a
-    /// secret worth the name).
+    /// Text that must never appear in a record (shorter than
+    /// [`MIN_SECRET`] is refused). Each call is one registration: the same
+    /// text registered twice, for two reasons, stays until it is forgotten
+    /// twice.
     pub fn add_secret(&mut self, s: &str) {
-        if s.len() >= 8 && !self.secrets.iter().any(|x| x == s) {
-            self.secrets.push(s.to_string());
-            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        if s.len() < MIN_SECRET {
+            return;
+        }
+        match self.secrets.iter_mut().find(|(x, _)| x.as_str() == s) {
+            Some((_, held)) => *held += 1,
+            None => {
+                self.secrets.push((zeroize::Zeroizing::new(s.to_string()), 1));
+                self.secrets.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+            }
         }
     }
 
+    /// Ends one registration of `s`; the text is redacted until the last
+    /// one ends, then zeroed.
     pub fn forget_secret(&mut self, s: &str) {
-        self.secrets.retain(|x| x != s);
+        let Some(i) = self.secrets.iter().position(|(x, _)| x.as_str() == s) else { return };
+        match self.secrets.get_mut(i) {
+            Some((_, held)) if *held > 1 => *held -= 1,
+            _ => drop(self.secrets.remove(i)),
+        }
     }
 
     /// The scratch folder's absolute path, shown as `<scratch>`.
@@ -480,7 +506,7 @@ impl Redactor {
 
     pub fn clean(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for s in &self.secrets {
+        for (s, _) in &self.secrets {
             if out.contains(s.as_str()) {
                 out = out.replace(s.as_str(), REDACTED);
             }
@@ -706,6 +732,25 @@ mod tests {
         assert!(r.clean("a short word").contains("short"), "secrets under 8 bytes are not registered");
         r.forget_secret(route);
         assert!(r.clean(route).contains(route));
+    }
+
+    #[test]
+    fn a_secret_registered_twice_stays_until_forgotten_twice() {
+        let mut r = Redactor::default();
+        let token = "enrolment-fixture-token";
+        r.add_secret(token);
+        // The same text registered again for another reason, then dropped
+        // for that reason: the first registration still holds it.
+        r.add_secret(token);
+        r.forget_secret(token);
+        assert_eq!(r.clean(&format!("a {token} b")), format!("a {REDACTED} b"));
+        r.forget_secret(token);
+        assert_eq!(r.clean(&format!("a {token} b")), format!("a {token} b"));
+        // Forgetting what is not held changes nothing.
+        r.forget_secret(token);
+        r.add_secret(token);
+        assert_eq!(r.clean(token), REDACTED);
+        assert!(!format!("{r:?}").contains(token), "Debug shows no secret");
     }
 
     /// A secret inside a longer one is replaced with it whole, whichever

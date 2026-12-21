@@ -181,11 +181,13 @@ impl Worker {
         if key.is_none() {
             self.makemkv_keyed.set(None);
         }
+        // One registration with the log per key held: the new one's before
+        // the old one's ends, so a key handed again stays redacted.
         if let Some(k) = &key {
             self.log.add_secret(k.expose());
         }
         let previous = std::mem::replace(&mut *self.makemkv_handed.locked(), key.clone());
-        if let Some(old) = previous.filter(|old| key.as_ref() != Some(old)) {
+        if let Some(old) = previous {
             self.log.forget_secret(old.expose());
         }
         let state = self.cfg.state.clone();
@@ -456,6 +458,28 @@ mod tests {
         })
         .await
         .expect("the key was taken");
+    }
+
+    /// A key Scryer hands that equals another secret the log holds, then
+    /// replaced or handed again, leaves that secret redacted.
+    #[tokio::test]
+    async fn a_handed_key_never_unregisters_another_secret() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (dir, w, stop, captured) = worker("makemkv-key-shared", false, true, true).await;
+            let enrolment = "T-synthetic-enrolment-fixture";
+            w.log.add_secret(enrolment);
+            let same = MakeMkvKey::parse(enrolment).unwrap();
+            w.take_makemkv_key(Some(same.clone())).await;
+            w.take_makemkv_key(Some(same)).await;
+            w.take_makemkv_key(Some(key())).await;
+            w.take_makemkv_key(None).await;
+            w.log.info("worker::link", format!("dialling with {enrolment}"));
+            assert!(!captured.text().contains(enrolment), "the other secret was logged");
+            stop.cancel();
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .await
+        .expect("the keys were taken");
     }
 
     /// A first start with a key of the worker's own and no state folder yet:
