@@ -506,6 +506,13 @@ pub enum PassEnd {
     /// worker's bound; nothing was encoded. A source too slow to sample is
     /// a fault, never taken as a class.
     PassFieldScanTimedOut,
+    /// A disc title read: a requested title maps to no single title of
+    /// MakeMKV's scan, so it was not read ([`crate::titles::TitleUnmapped`]
+    /// says why for each); every other title was tried.
+    PassTitleNotMapped,
+    /// A disc title read: a requested title's MKV, or MakeMKV's estimate of
+    /// it, is larger than the request's `max_bytes`, so it was not sent.
+    PassTitleTooLarge,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -540,6 +547,8 @@ impl PassEnd {
         PassEnd::PassReaderAuthRefused,
         PassEnd::PassReaderDriveUnresolved,
         PassEnd::PassFieldScanTimedOut,
+        PassEnd::PassTitleNotMapped,
+        PassEnd::PassTitleTooLarge,
         PassEnd::Unknown,
     ];
 
@@ -572,6 +581,8 @@ impl PassEnd {
             PassEnd::PassReaderAuthRefused => "PASS_READER_AUTH_REFUSED",
             PassEnd::PassReaderDriveUnresolved => "PASS_READER_DRIVE_UNRESOLVED",
             PassEnd::PassFieldScanTimedOut => "PASS_FIELD_SCAN_TIMED_OUT",
+            PassEnd::PassTitleNotMapped => "PASS_TITLE_NOT_MAPPED",
+            PassEnd::PassTitleTooLarge => "PASS_TITLE_TOO_LARGE",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -703,6 +714,15 @@ pub struct PassReport {
     /// before the samples were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,
+    /// With a `disc_title_scan` pass that read MakeMKV's scan: its titles.
+    /// `None` for other passes and from a worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_scan: Option<crate::titles::TitleScan>,
+    /// With a `disc_title_read` pass: one result per requested title, in
+    /// request order, once the pass got as far as the titles. Empty for
+    /// other passes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub titles: Vec<crate::titles::TitleResult>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -947,6 +967,13 @@ impl PassReport {
         if let Some(r) = &self.ran {
             r.validate()?;
         }
+        if let Some(scan) = &self.title_scan {
+            scan.validate()?;
+        }
+        crate::titles::validate_results(&self.titles)?;
+        if self.end == PassEnd::PassDone && self.titles.iter().any(|t| t.outcome != crate::titles::TitleOutcome::Done) {
+            return bad("successful pass with a title not done".into());
+        }
         Ok(())
     }
 
@@ -987,10 +1014,7 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive job carries a file source"))
         }
-        Push::Pass { spec, keep_from, mapped, .. }
-            if matches!(spec.kind, scryer_transcode_command::PassKind::DiscNavigation | scryer_transcode_command::PassKind::DiscRead)
-                && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) =>
-        {
+        Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
         }
         Push::Eject { drive, request, .. } if !crate::api::valid_id(drive) || !crate::api::valid_id(request) || !attachment.is_empty() => {
@@ -1101,6 +1125,7 @@ mod tests {
             threads: None,
             source: Some(Source { format: SourceFormat::Mov, seek_cs: 350, probe: None, video_codec: None }),
             disc_read: None,
+            title_read: None,
             stills: None,
             preview_clip: None,
             video: None,
@@ -1220,6 +1245,98 @@ mod tests {
         r.unreadable.clear();
         r.tried.push(r.tried[0]);
         assert!(r.encode().is_err());
+    }
+
+    #[test]
+    fn title_reports_travel_and_older_cores_pass_them_by() {
+        use crate::titles::{ScannedSource, ScannedTitle, TitleOutcome, TitleResult, TitleScan, TitleUnmapped};
+        let mut scan = report("");
+        scan.end = PassEnd::PassDone;
+        scan.exit_code = Some(0);
+        scan.title_scan = Some(TitleScan {
+            count: 1,
+            titles: vec![ScannedTitle {
+                index: 5,
+                source: ScannedSource::Playlist { number: 1, part: None },
+                clips: Some(vec![13, 14]),
+                duration_ms: Some(8_532_000),
+                chapters: Some(29),
+                bytes: Some(1 << 30),
+                named: true,
+            }],
+        });
+        let bytes = scan.encode().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["title_scan"]["titles"][0]["source"], serde_json::json!({"kind": "playlist", "number": 1}));
+        assert_eq!(PassReport::decode(&bytes).unwrap(), scan);
+        assert!(json.get("titles").is_none(), "no results on a scan");
+
+        let mut read = report("");
+        read.reader = Some(ReaderKind::MakeMkv);
+        read.end = PassEnd::PassTitleNotMapped;
+        read.tried = vec![ReaderAttempt { reader: ReaderKind::MakeMkv, end: read.end }];
+        read.titles = vec![
+            TitleResult { index: 0, outcome: TitleOutcome::Done, unmapped: None, bytes: Some(9), makemkv_title: Some(5) },
+            TitleResult { index: 1, outcome: TitleOutcome::NotMapped, unmapped: Some(TitleUnmapped::ClipNotOffered), bytes: None, makemkv_title: None },
+        ];
+        read.unreadable = vec![Unreadable { index: 0, bytes: None }];
+        let bytes = read.encode().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["end"], "PASS_TITLE_NOT_MAPPED");
+        assert_eq!(json["titles"][1], serde_json::json!({"index": 1, "outcome": "not_mapped", "unmapped": "clip_not_offered"}));
+        assert_eq!(PassReport::decode(&bytes).unwrap(), read);
+        // A core from before the titles reads a failed pass of an end it
+        // does not know and passes the new fields by.
+        #[derive(Deserialize)]
+        struct OlderReport {
+            end: OlderEnd,
+            unreadable: Vec<Unreadable>,
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        enum OlderEnd {
+            PassDone,
+            #[serde(other)]
+            Unknown,
+        }
+        let older: OlderReport = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(older.end, OlderEnd::Unknown);
+        assert_eq!(older.unreadable.len(), 1);
+        for end in [PassEnd::PassTitleNotMapped, PassEnd::PassTitleTooLarge] {
+            assert_eq!(serde_json::to_value(end).unwrap(), end.code());
+        }
+        // A pass cannot be done with a title that is not.
+        read.end = PassEnd::PassDone;
+        read.tried[0].end = PassEnd::PassDone;
+        read.unreadable.clear();
+        assert_eq!(read.encode().unwrap_err().kind(), ErrorKind::ReportInvalid);
+        read.titles[1] = TitleResult { index: 0, ..read.titles[0].clone() };
+        assert_eq!(read.encode().unwrap_err().kind(), ErrorKind::ReportInvalid, "a request reported twice");
+        read.titles.pop();
+        assert!(read.encode().is_ok());
+        // An old worker's report decodes with neither field.
+        let old = br#"{"end":"PASS_DONE","detail":"","exit_code":0,"wall_ms":1,"peak_scratch_bytes":0,"cache":{"kept_units":0,"kept_bytes":0,"kept_served_bytes":0,"crc_dropped":0,"unvouched":0,"spill_failed":0,"crc_exchange_bytes":0,"refetch_bytes":0,"read_bytes":0,"served_bytes":0,"peak_loose_units":0,"loose_bound_units":0,"peak_held_units":0,"hold_cap_units":0,"hold_released":0,"peak_spill_bytes":0}}"#;
+        let old = PassReport::decode(old).unwrap();
+        assert!(old.title_scan.is_none() && old.titles.is_empty());
+    }
+
+    /// A title pass is a drive pass: it carries no file source, and a
+    /// worker from before it refuses the kind it does not know.
+    #[test]
+    fn title_passes_are_drive_passes_and_older_workers_refuse_them() {
+        let spec: PassSpec =
+            serde_json::from_str(r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"playlist","number":1},"clips":[1],"max_bytes":1}]}}"#)
+                .unwrap();
+        assert!(spec.validate().is_ok());
+        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None };
+        assert!(validate_push(&pass(None), &[]).is_ok());
+        assert!(validate_push(&pass(Some(1)), &[]).is_err());
+        assert!(validate_push(&pass(None), &[1]).is_err());
+        // What a worker that knows neither the kind nor the field makes of
+        // it: an unknown kind it refuses before anything runs.
+        let later: PassSpec = serde_json::from_str(r#"{"kind":"disc_title_later","title_later":{"x":1}}"#).unwrap();
+        assert_eq!(later.kind, scryer_transcode_command::PassKind::Unknown);
+        assert_eq!(later.validate().unwrap_err().code, scryer_transcode_command::codes::SPEC);
     }
 
     #[test]
@@ -1452,6 +1569,8 @@ mod tests {
             hashes_unverified: false,
             carried: None,
             fields: None,
+            title_scan: None,
+            titles: vec![],
         }
     }
 

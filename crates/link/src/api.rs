@@ -142,6 +142,12 @@ pub enum Target {
     Clip {
         run: u32,
     },
+    /// The MKV of title request `index` of a disc title read:
+    /// `r<run>-t<index>`.
+    Title {
+        run: u32,
+        index: u32,
+    },
 }
 
 impl Target {
@@ -155,6 +161,7 @@ impl Target {
             Self::Disc { run, index } => format!("r{run}-d{index}"),
             Self::Still { run, index } => format!("r{run}-s{index}"),
             Self::Clip { run } => format!("r{run}-clip"),
+            Self::Title { run, index } => format!("r{run}-t{index}"),
         }
     }
 
@@ -173,6 +180,9 @@ impl Target {
         if let Some(s) = what.strip_prefix('d') {
             return Some(Self::Disc { run, index: small(s, scryer_transcode_command::MAX_DISC_FILES as u32)? });
         }
+        if let Some(s) = what.strip_prefix('t') {
+            return Some(Self::Title { run, index: small(s, scryer_transcode_command::MAX_READ_TITLES as u32)? });
+        }
         if let Some(s) = what.strip_prefix('s') {
             return Some(Self::Still { run, index: small(s, MAX_SEGMENTS)? });
         }
@@ -188,7 +198,8 @@ impl Target {
             | Self::Navigation { run }
             | Self::Disc { run, .. }
             | Self::Still { run, .. }
-            | Self::Clip { run } => run,
+            | Self::Clip { run }
+            | Self::Title { run, .. } => run,
         }
     }
 }
@@ -364,6 +375,7 @@ mod tests {
             Route::UploadFinish { job: "job_1".into(), target: Target::Disc { run: 3, index: 99_999 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },
+            Route::UploadFinish { job: "job_1".into(), target: Target::Title { run: 6, index: 255 } },
             Route::Crcs { handle: "h".into() },
             Route::Report { job: "job_1".into(), run: 3 },
             Route::Park { job: "job_1".into() },
@@ -398,6 +410,9 @@ mod tests {
             ("PUT", "/v1/up/j/r0-cmp-other?offset=0"),
             ("PUT", "/v1/up/j/r0-cmp-source-1?offset=0"),
             ("PUT", "/v1/up/j/r0-x?offset=0"),
+            ("PUT", "/v1/up/j/r0-t256?offset=0"),
+            ("PUT", "/v1/up/j/r0-t01?offset=0"),
+            ("PUT", "/v1/up/j/r0-t?offset=0"),
             ("PUT", &format!("/v1/up/j/r0-v1?offset={}", MAX_OUTPUT_BYTES + 1)),
             ("POST", "/v1/up/j/r0-side"),
             ("POST", "/v1/report/j/00"),

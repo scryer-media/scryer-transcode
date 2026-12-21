@@ -37,6 +37,7 @@ pub mod park;
 pub mod pass;
 pub mod record;
 pub mod text;
+pub mod titles;
 pub mod version;
 
 pub use crypto::{Identity, crc64, fingerprint, worker_id};

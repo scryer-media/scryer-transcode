@@ -680,6 +680,15 @@ pub struct Optical {
     pub drives: Vec<Drive>,
 }
 
+impl Optical {
+    /// Whether the worker reads chosen disc titles with MakeMKV
+    /// (`disc_title_scan` and `disc_title_read` passes): its MakeMKV reader
+    /// says so. Whether that reader is ready is checked when the pass runs.
+    pub fn title_read(&self) -> bool {
+        self.readers.iter().any(|r| r.title_read && r.kind == ReaderKind::MakeMkv)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reader {
     pub kind: ReaderKind,
@@ -693,6 +702,11 @@ pub struct Reader {
     /// (`Push::MakeMkvKey`) only to a worker whose MakeMKV reader sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<Registration>,
+    /// The reader reads chosen titles of a Blu-ray or UHD disc, each as an
+    /// MKV remux (MakeMKV only). Absent, so false, from workers built
+    /// before it; a core ignores it if built before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_read: bool,
 }
 
 /// Where a reader's registration comes from.
@@ -1060,8 +1074,22 @@ pub(crate) mod tests {
         Optical {
             contract: OPTICAL_CONTRACT,
             readers: vec![
-                Reader { kind: ReaderKind::FreeMkv, version: Some("1".into()), ready: true, missing: ReaderMissing::None, registration: None },
-                Reader { kind: ReaderKind::MakeMkv, version: None, ready: false, missing: ReaderMissing::Registration, registration: Some(Registration::None) },
+                Reader {
+                    kind: ReaderKind::FreeMkv,
+                    version: Some("1".into()),
+                    ready: true,
+                    missing: ReaderMissing::None,
+                    registration: None,
+                    title_read: false,
+                },
+                Reader {
+                    kind: ReaderKind::MakeMkv,
+                    version: None,
+                    ready: false,
+                    missing: ReaderMissing::Registration,
+                    registration: Some(Registration::None),
+                    title_read: false,
+                },
             ],
             drives: vec![Drive {
                 id: "drive-1".into(),
@@ -1112,7 +1140,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_readers_registration_source_travels_and_older_peers_still_decode() {
-        let reader = |registration| Reader { kind: ReaderKind::MakeMkv, version: None, ready: true, missing: ReaderMissing::None, registration };
+        let reader =
+            |registration| Reader { kind: ReaderKind::MakeMkv, version: None, ready: true, missing: ReaderMissing::None, registration, title_read: false };
         for (source, wire) in [(Registration::None, "none"), (Registration::Worker, "worker"), (Registration::Core, "core")] {
             let json = serde_json::to_value(reader(Some(source))).unwrap();
             assert_eq!(json["registration"], wire);
@@ -1144,6 +1173,45 @@ pub(crate) mod tests {
         let bytes = c.encode().unwrap();
         let older: OlderCheckIn = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(older.optical.unwrap().readers.iter().map(|r| r.ready).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(CheckIn::decode(&bytes).unwrap(), c);
+    }
+
+    #[test]
+    fn title_read_capability_travels_and_older_peers_pass_it_by() {
+        let mut o = optical();
+        assert!(!o.title_read());
+        assert!(serde_json::to_value(&o).unwrap()["readers"][1].get("title_read").is_none(), "false is not sent");
+        o.readers[0].title_read = true;
+        assert!(!o.title_read(), "only MakeMKV reads titles");
+        o.readers[1].title_read = true;
+        assert!(o.title_read());
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["readers"][1]["title_read"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json).unwrap(), o);
+        // A worker from before the field: no title reads.
+        let old = r#"{"kind":"make_mkv","ready":true,"missing":"none"}"#;
+        assert!(!serde_json::from_str::<Reader>(old).unwrap().title_read);
+        // A core from before the field decodes a check-in that carries it.
+        #[derive(Deserialize)]
+        struct OlderReader {
+            ready: bool,
+        }
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            contract: u32,
+            readers: Vec<OlderReader>,
+        }
+        #[derive(Deserialize)]
+        struct OlderCheckIn {
+            optical: Option<OlderOptical>,
+        }
+        let mut c = sample();
+        c.optical = Some(o);
+        let bytes = c.encode().unwrap();
+        let older: OlderCheckIn = serde_json::from_slice(&bytes).unwrap();
+        let older = older.optical.unwrap();
+        assert_eq!(older.contract, OPTICAL_CONTRACT);
+        assert_eq!(older.readers.iter().map(|r| r.ready).collect::<Vec<_>>(), [true, false]);
         assert_eq!(CheckIn::decode(&bytes).unwrap(), c);
     }
 

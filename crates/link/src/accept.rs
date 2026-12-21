@@ -196,6 +196,10 @@ enum RunTargets {
     /// A stills pass of this many sheets (or, untiled, one frame).
     Stills(u32),
     Clip,
+    /// A disc title read: each title's most bytes, by request index.
+    Titles(Vec<u64>),
+    /// A disc title scan: no upload.
+    TitleScan,
 }
 
 impl RunTargets {
@@ -206,6 +210,31 @@ impl RunTargets {
             Target::Disc { index, .. } => matches!(self, Self::Disc(sizes) if (index as usize) < sizes.len()),
             Target::Still { index, .. } => matches!(self, Self::Stills(sheets) if index < *sheets),
             Target::Clip { .. } => matches!(self, Self::Clip),
+            Target::Title { index, .. } => matches!(self, Self::Titles(caps) if (index as usize) < caps.len()),
+        }
+    }
+}
+
+/// What a disc upload's finish must say about its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileLength {
+    /// A listed disc file: exactly this.
+    Exact(u64),
+    /// A title's MKV: at most this, its size unknown in advance.
+    AtMost(u64),
+}
+
+impl FileLength {
+    fn most(self) -> u64 {
+        match self {
+            Self::Exact(n) | Self::AtMost(n) => n,
+        }
+    }
+
+    fn fits(self, size: u64) -> bool {
+        match self {
+            Self::Exact(n) => size == n,
+            Self::AtMost(n) => size <= n,
         }
     }
 }
@@ -228,10 +257,14 @@ impl JobLease {
         self.runs.get(&target.run()).is_some_and(|targets| targets.allows(target))
     }
 
-    fn file_length(&self, target: Target) -> Option<u64> {
-        let Target::Disc { run, index } = target else { return None };
-        let RunTargets::Disc(sizes) = self.runs.get(&run)? else { return None };
-        sizes.get(index as usize).copied()
+    /// What a disc target's finish must say: a listed file's exact
+    /// length, or at most a title's cap. Both need a BLAKE3 digest.
+    fn file_length(&self, target: Target) -> Option<FileLength> {
+        match (target, self.runs.get(&target.run())?) {
+            (Target::Disc { index, .. }, RunTargets::Disc(sizes)) => sizes.get(index as usize).copied().map(FileLength::Exact),
+            (Target::Title { index, .. }, RunTargets::Titles(caps)) => caps.get(index as usize).copied().map(FileLength::AtMost),
+            _ => None,
+        }
     }
 
     /// Fail target `t` of this job and stop counting its pending blocks.
@@ -432,7 +465,7 @@ impl Leases {
     /// check-in. Drive jobs have an empty handle, zero source bytes and a
     /// fresh lease per run. Repeating the same grant resumes its uploads.
     pub fn allow_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, checkin: &crate::checkin::CheckIn) -> bool {
-        let optical = !checkin.optical_off && checkin.optical.as_ref().is_some_and(|o| o.contract == crate::checkin::OPTICAL_CONTRACT);
+        let optical = checkin.optical.as_ref().filter(|o| !checkin.optical_off && o.contract == crate::checkin::OPTICAL_CONTRACT);
         Self::pass_targets(spec, optical, checkin.previews).is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
@@ -441,20 +474,41 @@ impl Leases {
     /// as [`allow_pass`](Self::allow_pass) would grant it.
     pub fn allow_disc_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
         spec.kind == PassKind::DiscRead
-            && Self::pass_targets(spec, optical.contract == crate::checkin::OPTICAL_CONTRACT, false).is_some_and(|t| self.allow_targets(worker, job, run, t))
+            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false)
+                .is_some_and(|t| self.allow_targets(worker, job, run, t))
+    }
+
+    /// Authorize a validated disc title scan or title read from the
+    /// enabled optical inventory when the caller retains only this section
+    /// of the check-in, as [`allow_pass`](Self::allow_pass) would grant
+    /// it: only a worker whose reader says it can read titles.
+    pub fn allow_title_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
+        matches!(spec.kind, PassKind::DiscTitleScan | PassKind::DiscTitleRead)
+            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false)
+                .is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
     /// The targets a validated pass opens, given whether the worker reads
     /// discs and makes previews; `None` when it opens none.
-    fn pass_targets(spec: &PassSpec, optical: bool, previews: bool) -> Option<RunTargets> {
+    fn pass_targets(spec: &PassSpec, optical: Option<&crate::checkin::Optical>, previews: bool) -> Option<RunTargets> {
+        let titles = optical.is_some_and(|o| o.title_read());
+        let optical = optical.is_some();
         spec.validate().ok()?;
         Some(match spec.kind {
             PassKind::DiscNavigation if optical => RunTargets::Navigation,
             PassKind::DiscRead if optical => RunTargets::Disc(spec.disc_read.as_ref()?.files.iter().map(|f| f.length).collect()),
             PassKind::Stills if previews => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
             PassKind::PreviewClip if previews => RunTargets::Clip,
+            PassKind::DiscTitleScan if titles => RunTargets::TitleScan,
+            PassKind::DiscTitleRead if titles => RunTargets::Titles(spec.title_read.as_ref()?.titles.iter().map(|t| t.max_bytes).collect()),
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
-            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => return None,
+            PassKind::DiscNavigation
+            | PassKind::DiscRead
+            | PassKind::Stills
+            | PassKind::PreviewClip
+            | PassKind::DiscTitleScan
+            | PassKind::DiscTitleRead
+            | PassKind::Unknown => return None,
         })
     }
 
@@ -473,6 +527,8 @@ impl Leases {
             RunTargets::Navigation => drive && j.budget <= crate::api::MAX_NAVIGATION_BYTES,
             RunTargets::Disc(sizes) => drive && j.budget <= MAX_OUTPUT_BYTES && sizes.iter().sum::<u64>() == j.budget,
             RunTargets::Stills(_) | RunTargets::Clip => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
+            RunTargets::Titles(caps) => drive && j.budget <= MAX_OUTPUT_BYTES && caps.iter().try_fold(0u64, |a, &c| a.checked_add(c)) == Some(j.budget),
+            RunTargets::TitleScan => drive && j.budget == 0,
         };
         if valid {
             j.runs.insert(run, targets);
@@ -641,8 +697,8 @@ impl Leases {
         let Some(end) = offset.checked_add(len).filter(|e| *e <= MAX_OUTPUT_BYTES) else {
             return Err(LinkError::new(ErrorKind::UploadQuota, "past the largest output"));
         };
-        if j.file_length(up.target).is_some_and(|size| end > size) {
-            return Err(LinkError::new(ErrorKind::UploadQuota, "past the listed disc file length"));
+        if j.file_length(up.target).is_some_and(|l| end > l.most()) {
+            return Err(LinkError::new(ErrorKind::UploadQuota, "past the listed disc file length or title cap"));
         }
         let budget = j.budget;
         let fresh = TargetState::new();
@@ -706,10 +762,10 @@ impl Leases {
         let j =
             st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
         let file_length = j.file_length(up.target);
-        if file_length.is_some_and(|size| fin.size != size || fin.blake3.is_none()) {
-            return Err(mismatch("disc finish needs the listed length and a digest"));
+        if file_length.is_some_and(|l| !l.fits(fin.size) || fin.blake3.is_none()) {
+            return Err(mismatch("disc finish needs the listed length or a size within the title cap, and a digest"));
         }
-        let may_be_empty = matches!(up.target, Target::Side { .. }) || file_length == Some(0);
+        let may_be_empty = matches!(up.target, Target::Side { .. }) || file_length == Some(FileLength::Exact(0));
         let Some(t) = j.targets.get_mut(&up.target) else {
             if fin.size != 0 || !may_be_empty {
                 return Err(mismatch(&format!("no block was received, the finish says {}", fin.size)));
@@ -1260,6 +1316,57 @@ mod tests {
         let mut c = crate::checkin::tests::sample();
         c.optical = Some(optical);
         assert!(l.allow_pass(W, "read", 0, &read, &c));
+    }
+
+    /// A title read opens one capped target per request only on a worker
+    /// whose MakeMKV says it reads titles; each finish is at most its cap
+    /// and carries a digest. A title scan opens none.
+    #[test]
+    fn title_targets_are_capped_and_need_the_capability() {
+        let mut optical = crate::checkin::tests::optical();
+        let read = optical_spec(
+            r#"{"kind":"disc_title_read","title_read":{"titles":[
+            {"source":{"kind":"playlist","number":1},"clips":[13,14],"max_bytes":10},
+            {"source":{"kind":"clip","number":23},"clips":[23],"max_bytes":4}]}}"#,
+        );
+        let scan = optical_spec(r#"{"kind":"disc_title_scan"}"#);
+        let l = leases();
+        let grant = |job: &str, budget| l.grant(W, JobGrant { job: job.into(), handle: String::new(), size: 0, output_budget: budget });
+        let title = |index| Route::UploadFinish { job: "read".into(), target: Target::Title { run: 0, index } };
+        grant("read", 14);
+        assert!(!l.allow_title_pass(W, "read", 0, &read, &optical), "no reader says it reads titles");
+        let mut c = crate::checkin::tests::sample();
+        c.optical = Some(optical.clone());
+        assert!(!l.allow_pass(W, "read", 0, &read, &c));
+        optical.readers[1].title_read = true;
+        assert!(!l.allow_disc_read(W, "read", 0, &read, &optical), "not a whole-disc read");
+        let mut stale = optical.clone();
+        stale.contract += 1;
+        assert!(!l.allow_title_pass(W, "read", 0, &read, &stale));
+        grant("read", 15);
+        assert!(!l.allow_title_pass(W, "read", 0, &read, &optical), "the budget is the caps' sum");
+        grant("read", 14);
+        assert!(l.authorize(W, title(0)).is_err());
+        assert!(l.allow_title_pass(W, "read", 0, &read, &optical));
+        assert!(l.authorize(W, title(2)).is_err());
+        assert!(l.authorize(W, Route::UploadFinish { job: "read".into(), target: Target::Disc { run: 0, index: 0 } }).is_err());
+        let Authorized::UploadFinish { upload } = l.authorize(W, title(1)).unwrap() else { panic!() };
+        assert_eq!(l.admit(&upload, 0, 5).err().unwrap().kind(), ErrorKind::UploadQuota, "past the title's cap");
+        l.admit(&upload, 0, 3).unwrap().written();
+        assert!(l.seal(&upload, &UploadFinish { size: 3, crc: 0, blake3: None }).is_err(), "no digest");
+        l.commit(l.seal(&upload, &UploadFinish { size: 3, crc: 0, blake3: Some([0; 32]) }).unwrap(), || Ok(())).unwrap();
+        let Authorized::UploadFinish { upload: empty } = l.authorize(W, title(0)).unwrap() else { panic!() };
+        assert!(l.seal(&empty, &UploadFinish { size: 0, crc: 0, blake3: Some([0; 32]) }).is_err(), "an empty title is never sealed");
+        // The same grant through the check-in resumes it.
+        c.optical = Some(optical.clone());
+        assert!(l.allow_pass(W, "read", 0, &read, &c));
+        // A scan opens no target, on a lease of no bytes.
+        grant("scan", 1);
+        assert!(!l.allow_title_pass(W, "scan", 0, &scan, &optical));
+        grant("scan", 0);
+        assert!(l.allow_title_pass(W, "scan", 0, &scan, &optical));
+        assert!(l.authorize(W, Route::UploadFinish { job: "scan".into(), target: Target::Title { run: 0, index: 0 } }).is_err());
+        assert!(!l.allow_title_pass(W, "scan", 1, &read, &optical), "one drive run per lease");
     }
 
     /// A key file is fetched only by the worker it was announced to, only
