@@ -15,6 +15,9 @@
 //! MakeMKV says nothing of where on the disc a read went wrong, so every
 //! title sent is listed unreadable in an unknown range, as a MakeMKV
 //! backup's files are: Scryer holds it until someone looks.
+//!
+//! A pass that ends other than done leaves one line in the log and in the
+//! report's detail saying why ([`super::why`]).
 use super::*;
 use scryer_transcode_command::{ReaderKind, TitleRead};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
@@ -23,9 +26,12 @@ use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
 use super::in_tree;
+use super::why::{Fault, Read, Unsent, Why, reader_line};
 
 /// The scan's folder within the run folder.
 const SCAN: &str = "scan";
+/// The log target of what these passes say.
+const LOG: &str = "worker::optical::titles";
 
 /// A pass's reader, the disc it reads and the disc's job source.
 struct Prepared {
@@ -42,6 +48,8 @@ struct Progress {
     before: u64,
     total: u64,
     notice: Option<(u64, Instant)>,
+    /// The most bytes MakeMKV said it had read, of `total`.
+    read: u64,
 }
 
 impl Worker {
@@ -52,7 +60,8 @@ impl Worker {
             Err(end) => return end,
         };
         let kind = p.reader.kind();
-        let end = match self.scan(h, run, &p, dir).await {
+        let mut why = None;
+        let end = match self.scan(h, run, &p, dir, &mut why).await {
             Ok(scan) => {
                 report.title_scan = Some(scan.report);
                 report.reader = Some(kind);
@@ -60,9 +69,10 @@ impl Worker {
             }
             Err(end) => end,
         };
-        let end = self.disc_explains(&p, end).await;
+        let end = self.disc_explains(&p, end, &mut why).await;
         report.tried.push(ReaderAttempt { reader: kind, end });
         if end != PassEnd::PassDone {
+            self.log_why(h, run, LOG, reader_line(kind, end, why.as_ref(), None), report);
             report.reader = None;
             report.title_scan = None;
         }
@@ -77,12 +87,25 @@ impl Worker {
             Err(end) => return end,
         };
         let kind = p.reader.kind();
-        let end = match self.scan(h, run, &p, dir).await {
-            Ok(scan) => self.read_mapped(h, run, read, &p, &scan, dir, report).await,
+        let mut why = None;
+        let mut progress = Progress { total: read.titles.iter().map(|t| t.max_bytes).fold(0, u64::saturating_add), ..Progress::default() };
+        let mut unsent = None;
+        let end = match self.scan(h, run, &p, dir, &mut why).await {
+            Ok(scan) => self.read_mapped(h, run, read, &p, &scan, dir, &mut progress, &mut unsent, report).await,
             Err(end) => end,
         };
-        let end = self.disc_explains(&p, end).await;
+        let end = self.disc_explains(&p, end, &mut why).await;
         report.tried.push(ReaderAttempt { reader: kind, end });
+        if end != PassEnd::PassDone {
+            if why.is_none() && end == PassEnd::PassDiscUnreadable {
+                why = Some(Why::Damage { known: 0, bytes: 0, unknown: report.unreadable.len() });
+            }
+            let mut line = reader_line(kind, end, why.as_ref(), Some(Read { done: progress.read, of: progress.total }));
+            if let Some(unsent) = &unsent {
+                line.push_str(&format!("; {}", unsent.line(read.titles.len())));
+            }
+            self.log_why(h, run, LOG, line, report);
+        }
         end
     }
 
@@ -114,21 +137,24 @@ impl Worker {
     }
 
     /// A disc taken out or swapped explains any end but the worker's own.
-    async fn disc_explains(&self, p: &Prepared, end: PassEnd) -> PassEnd {
+    async fn disc_explains(&self, p: &Prepared, end: PassEnd, why: &mut Option<Why>) -> PassEnd {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassUploadFailed | PassEnd::PassWorkerError | PassEnd::PassStopTimedOut) {
             return end;
         }
         let (inv, source) = (p.inv.clone(), p.source.clone());
         match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
             Ok(Ok(())) => end,
-            Ok(Err(disc)) => disc,
+            Ok(Err(disc)) => {
+                *why = Some(Why::Disc { before: end });
+                disc
+            }
             Err(_) => PassEnd::PassWorkerError,
         }
     }
 
     /// MakeMKV's scan into a fresh folder of the run folder, supervised.
-    async fn scan(&self, h: &HeldJob, run: u32, p: &Prepared, dir: &Path) -> Result<Scan, PassEnd> {
-        let work_dir = fresh(dir.join(SCAN)).await?;
+    async fn scan(&self, h: &HeldJob, run: u32, p: &Prepared, dir: &Path, why: &mut Option<Why>) -> Result<Scan, PassEnd> {
+        let work_dir = fresh(dir.join(SCAN), why).await?;
         let (events, mut received) = events();
         let (reader, target) = (p.reader.clone(), p.target.clone());
         let work = Work::task(move |stop| reader.scan(&target, &work_dir, events, stop));
@@ -148,6 +174,7 @@ impl Worker {
             }
         };
         self.log_reader(h, run, scanned.result.is_ok(), &scanned.said);
+        *why = scanned.cause.map(Why::Reader);
         scanned.result
     }
 
@@ -155,26 +182,39 @@ impl Worker {
     /// pass's end is the worst title's, or the pass-wide end that stopped
     /// it, every title after it skipped.
     #[allow(clippy::too_many_arguments)]
-    async fn read_mapped(&self, h: &HeldJob, run: u32, read: &TitleRead, p: &Prepared, scan: &Scan, dir: &Path, report: &mut PassReport) -> PassEnd {
+    async fn read_mapped(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        read: &TitleRead,
+        p: &Prepared,
+        scan: &Scan,
+        dir: &Path,
+        progress: &mut Progress,
+        unsent: &mut Option<Unsent>,
+        report: &mut PassReport,
+    ) -> PassEnd {
         let mapped = titles::map(&read.titles, &scan.report.titles);
         let estimates: BTreeMap<u32, Option<u64>> = scan.report.titles.iter().map(|t| (t.index, t.bytes)).collect();
-        let mut progress = Progress { total: read.titles.iter().map(|t| t.max_bytes).fold(0, u64::saturating_add), ..Progress::default() };
         let mut stopped: Option<PassEnd> = None;
         for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {
             let index = index as u32;
             let mut result = TitleResult { index, outcome: TitleOutcome::Skipped, unmapped: None, bytes: None, makemkv_title: None };
+            let mut told = None;
             if stopped.is_none() {
                 match mapping {
                     Err(why) => {
                         result.outcome = TitleOutcome::NotMapped;
                         result.unmapped = Some(why);
+                        told = Some(Why::Unmapped(why));
                     }
                     Ok(title) => {
                         result.makemkv_title = Some(title);
-                        if estimates.get(&title).copied().flatten().is_some_and(|bytes| bytes > request.max_bytes) {
+                        if let Some(bytes) = estimates.get(&title).copied().flatten().filter(|bytes| *bytes > request.max_bytes) {
                             result.outcome = TitleOutcome::TooLarge;
+                            told = Some(Why::TooLarge { bytes, max: request.max_bytes, estimate: true });
                         } else {
-                            match self.read_one(h, run, p, scan, title, index, request.max_bytes, dir, &mut progress, report).await {
+                            match self.read_one(h, run, p, scan, title, index, request.max_bytes, dir, progress, &mut told, report).await {
                                 Ok(Ok(bytes)) => {
                                     result.outcome = TitleOutcome::Done;
                                     result.bytes = Some(bytes);
@@ -187,6 +227,9 @@ impl Worker {
                 }
             }
             progress.before = progress.before.saturating_add(request.max_bytes);
+            if result.outcome != TitleOutcome::Done {
+                Unsent::add(unsent, index, result.outcome, told);
+            }
             report.titles.push(result);
         }
         // Every title sent is held, however the pass ended.
@@ -208,6 +251,7 @@ impl Worker {
         max_bytes: u64,
         dir: &Path,
         progress: &mut Progress,
+        why: &mut Option<Why>,
         report: &mut PassReport,
     ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
         if h.cancel.is_cancelled() {
@@ -218,17 +262,26 @@ impl Worker {
         let scratch = self.cfg.scratch.clone();
         match tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await {
             Ok(Some((_, free))) if free >= need => {}
-            Ok(_) => return Err(PassEnd::PassScratchLow),
+            Ok(space) => {
+                *why = Some(Why::Room { need, free: space.map(|(_, free)| free) });
+                return Err(PassEnd::PassScratchLow);
+            }
             Err(_) => return Err(PassEnd::PassWorkerError),
         }
-        let into = fresh(dir.join(format!("t{index}"))).await?;
-        let sent = self.read_into(h, run, p, scan, title, index, max_bytes, &into, progress, report).await;
+        let into = fresh(dir.join(format!("t{index}")), why).await?;
+        let sent = self.read_into(h, run, p, scan, title, index, max_bytes, &into, progress, why, report).await;
         // What MakeMKV wrote beside the MKV, and the MKV once sent or
         // refused, go with the title's folder.
         let gone = into.clone();
         match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await {
             Ok(Ok(())) => sent,
-            _ => sent.and(Err(PassEnd::PassWorkerError)),
+            Ok(Err(e)) => {
+                if sent.is_ok() {
+                    *why = Some(Why::Folder(e.kind()));
+                }
+                sent.and(Err(PassEnd::PassWorkerError))
+            }
+            Err(_) => sent.and(Err(PassEnd::PassWorkerError)),
         }
     }
 
@@ -244,6 +297,7 @@ impl Worker {
         max_bytes: u64,
         into: &Path,
         progress: &mut Progress,
+        why: &mut Option<Why>,
         report: &mut PassReport,
     ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
         let (events, mut received) = events();
@@ -265,6 +319,7 @@ impl Worker {
             self.on_title_event(h, run, event, &done, &preparing, progress);
         }
         report.hashes_unverified |= copy.hashes_unverified;
+        *why = copy.cause.map(Why::Reader);
         let (path, bytes) = match copy.end {
             TitleEnd::Written { path, bytes } => (path, bytes),
             TitleEnd::Title(outcome) => {
@@ -278,15 +333,25 @@ impl Worker {
         };
         self.log_reader(h, run, true, &copy.said);
         if bytes > max_bytes {
+            *why = Some(Why::TooLarge { bytes, max: max_bytes, estimate: false });
             return Ok(Err(TitleOutcome::TooLarge));
         }
         // Only the MKV the scan named, opened from the title's own folder.
-        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { return Ok(Err(TitleOutcome::Failed)) };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            *why = Some(Why::Mkv(Fault::Unnamed));
+            return Ok(Err(TitleOutcome::Failed));
+        };
         let folder = into.to_path_buf();
         let opened = tokio::task::spawn_blocking(move || in_tree::open(&folder, &name)).await.map_err(|_| PassEnd::PassWorkerError)?;
         let (opened, length) = match opened {
             Ok((opened, length)) if length == bytes => (opened, length),
-            _ => return Ok(Err(TitleOutcome::Failed)),
+            other => {
+                *why = Some(Why::Mkv(match other {
+                    Ok((_, length)) => Fault::Length(length),
+                    Err(e) => Fault::Unopened(e.kind()),
+                }));
+                return Ok(Err(TitleOutcome::Failed));
+            }
         };
         report.peak_scratch_bytes = report.peak_scratch_bytes.max(length);
         let target = Target::Title { run, index };
@@ -294,7 +359,11 @@ impl Worker {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
             result = self.links.upload_open(&h.job, target, opened, length, &h.cancel, self.cfg.timeouts.pass_stall) => {
                 if result.is_err() {
-                    return Err(if h.cancel.is_cancelled() { PassEnd::PassCancelled } else { PassEnd::PassUploadFailed });
+                    if h.cancel.is_cancelled() {
+                        return Err(PassEnd::PassCancelled);
+                    }
+                    *why = Some(Why::MkvUpload);
+                    return Err(PassEnd::PassUploadFailed);
                 }
             }
         }
@@ -312,6 +381,7 @@ impl Worker {
             ReaderEvent::Progress { bytes_done, .. } => {
                 done.fetch_max(bytes_done, Ordering::Relaxed);
                 let read = progress.before.saturating_add(bytes_done).min(progress.total);
+                progress.read = progress.read.max(read);
                 let due = progress.notice.is_none_or(|(previous, at)| {
                     read > previous && (read == progress.total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS))
                 });
@@ -329,13 +399,13 @@ impl Worker {
     fn log_reader(&self, h: &HeldJob, run: u32, ok: bool, said: &str) {
         let level = if ok { Level::Info } else { Level::Warn };
         for line in super::read::said_lines(said) {
-            self.log.job(level, "worker::optical::titles", &h.job, Some(run), line);
+            self.log.job(level, LOG, &h.job, Some(run), line);
         }
     }
 }
 
 /// A fresh private folder: an earlier one of the same name is removed.
-async fn fresh(folder: PathBuf) -> Result<PathBuf, PassEnd> {
+async fn fresh(folder: PathBuf, why: &mut Option<Why>) -> Result<PathBuf, PassEnd> {
     let made = folder.clone();
     let cleared = tokio::task::spawn_blocking(move || {
         match std::fs::remove_dir_all(&made) {
@@ -346,7 +416,10 @@ async fn fresh(folder: PathBuf) -> Result<PathBuf, PassEnd> {
     });
     match cleared.await {
         Ok(Ok(())) => Ok(folder),
-        Ok(Err(_)) => Err(PassEnd::PassScratchLow),
+        Ok(Err(e)) => {
+            *why = Some(Why::Folder(e.kind()));
+            Err(PassEnd::PassScratchLow)
+        }
         Err(_) => Err(PassEnd::PassWorkerError),
     }
 }

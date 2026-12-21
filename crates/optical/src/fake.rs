@@ -271,12 +271,12 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
     let mut results = Vec::new();
     for (path, length) in files {
         if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
-            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new() });
+            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new(), cause: None });
         }
         if let Some(gate) = faults.gate.as_ref().filter(|g| g.path == path) {
             gate.reached.notify_one();
             tokio::select! {
-                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results, hashes_unverified: false, said: String::new() }),
+                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results, hashes_unverified: false, said: String::new(), cause: None }),
                 _ = gate.open.notified() => {}
             }
         }
@@ -304,7 +304,7 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         .await
         .map_err(|_| PassEnd::PassWorkerError)?;
         if let Err(end) = copied {
-            return Ok(Copied { end, files: results, hashes_unverified: false, said: String::new() });
+            return Ok(Copied { end, files: results, hashes_unverified: false, said: String::new(), cause: None });
         }
         done += length;
         let bytes_unreadable = (!faults.unknown_damage).then_some(damaged);
@@ -314,7 +314,7 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         let complete = faults.retract.as_deref() != Some(path.as_str());
         results.push(FileResult { path: written, complete, bytes_unreadable });
     }
-    Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false, said: String::new() })
+    Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false, said: String::new(), cause: None })
 }
 
 /// Every file of the disc's tree, in path order, as a reader that walks

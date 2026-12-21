@@ -48,7 +48,7 @@ use scryer_transcode_link::titles::TitleOutcome;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
+use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
 /// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
@@ -272,14 +272,14 @@ impl MakeMkv {
             let copied = match ran {
                 Ran::Cancelled => Copied::ended(PassEnd::PassCancelled),
                 Ran::NotStarted => Copied::ended(PassEnd::PassReaderUnavailable),
-                Ran::Overlong => Copied::ended(PassEnd::PassReaderFailed),
-                Ran::Exited(_) if said.end.is_some() => Copied::ended(said.end.unwrap_or(PassEnd::PassReaderFailed)),
+                Ran::Overlong => Copied::because(PassEnd::PassReaderFailed, Cause::Overlong),
+                Ran::Exited(_) if said.end.is_some() => Copied { cause: said.cause(), ..Copied::ended(said.end.unwrap_or(PassEnd::PassReaderFailed)) },
                 Ran::Exited(Some(status)) if status.success() => match tokio::task::spawn_blocking(move || tree(&into)).await {
                     // An empty tree is no copy, whatever the exit status says.
                     Ok(Some(files)) if !files.is_empty() => Copied { hashes_unverified: said.hashes_unverified, ..Copied::done(files) },
-                    _ => Copied::ended(PassEnd::PassReaderFailed),
+                    _ => Copied::because(PassEnd::PassReaderFailed, Cause::NoTree),
                 },
-                Ran::Exited(_) => Copied::ended(PassEnd::PassReaderFailed),
+                Ran::Exited(status) => Copied::because(PassEnd::PassReaderFailed, exited(status)),
             };
             Copied { said: stderr, ..copied }
         })
@@ -324,13 +324,13 @@ impl super::titles::TitleReader for MakeMkv {
         cancel: CancellationToken,
     ) -> super::titles::TitleFuture {
         use super::titles::{TitleCopy, TitleEnd};
-        let ended = |end| TitleCopy { end, hashes_unverified: false, said: String::new() };
+        let ended = |end, cause| TitleCopy { end, hashes_unverified: false, said: String::new(), cause };
         let (home, source) = self.registration();
         if source == Registration::None {
-            return Box::pin(async move { ended(TitleEnd::Pass(PassEnd::PassReaderRegistrationRequired)) });
+            return Box::pin(async move { ended(TitleEnd::Pass(PassEnd::PassReaderRegistrationRequired), None) });
         }
         let Some(name) = scan.names.get(&title).cloned() else {
-            return Box::pin(async move { ended(TitleEnd::Title(TitleOutcome::Failed)) });
+            return Box::pin(async move { ended(TitleEnd::Title(TitleOutcome::Failed), Some(Cause::Unnamed)) });
         };
         let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
         let args: Vec<OsString> = TITLE_SWITCHES
@@ -356,18 +356,19 @@ impl super::titles::TitleReader for MakeMkv {
                 }
             })
             .await;
-            let end = match ran {
-                Ran::Cancelled => TitleEnd::Pass(PassEnd::PassCancelled),
-                Ran::NotStarted => TitleEnd::Pass(PassEnd::PassReaderUnavailable),
-                Ran::Overlong => TitleEnd::Title(TitleOutcome::Failed),
-                Ran::Exited(_) if said.end.is_some() => title_end(said.end.unwrap_or(PassEnd::PassReaderFailed)),
+            let failed = |cause| (TitleEnd::Title(TitleOutcome::Failed), Some(cause));
+            let (end, cause) = match ran {
+                Ran::Cancelled => (TitleEnd::Pass(PassEnd::PassCancelled), None),
+                Ran::NotStarted => (TitleEnd::Pass(PassEnd::PassReaderUnavailable), None),
+                Ran::Overlong => failed(Cause::Overlong),
+                Ran::Exited(_) if said.end.is_some() => (title_end(said.end.unwrap_or(PassEnd::PassReaderFailed)), said.cause()),
                 Ran::Exited(Some(status)) if status.success() => match tokio::task::spawn_blocking(move || written(&into, &name)).await {
-                    Ok(Some((path, bytes))) => TitleEnd::Written { path, bytes },
-                    _ => TitleEnd::Title(TitleOutcome::Failed),
+                    Ok(Some((path, bytes))) => (TitleEnd::Written { path, bytes }, None),
+                    _ => failed(Cause::NoFile),
                 },
-                Ran::Exited(_) => TitleEnd::Title(TitleOutcome::Failed),
+                Ran::Exited(status) => failed(exited(status)),
             };
-            TitleCopy { end, hashes_unverified: said.hashes_unverified, said: stderr }
+            TitleCopy { end, hashes_unverified: said.hashes_unverified, said: stderr, cause }
         })
     }
 }
@@ -434,7 +435,7 @@ impl MakeMkv {
         use super::titles::{ScanParse, Scanned};
         let (home, source) = self.registration();
         if source == Registration::None {
-            return Box::pin(async { Scanned { result: Err(PassEnd::PassReaderRegistrationRequired), said: String::new() } });
+            return Box::pin(async { Scanned { result: Err(PassEnd::PassReaderRegistrationRequired), said: String::new(), cause: None } });
         }
         let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
         let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
@@ -443,7 +444,7 @@ impl MakeMkv {
         Box::pin(async move {
             let index = match drive_index(listing_cmd, Recording::of(&work, &drive_id), &cancel, &device, listing_bound).await {
                 Ok(index) => index,
-                Err(ended) => return Scanned { result: Err(ended.end), said: ended.said },
+                Err(ended) => return Scanned { result: Err(ended.end), said: ended.said, cause: ended.cause },
             };
             let args: Vec<OsString> = TITLE_SWITCHES.into_iter().chain(["info"]).map(OsString::from).chain([OsString::from(format!("disc:{index}"))]).collect();
             let cmd = reader_command(&executable, &args, &env, false);
@@ -471,17 +472,22 @@ impl MakeMkv {
                     }
                 }
             };
-            let result = match ran {
-                Ran::Cancelled if cancel.is_cancelled() => Err(PassEnd::PassCancelled),
-                Ran::NotStarted => Err(PassEnd::PassReaderUnavailable),
+            let failed = |cause| (Err(PassEnd::PassReaderFailed), Some(cause));
+            let (result, cause) = match ran {
+                Ran::Cancelled if cancel.is_cancelled() => (Err(PassEnd::PassCancelled), None),
+                Ran::NotStarted => (Err(PassEnd::PassReaderUnavailable), None),
                 // Past its bounds, out of time, or an overlong line.
-                Ran::Cancelled | Ran::Overlong => Err(PassEnd::PassReaderFailed),
+                Ran::Cancelled => failed(parse.refused().map_or(Cause::TimedOut, Cause::Scan)),
+                Ran::Overlong => failed(Cause::Overlong),
                 // A recorded message decides, whatever the exit.
-                Ran::Exited(_) if said.end.is_some() => Err(said.end.unwrap_or(PassEnd::PassReaderFailed)),
-                Ran::Exited(Some(status)) if status.success() => parse.finish(index).map_err(|_| PassEnd::PassReaderFailed),
-                Ran::Exited(_) => Err(PassEnd::PassReaderFailed),
+                Ran::Exited(_) if said.end.is_some() => (Err(said.end.unwrap_or(PassEnd::PassReaderFailed)), said.cause()),
+                Ran::Exited(Some(status)) if status.success() => match parse.finish(index) {
+                    Ok(scan) => (Ok(scan), None),
+                    Err(why) => failed(Cause::Scan(why)),
+                },
+                Ran::Exited(status) => failed(exited(status)),
             };
-            Scanned { result, said: stderr }
+            Scanned { result, said: stderr, cause }
         })
     }
 }
@@ -655,6 +661,8 @@ fn is_robot(line: &str) -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Said {
     end: Option<PassEnd>,
+    /// The code of the message that gave `end`.
+    code: Option<u32>,
     hashes_unverified: bool,
 }
 
@@ -682,8 +690,18 @@ impl Said {
             && rank(end) > self.end.map_or(0, rank)
         {
             self.end = Some(end);
+            self.code = Some(code);
         }
     }
+
+    fn cause(&self) -> Option<Cause> {
+        self.code.map(Cause::Message)
+    }
+}
+
+/// The cause of an exit that was not a success.
+fn exited(status: Option<std::process::ExitStatus>) -> Cause {
+    Cause::Exited(status.and_then(|s| s.code()))
 }
 
 /// Which of two message ends wins.
@@ -1055,10 +1073,10 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
     async fn a_clean_exit_after_a_failed_file_ends_by_its_message_codes() {
         // Read errors win over the hash check they cause, and no tree goes up.
         let copied = copy_printing("makemkv-read-error", FAILED_RUN).await;
-        assert_eq!(copied, Copied::ended(PassEnd::PassReaderReadError));
+        assert_eq!(copied, Copied::because(PassEnd::PassReaderReadError, Cause::Message(2003)));
         // A hash mismatch alone is its own end.
         let hash_only: String = FAILED_RUN.lines().filter(|l| !l.starts_with("MSG:2") && !l.starts_with("MSG:5003")).map(|l| format!("{l}\n")).collect();
-        assert_eq!(copy_printing("makemkv-hash", &hash_only).await, Copied::ended(PassEnd::PassReaderHashMismatch));
+        assert_eq!(copy_printing("makemkv-hash", &hash_only).await, Copied::because(PassEnd::PassReaderHashMismatch, Cause::Message(5079)));
         // Codes of a good run end nothing: the tree is taken for the worker
         // to check against the listing.
         let good = "MSG:3007,0,0,\"x\",\"%1\",\"x\"\nMSG:3307,0,0,\"x\",\"%1\",\"x\"\nMSG:5011,0,0,\"Operation successfully completed\",\"%1\",\"x\"\n";
@@ -1139,7 +1157,7 @@ MSG:5081,0,1,\"Backup done.\",\"%1\",\"x\"
 
     #[tokio::test]
     async fn a_failing_drive_that_skipped_every_file_ends_in_a_read_error_and_nothing_goes_up() {
-        assert_eq!(copy_printing("makemkv-skipped", SKIPPED_RUN).await, Copied::ended(PassEnd::PassReaderReadError));
+        assert_eq!(copy_printing("makemkv-skipped", SKIPPED_RUN).await, Copied::because(PassEnd::PassReaderReadError, Cause::Message(2003)));
         // Each failure alone.
         assert_eq!(heard(&only(SKIPPED_RUN, &["5094", "5070"])).end, Some(PassEnd::PassReaderReadError));
         assert_eq!(heard(&only(SKIPPED_RUN, &["3306", "5070"])).end, Some(PassEnd::PassReaderAuthRefused));
@@ -1196,7 +1214,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
     #[tokio::test]
     async fn a_failed_backup_that_exits_cleanly_is_a_reader_failure_never_a_copy() {
         // Its messages end it, even beside a tree.
-        assert_eq!(copy_printing("makemkv-backup-failed", FAILED_OPEN_RUN).await, Copied::ended(PassEnd::PassReaderFailed));
+        assert_eq!(copy_printing("makemkv-backup-failed", FAILED_OPEN_RUN).await, Copied::because(PassEnd::PassReaderFailed, Cause::Message(5069)));
         assert_eq!(heard(&only(FAILED_OPEN_RUN, &["5069"])).end, Some(PassEnd::PassReaderFailed));
         assert_eq!(heard(&only(FAILED_OPEN_RUN, &["5080"])).end, Some(PassEnd::PassReaderFailed));
         assert_eq!(heard(&only(FAILED_OPEN_RUN, &["1005"])), Said::default());
@@ -1208,7 +1226,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
             let into = dir.join("tree");
             let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true, keyed: KeyHome::default() };
             let (tx, _rx) = crate::reader::events();
-            assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await, Copied::ended(PassEnd::PassReaderFailed), "{name}");
+            assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await, Copied::because(PassEnd::PassReaderFailed, Cause::NoTree), "{name}");
         }
     }
 

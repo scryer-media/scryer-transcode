@@ -226,6 +226,8 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     assert_eq!(report.unreadable, [Unreadable { index: 0, bytes: None }]);
     assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
     assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassTitleTooLarge }]);
+    let why = "3 of 4 titles not sent, first request 1: it is too large: ";
+    assert!(report.detail.starts_with("MakeMKV ended PASS_TITLE_TOO_LARGE") && report.detail.contains(why), "{}", report.detail);
     // A refusal of the drive ends the pass: no title after it is read.
     let titles =
         TitleRead { titles: vec![request(TitleSource::Playlist { number: 9 }, &[1, 2], 1000), request(TitleSource::Playlist { number: 1 }, &[1, 2], 1000)] };
@@ -239,6 +241,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     assert!(uploads.is_empty());
     assert_eq!(report.titles, [result(0, TitleOutcome::Skipped, None, None, Some(2)), result(1, TitleOutcome::Skipped, None, None, None)]);
     assert!(report.unreadable.is_empty() && report.reader.is_none());
+    assert!(report.detail.ends_with("2 of 2 titles not sent, first request 0: it was not finished: it gave message 3306"), "{}", report.detail);
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join("BDMV/STREAM/00001.m2ts")).unwrap(), b"first stream");
 

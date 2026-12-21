@@ -16,7 +16,7 @@ use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
+use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
 
 /// The helper's file name, beside the worker's own executable.
 pub const HELPER: &str = if cfg!(windows) { "scryer-optical-freemkv.exe" } else { "scryer-optical-freemkv" };
@@ -116,6 +116,8 @@ fn is_file(path: &Path) -> bool {
 struct Lines {
     files: Vec<FileResult>,
     end: Option<End>,
+    /// The library's error code its end line gave.
+    code: Option<u16>,
     /// A line that is not an event, one after the end, or a file past
     /// [`MAX_READER_FILES`].
     garbled: bool,
@@ -143,7 +145,7 @@ impl Lines {
             Some(Event::File { path, bytes_unreadable, complete }) => {
                 self.files.push(FileResult { path, complete, bytes_unreadable: Some(bytes_unreadable) });
             }
-            Some(Event::End { end, .. }) => self.end = Some(end),
+            Some(Event::End { end, code }) => (self.end, self.code) = (Some(end), code),
             None => self.garbled = true,
         }
     }
@@ -151,26 +153,30 @@ impl Lines {
     /// The outcome: the helper's own end, and only with a clean exit and
     /// well-formed output is it done.
     fn copied(self, ran: Ran) -> Copied {
-        let exited_clean = match ran {
+        let exited = match ran {
             Ran::Cancelled => return Copied::ended(PassEnd::PassCancelled),
             Ran::NotStarted => return Copied::ended(PassEnd::PassReaderUnavailable),
-            Ran::Overlong => return Copied::ended(PassEnd::PassReaderFailed),
-            Ran::Exited(status) => status.is_some_and(|s| s.success()),
+            Ran::Overlong => return Copied::because(PassEnd::PassReaderFailed, Cause::Overlong),
+            Ran::Exited(status) => status,
         };
         if self.garbled {
-            return Copied::ended(PassEnd::PassReaderFailed);
+            return Copied::because(PassEnd::PassReaderFailed, Cause::Garbled);
         }
-        let end = match self.end {
+        let exited_clean = exited.is_some_and(|s| s.success());
+        let failed = Cause::Exited(exited.and_then(|s| s.code()));
+        let (end, cause) = match self.end {
             Some(End::Done) if exited_clean => return Copied::done(self.files),
-            Some(End::Cancelled) => PassEnd::PassCancelled,
-            Some(End::CannotOpen) => PassEnd::PassReaderCannotOpen,
-            Some(End::KeysMissing) => PassEnd::PassReaderKeysMissing,
+            Some(End::Cancelled) => return Copied::ended(PassEnd::PassCancelled),
+            Some(End::CannotOpen) => (PassEnd::PassReaderCannotOpen, Cause::Said(self.code)),
+            Some(End::KeysMissing) => (PassEnd::PassReaderKeysMissing, Cause::Said(self.code)),
             // It refused how it was started: a helper this worker cannot
             // use, so another reader may be tried.
-            Some(End::Usage) => PassEnd::PassReaderUnavailable,
-            Some(End::Done | End::Failed) | None => PassEnd::PassReaderFailed,
+            Some(End::Usage) => (PassEnd::PassReaderUnavailable, Cause::Said(self.code)),
+            Some(End::Failed) => (PassEnd::PassReaderFailed, Cause::Said(self.code)),
+            None if exited_clean => (PassEnd::PassReaderFailed, Cause::NoEnd),
+            Some(End::Done) | None => (PassEnd::PassReaderFailed, failed),
         };
-        Copied::ended(end)
+        Copied::because(end, cause)
     }
 }
 
@@ -282,22 +288,22 @@ mod tests {
     #[tokio::test]
     async fn the_helper_s_own_end_is_typed_and_a_clean_exit_alone_is_not_success() {
         let cases = [
-            (vec![Event::End { end: End::KeysMissing, code: Some(7000) }], 1, PassEnd::PassReaderKeysMissing),
-            (vec![Event::End { end: End::CannotOpen, code: None }], 1, PassEnd::PassReaderCannotOpen),
-            (vec![Event::End { end: End::Failed, code: Some(1) }], 1, PassEnd::PassReaderFailed),
-            (vec![Event::End { end: End::Cancelled, code: None }], 1, PassEnd::PassCancelled),
+            (vec![Event::End { end: End::KeysMissing, code: Some(7000) }], 1, PassEnd::PassReaderKeysMissing, Some(Cause::Said(Some(7000)))),
+            (vec![Event::End { end: End::CannotOpen, code: None }], 1, PassEnd::PassReaderCannotOpen, Some(Cause::Said(None))),
+            (vec![Event::End { end: End::Failed, code: Some(1) }], 1, PassEnd::PassReaderFailed, Some(Cause::Said(Some(1)))),
+            (vec![Event::End { end: End::Cancelled, code: None }], 1, PassEnd::PassCancelled, None),
             // It refused its arguments: this helper cannot be used here.
-            (vec![Event::End { end: End::Usage, code: None }], 2, PassEnd::PassReaderUnavailable),
+            (vec![Event::End { end: End::Usage, code: None }], 2, PassEnd::PassReaderUnavailable, Some(Cause::Said(None))),
             // Done, but the process failed.
-            (vec![Event::End { end: End::Done, code: None }], 1, PassEnd::PassReaderFailed),
+            (vec![Event::End { end: End::Done, code: None }], 1, PassEnd::PassReaderFailed, Some(Cause::Exited(Some(1)))),
             // A clean exit with no end line.
-            (vec![Event::Progress { done: 1, total: 2 }], 0, PassEnd::PassReaderFailed),
+            (vec![Event::Progress { done: 1, total: 2 }], 0, PassEnd::PassReaderFailed, Some(Cause::NoEnd)),
             // A line after the end.
-            (vec![Event::End { end: End::Done, code: None }, Event::Progress { done: 1, total: 2 }], 0, PassEnd::PassReaderFailed),
+            (vec![Event::End { end: End::Done, code: None }, Event::Progress { done: 1, total: 2 }], 0, PassEnd::PassReaderFailed, Some(Cause::Garbled)),
         ];
-        for (i, (out, status, end)) in cases.into_iter().enumerate() {
+        for (i, (out, status, end, cause)) in cases.into_iter().enumerate() {
             let (_, copied, _) = copy(&format!("freemkv-end-{i}"), &out, status).await;
-            assert_eq!(copied.end, end, "case {i}");
+            assert_eq!((copied.end, copied.cause), (end, cause), "case {i}");
             assert!(copied.files.is_empty());
         }
     }

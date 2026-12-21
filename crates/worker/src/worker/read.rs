@@ -10,6 +10,9 @@
 //! tree, found by the worker from the tree's own folders and the same but
 //! for letter case, never from a path the reader names, and never through a
 //! link the reader left in its tree ([`in_tree`]).
+//!
+//! A reader that ends other than done leaves one line in the log and in the
+//! report's detail saying why ([`super::why`]).
 use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
@@ -17,6 +20,7 @@ use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
 use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
 use super::in_tree;
+use super::why::{AtFault, Fault, Read, Why, reader_line};
 
 /// The reader's tree within the run folder.
 const TREE: &str = "tree";
@@ -35,6 +39,8 @@ struct Copying<'a> {
     preparing: Arc<AtomicU64>,
     removed: u64,
     notice: Option<(u64, Instant)>,
+    /// Why the reader's end is not done, once known.
+    why: Option<Why>,
 }
 
 impl Copying<'_> {
@@ -44,6 +50,19 @@ impl Copying<'_> {
     /// in the listing and stays in scratch.
     fn index(&self, path: &str) -> Option<usize> {
         self.files.iter().position(|f| f.path == path).or_else(|| self.files.iter().position(|f| f.path.eq_ignore_ascii_case(path)))
+    }
+
+    /// End `end` for `why`.
+    fn fail(&mut self, end: PassEnd, why: Why) -> PassEnd {
+        self.why = Some(why);
+        end
+    }
+
+    /// The reader failed on the one listed file looked at.
+    fn file_fault(&mut self, index: usize, fault: Fault) -> PassEnd {
+        let at = AtFault::first(self.files.get(index).map(|f| (f.path.as_str(), f.length, Some(fault))));
+        self.why = at.map(Why::Files);
+        PassEnd::PassReaderFailed
     }
 
     fn set_unreadable(&mut self, index: usize, bytes: Option<u64>) {
@@ -69,7 +88,10 @@ impl Worker {
         let scratch = self.cfg.scratch.clone();
         match tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await {
             Ok(Some((_, free))) if free >= need => {}
-            Ok(_) => return PassEnd::PassScratchLow,
+            Ok(space) => {
+                self.log_why(h, run, "worker::optical::read", Why::Room { need, free: space.map(|(_, free)| free) }.to_string(), report);
+                return PassEnd::PassScratchLow;
+            }
             Err(_) => return PassEnd::PassWorkerError,
         }
         let format = format_of(read.files.iter().map(|f| f.path.as_str()));
@@ -91,11 +113,15 @@ impl Worker {
                 // The first reader's own end; a later one that cannot be
                 // used is never started and leaves the end as it was.
                 Err(e) if end.is_none() => {
+                    self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
                     report.tried.push(ReaderAttempt { reader: kind, end: e });
                     end = Some(e);
                     continue;
                 }
-                Err(_) => break,
+                Err(e) => {
+                    self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
+                    break;
+                }
             };
             let e = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, report).await;
             report.tried.push(ReaderAttempt { reader: kind, end: e });
@@ -133,8 +159,49 @@ impl Worker {
         dir: &Path,
         report: &mut PassReport,
     ) -> PassEnd {
-        let tree = dir.join(TREE);
-        let fresh = tree.clone();
+        let mut c = Copying {
+            files: &read.files,
+            tree: dir.join(TREE),
+            kind: adapter.kind(),
+            uploaded: vec![false; read.files.len()],
+            unreadable: BTreeMap::new(),
+            done: Arc::default(),
+            preparing: Arc::default(),
+            removed: 0,
+            notice: None,
+            why: None,
+        };
+        let end = self.read_with(h, run, inv, source, target, adapter, &mut c, report).await;
+        if end != PassEnd::PassDone {
+            let bytes = Read { done: c.done.load(Ordering::Relaxed), of: target.listed_bytes };
+            self.log_why(h, run, "worker::optical::read", reader_line(c.kind, end, c.why.as_ref(), Some(bytes)), report);
+        }
+        end
+    }
+
+    /// Tell people why a reader's end is not done: one line in the log, and
+    /// one in the report's detail.
+    pub(super) fn log_why(&self, h: &HeldJob, run: u32, target: &'static str, line: String, report: &mut PassReport) {
+        self.log.job(Level::Warn, target, &h.job, Some(run), line.as_str());
+        if !report.detail.is_empty() {
+            report.detail.push('\n');
+        }
+        report.detail.push_str(&line);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_with(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        inv: &Inventory,
+        source: &DriveSource,
+        target: &DriveTarget,
+        adapter: Arc<dyn ReaderAdapter>,
+        c: &mut Copying<'_>,
+        report: &mut PassReport,
+    ) -> PassEnd {
+        let fresh = c.tree.clone();
         let cleared = tokio::task::spawn_blocking(move || {
             match std::fs::remove_dir_all(&fresh) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -144,24 +211,13 @@ impl Worker {
         });
         match cleared.await {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => return PassEnd::PassScratchLow,
+            Ok(Err(e)) => return c.fail(PassEnd::PassScratchLow, Why::Folder(e.kind())),
             Err(_) => return PassEnd::PassWorkerError,
         }
-        let mut c = Copying {
-            files: &read.files,
-            tree: tree.clone(),
-            kind: adapter.kind(),
-            uploaded: vec![false; read.files.len()],
-            unreadable: BTreeMap::new(),
-            done: Arc::default(),
-            preparing: Arc::default(),
-            removed: 0,
-            notice: None,
-        };
-        let end = match self.copy(h, run, target, adapter.as_ref(), &mut c, report).await {
+        let end = match self.copy(h, run, target, adapter.as_ref(), c, report).await {
             Ok(copied) => {
                 self.log_said(h, run, &copied);
-                self.finish(h, run, copied, &mut c, report).await
+                self.finish(h, run, copied, c, report).await
             }
             Err(end) => end,
         };
@@ -172,7 +228,7 @@ impl Worker {
         let (inv, source) = (inv.clone(), source.clone());
         match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
             Ok(Ok(())) => end,
-            Ok(Err(disc)) => disc,
+            Ok(Err(disc)) => c.fail(disc, Why::Disc { before: end }),
             Err(_) => PassEnd::PassWorkerError,
         }
     }
@@ -271,7 +327,10 @@ impl Worker {
                 });
                 match found.await {
                     Ok(Some(Ok(found))) => self.upload_file(h, run, index, found, c, report).await,
-                    Ok(_) => Err(PassEnd::PassReaderFailed),
+                    Ok(found) => {
+                        let why = found.and_then(Result::err).unwrap_or(in_tree::Unresolved::Missing);
+                        Err(c.file_fault(index, Fault::NotFound(why)))
+                    }
                     Err(_) => Err(PassEnd::PassWorkerError),
                 }
             }
@@ -284,6 +343,7 @@ impl Worker {
     async fn finish(&self, h: &HeldJob, run: u32, copied: Copied, c: &mut Copying<'_>, report: &mut PassReport) -> PassEnd {
         report.hashes_unverified = copied.hashes_unverified;
         if copied.end != PassEnd::PassDone {
+            c.why = copied.cause.map(Why::Reader);
             return copied.end;
         }
         let mut results = vec![None; c.files.len()];
@@ -299,20 +359,25 @@ impl Worker {
         // The final result wins over a file event. A file already up that
         // it does not call complete stands, damaged in an unknown range;
         // one not up yet fails the read.
+        let mut faults = vec![None; c.files.len()];
         for (index, result) in results.into_iter().enumerate() {
             match result {
                 Some((true, bytes)) => c.set_unreadable(index, bytes),
                 _ if c.uploaded[index] => c.set_unreadable(index, None),
-                _ => return PassEnd::PassReaderFailed,
+                Some((false, _)) => faults[index] = Some(Fault::Incomplete),
+                None => faults[index] = Some(Fault::Unnamed),
             }
+        }
+        if let Some(at) = AtFault::first(c.files.iter().zip(faults).map(|(f, fault)| (f.path.as_str(), f.length, fault))) {
+            return c.fail(PassEnd::PassReaderFailed, Why::Files(at));
         }
         // Every file still to go up is there at its listed length before any
         // does: a tree with one missing or short is never sent in part.
         let pending: Vec<usize> = (0..c.files.len()).filter(|&index| !c.uploaded[index]).collect();
         let (tree, files) = (c.tree.clone(), pending.iter().map(|&index| c.files[index].clone()).collect::<Vec<_>>());
         let found = match tokio::task::spawn_blocking(move || found(&tree, &files)).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return PassEnd::PassReaderFailed,
+            Ok(Ok(found)) => found,
+            Ok(Err(at)) => return c.fail(PassEnd::PassReaderFailed, Why::Files(at)),
             Err(_) => return PassEnd::PassWorkerError,
         };
         let recased = pending.iter().zip(&found).filter(|&(&index, path)| c.files[index].path != *path).count();
@@ -326,7 +391,13 @@ impl Worker {
             }
         }
         report.unreadable = c.unreadable.iter().map(|(&index, &bytes)| Unreadable { index, bytes }).collect();
-        if report.unreadable.is_empty() { PassEnd::PassDone } else { PassEnd::PassDiscUnreadable }
+        if c.unreadable.is_empty() {
+            return PassEnd::PassDone;
+        }
+        let known = c.unreadable.values().flatten().count();
+        let bytes = c.unreadable.values().flatten().fold(0, |n: u64, bytes| n.saturating_add(*bytes));
+        let unknown = c.unreadable.len() - known;
+        c.fail(PassEnd::PassDiscUnreadable, Why::Damage { known, bytes, unknown })
     }
 
     /// Upload listed file `index` from `path`, its name in the reader's
@@ -340,14 +411,19 @@ impl Worker {
         let opened = tokio::task::spawn_blocking(move || in_tree::open(&tree, &name)).await.map_err(|_| PassEnd::PassWorkerError)?;
         let opened = match opened {
             Ok((opened, length)) if length == file.length => opened,
-            _ => return Err(PassEnd::PassReaderFailed),
+            Ok((_, length)) => return Err(c.file_fault(index, Fault::Length(length))),
+            Err(e) => return Err(c.file_fault(index, Fault::Unopened(e.kind()))),
         };
         let target = Target::Disc { run, index: index as u32 };
         tokio::select! {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
             result = self.links.upload_open(&h.job, target, opened, file.length, &h.cancel, self.cfg.timeouts.pass_stall) => {
                 if result.is_err() {
-                    return Err(if h.cancel.is_cancelled() { PassEnd::PassCancelled } else { PassEnd::PassUploadFailed });
+                    if h.cancel.is_cancelled() {
+                        return Err(PassEnd::PassCancelled);
+                    }
+                    let path = file.path.clone();
+                    return Err(c.fail(PassEnd::PassUploadFailed, Why::Upload { path }));
                 }
             }
         }
@@ -358,17 +434,32 @@ impl Worker {
         let tree = c.tree.clone();
         match tokio::task::spawn_blocking(move || in_tree::remove(&tree, &path)).await {
             Ok(Ok(())) => Ok(()),
-            _ => Err(PassEnd::PassWorkerError),
+            Ok(Err(e)) => {
+                let path = file.path.clone();
+                Err(c.fail(PassEnd::PassWorkerError, Why::Kept { path, kind: e.kind() }))
+            }
+            Err(_) => Err(PassEnd::PassWorkerError),
         }
     }
 }
 
 /// The name each of `files` has in `tree`, when every one is there at its
-/// listed length.
-fn found(tree: &Path, files: &[DiscFile]) -> Option<Vec<String>> {
+/// listed length, or the first that is not and how many are not.
+fn found(tree: &Path, files: &[DiscFile]) -> Result<Vec<String>, AtFault> {
     let listed: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let found: Vec<String> = in_tree::resolve(tree, &listed).into_iter().collect::<Result<_, _>>().ok()?;
-    files.iter().zip(&found).all(|(file, path)| in_tree::length(tree, path) == Some(file.length)).then_some(found)
+    let resolved = in_tree::resolve(tree, &listed);
+    let faults = files.iter().zip(&resolved).map(|(file, found)| {
+        let fault = match found.as_ref().map(|path| in_tree::open(tree, path)) {
+            Ok(Ok((_, length))) => (length != file.length).then_some(Fault::Length(length)),
+            Ok(Err(e)) => Some(Fault::Unopened(e.kind())),
+            Err(why) => Some(Fault::NotFound(*why)),
+        };
+        (file.path.as_str(), file.length, fault)
+    });
+    match AtFault::first(faults) {
+        Some(at) => Err(at),
+        None => Ok(resolved.into_iter().flatten().collect()),
+    }
 }
 
 /// The adapter for `kind`, when it can be used for this disc.

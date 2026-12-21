@@ -100,6 +100,7 @@ pub(super) fn open(tree: &Path, path: &str) -> io::Result<(File, u64)> {
 
 /// The length of file `path` of `tree`, when it is a regular file
 /// reached without a link.
+#[cfg(test)]
 pub(super) fn length(tree: &Path, path: &str) -> Option<u64> {
     open(tree, path).ok().map(|(_, length)| length)
 }

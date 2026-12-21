@@ -354,6 +354,25 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                     _ => PassEnd::PassReaderUnavailable,
                 };
                 assert_eq!(report.end, end);
+                let why = match case {
+                    Case::Unregistered => {
+                        "FreeMKV ended PASS_READER_CANNOT_OPEN; it reported 0 of 2097168 bytes read\nMakeMKV ended PASS_READER_REGISTRATION_REQUIRED: it cannot be used for this disc and was not started"
+                    }
+                    Case::ShortOnly => "1 of 2 listed files not as listed, first BDMV/STREAM/00002.m2ts of 13 bytes: found ",
+                    Case::Removed => "the disc is no longer the one this job reads",
+                    Case::NoReader => "FreeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started",
+                    _ => end.code(),
+                };
+                assert!(report.detail.contains(why), "{case:?}: {}", report.detail);
+                // The log says it too: the worker's last word is never empty.
+                let last = format!("pass ended: {}", report.detail.lines().last().unwrap());
+                let said = || core.logs().0.into_iter().map(|r| r.record).find(|r| r.target == "worker::pass" && r.job.as_deref() == Some("read"));
+                let pass = match said() {
+                    Some(pass) => pass,
+                    None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
+                };
+                assert_eq!(pass.message, last);
+                assert!(pass.fields.iter().all(|(name, _)| name != "read_bytes"));
                 assert_eq!(report.reader, None);
                 // MakeMKV never started.
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end }]);

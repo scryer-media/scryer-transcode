@@ -90,16 +90,74 @@ pub struct Copied {
     /// only: never read for an outcome. An adapter may add a last line of
     /// its own saying why it ended a read it never started.
     pub said: String,
+    /// What made `end`, where the end's code alone does not say.
+    pub cause: Option<Cause>,
+}
+
+/// What an adapter saw that ended its reader: for the log and the report's
+/// text, never for an outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// It wrote a line past the line bound.
+    Overlong,
+    /// It wrote lines out of its form, or named more than
+    /// [`MAX_READER_FILES`] files.
+    Garbled,
+    /// It gave the recorded message `code`.
+    Message(u32),
+    /// It said it failed, with its library's error code when it had one.
+    Said(Option<u16>),
+    /// It exited with a failure; `None` when a signal ended it.
+    Exited(Option<i32>),
+    /// It exited well without saying how it ended.
+    NoEnd,
+    /// It exited well, and its tree is empty, past the bounds or cannot be
+    /// listed.
+    NoTree,
+    /// The scan ran past its time bound.
+    TimedOut,
+    /// The scan's output cannot be taken.
+    Scan(titles::ScanRefused),
+    /// The scan gave the title no output file name.
+    Unnamed,
+    /// It exited well without the title's file.
+    NoFile,
+}
+
+impl std::fmt::Display for Cause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overlong => f.write_str("it wrote a line past the line bound"),
+            Self::Garbled => f.write_str("its output could not be read"),
+            Self::Message(code) => write!(f, "it gave message {code}"),
+            Self::Said(Some(code)) => write!(f, "it said it failed with error {code}"),
+            Self::Said(None) => f.write_str("it said it failed"),
+            Self::Exited(Some(status)) => write!(f, "it exited with status {status}"),
+            Self::Exited(None) => f.write_str("a signal ended it"),
+            Self::NoEnd => f.write_str("it exited without saying how it ended"),
+            Self::NoTree => f.write_str("it exited well but its folder is empty or cannot be listed"),
+            Self::TimedOut => f.write_str("it ran past its time bound"),
+            Self::Scan(titles::ScanRefused::TooLong) => f.write_str("its title scan has too many lines"),
+            Self::Scan(titles::ScanRefused::TooMany) => f.write_str("its title scan has too many titles or clips, or no title count"),
+            Self::Unnamed => f.write_str("its title scan names no file for the title"),
+            Self::NoFile => f.write_str("it exited well without writing the title's file"),
+        }
+    }
 }
 
 impl Copied {
     pub fn ended(end: PassEnd) -> Self {
-        Self { end, files: Vec::new(), hashes_unverified: false, said: String::new() }
+        Self { end, files: Vec::new(), hashes_unverified: false, said: String::new(), cause: None }
+    }
+
+    /// Ended `end` for `cause`.
+    pub fn because(end: PassEnd, cause: Cause) -> Self {
+        Self { cause: Some(cause), ..Self::ended(end) }
     }
 
     /// Ended by itself with `files`.
     pub fn done(files: Vec<FileResult>) -> Self {
-        Self { end: PassEnd::PassDone, files, hashes_unverified: false, said: String::new() }
+        Self { end: PassEnd::PassDone, files, hashes_unverified: false, said: String::new(), cause: None }
     }
 }
 
