@@ -378,8 +378,19 @@ mod tests {
         assert!(e.contains("--makemkv-key-file") && !e.contains("synthetic"), "{e}");
         std::fs::write(&file, "T".repeat(MAX_MAKEMKV_KEY_FILE as usize + 10)).unwrap();
         let mut a = args(&format!("{base} --makemkv-key-file"));
-        a.push(file.into());
+        a.push(file.clone().into());
         assert!(parse(a, None).is_err(), "an oversized file");
+        // A key past the limit is refused, never cut to the part before it.
+        let at = MAX_MAKEMKV_KEY_FILE as usize - KEY.len();
+        std::fs::write(&file, format!("{}{KEY}", " ".repeat(at))).unwrap();
+        let mut a = args(&format!("{base} --makemkv-key-file"));
+        a.push(file.clone().into());
+        assert_eq!(parse(a, None).unwrap().unwrap().0.optical.makemkv_key.unwrap().expose(), KEY, "a key that ends at the limit");
+        std::fs::write(&file, format!("{}{KEY}", " ".repeat(at + 4))).unwrap();
+        let mut a = args(&format!("{base} --makemkv-key-file"));
+        a.push(file.into());
+        let e = parse(a, None).unwrap_err();
+        assert!(e.contains("FileTooLarge") && !e.contains("synthetic"), "{e}");
         assert!(parse_(args(&format!("{base} --makemkv-key {KEY}"))).is_err(), "the key is never an argument");
         assert!(parse_(args(&format!("{base} --makemkv-key-file"))).is_err());
         let _ = std::fs::remove_dir_all(dir);
