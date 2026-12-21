@@ -3411,15 +3411,17 @@ mod tests {
         // A reader that outlived its worker, leading its own group.
         let mut left = std::process::Command::new("sleep");
         left.arg("600").stdin(std::process::Stdio::null()).process_group(0);
-        let mut left = left.spawn().unwrap();
+        let mut left = crate::testutil::Reaped(left.spawn().unwrap());
         let record = job.join("run-1").join(scryer_transcode_optical::reader::leftover::RECORD);
-        assert!(scryer_transcode_optical::reader::leftover::record(&record, left.id(), "sr0").unwrap());
+        assert!(scryer_transcode_optical::reader::leftover::record(&record, left.0.id(), "sr0").unwrap());
 
         let running = remove_run_folders(&jobs, &Logger::new(Level::Info, None));
         assert!(running.is_empty(), "it was ended");
-        // Ended: the signal is what it exited of.
+        // Ended: the signal is what it exited of. One left running fails
+        // here, long before it would exit by itself.
         use std::os::unix::process::ExitStatusExt;
-        assert_eq!(left.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let status = left.exited(Duration::from_secs(60)).expect("the reader was ended");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert!(!job.join("run-1").exists());
         assert!(job.join("spill/kept").exists(), "spill stays");
         std::fs::remove_dir_all(&d).unwrap();

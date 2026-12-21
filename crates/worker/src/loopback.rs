@@ -376,7 +376,7 @@ async fn peer_closed(s: &TcpStream) {
 mod tests {
     use super::*;
     use crate::cache::{BoxFuture, CacheBounds, SourceRead};
-    use crate::testutil::temp;
+    use crate::testutil::{Reaped, temp};
     use bytes::Bytes;
 
     #[test]
@@ -504,17 +504,6 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < give_up, "{what}");
             tokio::task::yield_now().await;
-        }
-    }
-
-    /// A child process, killed and reaped when dropped, a failing test
-    /// included: nothing it started outlives it.
-    struct Reaped(std::process::Child);
-
-    impl Drop for Reaped {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
         }
     }
 
