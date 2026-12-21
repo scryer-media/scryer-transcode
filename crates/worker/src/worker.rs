@@ -2332,7 +2332,12 @@ impl Worker {
                     }
                 }
             }
-            _ => spec,
+            None
+            | Some(
+                scryer_transcode_command::Fields::Deinterlace
+                | scryer_transcode_command::Fields::InverseTelecine { .. }
+                | scryer_transcode_command::Fields::Unknown,
+            ) => spec,
         };
         let copied = dir.join(COMPARE_SOURCE_FILE);
         let resolved = match spec.kind {
