@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub use scryer_transcode_command::{HwFamily, PassSpec, ReaderKind};
 
 use crate::error::{ErrorKind, LinkError};
+use crate::read_cause::ReadCause;
 
 /// One pre-fetched unit of the source (index in `UNIT`s).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,6 +630,17 @@ pub struct CacheFacts {
 pub struct ReaderAttempt {
     pub reader: ReaderKind,
     pub end: PassEnd,
+    /// Why `end` is not done, where the end alone does not say; `None` with
+    /// [`PassEnd::PassDone`] and from a worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<ReadCause>,
+}
+
+impl ReaderAttempt {
+    /// `reader` ended `end`, and nothing more is known of why.
+    pub const fn new(reader: ReaderKind, end: PassEnd) -> Self {
+        Self { reader, end, cause: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +658,12 @@ pub struct PassReport {
     pub reader: Option<ReaderKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<ReaderAttempt>,
+    /// With a disc read or title pass that ended before it tried a reader:
+    /// why. Each reader tried carries its own ([`ReaderAttempt::cause`]).
+    /// `None` when the end says all there is, for other passes and from a
+    /// worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cause: Option<ReadCause>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<Unreadable>,
     /// For people: the guard's reason, the upload error, the tail of
@@ -915,6 +933,9 @@ impl PassReport {
         if self.tried.len() > crate::checkin::MAX_DEVICES || self.tried.iter().any(|a| a.reader != ReaderKind::Unknown && !readers.insert(a.reader)) {
             return bad("invalid reader attempts".into());
         }
+        for cause in self.read_cause.iter().chain(self.tried.iter().filter_map(|a| a.cause.as_ref())) {
+            cause.validate()?;
+        }
         // Once a file is accepted its producer owns the run. A later
         // attempt cannot be credited with another reader's uploads.
         if let Some(reader) = self.reader
@@ -1108,6 +1129,7 @@ impl PushReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read_cause::ReadCauseKind;
 
     #[test]
     fn guard_codes_are_distinct() {
@@ -1236,10 +1258,40 @@ mod tests {
         let mut r = report("");
         r.reader = Some(ReaderKind::MakeMkv);
         r.end = PassEnd::PassDiscUnreadable;
-        r.tried =
-            vec![ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderCannotOpen }, ReaderAttempt { reader: ReaderKind::MakeMkv, end: r.end }];
+        r.tried = vec![ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassReaderCannotOpen), ReaderAttempt::new(ReaderKind::MakeMkv, r.end)];
         r.unreadable = vec![Unreadable { index: 1, bytes: None }, Unreadable { index: 2, bytes: Some(2048) }];
         assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        // Causes travel on the attempt and on the pass, and are bounded.
+        let cause = ReadCause { error: Some(7000), ..ReadCause::new(ReadCauseKind::ReaderError) };
+        r.tried[0].cause = Some(cause);
+        let bytes = r.encode().unwrap();
+        assert_eq!(PassReport::decode(&bytes).unwrap(), r);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["tried"],
+            serde_json::json!([
+                {"reader": "free_mkv", "end": "PASS_READER_CANNOT_OPEN", "cause": {"kind": "READ_READER_ERROR", "error": 7000}},
+                {"reader": "make_mkv", "end": "PASS_DISC_UNREADABLE"}
+            ])
+        );
+        assert!(json.get("read_cause").is_none());
+        // A core from before the cause reads the attempts as it did.
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct OlderAttempt {
+            reader: ReaderKind,
+            end: PassEnd,
+        }
+        let older: Vec<OlderAttempt> = serde_json::from_value(json["tried"].clone()).unwrap();
+        assert_eq!(older[0], OlderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderCannotOpen });
+        let bad = Some(ReadCause { count: Some(2), of: Some(1), ..cause });
+        r.tried[0].cause = bad;
+        assert_eq!(r.encode().unwrap_err().kind(), ErrorKind::ReportInvalid);
+        r.tried[0].cause = None;
+        r.read_cause = bad;
+        assert_eq!(r.encode().unwrap_err().kind(), ErrorKind::ReportInvalid);
+        r.read_cause = Some(cause);
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        r.read_cause = None;
         r.unreadable.push(r.unreadable[0]);
         assert!(r.encode().is_err());
         r.unreadable.clear();
@@ -1274,10 +1326,17 @@ mod tests {
         let mut read = report("");
         read.reader = Some(ReaderKind::MakeMkv);
         read.end = PassEnd::PassTitleNotMapped;
-        read.tried = vec![ReaderAttempt { reader: ReaderKind::MakeMkv, end: read.end }];
+        read.tried = vec![ReaderAttempt::new(ReaderKind::MakeMkv, read.end)];
         read.titles = vec![
-            TitleResult { index: 0, outcome: TitleOutcome::Done, unmapped: None, bytes: Some(9), makemkv_title: Some(5) },
-            TitleResult { index: 1, outcome: TitleOutcome::NotMapped, unmapped: Some(TitleUnmapped::ClipNotOffered), bytes: None, makemkv_title: None },
+            TitleResult { index: 0, outcome: TitleOutcome::Done, unmapped: None, bytes: Some(9), makemkv_title: Some(5), cause: None },
+            TitleResult {
+                index: 1,
+                outcome: TitleOutcome::NotMapped,
+                unmapped: Some(TitleUnmapped::ClipNotOffered),
+                bytes: None,
+                makemkv_title: None,
+                cause: None,
+            },
         ];
         read.unreadable = vec![Unreadable { index: 0, bytes: None }];
         let bytes = read.encode().unwrap();
@@ -1350,8 +1409,8 @@ mod tests {
         r.end = PassEnd::PassDone;
         r.exit_code = Some(0);
         assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
-        r.tried.push(ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderFailed });
-        r.tried.push(ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassDone });
+        r.tried.push(ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassReaderFailed));
+        r.tried.push(ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassDone));
         invalid(&r);
         r.reader = Some(ReaderKind::FreeMkv);
         invalid(&r);
@@ -1552,6 +1611,7 @@ mod tests {
             end: PassEnd::PassFfmpegFailed,
             reader: None,
             tried: vec![],
+            read_cause: None,
             unreadable: vec![],
             detail: detail.into(),
             exit_code: Some(1),

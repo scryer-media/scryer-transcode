@@ -8,7 +8,8 @@
 //! in after the handshake and sends heartbeats ([`checkin`]) and its log
 //! records ([`log`]); what its ffmpeg lists is read by [`listings`]; the
 //! protocol and worker versions are judged with [`version`]. The
-//! operator's own disc key files reach workers through [`keys`].
+//! operator's own disc key files reach workers through [`keys`]; why a disc
+//! read did not end done is a [`read_cause`].
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -35,6 +36,7 @@ pub mod metrics;
 pub mod navigation;
 pub mod park;
 pub mod pass;
+pub mod read_cause;
 pub mod record;
 pub mod text;
 pub mod titles;

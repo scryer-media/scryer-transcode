@@ -17,7 +17,8 @@
 //! backup's files are: Scryer holds it until someone looks.
 //!
 //! A pass that ends other than done leaves one line in the log and in the
-//! report's detail saying why ([`super::why`]).
+//! report's detail saying why, and the same as typed causes on the attempt
+//! and on each title not sent ([`super::why`]).
 use super::*;
 use scryer_transcode_command::{ReaderKind, TitleRead};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
@@ -26,6 +27,7 @@ use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
 use super::in_tree;
+use super::read::check_failed;
 use super::why::{Fault, Read, Unsent, Why, reader_line};
 
 /// The scan's folder within the run folder.
@@ -70,7 +72,8 @@ impl Worker {
             Err(end) => end,
         };
         let end = self.disc_explains(&p, end, &mut why).await;
-        report.tried.push(ReaderAttempt { reader: kind, end });
+        let cause = why.as_ref().filter(|_| end != PassEnd::PassDone).map(Why::cause);
+        report.tried.push(ReaderAttempt { reader: kind, end, cause });
         if end != PassEnd::PassDone {
             self.log_why(h, run, LOG, reader_line(kind, end, why.as_ref(), None), report);
             report.reader = None;
@@ -95,17 +98,22 @@ impl Worker {
             Err(end) => end,
         };
         let end = self.disc_explains(&p, end, &mut why).await;
-        report.tried.push(ReaderAttempt { reader: kind, end });
+        let mut cause = None;
         if end != PassEnd::PassDone {
+            // What ended the pass before or after its titles, else the
+            // titles not sent, else what was sent and cannot be vouched for.
+            cause = why.as_ref().map(Why::cause).or_else(|| unsent.as_ref().map(|u| u.cause(read.titles.len())));
             if why.is_none() && end == PassEnd::PassDiscUnreadable {
                 why = Some(Why::Damage { known: 0, bytes: 0, unknown: report.unreadable.len() });
             }
+            cause = cause.or_else(|| why.as_ref().map(Why::cause));
             let mut line = reader_line(kind, end, why.as_ref(), Some(Read { done: progress.read, of: progress.total }));
             if let Some(unsent) = &unsent {
                 line.push_str(&format!("; {}", unsent.line(read.titles.len())));
             }
             self.log_why(h, run, LOG, line, report);
         }
+        report.tried.push(ReaderAttempt { reader: kind, end, cause });
         end
     }
 
@@ -125,12 +133,13 @@ impl Worker {
         });
         let (target, format) = self
             .supervise_work(h, "the drive's check before its title read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
-            .await??;
+            .await?
+            .inspect_err(|end| report.read_cause = check_failed(*end))?;
         let reader = inv.title_reader().filter(|r| r.reads(format));
         let Some(reader) = reader else {
             // A DVD, a disc of unknown format, or no MakeMKV: never another
             // reader instead.
-            report.tried.push(ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderUnavailable });
+            report.tried.push(ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderUnavailable, cause: Some(Why::NotStarted.cause()) });
             return Err(PassEnd::PassReaderUnavailable);
         };
         Ok(Prepared { inv, source: source.clone(), target, reader })
@@ -199,7 +208,7 @@ impl Worker {
         let mut stopped: Option<PassEnd> = None;
         for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {
             let index = index as u32;
-            let mut result = TitleResult { index, outcome: TitleOutcome::Skipped, unmapped: None, bytes: None, makemkv_title: None };
+            let mut result = TitleResult { index, outcome: TitleOutcome::Skipped, unmapped: None, bytes: None, makemkv_title: None, cause: None };
             let mut told = None;
             if stopped.is_none() {
                 match mapping {
@@ -228,6 +237,7 @@ impl Worker {
             }
             progress.before = progress.before.saturating_add(request.max_bytes);
             if result.outcome != TitleOutcome::Done {
+                result.cause = told.as_ref().map(Why::cause);
                 Unsent::add(unsent, index, result.outcome, told);
             }
             report.titles.push(result);
@@ -452,7 +462,7 @@ mod tests {
     use super::*;
 
     fn result(index: u32, outcome: TitleOutcome) -> TitleResult {
-        TitleResult { index, outcome, unmapped: None, bytes: None, makemkv_title: None }
+        TitleResult { index, outcome, unmapped: None, bytes: None, makemkv_title: None, cause: None }
     }
 
     #[test]

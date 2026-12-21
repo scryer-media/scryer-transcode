@@ -7,6 +7,7 @@ use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKin
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::cache::spill_key;
@@ -123,6 +124,33 @@ impl Case {
         match self {
             Case::LowerCase | Case::LowerCaseEach => ["00001.M2TS", "00002.M2TS"],
             _ => ["00001.m2ts", "00002.m2ts"],
+        }
+    }
+
+    /// Why the first reader did not end done, or, with none tried, the pass.
+    fn cause(self) -> Option<ReadCause> {
+        let of = ReadCause::new;
+        let second = |kind| ReadCause { file: Some(1), expected_bytes: Some(13), count: Some(1), of: Some(2), ..of(kind) };
+        match self {
+            Case::Short | Case::ShortOnly => Some(ReadCause { actual_bytes: Some(12), ..second(ReadCauseKind::FileLength) }),
+            Case::Incomplete => Some(second(ReadCauseKind::FileNotReported)),
+            Case::Damage | Case::Retracted => Some(ReadCause { count: Some(1), ..of(ReadCauseKind::Damaged) }),
+            Case::Removed => Some(ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
+            Case::NoReader => Some(of(ReadCauseKind::ReaderNotStarted)),
+            Case::DigestMismatch => Some(ReadCause { file: Some(0), ..of(ReadCauseKind::UploadFailed) }),
+            Case::Changed | Case::Reordered => Some(of(ReadCauseKind::DriveCheckFailed)),
+            // Done, or a fake reader's end, which says no more.
+            Case::Resume
+            | Case::Cancel
+            | Case::Failure
+            | Case::FallBack
+            | Case::FailAfterAccepted
+            | Case::Unregistered
+            | Case::Damaged
+            | Case::KeysMissing
+            | Case::ReadError
+            | Case::LowerCase
+            | Case::LowerCaseEach => None,
         }
     }
 
@@ -309,12 +337,18 @@ async fn run(case: Case, gate: Arc<Barrier>) {
             .await
             .expect("read report");
         assert!(!run_dir.exists());
+        // The cause arrives typed: on the reader it is about, or on the
+        // pass when none was tried.
+        let mut tried = report.tried.clone();
+        let first_cause = tried.first_mut().map_or(report.read_cause, |attempt| attempt.cause.take());
+        assert_eq!(first_cause, case.cause(), "{case:?}");
+        assert!(report.tried.is_empty() || report.read_cause.is_none(), "{case:?}");
         match case {
             Case::Resume | Case::LowerCaseEach => {
                 assert_eq!(resumed, case == Case::Resume);
                 assert_eq!(report.end, PassEnd::PassDone);
                 assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
-                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
+                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone)]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
             Case::FallBack | Case::Incomplete | Case::Short | Case::KeysMissing | Case::LowerCase => {
@@ -325,23 +359,20 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 };
                 assert_eq!(report.end, PassEnd::PassDone);
                 assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
-                assert_eq!(
-                    report.tried,
-                    [ReaderAttempt { reader: ReaderKind::FreeMkv, end: free }, ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassDone }]
-                );
+                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, free), ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassDone)]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
             Case::FailAfterAccepted => {
                 assert_eq!(report.end, PassEnd::PassReaderFailed);
                 assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
-                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderFailed }]);
+                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassReaderFailed)]);
                 assert_eq!(uploaded, [first.clone()]);
             }
             Case::Retracted => {
                 assert_eq!(report.end, PassEnd::PassDiscUnreadable);
                 assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
                 assert_eq!(report.unreadable, [Unreadable { index: 1, bytes: None }]);
-                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDiscUnreadable }]);
+                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDiscUnreadable)]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
             Case::Unregistered | Case::Removed | Case::Damaged | Case::NoReader | Case::ReadError | Case::ShortOnly => {
@@ -375,7 +406,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert!(pass.fields.iter().all(|(name, _)| name != "read_bytes"));
                 assert_eq!(report.reader, None);
                 // MakeMKV never started.
-                assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end }]);
+                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, end)]);
                 assert!(uploaded.is_empty());
             }
             Case::Damage => {

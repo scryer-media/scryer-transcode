@@ -224,7 +224,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let (report, uploads) = uploads_until_report(&core, "read").await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone)]);
     assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Disc { run: 1, index: 0 }, Target::Disc { run: 1, index: 1 }]);
     for ((_, got), want) in uploads.iter().zip([&first, &second]) {
         assert_eq!(got.len(), want.len());

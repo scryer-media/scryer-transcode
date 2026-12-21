@@ -14,6 +14,7 @@ use scryer_transcode_command::{PassKind, PassSpec, ReaderKind, TitleRead, TitleR
 use scryer_transcode_link::api::Target;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
@@ -49,19 +50,21 @@ const TITLE_ZERO: &[u8] = b"synthetic title zero";
 
 /// A stand-in `makemkvcon` for the drive at `device`: the drive listing,
 /// the scan, and title reads that write the title's MKV and a file
-/// nobody asked for; title 2's read is refused by the drive.
+/// nobody asked for; title 2's read is refused by the drive. With a file
+/// `fail-scan` or `fail-read` beside it, the scan or title 2's read exits 7.
 fn stand_in(dir: &std::path::Path, device: &str) -> std::path::PathBuf {
     let script = format!(
         "#!/bin/sh\n\
          if [ \"$3\" = info ]; then\necho 'DRV:0,2,999,12,\"SYNTHETIC DRIVE\",\"SYNTHETIC_DISC\",\"{device}\"'\necho 'TCOUNT:0'\nexit 0\nfi\n\
-         if [ \"$4\" = info ]; then\ncat <<'EOF'\n{SCAN}EOF\nexit 0\nfi\n\
-         if [ \"$5\" = mkv ]; then\n\
+         if [ \"$4\" = info ]; then\nif [ -e '{d}/fail-scan' ]; then exit 7; fi\ncat <<'EOF'\n{SCAN}EOF\nexit 0\nfi\n\
+         if [ \"$5\" = mkv ]; then\nif [ \"$7\" = 2 ] && [ -e '{d}/fail-read' ]; then exit 7; fi\n\
          echo 'PRGV:0,0,65536'\necho 'PRGV:65536,65536,65536'\n\
          if [ \"$7\" = 0 ]; then printf '{zero}' > \"$8/SYNTH_t00.mkv\"; fi\n\
          if [ \"$7\" = 1 ]; then printf 'synthetic title one, past its cap' > \"$8/SYNTH_t01.mkv\"; fi\n\
          if [ \"$7\" = 2 ]; then echo 'MSG:3306,0,0,\"x\",\"%1\"'; exit 0; fi\n\
          printf 'not asked for' > \"$8/extra.mkv\"\nexit 0\nfi\nexit 9\n",
-        zero = std::str::from_utf8(TITLE_ZERO).unwrap()
+        zero = std::str::from_utf8(TITLE_ZERO).unwrap(),
+        d = dir.display()
     );
     let exe = dir.join("makemkvcon");
     fs::write(&exe, script).unwrap();
@@ -195,7 +198,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     let scan = report.title_scan.expect("the scan's titles");
     assert_eq!((scan.count, scan.titles.len()), (3, 3));
     assert_eq!(scan.titles[0].clips.as_deref(), Some(&[1, 2][..]));
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassDone }]);
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassDone)]);
 
     // The read: one title sent, one over its cap, two that map to none.
     let titles = TitleRead {
@@ -212,20 +215,23 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     let (report, uploads) = uploads_until_report(&core, "read").await;
     assert_eq!(report.end, PassEnd::PassTitleTooLarge, "{}", report.detail);
     assert_eq!(uploads, [(Target::Title { run: 1, index: 0 }, TITLE_ZERO.to_vec())], "only the named MKV of a title within its cap");
-    let result = |index, outcome, unmapped, bytes, makemkv_title| TitleResult { index, outcome, unmapped, bytes, makemkv_title };
+    let of = ReadCause::new;
+    let result = |index, outcome, unmapped, bytes, makemkv_title, cause| TitleResult { index, outcome, unmapped, bytes, makemkv_title, cause };
+    let unsent = |title, count, of| Some(ReadCause { title: Some(title), count: Some(count), of: Some(of), ..ReadCause::new(ReadCauseKind::TitleNotSent) });
+    let over = ReadCause { expected_bytes: Some(8), actual_bytes: Some(33), ..of(ReadCauseKind::TitleTooLarge) };
     assert_eq!(
         report.titles,
         [
-            result(0, TitleOutcome::Done, None, Some(TITLE_ZERO.len() as u64), Some(0)),
-            result(1, TitleOutcome::TooLarge, None, None, Some(1)),
-            result(2, TitleOutcome::NotMapped, Some(TitleUnmapped::NotListed), None, None),
-            result(3, TitleOutcome::NotMapped, Some(TitleUnmapped::ClipsDiffer), None, None),
+            result(0, TitleOutcome::Done, None, Some(TITLE_ZERO.len() as u64), Some(0), None),
+            result(1, TitleOutcome::TooLarge, None, None, Some(1), Some(over)),
+            result(2, TitleOutcome::NotMapped, Some(TitleUnmapped::NotListed), None, None, Some(of(ReadCauseKind::TitleNotMapped))),
+            result(3, TitleOutcome::NotMapped, Some(TitleUnmapped::ClipsDiffer), None, None, Some(of(ReadCauseKind::TitleNotMapped))),
         ]
     );
     // MakeMKV names no damaged range: what was sent is held.
     assert_eq!(report.unreadable, [Unreadable { index: 0, bytes: None }]);
     assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassTitleTooLarge }]);
+    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassTitleTooLarge, cause: unsent(1, 3, 4) }]);
     let why = "3 of 4 titles not sent, first request 1: it is too large: ";
     assert!(report.detail.starts_with("MakeMKV ended PASS_TITLE_TOO_LARGE") && report.detail.contains(why), "{}", report.detail);
     // A refusal of the drive ends the pass: no title after it is read.
@@ -239,9 +245,37 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     let (report, uploads) = uploads_until_report(&core, "refused").await;
     assert_eq!(report.end, PassEnd::PassReaderAuthRefused, "{}", report.detail);
     assert!(uploads.is_empty());
-    assert_eq!(report.titles, [result(0, TitleOutcome::Skipped, None, None, Some(2)), result(1, TitleOutcome::Skipped, None, None, None)]);
+    let refused = ReadCause { message: Some(3306), ..of(ReadCauseKind::ReaderMessage) };
+    assert_eq!(report.titles, [result(0, TitleOutcome::Skipped, None, None, Some(2), Some(refused)), result(1, TitleOutcome::Skipped, None, None, None, None)]);
+    assert_eq!(report.tried[0].cause, unsent(0, 2, 2));
     assert!(report.unreadable.is_empty() && report.reader.is_none());
     assert!(report.detail.ends_with("2 of 2 titles not sent, first request 0: it was not finished: it gave message 3306"), "{}", report.detail);
+    // MakeMKV exits with a failure on the second of two titles: one is sent,
+    // one is not, and its result says why.
+    core.push(&Push::Cancel { job: "refused".into() }, &[]).await.unwrap();
+    released(&core).await;
+    fs::write(dir.join("fail-read"), b"").unwrap();
+    let titles =
+        TitleRead { titles: vec![request(TitleSource::Playlist { number: 1 }, &[1, 2], 1000), request(TitleSource::Playlist { number: 9 }, &[1, 2], 1000)] };
+    core.push(&drive_job("failed", source.clone()), &[]).await.unwrap();
+    core.push(&pass("failed", spec(PassKind::DiscTitleRead, Some(titles))), &[]).await.unwrap();
+    let (report, uploads) = uploads_until_report(&core, "failed").await;
+    let exited = ReadCause { exit_status: Some(7), ..of(ReadCauseKind::ReaderExited) };
+    assert_eq!(uploads, [(Target::Title { run: 1, index: 0 }, TITLE_ZERO.to_vec())]);
+    let sent = result(0, TitleOutcome::Done, None, Some(TITLE_ZERO.len() as u64), Some(0), None);
+    assert_eq!(report.titles, [sent, result(1, TitleOutcome::Failed, None, None, Some(2), Some(exited))]);
+    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderFailed, cause: unsent(1, 1, 2) }]);
+
+    // Its scan exits with a failure: the reader's own cause.
+    core.push(&Push::Cancel { job: "failed".into() }, &[]).await.unwrap();
+    released(&core).await;
+    fs::write(dir.join("fail-scan"), b"").unwrap();
+    core.push(&drive_job("scan-failed", source.clone()), &[]).await.unwrap();
+    core.push(&pass("scan-failed", spec(PassKind::DiscTitleScan, None)), &[]).await.unwrap();
+    let (report, _) = uploads_until_report(&core, "scan-failed").await;
+    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderFailed, cause: Some(exited) }]);
+    assert_eq!(report.read_cause, None);
+    assert!(report.detail.contains("it exited with status 7"), "{}", report.detail);
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join("BDMV/STREAM/00001.m2ts")).unwrap(), b"first stream");
 

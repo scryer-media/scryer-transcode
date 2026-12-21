@@ -1,14 +1,17 @@
 //! Why a disc read ended as it did, typed where it is found. Its text is
 //! made here alone, for the log and the report's detail: people read it,
 //! nothing decides by it. It names a file by its path in the disc's listing
-//! and never by a disc's or a title's own name.
+//! and never by a disc's or a title's own name. What the core decides and
+//! translates by is its [`ReadCause`], made here too.
 use std::fmt;
 use std::io;
 
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::messages::PassEnd;
+use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleUnmapped};
 use scryer_transcode_optical::reader::Cause;
+use scryer_transcode_optical::reader::titles::ScanRefused;
 
 use super::in_tree::Unresolved;
 
@@ -43,9 +46,28 @@ impl fmt::Display for Fault {
     }
 }
 
+impl Fault {
+    /// Its kind, and with [`Self::Length`] the length found.
+    fn cause(self) -> ReadCause {
+        let kind = match self {
+            Self::Unnamed => ReadCauseKind::FileNotReported,
+            Self::Incomplete => ReadCauseKind::FileIncomplete,
+            Self::NotFound(Unresolved::Missing) => ReadCauseKind::FileMissing,
+            Self::NotFound(Unresolved::Ambiguous) => ReadCauseKind::FileAmbiguous,
+            Self::NotFound(Unresolved::Shared) => ReadCauseKind::FileShared,
+            Self::NotFound(Unresolved::TooMany) => ReadCauseKind::FolderTooMany,
+            Self::NotFound(Unresolved::Unlistable(_)) => ReadCauseKind::FolderUnlistable,
+            Self::Unopened(_) => ReadCauseKind::FileUnopened,
+            Self::Length(found) => return ReadCause { actual_bytes: Some(found), ..ReadCause::new(ReadCauseKind::FileLength) },
+        };
+        ReadCause::new(kind)
+    }
+}
+
 /// The first listed file at fault, and how many are of how many looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AtFault {
+    pub index: u32,
     pub path: String,
     pub length: u64,
     pub fault: Fault,
@@ -55,13 +77,13 @@ pub(super) struct AtFault {
 
 impl AtFault {
     /// From each looked-at file's fault, in listing order.
-    pub fn first<'a>(files: impl IntoIterator<Item = (&'a str, u64, Option<Fault>)>) -> Option<Self> {
+    pub fn first<'a>(files: impl IntoIterator<Item = (u32, &'a str, u64, Option<Fault>)>) -> Option<Self> {
         let (mut first, mut of) = (None::<Self>, 0);
-        for (path, length, fault) in files {
+        for (index, path, length, fault) in files {
             of += 1;
             match (&mut first, fault) {
                 (Some(first), Some(_)) => first.count += 1,
-                (None, Some(fault)) => first = Some(Self { path: path.to_owned(), length, fault, count: 1, of: 0 }),
+                (None, Some(fault)) => first = Some(Self { index, path: path.to_owned(), length, fault, count: 1, of: 0 }),
                 (_, None) => {}
             }
         }
@@ -82,9 +104,9 @@ pub(super) enum Why {
     /// The run's folder for the reader could not be made empty.
     Folder(io::ErrorKind),
     /// The upload of a listed file did not complete.
-    Upload { path: String },
+    Upload { index: u32, path: String },
     /// A sent file could not be removed from the reader's folder.
-    Kept { path: String, kind: io::ErrorKind },
+    Kept { index: u32, path: String, kind: io::ErrorKind },
     /// Every file went up, `known` of them with this many unreadable bytes
     /// in all, `unknown` with damage the reader cannot rule out or place.
     Damage { known: usize, bytes: u64, unknown: usize },
@@ -109,8 +131,8 @@ impl fmt::Display for Why {
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
             Self::Room { need, free: None } => write!(f, "the scratch folder's free space cannot be read and the read needs {need} bytes"),
             Self::Folder(kind) => write!(f, "the reader's folder could not be cleared ({kind})"),
-            Self::Upload { path } => write!(f, "{path} could not be sent"),
-            Self::Kept { path, kind } => write!(f, "{path} was sent but could not be removed from scratch ({kind})"),
+            Self::Upload { path, .. } => write!(f, "{path} could not be sent"),
+            Self::Kept { path, kind, .. } => write!(f, "{path} was sent but could not be removed from scratch ({kind})"),
             Self::Damage { known, bytes, unknown } => {
                 write!(f, "every file was sent; {known} with {bytes} unreadable bytes, {unknown} that the reader cannot vouch for")
             }
@@ -130,6 +152,53 @@ impl fmt::Display for Why {
             Self::MkvUpload => f.write_str("its MKV could not be sent"),
         }
     }
+}
+
+impl Why {
+    /// The cause as it travels: its kind and facts, no path and no text.
+    pub fn cause(&self) -> ReadCause {
+        let of = ReadCause::new;
+        match self {
+            Self::Reader(cause) => match *cause {
+                Cause::Overlong => of(ReadCauseKind::ReaderOutputOverlong),
+                Cause::Garbled => of(ReadCauseKind::ReaderOutputGarbled),
+                Cause::Message(code) => ReadCause { message: Some(code), ..of(ReadCauseKind::ReaderMessage) },
+                Cause::Said(code) => ReadCause { error: code.map(u32::from), ..of(ReadCauseKind::ReaderError) },
+                Cause::Exited(Some(status)) => ReadCause { exit_status: Some(status), ..of(ReadCauseKind::ReaderExited) },
+                Cause::Exited(None) => of(ReadCauseKind::ReaderKilled),
+                Cause::NoEnd => of(ReadCauseKind::ReaderNoEnd),
+                Cause::NoTree => of(ReadCauseKind::ReaderNoTree),
+                Cause::TimedOut => of(ReadCauseKind::ScanTimedOut),
+                Cause::Scan(ScanRefused::TooLong) => of(ReadCauseKind::ScanTooLong),
+                Cause::Scan(ScanRefused::TooMany) => of(ReadCauseKind::ScanTooMany),
+                Cause::Unnamed => of(ReadCauseKind::TitleUnnamed),
+                Cause::NoFile => of(ReadCauseKind::TitleNoFile),
+            },
+            Self::NotStarted => of(ReadCauseKind::ReaderNotStarted),
+            Self::Files(a) => {
+                ReadCause { file: Some(a.index), count: Some(counted(a.count)), of: Some(counted(a.of)), expected_bytes: Some(a.length), ..a.fault.cause() }
+            }
+            Self::Room { need, free } => ReadCause { expected_bytes: Some(*need), actual_bytes: *free, ..of(ReadCauseKind::ScratchRoom) },
+            Self::Folder(_) => of(ReadCauseKind::ScratchFolder),
+            Self::Upload { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::UploadFailed) },
+            Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
+            Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
+            Self::Disc { before } => ReadCause { before: Some(*before), ..of(ReadCauseKind::DiscNotHeld) },
+            Self::TooLarge { bytes, max, estimate } => {
+                let kind = if *estimate { ReadCauseKind::TitleEstimateTooLarge } else { ReadCauseKind::TitleTooLarge };
+                ReadCause { expected_bytes: Some(*max), actual_bytes: Some(*bytes), ..of(kind) }
+            }
+            Self::Unmapped(_) => of(ReadCauseKind::TitleNotMapped),
+            Self::Mkv(fault) => fault.cause(),
+            Self::MkvUpload => of(ReadCauseKind::UploadFailed),
+        }
+    }
+}
+
+/// A count of files or titles, which a pass's own bounds keep far below
+/// the largest `u32`.
+fn counted(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// How far a reader got: the listed bytes it said it had read.
@@ -174,6 +243,12 @@ impl Unsent {
         }
     }
 
+    /// The attempt's cause: the first title's index and the count. Why each
+    /// was not sent travels on its own result.
+    pub fn cause(&self, of: usize) -> ReadCause {
+        ReadCause { title: Some(self.index), count: Some(counted(self.count)), of: Some(counted(of)), ..ReadCause::new(ReadCauseKind::TitleNotSent) }
+    }
+
     pub fn line(&self, of: usize) -> String {
         let outcome = match self.outcome {
             TitleOutcome::Done => "was sent",
@@ -200,9 +275,9 @@ mod tests {
     #[test]
     fn the_first_file_at_fault_is_named_with_both_lengths_and_a_count() {
         let files = [
-            ("BDMV/STREAM/00001.M2TS", 100, None),
-            ("BDMV/STREAM/00002.M2TS", 200, Some(Fault::Length(150))),
-            ("BDMV/STREAM/00003.M2TS", 300, Some(Fault::NotFound(Unresolved::Missing))),
+            (4, "BDMV/STREAM/00001.M2TS", 100, None),
+            (5, "BDMV/STREAM/00002.M2TS", 200, Some(Fault::Length(150))),
+            (6, "BDMV/STREAM/00003.M2TS", 300, Some(Fault::NotFound(Unresolved::Missing))),
         ];
         let at = AtFault::first(files).unwrap();
         assert_eq!((at.path.as_str(), at.length, at.fault, at.count, at.of), ("BDMV/STREAM/00002.M2TS", 200, Fault::Length(150), 2, 3));
@@ -211,7 +286,65 @@ mod tests {
             "MakeMKV ended PASS_READER_FAILED: 2 of 3 listed files not as listed, first BDMV/STREAM/00002.M2TS of 200 bytes: found 150 bytes; \
              it reported 600 of 600 bytes read"
         );
-        assert_eq!(AtFault::first([("BDMV/STREAM/00001.M2TS", 100, None)]), None);
+        let of = ReadCause::new;
+        let listed = |fault, kind| {
+            let at = AtFault { index: 5, path: "BDMV/STREAM/00002.M2TS".into(), length: 200, fault, count: 2, of: 3 };
+            assert_eq!(Why::Files(at).cause(), ReadCause { file: Some(5), expected_bytes: Some(200), count: Some(2), of: Some(3), ..kind });
+        };
+        listed(Fault::Length(150), ReadCause { actual_bytes: Some(150), ..of(ReadCauseKind::FileLength) });
+        listed(Fault::Unnamed, of(ReadCauseKind::FileNotReported));
+        listed(Fault::Incomplete, of(ReadCauseKind::FileIncomplete));
+        listed(Fault::Unopened(io::ErrorKind::NotFound), of(ReadCauseKind::FileUnopened));
+        listed(Fault::NotFound(Unresolved::Missing), of(ReadCauseKind::FileMissing));
+        listed(Fault::NotFound(Unresolved::Ambiguous), of(ReadCauseKind::FileAmbiguous));
+        listed(Fault::NotFound(Unresolved::Shared), of(ReadCauseKind::FileShared));
+        listed(Fault::NotFound(Unresolved::TooMany), of(ReadCauseKind::FolderTooMany));
+        listed(Fault::NotFound(Unresolved::Unlistable(io::ErrorKind::Other)), of(ReadCauseKind::FolderUnlistable));
+        assert_eq!(AtFault::first([(0, "BDMV/STREAM/00001.M2TS", 100, None)]), None);
+    }
+
+    #[test]
+    fn every_other_cause_travels_with_its_facts_and_no_text() {
+        let of = ReadCause::new;
+        let path = || "BDMV/STREAM/00001.M2TS".to_owned();
+        for (why, cause) in [
+            (Why::Reader(Cause::Overlong), of(ReadCauseKind::ReaderOutputOverlong)),
+            (Why::Reader(Cause::Garbled), of(ReadCauseKind::ReaderOutputGarbled)),
+            (Why::Reader(Cause::Message(2003)), ReadCause { message: Some(2003), ..of(ReadCauseKind::ReaderMessage) }),
+            (Why::Reader(Cause::Said(Some(7000))), ReadCause { error: Some(7000), ..of(ReadCauseKind::ReaderError) }),
+            (Why::Reader(Cause::Said(None)), of(ReadCauseKind::ReaderError)),
+            (Why::Reader(Cause::Exited(Some(7))), ReadCause { exit_status: Some(7), ..of(ReadCauseKind::ReaderExited) }),
+            (Why::Reader(Cause::Exited(None)), of(ReadCauseKind::ReaderKilled)),
+            (Why::Reader(Cause::NoEnd), of(ReadCauseKind::ReaderNoEnd)),
+            (Why::Reader(Cause::NoTree), of(ReadCauseKind::ReaderNoTree)),
+            (Why::Reader(Cause::TimedOut), of(ReadCauseKind::ScanTimedOut)),
+            (Why::Reader(Cause::Scan(ScanRefused::TooLong)), of(ReadCauseKind::ScanTooLong)),
+            (Why::Reader(Cause::Scan(ScanRefused::TooMany)), of(ReadCauseKind::ScanTooMany)),
+            (Why::Reader(Cause::Unnamed), of(ReadCauseKind::TitleUnnamed)),
+            (Why::Reader(Cause::NoFile), of(ReadCauseKind::TitleNoFile)),
+            (Why::NotStarted, of(ReadCauseKind::ReaderNotStarted)),
+            (Why::Room { need: 9, free: Some(3) }, ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::ScratchRoom) }),
+            (Why::Room { need: 9, free: None }, ReadCause { expected_bytes: Some(9), ..of(ReadCauseKind::ScratchRoom) }),
+            (Why::Folder(io::ErrorKind::PermissionDenied), of(ReadCauseKind::ScratchFolder)),
+            (Why::Upload { index: 2, path: path() }, ReadCause { file: Some(2), ..of(ReadCauseKind::UploadFailed) }),
+            (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
+            (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
+            (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
+            (
+                Why::TooLarge { bytes: 9, max: 8, estimate: true },
+                ReadCause { expected_bytes: Some(8), actual_bytes: Some(9), ..of(ReadCauseKind::TitleEstimateTooLarge) },
+            ),
+            (
+                Why::TooLarge { bytes: 9, max: 8, estimate: false },
+                ReadCause { expected_bytes: Some(8), actual_bytes: Some(9), ..of(ReadCauseKind::TitleTooLarge) },
+            ),
+            (Why::Unmapped(TitleUnmapped::NotListed), of(ReadCauseKind::TitleNotMapped)),
+            (Why::Mkv(Fault::Length(5)), ReadCause { actual_bytes: Some(5), ..of(ReadCauseKind::FileLength) }),
+            (Why::MkvUpload, of(ReadCauseKind::UploadFailed)),
+        ] {
+            assert_eq!(why.cause(), cause, "{why:?}");
+            assert!(why.cause().validate().is_ok());
+        }
     }
 
     #[test]
@@ -219,6 +352,8 @@ mod tests {
         let mut first = None;
         Unsent::add(&mut first, 1, TitleOutcome::TooLarge, Some(Why::TooLarge { bytes: 9, max: 8, estimate: false }));
         Unsent::add(&mut first, 2, TitleOutcome::Failed, Some(Why::Reader(Cause::Exited(Some(1)))));
-        assert_eq!(first.unwrap().line(4), "2 of 4 titles not sent, first request 1: it is too large: its MKV is 9 bytes and at most 8 were asked for");
+        let first = first.unwrap();
+        assert_eq!(first.cause(4), ReadCause { title: Some(1), count: Some(2), of: Some(4), ..ReadCause::new(ReadCauseKind::TitleNotSent) });
+        assert_eq!(first.line(4), "2 of 4 titles not sent, first request 1: it is too large: its MKV is 9 bytes and at most 8 were asked for");
     }
 }
