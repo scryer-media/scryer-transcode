@@ -146,7 +146,9 @@ pub fn format_of<'a>(paths: impl IntoIterator<Item = &'a str>) -> DiscFormat {
 /// Whether `end` lets the next reader try the same disc. A drive that
 /// refused one reader's authentication may still let another take the
 /// keys (FreeMKV opens a Blu-ray with key files, not with the vendor's
-/// host certificate), and nothing says the disc is damaged.
+/// host certificate), and nothing says the disc is damaged. A drive one
+/// reader could not name in its own terms is still a drive another reader
+/// can address by its device.
 pub fn falls_back(end: PassEnd) -> bool {
     matches!(
         end,
@@ -155,6 +157,7 @@ pub fn falls_back(end: PassEnd) -> bool {
             | PassEnd::PassReaderCannotOpen
             | PassEnd::PassReaderFailed
             | PassEnd::PassReaderAuthRefused
+            | PassEnd::PassReaderDriveUnresolved
     )
 }
 
@@ -209,6 +212,7 @@ mod tests {
             PassEnd::PassReaderCannotOpen,
             PassEnd::PassReaderFailed,
             PassEnd::PassReaderAuthRefused,
+            PassEnd::PassReaderDriveUnresolved,
         ] {
             assert!(falls_back(end));
         }

@@ -424,6 +424,12 @@ pub enum PassEnd {
     /// host certificate and will not give the volume id). The disc is not
     /// known to be damaged; another reader may still open it.
     PassReaderAuthRefused,
+    /// The reader could not name the drive in its own terms: its listing of
+    /// drives did not list the drive's device exactly once, or could not be
+    /// read (MakeMKV, which backs up a drive only by its own index). Nothing
+    /// was read; the disc is not known to be damaged, and another reader may
+    /// still read the drive.
+    PassReaderDriveUnresolved,
     /// The pass's samples of its source's fields did not finish within the
     /// worker's bound; nothing was encoded. A source too slow to sample is
     /// a fault, never taken as a class.
@@ -460,6 +466,7 @@ impl PassEnd {
         PassEnd::PassReaderReadError,
         PassEnd::PassReaderHashMismatch,
         PassEnd::PassReaderAuthRefused,
+        PassEnd::PassReaderDriveUnresolved,
         PassEnd::PassFieldScanTimedOut,
         PassEnd::Unknown,
     ];
@@ -491,6 +498,7 @@ impl PassEnd {
             PassEnd::PassReaderReadError => "PASS_READER_READ_ERROR",
             PassEnd::PassReaderHashMismatch => "PASS_READER_HASH_MISMATCH",
             PassEnd::PassReaderAuthRefused => "PASS_READER_AUTH_REFUSED",
+            PassEnd::PassReaderDriveUnresolved => "PASS_READER_DRIVE_UNRESOLVED",
             PassEnd::PassFieldScanTimedOut => "PASS_FIELD_SCAN_TIMED_OUT",
             PassEnd::Unknown => "UNKNOWN",
         }
@@ -1509,6 +1517,7 @@ mod tests {
             (PassEnd::PassCancelled, "PASS_CANCELLED"),
             (PassEnd::PassWorkerPanicked, "PASS_WORKER_PANICKED"),
             (PassEnd::PassStopTimedOut, "PASS_STOP_TIMED_OUT"),
+            (PassEnd::PassReaderDriveUnresolved, "PASS_READER_DRIVE_UNRESOLVED"),
         ] {
             assert_eq!(serde_json::to_string(&e).unwrap(), format!("\"{code}\""));
         }
