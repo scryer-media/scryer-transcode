@@ -291,6 +291,11 @@ pub struct Worker {
     makemkv_keyed: scryer_transcode_optical::reader::makemkv::KeyHome,
     /// The MakeMKV key Scryer handed, while it is taken.
     makemkv_handed: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
+    /// The last MakeMKV key push not yet taken (`Some(None)` a
+    /// withdrawal): one slot, the latest wins, so none is lost to a full
+    /// job queue. The job queue takes it ([`Worker::makemkv_key_now`]).
+    makemkv_pending: Mutex<Option<Option<scryer_transcode_link::keys::MakeMkvKey>>>,
+    makemkv_key_now: Notify,
     refresh_drives: Notify,
     rev: AtomicU64,
     clock: Mutex<Option<ClockReading>>,
@@ -530,6 +535,8 @@ impl Worker {
             handed_keys,
             makemkv_keyed,
             makemkv_handed: Mutex::new(None),
+            makemkv_pending: Mutex::new(None),
+            makemkv_key_now: Notify::new(),
             key_generation: AtomicU64::new(0),
             key_sync: tokio::sync::Mutex::new(()),
             key_set: Mutex::new(None),
@@ -1277,6 +1284,7 @@ impl Worker {
             }
             Push::LogLevel { level } => self.log.set_core_level(level),
             Push::Unknown => self.log.debug("worker::link", "a push this build does not know; ignored"),
+            Push::MakeMkvKey { key } => self.hold_makemkv_key(key, &att),
             other => {
                 if self.queue.try_send((other, att)).is_err() {
                     self.log.error("worker::link", "the job queue is full; a push was dropped");
@@ -1289,9 +1297,15 @@ impl Worker {
         loop {
             let next = tokio::select! {
                 n = rx.recv() => n,
+                _ = self.makemkv_key_now.notified() => {
+                    self.take_pending_makemkv_key().await;
+                    continue;
+                }
                 _ = self.shutdown.cancelled() => None,
             };
             let Some((push, att)) = next else { return };
+            // A key pushed before this push is taken before it runs.
+            self.take_pending_makemkv_key().await;
             self.on_job_push(push, att).await;
         }
     }

@@ -697,9 +697,12 @@ pub struct Reader {
     pub ready: bool,
     pub missing: ReaderMissing,
     /// For a reader that needs a registration (MakeMKV): where the one it
-    /// uses comes from. Absent for a reader that needs none, and from
-    /// workers built before it was sent. A core hands its MakeMKV key
-    /// (`Push::MakeMkvKey`) only to a worker whose MakeMKV reader sends it.
+    /// uses comes from. Sent only by a worker that can take a key on its
+    /// platform; absent for a reader that needs none, from a worker that
+    /// cannot take a key (MakeMKV outside Linux), and from workers built
+    /// before it was sent. A core hands its MakeMKV key
+    /// (`Push::MakeMkvKey`) only to a worker whose MakeMKV reader sends
+    /// [`Registration::None`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<Registration>,
     /// The reader reads chosen titles of a Blu-ray or UHD disc, each as an

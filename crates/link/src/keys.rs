@@ -76,8 +76,9 @@ pub fn valid_held(ids: &[String]) -> bool {
     ids.len() <= MAX_KEY_FILES && ids.iter().enumerate().all(|(i, id)| crate::api::valid_id(id) && !ids[..i].contains(id))
 }
 
-/// Shortest MakeMKV registration key taken.
-pub const MIN_MAKEMKV_KEY: usize = 4;
+/// Shortest MakeMKV registration key taken: the shortest secret the log
+/// redacts ([`crate::log::MIN_SECRET`]), so a key taken is never logged.
+pub const MIN_MAKEMKV_KEY: usize = crate::log::MIN_SECRET;
 /// Longest MakeMKV registration key taken.
 pub const MAX_MAKEMKV_KEY: usize = 128;
 
@@ -101,12 +102,34 @@ impl MakeMkvKey {
         key.is_valid().then_some(key)
     }
 
-    /// The key in the first `limit` bytes of `from`, read into memory that
-    /// is zeroed after; None when it is not a key.
-    pub fn read(from: impl std::io::Read, limit: u64) -> std::io::Result<Option<Self>> {
-        let mut text = zeroize::Zeroizing::new(String::new());
-        std::io::Read::read_to_string(&mut std::io::Read::take(from, limit), &mut text)?;
-        Ok(Self::parse(&text))
+    /// [`MakeMkvKey::parse`] of text given whole, such as an environment
+    /// variable's; the text is zeroed after, key or not.
+    pub fn take(text: String) -> Option<Self> {
+        let text = zeroize::Zeroizing::new(text);
+        Self::parse(&text)
+    }
+
+    /// The key `from` holds, at most `limit` bytes in all; None when it is
+    /// not a key, and [`std::io::ErrorKind::FileTooLarge`] when there is
+    /// more: a longer file is refused, never cut. Read into one buffer,
+    /// sized once so it is never moved, and zeroed after.
+    pub fn read(mut from: impl std::io::Read, limit: u64) -> std::io::Result<Option<Self>> {
+        // One byte past the limit tells a longer file from one at it.
+        let size = usize::try_from(limit).ok().and_then(|l| l.checked_add(1)).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
+        let mut n = 0;
+        while let Some(rest) = buf.get_mut(n..).filter(|rest| !rest.is_empty()) {
+            match from.read(rest) {
+                Ok(0) => break,
+                Ok(got) => n = n.saturating_add(got).min(size),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if n == size {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(buf.get(..n).and_then(|text| std::str::from_utf8(text).ok()).and_then(Self::parse))
     }
 
     pub fn is_valid(&self) -> bool {
@@ -174,9 +197,13 @@ mod tests {
         assert!(!format!("{:?}", Some(key.clone())).contains("synthetic"));
         assert_eq!(serde_json::to_string(&key).unwrap(), "\"T-synthetic-fixture_@.+/=\"");
         assert!(MakeMkvKey::parse(&"T".repeat(MAX_MAKEMKV_KEY)).is_some());
+        // Every key taken is long enough for the log to redact it.
+        assert_eq!(MIN_MAKEMKV_KEY, crate::log::MIN_SECRET);
+        assert!(MakeMkvKey::parse(&"T".repeat(MIN_MAKEMKV_KEY)).is_some());
         for bad in [
             "".to_string(),
             "T-x".into(),
+            "T".repeat(MIN_MAKEMKV_KEY - 1),
             "T".repeat(MAX_MAKEMKV_KEY + 1),
             "T-synthetic fixture".into(),
             "T-synthetic\"fixture".into(),
@@ -187,6 +214,16 @@ mod tests {
         ] {
             assert!(MakeMkvKey::parse(&bad).is_none(), "{bad:?}");
         }
+        assert_eq!(MakeMkvKey::take(" T-synthetic-fixture\n".to_string()).map(|k| k.expose().to_string()).as_deref(), Some("T-synthetic-fixture"));
+        assert!(MakeMkvKey::take("T-x".to_string()).is_none());
+        // A key read whole, never cut: a longer source is refused.
+        let read = |text: &[u8]| MakeMkvKey::read(text, 64).map(|k| k.map(|k| k.expose().to_string()));
+        assert_eq!(read(b"  T-synthetic-fixture\n").unwrap().as_deref(), Some("T-synthetic-fixture"));
+        let at_limit = format!("{}T-synthetic", " ".repeat(64 - 11));
+        assert_eq!(read(at_limit.as_bytes()).unwrap().as_deref(), Some("T-synthetic"));
+        let past = format!("{}T-synthetic-fixture", " ".repeat(64 - 11));
+        assert_eq!(read(past.as_bytes()).unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+        assert_eq!(read(b"T-synthetic\xff").unwrap(), None);
         // A received key is checked before use.
         let received: MakeMkvKey = serde_json::from_str("\"T-synthetic\\\"fixture\"").unwrap();
         assert!(!received.is_valid());

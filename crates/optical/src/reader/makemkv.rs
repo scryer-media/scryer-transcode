@@ -13,7 +13,8 @@
 //! operator gave it; the key Scryer handed, written into the worker's own
 //! home. A key is never written into the operator's settings. Elsewhere
 //! MakeMKV keeps its registration where no file here can tell, so only the
-//! operator's statement counts (`stated_registered`), and no key is taken.
+//! operator's statement counts (`stated_registered`), no key is taken, and
+//! the check-in sends no `registration`.
 //!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
 //! refuses `dev:<device>`. So each read first runs `makemkvcon -r --cache=1
@@ -105,6 +106,9 @@ pub const LISTING_BOUND: Duration = Duration::from_secs(120);
 /// empty ones included; more ends the read rather than be searched.
 const MAX_LISTED_DRIVES: usize = 64;
 
+/// The fields of a `DRV:` line, as MakeMKV 2.1 writes it.
+const DRV_FIELDS: usize = 7;
+
 /// The arguments of the drive listing. `disc:9999` names no drive, so
 /// MakeMKV lists the drives and opens none.
 const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
@@ -165,6 +169,28 @@ impl MakeMkv {
         }
     }
 
+    /// [`ReaderAdapter::check`], on Linux or elsewhere. `registration` is
+    /// sent only where the worker can take a key (Linux); elsewhere it is
+    /// absent, so a core never hands one there.
+    fn check_on(&self, linux: bool) -> Reader {
+        let source = self.registration_on(linux).1;
+        let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
+            ReaderMissing::Executable
+        } else if source == Registration::None {
+            ReaderMissing::Registration
+        } else {
+            ReaderMissing::None
+        };
+        Reader {
+            kind: ReaderKind::MakeMkv,
+            version: None,
+            ready: missing == ReaderMissing::None,
+            missing,
+            registration: linux.then_some(source),
+            title_read: false,
+        }
+    }
+
     /// Whether a registration is present ([`MakeMkv::registration`]).
     pub fn registered(&self) -> bool {
         self.registration().1 != Registration::None
@@ -188,21 +214,7 @@ impl ReaderAdapter for MakeMkv {
     }
 
     fn check(&self) -> Reader {
-        let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
-            ReaderMissing::Executable
-        } else if !self.registered() {
-            ReaderMissing::Registration
-        } else {
-            ReaderMissing::None
-        };
-        Reader {
-            kind: ReaderKind::MakeMkv,
-            version: None,
-            ready: missing == ReaderMissing::None,
-            missing,
-            registration: Some(self.registration().1),
-            title_read: false,
-        }
+        self.check_on(cfg!(target_os = "linux"))
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
@@ -499,6 +511,30 @@ impl Unresolved {
             }
         }
     }
+
+    /// Why, in words for the log: the one end does not tell the causes
+    /// apart.
+    fn said(self) -> &'static str {
+        match self {
+            Unresolved::NotListed => "the listing names no drive at this device",
+            Unresolved::Ambiguous => "the listing names more than one drive at this device",
+            Unresolved::Malformed => "a drive line of the listing could not be read, or it listed too many",
+            Unresolved::ListingFailed => "the listing failed or wrote an overlong line",
+            Unresolved::ListingTimedOut => "the listing did not end within its bound and was stopped",
+        }
+    }
+}
+
+/// The listing's standard error with a last line saying why no index was
+/// taken, for the log ([`Copied::said`]).
+fn said_with(mut said: String, why: Unresolved) -> String {
+    if !said.is_empty() && !said.ends_with('\n') {
+        said.push('\n');
+    }
+    said.push_str("MakeMKV drive listing: ");
+    said.push_str(why.said());
+    said.push('\n');
+    said
 }
 
 /// MakeMKV's index for `device`, from its drive listing run as `cmd`
@@ -534,7 +570,7 @@ async fn drive_index(
         Ran::Exited(Some(status)) if status.success() => listing.index(),
         Ran::Exited(_) => Err(Unresolved::ListingFailed),
     };
-    result.map_err(|why| Copied { said: stderr, ..Copied::ended(why.end()) })
+    result.map_err(|why| Copied { said: said_with(stderr, why), ..Copied::ended(why.end()) })
 }
 
 /// What a drive listing has said so far about one device.
@@ -585,9 +621,14 @@ impl Listing {
 }
 
 /// `DRV:<index>,<state>,<flags>,<flags>,"<drive>","<disc>","<device>"`: the
-/// index and the device path. None when malformed or overlong.
+/// index and the device path. None when malformed or overlong, or with any
+/// other count of fields: a label that adds or swallows a field never moves
+/// another into the device's place.
 fn drive_line(line: &str) -> Option<(u32, String)> {
     let mut fields = robot_fields(line, "DRV:")?;
+    if fields.len() != DRV_FIELDS {
+        return None;
+    }
     let index = fields.first()?.parse().ok()?;
     let device = fields.get_mut(6).map(std::mem::take)?;
     Some((index, device))
@@ -698,8 +739,9 @@ fn fields(line: &str) -> Option<Vec<String>> {
 }
 
 /// The comma-separated fields of a robot line tagged `tag`. A field may be
-/// quoted, with a quote inside written `\"` or `""`. None when malformed or
-/// overlong.
+/// quoted, with a quote inside written `\"` or `""`; a closing quote is
+/// followed by a comma or the end, and an unquoted field holds no quote.
+/// None when malformed or overlong.
 pub(crate) fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
     let rest = line.trim_end_matches(['\r', '\n']).strip_prefix(tag)?;
     if rest.len() > MAX_MESSAGE {
@@ -720,6 +762,9 @@ pub(crate) fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
                     c => field.push(c),
                 }
             }
+            if !matches!(chars.peek(), None | Some(',')) {
+                return None;
+            }
         }
         match chars.next() {
             None => {
@@ -727,6 +772,7 @@ pub(crate) fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
                 return Some(fields);
             }
             Some(',') => fields.push(std::mem::take(&mut field)),
+            Some('"') => return None,
             Some(c) => field.push(c),
         }
     }
@@ -941,7 +987,26 @@ TCOUNT:0
         assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await.end, PassEnd::PassDone);
         assert_eq!(std::fs::read_to_string(exe.with_extension("sh.home")).unwrap().trim_end(), expected.to_str().unwrap());
         let source = adapter.check().registration;
-        assert_eq!(source, Some(if cfg!(target_os = "linux") { Registration::Core } else { Registration::Worker }));
+        assert_eq!(source, cfg!(target_os = "linux").then_some(Registration::Core));
+    }
+
+    /// The check-in says where a registration comes from only where a key
+    /// can be taken; elsewhere it is absent, registered or not, and whether
+    /// one is present shows in `missing` alone.
+    #[test]
+    fn the_registration_is_sent_only_where_a_key_can_be_taken() {
+        let (dir, exe) = stand_in_makemkv("makemkv-check-platform", 0);
+        let bare = home_with(&dir, "bare", "app_DestinationType = \"2\"\n");
+        for stated in [false, true] {
+            let adapter = MakeMkv { executable: exe.clone(), home: Some(bare.clone()), stated_registered: stated, keyed: KeyHome::default() };
+            let linux = adapter.check_on(true);
+            assert_eq!((linux.registration, linux.missing), (Some(Registration::None), ReaderMissing::Registration), "stated {stated}");
+            let elsewhere = adapter.check_on(false);
+            assert_eq!(elsewhere.registration, None, "stated {stated}");
+            assert_eq!(elsewhere.missing, if stated { ReaderMissing::None } else { ReaderMissing::Registration });
+            assert!(!serde_json::to_string(&elsewhere).unwrap().contains("\"registration\":"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1174,6 +1239,16 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
             "DRV:99999999999,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"",
             "DRV:0,2,999,0,\"d\",\"/dev/sr-synthetic-fixture\"",
             "DRV:0,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture",
+            // One field too many, as a disc label `n","/dev/...` left
+            // unescaped would make it: the field in the device's place is
+            // not taken.
+            "DRV:1,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\",\"/dev/sr-synthetic-other\"",
+            // A label swallowing the field after it by a trailing escape.
+            "DRV:1,2,999,0,\"d\",\"/dev/sr-synthetic-fixture\\\",\"/dev/sr-synthetic-other\"",
+            // Text after a closing quote, or a quote in an unquoted field.
+            "DRV:0,2,999,0,\"d\"x,\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:0,2,999,0,d\"x,\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:0,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"\"",
         ] {
             // Malformed anywhere, even beside a good line for the drive.
             assert_eq!(listed(&format!("{}{bad}\n", drv(0, DEVICE))), Err(Unresolved::Malformed), "{bad}");
@@ -1216,15 +1291,17 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         assert_eq!(copied.end, PassEnd::PassDone);
         assert_eq!(backup_source(&exe).as_deref(), Some("disc:3"));
 
-        for (name, listing, status) in [
-            ("makemkv-list-absent", format!("{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, "")), 0),
-            ("makemkv-list-twice", format!("{}{}", drv(0, DEVICE), drv(1, DEVICE)), 0),
-            ("makemkv-list-malformed", "DRV:0,2,999,0,\"d\"\n".to_owned(), 0),
+        for (name, listing, status, why) in [
+            ("makemkv-list-absent", format!("{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, "")), 0, Unresolved::NotListed),
+            ("makemkv-list-twice", format!("{}{}", drv(0, DEVICE), drv(1, DEVICE)), 0, Unresolved::Ambiguous),
+            ("makemkv-list-malformed", "DRV:0,2,999,0,\"d\"\n".to_owned(), 0, Unresolved::Malformed),
             // A listing that failed is not read, even where it names the drive.
-            ("makemkv-list-failed", drv(0, DEVICE), 2),
+            ("makemkv-list-failed", drv(0, DEVICE), 2, Unresolved::ListingFailed),
         ] {
             let (copied, exe) = copy_listing(name, &listing, status).await;
             assert_eq!(copied.end, PassEnd::PassReaderDriveUnresolved, "{name}");
+            // The one end, its cause told in the log.
+            assert_eq!(copied.said.lines().last(), Some(format!("MakeMKV drive listing: {}", why.said()).as_str()), "{name}");
             assert!(copied.files.is_empty(), "{name}");
             assert_eq!(backup_source(&exe), None, "{name}: the backup ran");
         }
@@ -1244,6 +1321,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
                 .await
                 .expect("the listing was not stopped");
         assert_eq!(copied.end, PassEnd::PassReaderDriveUnresolved);
+        assert_eq!(copied.said.lines().last(), Some(format!("MakeMKV drive listing: {}", Unresolved::ListingTimedOut.said()).as_str()));
         assert!(!exe.with_extension("sh.unblocked").exists(), "the listing ended by itself");
         assert!(!exe.with_extension("sh.args").exists(), "the backup ran");
         // Its run record went with it.
