@@ -116,7 +116,7 @@ fn avif_size(data: &[u8]) -> (u32, u32) {
         under_test_filter = "scale",
         under_test_filter = "format"
     )),
-    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and libaom-av1, rawvideo, libx264, aac, select, tile, concat, scale, format, image2, avif and matroska in the ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and an ffmpeg under test at the worker's floor with libaom-av1, rawvideo, libx264, aac, setpts, select, tile, concat, scale, format, image2, avif and matroska"
 )]
 async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     require(&["libx264", "ac3"], &["libaom-av1", "libx264", "aac"]);

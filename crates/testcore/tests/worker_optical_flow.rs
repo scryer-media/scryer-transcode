@@ -27,23 +27,26 @@ const S: u64 = 1_000_000;
 const FIRST: &str = "BDMV/STREAM/00001.m2ts";
 const SECOND: &str = "BDMV/STREAM/00002.m2ts";
 
-/// Whether the fixture ffmpeg can make the source and the ffmpeg under
-/// test can make stills and a clip of it.
-const PREVIEWS: bool = cfg!(all(
-    under_test_found,
-    under_test_floor,
-    fixture_has = "libx264",
-    fixture_has = "ac3",
-    under_test_has = "libaom-av1",
-    under_test_muxer = "image2",
-    under_test_muxer = "avif",
-    under_test_has = "libx264",
-    under_test_has = "aac",
-    under_test_filter = "select",
-    under_test_filter = "tile",
-    under_test_filter = "scale",
-    under_test_filter = "format"
-));
+/// What the stills and clip passes need, and whether this build has it: the
+/// fixture ffmpeg makes the source, the ffmpeg under test makes the
+/// previews.
+const PREVIEW_NEEDS: &[(&str, bool)] = &[
+    ("the fixture ffmpeg's libx264 encoder", cfg!(fixture_has = "libx264")),
+    ("the fixture ffmpeg's ac3 encoder", cfg!(fixture_has = "ac3")),
+    ("an ffmpeg under test at the worker's floor", cfg!(under_test_floor)),
+    ("the libaom-av1 encoder", cfg!(under_test_has = "libaom-av1")),
+    ("the rawvideo encoder", cfg!(under_test_has = "rawvideo")),
+    ("the libx264 encoder", cfg!(under_test_has = "libx264")),
+    ("the aac encoder", cfg!(under_test_has = "aac")),
+    ("the select filter", cfg!(under_test_filter = "select")),
+    ("the tile filter", cfg!(under_test_filter = "tile")),
+    ("the concat filter", cfg!(under_test_filter = "concat")),
+    ("the scale filter", cfg!(under_test_filter = "scale")),
+    ("the format filter", cfg!(under_test_filter = "format")),
+    ("the image2 muxer", cfg!(under_test_muxer = "image2")),
+    ("the avif muxer", cfg!(under_test_muxer = "avif")),
+    ("the matroska muxer", cfg!(under_test_muxer = "matroska")),
+];
 
 fn spec(kind: PassKind) -> PassSpec {
     PassSpec {
@@ -138,21 +141,26 @@ async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> Ve
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let dir = temp("optical-flow");
+    let lacks: Vec<&str> = PREVIEW_NEEDS.iter().filter(|(_, has)| !has).map(|(need, _)| *need).collect();
+    let can_preview = lacks.is_empty();
     // The synthetic disc: an index and two stream files, the first a
     // playable transport stream when the fixture ffmpeg can make one.
     let slot = dir.join("slot");
     let streams = slot.join("BDMV/STREAM");
     fs::create_dir_all(&streams).unwrap();
     fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
-    let first =
-        if PREVIEWS { fs::read(av_source(&dir, "playable", &["-c:a", "ac3", "-b:a", "192k"], 48000, "ts")).unwrap() } else { vec![0x47; 2 * UPLOAD_BLOCK + 3] };
+    let first = if can_preview {
+        fs::read(av_source(&dir, "playable", &["-c:a", "ac3", "-b:a", "192k"], 48000, "ts")).unwrap()
+    } else {
+        vec![0x47; 2 * UPLOAD_BLOCK + 3]
+    };
     let second = b"second stream".to_vec();
     fs::write(slot.join(FIRST), &first).unwrap();
     fs::write(slot.join(SECOND), &second).unwrap();
 
     let core = TestCore::start().await.unwrap();
     let scratch = dir.join("scratch");
-    let ffmpeg = ffmpeg_under_test().filter(|_| PREVIEWS).unwrap_or_else(|| dir.join("missing-ffmpeg"));
+    let ffmpeg = ffmpeg_under_test().filter(|_| can_preview).unwrap_or_else(|| dir.join("missing-ffmpeg"));
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), ffmpeg);
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
@@ -254,7 +262,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     released(&core).await;
 
     // Previews of what was read, where the ffmpeg under test can make them.
-    if PREVIEWS {
+    if can_preview {
         assert!(previews, "the worker offers previews on an ffmpeg that can make them");
         let data = Bytes::from(uploads[0].1.clone());
         let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
@@ -270,9 +278,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         assert!(uploads[0].1.windows(4).any(|w| w == b"moov"), "an MP4");
         eprintln!("optical flow: the stills and clip passes ran");
     } else {
-        eprintln!(
-            "optical flow: the stills and clip passes were skipped: they need libx264 and ac3 in the fixture ffmpeg, and libaom-av1, libx264, aac, select, tile, scale, format, image2 and avif in the ffmpeg under test"
-        );
+        eprintln!("optical flow: the stills and clip passes were skipped: missing {}", lacks.join(", "));
     }
 
     // Eject: answered, and the fake drive holds the tray open after it. The
