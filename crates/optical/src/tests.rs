@@ -57,7 +57,7 @@ fn insertion_watch_busy_swap_and_eject_preserve_both_media() {
     let switched = Cell::new(false);
     let result = inv.navigation(&old, || {
         if inv.checkin().drives[0].state == DriveState::Reading && !switched.replace(true) {
-            assert_eq!(inv.eject(&old.drive, old.generation), Err("OPTICAL_DRIVE_BUSY"));
+            assert_eq!(inv.eject(&old.drive, old.generation), Err(EjectRefusal::DriveBusy));
             // A second view of a disc being read is a read like any other.
             assert_eq!(decode(&inv.navigation(&old, || false).unwrap()).unwrap().contents(0), Some(b"first".as_slice()));
             assert_eq!(inv.checkin().drives[0].state, DriveState::Reading);
@@ -70,7 +70,7 @@ fn insertion_watch_busy_swap_and_eject_preserve_both_media() {
     let new = source(&inv);
     assert_ne!(old.generation, new.generation);
     assert_eq!(inv.navigation(&old, || false), Err(PassEnd::PassDiscChanged));
-    assert_eq!(inv.eject(&old.drive, old.generation), Err("OPTICAL_DISC_CHANGED"));
+    assert_eq!(inv.eject(&old.drive, old.generation), Err(EjectRefusal::DiscChanged));
     inv.eject(&new.drive, new.generation).unwrap();
     assert_eq!(inv.checkin().drives[0].state, DriveState::Empty);
     assert_eq!(inv.navigation(&new, || false), Err(PassEnd::PassDiscRemoved));
@@ -213,7 +213,7 @@ fn a_drive_a_left_reader_holds_is_unavailable_until_that_reader_is_gone() {
     inv.hold_for_left_readers(vec![recorded.clone(), reader::leftover::Recorded { drive: "other".into(), ..recorded }]);
 
     assert_eq!(inv.checkin().drives[0].state, DriveState::Unavailable);
-    assert_eq!(inv.eject(&disc.drive, disc.generation), Err("OPTICAL_DRIVE_BUSY"));
+    assert_eq!(inv.eject(&disc.drive, disc.generation), Err(EjectRefusal::DriveBusy));
     assert_eq!(inv.navigation(&disc, || false), Err(PassEnd::PassDiscUnreadable));
     let files = [DiscFile { path: "BDMV/STREAM/00001.m2ts".into(), length: 1 }];
     let read = DriveSource { fingerprint: Some([0; 32]), ..disc.clone() };

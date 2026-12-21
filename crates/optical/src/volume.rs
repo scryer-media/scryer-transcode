@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
+use scryer_transcode_link::messages::EjectRefusal;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
 use tokio::sync::watch;
 
@@ -286,8 +287,8 @@ impl<P: Platform> DriveBackend for Volumes<P> {
         Ok(DriveTarget { drive: drive.to_owned(), generation, device, generic: None, listed_bytes: 0, listed: Vec::new() })
     }
 
-    fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
-        let current = self.find(drive).ok_or("OPTICAL_DRIVE_NOT_FOUND")?;
+    fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {
+        let current = self.find(drive).ok_or(EjectRefusal::DriveNotFound)?;
         crate::eject_checked(&current.drive, generation, || self.platform.eject(&current.key))
     }
 }
@@ -449,11 +450,11 @@ mod tests {
         *platform.drives.lock().unwrap() = vec![seen("synthetic-key", None, mounted(1, &dir))];
         let volumes = Volumes::new(platform.clone(), Vec::new(), watch::Sender::default());
         let id = volumes.list()[0].id.clone();
-        assert_eq!(volumes.eject(&id, 0), Err("OPTICAL_DISC_CHANGED"));
-        assert_eq!(volumes.eject("other", 1), Err("OPTICAL_DRIVE_NOT_FOUND"));
+        assert_eq!(volumes.eject(&id, 0), Err(EjectRefusal::DiscChanged));
+        assert_eq!(volumes.eject("other", 1), Err(EjectRefusal::DriveNotFound));
         assert!(platform.ejected.lock().unwrap().is_empty());
         *platform.eject_error.lock().unwrap() = Some(ErrorKind::ResourceBusy);
-        assert_eq!(volumes.eject(&id, 1), Err("OPTICAL_DRIVE_BUSY"));
+        assert_eq!(volumes.eject(&id, 1), Err(EjectRefusal::DriveBusy));
         *platform.eject_error.lock().unwrap() = None;
         assert_eq!(volumes.eject(&id, 1), Ok(()));
         assert_eq!(*platform.ejected.lock().unwrap(), ["synthetic-key"]);
