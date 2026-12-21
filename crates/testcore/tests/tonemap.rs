@@ -129,6 +129,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth, scale: Optio
             scale,
             tonemap,
             dolby_vision_dual_layer: false,
+            fields: None,
             dolby_vision: false,
             expert: None,
         }),

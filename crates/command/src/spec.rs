@@ -639,6 +639,87 @@ pub struct VideoEncode {
     /// the source's, and the video is decoded in software.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<Vec<String>>,
+    /// How a picture made of fields becomes whole frames, first in the
+    /// filter chain, ahead of any crop, scale, tone map or upload. Frames
+    /// decoded in software only, and not with Expert arguments. A worker
+    /// that does not know this field is not given a pass that sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Fields>,
+}
+
+/// Where an inverse telecine that starts part way reads from, and which of
+/// its frames come first ([`telecine_resume`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelecineResume {
+    /// The time it keeps decoded frames from: half a frame before
+    /// [`Self::source_frame`], so a frame whose time was rounded early is
+    /// kept.
+    pub read_from_us: u64,
+    /// The first source frame it keeps: the first of the cycle of five
+    /// before the one the trim falls in, counted from the source's first
+    /// frame. The cycle before gives the field matcher and the decimator
+    /// the frames they look back at.
+    pub source_frame: u64,
+    /// The output frame that source frame's cycle starts: four to a cycle.
+    pub output_frame: u64,
+}
+
+/// One frame of 30000/1001, in µs, as the times of a cycle are counted.
+const NTSC_FRAME_NUM_US: u128 = 1_001_000;
+const NTSC_FRAME_DEN: u128 = 30;
+
+/// Where an inverse telecine of a source whose first frame is at
+/// `first_frame_us` reads from to make its frames from `trim_us` on. A
+/// constant 30000/1001 source's frame `k` is at `first_frame_us + k ·
+/// 1001/30000 s`, and decimation keeps 4 frames of each 5 counted from the
+/// first, so a run that starts on a cycle's first frame, one cycle early,
+/// decides each later cycle as a run from the start does.
+pub fn telecine_resume(first_frame_us: u64, trim_us: u64) -> Option<TelecineResume> {
+    let since = trim_us.checked_sub(first_frame_us).unwrap_or(0) as u128;
+    let cycle = since * NTSC_FRAME_DEN / (5 * NTSC_FRAME_NUM_US);
+    let before = cycle.saturating_sub(1);
+    let source_frame = before * 5;
+    let at = first_frame_us as u128 + source_frame * NTSC_FRAME_NUM_US / NTSC_FRAME_DEN;
+    let half = NTSC_FRAME_NUM_US / NTSC_FRAME_DEN / 2;
+    Some(TelecineResume {
+        read_from_us: u64::try_from(at.saturating_sub(half)).ok()?,
+        source_frame: u64::try_from(source_frame).ok()?,
+        output_frame: u64::try_from(before * 4).ok()?,
+    })
+}
+
+/// What a pass does with a source whose pictures are made of fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fields {
+    /// The worker reads samples of the source first
+    /// ([`crate::field_scan`]) and treats it by what they show: a hard
+    /// telecine is inverse telecined, interlaced or mixed pictures are
+    /// deinterlaced, and progressive pictures are left alone. The pass
+    /// then runs as if it had named that treatment.
+    Measure {
+        /// The source's duration, which places the samples.
+        duration_us: u64,
+    },
+    /// Every frame is deinterlaced into one frame per field (`bwdif`):
+    /// 59.94 or 50 frames a second from 29.97 or 25, each at its field's
+    /// own time.
+    Deinterlace,
+    /// A hard telecine back to its film frames: fields are matched into
+    /// whole frames (`fieldmatch`), a frame left combed is deinterlaced
+    /// (`yadif`), and the repeated frame of each cycle of five is dropped
+    /// (`decimate`), giving 24000/1001 frames a second from a constant
+    /// 30000/1001. Output frame `n` is at `first_frame_us + n · 1001/24000
+    /// s`, counted from the source's first frame, so a resumed pass makes
+    /// the same frames at the same times as one that ran from the start.
+    InverseTelecine {
+        /// The time of the source's first decoded frame, as a pass from
+        /// the start reads it.
+        first_frame_us: u64,
+    },
+    /// A treatment a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -1708,11 +1789,47 @@ impl PassSpec {
         }
         if let Some(v) = &self.video {
             v.validate()?;
+            self.validate_fields(v, source)?;
         }
         for t in &self.tracks {
             t.validate()?;
         }
         Ok(())
+    }
+
+    /// A field treatment's place in the pass: a comparison's clip is a copy
+    /// whose timeline starts again, so it is only deinterlaced; and an
+    /// inverse telecine that starts part way reads its source from before
+    /// the cycle it needs ([`telecine_resume`]).
+    fn validate_fields(&self, v: &VideoEncode, source: Source) -> Result<(), Refusal> {
+        match v.fields {
+            None => Ok(()),
+            // `bwdif` makes the first frame it sees from that frame alone:
+            // a run that starts part way reads from before its trim. The
+            // seek counts from the source's start and the trim is a source
+            // time, so a seek past the trim is refused here and the margin
+            // the caller leaves covers a start after zero.
+            Some(Fields::Deinterlace) => match v.trim_us {
+                Some(trim) if u64::from(source.seek_cs) * 10_000 >= trim => no(codes::BOUNDS, "a deinterlace's seek is not before its trim"),
+                _ => Ok(()),
+            },
+            Some(Fields::Measure { .. } | Fields::InverseTelecine { .. }) if self.kind == PassKind::Compare => {
+                no(codes::SPEC, "a comparison's clip is only deinterlaced")
+            }
+            Some(Fields::Measure { .. }) => Ok(()),
+            Some(Fields::InverseTelecine { first_frame_us }) => match (v.trim_us, source.seek_cs) {
+                (None, 0) => Ok(()),
+                (None, _) => no(codes::SPEC, "an inverse telecine that seeks starts at a trim"),
+                // The seek counts from the source's start, which is at or
+                // before its first frame; none reads from that start.
+                (Some(trim), seek) => match telecine_resume(first_frame_us, trim) {
+                    Some(_) if seek == 0 => Ok(()),
+                    Some(r) if r.read_from_us >= first_frame_us.saturating_add(u64::from(seek) * 10_000) => Ok(()),
+                    _ => no(codes::BOUNDS, "an inverse telecine's seek is after the cycle before its trim"),
+                },
+            },
+            Some(Fields::Unknown) => no(codes::SPEC, "a field treatment this worker does not know"),
+        }
     }
 
     /// What a comparison cannot do: anything but one video, encoded from a
@@ -2096,6 +2213,25 @@ impl VideoEncode {
         }
         if let Some(args) = &self.expert {
             self.validate_expert(args)?;
+        }
+        if let Some(f) = self.fields {
+            match f {
+                Fields::Measure { duration_us } if duration_us == 0 || duration_us >= MAX_TIME_US => {
+                    return no(codes::BOUNDS, "the source's duration for its field samples is out of bounds");
+                }
+                Fields::InverseTelecine { first_frame_us } if first_frame_us >= MAX_TIME_US => {
+                    return no(codes::BOUNDS, "the source's first frame time is out of bounds");
+                }
+                Fields::Measure { .. } | Fields::Deinterlace | Fields::InverseTelecine { .. } => {}
+                Fields::Unknown => return no(codes::SPEC, "a field treatment this worker does not know"),
+            }
+            if self.expert.is_some() {
+                return no(codes::SPEC, "a field treatment is not combined with Expert arguments");
+            }
+            if !matches!(self.decode, Decode::Software) {
+                // The field filters run on frames in memory.
+                return params("a field treatment needs frames decoded in software");
+            }
         }
         match &self.decode {
             Decode::Software => {}

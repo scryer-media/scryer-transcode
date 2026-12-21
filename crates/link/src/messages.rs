@@ -611,6 +611,12 @@ pub struct PassReport {
     /// and for a pass that ended before the list was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<Vec<u32>>,
+    /// With a pass that measured its source's fields before it ran
+    /// (`Fields::Measure`): what the samples showed, and so the treatment
+    /// the pass took. `None` for other passes and for a pass that ended
+    /// before the samples were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -825,6 +831,9 @@ impl PassReport {
             if carried.len() > MAX_CARRIED || !carried.iter().all(|id| seen.insert(*id)) {
                 return bad("invalid carried streams".into());
             }
+        }
+        if self.fields.as_ref().is_some_and(|f| f.spans.len() > scryer_transcode_command::field_scan::MAX_SPANS) {
+            return bad("too many field spans".into());
         }
         let mut files = std::collections::HashSet::new();
         if self.unreadable.len() > scryer_transcode_command::MAX_DISC_FILES
@@ -1302,6 +1311,7 @@ mod tests {
             fault: None,
             hashes_unverified: false,
             carried: None,
+            fields: None,
         }
     }
 

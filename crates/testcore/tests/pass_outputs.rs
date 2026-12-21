@@ -65,6 +65,7 @@ fn spec(encoder: VideoEncoder, decode: Decode, bit_depth: BitDepth) -> PassSpec 
             scale: None,
             tonemap: None,
             dolby_vision_dual_layer: false,
+            fields: None,
             dolby_vision: false,
             expert: None,
         }),

@@ -390,6 +390,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         scale: None,
         tonemap: None,
         dolby_vision_dual_layer: false,
+        fields: None,
         dolby_vision: false,
         expert: None,
     });

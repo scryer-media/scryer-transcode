@@ -137,6 +137,9 @@ pub const COMPARE: &str = "compare";
 pub const H264: &str = "h264";
 /// `VideoEncode.tonemap`.
 pub const TONEMAP: &str = "tonemap";
+/// `VideoEncode.fields`, with the field samples a pass reports
+/// (`PassReport.fields`).
+pub const FIELDS: &str = "fields";
 
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
@@ -198,6 +201,7 @@ pub const ALL: &[&str] = &[
     COMPARE,
     H264,
     TONEMAP,
+    FIELDS,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -250,6 +254,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.tonemap.is_some()) {
             add(TONEMAP);
+        }
+        if self.video.as_ref().is_some_and(|v| v.fields.is_some()) {
+            add(FIELDS);
         }
         if self.covers {
             add(COVERS);
@@ -436,6 +443,7 @@ mod tests {
             scale: None,
             tonemap: None,
             dolby_vision_dual_layer: false,
+            fields: None,
             dolby_vision: false,
             expert: None,
         };
@@ -505,6 +513,7 @@ mod tests {
                 scale: None,
                 tonemap: None,
                 dolby_vision_dual_layer: false,
+                fields: None,
                 dolby_vision: false,
                 expert: None,
             });

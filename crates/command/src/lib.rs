@@ -25,6 +25,7 @@ pub mod compare;
 pub mod dialect;
 pub mod expert;
 pub mod faults;
+pub mod field_scan;
 pub mod fields;
 pub mod progress;
 pub mod release;
@@ -38,9 +39,9 @@ pub use dialect::{Dialect, Hwaccel, LogLevel, Shims};
 pub use release::{FFMPEG_FLOOR, FfmpegRelease, ForkLevel, Os};
 pub use spec::*;
 pub use translate::{
-    CLIP_AUDIO_ENCODER, CLIP_MUXER, CLIP_VIDEO_ENCODER, Codecs, Command, CompareCommands, Filters, Input, MAX_PRESENCE_LOG, NVENC_QUALITY, PREVIEW_CLIP_FILE,
-    PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, STILL_ENCODER, STILL_FILTERS, STILL_MUXER, STILL_PATTERN, Written, check_scratch_name,
-    constant_quality_args, keep_present, needs_presence, present_streams, still_file, translate, translate_compare, translate_presence, translate_preview,
-    translate_trial,
+    CLIP_AUDIO_ENCODER, CLIP_MUXER, CLIP_VIDEO_ENCODER, Codecs, Command, CompareCommands, DEINTERLACE_FILTERS, FIELD_SCAN_FILTERS, FIELD_SCAN_MUXER, FieldRead,
+    Filters, INVERSE_TELECINE_FILTERS, Input, MAX_PRESENCE_LOG, NVENC_QUALITY, PREVIEW_CLIP_FILE, PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE,
+    STDOUT, STILL_ENCODER, STILL_FILTERS, STILL_MUXER, STILL_PATTERN, Written, check_scratch_name, constant_quality_args, keep_present, needs_presence,
+    present_streams, still_file, translate, translate_compare, translate_field_scan, translate_presence, translate_preview, translate_trial,
 };
 pub use trial::{TrialEnd, TrialSpec};

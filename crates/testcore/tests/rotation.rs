@@ -48,6 +48,7 @@ fn spec() -> PassSpec {
             scale: None,
             tonemap: None,
             dolby_vision_dual_layer: false,
+            fields: None,
             dolby_vision: false,
             expert: None,
         }),

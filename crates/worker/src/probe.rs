@@ -130,6 +130,36 @@ pub async fn presence(ffmpeg: &Path, args: &[String]) -> Result<Vec<u32>, ProbeF
     }
 }
 
+/// Bound on one read of a source's fields ([`field_read`]): at most
+/// [`scryer_transcode_command::field_scan::SPAN_FRAMES`] frames decoded
+/// after a seek.
+pub const FIELD_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The `metadata` print of one `scryer_transcode_command::translate_field_scan`
+/// command run to its end within [`FIELD_READ_TIMEOUT`]; at most
+/// [`scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT`] bytes are kept
+/// and the rest dropped so ffmpeg never stalls on a full pipe. A read that
+/// ends early (the source ends) is kept: its counts say how far it got.
+pub async fn field_read(ffmpeg: &Path, args: &[String]) -> Result<Vec<u8>, ProbeFailure> {
+    let mut child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
+    let _ = scryer_transcode_run::child::after_spawn(&child);
+    let mut pipe = child.stdout.take();
+    let finish = async {
+        let mut out = Vec::new();
+        if let Some(pipe) = pipe.as_mut() {
+            (&mut *pipe).take(scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT as u64).read_to_end(&mut out).await?;
+            tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
+        }
+        child.wait().await?;
+        Ok::<_, std::io::Error>(out)
+    };
+    match tokio::time::timeout(FIELD_READ_TIMEOUT, finish).await {
+        Err(_) => Err(ProbeFailure::Timeout),
+        Ok(Err(_)) => Err(ProbeFailure::SpawnFailed),
+        Ok(Ok(out)) => Ok(out),
+    }
+}
+
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }

@@ -36,6 +36,12 @@ const EVERY_FILTER: &[&str] = &[
     "aformat",
     "select",
     "tile",
+    "bwdif",
+    "fieldmatch",
+    "yadif",
+    "decimate",
+    "settb",
+    "setpts",
 ];
 
 fn listing(without: &[&str]) -> Vec<String> {
@@ -85,6 +91,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         scale: None,
         tonemap: None,
         dolby_vision_dual_layer: false,
+        fields: None,
         dolby_vision: false,
         expert: None,
     }
@@ -4084,4 +4091,71 @@ fn a_program_stream_remux_lists_its_streams_first_and_keeps_what_it_found() {
     let ts = remux(vec![by_id(0x1011)]);
     assert!(!needs_presence(&ts));
     assert_eq!(translate_presence(&ts, &ctx).unwrap_err().code, codes::SPEC);
+}
+
+/// The `-vf` a pass writes, up to the pixel format the encoder is given.
+fn video_filter(spec: &PassSpec) -> String {
+    let c = linux(spec).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").expect("a video filter");
+    let (fields, format) = c.argv[vf + 1].split_once(",format=").expect("the pixel format last");
+    assert!(!format.contains(','), "{format}");
+    fields.to_string()
+}
+
+/// A field treatment comes first in the video's filters: a deinterlace
+/// before the trim, an inverse telecine from the cycle before its trim with
+/// its frames counted on from that cycle; and the pass names the field a
+/// worker must read.
+#[test]
+fn a_field_treatment_leads_the_video_filters() {
+    let with = |fields: Fields, trim_us: Option<u64>, seek_cs: u32| {
+        pass(SourceFormat::Matroska, seek_cs, Some(VideoEncode { fields: Some(fields), trim_us, ..video(VideoEncoder::X265) }), vec![])
+    };
+    let bwdif = "bwdif=mode=send_field:parity=auto:deint=all";
+    assert_eq!(video_filter(&with(Fields::Deinterlace, None, 0)), bwdif);
+    assert_eq!(video_filter(&with(Fields::Deinterlace, Some(61_500_000), 5_950)), format!("{bwdif},trim=start=61.500000"));
+    let ivtc = "fieldmatch=order=auto:combmatch=full,yadif=mode=send_frame:parity=auto:deint=interlaced,decimate,settb=expr=1/240000";
+    let first = Fields::InverseTelecine { first_frame_us: 1_500_000 };
+    assert_eq!(video_filter(&with(first, None, 0)), format!("{ivtc},setpts=expr=360000+(N+0)*10010"));
+    // On the first frame of the ninth cycle: read from the eighth cycle's
+    // first frame (35 frames in), half a frame early, and count on from its
+    // 28th film frame. The seek, a second from the source's start, is
+    // before that.
+    assert_eq!(video_filter(&with(first, Some(2_834_667), 100)), format!("trim=start=2.651150,{ivtc},setpts=expr=360000+(N+28)*10010,trim=start=2.834667"));
+    let spec = with(Fields::Deinterlace, None, 0);
+    assert!(spec.fields_used().contains(&fields::FIELDS), "{:?}", spec.fields_used());
+}
+
+/// What a field treatment cannot do is refused before any ffmpeg runs.
+#[test]
+fn a_field_treatment_refuses_what_it_cannot_do() {
+    let with = |fields: Fields, trim_us: Option<u64>, seek_cs: u32| {
+        pass(SourceFormat::Matroska, seek_cs, Some(VideoEncode { fields: Some(fields), trim_us, ..video(VideoEncoder::X265) }), vec![])
+    };
+    let first = Fields::InverseTelecine { first_frame_us: 1_500_000 };
+    let mut compare = comparison(VideoEncoder::X265);
+    compare.video.as_mut().unwrap().fields = Some(first);
+    let mut hardware = with(Fields::Deinterlace, None, 0);
+    hardware.video.as_mut().unwrap().decode = hw(None);
+    let cases: Vec<(PassSpec, &str)> = vec![
+        // A deinterlace that seeks past its trim.
+        (with(Fields::Deinterlace, Some(5_000_000), 500), codes::BOUNDS),
+        // An inverse telecine that seeks without a trim.
+        (with(first, None, 100), codes::SPEC),
+        // A seek, counted from the source's start, past the cycle before the
+        // trim: 1.5 s + 1.83 s is after 2.65115 s.
+        (with(first, Some(2_834_667), 183), codes::BOUNDS),
+        (with(Fields::Unknown, None, 0), codes::SPEC),
+        (compare, codes::SPEC),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).unwrap_err().code, *code, "case {i}: {spec:?}");
+    }
+    assert_ne!(linux(&hardware).unwrap_err().code, "", "a field treatment decodes in software");
+    // A measure is resolved by the worker before the encode is written.
+    assert_eq!(linux(&with(Fields::Measure { duration_us: 60_000_000 }, None, 0)).unwrap_err().code, codes::SPEC);
+    // A build without the treatment's filters refuses it by name.
+    let without = listing(&["fieldmatch"]);
+    let r = run_with(&with(first, None, 0), RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("fieldmatch")));
 }
