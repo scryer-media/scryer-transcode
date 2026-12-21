@@ -692,6 +692,12 @@ pub struct PassReport {
     pub end: PassEnd,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader: Option<ReaderKind>,
+    /// The readers of a disc read or title pass, in the order it came to
+    /// them. The last may be one it did not start because it cannot be used
+    /// ([`ReadCauseKind::ReaderNotStarted`](crate::read_cause::ReadCauseKind::ReaderNotStarted)):
+    /// after a reader that failed, the pass's `end` is then that reader's
+    /// and not the last one's. A worker from before this left such a reader
+    /// out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<ReaderAttempt>,
     /// With a disc read or title pass that ended before it tried a reader:
@@ -1333,6 +1339,24 @@ mod tests {
         r.unreadable.clear();
         r.tried.push(r.tried[0]);
         assert!(r.encode().is_err());
+        // A next reader that cannot be used is listed after the one that
+        // failed; the pass keeps the failed one's end.
+        let mut r = report("");
+        r.end = PassEnd::PassReaderCannotOpen;
+        let unstarted = Some(ReadCause::new(ReadCauseKind::ReaderNotStarted));
+        r.tried = vec![
+            ReaderAttempt::new(ReaderKind::FreeMkv, r.end),
+            ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderRegistrationRequired, cause: unstarted },
+        ];
+        let bytes = r.encode().unwrap();
+        assert_eq!(PassReport::decode(&bytes).unwrap(), r);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["tried"][1],
+            serde_json::json!({"reader": "make_mkv", "end": "PASS_READER_REGISTRATION_REQUIRED", "cause": {"kind": "READ_READER_NOT_STARTED"}})
+        );
+        let older: Vec<OlderAttempt> = serde_json::from_value(json["tried"].clone()).unwrap();
+        assert_eq!(older[1], OlderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderRegistrationRequired });
     }
 
     #[test]

@@ -13,7 +13,9 @@
 //!
 //! A reader that ends other than done leaves one line in the log and in the
 //! report's detail saying why, and the same as a typed cause on its attempt
-//! ([`super::why`]).
+//! ([`super::why`]). So does a next reader that cannot be used: it is never
+//! started, its attempt says what it lacks, and the pass keeps the end of the
+//! reader before it.
 use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
@@ -114,17 +116,16 @@ impl Worker {
             }
             let adapter = match usable(&inv, kind, format).await {
                 Ok(adapter) => adapter,
-                // The first reader's own end; a later one that cannot be
-                // used is never started and leaves the end as it was.
-                Err(e) if end.is_none() => {
-                    self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
-                    report.tried.push(ReaderAttempt { reader: kind, end: e, cause: Some(Why::NotStarted.cause()) });
-                    end = Some(e);
-                    continue;
-                }
                 Err(e) => {
                     self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
-                    break;
+                    report.tried.push(ReaderAttempt { reader: kind, end: e, cause: Some(Why::NotStarted.cause()) });
+                    // The first reader's own end; a later one that cannot be
+                    // used is never started and leaves the end as it was.
+                    if end.is_some() {
+                        break;
+                    }
+                    end = Some(e);
+                    continue;
                 }
             };
             let (e, cause) = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, report).await;

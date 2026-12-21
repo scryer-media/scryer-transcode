@@ -406,8 +406,16 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                 assert_eq!(pass.message, last);
                 assert!(pass.fields.iter().all(|(name, _)| name != "read_bytes"));
                 assert_eq!(report.reader, None);
-                // MakeMKV never started.
-                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, end)]);
+                // MakeMKV never started. Where FreeMKV's end would have fallen
+                // back to it, its attempt says what it lacks.
+                let lacks = match case {
+                    Case::Unregistered => Some(PassEnd::PassReaderRegistrationRequired),
+                    Case::NoReader | Case::ShortOnly => Some(PassEnd::PassReaderUnavailable),
+                    _ => None,
+                };
+                let unstarted =
+                    lacks.map(|end| ReaderAttempt { reader: ReaderKind::MakeMkv, end, cause: Some(ReadCause::new(ReadCauseKind::ReaderNotStarted)) });
+                assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, end)].into_iter().chain(unstarted).collect::<Vec<_>>());
                 assert!(uploaded.is_empty());
             }
             Case::Damage => {
