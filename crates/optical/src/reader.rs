@@ -20,6 +20,7 @@ mod events;
 pub mod freemkv;
 pub mod leftover;
 pub mod makemkv;
+pub mod titles;
 
 pub use events::{EventReceiver, EventSender, MAX_READER_FILES, events};
 

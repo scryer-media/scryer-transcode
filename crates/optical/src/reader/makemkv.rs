@@ -43,6 +43,7 @@ use std::time::Duration;
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing, Registration};
 use scryer_transcode_link::messages::PassEnd;
+use scryer_transcode_link::titles::TitleOutcome;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
@@ -56,7 +57,10 @@ use super::{Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES
 /// seen on runs that ended well (1011 the drive mode, 3007 and 3307 from
 /// `info`, 5011 done, 5072 backing up, 5085 the hash table loaded) and the
 /// done messages 5070 and 5081, which it also gives after skipping every
-/// file, end nothing.
+/// file, end nothing. So do those of `info` and `mkv` runs that ended well
+/// (1005 started, 3006, 3025 a title below the minimum length, 3307 a file
+/// added as a title, 5005, 5014, 5036, 5042, 5074); the same table decides
+/// a title read ([`super::titles`]).
 pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[
     // An error while reading a file at an offset.
     (2003, PassEnd::PassReaderReadError),
@@ -191,7 +195,14 @@ impl ReaderAdapter for MakeMkv {
         } else {
             ReaderMissing::None
         };
-        Reader { kind: ReaderKind::MakeMkv, version: None, ready: missing == ReaderMissing::None, missing, registration: Some(self.registration().1) }
+        Reader {
+            kind: ReaderKind::MakeMkv,
+            version: None,
+            ready: missing == ReaderMissing::None,
+            missing,
+            registration: Some(self.registration().1),
+            title_read: false,
+        }
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
@@ -242,7 +253,7 @@ impl MakeMkv {
                     copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
                     events.send(progress);
                 } else {
-                    said.hear(line, &listed);
+                    said.hear(line, Some(&listed));
                 }
             })
             .await;
@@ -259,6 +270,206 @@ impl MakeMkv {
                 Ran::Exited(_) => Copied::ended(PassEnd::PassReaderFailed),
             };
             Copied { said: stderr, ..copied }
+        })
+    }
+}
+
+/// How long a title scan may take once the drive is named: it opens the
+/// disc and may ask the vendor's server for keys.
+pub const SCAN_BOUND: Duration = Duration::from_secs(30 * 60);
+
+/// The switches of a title scan and of a title read: the same on both, so
+/// MakeMKV numbers the titles the same way. `--minlength=0` lists every
+/// title, however short.
+const TITLE_SWITCHES: [&str; 3] = ["-r", "--noscan", "--minlength=0"];
+
+impl super::titles::TitleReader for MakeMkv {
+    fn kind(&self) -> ReaderKind {
+        ReaderKind::MakeMkv
+    }
+
+    /// Blu-ray and UHD (one format by their listing). Not DVD: nothing
+    /// shows how MakeMKV names a DVD's titles in terms a request can name.
+    fn reads(&self, format: DiscFormat) -> bool {
+        match format {
+            DiscFormat::BluRay | DiscFormat::Uhd => true,
+            DiscFormat::Dvd | DiscFormat::Unknown => false,
+        }
+    }
+
+    fn scan(&self, drive: &DriveTarget, work: &Path, events: EventSender, cancel: CancellationToken) -> super::titles::ScanFuture {
+        self.scan_within(drive, work, events, cancel, LISTING_BOUND, SCAN_BOUND)
+    }
+
+    fn read(
+        &self,
+        drive: &DriveTarget,
+        scan: &super::titles::Scan,
+        title: u32,
+        into: &Path,
+        expected_bytes: u64,
+        events: EventSender,
+        cancel: CancellationToken,
+    ) -> super::titles::TitleFuture {
+        use super::titles::{TitleCopy, TitleEnd};
+        let ended = |end| TitleCopy { end, hashes_unverified: false, said: String::new() };
+        let (home, source) = self.registration();
+        if source == Registration::None {
+            return Box::pin(async move { ended(TitleEnd::Pass(PassEnd::PassReaderRegistrationRequired)) });
+        }
+        let Some(name) = scan.names.get(&title).cloned() else {
+            return Box::pin(async move { ended(TitleEnd::Title(TitleOutcome::Failed)) });
+        };
+        let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
+        let args: Vec<OsString> = TITLE_SWITCHES
+            .into_iter()
+            .chain(["--progress=-same", "mkv"])
+            .map(OsString::from)
+            .chain([OsString::from(format!("disc:{}", scan.drive_index)), OsString::from(title.to_string()), into.as_os_str().to_owned()])
+            .collect();
+        let cmd = reader_command(&self.executable, &args, &env, false);
+        let recording = Recording::of(into, &drive.drive);
+        let into = into.to_path_buf();
+        Box::pin(async move {
+            let (mut said, mut copying) = (Said::default(), false);
+            let (ran, stderr) = run(cmd, recording, &cancel, |line| {
+                if !copying && is_robot(line) {
+                    events.send(ReaderEvent::Preparing);
+                }
+                if let Some(progress) = progress(line, expected_bytes) {
+                    copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
+                    events.send(progress);
+                } else {
+                    said.hear(line, None);
+                }
+            })
+            .await;
+            let end = match ran {
+                Ran::Cancelled => TitleEnd::Pass(PassEnd::PassCancelled),
+                Ran::NotStarted => TitleEnd::Pass(PassEnd::PassReaderUnavailable),
+                Ran::Overlong => TitleEnd::Title(TitleOutcome::Failed),
+                Ran::Exited(_) if said.end.is_some() => title_end(said.end.unwrap_or(PassEnd::PassReaderFailed)),
+                Ran::Exited(Some(status)) if status.success() => match tokio::task::spawn_blocking(move || written(&into, &name)).await {
+                    Ok(Some((path, bytes))) => TitleEnd::Written { path, bytes },
+                    _ => TitleEnd::Title(TitleOutcome::Failed),
+                },
+                Ran::Exited(_) => TitleEnd::Title(TitleOutcome::Failed),
+            };
+            TitleCopy { end, hashes_unverified: said.hashes_unverified, said: stderr }
+        })
+    }
+}
+
+/// What a recorded message end means for one title of a title read: a
+/// refused authentication is the drive's, so the pass ends; the rest are
+/// the title's.
+fn title_end(end: PassEnd) -> super::titles::TitleEnd {
+    use super::titles::TitleEnd;
+    match end {
+        PassEnd::PassReaderReadError => TitleEnd::Title(TitleOutcome::ReadError),
+        PassEnd::PassReaderHashMismatch => TitleEnd::Title(TitleOutcome::HashMismatch),
+        PassEnd::PassReaderAuthRefused => TitleEnd::Pass(PassEnd::PassReaderAuthRefused),
+        PassEnd::PassReaderFailed => TitleEnd::Title(TitleOutcome::Failed),
+        // Ends no message gives.
+        PassEnd::PassDone
+        | PassEnd::PassRefused
+        | PassEnd::PassFfmpegFailed
+        | PassEnd::PassStalled
+        | PassEnd::PassUploadFailed
+        | PassEnd::PassWorkerError
+        | PassEnd::PassSourceFailed
+        | PassEnd::PassScratchLow
+        | PassEnd::PassCancelled
+        | PassEnd::PassWorkerPanicked
+        | PassEnd::PassNotHeld
+        | PassEnd::PassStopTimedOut
+        | PassEnd::PassDiscChanged
+        | PassEnd::PassDiscRemoved
+        | PassEnd::PassDiscUnreadable
+        | PassEnd::PassDiscTooLarge
+        | PassEnd::PassReaderUnavailable
+        | PassEnd::PassReaderKeysMissing
+        | PassEnd::PassReaderRegistrationRequired
+        | PassEnd::PassReaderCannotOpen
+        | PassEnd::PassReaderDriveUnresolved
+        | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassTitleNotMapped
+        | PassEnd::PassTitleTooLarge
+        | PassEnd::Unknown => TitleEnd::Title(TitleOutcome::Failed),
+    }
+}
+
+/// The file `name` in `into`, when it is a regular file there (not a link),
+/// and its length. Nothing else in `into` is looked at or taken.
+fn written(into: &Path, name: &str) -> Option<(PathBuf, u64)> {
+    let path = into.join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    (meta.file_type().is_file() && meta.len() > 0).then(|| (path, meta.len()))
+}
+
+impl MakeMkv {
+    /// [`super::titles::TitleReader::scan`], the drive listing held to
+    /// `listing_bound` and the scan to `scan_bound`.
+    fn scan_within(
+        &self,
+        drive: &DriveTarget,
+        work: &Path,
+        events: EventSender,
+        cancel: CancellationToken,
+        listing_bound: Duration,
+        scan_bound: Duration,
+    ) -> super::titles::ScanFuture {
+        use super::titles::{ScanParse, Scanned};
+        let (home, source) = self.registration();
+        if source == Registration::None {
+            return Box::pin(async { Scanned { result: Err(PassEnd::PassReaderRegistrationRequired), said: String::new() } });
+        }
+        let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
+        let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
+        let listing_cmd = reader_command(&self.executable, &listing_args, &env, false);
+        let (executable, device, drive_id, work) = (self.executable.clone(), drive.device.clone().into_os_string(), drive.drive.clone(), work.to_path_buf());
+        Box::pin(async move {
+            let index = match drive_index(listing_cmd, Recording::of(&work, &drive_id), &cancel, &device, listing_bound).await {
+                Ok(index) => index,
+                Err(ended) => return Scanned { result: Err(ended.end), said: ended.said },
+            };
+            let args: Vec<OsString> = TITLE_SWITCHES.into_iter().chain(["info"]).map(OsString::from).chain([OsString::from(format!("disc:{index}"))]).collect();
+            let cmd = reader_command(&executable, &args, &env, false);
+            let (mut parse, mut said, mut refused) = (ScanParse::default(), Said::default(), false);
+            // Stopped through its own token at the bound, or once its output
+            // is past the scan's bounds, so either reaps it as a cancel does.
+            let stop = cancel.child_token();
+            let (ran, stderr) = {
+                let scanned = run(cmd, Recording::of(&work, &drive_id), &stop, |line| {
+                    if is_robot(line) {
+                        events.send(ReaderEvent::Preparing);
+                    }
+                    if !parse.hear(line) && !refused {
+                        refused = true;
+                        stop.cancel();
+                    }
+                    said.hear(line, None);
+                });
+                tokio::pin!(scanned);
+                tokio::select! {
+                    ran = &mut scanned => ran,
+                    () = tokio::time::sleep(scan_bound) => {
+                        stop.cancel();
+                        scanned.await
+                    }
+                }
+            };
+            let result = match ran {
+                Ran::Cancelled if cancel.is_cancelled() => Err(PassEnd::PassCancelled),
+                Ran::NotStarted => Err(PassEnd::PassReaderUnavailable),
+                // Past its bounds, out of time, or an overlong line.
+                Ran::Cancelled | Ran::Overlong => Err(PassEnd::PassReaderFailed),
+                // A recorded message decides, whatever the exit.
+                Ran::Exited(_) if said.end.is_some() => Err(said.end.unwrap_or(PassEnd::PassReaderFailed)),
+                Ran::Exited(Some(status)) if status.success() => parse.finish(index).map_err(|_| PassEnd::PassReaderFailed),
+                Ran::Exited(_) => Err(PassEnd::PassReaderFailed),
+            };
+            Scanned { result, said: stderr }
         })
     }
 }
@@ -407,8 +618,9 @@ struct Said {
 }
 
 impl Said {
-    /// Takes in one output line; `listed` is the navigation's files.
-    fn hear(&mut self, line: &str, listed: &[String]) {
+    /// Takes in one output line; `listed` is the navigation's files. With
+    /// none (a title read), any file it skipped is a read error.
+    fn hear(&mut self, line: &str, listed: Option<&[String]>) {
         let Some(code) = code(line) else { return };
         let end = match code {
             UNVERIFIED => {
@@ -419,7 +631,7 @@ impl Said {
                 let named = fields(line).and_then(|mut fields| (fields.len() > 5).then(|| fields.swap_remove(5)));
                 let listed_file = |name: &str| {
                     let name = name.trim_start_matches('/');
-                    listed.iter().any(|path| path.eq_ignore_ascii_case(name))
+                    listed.is_none_or(|listed| listed.iter().any(|path| path.eq_ignore_ascii_case(name)))
                 };
                 named.is_none_or(|name| listed_file(&name)).then_some(PassEnd::PassReaderReadError)
             }
@@ -462,6 +674,8 @@ fn rank(end: PassEnd) -> u8 {
         | PassEnd::PassReaderCannotOpen
         | PassEnd::PassReaderDriveUnresolved
         | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassTitleNotMapped
+        | PassEnd::PassTitleTooLarge
         | PassEnd::Unknown => 1,
     }
 }
@@ -486,7 +700,7 @@ fn fields(line: &str) -> Option<Vec<String>> {
 /// The comma-separated fields of a robot line tagged `tag`. A field may be
 /// quoted, with a quote inside written `\"` or `""`. None when malformed or
 /// overlong.
-fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
+pub(crate) fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
     let rest = line.trim_end_matches(['\r', '\n']).strip_prefix(tag)?;
     if rest.len() > MAX_MESSAGE {
         return None;
@@ -666,7 +880,7 @@ TCOUNT:0
         let home = registered_home(&dir);
         let adapter = MakeMkv { executable: exe.clone(), home: Some(home), stated_registered: true, keyed: KeyHome::default() };
         assert_eq!((adapter.check().ready, adapter.check().missing), (true, ReaderMissing::None));
-        assert!(!adapter.reads(DiscFormat::Dvd) && adapter.reads(DiscFormat::BluRay));
+        assert!(!ReaderAdapter::reads(&adapter, DiscFormat::Dvd) && ReaderAdapter::reads(&adapter, DiscFormat::BluRay));
         let missing = MakeMkv { executable: dir.join("absent"), home: None, stated_registered: true, keyed: KeyHome::default() };
         assert_eq!(missing.check().missing, ReaderMissing::Executable);
         assert!(!exe.with_extension("sh.args").exists() && !exe.with_extension("sh.listing").exists(), "a check ran MakeMKV");
@@ -829,7 +1043,7 @@ MSG:5081,0,1,\"Backup done.\",\"%1\",\"x\"
         let listed = target().listed;
         let mut said = Said::default();
         for line in lines.lines() {
-            said.hear(line, &listed);
+            said.hear(line, Some(&listed));
         }
         said
     }
@@ -1034,5 +1248,198 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         assert!(!exe.with_extension("sh.args").exists(), "the backup ran");
         // Its run record went with it.
         assert!(!crate::reader::leftover::record_for(&into).unwrap().exists());
+    }
+
+    // ------------------------------------------------------- title reads
+
+    use crate::reader::titles::{Scan, TitleCopy, TitleEnd, TitleReader};
+
+    /// A stand-in `makemkvcon` for title reads: the drive listing answers
+    /// [`LISTING`]; the scan (`info` fourth) records its arguments and
+    /// prints `scan`; a title read (`mkv` fifth) records its arguments and
+    /// runs `read` with `$title` and `$into` set.
+    fn stand_in_titles(name: &str, scan: &str, read: &str) -> (PathBuf, PathBuf) {
+        let body = format!(
+            "{}if [ \"$4\" = info ]; then\nprintf '%s\\n' \"$@\" > \"$0.scan\"\ncat <<'EOF'\n{scan}EOF\nexit 0\nfi\n\
+             if [ \"$5\" = mkv ]; then\nprintf '%s\\n' \"$@\" > \"$0.mkv.$7\"\ntitle=\"$7\"\ninto=\"$8\"\n{read}\nfi\nexit 9\n",
+            listing_branch(LISTING, 0)
+        );
+        stand_in(name, &body)
+    }
+
+    fn titles_adapter(dir: &Path, exe: &Path) -> MakeMkv {
+        MakeMkv { executable: exe.to_path_buf(), home: Some(registered_home(dir)), stated_registered: true, keyed: KeyHome::default() }
+    }
+
+    async fn scanned(adapter: &MakeMkv, dir: &Path) -> Result<Scan, PassEnd> {
+        let work = dir.join("scan");
+        std::fs::create_dir_all(&work).unwrap();
+        let (tx, _rx) = crate::reader::events();
+        adapter.scan(&target(), &work, tx, CancellationToken::new()).await.result
+    }
+
+    async fn read_title(adapter: &MakeMkv, dir: &Path, scan: &Scan, title: u32) -> (TitleCopy, Vec<ReaderEvent>) {
+        let into = dir.join(format!("t{title}"));
+        std::fs::create_dir_all(&into).unwrap();
+        let (tx, rx) = crate::reader::events();
+        let copy = adapter.read(&target(), scan, title, &into, 1000, tx, CancellationToken::new()).await;
+        (copy, rx.sent())
+    }
+
+    const WRITES: &str = "echo 'MSG:5014,0,1,\"x\",\"%1\",\"x\"'\necho 'PRGV:0,0,65536'\necho 'PRGV:10,32768,65536'\necho 'PRGV:20,65536,65536'\n\
+        printf 'mkv-bytes' > \"$into/SYNTH_t0$title.mkv\"\nprintf 'other' > \"$into/extra.mkv\"\nmkdir \"$into/sub\"\n\
+        echo 'MSG:5036,0,1,\"x\",\"%1\",\"x\"'\nexit 0";
+
+    #[tokio::test]
+    async fn a_title_scan_and_read_use_the_same_switches_and_take_only_the_named_mkv() {
+        use crate::reader::titles::tests::CAPTURED_SHAPE;
+        let (dir, exe) = stand_in_titles("makemkv-titles", CAPTURED_SHAPE, WRITES);
+        let adapter = titles_adapter(&dir, &exe);
+        let scan = scanned(&adapter, &dir).await.unwrap();
+        assert_eq!(scan.drive_index, 0);
+        assert_eq!(scan.report.titles.len(), 5);
+        let scan_args = std::fs::read_to_string(exe.with_extension("sh.scan")).unwrap();
+        assert_eq!(scan_args.lines().collect::<Vec<_>>(), ["-r", "--noscan", "--minlength=0", "info", "disc:0"]);
+        let (copy, events) = read_title(&adapter, &dir, &scan, 5).await;
+        let into = dir.join("t5");
+        assert_eq!(copy.end, TitleEnd::Written { path: into.join("SYNTH_t05.mkv"), bytes: 9 });
+        assert!(!copy.hashes_unverified);
+        let read_args = std::fs::read_to_string(exe.with_extension("sh.mkv.5")).unwrap();
+        let into_arg = into.to_string_lossy();
+        assert_eq!(read_args.lines().collect::<Vec<_>>(), ["-r", "--noscan", "--minlength=0", "--progress=-same", "mkv", "disc:0", "5", &into_arg]);
+        // Progress is scaled to the bytes the title is expected to be.
+        assert!(events.contains(&ReaderEvent::Progress { bytes_done: 500, bytes_total: 1000 }), "{events:?}");
+        assert_eq!(events.last(), Some(&ReaderEvent::Progress { bytes_done: 1000, bytes_total: 1000 }));
+    }
+
+    #[tokio::test]
+    async fn a_title_read_ends_by_its_messages_and_by_what_it_wrote() {
+        use crate::reader::titles::tests::CAPTURED_SHAPE;
+        let message = |code: u32| format!("echo 'MSG:{code},0,1,\"x\",\"%1\",\"x\"'\nprintf 'x' > \"$into/SYNTH_t0$title.mkv\"\nexit 0");
+        for (name, read, end) in [
+            ("makemkv-title-read-error", message(2003), TitleEnd::Title(TitleOutcome::ReadError)),
+            ("makemkv-title-saved-error", message(5003), TitleEnd::Title(TitleOutcome::ReadError)),
+            ("makemkv-title-skipped", message(SKIPPED), TitleEnd::Title(TitleOutcome::ReadError)),
+            ("makemkv-title-hash", message(5079), TitleEnd::Title(TitleOutcome::HashMismatch)),
+            ("makemkv-title-failed", message(5080), TitleEnd::Title(TitleOutcome::Failed)),
+            ("makemkv-title-auth", message(3306), TitleEnd::Pass(PassEnd::PassReaderAuthRefused)),
+            ("makemkv-title-nothing", "exit 0".to_owned(), TitleEnd::Title(TitleOutcome::Failed)),
+            ("makemkv-title-empty", ": > \"$into/SYNTH_t0$title.mkv\"\nexit 0".to_owned(), TitleEnd::Title(TitleOutcome::Failed)),
+            ("makemkv-title-link", "ln -s /etc/hosts \"$into/SYNTH_t0$title.mkv\"\nexit 0".to_owned(), TitleEnd::Title(TitleOutcome::Failed)),
+            ("makemkv-title-other-name", "printf 'x' > \"$into/other.mkv\"\nexit 0".to_owned(), TitleEnd::Title(TitleOutcome::Failed)),
+            ("makemkv-title-exit", "printf 'x' > \"$into/SYNTH_t0$title.mkv\"\nexit 1".to_owned(), TitleEnd::Title(TitleOutcome::Failed)),
+        ] {
+            let (dir, exe) = stand_in_titles(name, CAPTURED_SHAPE, &read);
+            let adapter = titles_adapter(&dir, &exe);
+            let scan = scanned(&adapter, &dir).await.unwrap();
+            assert_eq!(read_title(&adapter, &dir, &scan, 6).await.0.end, end, "{name}");
+        }
+        // Unverified hashes are carried, not a failure.
+        let (dir, exe) = stand_in_titles("makemkv-title-unverified", CAPTURED_SHAPE, &message(UNVERIFIED));
+        let adapter = titles_adapter(&dir, &exe);
+        let scan = scanned(&adapter, &dir).await.unwrap();
+        let (copy, _) = read_title(&adapter, &dir, &scan, 6).await;
+        assert!(matches!(copy.end, TitleEnd::Written { .. }) && copy.hashes_unverified);
+        // A title the scan gave no output name is never run.
+        let (copy, _) = read_title(&adapter, &dir, &scan, 2).await;
+        assert_eq!(copy.end, TitleEnd::Title(TitleOutcome::Failed));
+        assert!(!exe.with_extension("sh.mkv.2").exists());
+    }
+
+    #[tokio::test]
+    async fn title_reads_need_a_registration_and_a_good_scan() {
+        use crate::reader::titles::tests::CAPTURED_SHAPE;
+        let (dir, exe) = stand_in_titles("makemkv-title-unregistered", CAPTURED_SHAPE, WRITES);
+        let unregistered = MakeMkv { executable: exe.clone(), home: Some(dir.join("nohome")), stated_registered: false, keyed: KeyHome::default() };
+        let work = dir.join("scan");
+        std::fs::create_dir_all(&work).unwrap();
+        let (tx, _rx) = crate::reader::events();
+        assert_eq!(
+            unregistered.scan_within(&target(), &work, tx, CancellationToken::new(), LISTING_BOUND, SCAN_BOUND).await.result,
+            Err(PassEnd::PassReaderRegistrationRequired)
+        );
+        assert!(!exe.with_extension("sh.listing").exists() && !exe.with_extension("sh.scan").exists(), "nothing ran");
+        let scan = scanned(&titles_adapter(&dir, &exe), &dir).await.unwrap();
+        let into = dir.join("t5");
+        std::fs::create_dir_all(&into).unwrap();
+        let (tx, _rx) = crate::reader::events();
+        let unregistered_on_linux = MakeMkv { stated_registered: false, ..unregistered };
+        let copy = unregistered_on_linux.read(&target(), &scan, 5, &into, 1, tx, CancellationToken::new()).await;
+        assert_eq!(copy.end, TitleEnd::Pass(PassEnd::PassReaderRegistrationRequired));
+        assert!(!exe.with_extension("sh.mkv.5").exists());
+
+        // A scan whose messages or exit say it failed, or that lists no
+        // count, is no scan.
+        for (name, scan) in [
+            ("makemkv-scan-open-failed", "MSG:5069,0,0,\"x\",\"%1\"\nTCOUNT:0\n".to_owned()),
+            ("makemkv-scan-auth", format!("MSG:3306,0,0,\"x\",\"%1\"\n{CAPTURED_SHAPE}")),
+            ("makemkv-scan-no-count", "MSG:5010,0,0,\"x\",\"%1\"\n".to_owned()),
+        ] {
+            let (dir, exe) = stand_in_titles(name, &scan, WRITES);
+            let end = scanned(&titles_adapter(&dir, &exe), &dir).await.unwrap_err();
+            let expected = if name == "makemkv-scan-auth" { PassEnd::PassReaderAuthRefused } else { PassEnd::PassReaderFailed };
+            assert_eq!(end, expected, "{name}");
+        }
+        // The drive must be named, as for a backup.
+        let body = format!("{}exit 0\n", listing_branch(&drv(0, "/dev/sr-synthetic-other"), 0));
+        let (dir, exe) = stand_in("makemkv-scan-unresolved", &body);
+        assert_eq!(scanned(&titles_adapter(&dir, &exe), &dir).await.unwrap_err(), PassEnd::PassReaderDriveUnresolved);
+    }
+
+    #[tokio::test]
+    async fn a_scan_past_its_bounds_or_its_time_is_stopped() {
+        // Endless output: stopped once past the lines read.
+        let body = format!("{}if [ \"$4\" = info ]; then\necho 'TCOUNT:1'\nexec yes 'SINFO:0,0,1,6201,\"Video\"'\nfi\nexit 9\n", listing_branch(LISTING, 0));
+        let (dir, exe) = stand_in("makemkv-scan-endless", &body);
+        let scan = tokio::time::timeout(Duration::from_secs(120), scanned(&titles_adapter(&dir, &exe), &dir)).await.expect("the scan was not stopped");
+        assert_eq!(scan.unwrap_err(), PassEnd::PassReaderFailed);
+        // Silence: stopped at its time bound.
+        let body = format!(
+            "{}if [ \"$4\" = info ]; then\nmkfifo \"$0.fifo\"\nread never < \"$0.fifo\"\ntouch \"$0.unblocked\"\nfi\nexit 0\n",
+            listing_branch(LISTING, 0)
+        );
+        let (dir, exe) = stand_in("makemkv-scan-hangs", &body);
+        let work = dir.join("scan");
+        std::fs::create_dir_all(&work).unwrap();
+        let (tx, _rx) = crate::reader::events();
+        let scan = tokio::time::timeout(
+            Duration::from_secs(120),
+            titles_adapter(&dir, &exe).scan_within(&target(), &work, tx, CancellationToken::new(), LISTING_BOUND, Duration::from_millis(50)),
+        )
+        .await
+        .expect("the scan was not stopped");
+        assert_eq!(scan.result, Err(PassEnd::PassReaderFailed));
+        assert!(!exe.with_extension("sh.unblocked").exists(), "the scan ended by itself");
+        assert!(!crate::reader::leftover::record_for(&work).unwrap().exists(), "its run record went with it");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_title_read_stops_its_reader_and_ends_the_pass() {
+        use crate::reader::titles::tests::CAPTURED_SHAPE;
+        let read = "echo 'MSG:1005,0,1,\"x\",\"%1\",\"x\"'\nmkfifo \"$0.fifo\"\nread never < \"$0.fifo\"\ntouch \"$0.unblocked\"\nexit 0";
+        let (dir, exe) = stand_in_titles("makemkv-title-cancel", CAPTURED_SHAPE, read);
+        let adapter = titles_adapter(&dir, &exe);
+        let scan = scanned(&adapter, &dir).await.unwrap();
+        let into = dir.join("t5");
+        std::fs::create_dir_all(&into).unwrap();
+        let (tx, mut rx) = crate::reader::events();
+        let cancel = CancellationToken::new();
+        let copy = adapter.read(&target(), &scan, 5, &into, 1, tx, cancel.clone());
+        let copy = tokio::spawn(copy);
+        // Cancelled once it shows it is working.
+        assert_eq!(tokio::time::timeout(Duration::from_secs(120), rx.recv()).await.unwrap(), Some(ReaderEvent::Preparing));
+        cancel.cancel();
+        let copy = tokio::time::timeout(Duration::from_secs(120), copy).await.expect("the read was not stopped").unwrap();
+        assert_eq!(copy.end, TitleEnd::Pass(PassEnd::PassCancelled));
+        assert!(!exe.with_extension("sh.unblocked").exists());
+    }
+
+    #[test]
+    fn title_reads_are_for_blu_ray_and_uhd_only() {
+        let adapter = MakeMkv { executable: PathBuf::new(), home: None, stated_registered: true, keyed: KeyHome::default() };
+        assert!(TitleReader::reads(&adapter, DiscFormat::BluRay));
+        assert!(TitleReader::reads(&adapter, DiscFormat::Uhd));
+        assert!(!TitleReader::reads(&adapter, DiscFormat::Dvd));
+        assert!(!TitleReader::reads(&adapter, DiscFormat::Unknown));
     }
 }
