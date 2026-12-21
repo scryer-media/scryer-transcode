@@ -16,7 +16,6 @@
 //! that is not its own, so the build warns of it.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use scryer_transcode_link::listings::{Query, Read, read_version};
 
