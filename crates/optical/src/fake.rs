@@ -240,7 +240,7 @@ impl ReaderAdapter for FakeReader {
     }
 
     fn check(&self) -> Reader {
-        Reader { kind: self.kind, version: Some("synthetic-fixture".into()), ready: self.ready, missing: self.missing, registration: None }
+        Reader { kind: self.kind, version: Some("synthetic-fixture".into()), ready: self.ready, missing: self.missing, registration: None, title_read: false }
     }
 
     fn reads(&self, format: DiscFormat) -> bool {

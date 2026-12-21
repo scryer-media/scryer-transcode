@@ -53,6 +53,7 @@ fn remux() -> PassSpec {
         audio_arguments: Vec::new(),
         length_us: None,
         disc_read: None,
+        title_read: None,
         stills: None,
         preview_clip: None,
         compare: None,

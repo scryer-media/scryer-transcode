@@ -4,7 +4,7 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use scryer_transcode_command::DiscFile;
-use scryer_transcode_link::checkin::{Drive, DriveState, OPTICAL_CONTRACT, Optical};
+use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, OPTICAL_CONTRACT, Optical};
 use scryer_transcode_link::messages::{DriveSource, EjectRefusal, PassEnd};
 use tokio::sync::watch;
 
@@ -64,6 +64,8 @@ pub struct Inventory {
     /// Readers an earlier process of this worker left running that could
     /// not be ended: each drive one holds is unavailable until it is gone.
     left: Arc<Mutex<Vec<reader::leftover::Recorded>>>,
+    /// The reader of chosen titles (MakeMKV), when the worker has one.
+    title_reader: Option<Arc<dyn reader::titles::TitleReader>>,
 }
 
 impl Inventory {
@@ -102,6 +104,12 @@ impl Inventory {
         Self { readers, ..self }
     }
 
+    /// The reader of chosen titles; its reader kind's check-in entry says
+    /// it reads titles.
+    pub fn with_title_reader(self, title_reader: Option<Arc<dyn reader::titles::TitleReader>>) -> Self {
+        Self { title_reader, ..self }
+    }
+
     /// Readers left running by an earlier process of this worker that
     /// could not be ended ([`reader::leftover::Left::Running`]). Each drive
     /// one holds is reported unavailable, and is not read, opened or
@@ -136,7 +144,14 @@ impl Inventory {
                 .into_iter()
                 .map(|d| if self.held_by_left_reader(&d.id) { Drive { state: DriveState::Unavailable, ..d } } else { d })
                 .collect(),
-            readers: self.readers.iter().map(|r| r.check()).collect(),
+            readers: self
+                .readers
+                .iter()
+                .map(|r| {
+                    let title_read = self.title_reader.as_ref().is_some_and(|t| t.kind() == r.kind());
+                    scryer_transcode_link::checkin::Reader { title_read, ..r.check() }
+                })
+                .collect(),
         }
     }
 
@@ -160,6 +175,29 @@ impl Inventory {
         target.listed_bytes = files.iter().map(|f| f.length).sum();
         target.listed = nav.entries.iter().map(|e| e.path.clone()).collect();
         Ok(target)
+    }
+
+    /// Before a title scan or title read starts: the disc is the one the job
+    /// names, by generation and fingerprint. Returns the device the reader
+    /// is given and the disc's format, from its stream listing.
+    pub fn prepare_titles(&self, source: &DriveSource, cancelled: impl Fn() -> bool) -> Result<(reader::DriveTarget, DiscFormat), PassEnd> {
+        if source.fingerprint.is_none() {
+            return Err(PassEnd::PassRefused);
+        }
+        let frame = self.navigation(source, &cancelled)?;
+        let nav = navigation::decode(&frame)?;
+        let streams: Vec<&str> = nav.entries.iter().filter(|e| scryer_transcode_command::disc_stream_file(&e.path)).map(|e| e.path.as_str()).collect();
+        let format = if streams.is_empty() { DiscFormat::Unknown } else { reader::format_of(streams) };
+        if self.held_by_left_reader(&source.drive) {
+            return Err(PassEnd::PassDiscUnreadable);
+        }
+        let target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
+        Ok((target, format))
+    }
+
+    /// The reader that reads chosen titles, when this worker has one.
+    pub fn title_reader(&self) -> Option<Arc<dyn reader::titles::TitleReader>> {
+        self.title_reader.clone()
     }
 
     /// After a reader ends: the disc is still there and still the same one.

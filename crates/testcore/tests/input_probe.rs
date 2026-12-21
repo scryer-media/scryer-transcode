@@ -10,6 +10,7 @@ fn spec(probe: Option<Probe>) -> PassSpec {
         threads: None,
         source: Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe, video_codec: None }),
         disc_read: None,
+        title_read: None,
         stills: None,
         preview_clip: None,
         video: None,

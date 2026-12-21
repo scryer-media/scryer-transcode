@@ -101,6 +101,10 @@ impl Default for Intervals {
     }
 }
 
+/// The reader of chosen titles, run against a stand-in, for tests that
+/// configure it.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 /// The synthetic drive's readers, for tests that configure them.
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeReader};
@@ -134,6 +138,10 @@ pub struct OpticalConfig {
     /// one. Test controls, never link arguments.
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake_readers: Option<Vec<FakeReader>>,
+    /// The synthetic drive's reader of chosen titles: a MakeMKV adapter
+    /// whose executable is a stand-in. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_title_reader: Option<scryer_transcode_optical::reader::makemkv::MakeMkv>,
 }
 
 #[derive(Debug, Clone)]

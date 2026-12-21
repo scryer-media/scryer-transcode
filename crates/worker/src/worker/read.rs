@@ -371,7 +371,7 @@ async fn usable(inv: &Inventory, kind: ReaderKind, format: DiscFormat) -> Result
 const SAID_LINES: usize = 16;
 
 /// The last [`SAID_LINES`] lines of `said` that hold anything.
-fn said_lines(said: &str) -> impl Iterator<Item = &str> {
+pub(super) fn said_lines(said: &str) -> impl Iterator<Item = &str> {
     let lines: Vec<&str> = said.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
     let skip = lines.len().saturating_sub(SAID_LINES);
     lines.into_iter().skip(skip)

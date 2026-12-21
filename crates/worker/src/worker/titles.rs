@@ -1,0 +1,397 @@
+//! The disc title passes: MakeMKV's scan of the disc's titles
+//! (`disc_title_scan`), and the read of chosen titles, each as one MKV
+//! remux (`disc_title_read`). Only MakeMKV reads titles, and there is no
+//! fallback to another reader.
+//!
+//! A title read scans first, then maps each request to the one MakeMKV
+//! title from its source that plays exactly its clips
+//! ([`titles::map`]); a request that maps to none is not read. Each mapped
+//! title is read alone into its own fresh folder in the run folder, and
+//! only the MKV the scan named for it goes up, opened there without
+//! following a link; anything else MakeMKV writes stays in scratch and
+//! goes with the folder. A title larger than its request's `max_bytes`,
+//! by MakeMKV's estimate or as written, is not sent.
+//!
+//! MakeMKV says nothing of where on the disc a read went wrong, so every
+//! title sent is listed unreadable in an unknown range, as a MakeMKV
+//! backup's files are: Scryer holds it until someone looks.
+use super::*;
+use scryer_transcode_command::{ReaderKind, TitleRead};
+use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
+use scryer_transcode_link::titles::{self, TitleOutcome, TitleResult};
+use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
+use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
+
+use super::in_tree;
+
+/// The scan's folder within the run folder.
+const SCAN: &str = "scan";
+
+/// A pass's reader, the disc it reads and the disc's job source.
+struct Prepared {
+    inv: Inventory,
+    source: DriveSource,
+    target: DriveTarget,
+    reader: Arc<dyn TitleReader>,
+}
+
+/// Progress across a title read: bytes of titles already ended, and all
+/// requested, both counted by their `max_bytes`.
+#[derive(Default)]
+struct Progress {
+    before: u64,
+    total: u64,
+    notice: Option<(u64, Instant)>,
+}
+
+impl Worker {
+    /// A `disc_title_scan` pass: MakeMKV's scan, sent in the report.
+    pub(super) async fn scan_titles(self: &Arc<Self>, h: &HeldJob, run: u32, dir: &Path, report: &mut PassReport) -> PassEnd {
+        let p = match self.prepare_titles(h, report).await {
+            Ok(p) => p,
+            Err(end) => return end,
+        };
+        let kind = p.reader.kind();
+        let end = match self.scan(h, run, &p, dir).await {
+            Ok(scan) => {
+                report.title_scan = Some(scan.report);
+                report.reader = Some(kind);
+                PassEnd::PassDone
+            }
+            Err(end) => end,
+        };
+        let end = self.disc_explains(&p, end).await;
+        report.tried.push(ReaderAttempt { reader: kind, end });
+        if end != PassEnd::PassDone {
+            report.reader = None;
+            report.title_scan = None;
+        }
+        end
+    }
+
+    /// A `disc_title_read` pass: the scan, then each requested title that
+    /// maps to one of MakeMKV's, in request order.
+    pub(super) async fn read_titles(self: &Arc<Self>, h: &HeldJob, run: u32, read: &TitleRead, dir: &Path, report: &mut PassReport) -> PassEnd {
+        let p = match self.prepare_titles(h, report).await {
+            Ok(p) => p,
+            Err(end) => return end,
+        };
+        let kind = p.reader.kind();
+        let end = match self.scan(h, run, &p, dir).await {
+            Ok(scan) => self.read_mapped(h, run, read, &p, &scan, dir, report).await,
+            Err(end) => end,
+        };
+        let end = self.disc_explains(&p, end).await;
+        report.tried.push(ReaderAttempt { reader: kind, end });
+        end
+    }
+
+    /// The disc is the job's by generation and fingerprint, it is one the
+    /// title reader reads, and that reader is here.
+    async fn prepare_titles(&self, h: &HeldJob, report: &mut PassReport) -> Result<Prepared, PassEnd> {
+        let JobSource::Drive(source) = &h.source else { return Err(PassEnd::PassRefused) };
+        let inv = self.inventory.clone().ok_or(PassEnd::PassReaderUnavailable)?;
+        let (checked, held) = (inv.clone(), source.clone());
+        let steps = Arc::new(AtomicU64::new(0));
+        let counted = steps.clone();
+        let work = Work::blocking(move |stop| {
+            checked.prepare_titles(&held, || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                stop.is_cancelled()
+            })
+        });
+        let (target, format) = self
+            .supervise_work(h, "the drive's check before its title read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
+            .await??;
+        let reader = inv.title_reader().filter(|r| r.reads(format));
+        let Some(reader) = reader else {
+            // A DVD, a disc of unknown format, or no MakeMKV: never another
+            // reader instead.
+            report.tried.push(ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderUnavailable });
+            return Err(PassEnd::PassReaderUnavailable);
+        };
+        Ok(Prepared { inv, source: source.clone(), target, reader })
+    }
+
+    /// A disc taken out or swapped explains any end but the worker's own.
+    async fn disc_explains(&self, p: &Prepared, end: PassEnd) -> PassEnd {
+        if matches!(end, PassEnd::PassCancelled | PassEnd::PassUploadFailed | PassEnd::PassWorkerError | PassEnd::PassStopTimedOut) {
+            return end;
+        }
+        let (inv, source) = (p.inv.clone(), p.source.clone());
+        match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
+            Ok(Ok(())) => end,
+            Ok(Err(disc)) => disc,
+            Err(_) => PassEnd::PassWorkerError,
+        }
+    }
+
+    /// MakeMKV's scan into a fresh folder of the run folder, supervised.
+    async fn scan(&self, h: &HeldJob, run: u32, p: &Prepared, dir: &Path) -> Result<Scan, PassEnd> {
+        let work_dir = fresh(dir.join(SCAN)).await?;
+        let (events, mut received) = events();
+        let (reader, target) = (p.reader.clone(), p.target.clone());
+        let work = Work::task(move |stop| reader.scan(&target, &work_dir, events, stop));
+        let preparing = Arc::new(AtomicU64::new(0));
+        let counted = preparing.clone();
+        let abort = CancellationToken::new();
+        let supervised = self.supervise_work(h, "the title scan", work, &abort, Some(PRE_COPY_STALL), move || [0, counted.load(Ordering::Relaxed)]);
+        tokio::pin!(supervised);
+        let scanned = loop {
+            tokio::select! {
+                scanned = &mut supervised => break scanned?,
+                Some(event) = received.recv() => match event {
+                    ReaderEvent::Preparing => { preparing.fetch_add(1, Ordering::Relaxed); }
+                    // A scan copies nothing.
+                    ReaderEvent::Progress { .. } | ReaderEvent::FileDone { .. } => {}
+                },
+            }
+        };
+        self.log_reader(h, run, scanned.result.is_ok(), &scanned.said);
+        scanned.result
+    }
+
+    /// Each request in order: mapped, then read and sent, or why not. The
+    /// pass's end is the worst title's, or the pass-wide end that stopped
+    /// it, every title after it skipped.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_mapped(&self, h: &HeldJob, run: u32, read: &TitleRead, p: &Prepared, scan: &Scan, dir: &Path, report: &mut PassReport) -> PassEnd {
+        let mapped = titles::map(&read.titles, &scan.report.titles);
+        let estimates: BTreeMap<u32, Option<u64>> = scan.report.titles.iter().map(|t| (t.index, t.bytes)).collect();
+        let mut progress = Progress { total: read.titles.iter().map(|t| t.max_bytes).fold(0, u64::saturating_add), ..Progress::default() };
+        let mut stopped: Option<PassEnd> = None;
+        for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {
+            let index = index as u32;
+            let mut result = TitleResult { index, outcome: TitleOutcome::Skipped, unmapped: None, bytes: None, makemkv_title: None };
+            if stopped.is_none() {
+                match mapping {
+                    Err(why) => {
+                        result.outcome = TitleOutcome::NotMapped;
+                        result.unmapped = Some(why);
+                    }
+                    Ok(title) => {
+                        result.makemkv_title = Some(title);
+                        if estimates.get(&title).copied().flatten().is_some_and(|bytes| bytes > request.max_bytes) {
+                            result.outcome = TitleOutcome::TooLarge;
+                        } else {
+                            match self.read_one(h, run, p, scan, title, index, request.max_bytes, dir, &mut progress, report).await {
+                                Ok(Ok(bytes)) => {
+                                    result.outcome = TitleOutcome::Done;
+                                    result.bytes = Some(bytes);
+                                }
+                                Ok(Err(outcome)) => result.outcome = outcome,
+                                Err(end) => stopped = Some(end),
+                            }
+                        }
+                    }
+                }
+            }
+            progress.before = progress.before.saturating_add(request.max_bytes);
+            report.titles.push(result);
+        }
+        // Every title sent is held, however the pass ended.
+        report.unreadable = report.titles.iter().filter(|t| t.outcome == TitleOutcome::Done).map(|t| Unreadable { index: t.index, bytes: None }).collect();
+        stopped.unwrap_or_else(|| title_pass_end(&report.titles))
+    }
+
+    /// One title from a fresh folder to its MKV sent, or this title's
+    /// outcome; `Err` ends the pass.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_one(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        p: &Prepared,
+        scan: &Scan,
+        title: u32,
+        index: u32,
+        max_bytes: u64,
+        dir: &Path,
+        progress: &mut Progress,
+        report: &mut PassReport,
+    ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
+        if h.cancel.is_cancelled() {
+            return Err(PassEnd::PassCancelled);
+        }
+        // Room for the largest MKV this title may be, above the floor.
+        let need = max_bytes.saturating_add(self.cfg.scratch_floor_bytes);
+        let scratch = self.cfg.scratch.clone();
+        match tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await {
+            Ok(Some((_, free))) if free >= need => {}
+            Ok(_) => return Err(PassEnd::PassScratchLow),
+            Err(_) => return Err(PassEnd::PassWorkerError),
+        }
+        let into = fresh(dir.join(format!("t{index}"))).await?;
+        let sent = self.read_into(h, run, p, scan, title, index, max_bytes, &into, progress, report).await;
+        // What MakeMKV wrote beside the MKV, and the MKV once sent or
+        // refused, go with the title's folder.
+        let gone = into.clone();
+        match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await {
+            Ok(Ok(())) => sent,
+            _ => sent.and(Err(PassEnd::PassWorkerError)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_into(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        p: &Prepared,
+        scan: &Scan,
+        title: u32,
+        index: u32,
+        max_bytes: u64,
+        into: &Path,
+        progress: &mut Progress,
+        report: &mut PassReport,
+    ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
+        let (events, mut received) = events();
+        let (reader, target, scan, folder) = (p.reader.clone(), p.target.clone(), scan.clone(), into.to_path_buf());
+        let work = Work::task(move |stop| reader.read(&target, &scan, title, &folder, max_bytes, events, stop));
+        let (done, preparing) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (d, w) = (done.clone(), preparing.clone());
+        let abort = CancellationToken::new();
+        let supervised =
+            self.supervise_work(h, "the title read", work, &abort, Some(PRE_COPY_STALL), move || [d.load(Ordering::Relaxed), w.load(Ordering::Relaxed)]);
+        tokio::pin!(supervised);
+        let copy = loop {
+            tokio::select! {
+                copy = &mut supervised => break copy?,
+                Some(event) = received.recv() => self.on_title_event(h, run, event, &done, &preparing, progress),
+            }
+        };
+        while let Some(event) = received.try_recv() {
+            self.on_title_event(h, run, event, &done, &preparing, progress);
+        }
+        report.hashes_unverified |= copy.hashes_unverified;
+        let (path, bytes) = match copy.end {
+            TitleEnd::Written { path, bytes } => (path, bytes),
+            TitleEnd::Title(outcome) => {
+                self.log_reader(h, run, false, &copy.said);
+                return Ok(Err(outcome));
+            }
+            TitleEnd::Pass(end) => {
+                self.log_reader(h, run, false, &copy.said);
+                return Err(end);
+            }
+        };
+        self.log_reader(h, run, true, &copy.said);
+        if bytes > max_bytes {
+            return Ok(Err(TitleOutcome::TooLarge));
+        }
+        // Only the MKV the scan named, opened from the title's own folder.
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else { return Ok(Err(TitleOutcome::Failed)) };
+        let folder = into.to_path_buf();
+        let opened = tokio::task::spawn_blocking(move || in_tree::open(&folder, &name)).await.map_err(|_| PassEnd::PassWorkerError)?;
+        let (opened, length) = match opened {
+            Ok((opened, length)) if length == bytes => (opened, length),
+            _ => return Ok(Err(TitleOutcome::Failed)),
+        };
+        report.peak_scratch_bytes = report.peak_scratch_bytes.max(length);
+        let target = Target::Title { run, index };
+        tokio::select! {
+            _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
+            result = self.links.upload_open(&h.job, target, opened, length, &h.cancel, self.cfg.timeouts.pass_stall) => {
+                if result.is_err() {
+                    return Err(if h.cancel.is_cancelled() { PassEnd::PassCancelled } else { PassEnd::PassUploadFailed });
+                }
+            }
+        }
+        report.reader = Some(p.reader.kind());
+        Ok(Ok(length))
+    }
+
+    fn on_title_event(&self, h: &HeldJob, run: u32, event: ReaderEvent, done: &AtomicU64, preparing: &AtomicU64, progress: &mut Progress) {
+        match event {
+            ReaderEvent::Preparing => {
+                if done.load(Ordering::Relaxed) == 0 {
+                    preparing.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ReaderEvent::Progress { bytes_done, .. } => {
+                done.fetch_max(bytes_done, Ordering::Relaxed);
+                let read = progress.before.saturating_add(bytes_done).min(progress.total);
+                let due = progress.notice.is_none_or(|(previous, at)| {
+                    read > previous && (read == progress.total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS))
+                });
+                if due {
+                    self.notify(Notice::PassProgress { job: h.job.clone(), run, encoded_us: 0, read_bytes: Some(read), total_bytes: Some(progress.total) });
+                    progress.notice = Some((read, Instant::now()));
+                }
+            }
+            // A title read reports no files.
+            ReaderEvent::FileDone { .. } => {}
+        }
+    }
+
+    /// Log what MakeMKV wrote to standard error, for people.
+    fn log_reader(&self, h: &HeldJob, run: u32, ok: bool, said: &str) {
+        let level = if ok { Level::Info } else { Level::Warn };
+        for line in super::read::said_lines(said) {
+            self.log.job(level, "worker::optical::titles", &h.job, Some(run), line);
+        }
+    }
+}
+
+/// A fresh private folder: an earlier one of the same name is removed.
+async fn fresh(folder: PathBuf) -> Result<PathBuf, PassEnd> {
+    let made = folder.clone();
+    let cleared = tokio::task::spawn_blocking(move || {
+        match std::fs::remove_dir_all(&made) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        private_dir(&made)
+    });
+    match cleared.await {
+        Ok(Ok(())) => Ok(folder),
+        Ok(Err(_)) => Err(PassEnd::PassScratchLow),
+        Err(_) => Err(PassEnd::PassWorkerError),
+    }
+}
+
+/// A title read's end from its titles: the worst outcome's, or, with every
+/// title sent, unreadable in an unknown range.
+fn title_pass_end(results: &[TitleResult]) -> PassEnd {
+    let rank = |o: TitleOutcome| match o {
+        TitleOutcome::ReadError => 5,
+        TitleOutcome::HashMismatch => 4,
+        TitleOutcome::TooLarge => 3,
+        TitleOutcome::NotMapped => 2,
+        TitleOutcome::Failed | TitleOutcome::Skipped | TitleOutcome::Unknown => 1,
+        TitleOutcome::Done => 0,
+    };
+    match results.iter().map(|r| r.outcome).max_by_key(|o| rank(*o)) {
+        Some(TitleOutcome::ReadError) => PassEnd::PassReaderReadError,
+        Some(TitleOutcome::HashMismatch) => PassEnd::PassReaderHashMismatch,
+        Some(TitleOutcome::TooLarge) => PassEnd::PassTitleTooLarge,
+        Some(TitleOutcome::NotMapped) => PassEnd::PassTitleNotMapped,
+        Some(TitleOutcome::Failed | TitleOutcome::Skipped | TitleOutcome::Unknown) => PassEnd::PassReaderFailed,
+        // Every title sent: MakeMKV names no damaged range.
+        Some(TitleOutcome::Done) => PassEnd::PassDiscUnreadable,
+        None => PassEnd::PassRefused,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(index: u32, outcome: TitleOutcome) -> TitleResult {
+        TitleResult { index, outcome, unmapped: None, bytes: None, makemkv_title: None }
+    }
+
+    #[test]
+    fn a_title_read_ends_by_its_worst_title() {
+        use TitleOutcome::*;
+        let end = |outcomes: &[TitleOutcome]| title_pass_end(&outcomes.iter().enumerate().map(|(i, o)| result(i as u32, *o)).collect::<Vec<_>>());
+        assert_eq!(end(&[Done, Done]), PassEnd::PassDiscUnreadable);
+        assert_eq!(end(&[Done, Failed]), PassEnd::PassReaderFailed);
+        assert_eq!(end(&[Failed, NotMapped, Done]), PassEnd::PassTitleNotMapped);
+        assert_eq!(end(&[NotMapped, TooLarge]), PassEnd::PassTitleTooLarge);
+        assert_eq!(end(&[TooLarge, HashMismatch]), PassEnd::PassReaderHashMismatch);
+        assert_eq!(end(&[HashMismatch, ReadError, Done]), PassEnd::PassReaderReadError);
+        assert_eq!(end(&[]), PassEnd::PassRefused);
+    }
+}

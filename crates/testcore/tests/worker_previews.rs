@@ -33,6 +33,7 @@ fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip
         audio_arguments: Vec::new(),
         length_us: None,
         disc_read: None,
+        title_read: None,
         stills,
         preview_clip,
         compare: None,

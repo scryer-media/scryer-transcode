@@ -193,6 +193,7 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
         threads: None,
         source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
+        title_read: None,
         stills: None,
         preview_clip: None,
         video: None,
