@@ -1,4 +1,7 @@
-use scryer_transcode_command::{DiscFile, PassSpec, ReaderKind, Source, SourceFormat, Tonemap, TonemapSource, codes};
+use scryer_transcode_command::{
+    DiscFile, MAX_DISC_NUMBER, MAX_READ_TITLES, MAX_TITLE_CLIPS, MAX_TITLE_READ_BYTES, PassKind, PassSpec, ReaderKind, Source, SourceFormat, TitleRead,
+    TitleRequest, TitleSource, Tonemap, TonemapSource, codes,
+};
 use serde_json::{Value, json};
 
 fn pass(value: Value) -> PassSpec {
@@ -17,7 +20,10 @@ fn only_drive_passes_omit_the_file_source() {
     assert!(serde_json::to_value(&nav).unwrap().get("source").is_none());
     nav.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
     assert!(nav.validate().is_err());
-    for kind in ["transcode", "remux", "compare", "stills", "preview_clip", "disc_read", "future"] {
+    let scan = pass(json!({"kind":"disc_title_scan"}));
+    valid_roundtrip(&scan);
+    assert!(scan.kind.is_drive());
+    for kind in ["transcode", "remux", "compare", "stills", "preview_clip", "disc_read", "disc_title_read", "future"] {
         assert!(pass(json!({"kind":kind})).validate().is_err());
     }
 }
@@ -58,6 +64,52 @@ fn disc_listing_has_unambiguous_paths_and_bounded_lengths() {
     let mut unknown = read;
     unknown.disc_read.as_mut().unwrap().readers.push(ReaderKind::Unknown);
     assert!(unknown.validate().is_err());
+}
+
+#[test]
+fn a_title_read_names_bounded_distinct_titles_by_source_and_clips() {
+    let read = pass(json!({"kind":"disc_title_read","title_read":{"titles":[
+        {"source":{"kind":"playlist","number":1},"clips":[13,14,15,13],"max_bytes":20},
+        {"source":{"kind":"clip","number":23},"clips":[23],"max_bytes":4}]}}));
+    valid_roundtrip(&read);
+    assert_eq!(serde_json::to_value(&read).unwrap()["title_read"]["titles"][1]["source"], json!({"kind":"clip","number":23}));
+    let bounds = |f: &dyn Fn(&mut TitleRead)| {
+        let mut bad = read.clone();
+        f(bad.title_read.as_mut().unwrap());
+        assert_eq!(bad.validate().unwrap_err().code, codes::BOUNDS);
+    };
+    bounds(&|r| r.titles.clear());
+    bounds(&|r| r.titles = vec![r.titles[0].clone(); 2]);
+    bounds(&|r| r.titles[0].clips.clear());
+    bounds(&|r| r.titles[0].clips = vec![1; MAX_TITLE_CLIPS + 1]);
+    bounds(&|r| r.titles[0].clips[0] = MAX_DISC_NUMBER + 1);
+    bounds(&|r| r.titles[0].source = TitleSource::Playlist { number: MAX_DISC_NUMBER + 1 });
+    bounds(&|r| r.titles[0].source = TitleSource::Unknown);
+    bounds(&|r| r.titles[1].clips = vec![23, 24]);
+    bounds(&|r| r.titles[1].source = TitleSource::Clip { number: 24 });
+    bounds(&|r| r.titles[0].max_bytes = 0);
+    bounds(&|r| r.titles[0].max_bytes = MAX_TITLE_READ_BYTES + 1);
+    bounds(&|r| {
+        r.titles[0].max_bytes = MAX_TITLE_READ_BYTES;
+        r.titles[1].max_bytes = 1;
+    });
+    bounds(&|r| {
+        let t = r.titles[1].clone();
+        r.titles = (0..=MAX_READ_TITLES as u32).map(|n| TitleRequest { source: TitleSource::Clip { number: n }, clips: vec![n], ..t.clone() }).collect();
+    });
+    // The same clips from another playlist are another title.
+    let mut other = read.clone();
+    let mut again = other.title_read.as_ref().unwrap().titles[0].clone();
+    again.source = TitleSource::Playlist { number: 2 };
+    other.title_read.as_mut().unwrap().titles.push(again);
+    valid_roundtrip(&other);
+    // The data belongs to its kind alone.
+    let mut misplaced = read.clone();
+    misplaced.kind = PassKind::DiscTitleScan;
+    assert!(misplaced.validate().is_err());
+    let later = pass(json!({"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"later","number":1},"clips":[1],"max_bytes":1}]}}));
+    assert_eq!(later.title_read.as_ref().unwrap().titles[0].source, TitleSource::Unknown);
+    assert!(later.validate().is_err());
 }
 
 #[test]

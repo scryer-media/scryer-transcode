@@ -698,7 +698,7 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
-    if matches!(spec.kind, PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Stills | PassKind::PreviewClip) {
+    if spec.kind.is_drive() || matches!(spec.kind, PassKind::Stills | PassKind::PreviewClip) {
         return no(codes::SPEC, "this pass needs a dedicated runner");
     }
     if spec.kind == PassKind::Compare {
@@ -804,6 +804,7 @@ pub fn translate_compare(
         audio_arguments: vec![],
         length_us: spec.length_us,
         disc_read: None,
+        title_read: None,
         stills: None,
         preview_clip: None,
         compare: None,

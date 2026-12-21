@@ -289,6 +289,11 @@ pub struct PassSpec {
     pub compare: Option<crate::compare::Compare>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disc_read: Option<DiscRead>,
+    /// The titles a [`PassKind::DiscTitleRead`] pass reads; set on that
+    /// kind only. A worker that does not know the field ignores it, and
+    /// refuses the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_read: Option<TitleRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stills: Option<Stills>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +368,92 @@ pub struct DiscRead {
     pub readers: Vec<ReaderKind>,
     pub files: Vec<DiscFile>,
 }
+
+/// The most titles one [`TitleRead`] names.
+pub const MAX_READ_TITLES: usize = 256;
+/// The most clips one title plays: a Blu-ray playlist's play items.
+pub const MAX_TITLE_CLIPS: usize = 999;
+/// The largest playlist or clip number: five decimal digits.
+pub const MAX_DISC_NUMBER: u32 = 99_999;
+
+/// Where a disc title comes from, in the disc's own terms: a playlist
+/// (`BDMV/PLAYLIST/<number>.mpls`) or one clip
+/// (`BDMV/STREAM/<number>.m2ts`), by its file number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TitleSource {
+    Playlist {
+        number: u32,
+    },
+    Clip {
+        number: u32,
+    },
+    /// A source a newer peer names that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One title a [`PassKind::DiscTitleRead`] pass reads, as an MKV remux.
+/// It is read only when exactly one title of the reader's own scan comes
+/// from `source` and plays exactly `clips`; never by its runtime or its
+/// place in a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleRequest {
+    pub source: TitleSource,
+    /// The clip numbers the title plays, in play-item order, repeats
+    /// allowed: 1 to [`MAX_TITLE_CLIPS`]. For a [`TitleSource::Clip`],
+    /// exactly that clip. The core names a clip source only for a play
+    /// item that plays its whole clip.
+    pub clips: Vec<u32>,
+    /// The most bytes the title's MKV may hold; its upload target's cap.
+    pub max_bytes: u64,
+}
+
+/// A read of chosen titles, each written by the reader as one MKV remux
+/// and uploaded as `Target::Title { run, index }` for request `index`. Its
+/// reader is MakeMKV, with no fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleRead {
+    pub titles: Vec<TitleRequest>,
+}
+
+impl TitleRead {
+    /// Whether the read is within its bounds: 1 to [`MAX_READ_TITLES`]
+    /// titles, each a known source of a number within
+    /// [`MAX_DISC_NUMBER`] with 1 to [`MAX_TITLE_CLIPS`] clips within it,
+    /// a clip source playing only itself, a cap of 1 byte to [`MAX_TITLE_READ_BYTES`]
+    /// and all caps together within it, and no title asked twice.
+    pub fn within(&self) -> bool {
+        let max_output = MAX_TITLE_READ_BYTES;
+        if self.titles.is_empty() || self.titles.len() > MAX_READ_TITLES {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.titles.len());
+        let mut total = 0u64;
+        for t in &self.titles {
+            let number_ok = |n: u32| n <= MAX_DISC_NUMBER;
+            let source_ok = match t.source {
+                TitleSource::Playlist { number } => number_ok(number),
+                TitleSource::Clip { number } => number_ok(number) && t.clips == [number],
+                TitleSource::Unknown => false,
+            };
+            if !source_ok || t.clips.is_empty() || t.clips.len() > MAX_TITLE_CLIPS || !t.clips.iter().all(|&c| number_ok(c)) {
+                return false;
+            }
+            if t.max_bytes == 0 || t.max_bytes > max_output || !seen.insert((t.source, t.clips.as_slice())) {
+                return false;
+            }
+            match total.checked_add(t.max_bytes) {
+                Some(sum) if sum <= max_output => total = sum,
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// The largest output a pass may upload, in bytes (the link's own bound).
+pub const MAX_TITLE_READ_BYTES: u64 = 1 << 44;
 
 /// The most frames one [`Stills`] pass takes: a scrub strip, one frame
 /// every 2 seconds for the first 4 minutes and the last 2.
@@ -466,6 +557,12 @@ pub enum PassKind {
     DiscRead,
     Stills,
     PreviewClip,
+    /// MakeMKV's scan of the disc's titles, reported as typed facts; no
+    /// upload, no data on the spec.
+    DiscTitleScan,
+    /// The titles [`PassSpec::title_read`] names, each read by MakeMKV as
+    /// one MKV remux.
+    DiscTitleRead,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -474,6 +571,15 @@ pub enum PassKind {
 impl PassKind {
     pub fn is_transcode(&self) -> bool {
         *self == PassKind::Transcode
+    }
+
+    /// A pass of a drive job: it reads the disc in the drive, never a
+    /// file source.
+    pub fn is_drive(self) -> bool {
+        match self {
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead => true,
+            PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => false,
+        }
     }
 }
 
@@ -1669,6 +1775,11 @@ impl PassSpec {
                 total = sum;
             }
         }
+        if let Some(read) = &self.title_read
+            && !read.within()
+        {
+            return no(codes::BOUNDS, "disc titles out of bounds, unknown or repeated");
+        }
         if let Some(stills) = &self.stills {
             if stills.frames.is_empty()
                 || stills.frames.len() > MAX_STILL_FRAMES
@@ -1708,12 +1819,13 @@ impl PassSpec {
     /// and decode path.
     pub fn validate(&self) -> Result<(), Refusal> {
         if self.disc_read.is_some() != (self.kind == PassKind::DiscRead)
+            || self.title_read.is_some() != (self.kind == PassKind::DiscTitleRead)
             || self.stills.is_some() != (self.kind == PassKind::Stills)
             || self.preview_clip.is_some() != (self.kind == PassKind::PreviewClip)
         {
             return no(codes::SPEC, "pass kind and optical data disagree");
         }
-        if matches!(self.kind, PassKind::DiscNavigation | PassKind::DiscRead) {
+        if self.kind.is_drive() {
             if self.source.is_some() || self.threads.is_some() {
                 return no(codes::SPEC, "a drive pass cannot take a file source or encoder threads");
             }
@@ -1747,7 +1859,9 @@ impl PassSpec {
                 }
                 return self.validate_optical();
             }
-            PassKind::DiscNavigation | PassKind::DiscRead => return no(codes::SPEC, "unexpected drive pass"),
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead => {
+                return no(codes::SPEC, "unexpected drive pass");
+            }
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
         }
         if self.compare.is_some() && self.kind != PassKind::Compare {
