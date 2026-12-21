@@ -76,7 +76,7 @@ impl ReaderAdapter for FreeMkv {
         } else {
             ReaderMissing::None
         };
-        Reader { kind: ReaderKind::FreeMkv, version: None, ready: missing != ReaderMissing::Executable, missing }
+        Reader { kind: ReaderKind::FreeMkv, version: None, ready: missing != ReaderMissing::Executable, missing, registration: None }
     }
 
     fn reads(&self, format: DiscFormat) -> bool {

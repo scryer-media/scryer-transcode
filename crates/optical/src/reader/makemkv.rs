@@ -5,6 +5,16 @@
 //! the registration. It is run only for a read, only with a registration
 //! present; never for a version, a check or a probe.
 //!
+//! On Linux MakeMKV reads its registration key from `app_Key` in
+//! `$HOME/.MakeMKV/settings.conf`. The registration a read uses, and the
+//! home it is run with ([`MakeMkv::registration`]), is the first of: the
+//! worker's own key, written by the worker into a home of its own
+//! ([`KeyHome`]); a non-empty `app_Key` in the settings of the home the
+//! operator gave it; the key Scryer handed, written into the worker's own
+//! home. A key is never written into the operator's settings. Elsewhere
+//! MakeMKV keeps its registration where no file here can tell, so only the
+//! operator's statement counts (`stated_registered`), and no key is taken.
+//!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
 //! refuses `dev:<device>`. So each read first runs `makemkvcon -r --cache=1
 //! info disc:9999`, which lists the drives without opening a disc, within
@@ -27,10 +37,11 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scryer_transcode_command::ReaderKind;
-use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing};
+use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing, Registration};
 use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
@@ -98,18 +109,61 @@ const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
 pub struct MakeMkv {
     /// `--makemkv`.
     pub executable: PathBuf,
-    /// The folder holding `.MakeMKV/settings.conf`, given to it as `HOME`.
+    /// The operator's home: the folder holding `.MakeMKV/settings.conf`,
+    /// given to it as `HOME` unless a key of the worker's wins.
     pub home: Option<PathBuf>,
     /// `--makemkv-registered`: where the settings file cannot tell (macOS,
     /// Windows), the operator's statement that it is registered.
     pub stated_registered: bool,
+    /// The home of the worker's own holding a key it wrote, if any.
+    pub keyed: KeyHome,
+}
+
+/// A home of the worker's own, holding `.MakeMKV/settings.conf` with a key
+/// the worker wrote there, and whose key it is: [`Registration::Worker`]
+/// for the worker's own key, [`Registration::Core`] for one Scryer handed.
+/// The worker sets it after writing the file and clears it before removing
+/// the file; a read takes it as it is when the read starts.
+#[derive(Debug, Clone, Default)]
+pub struct KeyHome(Arc<Mutex<Option<(PathBuf, Registration)>>>);
+
+impl KeyHome {
+    pub fn set(&self, home: Option<(PathBuf, Registration)>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = home;
+    }
+
+    pub fn get(&self) -> Option<(PathBuf, Registration)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 impl MakeMkv {
-    /// Registered: on Linux a non-empty `app_Key` in the settings file,
-    /// elsewhere the operator's statement. Reads that file only.
+    /// The home a read is run with, and where its registration comes from
+    /// ([`Registration::None`]: no read is started). Reads the settings
+    /// files only.
+    pub fn registration(&self) -> (Option<PathBuf>, Registration) {
+        self.registration_on(cfg!(target_os = "linux"))
+    }
+
+    /// [`MakeMkv::registration`], on Linux or elsewhere.
+    fn registration_on(&self, linux: bool) -> (Option<PathBuf>, Registration) {
+        if !linux {
+            let source = if self.stated_registered { Registration::Worker } else { Registration::None };
+            return (self.home.clone(), source);
+        }
+        // A home of the worker's own counts only while its key is there.
+        let keyed = self.keyed.get().filter(|(home, _)| settings_have_key(home));
+        match keyed {
+            Some((home, Registration::Worker)) => (Some(home), Registration::Worker),
+            _ if self.home.as_deref().is_some_and(settings_have_key) => (self.home.clone(), Registration::Worker),
+            Some((home, Registration::Core)) => (Some(home), Registration::Core),
+            Some((_, Registration::None | Registration::Unknown)) | None => (self.home.clone(), Registration::None),
+        }
+    }
+
+    /// Whether a registration is present ([`MakeMkv::registration`]).
     pub fn registered(&self) -> bool {
-        if cfg!(target_os = "linux") { self.home.as_deref().is_some_and(settings_have_key) } else { self.stated_registered }
+        self.registration().1 != Registration::None
     }
 }
 
@@ -137,7 +191,7 @@ impl ReaderAdapter for MakeMkv {
         } else {
             ReaderMissing::None
         };
-        Reader { kind: ReaderKind::MakeMkv, version: None, ready: missing == ReaderMissing::None, missing }
+        Reader { kind: ReaderKind::MakeMkv, version: None, ready: missing == ReaderMissing::None, missing, registration: Some(self.registration().1) }
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
@@ -157,10 +211,11 @@ impl MakeMkv {
     /// [`ReaderAdapter::copy`], the drive listing held to `listing_bound`.
     fn copy_within(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken, listing_bound: Duration) -> Copy {
         // Never started without a registration, by any path.
-        if !self.registered() {
+        let (home, source) = self.registration();
+        if source == Registration::None {
             return Box::pin(async { Copied::ended(PassEnd::PassReaderRegistrationRequired) });
         }
-        let env: Vec<(&'static str, PathBuf)> = self.home.iter().map(|h| ("HOME", h.clone())).collect();
+        let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
         let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
         let listing_cmd = reader_command(&self.executable, &listing_args, &env, false);
         let (executable, device, drive_id) = (self.executable.clone(), drive.device.clone().into_os_string(), drive.drive.clone());
@@ -522,7 +577,7 @@ TCOUNT:0
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
         let home = registered_home(&dir);
-        let adapter = MakeMkv { executable: exe.clone(), home: Some(home.clone()), stated_registered: true };
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(home.clone()), stated_registered: true, keyed: KeyHome::default() };
         let (tx, rx) = crate::reader::events();
         let copied = adapter.copy(&target(), &into, tx, CancellationToken::new()).await;
         assert_eq!(copied.end, PassEnd::PassDone);
@@ -564,7 +619,7 @@ TCOUNT:0
         let (dir, exe) = stand_in_makemkv("makemkv-failed", 3);
         let home = registered_home(&dir);
         let (tx, _rx) = crate::reader::events();
-        let adapter = MakeMkv { executable: exe.clone(), home: Some(home.clone()), stated_registered: true };
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(home.clone()), stated_registered: true, keyed: KeyHome::default() };
         assert_eq!(adapter.copy(&target(), &dir.join("tree"), tx.clone(), CancellationToken::new()).await.end, PassEnd::PassReaderFailed);
 
         let cancel = CancellationToken::new();
@@ -572,7 +627,8 @@ TCOUNT:0
         assert_eq!(adapter.copy(&target(), &dir.join("tree"), tx.clone(), cancel).await.end, PassEnd::PassCancelled);
 
         let (dir, exe) = stand_in_makemkv("makemkv-unregistered", 0);
-        let unregistered = MakeMkv { executable: exe.clone(), home: Some(dir.join("empty-home")), stated_registered: cfg!(target_os = "linux") };
+        let unregistered =
+            MakeMkv { executable: exe.clone(), home: Some(dir.join("empty-home")), stated_registered: cfg!(target_os = "linux"), keyed: KeyHome::default() };
         assert_eq!(unregistered.check().missing, ReaderMissing::Registration);
         assert!(!unregistered.check().ready);
         assert_eq!(unregistered.copy(&target(), &dir.join("tree"), tx, CancellationToken::new()).await.end, PassEnd::PassReaderRegistrationRequired);
@@ -584,12 +640,70 @@ TCOUNT:0
     fn the_check_reads_files_only() {
         let (dir, exe) = stand_in_makemkv("makemkv-check", 0);
         let home = registered_home(&dir);
-        let adapter = MakeMkv { executable: exe.clone(), home: Some(home), stated_registered: true };
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(home), stated_registered: true, keyed: KeyHome::default() };
         assert_eq!((adapter.check().ready, adapter.check().missing), (true, ReaderMissing::None));
         assert!(!adapter.reads(DiscFormat::Dvd) && adapter.reads(DiscFormat::BluRay));
-        let missing = MakeMkv { executable: dir.join("absent"), home: None, stated_registered: true };
+        let missing = MakeMkv { executable: dir.join("absent"), home: None, stated_registered: true, keyed: KeyHome::default() };
         assert_eq!(missing.check().missing, ReaderMissing::Executable);
         assert!(!exe.with_extension("sh.args").exists() && !exe.with_extension("sh.listing").exists(), "a check ran MakeMKV");
+    }
+
+    /// A home holding `settings` as MakeMKV's settings file.
+    fn home_with(dir: &Path, name: &str, settings: &str) -> PathBuf {
+        let home = dir.join(name);
+        std::fs::create_dir_all(home.join(".MakeMKV")).unwrap();
+        std::fs::write(home.join(".MakeMKV/settings.conf"), settings).unwrap();
+        home
+    }
+
+    #[test]
+    fn the_workers_own_key_wins_then_the_operators_settings_then_the_cores_key() {
+        let (dir, _) = stand_in("makemkv-precedence", "exit 0\n");
+        let keyed = "app_Key = \"T-synthetic-fixture\"\n";
+        let operator = home_with(&dir, "operator", keyed);
+        let bare = home_with(&dir, "bare", "app_DestinationType = \"2\"\n");
+        let own = home_with(&dir, "own", keyed);
+        let adapter = |home: &Path, held: Option<(PathBuf, Registration)>, stated| {
+            let a = MakeMkv { executable: dir.join("makemkvcon"), home: Some(home.to_path_buf()), stated_registered: stated, keyed: KeyHome::default() };
+            a.keyed.set(held);
+            a
+        };
+        // (a) The worker's own key, over the operator's settings.
+        assert_eq!(adapter(&operator, Some((own.clone(), Registration::Worker)), false).registration_on(true), (Some(own.clone()), Registration::Worker));
+        // (b) The operator's settings, over the core's key.
+        assert_eq!(adapter(&operator, Some((own.clone(), Registration::Core)), false).registration_on(true), (Some(operator.clone()), Registration::Worker));
+        assert_eq!(adapter(&operator, None, false).registration_on(true), (Some(operator.clone()), Registration::Worker));
+        // (c) The core's key, only where the operator's settings hold none.
+        assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), false).registration_on(true), (Some(own.clone()), Registration::Core));
+        // None of them: no registration, whatever is stated, on Linux.
+        assert_eq!(adapter(&bare, None, true).registration_on(true), (Some(bare.clone()), Registration::None));
+        // A home of the worker's whose key is gone counts for nothing.
+        let emptied = home_with(&dir, "emptied", "app_Key = \"\"\n");
+        assert_eq!(adapter(&bare, Some((emptied.clone(), Registration::Core)), false).registration_on(true).1, Registration::None);
+        assert_eq!(adapter(&operator, Some((emptied, Registration::Worker)), false).registration_on(true), (Some(operator.clone()), Registration::Worker));
+        // Elsewhere only the operator's statement counts, and no key home is used.
+        assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), true).registration_on(false), (Some(bare.clone()), Registration::Worker));
+        assert_eq!(adapter(&operator, Some((own, Registration::Worker)), false).registration_on(false), (Some(operator), Registration::None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_read_runs_with_the_home_its_registration_comes_from() {
+        let (dir, exe) = stand_in_makemkv("makemkv-keyed-home", 0);
+        let bare = home_with(&dir, "bare", "app_DestinationType = \"2\"\n");
+        let own = home_with(&dir, "own", "app_Key = \"T-synthetic-fixture\"\n");
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(bare), stated_registered: true, keyed: KeyHome::default() };
+        // Linux reads the key homes; elsewhere the statement and the
+        // operator's home stand.
+        let expected = if cfg!(target_os = "linux") { own.clone() } else { adapter.home.clone().unwrap() };
+        adapter.keyed.set(Some((own, Registration::Core)));
+        let (tx, _rx) = crate::reader::events();
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await.end, PassEnd::PassDone);
+        assert_eq!(std::fs::read_to_string(exe.with_extension("sh.home")).unwrap().trim_end(), expected.to_str().unwrap());
+        let source = adapter.check().registration;
+        assert_eq!(source, Some(if cfg!(target_os = "linux") { Registration::Core } else { Registration::Worker }));
     }
 
     #[test]
@@ -629,7 +743,7 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
         let (dir, exe) = stand_in_printing(name, lines);
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
-        let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true };
+        let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true, keyed: KeyHome::default() };
         let (tx, _rx) = crate::reader::events();
         adapter.copy(&target(), &into, tx, CancellationToken::new()).await
     }
@@ -769,7 +883,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         for (name, body) in [("makemkv-empty-tree", "for into; do :; done\nmkdir -p \"$into\"\nexit 0\n"), ("makemkv-no-tree", "exit 0\n")] {
             let (dir, exe) = stand_in(name, &format!("{}{body}", listing_branch(LISTING, 0)));
             let into = dir.join("tree");
-            let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true };
+            let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true, keyed: KeyHome::default() };
             let (tx, _rx) = crate::reader::events();
             assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await, Copied::ended(PassEnd::PassReaderFailed), "{name}");
         }
@@ -848,7 +962,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         let (dir, exe) = stand_in(name, &body);
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
-        let adapter = MakeMkv { executable: exe.clone(), home: Some(registered_home(&dir)), stated_registered: true };
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(registered_home(&dir)), stated_registered: true, keyed: KeyHome::default() };
         let (tx, _rx) = crate::reader::events();
         (adapter.copy(&target(), &into, tx, CancellationToken::new()).await, exe)
     }
@@ -885,7 +999,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         let (dir, exe) = stand_in("makemkv-list-hangs", body);
         let into = dir.join("tree");
         std::fs::create_dir_all(&into).unwrap();
-        let adapter = MakeMkv { executable: exe.clone(), home: Some(registered_home(&dir)), stated_registered: true };
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(registered_home(&dir)), stated_registered: true, keyed: KeyHome::default() };
         let (tx, _rx) = crate::reader::events();
         let copied =
             tokio::time::timeout(Duration::from_secs(120), adapter.copy_within(&target(), &into, tx, CancellationToken::new(), Duration::from_millis(50)))

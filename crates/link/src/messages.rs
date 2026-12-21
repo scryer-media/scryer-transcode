@@ -112,6 +112,16 @@ pub enum Push {
     /// on. The worker fetches what it lacks, drops what is no longer
     /// named, and answers with [`Notice::KeyFilesHeld`].
     KeyFiles { files: Vec<crate::keys::KeyFile> },
+    /// The operator's MakeMKV registration key the core hands this worker
+    /// ([`crate::keys::MakeMkvKey`]), or with none the one handed before
+    /// taken back. Sent only to a worker with disc reading on whose MakeMKV
+    /// reader reports [`crate::checkin::Reader::registration`]. The worker's
+    /// own key wins over it; the worker answers with a check-in, not a
+    /// notice. A worker that does not know the push ignores it.
+    MakeMkvKey {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<crate::keys::MakeMkvKey>,
+    },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
@@ -927,6 +937,9 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         Push::KeyFiles { files } if !crate::keys::valid_key_files(files) || !attachment.is_empty() => {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid key file set"))
         }
+        Push::MakeMkvKey { key } if key.as_ref().is_some_and(|k| !k.is_valid()) || !attachment.is_empty() => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid MakeMKV key"))
+        }
         _ => Ok(()),
     }
 }
@@ -1252,6 +1265,45 @@ mod tests {
         }
         assert_eq!(serde_json::from_str::<OlderPush>(&serde_json::to_string(&p).unwrap()).unwrap(), OlderPush::Unknown);
         assert_eq!(serde_json::from_str::<OlderNotice>(&serde_json::to_string(&n).unwrap()).unwrap(), OlderNotice::Unknown);
+    }
+
+    #[test]
+    fn a_makemkv_key_is_given_and_withdrawn_and_older_workers_pass_it_by() {
+        let key = crate::keys::MakeMkvKey::parse("T-synthetic-fixture").unwrap();
+        let given = Push::MakeMkvKey { key: Some(key) };
+        let withdrawn = Push::MakeMkvKey { key: None };
+        assert_eq!(serde_json::to_string(&given).unwrap(), r#"{"push":"make_mkv_key","key":"T-synthetic-fixture"}"#);
+        assert_eq!(serde_json::to_string(&withdrawn).unwrap(), r#"{"push":"make_mkv_key"}"#);
+        for p in [&given, &withdrawn] {
+            let mut r = PushReader::default();
+            r.feed(&encode_push(p, b"").unwrap());
+            assert_eq!(&r.next_push().unwrap().unwrap().0, p);
+            assert!(encode_push(p, b"x").is_err(), "no attachment");
+        }
+        // The key's text never shows in a push's Debug.
+        assert!(!format!("{given:?}").contains("synthetic"));
+        // A key out of bounds is refused, sent or received.
+        for bad in [r#""T-synthetic fixture""#.to_string(), format!("\"{}\"", "T".repeat(crate::keys::MAX_MAKEMKV_KEY + 1))] {
+            let p = Push::MakeMkvKey { key: Some(serde_json::from_str(&bad).unwrap()) };
+            assert!(encode_push(&p, b"").is_err());
+        }
+        let json = br#"{"push":"make_mkv_key","key":"T-synthetic\"fixture"}"#;
+        let mut raw = (json.len() as u32).to_be_bytes().to_vec();
+        raw.extend_from_slice(json);
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        let mut r = PushReader::default();
+        r.feed(&raw);
+        let (received, attachment) = r.next_push().unwrap().unwrap();
+        assert_eq!(validate_push(&received, &attachment).unwrap_err().kind(), ErrorKind::PushMalformed);
+        // A build from before the key decodes it as a push it does not know.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum OlderPush {
+            Recheck,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(serde_json::from_str::<OlderPush>(&serde_json::to_string(&given).unwrap()).unwrap(), OlderPush::Unknown);
     }
 
     #[test]

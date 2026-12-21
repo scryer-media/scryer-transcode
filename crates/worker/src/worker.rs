@@ -155,6 +155,7 @@ const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
 mod in_tree;
 mod keys;
+mod makemkv_key;
 mod optical;
 mod read;
 
@@ -284,6 +285,11 @@ pub struct Worker {
     key_set: Mutex<Option<keys::KeySet>>,
     /// The names of the key files verified in this process.
     key_verified: Mutex<HashSet<String>>,
+    /// The worker's MakeMKV home holding a key it wrote, given to the
+    /// MakeMKV reader.
+    makemkv_keyed: scryer_transcode_optical::reader::makemkv::KeyHome,
+    /// The MakeMKV key Scryer handed, while it is taken.
+    makemkv_handed: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
     refresh_drives: Notify,
     rev: AtomicU64,
     clock: Mutex<Option<ClockReading>>,
@@ -517,9 +523,12 @@ impl Worker {
             write_at: now,
         };
         let handed_keys = scryer_transcode_optical::reader::freemkv::HandedKeys::default();
+        let makemkv_keyed = scryer_transcode_optical::reader::makemkv::KeyHome::default();
         let me = Arc::new(Self {
-            inventory: optical::inventory(&cfg.optical, &handed_keys),
+            inventory: optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed),
             handed_keys,
+            makemkv_keyed,
+            makemkv_handed: Mutex::new(None),
             key_generation: AtomicU64::new(0),
             key_sync: tokio::sync::Mutex::new(()),
             key_set: Mutex::new(None),
@@ -553,6 +562,7 @@ impl Worker {
             Some(inv) => inv.hold_for_left_readers(left_readers),
             None => me.remove_key_files_while_off(),
         }
+        me.settle_makemkv_key().await;
         Ok(me)
     }
 
@@ -1345,6 +1355,7 @@ impl Worker {
             }
             Push::Retain { jobs } => self.retain(jobs).await,
             Push::KeyFiles { files } => self.take_key_files(files),
+            Push::MakeMkvKey { key } => self.take_makemkv_key(key).await,
             Push::ReleaseParked { job } => match self.ledger.locked().release(&self.cfg.state, &job) {
                 Ok(true) => self.log.job(Level::Info, "worker::job", &job, None, "released by the operator; taken again when pushed"),
                 Ok(false) => self.log.job(Level::Debug, "worker::job", &job, None, "a release for a job this worker has not parked"),
@@ -2725,6 +2736,7 @@ fn push_kind(p: &Push) -> &'static str {
         Push::CancelTrial { .. } => "cancel_trial",
         Push::Eject { .. } => "eject",
         Push::KeyFiles { .. } => "key_files",
+        Push::MakeMkvKey { .. } => "makemkv_key",
         Push::Unknown => "unknown",
     }
 }
