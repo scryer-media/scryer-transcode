@@ -15,12 +15,13 @@
 //! report's detail saying why, and the same as a typed cause on its attempt
 //! ([`super::why`]). So does a next reader that cannot be used: it is never
 //! started, its attempt says what it lacks, and the pass keeps the end of the
-//! reader before it.
+//! reader before it. A drive's check that fails before any reader leaves its
+//! line too, and its cause on the pass.
 use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
-use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
+use scryer_transcode_link::read_cause::ReadCause;
 use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
 use super::in_tree;
@@ -82,7 +83,7 @@ impl Worker {
     pub(super) async fn read_disc(self: &Arc<Self>, h: &HeldJob, run: u32, read: &DiscRead, dir: &Path, report: &mut PassReport) -> PassEnd {
         let JobSource::Drive(source) = &h.source else { return PassEnd::PassRefused };
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
-        let target = match self.prepare_read(h, &inv, source, &read.files, report).await {
+        let target = match self.prepare_read(h, run, &inv, source, &read.files, report).await {
             Ok(target) => target,
             Err(end) => return end,
         };
@@ -140,6 +141,7 @@ impl Worker {
     async fn prepare_read(
         &self,
         h: &HeldJob,
+        run: u32,
         inv: &Inventory,
         source: &DriveSource,
         files: &[DiscFile],
@@ -156,7 +158,19 @@ impl Worker {
         });
         let checked =
             self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await?;
-        checked.inspect_err(|end| report.read_cause = check_failed(*end))
+        checked.inspect_err(|end| self.drive_check_failed(h, run, "worker::optical::read", *end, report))
+    }
+
+    /// The drive's check before any reader ended `end`: say why, in the log,
+    /// the report's detail and its cause. Not for a cancel or a pass the
+    /// check refuses, whose end says it all.
+    pub(super) fn drive_check_failed(&self, h: &HeldJob, run: u32, target: &'static str, end: PassEnd, report: &mut PassReport) {
+        if matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused) {
+            return;
+        }
+        let why = Why::DriveCheck { end };
+        self.log_why(h, run, target, why.to_string(), report);
+        report.read_cause = Some(why.cause());
     }
 
     /// One reader from an empty tree to its end, and why it is not done.
@@ -456,12 +470,6 @@ impl Worker {
             Err(_) => Err(PassEnd::PassWorkerError),
         }
     }
-}
-
-/// The cause of a pass whose drive's check before any reader ended `end`;
-/// none for a cancel or a pass the check refuses, whose end says it all.
-pub(super) fn check_failed(end: PassEnd) -> Option<ReadCause> {
-    (!matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused)).then(|| ReadCause::new(ReadCauseKind::DriveCheckFailed))
 }
 
 /// The name each of `files`, by its listing index, has in `tree`, when

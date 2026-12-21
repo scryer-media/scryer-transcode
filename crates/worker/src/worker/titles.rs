@@ -27,7 +27,6 @@ use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
 use super::in_tree;
-use super::read::check_failed;
 use super::why::{Fault, Read, Unsent, Why, reader_line};
 
 /// The scan's folder within the run folder.
@@ -57,7 +56,7 @@ struct Progress {
 impl Worker {
     /// A `disc_title_scan` pass: MakeMKV's scan, sent in the report.
     pub(super) async fn scan_titles(self: &Arc<Self>, h: &HeldJob, run: u32, dir: &Path, report: &mut PassReport) -> PassEnd {
-        let p = match self.prepare_titles(h, report).await {
+        let p = match self.prepare_titles(h, run, report).await {
             Ok(p) => p,
             Err(end) => return end,
         };
@@ -85,7 +84,7 @@ impl Worker {
     /// A `disc_title_read` pass: the scan, then each requested title that
     /// maps to one of MakeMKV's, in request order.
     pub(super) async fn read_titles(self: &Arc<Self>, h: &HeldJob, run: u32, read: &TitleRead, dir: &Path, report: &mut PassReport) -> PassEnd {
-        let p = match self.prepare_titles(h, report).await {
+        let p = match self.prepare_titles(h, run, report).await {
             Ok(p) => p,
             Err(end) => return end,
         };
@@ -119,7 +118,7 @@ impl Worker {
 
     /// The disc is the job's by generation and fingerprint, it is one the
     /// title reader reads, and that reader is here.
-    async fn prepare_titles(&self, h: &HeldJob, report: &mut PassReport) -> Result<Prepared, PassEnd> {
+    async fn prepare_titles(&self, h: &HeldJob, run: u32, report: &mut PassReport) -> Result<Prepared, PassEnd> {
         let JobSource::Drive(source) = &h.source else { return Err(PassEnd::PassRefused) };
         let inv = self.inventory.clone().ok_or(PassEnd::PassReaderUnavailable)?;
         let (checked, held) = (inv.clone(), source.clone());
@@ -134,7 +133,7 @@ impl Worker {
         let (target, format) = self
             .supervise_work(h, "the drive's check before its title read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
             .await?
-            .inspect_err(|end| report.read_cause = check_failed(*end))?;
+            .inspect_err(|end| self.drive_check_failed(h, run, LOG, *end, report))?;
         let reader = inv.title_reader().filter(|r| r.reads(format));
         let Some(reader) = reader else {
             // A DVD, a disc of unknown format, or no MakeMKV: never another

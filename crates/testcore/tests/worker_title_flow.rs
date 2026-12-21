@@ -284,6 +284,19 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderFailed, cause: Some(exited) }]);
     assert_eq!(report.read_cause, None);
     assert!(report.detail.contains("it exited with status 7"), "{}", report.detail);
+
+    // Another disc than the job's: no reader starts, and the report says so.
+    core.push(&Push::Cancel { job: "scan-failed".into() }, &[]).await.unwrap();
+    released(&core).await;
+    let other = DriveSource { fingerprint: Some([9; 32]), ..source.clone() };
+    core.push(&drive_job("other-disc", other), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "other-disc").await.expect("the job is held");
+    core.push(&pass("other-disc", spec(PassKind::DiscTitleScan, None)), &[]).await.unwrap();
+    let (report, _) = uploads_until_report(&core, "other-disc").await;
+    assert_eq!(report.end, PassEnd::PassDiscChanged);
+    assert!(report.tried.is_empty());
+    assert_eq!(report.read_cause, Some(of(ReadCauseKind::DriveCheckFailed)));
+    assert_eq!(report.detail, "the drive's check ended PASS_DISC_CHANGED: no reader was started");
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join("BDMV/STREAM/00001.m2ts")).unwrap(), b"first stream");
 

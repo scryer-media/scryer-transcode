@@ -6,6 +6,7 @@ use std::{fs, sync::Arc, time::Duration};
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
+use scryer_transcode_link::log::Record;
 use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_testcore::fixture::temp;
@@ -197,6 +198,16 @@ fn pass(id: &str, read: Option<DiscRead>) -> Push {
             stills: None,
             preview_clip: None,
         }),
+    }
+}
+
+/// The worker's log line for the end of `job`'s pass: its last word on it,
+/// never an empty one.
+async fn pass_ended(core: &TestCore, job: &str) -> Record {
+    let said = || core.logs().0.into_iter().map(|r| r.record).find(|r| r.target == "worker::pass" && r.job.as_deref() == Some(job));
+    match said() {
+        Some(record) => record,
+        None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
     }
 }
 
@@ -396,14 +407,8 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                     _ => end.code(),
                 };
                 assert!(report.detail.contains(why), "{case:?}: {}", report.detail);
-                // The log says it too: the worker's last word is never empty.
-                let last = format!("pass ended: {}", report.detail.lines().last().unwrap());
-                let said = || core.logs().0.into_iter().map(|r| r.record).find(|r| r.target == "worker::pass" && r.job.as_deref() == Some("read"));
-                let pass = match said() {
-                    Some(pass) => pass,
-                    None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
-                };
-                assert_eq!(pass.message, last);
+                let pass = pass_ended(&core, "read").await;
+                assert_eq!(pass.message, format!("pass ended: {}", report.detail.lines().last().unwrap()));
                 assert!(pass.fields.iter().all(|(name, _)| name != "read_bytes"));
                 assert_eq!(report.reader, None);
                 // MakeMKV never started. Where FreeMKV's end would have fallen
@@ -436,7 +441,9 @@ async fn run(case: Case, gate: Arc<Barrier>) {
             }
             Case::Changed | Case::Reordered => {
                 assert_eq!(report.end, PassEnd::PassDiscChanged);
-                assert!(uploaded.is_empty());
+                assert!(uploaded.is_empty() && report.tried.is_empty());
+                assert_eq!(report.detail, "the drive's check ended PASS_DISC_CHANGED: no reader was started");
+                assert_eq!(pass_ended(&core, "read").await.message, format!("pass ended: {}", report.detail));
             }
             Case::Cancel => unreachable!(),
         }
