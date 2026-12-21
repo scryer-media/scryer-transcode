@@ -2201,7 +2201,10 @@ impl Worker {
             },
             PassKind::Stills | PassKind::PreviewClip => {
                 let outputs = spec.stills.as_ref().map_or(1, |s| s.sheets());
-                scryer_transcode_command::translate_preview(spec, &dialect, &ctx, muxers.as_deref()).map(|c| Resolved::Preview(c, outputs))
+                scryer_transcode_command::translate_preview(spec, &dialect, &ctx, muxers.as_deref()).and_then(|steps| {
+                    let retries = scryer_transcode_command::translate_preview_retries(spec, &dialect, &ctx, muxers.as_deref())?;
+                    Ok(Resolved::Preview(steps, retries, outputs))
+                })
             }
             _ => guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass),
         };
@@ -2224,7 +2227,7 @@ impl Worker {
         let r = match &resolved {
             Resolved::Pass(c) => self.spawn_pass(h, run, c, identity, &dialect, dir, &source, report).await.map(drop),
             Resolved::Compare(c) => self.compare(h, run, c, identity, &dialect, dir, &source, report).await,
-            Resolved::Preview(steps, outputs) => self.preview(h, run, spec, steps, *outputs, identity, &dialect, dir, &source, report).await,
+            Resolved::Preview(steps, retries, outputs) => self.preview(h, run, spec, steps, retries, *outputs, identity, &dialect, dir, &source, report).await,
         };
         if let PassSource::Link { url, .. } = &source {
             self.log.forget_secret(url);
@@ -2278,6 +2281,11 @@ impl Worker {
     /// failed. A stills pass whose last times found no frame writes fewer
     /// sheets than `outputs`, and uploads those it wrote; one that wrote
     /// none failed.
+    ///
+    /// A stills run whose seek landed past its first time (its progress says
+    /// so) runs once more as `retries` has it, with a wider pre-roll; one
+    /// that lands late again fails the pass with
+    /// [`scryer_transcode_command::faults::INPUT_SEEK_LANDED_LATE`].
     #[allow(clippy::too_many_arguments)]
     async fn preview(
         &self,
@@ -2285,6 +2293,7 @@ impl Worker {
         run: u32,
         spec: &PassSpec,
         steps: &[guard::Command],
+        retries: &[Option<guard::Command>],
         outputs: u32,
         identity: FfmpegIdentity,
         dialect: &Dialect,
@@ -2300,11 +2309,11 @@ impl Worker {
         // Which runs kept a frame, in run order; at most a run per still.
         let mut kept = Vec::new();
         for (i, step) in parts.iter().enumerate() {
-            let frames = self.spawn_pass(h, run, step, identity.clone(), dialect, dir, source, report).await?;
-            if report.end != PassEnd::PassDone {
+            let Some(reached) = self.still_run(h, run, step, retries.get(i).and_then(Option::as_ref), identity.clone(), dialect, dir, source, report).await?
+            else {
                 return Ok(());
-            }
-            if frames.is_some_and(|n| n > 0) {
+            };
+            if reached.frame.is_some_and(|n| n > 0) {
                 kept.push(i);
             }
         }
@@ -2328,8 +2337,9 @@ impl Worker {
                 }
             }
         };
-        self.spawn_pass(h, run, c, identity, dialect, dir, source, report).await?;
-        if report.end != PassEnd::PassDone {
+        // The layout has no retry; a pass of one run writes its sheets in it.
+        let retry = if std::ptr::eq(c, last) { retries.get(parts.len()).and_then(Option::as_ref) } else { None };
+        if self.still_run(h, run, c, retry, identity, dialect, dir, source, report).await?.is_none() {
             return Ok(());
         }
         let files: Vec<(Target, PathBuf)> = if c.argv.last().is_some_and(|a| a == PREVIEW_CLIP_FILE) {
@@ -2359,6 +2369,50 @@ impl Worker {
         Ok(())
     }
 
+    /// One step of a preview, and its retry when its seek landed late: what
+    /// its progress last read, or None when the pass ended (`report` says
+    /// how), a second late landing included.
+    #[allow(clippy::too_many_arguments)]
+    async fn still_run(
+        &self,
+        h: &Arc<HeldJob>,
+        run: u32,
+        step: &guard::Command,
+        retry: Option<&guard::Command>,
+        identity: FfmpegIdentity,
+        dialect: &Dialect,
+        dir: &Path,
+        source: &PassSource,
+        report: &mut PassReport,
+    ) -> anyhow::Result<Option<scryer_transcode_command::progress::Progress>> {
+        let mut reached = self.spawn_pass(h, run, step, identity.clone(), dialect, dir, source, report).await?;
+        if report.end != PassEnd::PassDone {
+            return Ok(None);
+        }
+        if let Some(retry) = retry
+            && scryer_transcode_command::still_run_landed_late(reached.out_time_us)
+        {
+            self.log.job(
+                Level::Info,
+                "worker::pass",
+                h.job.as_str(),
+                Some(run),
+                "a stills run's seek landed past its first time; retrying it with a wider pre-roll".to_string(),
+            );
+            reached = self.spawn_pass(h, run, retry, identity, dialect, dir, source, report).await?;
+            if report.end != PassEnd::PassDone {
+                return Ok(None);
+            }
+        }
+        if scryer_transcode_command::still_run_landed_late(reached.out_time_us) {
+            report.end = PassEnd::PassFfmpegFailed;
+            report.fault = Some(scryer_transcode_command::faults::INPUT_SEEK_LANDED_LATE.to_string());
+            report.detail = format!("{}a stills run's seek landed past its first time\n", report.detail);
+            return Ok(None);
+        }
+        Ok(Some(reached))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn spawn_pass(
         &self,
@@ -2370,7 +2424,7 @@ impl Worker {
         dir: &Path,
         source: &PassSource,
         report: &mut PassReport,
-    ) -> anyhow::Result<Option<u64>> {
+    ) -> anyhow::Result<scryer_transcode_command::progress::Progress> {
         let cache = h.source.cache().context("ffmpeg requires a file source")?;
         let d = dir.to_path_buf();
         tokio::task::spawn_blocking(move || private_dir(&d)).await??;
@@ -2392,14 +2446,14 @@ impl Worker {
             Err(StartError::Spawn(e)) => {
                 report.end = PassEnd::PassWorkerError;
                 report.detail = format!("could not start ffmpeg: {:?}", e.kind());
-                return Ok(None);
+                return Ok(scryer_transcode_command::progress::Progress::default());
             }
             Err(StartError::Tie(e)) => {
                 // Not tied, so it was killed: a killed worker could leave
                 // this ffmpeg running.
                 report.end = PassEnd::PassWorkerError;
                 report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
-                return Ok(None);
+                return Ok(scryer_transcode_command::progress::Progress::default());
             }
         };
         if let (Some(pid), PassSource::Link { route, .. }) = (child.id(), source) {
@@ -2473,7 +2527,7 @@ impl Worker {
             s
         };
         let (side_r, seg_r, tail, supervised) = tokio::join!(side, segments, errors, main);
-        let frames = watch.furthest().frame;
+        let reached = watch.furthest();
         let end = supervised.ended;
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
         report.exit_code = end.exit_code();
@@ -2545,7 +2599,7 @@ impl Worker {
             report.detail.push_str(&format!("{e:#}\n"));
         }
         if report.end != PassEnd::PassDone {
-            return Ok(frames);
+            return Ok(reached);
         }
         // ffmpeg finished cleanly: the side stream is whole.
         if let Ok(Some((size, crc, attachments))) = side_r {
@@ -2555,7 +2609,7 @@ impl Worker {
             }
             report.attachments = attachments;
         }
-        Ok(frames)
+        Ok(reached)
     }
 }
 
@@ -2598,9 +2652,9 @@ fn push_kind(p: &Push) -> &'static str {
 enum Resolved {
     Pass(guard::Command),
     Compare(guard::CompareCommands),
-    /// A preview's commands, run in order, and the most files the last
-    /// writes.
-    Preview(Vec<guard::Command>, u32),
+    /// A preview's commands, run in order, each one's retry when it has one
+    /// (in step), and the most files the last writes.
+    Preview(Vec<guard::Command>, Vec<Option<guard::Command>>, u32),
 }
 
 /// Where a pass's ffmpeg reads the source: the job's loopback route (with

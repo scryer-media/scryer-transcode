@@ -40,7 +40,8 @@ pub use spec::*;
 pub use translate::{
     CLIP_AUDIO_ENCODER, CLIP_MUXER, CLIP_VIDEO_ENCODER, Codecs, Command, CompareCommands, Filters, Input, MAX_PRESENCE_LOG, NVENC_QUALITY, PREVIEW_CLIP_FILE,
     PassContext, SEGMENT_LIST, SEGMENT_PATTERN, SHOWN_SOURCE, STDOUT, STILL_ENCODER, STILL_FILTERS, STILL_MUXERS, STILL_PART_ENCODER, STILL_PART_MUXER,
-    STILL_PATTERN, STILL_RUN_GAP_US, STILL_RUN_PREROLL_US, Written, check_scratch_name, constant_quality_args, keep_present, needs_presence, present_streams,
-    still_file, still_layout, still_part_file, still_runs, translate, translate_compare, translate_presence, translate_preview, translate_trial,
+    STILL_PATTERN, STILL_RUN_GAP_US, STILL_RUN_LATE_US, STILL_RUN_PREROLL_US, STILL_RUN_WIDE_PREROLL_US, Written, check_scratch_name, constant_quality_args,
+    keep_present, needs_presence, present_streams, still_file, still_layout, still_part_file, still_run_landed_late, still_runs, translate, translate_compare,
+    translate_presence, translate_preview, translate_preview_retries, translate_trial,
 };
 pub use trial::{TrialEnd, TrialSpec};

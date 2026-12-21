@@ -99,6 +99,7 @@ fn avif_size(data: &[u8]) -> (u32, u32) {
         under_test_has = "aac",
         under_test_has = "rawvideo",
         under_test_muxer = "matroska",
+        under_test_filter = "setpts",
         under_test_filter = "select",
         under_test_filter = "tile",
         under_test_filter = "concat",
@@ -186,6 +187,29 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     assert_eq!((size(avc1 + 24), size(avc1 + 26)), (852, 480));
     let mp4a = mp4.windows(4).position(|w| w == b"mp4a").expect("an AAC sample entry") + 4;
     assert_eq!(size(mp4a + 16), 2, "channels");
+
+    // The preview resource is free again: the clip's job ended at its
+    // done pass. MPEG-TS with a key frame every 10 s: each run's seek lands
+    // past its time and is retried wider; the sheet holds both frames. With
+    // one every 40 s the run at 75 s lands late again: the pass fails with
+    // its fault and uploads nothing.
+    let late =
+        [("late", 250, PassEnd::PassDone, None), ("later", 1000, PassEnd::PassFfmpegFailed, Some(scryer_transcode_command::faults::INPUT_SEEK_LANDED_LATE))];
+    for (j, gop, end, fault) in late {
+        let ts = Bytes::from(std::fs::read(numbered(&dir, &format!("{j}.ts"), "mpegts", gop)).unwrap());
+        core.add_source(&format!("src-{j}"), ts.clone());
+        let mut s = spec(PassKind::Stills, Some(Stills { frames: vec![45 * S, 75 * S], tile: Some(2), width: None, tonemap: None }), None);
+        s.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
+        let (report, uploads) = run(&core, j, 6, &ts, s).await;
+        assert_eq!(report.end, end, "{j}: {}", report.detail);
+        assert_eq!(report.fault.as_deref(), fault, "{j}");
+        if fault.is_none() {
+            assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 6, index: 0 }]);
+            assert_eq!(avif_size(&uploads[0].1), (128, 36));
+        } else {
+            assert!(uploads.is_empty());
+        }
+    }
 
     core.push(&Push::Cancel { job: "encode".into() }, &[]).await.unwrap();
     stop.cancel();
@@ -278,15 +302,16 @@ fn frame_number(y: u8, cb: u8) -> u64 {
 }
 
 /// 100 s at 25 frames a second, 64x36, each frame one flat colour that
-/// says its number (see [`frame_number`]), in `format` with `codec`.
-fn numbered(dir: &std::path::Path, name: &str, codec: &[&str], format: &str) -> std::path::PathBuf {
+/// says its number (see [`frame_number`]), in `format` with libx264
+/// lossless, a key frame every `gop` frames and at no other frame.
+fn numbered(dir: &std::path::Path, name: &str, format: &str, gop: u32) -> std::path::PathBuf {
     let out = dir.join(name);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     scryer_transcode_testcore::fixture::run_fixture(
         &[
             s(&["-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=100,format=yuv420p,geq=lum=16+4*mod(N\\,50):cb=16+4*floor(N/50):cr=128"]),
-            s(codec),
-            s(&["-g", "12", "-bf", "2", "-f", format]),
+            s(&["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"]),
+            s(&["-g", &gop.to_string(), "-keyint_min", &gop.to_string(), "-sc_threshold", "0", "-bf", "2", "-f", format]),
             vec![out.display().to_string()],
         ]
         .concat(),
@@ -330,11 +355,7 @@ fn stills_runs_keep_the_first_frame_at_or_after_each_time() {
 
     const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
     let dir = temp("still-runs");
-    let lossless = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"];
-    let sources = [
-        (numbered(&dir, "n.mkv", &lossless, "matroska"), SourceFormat::Matroska, None),
-        (numbered(&dir, "n.ts", &lossless, "mpegts"), SourceFormat::Mpegts, None),
-    ];
+    let sources = [(numbered(&dir, "n.mkv", "matroska", 12), SourceFormat::Matroska, None), (numbered(&dir, "n.ts", "mpegts", 12), SourceFormat::Mpegts, None)];
     // Three runs (gaps past the bound), and one past the source's end.
     let times = vec![S, S + 1, 3_030_000, 40 * S, 40_020_000, 95_960_000, 150 * S];
     let want: [&[u64]; 4] = [&[25, 26, 76], &[1000, 1001], &[2399], &[]];
@@ -372,6 +393,89 @@ fn stills_runs_keep_the_first_frame_at_or_after_each_time() {
             );
             if !want[i].is_empty() {
                 assert_eq!(part_frames(&out.join(still_part_file(i))), want[i], "{format:?} run {i}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The MPEG-TS demuxer lands on the first key frame at or after the time
+/// it seeks to. With a key frame every 10 s, a run whose pre-roll holds
+/// none lands past its first time: it keeps one frame and its progress
+/// reaches [`STILL_RUN_LATE_US`], and its retry, with the wider pre-roll,
+/// keeps the frames asked for. With a key frame every 40 s the retry of
+/// the run at 75 s lands late too.
+#[test]
+#[cfg_attr(
+    not(all(under_test_found, under_test_floor, fixture_has = "libx264")),
+    ignore = "needs the fixture ffmpeg's libx264 encoder, and an ffmpeg under test"
+)]
+fn a_stills_run_that_lands_late_says_so_and_its_retry_keeps_the_frames() {
+    use std::process::Command;
+
+    use scryer_transcode_command::{
+        Codecs, Filters, Input, PassContext, STILL_RUN_LATE_US, still_part_file, still_run_landed_late, translate_preview, translate_preview_retries,
+    };
+    use scryer_transcode_testcore::fixture::{local_dialect, localize};
+
+    const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
+    let dir = temp("still-late");
+    let dialect = local_dialect();
+    let times = vec![45 * S, 45 * S + 1, 75 * S];
+    // Per key frame interval: for each run, the first try's frame count and
+    // whether it landed late, then the retry's frames (None: late again).
+    type Retried = Option<&'static [u64]>;
+    let cases: [(u32, [Retried; 2]); 2] = [(250, [Some(&[1125, 1126]), Some(&[1875])]), (1000, [Some(&[1125, 1126]), None])];
+    for (gop, retried) in cases {
+        let src = numbered(&dir, &format!("g{gop}.ts"), "mpegts", gop);
+        let mut spec = spec(PassKind::Stills, Some(Stills { frames: times.clone(), tile: Some(4), width: None, tonemap: None }), None);
+        spec.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
+        let devices = std::collections::HashMap::new();
+        let ctx = PassContext {
+            input: Input::Link(LOCAL_URL),
+            devices: &devices,
+            filters: Filters::Unknown,
+            decoders: Codecs::Unknown,
+            encoders: Codecs::Unknown,
+            fork: None,
+        };
+        let steps = translate_preview(&spec, &dialect, &ctx, None).expect("a stills pass");
+        let retries = translate_preview_retries(&spec, &dialect, &ctx, None).expect("a stills pass");
+        assert_eq!((steps.len(), retries.len()), (3, 3), "two runs and the layout");
+        assert!(retries[0].is_some() && retries[1].is_some() && retries[2].is_none());
+        let out = dir.join(format!("g{gop}"));
+        std::fs::create_dir_all(&out).unwrap();
+        // The run's frame count and last out_time_us, as the worker reads them.
+        let run = |step: &scryer_transcode_command::Command| -> (Option<u64>, Option<i64>, String) {
+            let argv = localize(step.clone(), &src, &out, &out.join("side"));
+            // The retry overwrites its first try's part, as the worker runs it.
+            let overwrite = step.argv.iter().take(2).any(|a| a == "-y");
+            let r = Command::new(ffmpeg_under_test().unwrap())
+                .args(["-hide_banner"])
+                .args(overwrite.then_some("-y"))
+                .args(dialect.log_level())
+                .args(&argv)
+                .current_dir(&out)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&r.stderr);
+            assert!(r.status.success(), "g{gop}: {log}");
+            let last = |key: &str| log.lines().filter_map(|l| l.strip_prefix(key)).last().map(str::trim).map(str::to_string);
+            (last("frame=").and_then(|v| v.parse().ok()), last("out_time_us=").and_then(|v| v.parse().ok()), format!("{argv:?}\n{log}"))
+        };
+        for (i, want) in retried.iter().enumerate() {
+            let (frames, time, log) = run(&steps[i]);
+            assert!(still_run_landed_late(time), "g{gop} run {i} landed late: {time:?} {log}");
+            assert!(time.is_some_and(|t| t as u64 >= STILL_RUN_LATE_US));
+            assert_eq!(frames, Some(1), "g{gop} run {i}: the late run keeps its first frame alone");
+            let (frames, time, log) = run(retries[i].as_ref().unwrap());
+            match want {
+                Some(want) => {
+                    assert!(!still_run_landed_late(time), "g{gop} run {i} retried: {time:?}");
+                    assert_eq!(frames, Some(want.len() as u64), "g{gop} run {i} retried: {log}");
+                    assert_eq!(part_frames(&out.join(still_part_file(i))), *want, "g{gop} run {i}");
+                }
+                None => assert!(still_run_landed_late(time), "g{gop} run {i} retried lands late again: {time:?}"),
             }
         }
     }

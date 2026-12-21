@@ -824,7 +824,7 @@ pub fn still_file(index: u32) -> String {
 /// a `.avif` name through the `avif` muxer. A pass of several runs (see
 /// [`still_runs`]) keeps each run's frames as uncompressed video in
 /// Matroska ([`still_part_file`]) and joins them with `concat`.
-pub const STILL_FILTERS: [&str; 3] = ["select", "tile", "concat"];
+pub const STILL_FILTERS: [&str; 4] = ["setpts", "select", "tile", "concat"];
 pub const STILL_ENCODER: &str = "libaom-av1";
 pub const STILL_MUXERS: [&str; 3] = ["image2", "avif", STILL_PART_MUXER];
 /// How a run of a stills pass of several keeps its frames for the last
@@ -839,13 +839,28 @@ pub const STILL_PART_MUXER: &str = "matroska";
 pub const STILL_RUN_GAP_US: u64 = 10_000_000;
 /// What a run decodes past its last time, so that frame is decoded.
 const STILL_RUN_TAIL_US: u64 = 1_000_000;
-/// How far before its first time a run of a stills pass seeks. A demuxer
-/// that seeks by a clock running ahead of the pictures (MPEG-TS and M2TS by
-/// PCR, a program stream by SCR) lands past the time it was asked for, by
-/// up to the stream's multiplex delay; the frames between are never
-/// decoded. Seeking this much earlier keeps the first frame at or after
-/// each time whenever the landing is within it.
+/// How far before its first time a run of a stills pass seeks. The MPEG-TS
+/// demuxer (M2TS too) lands on the first key frame at or after the time it
+/// is asked for, up to a key frame interval late; the frames between are
+/// never decoded. Seeking this much earlier keeps the first frame at or
+/// after each time whenever a key frame lies within it: Blu-ray and
+/// broadcast streams put one at least every second or two.
 pub const STILL_RUN_PREROLL_US: u64 = 3_000_000;
+/// The pre-roll of a stills run's one retry, after its seek landed past its
+/// first time: a key frame interval this long or longer is rare (x264's
+/// default longest interval is about 10 s).
+pub const STILL_RUN_WIDE_PREROLL_US: u64 = 30_000_000;
+/// What a stills run that seeks adds to every frame's time when its first
+/// decoded frame lies past its first time ([`STILL_RUN_PREROLL_US`]): the
+/// run then keeps that one frame, at or past this time, and its progress
+/// says so (`out_time_us`). Far past any time a run reaches otherwise.
+pub const STILL_RUN_LATE_US: u64 = 1_000_000_000_000;
+
+/// Whether a stills run whose progress last read `out_time_us` landed past
+/// its first time ([`STILL_RUN_LATE_US`]).
+pub fn still_run_landed_late(out_time_us: Option<i64>) -> bool {
+    out_time_us.and_then(|t| u64::try_from(t).ok()).is_some_and(|t| t >= STILL_RUN_LATE_US)
+}
 
 /// The runs a [`PassKind::Stills`] pass of `frames` (rising times) takes:
 /// ranges of `frames`, in order, a new one wherever a time lies more than
@@ -885,8 +900,10 @@ pub const CLIP_MUXER: &str = "mp4";
 /// refuses nothing.
 ///
 /// Each run that reads the source seeks it once on the input (`-ss`) and
-/// decodes from the key frame before that time on; a stills run seeks
-/// [`STILL_RUN_PREROLL_US`] before its first time. A clip is one run. A
+/// decodes from where the seek lands; a stills run seeks
+/// [`STILL_RUN_PREROLL_US`] before its first time, and one whose seek lands
+/// past that time says so in its progress ([`still_run_landed_late`]) and
+/// has a retry ([`translate_preview_retries`]). A clip is one run. A
 /// stills pass of a source a seek cannot place
 /// ([`SourceFormat::seeks_by_playback_time`]) is one run from the start.
 /// Otherwise it reads the source in [`still_runs`]: one run whose times lie
@@ -898,6 +915,39 @@ pub const CLIP_MUXER: &str = "mp4";
 /// ([`crate::spec::MAX_STILL_FRAMES`]). Within a run, the frame each time
 /// takes is the first at or after it, as the source's timestamps say.
 pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Vec<Command>, Refusal> {
+    Ok(preview_steps(spec, dialect, ctx, muxers, Attempt::First)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// Each step of [`translate_preview`] again, for its one retry: a stills
+/// run that seeks, with [`STILL_RUN_WIDE_PREROLL_US`] and overwriting what
+/// the first try wrote; None for a step that is not retried (a run that
+/// does not seek, the layout, a clip). The caller retries a run whose
+/// progress says it landed late ([`still_run_landed_late`]); one that lands
+/// late again ends the pass with [`crate::faults::INPUT_SEEK_LANDED_LATE`].
+pub fn translate_preview_retries(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Vec<Option<Command>>, Refusal> {
+    Ok(preview_steps(spec, dialect, ctx, muxers, Attempt::Wide)?.into_iter().map(|(c, retried)| retried.then_some(c)).collect())
+}
+
+/// Which try of a preview's runs [`preview_steps`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    First,
+    Wide,
+}
+
+impl Attempt {
+    fn preroll(self) -> u64 {
+        match self {
+            Self::First => STILL_RUN_PREROLL_US,
+            Self::Wide => STILL_RUN_WIDE_PREROLL_US,
+        }
+    }
+}
+
+/// A preview's steps for `attempt`, each with whether it is a stills run
+/// that seeks on its first try (the runs [`translate_preview_retries`]
+/// retries).
+fn preview_steps(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>, attempt: Attempt) -> Result<Vec<(Command, bool)>, Refusal> {
     spec.validate()?;
     let source = spec.source.expect("validated preview");
     let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
@@ -917,7 +967,8 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
         return no(codes::MUXER, format!("this ffmpeg has no {missing} muxer, which the preview writes"));
     }
     let head = |out: &mut Out| {
-        out.all(["-nostdin", "-n"]);
+        // A retry writes over its first try's files, in the run's folder.
+        out.all(["-nostdin", if attempt == Attempt::Wide { "-y" } else { "-n" }]);
         dialect.log_level().iter().for_each(|a| out.push(*a));
         out.all(crate::progress::PROGRESS_ARGS);
         if let Some(n) = spec.threads {
@@ -951,7 +1002,8 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
             let times = &s.frames[run.clone()];
             let mut out = Out::default();
             head(&mut out);
-            let from = if seeks { times[0].saturating_sub(STILL_RUN_PREROLL_US) } else { 0 };
+            let retried = seeks && times[0] > STILL_RUN_PREROLL_US;
+            let from = if seeks { times[0].saturating_sub(attempt.preroll()) } else { 0 };
             read(&mut out, from, times[times.len() - 1] - from + STILL_RUN_TAIL_US)?;
             out.all(["-an", "-sn", "-dn"]);
             // The first frame at or after each time, once, as the run's
@@ -963,7 +1015,15 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
                     format!("gte(t,{at})*not(gte(prev_t,{at}))")
                 })
                 .collect();
-            let mut chain = vec![filter("select", &[("expr", picks.join("+"))])];
+            let mut chain = Vec::new();
+            if from > 0 {
+                // A seek that landed past the first time moves every frame
+                // to STILL_RUN_LATE_US on: the first then takes every time,
+                // the run keeps it alone, and its progress shows the move.
+                let first = micros(times[0] - from);
+                chain.push(filter("setpts", &[("expr", format!("PTS+gt(STARTT,{first})*{}/TB", micros(STILL_RUN_LATE_US)))]));
+            }
+            chain.push(filter("select", &[("expr", picks.join("+"))]));
             chain.extend(s.tonemap.as_ref().map(tonemap_chain).unwrap_or_default());
             // Square pixels at the picture's shape, in full range, which the
             // AVIF records.
@@ -988,10 +1048,10 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
                 out.opt("-f", STILL_PART_MUXER);
                 out.push(still_part_file(i));
             }
-            steps.push(out);
+            steps.push((out, retried));
         }
         if !one {
-            steps.push(layout_out(spec.threads, dialect, s, &(0..runs.len()).collect::<Vec<_>>()));
+            steps.push((layout_out(spec.threads, dialect, s, &(0..runs.len()).collect::<Vec<_>>()), false));
         }
     } else {
         let c = spec.preview_clip.expect("validated preview");
@@ -1012,17 +1072,17 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
         out.opt("-movflags", "+faststart");
         out.opt("-f", CLIP_MUXER);
         out.push(PREVIEW_CLIP_FILE);
-        steps.push(out);
+        steps.push((out, false));
     }
     steps
         .into_iter()
-        .map(|out| {
+        .map(|(out, retried)| {
             if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
                 return Err(
                     Refusal::new(codes::FILTER, format!("the preview needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing)
                 );
             }
-            Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+            Ok((Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written }, retried))
         })
         .collect()
 }

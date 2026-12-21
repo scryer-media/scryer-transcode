@@ -203,7 +203,7 @@ pub fn translated_with(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> R
 
 /// A composed pass as a local ffmpeg command line: the link input becomes
 /// `input`, scratch names land in `scratch`, standard output in `side`.
-/// The worker's own run settings (no stdin, no overwrite, the log level,
+/// The worker's own run settings (no stdin, overwrite or not, the log level,
 /// the protocol list a link input needs) are left to [`run_under_test`].
 pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
     localize(translated(spec), input, scratch, side)
@@ -213,7 +213,8 @@ pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) ->
 pub fn localize(c: PassCommand, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
     let dialect = local_dialect();
     let mut argv = c.argv;
-    assert_eq!(&argv[..2], ["-nostdin", "-n"]);
+    // A preview run's retry overwrites its first try's files.
+    assert!(argv[0] == "-nostdin" && (argv[1] == "-n" || argv[1] == "-y"), "{argv:?}");
     argv.drain(..2);
     let level = dialect.log_level();
     assert_eq!(&argv[..level.len()], level);

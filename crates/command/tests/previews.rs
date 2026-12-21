@@ -12,7 +12,7 @@ const OSES: [Os; 3] = [Os::Linux, Os::Macos, Os::Windows];
 const S: u64 = 1_000_000;
 
 /// What the previews use, and a few names besides.
-const FILTERS: &[&str] = &["select", "tile", "concat", "scale", "format", "zscale", "tonemap", "sidedata", "trim"];
+const FILTERS: &[&str] = &["setpts", "select", "tile", "concat", "scale", "format", "zscale", "tonemap", "sidedata", "trim"];
 const ENCODERS: &[&str] = &["libaom-av1", "rawvideo", "libx264", "aac", "libx265"];
 const MUXERS: &[&str] = &["image2", "avif", "mp4", "matroska"];
 
@@ -110,7 +110,7 @@ fn a_menu_background_is_one_full_size_frame() {
         "-sn",
         "-dn",
         "-vf",
-        "select=expr=gte(t\\,3.000000)*not(gte(prev_t\\,3.000000)),scale=w=trunc(ih*dar/2)*2:h=ih:out_range=full,format=pix_fmts=yuv420p",
+        "setpts=expr=PTS+gt(STARTT\\,3.000000)*1000000.000000/TB,select=expr=gte(t\\,3.000000)*not(gte(prev_t\\,3.000000)),scale=w=trunc(ih*dar/2)*2:h=ih:out_range=full,format=pix_fmts=yuv420p",
         "-fps_mode",
         "passthrough",
         "-frames:v",
@@ -214,10 +214,14 @@ fn chapter_frames_are_one_sheet_per_title() {
         }
         assert_eq!(after(argv, "-t"), format!("{:.6}", (mark + 3 * S - from) as f64 / S as f64));
         assert_eq!(after(argv, "-i"), URL);
-        let vf = after(argv, "-vf");
+        let first = (mark + S / 2 - from) as f64 / S as f64;
+        // A run that seeks moves a late landing's frames far on.
+        let vf = match from {
+            0 => after(argv, "-vf"),
+            _ => after(argv, "-vf").strip_prefix(&format!("setpts=expr=PTS+gt(STARTT\\,{first:.6})*1000000.000000/TB,")).unwrap_or_else(|| panic!("{argv:?}")),
+        };
         let picks = vf.strip_prefix("select=expr=").unwrap().split_once("),scale=").unwrap().0;
         assert_eq!(picks.matches("*not(gte(prev_t").count(), 4);
-        let first = (mark + S / 2 - from) as f64 / S as f64;
         assert!(vf.starts_with(&format!("select=expr=gte(t\\,{first:.6})*")), "times count from the seek: {vf}");
         assert!(vf.ends_with(",scale=w=320:h=trunc(320/dar/2)*2:out_range=full,format=pix_fmts=yuv420p"), "{vf}");
         assert_eq!(after(argv, "-frames:v"), "4");
@@ -392,6 +396,9 @@ fn a_preview_is_refused_by_what_the_build_lacks() {
     let apart = stills(vec![S, 100 * S], Some(2), Some(320));
     let r = refused(&apart, &without(FILTERS, "concat"), &e, &m);
     assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("concat")));
+    // A run that seeks marks a late landing with setpts.
+    let r = refused(&apart, &without(FILTERS, "setpts"), &e, &m);
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("setpts")));
     assert_eq!(refused(&apart, &f, &without(ENCODERS, "rawvideo"), &m).code, codes::ENCODER);
     assert_eq!(refused(&apart, &f, &e, &without(MUXERS, "matroska")).code, codes::MUXER);
     assert_eq!(refused(&movie, &f, &without(ENCODERS, "libx264"), &m).code, codes::ENCODER);
