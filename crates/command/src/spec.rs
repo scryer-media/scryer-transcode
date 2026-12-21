@@ -364,7 +364,7 @@ pub const MAX_PREVIEW_CLIP_US: u64 = 60_000_000;
 /// The height a preview clip is scaled to.
 pub const PREVIEW_CLIP_HEIGHT: u32 = 480;
 
-/// Frames of the source's first video stream at given times, as JPEG.
+/// Frames of the source's first video stream at given times, as AVIF.
 /// Each time takes the first frame at or after it. Without `tile` the pass
 /// takes one frame and writes it alone (a menu background); with it, the
 /// frames are laid out in sheets `tile` columns wide, in order, each sheet

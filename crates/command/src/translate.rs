@@ -806,22 +806,24 @@ pub fn translate_compare(
 
 /// `-i` and its protocol whitelist for `input`.
 /// The names a [`PassKind::Stills`] pass writes its sheets under, in the
-/// run's folder: sheet `i` is `s<i>.jpg` (see [`still_file`]).
-pub const STILL_PATTERN: &str = "s%d.jpg";
+/// run's folder: sheet `i` is `s<i>.avif` (see [`still_file`]).
+pub const STILL_PATTERN: &str = "s%d.avif";
 /// The file a [`PassKind::PreviewClip`] pass writes in the run's folder.
 pub const PREVIEW_CLIP_FILE: &str = "clip.mp4";
 
 /// Sheet `index` of a [`PassKind::Stills`] pass, as [`STILL_PATTERN`]
 /// names it.
 pub fn still_file(index: u32) -> String {
-    format!("s{index}.jpg")
+    format!("s{index}.avif")
 }
 
-/// The filters, encoder and muxer every [`PassKind::Stills`] pass needs:
-/// a build that lists them all makes previews.
+/// The filters, encoder and muxers every [`PassKind::Stills`] pass needs:
+/// a build that lists them all makes previews. Each still or sheet is an
+/// AVIF file: libaom-av1 encodes it as a still picture, and `image2` writes
+/// a `.avif` name through the `avif` muxer.
 pub const STILL_FILTERS: [&str; 2] = ["select", "tile"];
-pub const STILL_ENCODER: &str = "mjpeg";
-pub const STILL_MUXER: &str = "image2";
+pub const STILL_ENCODER: &str = "libaom-av1";
+pub const STILL_MUXERS: [&str; 2] = ["image2", "avif"];
 /// What a [`PassKind::PreviewClip`] pass encodes and writes with.
 pub const CLIP_VIDEO_ENCODER: &str = "libx264";
 pub const CLIP_AUDIO_ENCODER: &str = "aac";
@@ -840,9 +842,9 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
     spec.validate()?;
     let source = spec.source.expect("validated preview");
     let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
-    let (encoders, muxer): (&[&str], &str) = match spec.kind {
-        PassKind::Stills => (&[STILL_ENCODER], STILL_MUXER),
-        PassKind::PreviewClip => (&[CLIP_VIDEO_ENCODER, CLIP_AUDIO_ENCODER], CLIP_MUXER),
+    let (encoders, needed_muxers): (&[&str], &[&str]) = match spec.kind {
+        PassKind::Stills => (&[STILL_ENCODER], &STILL_MUXERS),
+        PassKind::PreviewClip => (&[CLIP_VIDEO_ENCODER, CLIP_AUDIO_ENCODER], &[CLIP_MUXER]),
         _ => return no(codes::SPEC, "not a preview"),
     };
     if let Codecs::Listed(_) = ctx.encoders
@@ -850,8 +852,10 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
     {
         return no(codes::ENCODER, format!("the preview needs the {missing} encoder, which this ffmpeg does not list"));
     }
-    if muxers.is_some_and(|m| !m.iter().any(|n| n == muxer)) {
-        return no(codes::MUXER, format!("this ffmpeg has no {muxer} muxer, which the preview writes"));
+    if let Some(listed) = muxers
+        && let Some(missing) = needed_muxers.iter().find(|m| !listed.iter().any(|n| n == *m))
+    {
+        return no(codes::MUXER, format!("this ffmpeg has no {missing} muxer, which the preview writes"));
     }
     let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
@@ -897,8 +901,8 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
             .collect();
         let mut chain = vec![filter("select", &[("expr", picks.join("+"))])];
         chain.extend(tonemap.as_ref().map(tonemap_chain).unwrap_or_default());
-        // Square pixels at the picture's shape, in the full range a JPEG
-        // holds.
+        // Square pixels at the picture's shape, in full range, which the
+        // AVIF records.
         let (w, h) = match s.width {
             Some(w) => (w.to_string(), format!("trunc({w}/dar/2)*2")),
             None => ("trunc(ih*dar/2)*2".to_string(), "ih".to_string()),
@@ -912,9 +916,10 @@ pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, 
         out.chain("-vf", &chain);
         out.all(["-fps_mode", "passthrough"]);
         out.opt("-frames:v", s.sheets().to_string());
+        // One intra frame a file, at a quality near a JPEG's at 3.
         out.opt("-c:v", STILL_ENCODER);
-        out.opt("-q:v", "3");
-        out.opt("-f", STILL_MUXER);
+        out.all(["-still-picture", "1", "-cpu-used", "6", "-crf", "20"]);
+        out.opt("-f", STILL_MUXERS[0]);
         out.opt("-start_number", "0");
         out.push(STILL_PATTERN);
     } else {

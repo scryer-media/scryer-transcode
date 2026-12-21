@@ -22,3 +22,8 @@ pub fn filter_names(listing: &str) -> Vec<String> {
 pub fn encoder_names(listing: &str) -> Vec<String> {
     listing.lines().skip_while(|l| !l.trim_start().starts_with("------")).skip(1).filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect()
 }
+
+/// Muxer names from `ffmpeg -muxers`: the rows after the `--` line.
+pub fn muxer_names(listing: &str) -> Vec<String> {
+    listing.lines().skip_while(|l| l.trim() != "--").skip(1).filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect()
+}

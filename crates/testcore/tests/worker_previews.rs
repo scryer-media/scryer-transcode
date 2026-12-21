@@ -75,23 +75,14 @@ async fn run(core: &TestCore, job: &str, run: u32, data: &Bytes, spec: PassSpec)
     (report, uploads)
 }
 
-/// The width and height a baseline or progressive JPEG's frame header
-/// states.
-fn jpeg_size(data: &[u8]) -> (u16, u16) {
-    assert_eq!(&data[..2], [0xff, 0xd8], "a JPEG starts with its SOI marker");
-    let mut i = 2;
-    while i + 9 < data.len() {
-        assert_eq!(data[i], 0xff, "a marker at {i}");
-        let marker = data[i + 1];
-        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
-        if matches!(marker, 0xc0..=0xc2) {
-            let h = u16::from_be_bytes([data[i + 5], data[i + 6]]);
-            let w = u16::from_be_bytes([data[i + 7], data[i + 8]]);
-            return (w, h);
-        }
-        i += 2 + len;
-    }
-    panic!("no frame header");
+/// The width and height an AVIF file's image spatial extents (`ispe`)
+/// state, after checking it is an ISO file of the `avif` brand.
+fn avif_size(data: &[u8]) -> (u32, u32) {
+    assert_eq!(&data[4..12], b"ftypavif", "an AVIF starts with its ftyp box and the avif brand");
+    let at = data.windows(4).position(|w| w == b"ispe").expect("an ispe box");
+    let word = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
+    // After the box type: version and flags, then width and height.
+    (word(at + 8), word(at + 12))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -101,7 +92,9 @@ fn jpeg_size(data: &[u8]) -> (u16, u16) {
         under_test_floor,
         fixture_has = "libx264",
         fixture_has = "ac3",
-        under_test_has = "mjpeg",
+        under_test_has = "libaom-av1",
+        under_test_muxer = "image2",
+        under_test_muxer = "avif",
         under_test_has = "libx264",
         under_test_has = "aac",
         under_test_filter = "select",
@@ -109,10 +102,10 @@ fn jpeg_size(data: &[u8]) -> (u16, u16) {
         under_test_filter = "scale",
         under_test_filter = "format"
     )),
-    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and mjpeg, libx264, aac, select, tile, scale and format in the ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and libaom-av1, libx264, aac, select, tile, scale, format, image2 and avif in the ffmpeg under test"
 )]
 async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
-    require(&["libx264", "ac3"], &["mjpeg", "libx264", "aac"]);
+    require(&["libx264", "ac3"], &["libaom-av1", "libx264", "aac"]);
     let dir = temp("previews");
     let src = av_source(&dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "mkv");
     let data = Bytes::from(std::fs::read(&src).unwrap());
@@ -132,7 +125,7 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     let r = w.clone();
     let task = tokio::spawn(async move { r.run().await });
     let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
-    assert!(checkin.previews, "the ffmpeg under test lists select, tile, mjpeg and image2");
+    assert!(checkin.previews, "the ffmpeg under test lists select, tile, libaom-av1, image2 and avif");
 
     // The encoder's pass holds it until its job is cancelled.
     let started = Arc::new(tokio::sync::Notify::new());
@@ -151,14 +144,14 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 1, index: 0 }]);
     // 160x90 at 64 wide is 64x36; three by three of them.
-    assert_eq!(jpeg_size(&uploads[0].1), (192, 108));
+    assert_eq!(avif_size(&uploads[0].1), (192, 108));
 
     // One frame at its own size: a menu background.
     let one = Stills { frames: vec![4 * S], tile: None, width: None, tonemap: None };
     let (report, uploads) = run(&core, "still", 2, &data, spec(PassKind::Stills, Some(one), None)).await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(uploads.len(), 1);
-    assert_eq!(jpeg_size(&uploads[0].1), (160, 90));
+    assert_eq!(avif_size(&uploads[0].1), (160, 90));
 
     // A clip of 3 seconds: an MP4 with its index at the front.
     let clip = PreviewClip { start: 2 * S, length: 3 * S, tonemap: None };

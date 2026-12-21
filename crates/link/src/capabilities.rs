@@ -215,13 +215,13 @@ pub struct FfmpegCapabilities {
 
 impl FfmpegCapabilities {
     /// Whether this build makes previews: it lists the filters, the
-    /// encoder and the muxer every stills pass needs. A listing that was
+    /// encoder and the muxers every stills pass needs. A listing that was
     /// not read lists nothing. A clip needs more, which its pass checks.
     pub fn makes_previews(&self) -> bool {
-        use scryer_transcode_command::{STILL_ENCODER, STILL_FILTERS, STILL_MUXER};
+        use scryer_transcode_command::{STILL_ENCODER, STILL_FILTERS, STILL_MUXERS};
         STILL_FILTERS.iter().all(|f| self.filters.iter().any(|n| n == f))
             && self.encoders.iter().any(|e| e.name == STILL_ENCODER)
-            && self.muxers.iter().any(|m| m == STILL_MUXER)
+            && STILL_MUXERS.iter().all(|m| self.muxers.iter().any(|n| n == m))
     }
 
     /// Make the free text fit for display: what ffmpeg prints is not ours

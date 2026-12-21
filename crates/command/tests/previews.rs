@@ -13,8 +13,8 @@ const S: u64 = 1_000_000;
 
 /// What the previews use, and a few names besides.
 const FILTERS: &[&str] = &["select", "tile", "scale", "format", "zscale", "tonemap", "sidedata", "trim"];
-const ENCODERS: &[&str] = &["mjpeg", "libx264", "aac", "libx265"];
-const MUXERS: &[&str] = &["image2", "mp4", "matroska"];
+const ENCODERS: &[&str] = &["libaom-av1", "libx264", "aac", "libx265"];
+const MUXERS: &[&str] = &["image2", "avif", "mp4", "matroska"];
 
 fn names(v: &[&str]) -> Vec<String> {
     v.iter().map(|a| a.to_string()).collect()
@@ -107,9 +107,13 @@ fn a_menu_background_is_one_full_size_frame() {
         "-frames:v",
         "1",
         "-c:v",
-        "mjpeg",
-        "-q:v",
-        "3",
+        "libaom-av1",
+        "-still-picture",
+        "1",
+        "-cpu-used",
+        "6",
+        "-crf",
+        "20",
         "-f",
         "image2",
         "-start_number",
@@ -125,7 +129,8 @@ fn a_menu_background_is_one_full_size_frame() {
         }
     }
     assert_eq!(spec.stills.as_ref().unwrap().sheets(), 1);
-    assert_eq!(still_file(0), "s0.jpg");
+    assert_eq!(still_file(0), "s0.avif");
+    assert_eq!(STILL_PATTERN, "s%d.avif");
 }
 
 /// Four frames just after each chapter mark, as one sheet four frames
@@ -262,8 +267,9 @@ fn a_preview_is_refused_by_what_the_build_lacks() {
         let r = refused(&still, &without(FILTERS, filter), &e, &m);
         assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(filter)));
     }
-    assert_eq!(refused(&still, &f, &without(ENCODERS, "mjpeg"), &m).code, codes::ENCODER);
+    assert_eq!(refused(&still, &f, &without(ENCODERS, "libaom-av1"), &m).code, codes::ENCODER);
     assert_eq!(refused(&still, &f, &e, &without(MUXERS, "image2")).code, codes::MUXER);
+    assert_eq!(refused(&still, &f, &e, &without(MUXERS, "avif")).code, codes::MUXER);
     assert_eq!(refused(&movie, &f, &without(ENCODERS, "libx264"), &m).code, codes::ENCODER);
     assert_eq!(refused(&movie, &f, &without(ENCODERS, "aac"), &m).code, codes::ENCODER);
     assert_eq!(refused(&movie, &f, &e, &without(MUXERS, "mp4")).code, codes::MUXER);
@@ -273,8 +279,8 @@ fn a_preview_is_refused_by_what_the_build_lacks() {
         RELEASES[1],
         Os::Linux,
         &without(&without(FILTERS, "tile").iter().map(String::as_str).collect::<Vec<_>>(), "select"),
-        &without(ENCODERS, "mjpeg"),
-        &m,
+        &without(ENCODERS, "libaom-av1"),
+        &without(MUXERS, "avif"),
     )
     .unwrap();
     // Listings not read refuse nothing.

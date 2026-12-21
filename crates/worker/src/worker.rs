@@ -2890,8 +2890,8 @@ mod tests {
             ffmpeg.found = true;
             let c = &mut ffmpeg.capabilities;
             c.filters = vec!["select".into(), "tile".into()];
-            c.encoders = vec![checkin::CodecEntry { name: "mjpeg".into(), ..Default::default() }];
-            c.muxers = vec!["image2".into()];
+            c.encoders = vec![checkin::CodecEntry { name: "libaom-av1".into(), ..Default::default() }];
+            c.muxers = vec!["image2".into(), "avif".into()];
             worker.facts.locked().probed.ffmpeg = Some(ffmpeg.clone());
             let checkin = worker.checkin().await;
             assert!(checkin.previews && checkin.optical_off);

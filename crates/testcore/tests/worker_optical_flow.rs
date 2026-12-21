@@ -34,7 +34,9 @@ const PREVIEWS: bool = cfg!(all(
     under_test_floor,
     fixture_has = "libx264",
     fixture_has = "ac3",
-    under_test_has = "mjpeg",
+    under_test_has = "libaom-av1",
+    under_test_muxer = "image2",
+    under_test_muxer = "avif",
     under_test_has = "libx264",
     under_test_has = "aac",
     under_test_filter = "select",
@@ -244,7 +246,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         let (report, uploads) = preview(&core, "still", &data, stills).await;
         assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
         assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 1, index: 0 }]);
-        assert_eq!(&uploads[0].1[..2], [0xff, 0xd8], "a JPEG");
+        assert_eq!(&uploads[0].1[4..12], b"ftypavif", "an AVIF");
         let mut clip = PassSpec { source, ..spec(PassKind::PreviewClip) };
         clip.preview_clip = Some(PreviewClip { start: 2 * S, length: 3 * S, tonemap: None });
         let (report, uploads) = preview(&core, "clip", &data, clip).await;
@@ -254,7 +256,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         eprintln!("optical flow: the stills and clip passes ran");
     } else {
         eprintln!(
-            "optical flow: the stills and clip passes were skipped: they need libx264 and ac3 in the fixture ffmpeg, and mjpeg, libx264, aac, select, tile, scale and format in the ffmpeg under test"
+            "optical flow: the stills and clip passes were skipped: they need libx264 and ac3 in the fixture ffmpeg, and libaom-av1, libx264, aac, select, tile, scale, format, image2 and avif in the ffmpeg under test"
         );
     }
 

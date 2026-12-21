@@ -4,6 +4,7 @@
 //!
 //! - `fixture_has = "<encoder>"`, `under_test_has = "<encoder>"`;
 //! - `under_test_filter = "<filter>"`: a filter the ffmpeg under test lists;
+//! - `under_test_muxer = "<muxer>"`: a muxer the ffmpeg under test lists;
 //! - `under_test_found`: there is an ffmpeg under test;
 //! - `under_test_floor`: its release meets the worker's floor;
 //! - `under_test_video`: it has the video encoder passes are composed with.
@@ -40,6 +41,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(fixture_has, values(any()))");
     println!("cargo::rustc-check-cfg=cfg(under_test_has, values(any()))");
     println!("cargo::rustc-check-cfg=cfg(under_test_filter, values(any()))");
+    println!("cargo::rustc-check-cfg=cfg(under_test_muxer, values(any()))");
     println!("cargo::rustc-check-cfg=cfg(under_test_found)");
     println!("cargo::rustc-check-cfg=cfg(under_test_floor)");
     println!("cargo::rustc-check-cfg=cfg(under_test_video)");
@@ -62,6 +64,9 @@ fn main() {
     }
     for f in caps::filter_names(&output(bin, "-filters")) {
         println!("cargo::rustc-cfg=under_test_filter=\"{f}\"");
+    }
+    for m in caps::muxer_names(&output(bin, "-muxers")) {
+        println!("cargo::rustc-cfg=under_test_muxer=\"{m}\"");
     }
     let version = output(bin, "-version");
     if version.lines().next().and_then(scryer_transcode_link::checkin::FfmpegRelease::from_version_line).is_some_and(|r| r.meets_floor()) {
