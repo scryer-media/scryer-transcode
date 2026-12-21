@@ -6,9 +6,10 @@
 //! mixes. A damaged, removed or changed disc is never a reason to fall back.
 //!
 //! The reader writes the disc's tree under the run folder. Only files of
-//! the pass's listing are uploaded, from the listing's own paths, never
-//! from a path the reader names, and never through a link the reader left
-//! in its tree ([`in_tree`]).
+//! the pass's listing are uploaded, each from the one name it has in the
+//! tree, found by the worker from the tree's own folders and the same but
+//! for letter case, never from a path the reader names, and never through a
+//! link the reader left in its tree ([`in_tree`]).
 use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
@@ -260,7 +261,19 @@ impl Worker {
                     return Ok(());
                 }
                 c.set_unreadable(index, bytes_unreadable);
-                self.upload_file(h, run, index, c, report).await
+                // With every listed name it could be taken for.
+                let listed: Vec<String> = c.files.iter().map(|f| f.path.clone()).filter(|p| p.eq_ignore_ascii_case(&path)).collect();
+                let at = listed.iter().position(|p| *p == c.files[index].path).unwrap_or_default();
+                let tree = c.tree.clone();
+                let found = tokio::task::spawn_blocking(move || {
+                    let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+                    in_tree::resolve(&tree, &listed).into_iter().nth(at)
+                });
+                match found.await {
+                    Ok(Some(Ok(found))) => self.upload_file(h, run, index, found, c, report).await,
+                    Ok(_) => Err(PassEnd::PassReaderFailed),
+                    Err(_) => Err(PassEnd::PassWorkerError),
+                }
             }
         }
     }
@@ -275,7 +288,11 @@ impl Worker {
         }
         let mut results = vec![None; c.files.len()];
         for file in &copied.files {
-            if let Some(index) = c.index(&file.path) {
+            // A result under the listed name itself wins over one that
+            // differs from it in letter case.
+            if let Some(index) = c.index(&file.path)
+                && (results[index].is_none() || file.path == c.files[index].path)
+            {
                 results[index] = Some((file.complete, file.bytes_unreadable));
             }
         }
@@ -291,18 +308,20 @@ impl Worker {
         }
         // Every file still to go up is there at its listed length before any
         // does: a tree with one missing or short is never sent in part.
-        let pending: Vec<(String, u64)> =
-            (0..c.files.len()).filter(|&index| !c.uploaded[index]).map(|index| (c.files[index].path.clone(), c.files[index].length)).collect();
-        let tree = c.tree.clone();
-        match tokio::task::spawn_blocking(move || pending.iter().all(|(path, length)| in_tree::length(&tree, path) == Some(*length))).await {
-            Ok(true) => {}
-            Ok(false) => return PassEnd::PassReaderFailed,
+        let pending: Vec<usize> = (0..c.files.len()).filter(|&index| !c.uploaded[index]).collect();
+        let (tree, files) = (c.tree.clone(), pending.iter().map(|&index| c.files[index].clone()).collect::<Vec<_>>());
+        let found = match tokio::task::spawn_blocking(move || found(&tree, &files)).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return PassEnd::PassReaderFailed,
             Err(_) => return PassEnd::PassWorkerError,
+        };
+        let recased = pending.iter().zip(&found).filter(|&(&index, path)| c.files[index].path != *path).count();
+        if recased > 0 {
+            let said = format!("{recased} of {} files were written under names that differ from the disc's listing only in letter case", pending.len());
+            self.log.job(Level::Debug, "worker::optical::read", &h.job, Some(run), said);
         }
-        for index in 0..c.files.len() {
-            if !c.uploaded[index]
-                && let Err(end) = self.upload_file(h, run, index, c, report).await
-            {
+        for (index, path) in pending.into_iter().zip(found) {
+            if let Err(end) = self.upload_file(h, run, index, path, c, report).await {
                 return end;
             }
         }
@@ -310,15 +329,15 @@ impl Worker {
         if report.unreadable.is_empty() { PassEnd::PassDone } else { PassEnd::PassDiscUnreadable }
     }
 
-    /// Upload listed file `index` from the reader's tree and remove it once
-    /// Scryer has accepted it.
-    async fn upload_file(&self, h: &HeldJob, run: u32, index: usize, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
+    /// Upload listed file `index` from `path`, its name in the reader's
+    /// tree, and remove it once Scryer has accepted it.
+    async fn upload_file(&self, h: &HeldJob, run: u32, index: usize, path: String, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
         if h.cancel.is_cancelled() {
             return Err(PassEnd::PassCancelled);
         }
         let file = &c.files[index];
-        let (tree, path) = (c.tree.clone(), file.path.clone());
-        let opened = tokio::task::spawn_blocking(move || in_tree::open(&tree, &path)).await.map_err(|_| PassEnd::PassWorkerError)?;
+        let (tree, name) = (c.tree.clone(), path.clone());
+        let opened = tokio::task::spawn_blocking(move || in_tree::open(&tree, &name)).await.map_err(|_| PassEnd::PassWorkerError)?;
         let opened = match opened {
             Ok((opened, length)) if length == file.length => opened,
             _ => return Err(PassEnd::PassReaderFailed),
@@ -336,12 +355,20 @@ impl Worker {
         c.uploaded[index] = true;
         c.removed += file.length;
         report.reader = Some(c.kind);
-        let (tree, path) = (c.tree.clone(), file.path.clone());
+        let tree = c.tree.clone();
         match tokio::task::spawn_blocking(move || in_tree::remove(&tree, &path)).await {
             Ok(Ok(())) => Ok(()),
             _ => Err(PassEnd::PassWorkerError),
         }
     }
+}
+
+/// The name each of `files` has in `tree`, when every one is there at its
+/// listed length.
+fn found(tree: &Path, files: &[DiscFile]) -> Option<Vec<String>> {
+    let listed: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let found: Vec<String> = in_tree::resolve(tree, &listed).into_iter().collect::<Result<_, _>>().ok()?;
+    files.iter().zip(&found).all(|(file, path)| in_tree::length(tree, path) == Some(file.length)).then_some(found)
 }
 
 /// The adapter for `kind`, when it can be used for this disc.
