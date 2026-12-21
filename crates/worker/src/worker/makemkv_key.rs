@@ -290,6 +290,17 @@ mod tests {
         }
     }
 
+    impl Captured {
+        /// `key` never reached a log line: not as itself, and not
+        /// replaced by the redactor either, so its absence does not rest on
+        /// the redactor.
+        fn never_logged(&self, key: &str) {
+            let text = self.text();
+            assert!(!text.contains(key), "the key was logged");
+            assert!(!text.contains(scryer_transcode_link::log::REDACTED), "a line carried a secret the redactor replaced");
+        }
+    }
+
     fn listing(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
@@ -468,7 +479,7 @@ mod tests {
                 w.take_makemkv_key(None).await;
                 assert_eq!(w.makemkv_keyed.get(), None);
                 assert!(!settings(&dir).exists(), "a withdrawn key is removed");
-                assert!(!captured.text().contains(SYNTHETIC), "the key was logged");
+                captured.never_logged(SYNTHETIC);
                 stop.cancel();
                 let _ = std::fs::remove_dir_all(dir);
 
@@ -485,7 +496,7 @@ mod tests {
                 } else {
                     assert!(!settings(&dir).exists(), "elsewhere no key is written");
                 }
-                assert!(!captured.text().contains("synthetic-fixture"), "a key was logged");
+                captured.never_logged("synthetic-fixture");
                 stop.cancel();
                 let _ = std::fs::remove_dir_all(dir);
             }
