@@ -4126,6 +4126,37 @@ fn a_field_treatment_leads_the_video_filters() {
     assert!(spec.fields_used().contains(&fields::FIELDS), "{:?}", spec.fields_used());
 }
 
+/// A comparison's encode treats the copy's fields as the job's encode
+/// treats the source's: an inverse telecine counts its film frames from the
+/// copy's first frame, which is at zero; a measure is resolved first.
+#[test]
+fn a_comparison_treats_the_copys_fields() {
+    let with = |fields: Fields| {
+        let mut spec = comparison(VideoEncoder::X265);
+        spec.video.as_mut().unwrap().fields = Some(fields);
+        spec
+    };
+    let vf = |c: &CompareCommands| {
+        let at = c.encode.argv.iter().position(|a| a == "-vf").expect("a video filter");
+        c.encode.argv[at + 1].clone()
+    };
+    let ivtc = compare_on(&with(Fields::InverseTelecine { first_frame_us: 1_500_000 }), RELEASES[1], Os::Linux).unwrap();
+    assert!(
+        vf(&ivtc).starts_with(
+            "fieldmatch=order=auto:combmatch=full,yadif=mode=send_frame:parity=auto:deint=interlaced,decimate,settb=expr=1/240000,setpts=expr=0+(N+0)*10010,"
+        ),
+        "{}",
+        vf(&ivtc)
+    );
+    // The copy is the source as it is.
+    assert!(!ivtc.copy.argv.iter().any(|a| a == "-vf"));
+    let deinterlaced = compare_on(&with(Fields::Deinterlace), RELEASES[1], Os::Linux).unwrap();
+    assert!(vf(&deinterlaced).starts_with("bwdif=mode=send_field:parity=auto:deint=all,"), "{}", vf(&deinterlaced));
+    let measure = with(Fields::Measure { duration_us: 600_000_000 });
+    measure.validate().unwrap();
+    assert_eq!(compare_on(&measure, RELEASES[1], Os::Linux).unwrap_err().code, codes::SPEC);
+}
+
 /// What a field treatment cannot do is refused before any ffmpeg runs.
 #[test]
 fn a_field_treatment_refuses_what_it_cannot_do() {
@@ -4133,8 +4164,6 @@ fn a_field_treatment_refuses_what_it_cannot_do() {
         pass(SourceFormat::Matroska, seek_cs, Some(VideoEncode { fields: Some(fields), trim_us, ..video(VideoEncoder::X265) }), vec![])
     };
     let first = Fields::InverseTelecine { first_frame_us: 1_500_000 };
-    let mut compare = comparison(VideoEncoder::X265);
-    compare.video.as_mut().unwrap().fields = Some(first);
     let mut hardware = with(Fields::Deinterlace, None, 0);
     hardware.video.as_mut().unwrap().decode = hw(None);
     let cases: Vec<(PassSpec, &str)> = vec![
@@ -4146,7 +4175,6 @@ fn a_field_treatment_refuses_what_it_cannot_do() {
         // trim: 1.5 s + 1.83 s is after 2.65115 s.
         (with(first, Some(2_834_667), 183), codes::BOUNDS),
         (with(Fields::Unknown, None, 0), codes::SPEC),
-        (compare, codes::SPEC),
     ];
     for (i, (spec, code)) in cases.iter().enumerate() {
         assert_eq!(linux(spec).unwrap_err().code, *code, "case {i}: {spec:?}");

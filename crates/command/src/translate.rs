@@ -784,10 +784,17 @@ pub fn translate_compare(
     out.push(crate::compare::COMPARE_SOURCE_FILE);
     let copy = Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written };
     // The encode reads the copy from its first frame: the same frames the
-    // copy shows, with the pass's own video settings.
+    // copy shows, with the pass's own video settings. The copy's timeline
+    // starts again at zero, so an inverse telecine counts its film frames
+    // from there.
+    let fields = match v.fields {
+        Some(Fields::InverseTelecine { .. }) => Some(Fields::InverseTelecine { first_frame_us: 0 }),
+        Some(Fields::Measure { .. }) => return no(codes::SPEC, "a comparison's fields are measured before it is translated"),
+        other => other,
+    };
     let from_copy = PassSpec {
         source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
-        video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
+        video: Some(VideoEncode { stream: None, stream_id: None, fields, ..v.clone() }),
         tracks: vec![],
         attachments: false,
         covers: false,

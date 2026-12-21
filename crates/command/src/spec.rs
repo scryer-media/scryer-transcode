@@ -1797,10 +1797,11 @@ impl PassSpec {
         Ok(())
     }
 
-    /// A field treatment's place in the pass: a comparison's clip is a copy
-    /// whose timeline starts again, so it is only deinterlaced; and an
-    /// inverse telecine that starts part way reads its source from before
-    /// the cycle it needs ([`telecine_resume`]).
+    /// A field treatment's place in the pass: a comparison measures its
+    /// source as a job does, and its encode treats the copy, whose timeline
+    /// starts again, from its first frame; an inverse telecine that starts
+    /// part way reads its source from before the cycle it needs
+    /// ([`telecine_resume`]).
     fn validate_fields(&self, v: &VideoEncode, source: Source) -> Result<(), Refusal> {
         match v.fields {
             None => Ok(()),
@@ -1813,10 +1814,10 @@ impl PassSpec {
                 Some(trim) if u64::from(source.seek_cs) * 10_000 >= trim => no(codes::BOUNDS, "a deinterlace's seek is not before its trim"),
                 _ => Ok(()),
             },
-            Some(Fields::Measure { .. } | Fields::InverseTelecine { .. }) if self.kind == PassKind::Compare => {
-                no(codes::SPEC, "a comparison's clip is only deinterlaced")
-            }
             Some(Fields::Measure { .. }) => Ok(()),
+            // A comparison's encode reads its copy from the copy's first
+            // frame, with no trim ([`crate::translate_compare`]).
+            Some(Fields::InverseTelecine { .. }) if self.kind == PassKind::Compare => Ok(()),
             Some(Fields::InverseTelecine { first_frame_us }) => match (v.trim_us, source.seek_cs) {
                 (None, 0) => Ok(()),
                 (None, _) => no(codes::SPEC, "an inverse telecine that seeks starts at a trim"),

@@ -424,6 +424,10 @@ pub enum PassEnd {
     /// host certificate and will not give the volume id). The disc is not
     /// known to be damaged; another reader may still open it.
     PassReaderAuthRefused,
+    /// The pass's samples of its source's fields did not finish within the
+    /// worker's bound; nothing was encoded. A source too slow to sample is
+    /// a fault, never taken as a class.
+    PassFieldScanTimedOut,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -456,6 +460,7 @@ impl PassEnd {
         PassEnd::PassReaderReadError,
         PassEnd::PassReaderHashMismatch,
         PassEnd::PassReaderAuthRefused,
+        PassEnd::PassFieldScanTimedOut,
         PassEnd::Unknown,
     ];
 
@@ -486,6 +491,7 @@ impl PassEnd {
             PassEnd::PassReaderReadError => "PASS_READER_READ_ERROR",
             PassEnd::PassReaderHashMismatch => "PASS_READER_HASH_MISMATCH",
             PassEnd::PassReaderAuthRefused => "PASS_READER_AUTH_REFUSED",
+            PassEnd::PassFieldScanTimedOut => "PASS_FIELD_SCAN_TIMED_OUT",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
