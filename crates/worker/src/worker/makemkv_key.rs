@@ -128,6 +128,12 @@ pub(super) fn remove(state: &Path) -> std::io::Result<bool> {
     Ok(removed)
 }
 
+/// How a blocking task of the key files ended without a result, for the
+/// log: never its panic message, which could quote anything.
+fn task_end(e: &tokio::task::JoinError) -> &'static str {
+    if e.is_panic() { "its task panicked" } else { "its task was cancelled" }
+}
+
 impl Worker {
     /// At start-up: with disc reading on, on Linux, the worker's own key is
     /// written to its MakeMKV home; otherwise any key an earlier process
@@ -159,7 +165,8 @@ impl Worker {
             Ok(Ok(None)) => {}
             Ok(Err(e)) if wrote => self.log.error("worker::makemkv", format!("the worker's own MakeMKV key could not be written: {e}")),
             Ok(Err(e)) => self.log.warn("worker::makemkv", format!("the MakeMKV key an earlier run held could not be removed: {e}")),
-            Err(_) => {}
+            // Nothing was recorded as written: the reader uses no key home.
+            Err(e) => self.log.error("worker::makemkv", format!("the MakeMKV key files could not be settled: {}", task_end(&e))),
         }
     }
 
@@ -209,7 +216,13 @@ impl Worker {
                 self.log.warn("worker::makemkv", format!("the MakeMKV key Scryer handed could not be written: {e}"));
             }
             Ok(Err(e)) => self.log.warn("worker::makemkv", format!("the MakeMKV key Scryer handed could not be removed: {e}")),
-            Err(_) => {}
+            // Whether the file was written cannot be told: the reader is
+            // given no key home until the next key is taken.
+            Err(e) => {
+                self.makemkv_keyed.set(None);
+                let what = if given { "written" } else { "removed" };
+                self.log.error("worker::makemkv", format!("the MakeMKV key Scryer handed could not be {what}: {}", task_end(&e)));
+            }
         }
         // The check-in says where the registration now comes from.
         self.refresh_drives.notify_one();
