@@ -102,6 +102,13 @@ impl MakeMkvKey {
         key.is_valid().then_some(key)
     }
 
+    /// [`MakeMkvKey::parse`] of text given whole, such as an environment
+    /// variable's; the text is zeroed after, key or not.
+    pub fn take(text: String) -> Option<Self> {
+        let text = zeroize::Zeroizing::new(text);
+        Self::parse(&text)
+    }
+
     /// The key `from` holds, at most `limit` bytes in all; None when it is
     /// not a key, and [`std::io::ErrorKind::FileTooLarge`] when there is
     /// more: a longer file is refused, never cut. Read into one buffer,
@@ -207,6 +214,8 @@ mod tests {
         ] {
             assert!(MakeMkvKey::parse(&bad).is_none(), "{bad:?}");
         }
+        assert_eq!(MakeMkvKey::take(" T-synthetic-fixture\n".to_string()).map(|k| k.expose().to_string()).as_deref(), Some("T-synthetic-fixture"));
+        assert!(MakeMkvKey::take("T-x".to_string()).is_none());
         // A key read whole, never cut: a longer source is refused.
         let read = |text: &[u8]| MakeMkvKey::read(text, 64).map(|k| k.map(|k| k.expose().to_string()));
         assert_eq!(read(b"  T-synthetic-fixture\n").unwrap().as_deref(), Some("T-synthetic-fixture"));

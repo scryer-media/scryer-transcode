@@ -139,11 +139,17 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         (None, _, _) => None,
     };
     let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
-    match env_key {
-        Some(_) if optical.makemkv_key.is_some() => return Err(format!("the MakeMKV key is given both in {MAKEMKV_KEY_ENV} and by --makemkv-key-file")),
+    // The variable's text is zeroed once read ([`MakeMkvKey::take`]),
+    // taken or not. Text that is not UTF-8 is no key and is dropped as is.
+    match env_key.map(OsString::into_string) {
+        Some(text) if optical.makemkv_key.is_some() => {
+            drop(text.map(MakeMkvKey::take));
+            return Err(format!("the MakeMKV key is given both in {MAKEMKV_KEY_ENV} and by --makemkv-key-file"));
+        }
         // An empty variable, as a compose file leaves an unset one, is none.
-        Some(v) if v.is_empty() => {}
-        Some(v) => optical.makemkv_key = Some(v.to_str().and_then(MakeMkvKey::parse).ok_or_else(|| not_a_key(MAKEMKV_KEY_ENV))?),
+        Some(Ok(text)) if text.is_empty() => {}
+        Some(Ok(text)) => optical.makemkv_key = Some(MakeMkvKey::take(text).ok_or_else(|| not_a_key(MAKEMKV_KEY_ENV))?),
+        Some(Err(_)) => return Err(not_a_key(MAKEMKV_KEY_ENV)),
         None => {}
     }
     let search = ffmpeg.is_none();
@@ -221,6 +227,11 @@ fn read_enrolment(path: &str) -> Result<String, String> {
 /// [`scryer_transcode_link::exit`]. Blocks until the worker ends; call it
 /// from a process's `main`, never from inside an async runtime.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    // MAKEMKV_KEY_ENV stays in the process environment: removing it is
+    // sound only while no other thread reads the environment, which a
+    // program carrying the worker cannot promise, and would not erase the
+    // bytes the process was started with. No child is given the worker's
+    // environment.
     let (mut cfg, search, mode) = match parse(args.into_iter().collect(), std::env::var_os(MAKEMKV_KEY_ENV)) {
         Ok(Some(c)) => c,
         Ok(None) => {
