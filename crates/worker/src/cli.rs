@@ -13,8 +13,9 @@
 //!
 //! The operator's MakeMKV registration key is a secret too, never an
 //! argument: it is read from the environment ([`MAKEMKV_KEY_ENV`], for a
-//! container's compose file) or from a file (`--makemkv-key-file FILE|-`),
-//! and checked ([`MakeMkvKey`]) before anything else starts. It wins over a
+//! container's compose file) or from a file (`--makemkv-key-file FILE|-`;
+//! not `-` with `--link-stdio`, whose standard input is the link), and
+//! checked ([`MakeMkvKey`]) before anything else starts. It wins over a
 //! key Scryer hands. No child process is given the worker's environment.
 
 use std::ffi::OsString;
@@ -78,6 +79,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
     let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
     let mut optical = OpticalConfig::default();
     let (mut stdio, mut core_fingerprint) = (false, None);
+    let mut key_file: Option<String> = None;
     let mut rest: Vec<(String, Option<String>)> = Vec::new();
     while let Some(a) = it.next() {
         let a = a.into_string().map_err(|a| format!("unknown argument {a:?}"))?;
@@ -100,10 +102,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             }
             "--makemkv" => optical.makemkv = Some(path(&mut it)?),
             "--makemkv-registered" => optical.makemkv_registered = true,
-            "--makemkv-key-file" => {
-                let file = value(&mut it)?;
-                optical.makemkv_key = Some(read_makemkv_key(&file)?);
-            }
+            "--makemkv-key-file" => key_file = Some(value(&mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
             "--optical-fake" => optical.fake = Some(path(&mut it)?),
             "--link-stdio" => stdio = true,
@@ -127,6 +126,13 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         (false, Some(_)) => return Err("--core-fingerprint is for --link-stdio".into()),
         (false, None) => Mode::Dial,
     };
+    // Read once the mode is known: a stdio worker's standard input is the link.
+    if let Some(file) = key_file {
+        if file == "-" && matches!(mode, Mode::Stdio { .. }) {
+            return Err("--link-stdio takes no --makemkv-key-file -: standard input carries the link".into());
+        }
+        optical.makemkv_key = Some(read_makemkv_key(&file)?);
+    }
     let state = match (state, &scratch, &mode) {
         (Some(state), _, _) => Some(state),
         (None, Some(scratch), Mode::Stdio { .. }) => Some(scratch.join(STDIO_STATE_DIR)),
@@ -392,6 +398,9 @@ mod tests {
         let e = parse(a, None).unwrap_err();
         assert!(e.contains("FileTooLarge") && !e.contains("synthetic"), "{e}");
         assert!(parse_(args(&format!("{base} --makemkv-key {KEY}"))).is_err(), "the key is never an argument");
+        // A stdio worker's standard input is the link: refused before any read.
+        let e = parse_(args("--link-stdio --core-fingerprint abc --scratch t --optical --makemkv-key-file -")).unwrap_err();
+        assert!(e.contains("--link-stdio") && e.contains("--makemkv-key-file"), "{e}");
         assert!(parse_(args(&format!("{base} --makemkv-key-file"))).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
