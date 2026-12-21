@@ -261,22 +261,26 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         );
     }
 
-    // Eject: answered, and the fake drive holds the tray open after it.
+    // Eject: answered, and the fake drive holds the tray open after it. The
+    // answer comes on the control stream and the check-in on a request of
+    // its own, so either may reach the core first: both are taken from one
+    // wait, in whatever order they arrive.
     core.push(&Push::Eject { drive: source.drive.clone(), generation: source.generation, request: "done".into() }, &[]).await.unwrap();
-    let (ok, reason) = core
-        .wait_for(LIMIT, |e| match e {
-            Event::Notice(Notice::Ejected { request, ok, reason }) if request == "done" => Some((ok, reason)),
-            _ => None,
-        })
-        .await
-        .expect("the eject is answered");
-    assert!(ok, "{reason:?}");
-    core.wait_for(LIMIT, |e| match e {
-        Event::CheckIn(c) if c.optical.as_ref()?.drives.iter().any(|d| d.id == source.drive && d.state == DriveState::Empty) => Some(()),
-        _ => None,
+    let (mut answer, mut emptied) = (None, false);
+    core.wait_for(LIMIT, |e| {
+        match e {
+            Event::Notice(Notice::Ejected { request, ok, reason }) if request == "done" => answer = Some((ok, reason)),
+            Event::CheckIn(c) if c.optical.as_ref().is_some_and(|o| o.drives.iter().any(|d| d.id == source.drive && d.state == DriveState::Empty)) => {
+                emptied = true
+            }
+            _ => {}
+        }
+        (answer.is_some() && emptied).then_some(())
     })
     .await
-    .expect("the drive reports the disc ejected");
+    .unwrap_or_else(|| panic!("the eject is answered ({}) and the drive reports the disc ejected ({emptied})", answer.is_some()));
+    let (ok, reason) = answer.expect("the eject is answered");
+    assert!(ok, "{reason:?}");
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join(FIRST)).unwrap(), first);
     assert_eq!(fs::read(slot.join(SECOND)).unwrap(), second);
