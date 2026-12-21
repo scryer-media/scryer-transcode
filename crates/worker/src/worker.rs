@@ -156,7 +156,8 @@ struct Facts {
     system: checkin::System,
     runtime: checkin::Runtime,
     probed: Probed,
-    probed_at: Instant,
+    /// When the probes last ended; `None` until the first ends.
+    probed_at: Option<Instant>,
     write_failure: Option<WriteFailure>,
     write_at: Instant,
 }
@@ -339,9 +340,12 @@ fn remove_unlisted_job_dirs(jobs: &Path, keep: &HashSet<String>) -> usize {
 }
 
 impl Worker {
-    /// Lock the scratch, run the write test and the probes. Nothing is sent.
-    /// The worker works in its own folder inside the operator's scratch
-    /// root ([`work_dir`]); `cfg.scratch` is that folder from here on.
+    /// Lock the scratch. Nothing is sent and nothing is probed yet: a worker
+    /// that dials probes before its first dial ([`Self::run`]); a worker
+    /// whose stream is already open says hello first and probes beside the
+    /// link ([`Self::run_on`]). The worker works in its own folder inside
+    /// the operator's scratch root ([`work_dir`]); `cfg.scratch` is that
+    /// folder from here on.
     pub async fn new(mut cfg: WorkerConfig, log: Logger, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
         let root = cfg.scratch.clone();
         let operator_root = root.clone();
@@ -416,7 +420,7 @@ impl Worker {
             system: sysinfo::system(),
             runtime: sysinfo::runtime(cfg.launcher_image),
             probed: Probed::default(),
-            probed_at: now,
+            probed_at: None,
             write_failure: None,
             write_at: now,
         };
@@ -446,7 +450,6 @@ impl Worker {
             scratch_roots,
             _scratch_lock: lock,
         });
-        me.recheck().await;
         Ok(me)
     }
 
@@ -465,11 +468,12 @@ impl Worker {
         let system = sysinfo::system();
         let now = Instant::now();
         let mut f = self.facts.locked();
-        let changed = f.probed.ffmpeg != probed.ffmpeg || f.probed.hardware != probed.hardware || f.system != system;
+        let first = f.probed_at.is_none();
+        let changed = first || f.probed.ffmpeg != probed.ffmpeg || f.probed.hardware != probed.hardware || f.system != system;
         f.write_failure = write.err();
         f.write_at = now;
         f.probed = probed;
-        f.probed_at = now;
+        f.probed_at = Some(now);
         f.system = system;
         drop(f);
         if let Err(w) = write {
@@ -499,6 +503,7 @@ impl Worker {
             floor_bytes: self.cfg.scratch_floor_bytes,
             clock: *self.clock.locked(),
             source_guard_failed: !self.loopback.guard_ok(),
+            probing: f.probed_at.is_none(),
         }
     }
 
@@ -516,7 +521,7 @@ impl Worker {
         let health = checkin::assess(&self.health_inputs(free));
         let f = self.facts.locked();
         let write_test = Some(WriteTest { age_s: f.write_at.elapsed().as_secs(), failure: f.write_failure });
-        let probes_age_s = Some(f.probed_at.elapsed().as_secs());
+        let probes_age_s = f.probed_at.map(|at| at.elapsed().as_secs());
         drop(f);
         let spill_bytes = self.caches.locked().values().map(|c| c.spill_bytes()).sum();
         let job = {
@@ -580,6 +585,10 @@ impl Worker {
     /// with backoff. Returns on shutdown, or with an error when the core
     /// made a decision redialling will not change.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        // The stream opens only when the worker dials, after its probes: the
+        // core's bound on the hello is never spent on them, and its first
+        // check-in already says what the worker runs.
+        self.recheck().await;
         self.start_loops();
         let saved = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // The key is on disk before the first dial: a Welcome lost after the
@@ -713,8 +722,13 @@ impl Worker {
 
     /// One link over a stream that is already open, for a worker the core
     /// started itself (over SSH, with the link on the worker's standard
-    /// input and output). No address, no enrolment string and no redial:
-    /// the worker presents its key on every start and the core decides
+    /// input and output). The core bounds the wait for the hello from the
+    /// moment the stream opens, so the hello does not wait for the probes:
+    /// they run beside the link, the first check-in says the worker is
+    /// still probing ([`ProblemCode::Probing`]), it takes no pass or trial
+    /// until they end, and a check-in with their result follows. No
+    /// address, no enrolment string and no redial: the worker presents its
+    /// key on every start and the core decides
     /// from it whether this is the worker it started before. `core` is the
     /// core's fingerprint, given on the command line. When the stream ends
     /// the worker stops: its passes end and nothing waits for another link.
@@ -744,8 +758,15 @@ impl Worker {
         let _ = tokio::time::timeout(self.cfg.timeouts.stopping, passes.wait_for(|n| *n == 0)).await;
     }
 
-    /// Rechecks at the slow interval and on demand, only while no job is held.
+    /// The first recheck at once if none ran yet, then rechecks at the slow
+    /// interval and on demand, only while no job is held.
     async fn recheck_loop(&self) {
+        if self.facts.locked().probed_at.is_none() {
+            tokio::select! {
+                _ = self.recheck() => {}
+                _ = self.shutdown.cancelled() => return,
+            }
+        }
         let mut busy = self.busy.subscribe();
         loop {
             tokio::select! {
@@ -1153,6 +1174,13 @@ impl Worker {
                 Err(e) => self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
             },
             Push::Trial { trial, spec } => {
+                // A trial is refused as busy until the first probes end:
+                // what it would run on is not known yet.
+                if self.facts.locked().probed_at.is_none() {
+                    let detail = "the worker is still probing its ffmpeg".to_string();
+                    let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
+                    return self.notify(Notice::TrialEnded { trial, end });
+                }
                 let busy = self.held.locked().is_some() || self.lingering.locked().is_some();
                 if busy || self.trialing.swap(true, Ordering::SeqCst) {
                     let detail = "the worker is busy with a job or another trial".to_string();
