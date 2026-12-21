@@ -31,6 +31,9 @@ const CONFIG_DIR: &str = ".MakeMKV";
 const SETTINGS: &str = "settings.conf";
 /// The name [`crate::fsx::write_private`] writes before the rename.
 const SETTINGS_TMP: &str = "settings.tmp";
+/// The same names, as the removal on Unix gives them to the system.
+#[cfg(unix)]
+const C_NAMES: [&std::ffi::CStr; 4] = [c"makemkv-home", c".MakeMKV", c"settings.conf", c"settings.tmp"];
 
 fn home(state: &Path) -> PathBuf {
     state.join(HOME_DIR)
@@ -65,9 +68,39 @@ pub(super) fn write(state: &Path, key: &MakeMkvKey) -> std::io::Result<PathBuf> 
 }
 
 /// Remove the key from the worker's MakeMKV home in `state`: its settings
-/// file and a partial one, by those names. A folder that is not a real
-/// folder of this user is not entered, nor a state folder open to other
-/// users. Whether a settings file was there.
+/// file and a partial one, by those names. The state folder, the home and
+/// its `.MakeMKV` must each be a real folder of this user closed to other
+/// users, or nothing is removed. Whether a settings file was there.
+///
+/// On Unix each folder is opened from the one before without following a
+/// link and checked on the handle, and the files are removed relative to
+/// the last: a folder swapped for a link after a check is never followed.
+#[cfg(unix)]
+pub(super) fn remove(state: &Path) -> std::io::Result<bool> {
+    use crate::fsx::HeldDir;
+    let [home, config, settings, partial] = C_NAMES;
+    let config = match HeldDir::open(state).and_then(|s| s.open_dir(home)).and_then(|h| h.open_dir(config)) {
+        Ok(config) => config,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut removed = false;
+    for name in [settings, partial] {
+        match config.remove_file(name) {
+            Ok(()) => removed |= name == settings,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if removed {
+        config.sync()?;
+    }
+    Ok(removed)
+}
+
+/// [`remove`] where no folder handle is held: each folder is checked by
+/// path, then the files are removed by path.
+#[cfg(not(unix))]
 pub(super) fn remove(state: &Path) -> std::io::Result<bool> {
     if !checked_state(state)? {
         return Ok(false);
@@ -75,7 +108,7 @@ pub(super) fn remove(state: &Path) -> std::io::Result<bool> {
     let home = home(state);
     let config = home.join(CONFIG_DIR);
     for dir in [&home, &config] {
-        match crate::fsx::check_owned_dir(dir) {
+        match crate::fsx::check_private_dir(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
@@ -303,6 +336,63 @@ mod tests {
         assert_eq!(std::fs::read(elsewhere.join(CONFIG_DIR).join(SETTINGS)).unwrap(), b"app_Key = \"T-operator-fixture\"\n");
         let _ = std::fs::remove_dir_all(state.parent().unwrap());
         let _ = std::fs::remove_dir_all(elsewhere);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_removal_names_the_same_files() {
+        let names: Vec<&str> = C_NAMES.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(names, [HOME_DIR, CONFIG_DIR, SETTINGS, SETTINGS_TMP]);
+    }
+
+    /// A home or `.MakeMKV` open to other users, or a link in place of
+    /// either, stops the removal: nothing goes, inside or at a link's
+    /// target. A settings file that is a link goes as a link; its target
+    /// stays. A settings name that is a folder is an error, and its
+    /// neighbours stay.
+    #[cfg(unix)]
+    #[test]
+    fn the_removal_needs_private_folders_and_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |p: &Path, mode: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let dir = crate::testutil::temp("makemkv-key-remove");
+        let state = dir.join("state");
+        let home = state.join(HOME_DIR);
+        let config = home.join(CONFIG_DIR);
+        for open in [&home, &config] {
+            write(&state, &key()).unwrap();
+            set(open, 0o755);
+            assert_eq!(remove(&state).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{open:?}");
+            assert!(config.join(SETTINGS).exists(), "{open:?}");
+            set(open, 0o700);
+        }
+
+        // `.MakeMKV` a link to the operator's: refused, theirs untouched.
+        let operator = dir.join("operator");
+        std::fs::create_dir_all(operator.join(CONFIG_DIR)).unwrap();
+        set(&operator, 0o700);
+        set(&operator.join(CONFIG_DIR), 0o700);
+        std::fs::write(operator.join(CONFIG_DIR).join(SETTINGS), b"app_Key = \"T-operator-fixture\"\n").unwrap();
+        std::fs::remove_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(operator.join(CONFIG_DIR), &config).unwrap();
+        assert_eq!(remove(&state).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(operator.join(CONFIG_DIR).join(SETTINGS).exists());
+        std::fs::remove_file(&config).unwrap();
+
+        // The settings file a link: the link goes, never its target.
+        crate::fsx::private_dir(&config).unwrap();
+        std::os::unix::fs::symlink(operator.join(CONFIG_DIR).join(SETTINGS), config.join(SETTINGS)).unwrap();
+        assert!(remove(&state).unwrap());
+        assert!(std::fs::symlink_metadata(config.join(SETTINGS)).is_err());
+        assert_eq!(std::fs::read(operator.join(CONFIG_DIR).join(SETTINGS)).unwrap(), b"app_Key = \"T-operator-fixture\"\n");
+
+        // A folder where the settings file goes: an error; nothing else goes.
+        std::fs::create_dir(config.join(SETTINGS)).unwrap();
+        std::fs::write(config.join(SETTINGS).join("inside"), b"x").unwrap();
+        std::fs::write(config.join("update.conf"), b"makemkv").unwrap();
+        assert!(remove(&state).is_err());
+        assert!(config.join(SETTINGS).join("inside").exists() && config.join("update.conf").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A worker with disc reading on over a synthetic drive, its MakeMKV at

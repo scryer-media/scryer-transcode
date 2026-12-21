@@ -74,6 +74,84 @@ pub fn check_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A private folder held open: names in it are reached relative to the
+/// handle, so a folder on the way swapped for a link after it was checked
+/// is never followed.
+#[cfg(unix)]
+pub struct HeldDir {
+    dir: File,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl HeldDir {
+    /// Open `dir` without following a link in its last component and check
+    /// the folder opened as [`check_private_dir`] does: a real folder, owned
+    /// by this user, no group or other bits.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(|e| Self::not_a_folder(dir, e))?;
+        Self::checked(f, dir.to_path_buf())
+    }
+
+    /// The folder `name` in this one, opened and checked the same way.
+    pub fn open_dir(&self, name: &std::ffi::CStr) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let path = self.path.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name.to_bytes()));
+        // SAFETY: `self.dir` is an open folder and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Self::not_a_folder(&path, io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        let f = unsafe { File::from_raw_fd(fd) };
+        Self::checked(f, path)
+    }
+
+    /// Remove the entry `name` in this folder that is not a folder. A link
+    /// is removed itself, never followed.
+    pub fn remove_file(&self, name: &std::ffi::CStr) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.dir` is an open folder and `name` is NUL-terminated.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Sync the folder, so a removal in it is on the disk ([`sync_parent`]).
+    pub fn sync(&self) -> io::Result<()> {
+        match self.dir.sync_all() {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+            r => r,
+        }
+    }
+
+    fn checked(dir: File, path: PathBuf) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = dir.metadata()?;
+        if !m.is_dir() {
+            return Err(refused(&path, "not a folder (a link or a file)"));
+        }
+        // SAFETY: geteuid has no preconditions.
+        if m.uid() != unsafe { libc::geteuid() } {
+            return Err(refused(&path, "owned by another user"));
+        }
+        if m.mode() & 0o077 != 0 {
+            return Err(refused(&path, "open to other users"));
+        }
+        Ok(Self { dir, path })
+    }
+
+    fn not_a_folder(path: &Path, e: io::Error) -> io::Error {
+        if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) { refused(path, "not a folder (a link or a file)") } else { e }
+    }
+}
+
 /// The worker's folder inside the operator's scratch `root`, created and
 /// made private. The root itself is created when missing but never
 /// re-permissioned. A root other users may write to is used only when it
@@ -388,6 +466,37 @@ mod tests {
         assert_eq!(read_optional(&p.join("g")).unwrap(), None);
         let (total, free) = volume_space(&p).unwrap();
         assert!(total > 0 && free <= total);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A held folder acts on the folder it opened: one swapped for a link
+    /// after it was opened sends a removal nowhere else. Opening refuses a
+    /// link, a folder open to other users, and a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_folder_is_the_one_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("fsx-held");
+        let (inner, elsewhere) = (d.join("inner"), d.join("elsewhere"));
+        for p in [&d, &inner, &elsewhere] {
+            private_dir(p).unwrap();
+        }
+        std::fs::write(inner.join("f"), b"mine").unwrap();
+        std::fs::write(elsewhere.join("f"), b"theirs").unwrap();
+        let held = HeldDir::open(&d).unwrap().open_dir(c"inner").unwrap();
+        std::fs::rename(&inner, d.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &inner).unwrap();
+        held.remove_file(c"f").unwrap();
+        assert!(!d.join("moved").join("f").exists());
+        assert_eq!(std::fs::read(elsewhere.join("f")).unwrap(), b"theirs");
+        held.sync().unwrap();
+
+        assert_eq!(HeldDir::open(&d).unwrap().open_dir(c"inner").err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        assert_eq!(HeldDir::open(&inner).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        assert_eq!(HeldDir::open(&elsewhere.join("f")).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(HeldDir::open(&elsewhere).err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        assert_eq!(HeldDir::open(&d).unwrap().open_dir(c"absent").err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
         let _ = std::fs::remove_dir_all(&d);
     }
 
