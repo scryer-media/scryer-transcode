@@ -42,7 +42,10 @@
 //!   treatment);
 //! - no span with evidence: progressive, or a soft telecine when every
 //!   span read keeps the 3:2 pace of film flagged for repeats;
-//! - fewer than [`MIN_EVIDENCE_SPANS`] with evidence: mixed;
+//! - fewer than [`MIN_EVIDENCE_SPANS`] with evidence: mixed when not
+//!   every span was read, or when one of them is telecined or at least
+//!   [`STRONG_ORDERED_PER_TEN`] tenths field ordered; otherwise
+//!   progressive, or a soft telecine as above;
 //! - every span with evidence telecined, and every span read at a steady
 //!   30000/1001 (no gap, no rate change): a hard telecine;
 //! - every span with evidence interlaced: interlaced;
@@ -88,6 +91,10 @@ pub const REPEAT_EVIDENCE_PER_TEN: u32 = 2;
 pub const CADENCE_SHARE_PER_FIVE: u32 = 4;
 /// Fewest spans with evidence a verdict other than progressive rests on.
 pub const MIN_EVIDENCE_SPANS: usize = 3;
+/// An interlaced span is strong evidence when at least this many tenths
+/// of its frames are field ordered: interlaced video through much of the
+/// span, not a few frames of motion `idet` reads as fields.
+pub const STRONG_ORDERED_PER_TEN: u32 = 5;
 /// Fewest spans read for any verdict but mixed.
 pub const MIN_READ_SPANS: usize = 3;
 /// How far a frame may sit from a steady rate's grid and still be on it:
@@ -258,7 +265,17 @@ pub fn classify(spans: &[SpanCounts]) -> FieldClass {
         return if read.iter().all(|s| s.film_paced) { FieldClass::SoftTelecine } else { FieldClass::Progressive };
     }
     if evidence < MIN_EVIDENCE_SPANS {
-        return FieldClass::Mixed;
+        // Every span read and still little evidence: a strong span (a
+        // telecine, or interlaced through much of it) is real fields in
+        // an otherwise still source; weak ones alone are not grounds to
+        // treat the whole source.
+        let strong = read.iter().any(|s| {
+            s.verdict == SpanVerdict::Telecined || (s.verdict == SpanVerdict::Interlaced && s.field_ordered * 10 >= s.frames * STRONG_ORDERED_PER_TEN)
+        });
+        if spans.len() < MAX_SPANS || strong {
+            return FieldClass::Mixed;
+        }
+        return if read.iter().all(|s| s.film_paced) { FieldClass::SoftTelecine } else { FieldClass::Progressive };
     }
     if interlaced == 0 && read.iter().all(|s| s.steady_ntsc) {
         return FieldClass::HardTelecine;
@@ -554,6 +571,58 @@ mod tests {
         all.extend((7..12).map(|i| quiet(i)));
         assert!(settled(&all));
         assert_eq!(classify(&all), FieldClass::HardTelecine);
+    }
+
+    /// A span of `frames` frames, `ordered` of them field ordered and
+    /// `progressive` progressive, the rest undetermined, no repeats.
+    fn counted(start: u64, ordered: usize, progressive: usize) -> SpanCounts {
+        let singles = "t".repeat(ordered) + &"p".repeat(progressive) + &"u".repeat(300 - ordered - progressive);
+        span(start, &singles, "")
+    }
+
+    #[test]
+    fn weak_evidence_across_every_span_is_progressive() {
+        // A real source read whole: one span of twelve a seventh field
+        // ordered, the rest quiet.
+        let counts = [(0, 150), (0, 170), (0, 226), (0, 269), (0, 96), (0, 258), (1, 146), (0, 125), (1, 212), (43, 190), (0, 99), (0, 182)];
+        let spans: Vec<SpanCounts> = counts.iter().enumerate().map(|(i, (o, p))| counted(i as u64, *o, *p)).collect();
+        assert_eq!(spans[9].verdict, SpanVerdict::Interlaced);
+        assert_eq!(spans.iter().filter(|s| s.verdict == SpanVerdict::Interlaced).count(), 1);
+        assert_eq!(classify(&spans), FieldClass::Progressive);
+        assert_eq!(FieldClass::Progressive.treatment(Some(0)), None);
+        // The first six alone are not every span: mixed until the rest are read.
+        let mut first: Vec<SpanCounts> = spans[..6].to_vec();
+        first[5] = counted(5, 43, 190);
+        assert!(!settled(&first));
+        assert_eq!(classify(&first), FieldClass::Mixed);
+        // Two weak spans in film's pace: a soft telecine.
+        let soft = |i: u64, ordered: usize| {
+            let singles = "t".repeat(ordered) + &"p".repeat(240 - ordered);
+            read_span(i, &print(0, |j| if j % 2 == 0 { 33_367 } else { 50_050 }, &singles, ""))
+        };
+        let spans: Vec<SpanCounts> = (0..12).map(|i| soft(i, if i == 3 || i == 8 { 40 } else { 0 })).collect();
+        assert_eq!(spans.iter().filter(|s| s.verdict == SpanVerdict::Interlaced).count(), 2);
+        assert_eq!(classify(&spans), FieldClass::SoftTelecine);
+    }
+
+    #[test]
+    fn a_strong_span_across_every_span_stays_mixed() {
+        // One span of interlaced video, field ordered through half of it,
+        // in an otherwise still source.
+        let mut spans: Vec<SpanCounts> = (0..12).map(quiet).collect();
+        spans[4] = counted(4, 150, 100);
+        assert_eq!(spans[4].verdict, SpanVerdict::Interlaced);
+        assert_eq!(classify(&spans), FieldClass::Mixed);
+        // Just under half is weak.
+        spans[4] = counted(4, 149, 100);
+        assert_eq!(classify(&spans), FieldClass::Progressive);
+        // One telecined span is strong whatever its share.
+        spans[4] = pulldown(4);
+        assert_eq!(classify(&spans), FieldClass::Mixed);
+        // Two weak spans beside a strong one stay mixed.
+        spans[1] = counted(1, 40, 100);
+        spans[7] = counted(7, 40, 100);
+        assert_eq!(classify(&spans), FieldClass::Mixed);
     }
 
     #[test]
