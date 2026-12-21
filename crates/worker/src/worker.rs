@@ -2587,6 +2587,9 @@ impl Worker {
         if self.cfg.nice {
             process::lower_priority(&mut cmd);
         }
+        if let PassSource::Link { route, .. } = source {
+            route.starting();
+        }
         // ffmpeg dies with the worker on Linux and Windows. macOS cannot tie
         // it: an ffmpeg left behind by a killed worker loses its source with
         // the worker's loopback listener, so its next read fails and it

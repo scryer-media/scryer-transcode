@@ -177,6 +177,9 @@ pub async fn field_read(
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, FieldReadStop> {
+    if let Some(route) = route {
+        route.starting();
+    }
     let mut child =
         ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
     let _ = scryer_transcode_run::child::after_spawn(&child);
