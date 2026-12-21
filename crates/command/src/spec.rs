@@ -89,6 +89,18 @@ impl SourceFormat {
         matches!(self, Self::Mov | Self::Mpegts)
     }
 
+    /// Whether a seek by time lands where a read from the start reaches
+    /// that time. Not in an MPEG program stream: a DVD title's timestamps
+    /// restart or jump where its cells meet, so the demuxer, which seeks
+    /// by the stream's own clock, can land frames away from the title's
+    /// playback time; read from the start, ffmpeg evens out those jumps.
+    pub fn seeks_by_playback_time(self) -> bool {
+        match self {
+            Self::Matroska | Self::Mov | Self::Mpegts | Self::Avi | Self::Flv | Self::Asf | Self::Ogg | Self::Mxf => true,
+            Self::Mpeg | Self::Unknown => false,
+        }
+    }
+
     pub const ALL: [SourceFormat; 9] = [Self::Matroska, Self::Mov, Self::Mpegts, Self::Avi, Self::Flv, Self::Asf, Self::Ogg, Self::Mxf, Self::Mpeg];
 
     /// ffmpeg's demuxer name; None for `Unknown`.

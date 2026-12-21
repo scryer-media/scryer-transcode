@@ -2222,9 +2222,9 @@ impl Worker {
             self.log.add_secret(url);
         }
         let r = match &resolved {
-            Resolved::Pass(c) => self.spawn_pass(h, run, c, identity, &dialect, dir, &source, report).await,
+            Resolved::Pass(c) => self.spawn_pass(h, run, c, identity, &dialect, dir, &source, report).await.map(drop),
             Resolved::Compare(c) => self.compare(h, run, c, identity, &dialect, dir, &source, report).await,
-            Resolved::Preview(c, outputs) => self.preview(h, run, c, *outputs, identity, &dialect, dir, &source, report).await,
+            Resolved::Preview(steps, outputs) => self.preview(h, run, spec, steps, *outputs, identity, &dialect, dir, &source, report).await,
         };
         if let PassSource::Link { url, .. } = &source {
             self.log.forget_secret(url);
@@ -2267,17 +2267,24 @@ impl Worker {
         Ok(())
     }
 
-    /// A preview's command, run as a pass's ffmpeg is, then its files
-    /// uploaded in order: a clip as [`Target::Clip`], each sheet of stills
-    /// as [`Target::Still`]. A stills pass whose last times found no frame
-    /// writes fewer sheets than `outputs`, and uploads those it wrote; one
-    /// that wrote none failed.
+    /// A preview's commands, each run as a pass's ffmpeg is, one after the
+    /// other in the run's folder (the first that does not finish ends the
+    /// pass), then the last one's files uploaded in order: a clip as
+    /// [`Target::Clip`], each sheet of stills as [`Target::Still`].
+    ///
+    /// A stills pass read in runs lays out only the parts whose run kept a
+    /// frame: a run whose times all lie past the source's end writes a part
+    /// ffmpeg cannot open; none kept means no frame was found, and the pass
+    /// failed. A stills pass whose last times found no frame writes fewer
+    /// sheets than `outputs`, and uploads those it wrote; one that wrote
+    /// none failed.
     #[allow(clippy::too_many_arguments)]
     async fn preview(
         &self,
         h: &Arc<HeldJob>,
         run: u32,
-        c: &guard::Command,
+        spec: &PassSpec,
+        steps: &[guard::Command],
         outputs: u32,
         identity: FfmpegIdentity,
         dialect: &Dialect,
@@ -2285,6 +2292,42 @@ impl Worker {
         source: &PassSource,
         report: &mut PassReport,
     ) -> anyhow::Result<()> {
+        let Some((last, parts)) = steps.split_last() else {
+            report.end = PassEnd::PassWorkerError;
+            report.detail = "a preview with no command".into();
+            return Ok(());
+        };
+        // Which runs kept a frame, in run order; at most a run per still.
+        let mut kept = Vec::new();
+        for (i, step) in parts.iter().enumerate() {
+            let frames = self.spawn_pass(h, run, step, identity.clone(), dialect, dir, source, report).await?;
+            if report.end != PassEnd::PassDone {
+                return Ok(());
+            }
+            if frames.is_some_and(|n| n > 0) {
+                kept.push(i);
+            }
+        }
+        let layout;
+        let c = if kept.len() == parts.len() {
+            last
+        } else if kept.is_empty() {
+            report.end = PassEnd::PassFfmpegFailed;
+            report.detail = "no still's time lies within the source\n".into();
+            return Ok(());
+        } else {
+            match scryer_transcode_command::still_layout(spec, dialect, &kept) {
+                Ok(c) => {
+                    layout = c;
+                    &layout
+                }
+                Err(r) => {
+                    report.end = PassEnd::PassWorkerError;
+                    report.detail = r.detail;
+                    return Ok(());
+                }
+            }
+        };
         self.spawn_pass(h, run, c, identity, dialect, dir, source, report).await?;
         if report.end != PassEnd::PassDone {
             return Ok(());
@@ -2327,7 +2370,7 @@ impl Worker {
         dir: &Path,
         source: &PassSource,
         report: &mut PassReport,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<u64>> {
         let cache = h.source.cache().context("ffmpeg requires a file source")?;
         let d = dir.to_path_buf();
         tokio::task::spawn_blocking(move || private_dir(&d)).await??;
@@ -2349,14 +2392,14 @@ impl Worker {
             Err(StartError::Spawn(e)) => {
                 report.end = PassEnd::PassWorkerError;
                 report.detail = format!("could not start ffmpeg: {:?}", e.kind());
-                return Ok(());
+                return Ok(None);
             }
             Err(StartError::Tie(e)) => {
                 // Not tied, so it was killed: a killed worker could leave
                 // this ffmpeg running.
                 report.end = PassEnd::PassWorkerError;
                 report.detail = format!("could not tie ffmpeg to the worker: {:?}", e.kind());
-                return Ok(());
+                return Ok(None);
             }
         };
         if let (Some(pid), PassSource::Link { route, .. }) = (child.id(), source) {
@@ -2430,6 +2473,7 @@ impl Worker {
             s
         };
         let (side_r, seg_r, tail, supervised) = tokio::join!(side, segments, errors, main);
+        let frames = watch.furthest().frame;
         let end = supervised.ended;
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
         report.exit_code = end.exit_code();
@@ -2501,7 +2545,7 @@ impl Worker {
             report.detail.push_str(&format!("{e:#}\n"));
         }
         if report.end != PassEnd::PassDone {
-            return Ok(());
+            return Ok(frames);
         }
         // ffmpeg finished cleanly: the side stream is whole.
         if let Ok(Some((size, crc, attachments))) = side_r {
@@ -2511,7 +2555,7 @@ impl Worker {
             }
             report.attachments = attachments;
         }
-        Ok(())
+        Ok(frames)
     }
 }
 
@@ -2554,8 +2598,9 @@ fn push_kind(p: &Push) -> &'static str {
 enum Resolved {
     Pass(guard::Command),
     Compare(guard::CompareCommands),
-    /// A preview's command and the most files it writes.
-    Preview(guard::Command, u32),
+    /// A preview's commands, run in order, and the most files the last
+    /// writes.
+    Preview(Vec<guard::Command>, u32),
 }
 
 /// Where a pass's ffmpeg reads the source: the job's loopback route (with

@@ -97,12 +97,15 @@ fn avif_size(data: &[u8]) -> (u32, u32) {
         under_test_muxer = "avif",
         under_test_has = "libx264",
         under_test_has = "aac",
+        under_test_has = "rawvideo",
+        under_test_muxer = "matroska",
         under_test_filter = "select",
         under_test_filter = "tile",
+        under_test_filter = "concat",
         under_test_filter = "scale",
         under_test_filter = "format"
     )),
-    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and libaom-av1, libx264, aac, select, tile, scale, format, image2 and avif in the ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and libaom-av1, rawvideo, libx264, aac, select, tile, concat, scale, format, image2, avif and matroska in the ffmpeg under test"
 )]
 async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     require(&["libx264", "ac3"], &["libaom-av1", "libx264", "aac"]);
@@ -125,7 +128,7 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     let r = w.clone();
     let task = tokio::spawn(async move { r.run().await });
     let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
-    assert!(checkin.previews, "the ffmpeg under test lists select, tile, libaom-av1, image2 and avif");
+    assert!(checkin.previews, "the ffmpeg under test lists select, tile, concat, libaom-av1, rawvideo, image2, avif and matroska");
 
     // The encoder's pass holds it until its job is cancelled.
     let started = Arc::new(tokio::sync::Notify::new());
@@ -152,6 +155,20 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(uploads.len(), 1);
     assert_eq!(avif_size(&uploads[0].1), (160, 90));
+
+    // Stills far apart, read in runs: two that find frames and one past
+    // the source's end, which keeps none and is left out of the sheet.
+    let apart = Stills { frames: vec![S, 2 * S, 15 * S, 500 * S], tile: Some(3), width: Some(64), tonemap: None };
+    let (report, uploads) = run(&core, "still", 4, &data, spec(PassKind::Stills, Some(apart), None)).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 4, index: 0 }]);
+    // Four frames 3 a row is a sheet of 3 by 2, three of them filled.
+    assert_eq!(avif_size(&uploads[0].1), (192, 72));
+    // No time within the source: no frame, and the pass failed.
+    let past = Stills { frames: vec![500 * S, 600 * S], tile: Some(3), width: Some(64), tonemap: None };
+    let (report, uploads) = run(&core, "still", 5, &data, spec(PassKind::Stills, Some(past), None)).await;
+    assert_eq!(report.end, PassEnd::PassFfmpegFailed, "{}", report.detail);
+    assert!(uploads.is_empty());
 
     // A clip of 3 seconds: an MP4 with its index at the front.
     let clip = PreviewClip { start: 2 * S, length: 3 * S, tonemap: None };
@@ -217,7 +234,9 @@ fn a_clip_from_a_source_that_cannot_seek_names_the_failed_seek() {
             encoders: Codecs::Unknown,
             fork: None,
         };
-        let command = translate_preview(&spec, &dialect, &ctx, None).expect("a clip pass");
+        let mut steps = translate_preview(&spec, &dialect, &ctx, None).expect("a clip pass");
+        assert_eq!(steps.len(), 1);
+        let command = steps.remove(0);
         let argv = localize(command, std::path::Path::new(input), &out, &out.join("side"));
         let mut child = Command::new(ffmpeg_under_test().unwrap())
             .args(["-hide_banner", "-y"])
@@ -246,5 +265,115 @@ fn a_clip_from_a_source_that_cannot_seek_names_the_failed_seek() {
     assert_eq!(named, [faults::INPUT_SEEK_FAILED], "{log}");
     let (named, log) = faults_named(&src.display().to_string(), None);
     assert_eq!(named, Vec::<&str>::new(), "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Frame `n` of a [`numbered`] source, as its flat planes say once a
+/// stills run has put them in full range.
+fn frame_number(y: u8, cb: u8) -> u64 {
+    let limited_y = f64::from(y) * 219.0 / 255.0 + 16.0;
+    let limited_cb = (f64::from(cb) - 128.0) * 224.0 / 255.0 + 128.0;
+    let step = |v: f64| ((v - 16.0) / 4.0).round().max(0.0) as u64;
+    step(limited_cb) * 50 + step(limited_y)
+}
+
+/// 100 s at 25 frames a second, 64x36, each frame one flat colour that
+/// says its number (see [`frame_number`]), in `format` with `codec`.
+fn numbered(dir: &std::path::Path, name: &str, codec: &[&str], format: &str) -> std::path::PathBuf {
+    let out = dir.join(name);
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    scryer_transcode_testcore::fixture::run_fixture(
+        &[
+            s(&["-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=100,format=yuv420p,geq=lum=16+4*mod(N\\,50):cb=16+4*floor(N/50):cr=128"]),
+            s(codec),
+            s(&["-g", "12", "-bf", "2", "-f", format]),
+            vec![out.display().to_string()],
+        ]
+        .concat(),
+    );
+    out
+}
+
+/// The frame numbers a part a stills run wrote holds, in order.
+fn part_frames(part: &std::path::Path) -> Vec<u64> {
+    let out = std::process::Command::new(scryer_transcode_testcore::fixture::fixture_ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(part)
+        .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // The run keeps 64x36 (no width asked for): Y then Cb then Cr.
+    let (y, c) = (64 * 36, 32 * 18);
+    out.stdout.chunks_exact(y + 2 * c).map(|f| frame_number(f[y / 2 + 32], f[y + c / 2 + 16])).collect()
+}
+
+/// Each run of a stills pass, as the translator writes it and the ffmpeg
+/// under test runs it, keeps the first frame at or after each of its
+/// times, exactly, from a source it seeks to the pre-roll before the run's
+/// first time: Matroska, and MPEG-TS with ffmpeg's default multiplex
+/// delay, whose seek lands past the time asked. A time on a frame takes
+/// that frame;
+/// a microsecond past it takes the next. A run whose times lie past the
+/// source's end keeps nothing, says so in its progress, and its seek
+/// does not fail.
+#[test]
+#[cfg_attr(
+    not(all(under_test_found, under_test_floor, fixture_has = "libx264")),
+    ignore = "needs the fixture ffmpeg's libx264 encoder, and an ffmpeg under test"
+)]
+fn stills_runs_keep_the_first_frame_at_or_after_each_time() {
+    use std::process::Command;
+
+    use scryer_transcode_command::{Codecs, Filters, Input, PassContext, still_part_file, translate_preview};
+    use scryer_transcode_testcore::fixture::{local_dialect, localize};
+
+    const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
+    let dir = temp("still-runs");
+    let lossless = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"];
+    let sources = [
+        (numbered(&dir, "n.mkv", &lossless, "matroska"), SourceFormat::Matroska, None),
+        (numbered(&dir, "n.ts", &lossless, "mpegts"), SourceFormat::Mpegts, None),
+    ];
+    // Three runs (gaps past the bound), and one past the source's end.
+    let times = vec![S, S + 1, 3_030_000, 40 * S, 40_020_000, 95_960_000, 150 * S];
+    let want: [&[u64]; 4] = [&[25, 26, 76], &[1000, 1001], &[2399], &[]];
+    let dialect = local_dialect();
+    for (src, format, video_codec) in sources {
+        let mut spec = spec(PassKind::Stills, Some(Stills { frames: times.clone(), tile: Some(4), width: None, tonemap: None }), None);
+        spec.source = Some(Source { format, seek_cs: 0, probe: None, video_codec });
+        let devices = std::collections::HashMap::new();
+        let ctx = PassContext {
+            input: Input::Link(LOCAL_URL),
+            devices: &devices,
+            filters: Filters::Unknown,
+            decoders: Codecs::Unknown,
+            encoders: Codecs::Unknown,
+            fork: None,
+        };
+        let steps = translate_preview(&spec, &dialect, &ctx, None).expect("a stills pass");
+        assert_eq!(steps.len(), want.len() + 1, "a run each and the layout");
+        let out = dir.join(format!("{format:?}"));
+        std::fs::create_dir_all(&out).unwrap();
+        for (i, step) in steps[..want.len()].iter().enumerate() {
+            let argv = localize(step.clone(), &src, &out, &out.join("side"));
+            let run =
+                Command::new(ffmpeg_under_test().unwrap()).args(["-hide_banner"]).args(dialect.log_level()).args(&argv).current_dir(&out).output().unwrap();
+            let log = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{format:?} run {i}: {log}");
+            assert_eq!(log.lines().filter_map(|l| dialect.fault(l)).collect::<Vec<_>>(), Vec::<&str>::new(), "{format:?} run {i}: {log}");
+            // The worker's count of what a run kept: its last progress.
+            let written = log.lines().filter_map(|l| l.strip_prefix("frame=")?.trim().parse::<u64>().ok()).last();
+            assert_eq!(
+                written,
+                Some(want[i].len() as u64),
+                "{format:?} run {i}: {:?} {argv:?}",
+                if want[i].is_empty() { vec![] } else { part_frames(&out.join(still_part_file(i))) }
+            );
+            if !want[i].is_empty() {
+                assert_eq!(part_frames(&out.join(still_part_file(i))), want[i], "{format:?} run {i}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

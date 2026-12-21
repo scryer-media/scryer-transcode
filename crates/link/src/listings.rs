@@ -1135,13 +1135,14 @@ libavutil      60. 26.101 / 60. 26.101
         assert!(caps.encoders.is_empty());
     }
 
-    /// Previews are made by a build that lists `select`, `tile`,
-    /// `libaom-av1`, `image2` and `avif`, and by no other.
+    /// Previews are made by a build that lists `select`, `tile`, `concat`,
+    /// `libaom-av1`, `rawvideo`, `image2`, `avif` and `matroska`, and by no
+    /// other.
     #[test]
     fn previews_follow_the_listed_components() {
         let version = read_version(ok(VERSION.as_bytes())).unwrap();
-        let filters = "Filters:\n  T.. = Timeline support\n  ------\n TS select            V->N       Select video frames to pass in output.\n .. tile              V->V       Tile several successive frames together.\n .. scale             V->V       Scale the input video size.\n";
-        let encoders = "Encoders:\n ------\n V....D libaom-av1           libaom AV1 (codec av1)\n V....D libx264              libx264 H.264 (codec h264)\n";
+        let filters = "Filters:\n  T.. = Timeline support\n  ------\n TS select            V->N       Select video frames to pass in output.\n .. tile              V->V       Tile several successive frames together.\n .. concat            N->N       Concatenate audio and video streams.\n .. scale             V->V       Scale the input video size.\n";
+        let encoders = "Encoders:\n ------\n V....D libaom-av1           libaom AV1 (codec av1)\n V....D libx264              libx264 H.264 (codec h264)\n V..... rawvideo             raw video\n";
         let muxers = "File formats:\n D. = Demuxing supported\n .E = Muxing supported\n --\n  E avif            AVIF\n  E image2          image2 sequence\n DE matroska        Matroska\n";
         let caps = |filters: &str, encoders: &str, muxers: &str| {
             let mut l = all_read(read_encoders(ok(encoders.as_bytes())), vec![]);
@@ -1155,6 +1156,9 @@ libavutil      60. 26.101 / 60. 26.101
         assert!(!caps(filters, &encoders.replace(" libaom-av1 ", " libsvtav1 "), muxers).makes_previews());
         assert!(!caps(filters, encoders, &muxers.replace(" image2 ", " image2pipe ")).makes_previews());
         assert!(!caps(filters, encoders, &muxers.replace(" avif ", " mov ")).makes_previews());
+        assert!(!caps(&filters.replace(" concat ", " aconcat "), encoders, muxers).makes_previews());
+        assert!(!caps(filters, &encoders.replace(" rawvideo ", " v210 "), muxers).makes_previews());
+        assert!(!caps(filters, encoders, &muxers.replace(" matroska ", " webm ")).makes_previews());
         let mut unread = all_read(read_encoders(ok(encoders.as_bytes())), vec![]);
         unread.filters = read_filters(None);
         unread.muxers = read_muxers(ok(muxers.as_bytes()));

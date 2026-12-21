@@ -12,8 +12,8 @@ const OSES: [Os; 3] = [Os::Linux, Os::Macos, Os::Windows];
 const S: u64 = 1_000_000;
 
 /// What the previews use, and a few names besides.
-const FILTERS: &[&str] = &["select", "tile", "scale", "format", "zscale", "tonemap", "sidedata", "trim"];
-const ENCODERS: &[&str] = &["libaom-av1", "libx264", "aac", "libx265"];
+const FILTERS: &[&str] = &["select", "tile", "concat", "scale", "format", "zscale", "tonemap", "sidedata", "trim"];
+const ENCODERS: &[&str] = &["libaom-av1", "rawvideo", "libx264", "aac", "libx265"];
 const MUXERS: &[&str] = &["image2", "avif", "mp4", "matroska"];
 
 fn names(v: &[&str]) -> Vec<String> {
@@ -50,7 +50,7 @@ fn clip(start: u64, length: u64, tonemap: Option<Tonemap>) -> PassSpec {
     spec(PassKind::PreviewClip, None, Some(PreviewClip { start, length, tonemap }))
 }
 
-fn on(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: &[String], encoders: &[String], muxers: &[String]) -> Result<Command, Refusal> {
+fn on(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: &[String], encoders: &[String], muxers: &[String]) -> Result<Vec<Command>, Refusal> {
     let d = HashMap::new();
     translate_preview(
         spec,
@@ -67,8 +67,16 @@ fn on(spec: &PassSpec, release: FfmpegRelease, os: Os, filters: &[String], encod
     )
 }
 
-fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
+fn linux_steps(spec: &PassSpec) -> Result<Vec<Command>, Refusal> {
     on(spec, RELEASES[1], Os::Linux, &names(FILTERS), &names(ENCODERS), &names(MUXERS))
+}
+
+/// A preview that is one ffmpeg run.
+fn linux(spec: &PassSpec) -> Result<Command, Refusal> {
+    linux_steps(spec).map(|mut steps| {
+        assert_eq!(steps.len(), 1, "one run: {steps:?}");
+        steps.remove(0)
+    })
 }
 
 fn after<'a>(argv: &'a [String], option: &str) -> &'a str {
@@ -79,16 +87,17 @@ fn after<'a>(argv: &'a [String], option: &str) -> &'a str {
 const HEAD: &[&str] = &["-nostdin", "-n", "-loglevel", "level+info", "-progress", "pipe:2"];
 
 /// One full-size frame at a time in a clip: the first frame at or after
-/// it, alone, at the picture's shape in square pixels.
+/// it, alone, at the picture's shape in square pixels, from a seek the
+/// pre-roll before it.
 #[test]
 fn a_menu_background_is_one_full_size_frame() {
     let spec = stills(vec![12_500_000], None, None);
     let mut want = names(HEAD);
     want.extend(names(&[
         "-ss",
-        "12.500000",
+        "9.500000",
         "-t",
-        "1.000000",
+        "4.000000",
         "-f",
         "mpegts",
         "-protocol_whitelist",
@@ -101,7 +110,7 @@ fn a_menu_background_is_one_full_size_frame() {
         "-sn",
         "-dn",
         "-vf",
-        "select=expr=gte(t\\,0.000000)*not(gte(prev_t\\,0.000000)),scale=w=trunc(ih*dar/2)*2:h=ih:out_range=full,format=pix_fmts=yuv420p",
+        "select=expr=gte(t\\,3.000000)*not(gte(prev_t\\,3.000000)),scale=w=trunc(ih*dar/2)*2:h=ih:out_range=full,format=pix_fmts=yuv420p",
         "-fps_mode",
         "passthrough",
         "-frames:v",
@@ -122,7 +131,8 @@ fn a_menu_background_is_one_full_size_frame() {
     ]));
     for release in RELEASES {
         for os in OSES {
-            let c = on(&spec, release, os, &names(FILTERS), &names(ENCODERS), &names(MUXERS)).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            let steps = on(&spec, release, os, &names(FILTERS), &names(ENCODERS), &names(MUXERS)).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            let [c] = &steps[..] else { panic!("one run: {steps:?}") };
             assert_eq!(c.argv, want, "{release} {os:?}");
             assert!(!c.shown.iter().any(|a| a.contains("127.0.0.1")));
             assert!(!c.stdout && c.segment_list.is_none() && !c.attachments);
@@ -133,8 +143,56 @@ fn a_menu_background_is_one_full_size_frame() {
     assert_eq!(STILL_PATTERN, "s%d.avif");
 }
 
+/// Runs split where a time lies more than [`STILL_RUN_GAP_US`] after the
+/// one before it, and nowhere else.
+#[test]
+fn stills_are_read_in_runs_split_at_long_gaps() {
+    let gap = STILL_RUN_GAP_US;
+    assert_eq!(still_runs(&[]), Vec::<std::ops::Range<usize>>::new());
+    assert_eq!(still_runs(&[5 * S]), [0..1]);
+    assert_eq!(still_runs(&[0, gap, 2 * gap]), [0..3], "a gap of exactly the bound is decoded through");
+    assert_eq!(still_runs(&[0, gap + 1, gap + 2, 3 * gap + 3]), [0..1, 1..3, 3..4]);
+    // At most a run per still.
+    let spread: Vec<u64> = (0..180).map(|i| i * 60 * S).collect();
+    assert_eq!(still_runs(&spread).len(), 180);
+}
+
+/// A DVD title's program stream is not seeked: one run reads it from the
+/// start, so each time is its playback time, whatever its timestamps do
+/// where its cells meet.
+#[test]
+fn a_program_stream_is_read_from_its_start() {
+    let mut spec = stills(vec![S / 2, 300 * S, 900 * S], Some(4), Some(320));
+    spec.source = Some(Source { format: SourceFormat::Mpeg, seek_cs: 0, probe: None, video_codec: Some(InputVideoCodec::Mpeg2video) });
+    let d = HashMap::new();
+    let decoders = names(&["mpeg2video"]);
+    let steps = translate_preview(
+        &spec,
+        &Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap(),
+        &PassContext {
+            input: Input::Link(URL),
+            devices: &d,
+            filters: Filters::Listed(&names(FILTERS)),
+            decoders: Codecs::Listed(&decoders),
+            encoders: Codecs::Listed(&names(ENCODERS)),
+            fork: None,
+        },
+        Some(&names(MUXERS)),
+    )
+    .unwrap();
+    let [c] = &steps[..] else { panic!("one run: {steps:?}") };
+    assert!(!c.argv.iter().any(|a| a == "-ss"), "{:?}", c.argv);
+    assert_eq!(after(&c.argv, "-t"), "901.000000");
+    assert_eq!(after(&c.argv, "-f"), "mpeg");
+    assert!(after(&c.argv, "-vf").starts_with("select=expr=gte(t\\,0.500000)*"));
+    assert!(after(&c.argv, "-vf").contains("gte(t\\,900.000000)"));
+    assert_eq!(c.argv.last().unwrap(), STILL_PATTERN);
+}
+
 /// Four frames just after each chapter mark, as one sheet four frames
-/// wide, each frame 320 pixels wide.
+/// wide, each frame 320 pixels wide: a run per chapter, each seeking to its
+/// first frame and keeping its four as uncompressed video, then a run that
+/// lays the twelve out.
 #[test]
 fn chapter_frames_are_one_sheet_per_title() {
     let marks = [0, 300 * S, 912 * S];
@@ -142,21 +200,73 @@ fn chapter_frames_are_one_sheet_per_title() {
     let spec = stills(frames, Some(4), Some(320));
     assert_eq!(spec.stills.as_ref().unwrap().layout(), (4, 3));
     assert_eq!(spec.stills.as_ref().unwrap().sheets(), 1);
-    let c = linux(&spec).unwrap();
-    assert_eq!(after(&c.argv, "-ss"), "0.500000");
-    // Through the last frame's time.
-    assert_eq!(after(&c.argv, "-t"), "914.500000");
-    assert_eq!(after(&c.argv, "-frames:v"), "1");
-    let vf = after(&c.argv, "-vf");
-    let picks = vf.strip_prefix("select=expr=").unwrap().split_once("),scale=").unwrap().0;
-    assert_eq!(picks.matches("*not(gte(prev_t").count(), 12);
-    assert!(picks.starts_with("gte(t\\"), "{vf}");
-    assert!(vf.contains("*not(gte(prev_t\\,913.500000))"), "times are from the first frame: {vf}");
-    assert!(vf.ends_with(",scale=w=320:h=trunc(320/dar/2)*2:out_range=full,format=pix_fmts=yuv420p,tile=layout=4x3"), "{vf}");
+    let steps = linux_steps(&spec).unwrap();
+    assert_eq!(steps.len(), 4);
+    for (i, mark) in marks.iter().enumerate() {
+        let argv = &steps[i].argv;
+        // From the pre-roll before the first frame's time through the
+        // last's.
+        let from = (mark + S / 2).saturating_sub(STILL_RUN_PREROLL_US);
+        if from == 0 {
+            assert!(!argv.iter().any(|a| a == "-ss"), "{argv:?}");
+        } else {
+            assert_eq!(after(argv, "-ss"), format!("{}.500000", from / S));
+        }
+        assert_eq!(after(argv, "-t"), format!("{:.6}", (mark + 3 * S - from) as f64 / S as f64));
+        assert_eq!(after(argv, "-i"), URL);
+        let vf = after(argv, "-vf");
+        let picks = vf.strip_prefix("select=expr=").unwrap().split_once("),scale=").unwrap().0;
+        assert_eq!(picks.matches("*not(gte(prev_t").count(), 4);
+        let first = (mark + S / 2 - from) as f64 / S as f64;
+        assert!(vf.starts_with(&format!("select=expr=gte(t\\,{first:.6})*")), "times count from the seek: {vf}");
+        assert!(vf.ends_with(",scale=w=320:h=trunc(320/dar/2)*2:out_range=full,format=pix_fmts=yuv420p"), "{vf}");
+        assert_eq!(after(argv, "-frames:v"), "4");
+        assert_eq!(after(argv, "-c:v"), "rawvideo");
+        assert_eq!(&argv[argv.len() - 3..], ["-f", "matroska", &still_part_file(i)]);
+    }
+    let mut want = names(HEAD);
+    for i in 0..3 {
+        want.extend(names(&["-f", "matroska", "-protocol_whitelist", "file", "-i", &still_part_file(i)]));
+    }
+    want.extend(names(&[
+        "-filter_complex",
+        "[0:v][1:v][2:v]concat=n=3:v=1:a=0,tile=layout=4x3[s]",
+        "-map",
+        "[s]",
+        "-fps_mode",
+        "passthrough",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libaom-av1",
+        "-still-picture",
+        "1",
+        "-cpu-used",
+        "6",
+        "-crf",
+        "20",
+        "-f",
+        "image2",
+        "-start_number",
+        "0",
+        STILL_PATTERN,
+    ]));
+    assert_eq!(steps[3].argv, want);
+    assert!(!steps[3].argv.iter().any(|a| a == URL), "the last run reads only the parts");
+
+    // Laid out from the runs that kept frames only.
+    let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
+    let kept = still_layout(&spec, &dialect, &[0, 2]).unwrap();
+    let inputs: Vec<&String> = kept.argv.iter().zip(&kept.argv[1..]).filter(|(a, _)| *a == "-i").map(|(_, b)| b).collect();
+    assert_eq!(inputs, [&still_part_file(0), &still_part_file(2)]);
+    assert_eq!(after(&kept.argv, "-filter_complex"), "[0:v][1:v]concat=n=2:v=1:a=0,tile=layout=4x3[s]");
+    for parts in [&[][..], &[2, 0], &[1, 1], &[3]] {
+        assert_eq!(still_layout(&spec, &dialect, parts).unwrap_err().code, codes::BOUNDS, "{parts:?}");
+    }
 }
 
 /// A frame every 2 seconds over the first 4 minutes and the last 2, in
-/// sheets of 60.
+/// sheets of 60: one run for each end of the title, the middle never read.
 #[test]
 fn a_scrub_strip_is_sheets_of_at_most_sixty_frames() {
     let length = 5400 * S;
@@ -166,16 +276,23 @@ fn a_scrub_strip_is_sheets_of_at_most_sixty_frames() {
     spec.validate().unwrap();
     let s = spec.stills.as_ref().unwrap();
     assert_eq!((s.layout(), s.sheets()), ((10, 6), 3));
-    let c = linux(&spec).unwrap();
+    let steps = linux_steps(&spec).unwrap();
+    assert_eq!(steps.len(), 3);
     // From the start: no seek.
-    assert!(!c.argv.iter().any(|a| a == "-ss"), "{:?}", c.argv);
-    assert_eq!(after(&c.argv, "-t"), "5399.000000");
-    assert_eq!(after(&c.argv, "-frames:v"), "3");
-    assert!(after(&c.argv, "-vf").ends_with(",tile=layout=10x6"));
+    assert!(!steps[0].argv.iter().any(|a| a == "-ss"), "{:?}", steps[0].argv);
+    assert_eq!(after(&steps[0].argv, "-t"), "239.000000");
+    assert_eq!(after(&steps[0].argv, "-frames:v"), "120");
+    assert_eq!(after(&steps[1].argv, "-ss"), "5277.000000");
+    assert_eq!(after(&steps[1].argv, "-t"), "122.000000");
+    assert_eq!(after(&steps[1].argv, "-frames:v"), "60");
+    assert_eq!(after(&steps[2].argv, "-frames:v"), "3");
+    assert!(after(&steps[2].argv, "-filter_complex").ends_with(",tile=layout=10x6[s]"));
     // A strip that does not fill its last sheet still writes it.
     let short = stills((0..61).map(|i| i * 2 * S).collect(), Some(10), Some(320));
     assert_eq!(short.stills.as_ref().unwrap().sheets(), 2);
-    assert_eq!(after(&linux(&short).unwrap().argv, "-frames:v"), "2");
+    let c = linux(&short).unwrap();
+    assert_eq!(after(&c.argv, "-frames:v"), "2");
+    assert!(after(&c.argv, "-vf").ends_with(",tile=layout=10x6"));
 }
 
 /// H.264 480 pixels high with stereo AAC from the first audio stream, if
@@ -223,7 +340,8 @@ fn a_clip_is_h264_480_high_with_stereo_aac() {
     ]));
     for release in RELEASES {
         for os in OSES {
-            let c = on(&spec, release, os, &names(FILTERS), &names(ENCODERS), &names(MUXERS)).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            let steps = on(&spec, release, os, &names(FILTERS), &names(ENCODERS), &names(MUXERS)).unwrap_or_else(|e| panic!("{release} {os:?}: {e:?}"));
+            let [c] = &steps[..] else { panic!("one run: {steps:?}") };
             assert_eq!(c.argv, want, "{release} {os:?}");
         }
     }
@@ -270,6 +388,12 @@ fn a_preview_is_refused_by_what_the_build_lacks() {
     assert_eq!(refused(&still, &f, &without(ENCODERS, "libaom-av1"), &m).code, codes::ENCODER);
     assert_eq!(refused(&still, &f, &e, &without(MUXERS, "image2")).code, codes::MUXER);
     assert_eq!(refused(&still, &f, &e, &without(MUXERS, "avif")).code, codes::MUXER);
+    // Stills far apart are read in runs whose frames are joined.
+    let apart = stills(vec![S, 100 * S], Some(2), Some(320));
+    let r = refused(&apart, &without(FILTERS, "concat"), &e, &m);
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("concat")));
+    assert_eq!(refused(&apart, &f, &without(ENCODERS, "rawvideo"), &m).code, codes::ENCODER);
+    assert_eq!(refused(&apart, &f, &e, &without(MUXERS, "matroska")).code, codes::MUXER);
     assert_eq!(refused(&movie, &f, &without(ENCODERS, "libx264"), &m).code, codes::ENCODER);
     assert_eq!(refused(&movie, &f, &without(ENCODERS, "aac"), &m).code, codes::ENCODER);
     assert_eq!(refused(&movie, &f, &e, &without(MUXERS, "mp4")).code, codes::MUXER);
