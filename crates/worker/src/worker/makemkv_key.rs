@@ -173,6 +173,27 @@ impl Worker {
     /// [`Push::MakeMkvKey`]: Scryer's key, written only with disc reading on,
     /// on Linux, and when the worker has no key of its own; or, with none,
     /// the one it handed before removed.
+    /// A MakeMKV key push, from the control stream: checked, then kept as
+    /// the one pending ([`Worker::makemkv_pending`]) for the job queue to
+    /// take. It never waits on the queue, so a withdrawal is never dropped.
+    pub(super) fn hold_makemkv_key(&self, key: Option<MakeMkvKey>, att: &Bytes) {
+        let push = Push::MakeMkvKey { key };
+        if let Err(e) = scryer_transcode_link::messages::validate_push(&push, att) {
+            return self.log.warn("worker::job", format!("a malformed push was refused: {e}"));
+        }
+        let Push::MakeMkvKey { key } = push else { return };
+        *self.makemkv_pending.locked() = Some(key);
+        self.makemkv_key_now.notify_one();
+    }
+
+    /// Takes the pending MakeMKV key push, if any.
+    pub(super) async fn take_pending_makemkv_key(&self) {
+        let pending = self.makemkv_pending.locked().take();
+        if let Some(key) = pending {
+            self.take_makemkv_key(key).await;
+        }
+    }
+
     pub(super) async fn take_makemkv_key(&self, key: Option<MakeMkvKey>) {
         if self.inventory.is_none() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed while disc reading is off; it is not taken");
@@ -475,6 +496,39 @@ mod tests {
 
     /// A key Scryer hands that equals another secret the log holds, then
     /// replaced or handed again, leaves that secret redacted.
+    /// A withdrawal pushed while the job queue is full is not dropped: it
+    /// waits in its own slot, the latest push winning, and the job queue
+    /// takes it.
+    #[tokio::test]
+    async fn a_withdrawal_is_taken_even_when_the_job_queue_is_full() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (dir, w, stop, captured) = worker("makemkv-key-full-queue", false, true, true).await;
+            w.take_makemkv_key(Some(key())).await;
+            assert!(settings(&dir).exists());
+            while w.queue.try_send((Push::Retain { jobs: Vec::new() }, Bytes::new())).is_ok() {}
+            w.on_push(Push::MakeMkvKey { key: Some(MakeMkvKey::parse("T-synthetic-fixture-other").unwrap()) }, Bytes::new());
+            w.on_push(Push::MakeMkvKey { key: None }, Bytes::new());
+            assert!(!captured.text().contains("a push was dropped"));
+            assert!(matches!(*w.makemkv_pending.locked(), Some(None)), "the latest push wins");
+            // A malformed one is refused and leaves the pending one.
+            w.on_push(Push::MakeMkvKey { key: Some(key()) }, Bytes::from_static(b"x"));
+            assert!(matches!(*w.makemkv_pending.locked(), Some(None)));
+
+            let rx = w.queue_rx.locked().take().unwrap();
+            let jobs = w.clone();
+            let queue = tokio::spawn(async move { jobs.job_queue(rx).await });
+            while settings(&dir).exists() || w.makemkv_pending.locked().is_some() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(w.makemkv_keyed.get(), None);
+            stop.cancel();
+            queue.await.unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_handed_key_never_unregisters_another_secret() {
         tokio::time::timeout(Duration::from_secs(60), async {
