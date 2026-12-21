@@ -158,6 +158,7 @@ mod keys;
 mod makemkv_key;
 mod optical;
 mod read;
+mod titles;
 
 struct Facts {
     optical: Option<checkin::Optical>,
@@ -1210,6 +1211,8 @@ impl Worker {
             reader: None,
             tried: vec![],
             unreadable: vec![],
+            title_scan: None,
+            titles: vec![],
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1804,6 +1807,8 @@ impl Worker {
                 reader: None,
                 tried: vec![],
                 unreadable: vec![],
+                title_scan: None,
+                titles: vec![],
             };
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(started) = me.injected_fault(&hh.job) {
@@ -1846,6 +1851,8 @@ impl Worker {
                 reader: None,
                 tried: vec![],
                 unreadable: vec![],
+                title_scan: None,
+                titles: vec![],
             },
         };
         let stuck = h.stuck.locked().take();
@@ -2016,6 +2023,8 @@ impl Worker {
             reader: None,
             tried: vec![],
             unreadable: vec![],
+            title_scan: None,
+            titles: vec![],
         }
     }
 
@@ -2093,6 +2102,11 @@ impl Worker {
                             Some(read) => self.read_disc(h, run, read, dir, report).await,
                             None => PassEnd::PassRefused,
                         },
+                        PassKind::DiscTitleScan => self.scan_titles(h, run, dir, report).await,
+                        PassKind::DiscTitleRead => match &spec.title_read {
+                            Some(read) => self.read_titles(h, run, read, dir, report).await,
+                            None => PassEnd::PassRefused,
+                        },
                         // A drive job runs disc passes only.
                         PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => {
                             PassEnd::PassRefused
@@ -2103,7 +2117,7 @@ impl Worker {
             }
             JobSource::File(cache) => cache,
         };
-        if matches!(spec.kind, PassKind::DiscNavigation | PassKind::DiscRead) {
+        if spec.kind.is_drive() {
             report.end = PassEnd::PassRefused;
             return;
         }
@@ -2311,9 +2325,13 @@ impl Worker {
                     Ok(Resolved::Preview(steps, retries, outputs))
                 })
             }
-            PassKind::Transcode | PassKind::Remux | PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Unknown => {
-                guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass)
-            }
+            PassKind::Transcode
+            | PassKind::Remux
+            | PassKind::DiscNavigation
+            | PassKind::DiscRead
+            | PassKind::DiscTitleScan
+            | PassKind::DiscTitleRead
+            | PassKind::Unknown => guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass),
         };
         let resolved = match resolved {
             Ok(r) => r,
@@ -3206,6 +3224,7 @@ mod tests {
                 length_us: None,
                 compare: None,
                 disc_read: None,
+                title_read: None,
                 stills: None,
                 preview_clip: None,
             };
@@ -3285,6 +3304,7 @@ mod tests {
                 length_us: None,
                 compare: None,
                 disc_read: None,
+                title_read: None,
                 stills: None,
                 preview_clip: None,
             };

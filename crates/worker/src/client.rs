@@ -462,7 +462,7 @@ impl Links {
     ) -> anyhow::Result<Option<u64>> {
         let mut crc = crc64(&[]);
         // Feed the digest in file order, before concurrent sends or retries.
-        let mut digest = matches!(target, Target::Disc { .. }).then(|| Box::new(blake3::Hasher::new()));
+        let mut digest = matches!(target, Target::Disc { .. } | Target::Title { .. }).then(|| Box::new(blake3::Hasher::new()));
         let mut spare: Vec<Vec<u8>> = Vec::new();
         let mut offset = 0u64;
         let mut puts = JoinSet::new();
