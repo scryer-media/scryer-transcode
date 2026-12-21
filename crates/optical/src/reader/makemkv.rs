@@ -13,7 +13,8 @@
 //! operator gave it; the key Scryer handed, written into the worker's own
 //! home. A key is never written into the operator's settings. Elsewhere
 //! MakeMKV keeps its registration where no file here can tell, so only the
-//! operator's statement counts (`stated_registered`), and no key is taken.
+//! operator's statement counts (`stated_registered`), no key is taken, and
+//! the check-in sends no `registration`.
 //!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
 //! refuses `dev:<device>`. So each read first runs `makemkvcon -r --cache=1
@@ -161,6 +162,21 @@ impl MakeMkv {
         }
     }
 
+    /// [`ReaderAdapter::check`], on Linux or elsewhere. `registration` is
+    /// sent only where the worker can take a key (Linux); elsewhere it is
+    /// absent, so a core never hands one there.
+    fn check_on(&self, linux: bool) -> Reader {
+        let source = self.registration_on(linux).1;
+        let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
+            ReaderMissing::Executable
+        } else if source == Registration::None {
+            ReaderMissing::Registration
+        } else {
+            ReaderMissing::None
+        };
+        Reader { kind: ReaderKind::MakeMkv, version: None, ready: missing == ReaderMissing::None, missing, registration: linux.then_some(source) }
+    }
+
     /// Whether a registration is present ([`MakeMkv::registration`]).
     pub fn registered(&self) -> bool {
         self.registration().1 != Registration::None
@@ -184,14 +200,7 @@ impl ReaderAdapter for MakeMkv {
     }
 
     fn check(&self) -> Reader {
-        let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
-            ReaderMissing::Executable
-        } else if !self.registered() {
-            ReaderMissing::Registration
-        } else {
-            ReaderMissing::None
-        };
-        Reader { kind: ReaderKind::MakeMkv, version: None, ready: missing == ReaderMissing::None, missing, registration: Some(self.registration().1) }
+        self.check_on(cfg!(target_os = "linux"))
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
@@ -727,7 +736,26 @@ TCOUNT:0
         assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await.end, PassEnd::PassDone);
         assert_eq!(std::fs::read_to_string(exe.with_extension("sh.home")).unwrap().trim_end(), expected.to_str().unwrap());
         let source = adapter.check().registration;
-        assert_eq!(source, Some(if cfg!(target_os = "linux") { Registration::Core } else { Registration::Worker }));
+        assert_eq!(source, cfg!(target_os = "linux").then_some(Registration::Core));
+    }
+
+    /// The check-in says where a registration comes from only where a key
+    /// can be taken; elsewhere it is absent, registered or not, and whether
+    /// one is present shows in `missing` alone.
+    #[test]
+    fn the_registration_is_sent_only_where_a_key_can_be_taken() {
+        let (dir, exe) = stand_in_makemkv("makemkv-check-platform", 0);
+        let bare = home_with(&dir, "bare", "app_DestinationType = \"2\"\n");
+        for stated in [false, true] {
+            let adapter = MakeMkv { executable: exe.clone(), home: Some(bare.clone()), stated_registered: stated, keyed: KeyHome::default() };
+            let linux = adapter.check_on(true);
+            assert_eq!((linux.registration, linux.missing), (Some(Registration::None), ReaderMissing::Registration), "stated {stated}");
+            let elsewhere = adapter.check_on(false);
+            assert_eq!(elsewhere.registration, None, "stated {stated}");
+            assert_eq!(elsewhere.missing, if stated { ReaderMissing::None } else { ReaderMissing::Registration });
+            assert!(!serde_json::to_string(&elsewhere).unwrap().contains("\"registration\":"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
