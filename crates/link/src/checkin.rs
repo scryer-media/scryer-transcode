@@ -890,7 +890,7 @@ impl Status {
             match state {
                 JobState::Running { job, .. } if crate::api::valid_id(job) && seen.insert(job) => {}
                 JobState::Unknown => {}
-                _ => return Err(bad("invalid or duplicate held job")),
+                JobState::Running { .. } | JobState::Idle => return Err(bad("invalid or duplicate held job")),
             }
         }
         if matches!(self.job, JobState::Running { .. }) && !self.held_jobs().contains(&self.job) {

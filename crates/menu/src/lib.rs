@@ -676,7 +676,7 @@ fn looks<'a>(page: &'a MenuPage, budget: &mut Budget) -> Result<Looks<'a>, Rende
                 (ButtonState::Normal, _) => normal.clone(),
                 (ButtonState::Selected, Some(highlight)) => subpicture_palette(&subpicture.palette, &highlight.selected).ok_or_else(|| refused.clone())?,
                 (ButtonState::Activated, Some(highlight)) => subpicture_palette(&subpicture.palette, &highlight.activated).ok_or_else(|| refused.clone())?,
-                (_, None) => continue,
+                (ButtonState::Selected | ButtonState::Activated, None) => continue,
             };
             budget.charge(image_bytes(cut.width, cut.height))?;
             let image = MenuImage { width: cut.width, height: cut.height, palette, pixels: pixels.clone() };

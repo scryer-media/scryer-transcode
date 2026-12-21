@@ -217,7 +217,7 @@ fn eject_checked(current: &Drive, generation: u64, eject: impl FnOnce() -> std::
     match current.state {
         DriveState::Empty => return Err("OPTICAL_DISC_REMOVED"),
         DriveState::PermissionDenied => return Err("OPTICAL_DRIVE_PERMISSION_DENIED"),
-        _ => {}
+        DriveState::Loading | DriveState::Ready | DriveState::Reading | DriveState::Unavailable | DriveState::Faulted | DriveState::Unknown => {}
     }
     if current.generation != generation {
         return Err("OPTICAL_DISC_CHANGED");

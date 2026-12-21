@@ -211,7 +211,7 @@ impl<P: Platform> Volumes<P> {
         let mut mounted = None;
         let insertion = match &seen.medium {
             Medium::Mounted { insertion, .. } => Some(*insertion),
-            _ => None,
+            Medium::Empty | Medium::Loading | Medium::Faulted | Medium::PermissionDenied | Medium::Unavailable => None,
         };
         if insertion.is_some() && insertion != track.insertion {
             track.generation += 1;

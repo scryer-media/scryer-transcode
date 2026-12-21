@@ -64,7 +64,7 @@ fn describe(id: String, media: Option<Media>) -> Drive {
             (Access::Allowed, Some(true), _) | (Access::Allowed, None, Some(Tray::Ready)) => DriveState::Ready,
             (Access::Allowed, None, Some(Tray::Loading)) => DriveState::Loading,
             (Access::Allowed, None, Some(Tray::Faulted)) => DriveState::Faulted,
-            _ => DriveState::Unavailable,
+            (Access::Unavailable, _, _) | (Access::Allowed, None, None) => DriveState::Unavailable,
         };
     }
     drive

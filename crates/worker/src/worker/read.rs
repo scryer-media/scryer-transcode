@@ -354,7 +354,7 @@ async fn usable(inv: &Inventory, kind: ReaderKind, format: DiscFormat) -> Result
         return Err(match state.missing {
             ReaderMissing::Keys => PassEnd::PassReaderKeysMissing,
             ReaderMissing::Registration => PassEnd::PassReaderRegistrationRequired,
-            _ => PassEnd::PassReaderUnavailable,
+            ReaderMissing::None | ReaderMissing::Executable | ReaderMissing::Unknown => PassEnd::PassReaderUnavailable,
         });
     }
     if !adapter.reads(format) {

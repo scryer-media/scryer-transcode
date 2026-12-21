@@ -940,7 +940,19 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         Push::MakeMkvKey { key } if key.as_ref().is_some_and(|k| !k.is_valid()) || !attachment.is_empty() => {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid MakeMKV key"))
         }
-        _ => Ok(()),
+        Push::Job { .. }
+        | Push::Pass { .. }
+        | Push::Eject { .. }
+        | Push::KeyFiles { .. }
+        | Push::MakeMkvKey { .. }
+        | Push::Cancel { .. }
+        | Push::Retain { .. }
+        | Push::Recheck
+        | Push::LogLevel { .. }
+        | Push::ReleaseParked { .. }
+        | Push::Trial { .. }
+        | Push::CancelTrial { .. }
+        | Push::Unknown => Ok(()),
     }
 }
 

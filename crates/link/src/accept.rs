@@ -454,7 +454,7 @@ impl Leases {
             PassKind::Stills if previews => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
             PassKind::PreviewClip if previews => RunTargets::Clip,
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
-            _ => return None,
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => return None,
         })
     }
 
@@ -960,7 +960,16 @@ pub async fn take_worker_report<H: Handler + ?Sized>(
             .await
         }
         Authorized::Metrics => async { handler.metrics(who, MetricsSnapshot::decode(&crate::body::read_body(body, MAX_METRICS_BODY).await?)?) }.await,
-        _ => return None,
+        Authorized::CheckIn
+        | Authorized::Heartbeat
+        | Authorized::Log
+        | Authorized::Control
+        | Authorized::Read { .. }
+        | Authorized::Crcs { .. }
+        | Authorized::UploadBlock { .. }
+        | Authorized::UploadFinish { .. }
+        | Authorized::Report { .. }
+        | Authorized::KeyFile { .. } => return None,
     })
 }
 
