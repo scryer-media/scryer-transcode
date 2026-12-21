@@ -76,8 +76,9 @@ pub fn valid_held(ids: &[String]) -> bool {
     ids.len() <= MAX_KEY_FILES && ids.iter().enumerate().all(|(i, id)| crate::api::valid_id(id) && !ids[..i].contains(id))
 }
 
-/// Shortest MakeMKV registration key taken.
-pub const MIN_MAKEMKV_KEY: usize = 4;
+/// Shortest MakeMKV registration key taken: the shortest secret the log
+/// redacts ([`crate::log::MIN_SECRET`]), so a key taken is never logged.
+pub const MIN_MAKEMKV_KEY: usize = crate::log::MIN_SECRET;
 /// Longest MakeMKV registration key taken.
 pub const MAX_MAKEMKV_KEY: usize = 128;
 
@@ -174,9 +175,13 @@ mod tests {
         assert!(!format!("{:?}", Some(key.clone())).contains("synthetic"));
         assert_eq!(serde_json::to_string(&key).unwrap(), "\"T-synthetic-fixture_@.+/=\"");
         assert!(MakeMkvKey::parse(&"T".repeat(MAX_MAKEMKV_KEY)).is_some());
+        // Every key taken is long enough for the log to redact it.
+        assert_eq!(MIN_MAKEMKV_KEY, crate::log::MIN_SECRET);
+        assert!(MakeMkvKey::parse(&"T".repeat(MIN_MAKEMKV_KEY)).is_some());
         for bad in [
             "".to_string(),
             "T-x".into(),
+            "T".repeat(MIN_MAKEMKV_KEY - 1),
             "T".repeat(MAX_MAKEMKV_KEY + 1),
             "T-synthetic fixture".into(),
             "T-synthetic\"fixture".into(),
