@@ -1104,6 +1104,26 @@ MSG:5070,0,1,\"Backup done\",\"%1\",\"x\"
 MSG:5081,0,1,\"Backup done.\",\"%1\",\"x\"
 ";
 
+    /// The robot lines of a captured run that backed up a whole disc and
+    /// exited 0 (texts shortened, each code once).
+    const GOOD_RUN: &str = "\
+MSG:1005,0,1,\"MakeMKV started\",\"%1\",\"x\"
+MSG:1011,0,1,\"Using LibreDrive mode\",\"%1\",\"x\"
+MSG:5072,0,1,\"Backing up disc into folder\",\"%1\",\"x\"
+MSG:5085,0,0,\"Loaded content hash table\",\"%1\",\"x\"
+PRGV:65535,65524,65536
+MSG:5070,0,1,\"Backup done\",\"%1\",\"x\"
+MSG:5081,0,1,\"Backup done.\",\"%1\",\"x\"
+";
+
+    #[tokio::test]
+    async fn a_whole_disc_backup_is_done_with_its_files_named_as_written() {
+        assert_eq!(heard(GOOD_RUN), Said::default());
+        let copied = copy_printing("makemkv-whole", GOOD_RUN).await;
+        let file = FileResult { path: "BDMV/STREAM/00002.m2ts".into(), complete: true, bytes_unreadable: None };
+        assert_eq!(copied, Copied::done(vec![file]));
+    }
+
     fn heard(lines: &str) -> Said {
         let listed = target().listed;
         let mut said = Said::default();
