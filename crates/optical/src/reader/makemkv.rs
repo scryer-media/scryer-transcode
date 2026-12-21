@@ -1,9 +1,18 @@
 //! MakeMKV: the vendor's `makemkvcon`, unmodified, for Blu-ray and UHD.
 //!
-//! `makemkvcon backup --decrypt --noscan -r --progress=-same dev:<device> <into>`
+//! `makemkvcon backup --decrypt --noscan -r --progress=-same disc:<index> <into>`
 //! with `HOME` set to the folder whose `.MakeMKV/settings.conf` was read for
 //! the registration. It is run only for a read, only with a registration
 //! present; never for a version, a check or a probe.
+//!
+//! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
+//! refuses `dev:<device>`. So each read first runs `makemkvcon -r --cache=1
+//! info disc:9999`, which lists the drives without opening a disc, within
+//! [`LISTING_BOUND`], and takes the index of the one `DRV:` line whose device
+//! field is the drive's device path, byte for byte ([`Listing`]). A device
+//! it does not list, lists more than once, or a listing that cannot be read
+//! ends the read [`PassEnd::PassReaderDriveUnresolved`]: never a guess, never
+//! another drive.
 //!
 //! It reports nothing per file and documents no message or exit codes. It
 //! can exit 0 after it failed to save a file, or after it skipped every
@@ -15,9 +24,10 @@
 //! is carried on the pass. Message text is never read; of a message's
 //! fields only its code, and the file a [`SKIPPED`] message names, are.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing};
@@ -72,6 +82,17 @@ const MAX_TREE_DEPTH: usize = 32;
 
 /// The largest settings file read for the registration.
 const MAX_SETTINGS: u64 = 256 * 1024;
+
+/// How long the drive listing may take: it scans every drive slot.
+pub const LISTING_BOUND: Duration = Duration::from_secs(120);
+
+/// The most `DRV:` lines a listing may give. MakeMKV 2.1 lists 16 slots,
+/// empty ones included; more ends the read rather than be searched.
+const MAX_LISTED_DRIVES: usize = 64;
+
+/// The arguments of the drive listing. `disc:9999` names no drive, so
+/// MakeMKV lists the drives and opens none.
+const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
 
 #[derive(Debug, Clone)]
 pub struct MakeMkv {
@@ -128,19 +149,34 @@ impl ReaderAdapter for MakeMkv {
     }
 
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {
+        self.copy_within(drive, into, events, cancel, LISTING_BOUND)
+    }
+}
+
+impl MakeMkv {
+    /// [`ReaderAdapter::copy`], the drive listing held to `listing_bound`.
+    fn copy_within(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken, listing_bound: Duration) -> Copy {
         // Never started without a registration, by any path.
         if !self.registered() {
             return Box::pin(async { Copied::ended(PassEnd::PassReaderRegistrationRequired) });
         }
-        let mut device = OsString::from("dev:");
-        device.push(&drive.device);
-        let args: Vec<OsString> =
-            ["backup", "--decrypt", "--noscan", "-r", "--progress=-same"].into_iter().map(OsString::from).chain([device, into.into()]).collect();
-        let env: Vec<(&str, PathBuf)> = self.home.iter().map(|h| ("HOME", h.clone())).collect();
-        let cmd = reader_command(&self.executable, &args, &env, false);
-        let recording = Recording::of(into, &drive.drive);
+        let env: Vec<(&'static str, PathBuf)> = self.home.iter().map(|h| ("HOME", h.clone())).collect();
+        let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
+        let listing_cmd = reader_command(&self.executable, &listing_args, &env, false);
+        let (executable, device, drive_id) = (self.executable.clone(), drive.device.clone().into_os_string(), drive.drive.clone());
         let (into, listed_bytes, listed) = (into.to_path_buf(), drive.listed_bytes, drive.listed.clone());
         Box::pin(async move {
+            let index = match drive_index(listing_cmd, Recording::of(&into, &drive_id), &cancel, &device, listing_bound).await {
+                Ok(index) => index,
+                Err(ended) => return ended,
+            };
+            let args: Vec<OsString> = ["backup", "--decrypt", "--noscan", "-r", "--progress=-same"]
+                .into_iter()
+                .map(OsString::from)
+                .chain([OsString::from(format!("disc:{index}")), into.clone().into_os_string()])
+                .collect();
+            let cmd = reader_command(&executable, &args, &env, false);
+            let recording = Recording::of(&into, &drive_id);
             let (mut said, mut copying) = (Said::default(), false);
             let (ran, stderr) = run(cmd, recording, &cancel, |line| {
                 // Before the copy progresses, any robot line shows it working.
@@ -170,6 +206,125 @@ impl ReaderAdapter for MakeMkv {
             Copied { said: stderr, ..copied }
         })
     }
+}
+
+/// Why a drive could not be named by MakeMKV's own index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unresolved {
+    /// No listed drive has the device path.
+    NotListed,
+    /// More than one listed drive has it: which one is the drive cannot be
+    /// told.
+    Ambiguous,
+    /// A `DRV:` line could not be read, or there were more than
+    /// [`MAX_LISTED_DRIVES`].
+    Malformed,
+    /// The listing exited with a failure or wrote an overlong line.
+    ListingFailed,
+    /// The listing did not end within its bound and was stopped.
+    ListingTimedOut,
+}
+
+impl Unresolved {
+    fn end(self) -> PassEnd {
+        match self {
+            Unresolved::NotListed | Unresolved::Ambiguous | Unresolved::Malformed | Unresolved::ListingFailed | Unresolved::ListingTimedOut => {
+                PassEnd::PassReaderDriveUnresolved
+            }
+        }
+    }
+}
+
+/// MakeMKV's index for `device`, from its drive listing run as `cmd`
+/// within `bound`; otherwise how the read ends, with the listing's standard
+/// error for the log.
+async fn drive_index(
+    cmd: tokio::process::Command,
+    recording: Option<Recording>,
+    cancel: &CancellationToken,
+    device: &OsStr,
+    bound: Duration,
+) -> Result<u32, Copied> {
+    let mut listing = Listing::default();
+    // Stopped through its own token, so a stop at the bound reaps it the
+    // way a cancel does.
+    let stop = cancel.child_token();
+    let (ran, stderr) = {
+        let listed = run(cmd, recording, &stop, |line| listing.hear(line, device));
+        tokio::pin!(listed);
+        tokio::select! {
+            ran = &mut listed => ran,
+            () = tokio::time::sleep(bound) => {
+                stop.cancel();
+                listed.await
+            }
+        }
+    };
+    let result = match ran {
+        Ran::Cancelled if cancel.is_cancelled() => return Err(Copied { said: stderr, ..Copied::ended(PassEnd::PassCancelled) }),
+        Ran::Cancelled => Err(Unresolved::ListingTimedOut),
+        Ran::NotStarted => return Err(Copied { said: stderr, ..Copied::ended(PassEnd::PassReaderUnavailable) }),
+        Ran::Overlong => Err(Unresolved::ListingFailed),
+        Ran::Exited(Some(status)) if status.success() => listing.index(),
+        Ran::Exited(_) => Err(Unresolved::ListingFailed),
+    };
+    result.map_err(|why| Copied { said: stderr, ..Copied::ended(why.end()) })
+}
+
+/// What a drive listing has said so far about one device.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Listing {
+    /// `DRV:` lines heard.
+    drives: usize,
+    /// The index of the first drive with the device path.
+    found: Option<u32>,
+    /// Set once the listing cannot give an index, whatever follows.
+    refused: Option<Unresolved>,
+}
+
+impl Listing {
+    /// Takes in one output line. Only `DRV:` lines are read; of a line's
+    /// fields only the index and the device path are.
+    fn hear(&mut self, line: &str, device: &OsStr) {
+        if self.refused.is_some() || !line.starts_with("DRV:") {
+            return;
+        }
+        self.drives += 1;
+        if self.drives > MAX_LISTED_DRIVES {
+            self.refused = Some(Unresolved::Malformed);
+            return;
+        }
+        let Some((index, path)) = drive_line(line) else {
+            self.refused = Some(Unresolved::Malformed);
+            return;
+        };
+        // An empty slot lists no device; a device matches by its exact path.
+        if path.is_empty() || OsStr::new(&path) != device {
+            return;
+        }
+        if self.found.is_some() {
+            self.refused = Some(Unresolved::Ambiguous);
+        } else {
+            self.found = Some(index);
+        }
+    }
+
+    fn index(self) -> Result<u32, Unresolved> {
+        match (self.refused, self.found) {
+            (Some(why), _) => Err(why),
+            (None, Some(index)) => Ok(index),
+            (None, None) => Err(Unresolved::NotListed),
+        }
+    }
+}
+
+/// `DRV:<index>,<state>,<flags>,<flags>,"<drive>","<disc>","<device>"`: the
+/// index and the device path. None when malformed or overlong.
+fn drive_line(line: &str) -> Option<(u32, String)> {
+    let mut fields = robot_fields(line, "DRV:")?;
+    let index = fields.first()?.parse().ok()?;
+    let device = fields.get_mut(6).map(std::mem::take)?;
+    Some((index, device))
 }
 
 /// `PRGV:<current>,<total>,<max>`: `total` of `max` for the whole job,
@@ -244,10 +399,16 @@ fn message(line: &str) -> Option<PassEnd> {
 }
 
 /// The comma-separated fields of a `MSG:` line: code, flags, count, the
-/// message, its format, then its parameters. A field may be quoted, with a
-/// quote inside written `\"` or `""`. None when malformed or overlong.
+/// message, its format, then its parameters.
 fn fields(line: &str) -> Option<Vec<String>> {
-    let rest = line.trim_end_matches(['\r', '\n']).strip_prefix("MSG:")?;
+    robot_fields(line, "MSG:")
+}
+
+/// The comma-separated fields of a robot line tagged `tag`. A field may be
+/// quoted, with a quote inside written `\"` or `""`. None when malformed or
+/// overlong.
+fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
+    let rest = line.trim_end_matches(['\r', '\n']).strip_prefix(tag)?;
     if rest.len() > MAX_MESSAGE {
         return None;
     }
@@ -319,18 +480,38 @@ mod tests {
         home
     }
 
-    /// A stand-in `makemkvcon` that records its arguments and `HOME`,
-    /// prints robot lines and writes a tree into its last argument.
+    /// The drive listing of a captured MakeMKV 2.1 run (one drive, then
+    /// empty slots), its names made synthetic, the drive at
+    /// [`target`]'s device.
+    const LISTING: &str = "\
+MSG:1005,0,1,\"MakeMKV started\",\"%1 started\",\"x\"
+DRV:0,2,999,12,\"BD-RE SYNTHETIC DRIVE 1.00\",\"SYNTHETIC_DISC\",\"/dev/sr-synthetic-fixture\"
+DRV:1,256,999,0,\"\",\"\",\"\"
+DRV:2,256,999,0,\"\",\"\",\"\"
+MSG:5010,0,0,\"Failed to open disc\",\"Failed to open disc\"
+TCOUNT:0
+";
+
+    /// A script prefix answering the drive listing with `listing`, its
+    /// arguments recorded, then exiting `status`; any other run goes on.
+    fn listing_branch(listing: &str, status: i32) -> String {
+        format!("if [ \"$3\" = info ]; then\nprintf '%s\\n' \"$@\" > \"$0.listing\"\ncat <<'EOF'\n{listing}EOF\nexit {status}\nfi\n")
+    }
+
+    /// A stand-in `makemkvcon` that answers the listing with [`LISTING`],
+    /// and for the backup records its arguments and `HOME`, prints robot
+    /// lines and writes a tree into its last argument.
     fn stand_in_makemkv(name: &str, status: i32) -> (PathBuf, PathBuf) {
         let script = format!(
-            "printf '%s\\n' \"$@\" > \"$0.args\"\nprintf '%s\\n' \"$HOME\" > \"$0.home\"\nenv > \"$0.env\"\n\
+            "{}printf '%s\\n' \"$@\" > \"$0.args\"\nprintf '%s\\n' \"$HOME\" > \"$0.home\"\nenv > \"$0.env\"\n\
              for into; do :; done\n\
              echo 'MSG:5085,0,0,\"Loaded content hash table\",\"%1\",\"x\"'\n\
              echo 'PRGV:0,0,65536'\necho 'PRGV:100,32768,65536'\necho 'PRGV:200,65536,65536'\n\
              mkdir -p \"$into/BDMV/STREAM\" \"$into/CERTIFICATE\"\n\
              printf 'abc' > \"$into/BDMV/STREAM/00001.m2ts\"\nprintf 'navigation' > \"$into/BDMV/index.bdmv\"\n\
              ln -s /etc/passwd \"$into/BDMV/STREAM/link.m2ts\"\n\
-             exit {status}\n"
+             exit {status}\n",
+            listing_branch(LISTING, 0)
         );
         stand_in(name, &script)
     }
@@ -365,10 +546,10 @@ mod tests {
             ]
         );
         let args = std::fs::read_to_string(exe.with_extension("sh.args")).unwrap();
-        assert_eq!(
-            args.lines().collect::<Vec<_>>(),
-            ["backup", "--decrypt", "--noscan", "-r", "--progress=-same", "dev:/dev/sr-synthetic-fixture", into.to_str().unwrap()]
-        );
+        assert_eq!(args.lines().collect::<Vec<_>>(), ["backup", "--decrypt", "--noscan", "-r", "--progress=-same", "disc:0", into.to_str().unwrap()]);
+        // The drive was named by the listing, which opens no disc.
+        let listing = std::fs::read_to_string(exe.with_extension("sh.listing")).unwrap();
+        assert_eq!(listing.lines().collect::<Vec<_>>(), LISTING_ARGS);
         assert_eq!(std::fs::read_to_string(exe.with_extension("sh.home")).unwrap().trim_end(), home.to_str().unwrap());
         // A minimal environment: HOME and what the shell sets itself.
         let env = std::fs::read_to_string(exe.with_extension("sh.env")).unwrap();
@@ -396,6 +577,7 @@ mod tests {
         assert!(!unregistered.check().ready);
         assert_eq!(unregistered.copy(&target(), &dir.join("tree"), tx, CancellationToken::new()).await.end, PassEnd::PassReaderRegistrationRequired);
         assert!(!exe.with_extension("sh.args").exists(), "MakeMKV ran without a registration");
+        assert!(!exe.with_extension("sh.listing").exists(), "MakeMKV listed drives without a registration");
     }
 
     #[test]
@@ -407,7 +589,7 @@ mod tests {
         assert!(!adapter.reads(DiscFormat::Dvd) && adapter.reads(DiscFormat::BluRay));
         let missing = MakeMkv { executable: dir.join("absent"), home: None, stated_registered: true };
         assert_eq!(missing.check().missing, ReaderMissing::Executable);
-        assert!(!exe.with_extension("sh.args").exists(), "a check ran MakeMKV");
+        assert!(!exe.with_extension("sh.args").exists() && !exe.with_extension("sh.listing").exists(), "a check ran MakeMKV");
     }
 
     #[test]
@@ -436,8 +618,10 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
     /// A stand-in that prints `lines`, writes the second stream only and
     /// exits 0.
     fn stand_in_printing(name: &str, lines: &str) -> (PathBuf, PathBuf) {
-        let script =
-            format!("for into; do :; done\ncat <<'EOF'\n{lines}EOF\nmkdir -p \"$into/BDMV/STREAM\"\nprintf 'abc' > \"$into/BDMV/STREAM/00002.m2ts\"\nexit 0\n");
+        let script = format!(
+            "{}for into; do :; done\ncat <<'EOF'\n{lines}EOF\nmkdir -p \"$into/BDMV/STREAM\"\nprintf 'abc' > \"$into/BDMV/STREAM/00002.m2ts\"\nexit 0\n",
+            listing_branch(LISTING, 0)
+        );
         stand_in(name, &script)
     }
 
@@ -583,11 +767,134 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         assert_eq!(heard(&format!("{}{FAILED_OPEN_RUN}", only(FAILED_RUN, &["2003"]))).end, Some(PassEnd::PassReaderReadError));
         // With no message at all, an empty or missing tree is no copy.
         for (name, body) in [("makemkv-empty-tree", "for into; do :; done\nmkdir -p \"$into\"\nexit 0\n"), ("makemkv-no-tree", "exit 0\n")] {
-            let (dir, exe) = stand_in(name, body);
+            let (dir, exe) = stand_in(name, &format!("{}{body}", listing_branch(LISTING, 0)));
             let into = dir.join("tree");
             let adapter = MakeMkv { executable: exe, home: Some(registered_home(&dir)), stated_registered: true };
             let (tx, _rx) = crate::reader::events();
             assert_eq!(adapter.copy(&target(), &into, tx, CancellationToken::new()).await, Copied::ended(PassEnd::PassReaderFailed), "{name}");
         }
+    }
+
+    const DEVICE: &str = "/dev/sr-synthetic-fixture";
+
+    fn drv(index: u32, device: &str) -> String {
+        let state = if device.is_empty() { 256 } else { 2 };
+        format!("DRV:{index},{state},999,0,\"SYNTHETIC DRIVE {index}\",\"SYNTHETIC_DISC\",\"{device}\"\n")
+    }
+
+    fn listed(lines: &str) -> Result<u32, Unresolved> {
+        let mut listing = Listing::default();
+        for line in lines.lines() {
+            listing.hear(line, OsStr::new(DEVICE));
+        }
+        listing.index()
+    }
+
+    #[test]
+    fn the_drive_is_named_by_the_index_of_its_exact_device_path_only() {
+        assert_eq!(listed(LISTING), Ok(0));
+        // Not first, among empty slots and other drives.
+        let several = format!("{}{}{}{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, ""), drv(2, "/dev/sr-synthetic-third"), drv(3, DEVICE), drv(4, ""));
+        assert_eq!(listed(&several), Ok(3));
+        // Empty slots, other drives, a prefix or an extension of the path,
+        // and the path in the drive's name are no match.
+        let others = format!(
+            "{}{}{}{}DRV:4,2,999,0,\"{DEVICE}\",\"{DEVICE}\",\"/dev/sr-synthetic-elsewhere\"\n",
+            drv(0, ""),
+            drv(1, "/dev/sr-synthetic-other"),
+            drv(2, "/dev/sr-synthetic"),
+            drv(3, "/dev/sr-synthetic-fixture0"),
+        );
+        assert_eq!(listed(&others), Err(Unresolved::NotListed));
+        assert_eq!(listed(""), Err(Unresolved::NotListed));
+        assert_eq!(listed("MSG:5010,0,0,\"Failed to open disc\"\nTCOUNT:0\n"), Err(Unresolved::NotListed));
+        // Two drives with the path: which is the drive cannot be told.
+        assert_eq!(listed(&format!("{}{}{}", drv(0, DEVICE), drv(1, ""), drv(5, DEVICE))), Err(Unresolved::Ambiguous));
+        // A quoted path is read by its quoting.
+        assert_eq!(listed("DRV:7,2,999,0,\"a,\\\"b\\\"\",\"c,d\",\"/dev/sr-synthetic-fixture\"\r\n"), Ok(7));
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_listing_names_no_drive() {
+        for bad in [
+            "DRV:x,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:-1,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:99999999999,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:0,2,999,0,\"d\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:0,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture",
+        ] {
+            // Malformed anywhere, even beside a good line for the drive.
+            assert_eq!(listed(&format!("{}{bad}\n", drv(0, DEVICE))), Err(Unresolved::Malformed), "{bad}");
+            assert_eq!(listed(&format!("{bad}\n{}", drv(0, DEVICE))), Err(Unresolved::Malformed), "{bad}");
+        }
+        let overlong = format!("DRV:0,2,999,0,\"{}\",\"n\",\"{DEVICE}\"\n", "x".repeat(MAX_MESSAGE));
+        assert_eq!(listed(&overlong), Err(Unresolved::Malformed));
+        let mut many = drv(0, DEVICE);
+        for index in 1..MAX_LISTED_DRIVES as u32 {
+            many.push_str(&drv(index, ""));
+        }
+        assert_eq!(listed(&many), Ok(0));
+        many.push_str(&drv(MAX_LISTED_DRIVES as u32, ""));
+        assert_eq!(listed(&many), Err(Unresolved::Malformed));
+    }
+
+    /// A copy by a stand-in that answers the listing with `listing` and
+    /// exits `status`, and backs up as [`stand_in_printing`] does.
+    async fn copy_listing(name: &str, listing: &str, status: i32) -> (Copied, PathBuf) {
+        let body = format!(
+            "{}for into; do :; done\nprintf '%s\\n' \"$@\" > \"$0.args\"\nmkdir -p \"$into/BDMV\"\nprintf 'x' > \"$into/BDMV/index.bdmv\"\nexit 0\n",
+            listing_branch(listing, status)
+        );
+        let (dir, exe) = stand_in(name, &body);
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(registered_home(&dir)), stated_registered: true };
+        let (tx, _rx) = crate::reader::events();
+        (adapter.copy(&target(), &into, tx, CancellationToken::new()).await, exe)
+    }
+
+    fn backup_source(exe: &Path) -> Option<String> {
+        std::fs::read_to_string(exe.with_extension("sh.args")).ok().and_then(|args| args.lines().nth(5).map(str::to_owned))
+    }
+
+    #[tokio::test]
+    async fn the_backup_reads_the_listed_index_and_never_runs_unresolved() {
+        let several = format!("{}{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, ""), drv(3, DEVICE));
+        let (copied, exe) = copy_listing("makemkv-list-third", &several, 0).await;
+        assert_eq!(copied.end, PassEnd::PassDone);
+        assert_eq!(backup_source(&exe).as_deref(), Some("disc:3"));
+
+        for (name, listing, status) in [
+            ("makemkv-list-absent", format!("{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, "")), 0),
+            ("makemkv-list-twice", format!("{}{}", drv(0, DEVICE), drv(1, DEVICE)), 0),
+            ("makemkv-list-malformed", "DRV:0,2,999,0,\"d\"\n".to_owned(), 0),
+            // A listing that failed is not read, even where it names the drive.
+            ("makemkv-list-failed", drv(0, DEVICE), 2),
+        ] {
+            let (copied, exe) = copy_listing(name, &listing, status).await;
+            assert_eq!(copied.end, PassEnd::PassReaderDriveUnresolved, "{name}");
+            assert!(copied.files.is_empty(), "{name}");
+            assert_eq!(backup_source(&exe), None, "{name}: the backup ran");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_does_not_end_is_stopped_at_its_bound() {
+        // It blocks opening a pipe nobody writes; only the bound ends it.
+        let body = "if [ \"$3\" = info ]; then\nmkfifo \"$0.fifo\"\nread never < \"$0.fifo\"\ntouch \"$0.unblocked\"\nexit 0\nfi\nprintf '%s\\n' \"$@\" > \"$0.args\"\nexit 0\n";
+        let (dir, exe) = stand_in("makemkv-list-hangs", body);
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        let adapter = MakeMkv { executable: exe.clone(), home: Some(registered_home(&dir)), stated_registered: true };
+        let (tx, _rx) = crate::reader::events();
+        let copied =
+            tokio::time::timeout(Duration::from_secs(120), adapter.copy_within(&target(), &into, tx, CancellationToken::new(), Duration::from_millis(50)))
+                .await
+                .expect("the listing was not stopped");
+        assert_eq!(copied.end, PassEnd::PassReaderDriveUnresolved);
+        assert!(!exe.with_extension("sh.unblocked").exists(), "the listing ended by itself");
+        assert!(!exe.with_extension("sh.args").exists(), "the backup ran");
+        // Its run record went with it.
+        assert!(!crate::reader::leftover::record_for(&into).unwrap().exists());
     }
 }
