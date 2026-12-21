@@ -86,7 +86,8 @@ pub struct Copied {
     /// content hash table: information carried on the pass, not a failure.
     pub hashes_unverified: bool,
     /// The end of what the reader wrote to standard error, for the log
-    /// only: never read for an outcome.
+    /// only: never read for an outcome. An adapter may add a last line of
+    /// its own saying why it ended a read it never started.
     pub said: String,
 }
 

@@ -297,6 +297,30 @@ impl Unresolved {
             }
         }
     }
+
+    /// Why, in words for the log: the one end does not tell the causes
+    /// apart.
+    fn said(self) -> &'static str {
+        match self {
+            Unresolved::NotListed => "the listing names no drive at this device",
+            Unresolved::Ambiguous => "the listing names more than one drive at this device",
+            Unresolved::Malformed => "a drive line of the listing could not be read, or it listed too many",
+            Unresolved::ListingFailed => "the listing failed or wrote an overlong line",
+            Unresolved::ListingTimedOut => "the listing did not end within its bound and was stopped",
+        }
+    }
+}
+
+/// The listing's standard error with a last line saying why no index was
+/// taken, for the log ([`Copied::said`]).
+fn said_with(mut said: String, why: Unresolved) -> String {
+    if !said.is_empty() && !said.ends_with('\n') {
+        said.push('\n');
+    }
+    said.push_str("MakeMKV drive listing: ");
+    said.push_str(why.said());
+    said.push('\n');
+    said
 }
 
 /// MakeMKV's index for `device`, from its drive listing run as `cmd`
@@ -332,7 +356,7 @@ async fn drive_index(
         Ran::Exited(Some(status)) if status.success() => listing.index(),
         Ran::Exited(_) => Err(Unresolved::ListingFailed),
     };
-    result.map_err(|why| Copied { said: stderr, ..Copied::ended(why.end()) })
+    result.map_err(|why| Copied { said: said_with(stderr, why), ..Copied::ended(why.end()) })
 }
 
 /// What a drive listing has said so far about one device.
@@ -1030,15 +1054,17 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         assert_eq!(copied.end, PassEnd::PassDone);
         assert_eq!(backup_source(&exe).as_deref(), Some("disc:3"));
 
-        for (name, listing, status) in [
-            ("makemkv-list-absent", format!("{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, "")), 0),
-            ("makemkv-list-twice", format!("{}{}", drv(0, DEVICE), drv(1, DEVICE)), 0),
-            ("makemkv-list-malformed", "DRV:0,2,999,0,\"d\"\n".to_owned(), 0),
+        for (name, listing, status, why) in [
+            ("makemkv-list-absent", format!("{}{}", drv(0, "/dev/sr-synthetic-other"), drv(1, "")), 0, Unresolved::NotListed),
+            ("makemkv-list-twice", format!("{}{}", drv(0, DEVICE), drv(1, DEVICE)), 0, Unresolved::Ambiguous),
+            ("makemkv-list-malformed", "DRV:0,2,999,0,\"d\"\n".to_owned(), 0, Unresolved::Malformed),
             // A listing that failed is not read, even where it names the drive.
-            ("makemkv-list-failed", drv(0, DEVICE), 2),
+            ("makemkv-list-failed", drv(0, DEVICE), 2, Unresolved::ListingFailed),
         ] {
             let (copied, exe) = copy_listing(name, &listing, status).await;
             assert_eq!(copied.end, PassEnd::PassReaderDriveUnresolved, "{name}");
+            // The one end, its cause told in the log.
+            assert_eq!(copied.said.lines().last(), Some(format!("MakeMKV drive listing: {}", why.said()).as_str()), "{name}");
             assert!(copied.files.is_empty(), "{name}");
             assert_eq!(backup_source(&exe), None, "{name}: the backup ran");
         }
@@ -1058,6 +1084,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
                 .await
                 .expect("the listing was not stopped");
         assert_eq!(copied.end, PassEnd::PassReaderDriveUnresolved);
+        assert_eq!(copied.said.lines().last(), Some(format!("MakeMKV drive listing: {}", Unresolved::ListingTimedOut.said()).as_str()));
         assert!(!exe.with_extension("sh.unblocked").exists(), "the listing ended by itself");
         assert!(!exe.with_extension("sh.args").exists(), "the backup ran");
         // Its run record went with it.
