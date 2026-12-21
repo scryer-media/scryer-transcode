@@ -159,6 +159,7 @@ mod makemkv_key;
 mod optical;
 mod read;
 mod titles;
+mod why;
 
 struct Facts {
     optical: Option<checkin::Optical>,
@@ -1895,18 +1896,22 @@ impl Worker {
         }
         m::passes(report.end.code()).inc();
         let done = report.end == PassEnd::PassDone;
-        let fields = vec![
-            ("end".into(), report.end.code().to_string()),
-            ("wall_ms".into(), report.wall_ms.to_string()),
-            ("read_bytes".into(), report.cache.read_bytes.to_string()),
-        ];
+        let mut fields = vec![("end".into(), report.end.code().to_string()), ("wall_ms".into(), report.wall_ms.to_string())];
+        // Bytes of the source read over the link: a drive job has none.
+        if h.source.cache().is_some() {
+            fields.push(("read_bytes".into(), report.cache.read_bytes.to_string()));
+        }
         let level = if done { Level::Info } else { Level::Warn };
         self.log.record(scryer_transcode_link::log::Record {
             time_ms: crate::logging::now_ms(),
             level,
             source: Default::default(),
             target: "worker::pass".into(),
-            message: if done { "pass done".into() } else { format!("pass ended: {}", report.detail.lines().last().unwrap_or("")) },
+            message: if done {
+                "pass done".into()
+            } else {
+                format!("pass ended: {}", report.detail.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(report.end.code()))
+            },
             job: Some(h.job.clone()),
             run: Some(run),
             fields,

@@ -205,6 +205,9 @@ pub struct FakeFaults {
     pub retract: Option<String>,
     /// Leave this file one byte short of its length, calling it complete.
     pub short: Option<String>,
+    /// Write every file name in lower case, as MakeMKV does, its folders
+    /// as they are, and name the files so in its events and results.
+    pub lower_case: bool,
 }
 
 /// The fake reader rings `reached` before copying `path`, then waits for
@@ -268,20 +271,24 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
     let mut results = Vec::new();
     for (path, length) in files {
         if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
-            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new() });
+            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new(), cause: None });
         }
         if let Some(gate) = faults.gate.as_ref().filter(|g| g.path == path) {
             gate.reached.notify_one();
             tokio::select! {
-                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results, hashes_unverified: false, said: String::new() }),
+                _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results, hashes_unverified: false, said: String::new(), cause: None }),
                 _ = gate.open.notified() => {}
             }
         }
         if faults.skip.as_deref() == Some(path.as_str()) {
             continue;
         }
+        let written = match path.rsplit_once('/') {
+            Some((folder, name)) if faults.lower_case => format!("{folder}/{}", name.to_ascii_lowercase()),
+            _ => path.clone(),
+        };
         let damaged = faults.damaged.get(&path).copied().unwrap_or(0).min(length);
-        let (source, target, stop, sink) = (root.join(&path), into.join(&path), cancel.clone(), events.clone());
+        let (source, target, stop, sink) = (root.join(&path), into.join(&written), cancel.clone(), events.clone());
         let base = done;
         let short = faults.short.as_deref() == Some(path.as_str());
         let copied = tokio::task::spawn_blocking(move || {
@@ -297,17 +304,17 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         .await
         .map_err(|_| PassEnd::PassWorkerError)?;
         if let Err(end) = copied {
-            return Ok(Copied { end, files: results, hashes_unverified: false, said: String::new() });
+            return Ok(Copied { end, files: results, hashes_unverified: false, said: String::new(), cause: None });
         }
         done += length;
         let bytes_unreadable = (!faults.unknown_damage).then_some(damaged);
         if !faults.no_file_events {
-            events.send(ReaderEvent::FileDone { path: path.clone(), bytes_unreadable });
+            events.send(ReaderEvent::FileDone { path: written.clone(), bytes_unreadable });
         }
         let complete = faults.retract.as_deref() != Some(path.as_str());
-        results.push(FileResult { path, complete, bytes_unreadable });
+        results.push(FileResult { path: written, complete, bytes_unreadable });
     }
-    Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false, said: String::new() })
+    Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false, said: String::new(), cause: None })
 }
 
 /// Every file of the disc's tree, in path order, as a reader that walks

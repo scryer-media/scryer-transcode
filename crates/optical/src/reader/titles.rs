@@ -35,7 +35,7 @@ use scryer_transcode_link::titles::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{DriveTarget, EventSender};
+use super::{Cause, DriveTarget, EventSender};
 
 /// Most lines of a scan's output read; past it the scan is stopped and
 /// fails. A disc of 2000 titles with every stream described stays well
@@ -60,6 +60,8 @@ pub struct Scan {
 pub struct Scanned {
     pub result: Result<Scan, PassEnd>,
     pub said: String,
+    /// What made a failed `result`, where its code alone does not say.
+    pub cause: Option<Cause>,
 }
 
 /// How one title's read ended.
@@ -82,6 +84,8 @@ pub struct TitleCopy {
     /// disc's content hash table.
     pub hashes_unverified: bool,
     pub said: String,
+    /// What made a failed `end`, where its code alone does not say.
+    pub cause: Option<Cause>,
 }
 
 pub type ScanFuture = Pin<Box<dyn Future<Output = Scanned> + Send>>;
@@ -191,6 +195,11 @@ impl ScanParse {
             27 => heard.name = value.filter(|v| output_name(v)).map(str::to_owned),
             _ => {}
         }
+    }
+
+    /// Why the output so far cannot be taken.
+    pub fn refused(&self) -> Option<ScanRefused> {
+        self.refused
     }
 
     /// The scan, once the reader exited well; `drive_index` is the drive as

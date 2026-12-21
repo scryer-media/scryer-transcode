@@ -56,6 +56,14 @@ enum Case {
     /// The only reader leaves a file short but calls it complete: nothing
     /// of its tree goes up.
     ShortOnly,
+    /// FreeMKV lacks the disc's keys, and MakeMKV writes lower-case file
+    /// names for the disc's upper-case ones: every file goes up under its
+    /// listed index and is removed. Only a case-sensitive file system tells
+    /// the names apart; elsewhere the resolver's own tests do.
+    LowerCase,
+    /// As [`Case::LowerCase`], from the first reader, each file as it is
+    /// done.
+    LowerCaseEach,
 }
 
 const FIRST: &str = "BDMV/STREAM/00001.m2ts";
@@ -99,9 +107,23 @@ impl Case {
                 free.faults.short = Some(SECOND.into());
                 return Some(vec![free]);
             }
+            Case::LowerCase => {
+                free.faults.refuse = Some(PassEnd::PassReaderKeysMissing);
+                make.faults.no_file_events = true;
+                make.faults.lower_case = true;
+            }
+            Case::LowerCaseEach => free.faults.lower_case = true,
             _ => return None,
         }
         Some(vec![free, make])
+    }
+
+    /// The disc's own stream file names.
+    fn names(self) -> [&'static str; 2] {
+        match self {
+            Case::LowerCase | Case::LowerCaseEach => ["00001.M2TS", "00002.M2TS"],
+            _ => ["00001.m2ts", "00002.m2ts"],
+        }
     }
 
     /// Whether the first stream goes up before the test lets uploads run.
@@ -158,8 +180,9 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
     let first = vec![0x25; 2 * UPLOAD_BLOCK + 3];
     let second = b"second stream";
-    fs::write(streams.join("00001.m2ts"), &first).unwrap();
-    fs::write(streams.join("00002.m2ts"), second).unwrap();
+    let [first_name, second_name] = case.names();
+    fs::write(streams.join(first_name), &first).unwrap();
+    fs::write(streams.join(second_name), second).unwrap();
     let core = TestCore::start().await.unwrap();
     let scratch = dir.join("scratch");
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), dir.join("missing-ffmpeg"));
@@ -287,17 +310,17 @@ async fn run(case: Case, gate: Arc<Barrier>) {
             .expect("read report");
         assert!(!run_dir.exists());
         match case {
-            Case::Resume => {
-                assert!(resumed);
+            Case::Resume | Case::LowerCaseEach => {
+                assert_eq!(resumed, case == Case::Resume);
                 assert_eq!(report.end, PassEnd::PassDone);
                 assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
                 assert_eq!(uploaded, [first.clone(), second.to_vec()]);
             }
-            Case::FallBack | Case::Incomplete | Case::Short | Case::KeysMissing => {
+            Case::FallBack | Case::Incomplete | Case::Short | Case::KeysMissing | Case::LowerCase => {
                 let free = match case {
                     Case::FallBack => PassEnd::PassReaderCannotOpen,
-                    Case::KeysMissing => PassEnd::PassReaderKeysMissing,
+                    Case::KeysMissing | Case::LowerCase => PassEnd::PassReaderKeysMissing,
                     _ => PassEnd::PassReaderFailed,
                 };
                 assert_eq!(report.end, PassEnd::PassDone);
@@ -331,6 +354,25 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                     _ => PassEnd::PassReaderUnavailable,
                 };
                 assert_eq!(report.end, end);
+                let why = match case {
+                    Case::Unregistered => {
+                        "FreeMKV ended PASS_READER_CANNOT_OPEN; it reported 0 of 2097168 bytes read\nMakeMKV ended PASS_READER_REGISTRATION_REQUIRED: it cannot be used for this disc and was not started"
+                    }
+                    Case::ShortOnly => "1 of 2 listed files not as listed, first BDMV/STREAM/00002.m2ts of 13 bytes: found ",
+                    Case::Removed => "the disc is no longer the one this job reads",
+                    Case::NoReader => "FreeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started",
+                    _ => end.code(),
+                };
+                assert!(report.detail.contains(why), "{case:?}: {}", report.detail);
+                // The log says it too: the worker's last word is never empty.
+                let last = format!("pass ended: {}", report.detail.lines().last().unwrap());
+                let said = || core.logs().0.into_iter().map(|r| r.record).find(|r| r.target == "worker::pass" && r.job.as_deref() == Some("read"));
+                let pass = match said() {
+                    Some(pass) => pass,
+                    None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
+                };
+                assert_eq!(pass.message, last);
+                assert!(pass.fields.iter().all(|(name, _)| name != "read_bytes"));
                 assert_eq!(report.reader, None);
                 // MakeMKV never started.
                 assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end }]);
@@ -381,8 +423,8 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     core.hold_blocks(false);
     assert!(!run_dir.exists());
     assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
-    assert_eq!(fs::read(streams.join("00001.m2ts")).unwrap(), first);
-    assert_eq!(fs::read(streams.join("00002.m2ts")).unwrap(), second);
+    assert_eq!(fs::read(streams.join(first_name)).unwrap(), first);
+    assert_eq!(fs::read(streams.join(second_name)).unwrap(), second);
     assert_eq!(core.reads(), 0);
     stop.cancel();
     runner.await.unwrap().unwrap();
@@ -423,6 +465,8 @@ async fn a_reader_falls_back_only_when_it_failed_and_nothing_was_accepted() {
             Case::KeysMissing,
             Case::ReadError,
             Case::ShortOnly,
+            Case::LowerCase,
+            Case::LowerCaseEach,
         ];
         let gate = Arc::new(Barrier::new(cases.iter().filter(|c| c.uploads_first()).count()));
         let mut readers = tokio::task::JoinSet::new();
