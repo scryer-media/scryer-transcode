@@ -102,6 +102,9 @@ pub const LISTING_BOUND: Duration = Duration::from_secs(120);
 /// empty ones included; more ends the read rather than be searched.
 const MAX_LISTED_DRIVES: usize = 64;
 
+/// The fields of a `DRV:` line, as MakeMKV 2.1 writes it.
+const DRV_FIELDS: usize = 7;
+
 /// The arguments of the drive listing. `disc:9999` names no drive, so
 /// MakeMKV lists the drives and opens none.
 const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
@@ -407,9 +410,14 @@ impl Listing {
 }
 
 /// `DRV:<index>,<state>,<flags>,<flags>,"<drive>","<disc>","<device>"`: the
-/// index and the device path. None when malformed or overlong.
+/// index and the device path. None when malformed or overlong, or with any
+/// other count of fields: a label that adds or swallows a field never moves
+/// another into the device's place.
 fn drive_line(line: &str) -> Option<(u32, String)> {
     let mut fields = robot_fields(line, "DRV:")?;
+    if fields.len() != DRV_FIELDS {
+        return None;
+    }
     let index = fields.first()?.parse().ok()?;
     let device = fields.get_mut(6).map(std::mem::take)?;
     Some((index, device))
@@ -517,8 +525,9 @@ fn fields(line: &str) -> Option<Vec<String>> {
 }
 
 /// The comma-separated fields of a robot line tagged `tag`. A field may be
-/// quoted, with a quote inside written `\"` or `""`. None when malformed or
-/// overlong.
+/// quoted, with a quote inside written `\"` or `""`; a closing quote is
+/// followed by a comma or the end, and an unquoted field holds no quote.
+/// None when malformed or overlong.
 fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
     let rest = line.trim_end_matches(['\r', '\n']).strip_prefix(tag)?;
     if rest.len() > MAX_MESSAGE {
@@ -539,6 +548,9 @@ fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
                     c => field.push(c),
                 }
             }
+            if !matches!(chars.peek(), None | Some(',')) {
+                return None;
+            }
         }
         match chars.next() {
             None => {
@@ -546,6 +558,7 @@ fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
                 return Some(fields);
             }
             Some(',') => fields.push(std::mem::take(&mut field)),
+            Some('"') => return None,
             Some(c) => field.push(c),
         }
     }
@@ -1012,6 +1025,16 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
             "DRV:99999999999,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"",
             "DRV:0,2,999,0,\"d\",\"/dev/sr-synthetic-fixture\"",
             "DRV:0,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture",
+            // One field too many, as a disc label `n","/dev/...` left
+            // unescaped would make it: the field in the device's place is
+            // not taken.
+            "DRV:1,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\",\"/dev/sr-synthetic-other\"",
+            // A label swallowing the field after it by a trailing escape.
+            "DRV:1,2,999,0,\"d\",\"/dev/sr-synthetic-fixture\\\",\"/dev/sr-synthetic-other\"",
+            // Text after a closing quote, or a quote in an unquoted field.
+            "DRV:0,2,999,0,\"d\"x,\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:0,2,999,0,d\"x,\"n\",\"/dev/sr-synthetic-fixture\"",
+            "DRV:0,2,999,0,\"d\",\"n\",\"/dev/sr-synthetic-fixture\"\"",
         ] {
             // Malformed anywhere, even beside a good line for the drive.
             assert_eq!(listed(&format!("{}{bad}\n", drv(0, DEVICE))), Err(Unresolved::Malformed), "{bad}");
