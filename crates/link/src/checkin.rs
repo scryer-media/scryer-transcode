@@ -687,6 +687,29 @@ pub struct Reader {
     pub version: Option<String>,
     pub ready: bool,
     pub missing: ReaderMissing,
+    /// For a reader that needs a registration (MakeMKV): where the one it
+    /// uses comes from. Absent for a reader that needs none, and from
+    /// workers built before it was sent. A core hands its MakeMKV key
+    /// (`Push::MakeMkvKey`) only to a worker whose MakeMKV reader sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<Registration>,
+}
+
+/// Where a reader's registration comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Registration {
+    /// No registration: none configured on the worker, none handed.
+    None,
+    /// The worker's own: a key configured on it, a registration already
+    /// in the reader's settings, or one the operator states is present.
+    /// Wins over a key the core hands.
+    Worker,
+    /// The key the core handed.
+    Core,
+    /// A source a newer worker reports.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1037,8 +1060,8 @@ pub(crate) mod tests {
         Optical {
             contract: OPTICAL_CONTRACT,
             readers: vec![
-                Reader { kind: ReaderKind::FreeMkv, version: Some("1".into()), ready: true, missing: ReaderMissing::None },
-                Reader { kind: ReaderKind::MakeMkv, version: None, ready: false, missing: ReaderMissing::Registration },
+                Reader { kind: ReaderKind::FreeMkv, version: Some("1".into()), ready: true, missing: ReaderMissing::None, registration: None },
+                Reader { kind: ReaderKind::MakeMkv, version: None, ready: false, missing: ReaderMissing::Registration, registration: Some(Registration::None) },
             ],
             drives: vec![Drive {
                 id: "drive-1".into(),
@@ -1085,6 +1108,43 @@ pub(crate) mod tests {
         assert_eq!(back.status.held_jobs(), c.status.jobs);
         let h = Heartbeat { seq: 1, status: c.status };
         assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
+    }
+
+    #[test]
+    fn a_readers_registration_source_travels_and_older_peers_still_decode() {
+        let reader = |registration| Reader { kind: ReaderKind::MakeMkv, version: None, ready: true, missing: ReaderMissing::None, registration };
+        for (source, wire) in [(Registration::None, "none"), (Registration::Worker, "worker"), (Registration::Core, "core")] {
+            let json = serde_json::to_value(reader(Some(source))).unwrap();
+            assert_eq!(json["registration"], wire);
+            assert_eq!(serde_json::from_value::<Reader>(json).unwrap(), reader(Some(source)));
+        }
+        // A reader that needs none sends no field.
+        assert!(serde_json::to_value(reader(None)).unwrap().get("registration").is_none());
+        // A worker from before the field, and a newer worker's source.
+        let old = r#"{"kind":"make_mkv","ready":false,"missing":"registration"}"#;
+        assert_eq!(serde_json::from_str::<Reader>(old).unwrap().registration, None);
+        let newer = r#"{"kind":"make_mkv","ready":true,"missing":"none","registration":"elsewhere"}"#;
+        assert_eq!(serde_json::from_str::<Reader>(newer).unwrap().registration, Some(Registration::Unknown));
+        // A core from before the field decodes a check-in that carries it.
+        #[derive(Deserialize)]
+        struct OlderReader {
+            ready: bool,
+        }
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            readers: Vec<OlderReader>,
+        }
+        #[derive(Deserialize)]
+        struct OlderCheckIn {
+            optical: Option<OlderOptical>,
+        }
+        let mut c = sample();
+        c.optical = Some(optical());
+        c.optical.as_mut().unwrap().readers[1].registration = Some(Registration::Core);
+        let bytes = c.encode().unwrap();
+        let older: OlderCheckIn = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(older.optical.unwrap().readers.iter().map(|r| r.ready).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(CheckIn::decode(&bytes).unwrap(), c);
     }
 
     #[test]

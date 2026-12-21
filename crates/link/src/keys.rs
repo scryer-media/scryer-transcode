@@ -16,6 +16,13 @@
 //! A worker that does not know the push ignores it; a core that does not
 //! know the notice ignores it, and never sends the push. The bytes are
 //! never logged.
+//!
+//! The operator's MakeMKV registration key ([`MakeMkvKey`]) is handed the
+//! same way, whole, in [`crate::messages::Push::MakeMkvKey`]: given, or
+//! withdrawn with no key. A worker's own key wins over it. The worker
+//! answers with no notice: its check-in says where the registration its
+//! MakeMKV reader uses comes from ([`crate::checkin::Registration`]), and a
+//! core sends the push only to a worker whose MakeMKV reader says that.
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +76,72 @@ pub fn valid_held(ids: &[String]) -> bool {
     ids.len() <= MAX_KEY_FILES && ids.iter().enumerate().all(|(i, id)| crate::api::valid_id(id) && !ids[..i].contains(id))
 }
 
+/// Shortest MakeMKV registration key taken.
+pub const MIN_MAKEMKV_KEY: usize = 4;
+/// Longest MakeMKV registration key taken.
+pub const MAX_MAKEMKV_KEY: usize = 128;
+
+/// A MakeMKV registration key: the operator's, configured on the worker, or
+/// the one the core hands with [`crate::messages::Push::MakeMkvKey`].
+///
+/// [`MIN_MAKEMKV_KEY`] to [`MAX_MAKEMKV_KEY`] bytes of ASCII letters,
+/// digits and `-_@.+/=`, so it is written into MakeMKV's settings file
+/// with no quoting to escape. It travels as a JSON string; a received one
+/// is checked ([`MakeMkvKey::is_valid`]) before any use. Its text never
+/// shows in `Debug`, and is zeroed when dropped.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MakeMkvKey(String);
+
+impl MakeMkvKey {
+    /// The key in `text`, surrounding white space removed; None when it is
+    /// not within the bounds above.
+    pub fn parse(text: &str) -> Option<Self> {
+        let key = Self(text.trim().to_string());
+        key.is_valid().then_some(key)
+    }
+
+    /// The key in the first `limit` bytes of `from`, read into memory that
+    /// is zeroed after; None when it is not a key.
+    pub fn read(from: impl std::io::Read, limit: u64) -> std::io::Result<Option<Self>> {
+        let mut text = zeroize::Zeroizing::new(String::new());
+        std::io::Read::read_to_string(&mut std::io::Read::take(from, limit), &mut text)?;
+        Ok(Self::parse(&text))
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let k = self.0.as_bytes();
+        (MIN_MAKEMKV_KEY..=MAX_MAKEMKV_KEY).contains(&k.len()) && k.iter().all(|b| b.is_ascii_alphanumeric() || b"-_@.+/=".contains(b))
+    }
+
+    /// The key's text, for the one place that gives it to MakeMKV.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// A MakeMKV settings file holding only this key: `app_Key = "<key>"`,
+    /// in memory that is zeroed after.
+    pub fn settings_file(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut text = zeroize::Zeroizing::new(Vec::with_capacity(self.0.len() + 13));
+        text.extend_from_slice(b"app_Key = \"");
+        text.extend_from_slice(self.0.as_bytes());
+        text.extend_from_slice(b"\"\n");
+        text
+    }
+}
+
+impl std::fmt::Debug for MakeMkvKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MakeMkvKey(<redacted>)")
+    }
+}
+
+impl Drop for MakeMkvKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +163,32 @@ mod tests {
         assert!(!valid_key_files(&many));
         assert!(valid_held(&["k1".into(), "k2".into()]));
         assert!(!valid_held(&["k1".into(), "k1".into()]));
+    }
+
+    #[test]
+    fn a_makemkv_key_is_bounded_and_never_shown() {
+        let key = MakeMkvKey::parse("  T-synthetic-fixture_@.+/=\n").unwrap();
+        assert_eq!(key.expose(), "T-synthetic-fixture_@.+/=");
+        assert_eq!(&key.settings_file()[..], b"app_Key = \"T-synthetic-fixture_@.+/=\"\n");
+        assert_eq!(format!("{key:?}"), "MakeMkvKey(<redacted>)");
+        assert!(!format!("{:?}", Some(key.clone())).contains("synthetic"));
+        assert_eq!(serde_json::to_string(&key).unwrap(), "\"T-synthetic-fixture_@.+/=\"");
+        assert!(MakeMkvKey::parse(&"T".repeat(MAX_MAKEMKV_KEY)).is_some());
+        for bad in [
+            "".to_string(),
+            "T-x".into(),
+            "T".repeat(MAX_MAKEMKV_KEY + 1),
+            "T-synthetic fixture".into(),
+            "T-synthetic\"fixture".into(),
+            "T-synthetic\\fixture".into(),
+            "T-synthetic\nfixture".into(),
+            "T-synthetic'fixture".into(),
+            "T-synthétique-fixture".into(),
+        ] {
+            assert!(MakeMkvKey::parse(&bad).is_none(), "{bad:?}");
+        }
+        // A received key is checked before use.
+        let received: MakeMkvKey = serde_json::from_str("\"T-synthetic\\\"fixture\"").unwrap();
+        assert!(!received.is_valid());
     }
 }
