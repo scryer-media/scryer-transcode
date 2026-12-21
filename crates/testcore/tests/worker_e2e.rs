@@ -13,7 +13,7 @@ use scryer_transcode_link::api::{Target, UNIT};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::log::Level;
-use scryer_transcode_link::messages::{JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
+use scryer_transcode_link::messages::{EjectReason, EjectRefusal, JobRefusal, Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::compose::*;
 use scryer_transcode_testcore::facts::SourceFacts;
 use scryer_transcode_testcore::fixture::*;
@@ -273,7 +273,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
             })
             .await
             .expect("busy drive refusal");
-        assert_eq!(eject, (false, Some("OPTICAL_DRIVE_BUSY".into())));
+        assert_eq!(eject, (false, Some(EjectReason::Refused(EjectRefusal::DriveBusy))));
         let status = worker.status().await;
         assert_eq!(status.job, JobState::Running { job: "job-1".into(), run: Some(1) });
         assert!(status.jobs.contains(&JobState::Running { job: "nav".into(), run: None }));

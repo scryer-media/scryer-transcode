@@ -6,7 +6,7 @@ use std::{fs, sync::Arc, time::Duration};
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
-use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
@@ -446,7 +446,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
         .await
         .expect("drive released");
     if case == Case::Removed {
-        assert_eq!((ok, reason.as_deref()), (false, Some("OPTICAL_DISC_REMOVED")));
+        assert_eq!((ok, reason), (false, Some(EjectReason::Refused(EjectRefusal::DiscRemoved))));
         fs::rename(dir.join("away"), &slot).unwrap();
     } else {
         assert!(ok, "{reason:?}");

@@ -55,7 +55,7 @@ use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::log::{Level, RateGate};
-use scryer_transcode_link::mapped::{MappedSource, codes};
+use scryer_transcode_link::mapped::{MappedFault, MappedSource};
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, DriveSource, EjectRefusal, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec,
     PrefetchUnit, Push, PushReader, Ran, SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
@@ -2093,12 +2093,12 @@ impl Worker {
         let size = h.source.cache()?.size();
         let check = tokio::task::spawn_blocking(move || mapped::open(&m, size, &roots));
         let bound = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
-        let refused = |code, detail: &str| Some(Err(mapped::Refused { code, detail: detail.into() }));
+        let refused = |fault, detail: &str| Some(Err(mapped::Refused { fault, detail: detail.into() }));
         tokio::select! {
             r = tokio::time::timeout(bound, check) => match r {
                 Ok(Ok(r)) => Some(r),
-                Ok(Err(_)) => refused(codes::IO_ERROR, "the check stopped"),
-                Err(_) => refused(codes::TIMED_OUT, "the file did not answer within the stall bound"),
+                Ok(Err(_)) => refused(MappedFault::IoError, "the check stopped"),
+                Err(_) => refused(MappedFault::TimedOut, "the file did not answer within the stall bound"),
             },
             _ = h.cancel.cancelled() => None,
         }
@@ -2214,7 +2214,7 @@ impl Worker {
         };
         let (opened, fallback) = match mapped {
             None => (None, None),
-            Some(_) if h.mapped_failed.load(Ordering::SeqCst) => (None, Some(codes::FAILED_EARLIER)),
+            Some(_) if h.mapped_failed.load(Ordering::SeqCst) => (None, Some(MappedFault::FailedEarlier)),
             Some(m) => match self.check_mapped(h, m).await {
                 Some(Ok(o)) => (Some(o), None),
                 Some(Err(refused)) => {
@@ -2223,9 +2223,9 @@ impl Worker {
                         "worker::pass",
                         &h.job,
                         Some(run),
-                        format!("the mapped source is not used ({}): {}; reading over the link", refused.code, refused.detail),
+                        format!("the mapped source is not used ({}): {}; reading over the link", refused.fault.code(), refused.detail),
                     );
-                    (None, Some(refused.code))
+                    (None, Some(refused.fault))
                 }
                 None => {
                     report.end = PassEnd::PassCancelled;
@@ -2247,10 +2247,10 @@ impl Worker {
             PassSource::Mapped(_) => SourceMode::Mapped,
         };
         m::pass_sources(if mode == SourceMode::Mapped { "mapped" } else { "link" }).inc();
-        if let Some(code) = fallback {
-            m::mapped_fallbacks(code).inc();
+        if let Some(fault) = fallback {
+            m::mapped_fallbacks(fault).inc();
         }
-        report.source = Some(SourceUse { mode, fallback: fallback.map(String::from) });
+        report.source = Some(SourceUse { mode, fallback: fallback.map(|f| f.code().into()) });
         let input = match &source {
             PassSource::Link { url, .. } => Input::Link(url),
             PassSource::Mapped(o) => Input::File(o.path()),
@@ -2703,16 +2703,16 @@ impl Worker {
                 let failed = watch.input_read_failed.load(Ordering::SeqCst) || matches!(end, Ended::Stalled) || self.mapped_changed(o).await;
                 if failed {
                     h.mapped_failed.store(true, Ordering::SeqCst);
-                    m::mapped_fallbacks(codes::READ_FAILED).inc();
+                    m::mapped_fallbacks(MappedFault::ReadFailed).inc();
                     if let Some(s) = &mut report.source {
-                        s.fallback = Some(codes::READ_FAILED.into());
+                        s.fallback = Some(MappedFault::ReadFailed.code().into());
                     }
                     self.log.job(
                         Level::Warn,
                         "worker::pass",
                         job,
                         Some(run),
-                        format!("the mapped source failed during the pass ({}); the job's later passes read over the link", codes::READ_FAILED),
+                        format!("the mapped source failed during the pass ({}); the job's later passes read over the link", MappedFault::ReadFailed.code()),
                     );
                 }
                 failed
@@ -3183,7 +3183,7 @@ mod tests {
             assert!(matches!(notices.next_notice().unwrap(), Some(Notice::Ejected { request, ok: false, .. }) if request == "bad"));
             worker.on_job_push(Push::Eject { drive: "slot".into(), generation: 1, request: "request".into() }, Bytes::new()).await;
             notices.feed(&rx.recv().await.unwrap());
-            assert_eq!(notices.next_notice().unwrap(), Some(Notice::Ejected { request: "request".into(), ok: false, reason: Some("OPTICAL_DISABLED".into()) }));
+            assert_eq!(notices.next_notice().unwrap(), Some(Notice::ejected("request".into(), Err(EjectRefusal::Disabled))));
             let checkin = worker.checkin().await;
             assert!(checkin.optical.is_none() && checkin.optical_off && !checkin.previews);
             assert_eq!(checkin.status.job, JobState::Running { job: "encode".into(), run: None });

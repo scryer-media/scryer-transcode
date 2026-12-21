@@ -166,13 +166,13 @@ pub enum Notice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_bytes: Option<u64>,
     },
-    /// The answer to [`Push::Eject`]. `reason` is an [`EjectRefusal`]
-    /// code when `ok` is false; build it with [`Notice::ejected`].
+    /// The answer to [`Push::Eject`]. `reason` is there exactly when `ok`
+    /// is false; build it with [`Notice::ejected`].
     Ejected {
         request: String,
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
+        reason: Option<EjectReason>,
     },
     /// How a pushed trial ([`Push::Trial`]) ended. Its output is gone.
     TrialEnded { trial: String, end: scryer_transcode_command::TrialEnd },
@@ -256,10 +256,46 @@ impl EjectRefusal {
     }
 }
 
+/// [`Notice::Ejected`]'s `reason`: a refusal this build knows, or the code
+/// of one it does not, kept as sent so it can be shown. On the wire it is
+/// the code alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum EjectReason {
+    Refused(EjectRefusal),
+    /// A code a newer worker sent; never one of [`EjectRefusal::ALL`].
+    Unknown(String),
+}
+
+impl EjectReason {
+    /// The code, as it travels on the wire.
+    pub fn code(&self) -> &str {
+        match self {
+            EjectReason::Refused(refusal) => refusal.code(),
+            EjectReason::Unknown(code) => code,
+        }
+    }
+}
+
+impl From<String> for EjectReason {
+    fn from(code: String) -> Self {
+        EjectRefusal::from_code(&code).map_or(EjectReason::Unknown(code), EjectReason::Refused)
+    }
+}
+
+impl From<EjectReason> for String {
+    fn from(reason: EjectReason) -> Self {
+        match reason {
+            EjectReason::Refused(refusal) => refusal.code().to_owned(),
+            EjectReason::Unknown(code) => code,
+        }
+    }
+}
+
 impl Notice {
     /// The answer to the eject `request`.
     pub fn ejected(request: String, result: Result<(), EjectRefusal>) -> Self {
-        Self::Ejected { request, ok: result.is_ok(), reason: result.err().map(|r| r.code().to_owned()) }
+        Self::Ejected { request, ok: result.is_ok(), reason: result.err().map(EjectReason::Refused) }
     }
 }
 
@@ -282,7 +318,7 @@ impl Notice {
                 Ok(())
             }
             Self::Ejected { request, ok, reason } => {
-                if !crate::api::valid_id(request) || *ok != reason.is_none() || reason.as_deref().is_some_and(|c| !is_code(c)) {
+                if !crate::api::valid_id(request) || *ok != reason.is_none() || reason.as_ref().is_some_and(|r| !is_code(r.code())) {
                     return bad("eject outcome");
                 }
                 Ok(())
@@ -1240,7 +1276,7 @@ mod tests {
             Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12) },
             Notice::JobRefused { job: "j".into(), reason: JobRefusal::ResourceUnavailable, held: None },
             Notice::Ejected { request: "r".into(), ok: true, reason: None },
-            Notice::Ejected { request: "r".into(), ok: false, reason: Some("OPTICAL_DRIVE_BUSY".into()) },
+            Notice::ejected("r".into(), Err(EjectRefusal::DriveBusy)),
         ] {
             let mut reader = NoticeReader::default();
             reader.feed(&encode_notice(&notice).unwrap());
@@ -1854,10 +1890,23 @@ mod tests {
             assert_eq!(EjectRefusal::from_code(code), Some(r));
             assert!(is_code(code));
             let mut reader = NoticeReader::default();
-            reader.feed(&encode_notice(&Notice::ejected("r".into(), Err(r))).unwrap());
-            assert_eq!(reader.next_notice().unwrap(), Some(Notice::Ejected { request: "r".into(), ok: false, reason: Some(code.into()) }));
+            let notice = Notice::ejected("r".into(), Err(r));
+            assert_eq!(serde_json::to_string(&notice).unwrap(), format!(r#"{{"notice":"ejected","request":"r","ok":false,"reason":"{code}"}}"#));
+            reader.feed(&encode_notice(&notice).unwrap());
+            let reason = Some(EjectReason::Refused(r));
+            assert_eq!(reader.next_notice().unwrap(), Some(Notice::Ejected { request: "r".into(), ok: false, reason }));
         }
+        // A newer worker's code is kept as sent; text that is no code is not
+        // taken.
         assert_eq!(EjectRefusal::from_code("OPTICAL_SOMETHING_NEWER"), None);
+        let newer = r#"{"notice":"ejected","request":"r","ok":false,"reason":"OPTICAL_SOMETHING_NEWER"}"#;
+        let notice: Notice = serde_json::from_str(newer).unwrap();
+        let reason = Some(EjectReason::Unknown("OPTICAL_SOMETHING_NEWER".into()));
+        assert_eq!(notice, Notice::Ejected { request: "r".into(), ok: false, reason });
+        assert!(notice.validate().is_ok());
+        assert_eq!(serde_json::to_string(&notice).unwrap(), newer);
+        let text: Notice = serde_json::from_str(r#"{"notice":"ejected","request":"r","ok":false,"reason":"not a code"}"#).unwrap();
+        assert!(text.validate().is_err());
         assert_eq!(serde_json::to_string(&Notice::ejected("r".into(), Ok(()))).unwrap(), r#"{"notice":"ejected","request":"r","ok":true}"#);
     }
 }
