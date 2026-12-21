@@ -978,6 +978,10 @@ pub fn translate_presence(spec: &PassSpec, ctx: &PassContext) -> Result<Command,
 pub const FIELD_SCAN_FILTERS: [&str; 2] = ["idet", "metadata"];
 /// The muxer a field scan writes its frames to: nothing is kept.
 pub const FIELD_SCAN_MUXER: &str = "null";
+/// The encoder a field scan gives the null muxer its frames through:
+/// `rawvideo` is in every build and copies the frame, which costs less
+/// than the decode.
+pub const FIELD_SCAN_ENCODER: &str = "rawvideo";
 /// The filters each field treatment runs ([`crate::Fields`]).
 pub const DEINTERLACE_FILTERS: [&str; 1] = ["bwdif"];
 /// See [`DEINTERLACE_FILTERS`].
@@ -1036,9 +1040,8 @@ pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&
     // `pipe\:1`: the colon escaped once for the option and once for the
     // filter list.
     out.chain("-vf", &["idet".to_string(), "metadata=mode=print:file=pipe\\\\:1".to_string()]);
-    // The null muxer takes any encoder's packets; `rawvideo` is in every
-    // build and copies the frame, which costs less than the decode.
-    out.opt("-c:v", "rawvideo");
+    // The null muxer takes any encoder's packets.
+    out.opt("-c:v", FIELD_SCAN_ENCODER);
     out.opt("-f", FIELD_SCAN_MUXER);
     out.push("-");
     Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })

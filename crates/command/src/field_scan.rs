@@ -101,9 +101,9 @@ pub const MAX_SPAN_OUTPUT: usize = 1 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldClass {
-    /// No combing in any span read.
+    /// No span read showed fields.
     Progressive,
-    /// No combing, and film's 3:2 pace kept by repeat flags: the decoder
+    /// No span read showed fields, and film's 3:2 pace kept by repeat flags: the decoder
     /// gives the film frames as they are.
     SoftTelecine,
     /// Film carried at 30000/1001 by fields repeated in a 3:2 pattern.
@@ -138,7 +138,7 @@ impl FieldClass {
 pub enum SpanVerdict {
     /// Too few frames.
     Unread,
-    /// Too little combing to tell.
+    /// Too few field-ordered frames and no cadence: nothing to tell by.
     Quiet,
     Telecined,
     Interlaced,
@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn no_combing_anywhere_is_progressive_or_a_soft_telecine() {
+    fn no_fields_anywhere_is_progressive_or_a_soft_telecine() {
         let spans: Vec<SpanCounts> = (0..6).map(quiet).collect();
         assert_eq!(classify(&spans), FieldClass::Progressive);
         assert_eq!(FieldClass::Progressive.treatment(Some(0)), None);
