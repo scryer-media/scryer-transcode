@@ -124,7 +124,9 @@ async fn uploads_until_report(core: &TestCore, job: &str) -> (Box<PassReport>, V
     (report, uploads)
 }
 
-/// The worker holds no job: the drive is free for the next one.
+/// The worker holds no job: the drive is free for the next one. Call it after
+/// `wait_taken` for the last job, so that a check-in from before that job
+/// cannot answer.
 async fn released(core: &TestCore) {
     core.wait_for(LIMIT, |e| match e {
         Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
@@ -183,6 +185,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     // The listing gives the disc's fingerprint.
     let mut source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
     core.push(&drive_job("nav", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "nav").await.expect("the job is held");
     core.push(&pass("nav", spec(PassKind::DiscNavigation, None)), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "nav").await;
     assert_eq!(report.end, PassEnd::PassDone);
@@ -191,6 +194,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     // The scan: its titles in the report, nothing uploaded.
     released(&core).await;
     core.push(&drive_job("scan", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "scan").await.expect("the job is held");
     core.push(&pass("scan", spec(PassKind::DiscTitleScan, None)), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "scan").await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
@@ -211,6 +215,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     };
     released(&core).await;
     core.push(&drive_job("read", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the job is held");
     core.push(&pass("read", spec(PassKind::DiscTitleRead, Some(titles))), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "read").await;
     assert_eq!(report.end, PassEnd::PassTitleTooLarge, "{}", report.detail);
@@ -241,6 +246,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     core.push(&Push::Cancel { job: "read".into() }, &[]).await.unwrap();
     released(&core).await;
     core.push(&drive_job("refused", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "refused").await.expect("the job is held");
     core.push(&pass("refused", spec(PassKind::DiscTitleRead, Some(titles))), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "refused").await;
     assert_eq!(report.end, PassEnd::PassReaderAuthRefused, "{}", report.detail);
@@ -258,6 +264,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     let titles =
         TitleRead { titles: vec![request(TitleSource::Playlist { number: 1 }, &[1, 2], 1000), request(TitleSource::Playlist { number: 9 }, &[1, 2], 1000)] };
     core.push(&drive_job("failed", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "failed").await.expect("the job is held");
     core.push(&pass("failed", spec(PassKind::DiscTitleRead, Some(titles))), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "failed").await;
     let exited = ReadCause { exit_status: Some(7), ..of(ReadCauseKind::ReaderExited) };
@@ -271,6 +278,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     released(&core).await;
     fs::write(dir.join("fail-scan"), b"").unwrap();
     core.push(&drive_job("scan-failed", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "scan-failed").await.expect("the job is held");
     core.push(&pass("scan-failed", spec(PassKind::DiscTitleScan, None)), &[]).await.unwrap();
     let (report, _) = uploads_until_report(&core, "scan-failed").await;
     assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderFailed, cause: Some(exited) }]);

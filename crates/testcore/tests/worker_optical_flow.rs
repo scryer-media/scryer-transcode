@@ -98,8 +98,22 @@ async fn uploads_until_report(core: &TestCore, job: &str) -> (Box<PassReport>, V
     (report, uploads)
 }
 
-/// A preview pass over `data`, a job of its own on the preview resource.
-async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+/// A check-in with no job held and the drive ready: the drive takes the next
+/// job. The worker frees it only once the core has accepted the last job's
+/// report. Call it after `wait_taken` for that job, so that a check-in from
+/// before the job cannot answer.
+async fn released(core: &TestCore) {
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("the pass released its drive");
+}
+
+/// A preview pass over `data`, a job of its own on the preview resource, which
+/// is free again when this returns.
+async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> Vec<(Target, Vec<u8>)> {
     core.add_source(&format!("src-{job}"), data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
@@ -113,8 +127,12 @@ async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (B
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
+    core.wait_taken(LIMIT, job).await.expect("the preview job is held");
     core.push(&pass(job, 1, spec), &[]).await.unwrap();
-    uploads_until_report(core, job).await
+    let (report, uploads) = uploads_until_report(core, job).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    core.wait_released(LIMIT, job).await.expect("the preview resource is free");
+    uploads
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -188,6 +206,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     // Navigation: the listing, with every file at its length.
     let mut source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
     core.push(&drive_job("nav", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "nav").await.expect("the navigation job is held");
     core.push(&pass("nav", 1, spec(PassKind::DiscNavigation)), &[]).await.unwrap();
     let frame = core
         .wait_for(LIMIT, |e| match e {
@@ -210,6 +229,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         .await
         .expect("the navigation report");
     assert_eq!(end, PassEnd::PassDone);
+    released(&core).await;
 
     // The read: every stream file up as a disc file, in listing order, its
     // bytes and BLAKE3 as on the disc (the core checks the worker's digest
@@ -220,6 +240,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let mut read = spec(PassKind::DiscRead);
     read.disc_read = Some(DiscRead { readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv], files });
     core.push(&drive_job("read", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the read job is held");
     core.push(&pass("read", 1, read), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "read").await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
@@ -230,12 +251,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         assert_eq!(got.len(), want.len());
         assert_eq!(scryer_transcode_link::blake3_digest(got), scryer_transcode_link::blake3_digest(want));
     }
-    core.wait_for(LIMIT, |e| match e {
-        Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
-        _ => None,
-    })
-    .await
-    .expect("the read released its drive");
+    released(&core).await;
 
     // Previews of what was read, where the ffmpeg under test can make them.
     if PREVIEWS {
@@ -244,14 +260,12 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
         let mut stills = PassSpec { source: source.clone(), ..spec(PassKind::Stills) };
         stills.stills = Some(Stills { frames: vec![S, 3 * S, 5 * S, 8 * S], tile: Some(2), width: Some(64), tonemap: None });
-        let (report, uploads) = preview(&core, "still", &data, stills).await;
-        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        let uploads = preview(&core, "still", &data, stills).await;
         assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 1, index: 0 }]);
         assert_eq!(&uploads[0].1[4..12], b"ftypavif", "an AVIF");
         let mut clip = PassSpec { source, ..spec(PassKind::PreviewClip) };
         clip.preview_clip = Some(PreviewClip { start: 2 * S, length: 3 * S, tonemap: None });
-        let (report, uploads) = preview(&core, "clip", &data, clip).await;
-        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        let uploads = preview(&core, "clip", &data, clip).await;
         assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Clip { run: 1 }]);
         assert!(uploads[0].1.windows(4).any(|w| w == b"moov"), "an MP4");
         eprintln!("optical flow: the stills and clip passes ran");

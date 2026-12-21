@@ -240,6 +240,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
         .expect("fixture ready");
     let mut source = DriveSource { drive: drive.id, generation: drive.generation, fingerprint: None };
     core.push(&job("nav", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "nav").await.expect("the navigation job is held");
     core.push(&pass("nav", None), &[]).await.unwrap();
     let frame = core
         .wait_for(LIMIT, |e| match e {

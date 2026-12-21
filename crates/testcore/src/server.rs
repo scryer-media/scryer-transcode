@@ -26,7 +26,7 @@ use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
 };
 use scryer_transcode_link::body::{read_body, send_all};
-use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode};
+use scryer_transcode_link::checkin::{CheckIn, Heartbeat, JobState, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode, Status};
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
@@ -454,6 +454,35 @@ impl TestCore {
         })
         .await
     }
+
+    /// The worker says it holds `job`, within `limit`. Push the job's pass
+    /// only after this: until then the worker goes on saying so, and what it
+    /// says of the job later ([`Self::wait_released`]) cannot have been said
+    /// before it took it. Events before it are dropped.
+    pub async fn wait_taken(&self, limit: Duration, job: &str) -> Option<()> {
+        self.wait_for(limit, |e| lists_job(&e, job)?.then_some(())).await
+    }
+
+    /// The worker says it no longer holds `job`, within `limit`: the job's
+    /// resource takes the next one. A worker frees a done job's resource only
+    /// once the core has accepted the job's report, so the report alone does
+    /// not say so. Call it after [`Self::wait_taken`] for the same job.
+    /// Events before it are dropped.
+    pub async fn wait_released(&self, limit: Duration, job: &str) -> Option<()> {
+        self.wait_for(limit, |e| (!lists_job(&e, job)?).then_some(())).await
+    }
+}
+
+/// Whether the status in `e` lists `job` as held; `None` for an event that
+/// carries no status. A worker sends its check-ins and heartbeats one after
+/// another, so they arrive in the order they were made.
+fn lists_job(e: &Event, job: &str) -> Option<bool> {
+    let status: &Status = match e {
+        Event::CheckIn(c) => &c.status,
+        Event::Heartbeat(h) => &h.status,
+        _ => return None,
+    };
+    Some(status.jobs.iter().any(|j| matches!(j, JobState::Running { job: held, .. } if held == job)))
 }
 
 impl Shared {

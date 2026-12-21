@@ -40,14 +40,14 @@ fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip
     }
 }
 
-async fn job(core: &TestCore, job: &str, resource: Option<&str>, data: &Bytes) {
+async fn job(core: &TestCore, job: &str, source: &str, resource: Option<&str>, data: &Bytes) {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
         resource: resource.map(String::from),
         drive: None,
         job: job.into(),
-        handle: format!("src-{job}"),
+        handle: format!("src-{source}"),
         size: data.len() as u64,
         prefetch: vec![unit],
         slice_units: Some(4),
@@ -55,10 +55,15 @@ async fn job(core: &TestCore, job: &str, resource: Option<&str>, data: &Bytes) {
     core.push(&push, &head).await.unwrap();
 }
 
-/// The preview `job` pushed (this core ends a job at its done pass), then
-/// each upload of its pass until its report.
-async fn run(core: &TestCore, job: &str, run: u32, data: &Bytes, spec: PassSpec) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
-    self::job(core, job, Some("preview"), data).await;
+/// A preview of `source` as a job of its own, then each upload of its pass
+/// until its report. The preview resource takes the next job when this
+/// returns: the worker frees it only once the core has accepted a done pass's
+/// report, and keeps the job of any other end until it is cancelled.
+async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSpec) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+    let job = format!("{source}-{run}");
+    let job = job.as_str();
+    self::job(core, job, source, Some("preview"), data).await;
+    core.wait_taken(LIMIT, job).await.expect("the preview job is held");
     core.push(&Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None }, &[]).await.unwrap();
     let mut uploads = Vec::new();
     let report = core
@@ -73,6 +78,10 @@ async fn run(core: &TestCore, job: &str, run: u32, data: &Bytes, spec: PassSpec)
         })
         .await
         .expect("a report");
+    if report.end != PassEnd::PassDone {
+        core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
+    }
+    core.wait_released(LIMIT, job).await.expect("the preview resource is free");
     (report, uploads)
 }
 
@@ -135,14 +144,13 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     // The encoder's pass holds it until its job is cancelled.
     let started = Arc::new(tokio::sync::Notify::new());
     fault::inject("encode", Fault::HoldUntilCancelled(started.clone()), 1);
-    job(&core, "encode", None, &data).await;
+    job(&core, "encode", "encode", None, &data).await;
     core.push(&Push::Pass { job: "encode".into(), run: 0, spec: Box::new(spec(PassKind::Transcode, None, None)), keep_from: None, mapped: None }, &[])
         .await
         .unwrap();
     tokio::time::timeout(LIMIT, started.notified()).await.expect("the encode holds the encoder");
 
     // Seven frames, 3 a row, 64 pixels wide: three rows in one sheet.
-    job(&core, "still", Some("preview"), &data).await;
     let frames = vec![S, 2 * S, 3 * S, 5 * S, 8 * S, 13 * S, 19 * S];
     let stills = Stills { frames, tile: Some(3), width: Some(64), tonemap: None };
     let (report, uploads) = run(&core, "still", 1, &data, spec(PassKind::Stills, Some(stills), None)).await;
@@ -189,8 +197,7 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     let mp4a = mp4.windows(4).position(|w| w == b"mp4a").expect("an AAC sample entry") + 4;
     assert_eq!(size(mp4a + 16), 2, "channels");
 
-    // The preview resource is free again: the clip's job ended at its
-    // done pass. MPEG-TS with a key frame every 10 s: each run's seek lands
+    // MPEG-TS with a key frame every 10 s: each run's seek lands
     // past its time and is retried wider; the sheet holds both frames. With
     // one every 40 s the run at 75 s lands late again: the pass fails with
     // its fault and uploads nothing.
