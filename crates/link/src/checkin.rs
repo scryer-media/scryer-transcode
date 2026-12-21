@@ -440,6 +440,7 @@ pub enum ProblemCode {
     ClockSkew,
     SourceGuardUnavailable,
     FfmpegTooOld,
+    Probing,
     Other(String),
 }
 
@@ -462,6 +463,10 @@ pub mod codes {
     pub const SOURCE_GUARD_UNAVAILABLE: &str = "WORKER_SOURCE_GUARD_UNAVAILABLE";
     /// ffmpeg runs, but its release is below the floor or cannot be read.
     pub const FFMPEG_TOO_OLD: &str = "WORKER_FFMPEG_TOO_OLD";
+    /// The worker is linked and still running its first scratch write test
+    /// and ffmpeg probes: what it can run is not known yet. It takes no job
+    /// until they end and a check-in with their result follows.
+    pub const PROBING: &str = "WORKER_PROBING";
     pub const ALL: &[&str] = &[
         SCRATCH_NOT_WRITABLE,
         SCRATCH_BELOW_FLOOR,
@@ -471,6 +476,7 @@ pub mod codes {
         CLOCK_SKEW,
         SOURCE_GUARD_UNAVAILABLE,
         FFMPEG_TOO_OLD,
+        PROBING,
     ];
 }
 
@@ -484,6 +490,7 @@ impl ProblemCode {
         Self::ClockSkew,
         Self::SourceGuardUnavailable,
         Self::FfmpegTooOld,
+        Self::Probing,
     ];
 
     pub fn code(&self) -> &str {
@@ -496,6 +503,7 @@ impl ProblemCode {
             Self::ClockSkew => codes::CLOCK_SKEW,
             Self::SourceGuardUnavailable => codes::SOURCE_GUARD_UNAVAILABLE,
             Self::FfmpegTooOld => codes::FFMPEG_TOO_OLD,
+            Self::Probing => codes::PROBING,
             Self::Other(c) => c,
         }
     }
@@ -583,6 +591,9 @@ pub struct HealthInputs {
     pub clock: Option<ClockReading>,
     /// The loopback peer check failed its self-test.
     pub source_guard_failed: bool,
+    /// The first write test and probes have not ended: the facts above
+    /// that come from them are not known yet.
+    pub probing: bool,
 }
 
 /// The health problems these facts amount to. The worker runs it for every
@@ -590,7 +601,12 @@ pub struct HealthInputs {
 /// [`ProblemCode::blocks_jobs`].
 pub fn assess(i: &HealthInputs) -> Vec<Problem> {
     let mut out = Vec::new();
-    if let Some(f) = i.write_failure {
+    // Until the first write test and probes end, what the scratch and
+    // ffmpeg can do is not judged: the worker only says it cannot take a
+    // job yet.
+    if i.probing {
+        out.push(Problem::new(ProblemCode::Probing));
+    } else if let Some(f) = i.write_failure {
         out.push(Problem { write_failure: Some(f), ..Problem::new(ProblemCode::ScratchNotWritable) });
     }
     if let Some(free) = i.free_bytes
@@ -598,17 +614,19 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
     {
         out.push(Problem { free_bytes: Some(free), floor_bytes: Some(i.floor_bytes), ..Problem::new(ProblemCode::ScratchBelowFloor) });
     }
-    if i.ffmpeg_found && !i.ffmpeg_release.is_some_and(FfmpegRelease::meets_floor) {
-        out.push(Problem { ffmpeg_release: i.ffmpeg_release, ffmpeg_floor: Some(FFMPEG_FLOOR), ..Problem::new(ProblemCode::FfmpegTooOld) });
-    }
-    if !i.ffmpeg_found {
-        out.push(Problem::new(ProblemCode::FfmpegMissing));
-    } else if i.hardware_only {
-        if i.hardware_encoders == 0 {
-            out.push(Problem::new(ProblemCode::HardwareOnlyWithoutHardware));
+    if !i.probing {
+        if i.ffmpeg_found && !i.ffmpeg_release.is_some_and(FfmpegRelease::meets_floor) {
+            out.push(Problem { ffmpeg_release: i.ffmpeg_release, ffmpeg_floor: Some(FFMPEG_FLOOR), ..Problem::new(ProblemCode::FfmpegTooOld) });
         }
-    } else if i.software_encoders + i.hardware_encoders == 0 {
-        out.push(Problem::new(ProblemCode::NoUsableEncoder));
+        if !i.ffmpeg_found {
+            out.push(Problem::new(ProblemCode::FfmpegMissing));
+        } else if i.hardware_only {
+            if i.hardware_encoders == 0 {
+                out.push(Problem::new(ProblemCode::HardwareOnlyWithoutHardware));
+            }
+        } else if i.software_encoders + i.hardware_encoders == 0 {
+            out.push(Problem::new(ProblemCode::NoUsableEncoder));
+        }
     }
     if i.source_guard_failed {
         out.push(Problem::new(ProblemCode::SourceGuardUnavailable));
@@ -1578,6 +1596,15 @@ pub(crate) mod tests {
         assert!(!p[0].code.blocks_jobs(), "a skewed clock is shown, not refused");
         // The round trip's uncertainty is allowed for.
         assert!(assess(&HealthInputs { clock: Some(ClockReading { offset_ms: 301_000, uncertainty_ms: 2000 }), ..healthy() }).is_empty());
+    }
+
+    #[test]
+    fn a_worker_still_probing_says_so_and_nothing_its_probes_decide() {
+        let unprobed = HealthInputs { probing: true, ffmpeg_found: false, software_encoders: 0, ..healthy() };
+        assert_eq!(codes_of(&unprobed), [ProblemCode::Probing], "not missing ffmpeg, not without encoders");
+        assert!(ProblemCode::Probing.blocks_jobs());
+        let full = HealthInputs { free_bytes: Some(99), ..unprobed };
+        assert_eq!(codes_of(&full), [ProblemCode::Probing, ProblemCode::ScratchBelowFloor], "free space is read, not probed");
     }
 
     #[test]

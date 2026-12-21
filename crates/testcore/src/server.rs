@@ -26,7 +26,7 @@ use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
 };
 use scryer_transcode_link::body::{read_body, send_all};
-use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTBEAT};
+use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode};
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
@@ -434,6 +434,17 @@ impl TestCore {
                 return Some(t);
             }
         }
+    }
+
+    /// The first check-in whose worker has ended its first probes, so
+    /// that it takes passes and trials, within `limit`. Events before it
+    /// are dropped.
+    pub async fn wait_ready(&self, limit: Duration) -> Option<Box<CheckIn>> {
+        self.wait_for(limit, |e| match e {
+            Event::CheckIn(c) if !c.status.health.iter().any(|p| p.code == ProblemCode::Probing) => Some(c),
+            _ => None,
+        })
+        .await
     }
 }
 

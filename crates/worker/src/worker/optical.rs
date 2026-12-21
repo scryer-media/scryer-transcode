@@ -122,8 +122,13 @@ impl Worker {
         self.facts_changed.notify_one();
     }
 
+    /// The drives read once at the start, unless they already were, then
+    /// again on each change, on demand and at the poll interval.
     pub(super) async fn watch_drives(&self, inv: Inventory) {
         let mut events = inv.watch();
+        if self.facts.locked().optical.is_none() {
+            self.refresh_inventory(&inv).await;
+        }
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -301,8 +306,11 @@ mod tests {
         let stop = CancellationToken::new();
         tokio::time::timeout(Duration::from_secs(60), async {
             let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
-            let before = worker.checkin().await;
             let inv = worker.inventory.as_ref().unwrap();
+            // The drives are first read when the worker runs, not when it
+            // is made.
+            worker.refresh_inventory(inv).await;
+            let before = worker.checkin().await;
             let initial = tree(&dir);
             for _ in 0..5 {
                 worker.refresh_inventory(inv).await;
