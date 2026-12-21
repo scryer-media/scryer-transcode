@@ -424,6 +424,10 @@ pub enum PassEnd {
     /// host certificate and will not give the volume id). The disc is not
     /// known to be damaged; another reader may still open it.
     PassReaderAuthRefused,
+    /// The pass's samples of its source's fields did not finish within the
+    /// worker's bound; nothing was encoded. A source too slow to sample is
+    /// a fault, never taken as a class.
+    PassFieldScanTimedOut,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -456,6 +460,7 @@ impl PassEnd {
         PassEnd::PassReaderReadError,
         PassEnd::PassReaderHashMismatch,
         PassEnd::PassReaderAuthRefused,
+        PassEnd::PassFieldScanTimedOut,
         PassEnd::Unknown,
     ];
 
@@ -486,6 +491,7 @@ impl PassEnd {
             PassEnd::PassReaderReadError => "PASS_READER_READ_ERROR",
             PassEnd::PassReaderHashMismatch => "PASS_READER_HASH_MISMATCH",
             PassEnd::PassReaderAuthRefused => "PASS_READER_AUTH_REFUSED",
+            PassEnd::PassFieldScanTimedOut => "PASS_FIELD_SCAN_TIMED_OUT",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -611,6 +617,12 @@ pub struct PassReport {
     /// and for a pass that ended before the list was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<Vec<u32>>,
+    /// With a pass that measured its source's fields before it ran
+    /// (`Fields::Measure`): what the samples showed, and so the treatment
+    /// the pass took. `None` for other passes and for a pass that ended
+    /// before the samples were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -825,6 +837,9 @@ impl PassReport {
             if carried.len() > MAX_CARRIED || !carried.iter().all(|id| seen.insert(*id)) {
                 return bad("invalid carried streams".into());
             }
+        }
+        if self.fields.as_ref().is_some_and(|f| f.spans.len() > scryer_transcode_command::field_scan::MAX_SPANS) {
+            return bad("too many field spans".into());
         }
         let mut files = std::collections::HashSet::new();
         if self.unreadable.len() > scryer_transcode_command::MAX_DISC_FILES
@@ -1302,6 +1317,7 @@ mod tests {
             fault: None,
             hashes_unverified: false,
             carried: None,
+            fields: None,
         }
     }
 

@@ -690,6 +690,7 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
         tonemap: None,
         dolby_vision: false,
         dolby_vision_dual_layer: false,
+        fields: None,
         expert: Some(args.to_vec()),
     }
 }
@@ -784,10 +785,17 @@ pub fn translate_compare(
     out.push(crate::compare::COMPARE_SOURCE_FILE);
     let copy = Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written };
     // The encode reads the copy from its first frame: the same frames the
-    // copy shows, with the pass's own video settings.
+    // copy shows, with the pass's own video settings. The copy's timeline
+    // starts again at zero, so an inverse telecine counts its film frames
+    // from there.
+    let fields = match v.fields {
+        Some(Fields::InverseTelecine { .. }) => Some(Fields::InverseTelecine { first_frame_us: 0 }),
+        Some(Fields::Measure { .. }) => return no(codes::SPEC, "a comparison's fields are measured before it is translated"),
+        other => other,
+    };
     let from_copy = PassSpec {
         source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
-        video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
+        video: Some(VideoEncode { stream: None, stream_id: None, fields, ..v.clone() }),
         tracks: vec![],
         attachments: false,
         covers: false,
@@ -1181,6 +1189,79 @@ pub fn translate_presence(spec: &PassSpec, ctx: &PassContext) -> Result<Command,
     Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
 }
 
+/// The filters a field scan ([`translate_field_scan`]) runs.
+pub const FIELD_SCAN_FILTERS: [&str; 2] = ["idet", "metadata"];
+/// The muxer a field scan writes its frames to: nothing is kept.
+pub const FIELD_SCAN_MUXER: &str = "null";
+/// The encoder a field scan gives the null muxer its frames through:
+/// `rawvideo` is in every build and copies the frame, which costs less
+/// than the decode.
+pub const FIELD_SCAN_ENCODER: &str = "rawvideo";
+/// The filters each field treatment runs ([`crate::Fields`]).
+pub const DEINTERLACE_FILTERS: [&str; 1] = ["bwdif"];
+/// See [`DEINTERLACE_FILTERS`].
+pub const INVERSE_TELECINE_FILTERS: [&str; 6] = ["fieldmatch", "yadif", "decimate", "settb", "setpts", "trim"];
+
+/// What one read of [`translate_field_scan`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldRead {
+    /// The source's first frame, unseeked, as a pass from the start reads
+    /// it: its time is the one an inverse telecine counts from.
+    FirstFrame,
+    /// [`crate::field_scan::SPAN_FRAMES`] frames from `start_us`.
+    Span { start_us: u64 },
+}
+
+/// The command that reads a pass's video for its fields
+/// ([`crate::field_scan`]), as `read` says: frames decoded in software through `idet`, whose verdicts `metadata`
+/// prints to standard output; the frames go to the null muxer. Input
+/// options and timestamps are the pass's own (`-copyts`), so the first
+/// frame's time is the one the pass sees. Read with
+/// [`crate::field_scan::read_span`]. Only for a pass that asks to measure.
+pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>, read: FieldRead) -> Result<Command, Refusal> {
+    spec.validate()?;
+    let Some(v) = spec.video.as_ref().filter(|v| matches!(v.fields, Some(Fields::Measure { .. }))) else {
+        return no(codes::SPEC, "only a pass that measures its fields reads them first");
+    };
+    let source = spec.source.expect("validated");
+    let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
+    if let Some(missing) = FIELD_SCAN_FILTERS.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(Refusal::new(codes::FILTER, format!("reading the source's fields needs the {missing} filter, which this ffmpeg does not list"))
+            .with_filter(missing));
+    }
+    if muxers.is_some_and(|m| !m.iter().any(|n| n == FIELD_SCAN_MUXER)) {
+        return no(codes::MUXER, format!("this ffmpeg has no {FIELD_SCAN_MUXER} muxer, which reading the source's fields writes to"));
+    }
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    if let Some(p) = source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    out.push("-copyts");
+    if let FieldRead::Span { start_us } = read {
+        out.opt("-ss", micros(start_us));
+    }
+    out.opt("-f", demuxer);
+    source_video(&mut out, source, ctx)?;
+    source_input(&mut out, ctx.input);
+    out.opt("-map", video_map(v));
+    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    let frames = match read {
+        FieldRead::FirstFrame => 1,
+        FieldRead::Span { .. } => crate::field_scan::SPAN_FRAMES,
+    };
+    out.opt("-frames:v", frames.to_string());
+    // `pipe\:1`: the colon escaped once for the option and once for the
+    // filter list.
+    out.chain("-vf", &["idet".to_string(), "metadata=mode=print:file=pipe\\\\:1".to_string()]);
+    // The null muxer takes any encoder's packets.
+    out.opt("-c:v", FIELD_SCAN_ENCODER);
+    out.opt("-f", FIELD_SCAN_MUXER);
+    out.push("-");
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
 /// The stream ids of input 0 in the log of [`translate_presence`]'s
 /// command, in the order ffmpeg lists them: the `[0x1e0]` of each
 /// `Stream #0:N[0x1e0]: ...` line. Only the first [`MAX_PRESENCE_LOG`]
@@ -1264,6 +1345,10 @@ fn video_map(v: &VideoEncode) -> String {
 /// [`translate`] of a validated pass, its video going to `to`.
 fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: VideoOut) -> Result<Command, Refusal> {
     let source = spec.source.expect("validated file pass");
+    if spec.video.as_ref().is_some_and(|v| matches!(v.fields, Some(Fields::Measure { .. }))) {
+        // The worker reads the samples and names the treatment first.
+        return no(codes::SPEC, "a pass that measures its fields is translated with the treatment they show");
+    }
     if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
         // A stock ffmpeg writes a copied cover as a one-frame video track.
         return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
@@ -1556,7 +1641,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         video_output(out, v, dialect, to);
         return;
     }
-    let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    let mut chain = field_chain(v);
     if v.crop_even {
         // Before the format conversion, on the decoded picture: the last
         // row or column goes, nothing is resampled and the pixel aspect
@@ -1693,6 +1778,64 @@ fn video_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect, to: VideoOut)
             out.opt("-movflags", "+faststart");
             out.opt("-f", "mp4");
             out.push(name);
+        }
+    }
+}
+
+/// The output time base of an inverse telecine: a film frame (1001/24000
+/// s) is [`FILM_FRAME_TICKS`] of it, so every output time is exact.
+const FILM_TIME_BASE: &str = "1/240000";
+const FILM_FRAME_TICKS: u64 = 10_010;
+
+/// The start of the chain: the field treatment, then the pass's trim.
+///
+/// - Without one, the trim alone.
+/// - Deinterlace: `bwdif` makes a frame of each field (`send_field`) of
+///   every frame (`deint=all`; a frame's interlaced flag is not trusted),
+///   the field order from each frame (`parity=auto`). The trim comes after
+///   it, so the first frame kept had its real neighbours (`bwdif` makes the
+///   first frame it sees from that frame alone, and a pass seeks before its
+///   trim); `bwdif` keeps the
+///   source's timeline (a second field at the mean of its frame's time and
+///   the next one's), so the trim's time is the pass's.
+/// - Inverse telecine: `fieldmatch` (every frame checked for combing,
+///   `combmatch=full`) weaves fields into film frames and flags any it
+///   cannot; `yadif` deinterlaces only those (`deint=interlaced`); and
+///   `decimate` drops the repeated frame of each five: the chain
+///   `doc/filters.texi` gives for `fieldmatch`. Not `bwdif`: it deinterlaces
+///   the first flagged frame it meets from that field alone and every later
+///   one from its neighbours (`vf_bwdif.c`, `filter_slice`, the
+///   `YADIF_FIELD_END` state), and flagged frames are rare here, so a run
+///   that starts part way would make a frame the run from the start makes
+///   otherwise. `yadif` keeps no such state. The decimator's own output times
+///   are counted from the first frame it sees, so they are replaced: output
+///   frame `n` is at the source's first frame plus `n` film frames
+///   ([`crate::Fields::InverseTelecine`]). A run that starts part way first
+///   keeps frames from the cycle before the trim's ([`telecine_resume`]),
+///   counts its output frames on from that cycle's first, and trims at the
+///   end.
+fn field_chain(v: &VideoEncode) -> Vec<String> {
+    let trim = |t: u64| filter("trim", &[("start", micros(t))]);
+    match v.fields {
+        None | Some(Fields::Measure { .. } | Fields::Unknown) => v.trim_us.map(trim).into_iter().collect(),
+        Some(Fields::Deinterlace) => {
+            let mut chain = vec![filter("bwdif", &[("mode", "send_field".into()), ("parity", "auto".into()), ("deint", "all".into())])];
+            chain.extend(v.trim_us.map(trim));
+            chain
+        }
+        Some(Fields::InverseTelecine { first_frame_us }) => {
+            let resume = v.trim_us.and_then(|t| telecine_resume(first_frame_us, t));
+            let mut chain: Vec<String> = resume.map(|r| trim(r.read_from_us)).into_iter().collect();
+            chain.push(filter("fieldmatch", &[("order", "auto".into()), ("combmatch", "full".into())]));
+            chain.push(filter("yadif", &[("mode", "send_frame".into()), ("parity", "auto".into()), ("deint", "interlaced".into())]));
+            chain.push("decimate".to_string());
+            chain.push(filter("settb", &[("expr", FILM_TIME_BASE.into())]));
+            // The first frame's time in the film time base, rounded.
+            let first = (first_frame_us as u128 * 6 + 12) / 25;
+            let from = resume.map_or(0, |r| r.output_frame);
+            chain.push(filter("setpts", &[("expr", format!("{first}+(N+{from})*{FILM_FRAME_TICKS}"))]));
+            chain.extend(v.trim_us.map(trim));
+            chain
         }
     }
 }

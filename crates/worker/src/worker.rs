@@ -1174,6 +1174,7 @@ impl Worker {
             fault: None,
             hashes_unverified: false,
             carried: None,
+            fields: None,
             reader: None,
             tried: vec![],
             unreadable: vec![],
@@ -1749,6 +1750,7 @@ impl Worker {
                 fault: None,
                 hashes_unverified: false,
                 carried: None,
+                fields: None,
                 reader: None,
                 tried: vec![],
                 unreadable: vec![],
@@ -1790,6 +1792,7 @@ impl Worker {
                 fault: None,
                 hashes_unverified: false,
                 carried: None,
+                fields: None,
                 reader: None,
                 tried: vec![],
                 unreadable: vec![],
@@ -1959,6 +1962,7 @@ impl Worker {
             fault: None,
             hashes_unverified: false,
             carried: None,
+            fields: None,
             reader: None,
             tried: vec![],
             unreadable: vec![],
@@ -2197,6 +2201,48 @@ impl Worker {
             }
         } else {
             spec
+        };
+        // A pass that measures its fields reads samples of them first and
+        // runs with the treatment they show.
+        let measured;
+        let spec = match spec.video.as_ref().and_then(|v| v.fields) {
+            Some(scryer_transcode_command::Fields::Measure { duration_us }) => {
+                let route = match &source {
+                    PassSource::Link { route, .. } => Some(route),
+                    PassSource::Mapped(_) => None,
+                };
+                match measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan).await {
+                    Ok(scan) => {
+                        measured = scan.resolve(spec);
+                        report.fields = Some(scan);
+                        &measured
+                    }
+                    Err(Measured::Refused(r)) => {
+                        report.end = PassEnd::PassRefused;
+                        report.guard = Some(r.code.into());
+                        report.guard_filter = r.filter;
+                        report.guard_stream = r.stream;
+                        report.detail = r.detail;
+                        return;
+                    }
+                    Err(Measured::Cancelled) => {
+                        report.end = PassEnd::PassCancelled;
+                        report.detail = "cancelled\n".into();
+                        return;
+                    }
+                    Err(Measured::OutOfTime) => {
+                        report.end = PassEnd::PassFieldScanTimedOut;
+                        report.detail = format!("the source's field samples did not finish within {} s\n", self.cfg.timeouts.field_scan.as_secs());
+                        return;
+                    }
+                    Err(Measured::Failed(e)) => {
+                        report.end = PassEnd::PassWorkerError;
+                        report.detail = format!("reading the source's fields failed: {e:?}");
+                        return;
+                    }
+                }
+            }
+            _ => spec,
         };
         let copied = dir.join(COMPARE_SOURCE_FILE);
         let resolved = match spec.kind {
@@ -2919,6 +2965,62 @@ pub fn cancel_on_signal(token: CancellationToken) {
         }
         token.cancel();
     });
+}
+
+/// Why a pass's fields were not measured.
+enum Measured {
+    /// The pass cannot read them here (a filter or the null muxer missing).
+    Refused(guard::Refusal),
+    /// The pass was cancelled, or the worker is stopping.
+    Cancelled,
+    /// The samples did not finish within [`crate::config::Timeouts::field_scan`].
+    OutOfTime,
+    /// ffmpeg did not run, or its output could not be read.
+    Failed(scryer_transcode_link::checkin::ProbeFailure),
+}
+
+/// The samples of a pass's video ([`scryer_transcode_command::field_scan`]):
+/// its first frame's time, then [`scryer_transcode_command::field_scan::FIRST_SPANS`],
+/// then [`scryer_transcode_command::field_scan::MORE_SPANS`] when the first
+/// are not enough. One ffmpeg at a time; at most
+/// [`scryer_transcode_command::field_scan::MAX_SPANS`]` + 1` runs, all of
+/// them within `bound` together. A cancel of `cancel` (the job's token, a
+/// child of the worker's shutdown) ends the running read's ffmpeg and the
+/// scan at once ([`probe::field_read`]).
+#[allow(clippy::too_many_arguments)]
+async fn measure_fields(
+    ffmpeg: &Path,
+    spec: &guard::PassSpec,
+    ctx: &PassContext<'_>,
+    muxers: Option<&[String]>,
+    duration_us: u64,
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    bound: Duration,
+) -> Result<scryer_transcode_command::field_scan::FieldScan, Measured> {
+    use scryer_transcode_command::FieldRead;
+    use scryer_transcode_command::field_scan::{FieldScan, next_spans, read_span};
+    let deadline = tokio::time::Instant::now() + bound;
+    let run = |read: FieldRead| async move {
+        let c = scryer_transcode_command::translate_field_scan(spec, ctx, muxers, read).map_err(Measured::Refused)?;
+        probe::field_read(ffmpeg, &c.argv, route, cancel, deadline).await.map_err(|stop| match stop {
+            probe::FieldReadStop::Cancelled => Measured::Cancelled,
+            probe::FieldReadStop::OutOfTime => Measured::OutOfTime,
+            probe::FieldReadStop::Failed(e) => Measured::Failed(e),
+        })
+    };
+    let first_frame_us = read_span(0, &run(FieldRead::FirstFrame).await?).first_frame_us;
+    let mut spans = Vec::new();
+    loop {
+        let starts = next_spans(duration_us, &spans);
+        if starts.is_empty() {
+            break;
+        }
+        for start_us in starts {
+            spans.push(read_span(start_us, &run(FieldRead::Span { start_us }).await?));
+        }
+    }
+    Ok(FieldScan::of(first_frame_us, spans))
 }
 
 #[cfg(test)]

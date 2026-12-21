@@ -26,6 +26,7 @@ use scryer_transcode_link::checkin::{
 };
 use scryer_transcode_link::listings::{self, Assembled, Listings, MAX_LISTING, Output, Query, Read, Unavailable, Version};
 use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 pub use scryer_transcode_link::listings::{SOFTWARE_AUDIO, SOFTWARE_VIDEO};
 use scryer_transcode_link::messages::HwFamily;
@@ -133,6 +134,85 @@ pub async fn presence(ffmpeg: &Path, args: &[String], started: impl FnOnce(u32))
         Ok(Err(_)) => Err(ProbeFailure::SpawnFailed),
         Ok(Ok(log)) => Ok(scryer_transcode_command::present_streams(&log)),
     }
+}
+
+/// Why a read of a source's fields ([`field_read`]) gave no samples.
+#[derive(Debug)]
+pub enum FieldReadStop {
+    /// The pass was cancelled (the core's cancel, a replaced job or the
+    /// worker's shutdown); ffmpeg was ended.
+    Cancelled,
+    /// The scan's deadline passed; ffmpeg was ended.
+    OutOfTime,
+    /// ffmpeg did not start, exited non-zero, or its output could not be
+    /// read; or the source could not be read to it.
+    Failed(ProbeFailure),
+}
+
+/// How long an ended field read's ffmpeg has to exit after it is killed.
+/// A killed process exits at once; this bounds only a wait that would
+/// otherwise have none.
+const FIELD_READ_REAP: Duration = Duration::from_secs(10);
+
+/// The `metadata` print of one `scryer_transcode_command::translate_field_scan`
+/// command run to its end; at most
+/// [`scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT`] bytes are kept
+/// and the rest dropped so ffmpeg never stalls on a full pipe. A read that
+/// ends early (the source ends) is kept: its counts say how far it got.
+///
+/// The read races `cancel` and `deadline`, checked first and in that
+/// order. Either ends ffmpeg: it is killed and waited for (within
+/// [`FIELD_READ_REAP`]) before this returns, so no read outlives its pass.
+/// Every branch of the race is cancel-safe: the token and the timer hold
+/// nothing, and the read's output is thrown away whenever it loses, since
+/// only a whole read is a sample.
+///
+/// A source served over the loopback answers only the ffmpeg its `route`
+/// names: this read's, from its start until the next read or the pass's
+/// ffmpeg takes the route over.
+pub async fn field_read(
+    ffmpeg: &Path,
+    args: &[String],
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, FieldReadStop> {
+    let mut child =
+        ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
+    let _ = scryer_transcode_run::child::after_spawn(&child);
+    if let (Some(route), Some(pid)) = (route, child.id()) {
+        route.set_pid(pid);
+    }
+    let mut pipe = child.stdout.take();
+    let ended = {
+        let finish = async {
+            let mut out = Vec::new();
+            if let Some(pipe) = pipe.as_mut() {
+                (&mut *pipe).take(scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT as u64).read_to_end(&mut out).await?;
+                tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
+            }
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((status, out))
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(FieldReadStop::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(FieldReadStop::OutOfTime),
+            ended = finish => match ended {
+                // A read that failed is no evidence of no frames.
+                // A source that stopped short made the read end early.
+                Ok(_) if route.is_some_and(|r| r.source_failed()) => Err(FieldReadStop::Failed(ProbeFailure::NoOutput)),
+                Ok((status, out)) if status.success() => Ok(out),
+                Ok(_) => Err(FieldReadStop::Failed(ProbeFailure::ExitedNonZero)),
+                Err(_) => Err(FieldReadStop::Failed(ProbeFailure::SpawnFailed)),
+            },
+        }
+    };
+    if ended.is_err() {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(FIELD_READ_REAP, child.wait()).await;
+    }
+    ended
 }
 
 fn strings(v: &[&str]) -> Vec<String> {

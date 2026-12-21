@@ -11,6 +11,13 @@ use scryer_transcode_link::version::Distribution;
 
 use crate::cache::CACHE_UNITS;
 
+/// Default bound on a pass's field samples ([`Timeouts::field_scan`]):
+/// at most `MAX_SPANS + 1` reads of `SPAN_FRAMES` (300) frames each after a
+/// seek. Thirteen reads of 300 SD or 1080i MPEG-2 or H.264 frames decode
+/// in seconds on any worker that can encode them; five minutes leaves a
+/// slow worker reading over the link more than ten times that.
+pub const FIELD_SCAN_BOUND: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone)]
 pub struct Timeouts {
     /// TCP connect to the core.
@@ -30,6 +37,11 @@ pub struct Timeouts {
     pub stop_wait: Duration,
     /// How long the worker waits for its passes to end when it stops.
     pub stopping: Duration,
+    /// All of one pass's field samples together
+    /// (`scryer_transcode_command::field_scan`). A scan that has not
+    /// finished by then ends its pass `PASS_FIELD_SCAN_TIMED_OUT`: a source
+    /// too slow to sample is a fault, not evidence of a class.
+    pub field_scan: Duration,
     /// Any single wait of the source cache for data from the core.
     pub data_wait: Duration,
     /// One request to the core that carries no source or output data.
@@ -46,6 +58,7 @@ impl Default for Timeouts {
             pass_stall: Duration::from_secs(120),
             stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
             stopping: scryer_transcode_link::exit::STOP_BOUND,
+            field_scan: FIELD_SCAN_BOUND,
             data_wait: Duration::from_secs(120),
             request: Duration::from_secs(60),
         }
