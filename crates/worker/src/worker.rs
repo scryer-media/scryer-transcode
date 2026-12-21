@@ -2167,7 +2167,13 @@ impl Worker {
         let present;
         let spec = if scryer_transcode_command::needs_presence(spec) {
             let listed = match scryer_transcode_command::translate_presence(spec, &ctx) {
-                Ok(c) => probe::presence(&self.cfg.ffmpeg, &c.argv).await.map_err(|e| format!("listing the source's streams failed: {e:?}")),
+                Ok(c) => probe::presence(&self.cfg.ffmpeg, &c.argv, |pid| {
+                    if let PassSource::Link { route, .. } = &source {
+                        route.set_pid(pid);
+                    }
+                })
+                .await
+                .map_err(|e| format!("listing the source's streams failed: {e:?}")),
                 Err(r) => {
                     report.end = PassEnd::PassRefused;
                     report.guard = Some(r.code.into());

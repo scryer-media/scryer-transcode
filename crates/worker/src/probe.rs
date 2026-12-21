@@ -109,10 +109,15 @@ pub const PRESENCE_TIMEOUT: Duration = Duration::from_secs(120);
 /// within [`PRESENCE_TIMEOUT`]. ffmpeg exits non-zero, as the command has
 /// no output; what counts is the stream list it logged, of which at most
 /// [`scryer_transcode_command::MAX_PRESENCE_LOG`] bytes are kept and the
-/// rest dropped so ffmpeg never stalls on a full pipe.
-pub async fn presence(ffmpeg: &Path, args: &[String]) -> Result<Vec<u32>, ProbeFailure> {
+/// rest dropped so ffmpeg never stalls on a full pipe. `started` is given
+/// ffmpeg's pid as soon as it runs: the worker's loopback link serves a
+/// source only to the ffmpeg registered for it.
+pub async fn presence(ffmpeg: &Path, args: &[String], started: impl FnOnce(u32)) -> Result<Vec<u32>, ProbeFailure> {
     let mut child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
     let _ = scryer_transcode_run::child::after_spawn(&child);
+    if let Some(pid) = child.id() {
+        started(pid);
+    }
     let mut pipe = child.stderr.take();
     let finish = async {
         let mut log = Vec::new();
