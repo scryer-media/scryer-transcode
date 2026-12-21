@@ -176,3 +176,75 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     drop(w);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The clip pass's own command, run by the ffmpeg under test on a source
+/// it cannot seek (its standard input): ffmpeg says so in a line the
+/// dialect names as [`faults::INPUT_SEEK_FAILED`], which fails the pass
+/// rather than keep a clip from the wrong place. From the file itself the
+/// same command seeks and names no fault.
+#[test]
+#[cfg_attr(
+    not(all(under_test_found, under_test_floor, fixture_has = "libx264", fixture_has = "ac3", under_test_has = "libx264", under_test_has = "aac")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and libx264 and aac in the ffmpeg under test"
+)]
+fn a_clip_from_a_source_that_cannot_seek_names_the_failed_seek() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    use scryer_transcode_command::{Codecs, Filters, Input, PassContext, faults, translate_preview};
+    use scryer_transcode_testcore::fixture::{local_dialect, localize};
+
+    const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
+
+    require(&["libx264", "ac3"], &["libx264", "aac"]);
+    let dir = temp("clip-seek");
+    // MPEG-TS, as a disc's titles are: ffmpeg's own seek fails on a pipe
+    // and it says so.
+    let src = av_source(&dir, "src", &["-c:a", "ac3", "-b:a", "192k"], 48000, "ts");
+    let dialect = local_dialect();
+    let clip = PreviewClip { start: 10 * S, length: 2 * S, tonemap: None };
+    let mut spec = spec(PassKind::PreviewClip, None, Some(clip));
+    spec.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
+    let faults_named = |input: &str, feed: Option<&std::path::Path>| -> (Vec<&'static str>, String) {
+        let out = dir.join(if feed.is_some() { "piped" } else { "file" });
+        std::fs::create_dir_all(&out).unwrap();
+        let devices = std::collections::HashMap::new();
+        let ctx = PassContext {
+            input: Input::Link(LOCAL_URL),
+            devices: &devices,
+            filters: Filters::Unknown,
+            decoders: Codecs::Unknown,
+            encoders: Codecs::Unknown,
+            fork: None,
+        };
+        let command = translate_preview(&spec, &dialect, &ctx, None).expect("a clip pass");
+        let argv = localize(command, std::path::Path::new(input), &out, &out.join("side"));
+        let mut child = Command::new(ffmpeg_under_test().unwrap())
+            .args(["-hide_banner", "-y"])
+            .args(dialect.log_level())
+            .args(&argv)
+            .current_dir(&out)
+            .stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = feed.map(|f| {
+            let (mut stdin, data) = (child.stdin.take().unwrap(), std::fs::read(f).unwrap());
+            // ffmpeg may stop reading early; a broken pipe then is expected.
+            std::thread::spawn(move || drop(stdin.write_all(&data)))
+        });
+        let mut log = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+        child.wait().unwrap();
+        if let Some(w) = writer {
+            w.join().unwrap();
+        }
+        (log.lines().filter_map(|l| dialect.fault(l)).collect(), log)
+    };
+    let (named, log) = faults_named("pipe:0", Some(&src));
+    assert_eq!(named, [faults::INPUT_SEEK_FAILED], "{log}");
+    let (named, log) = faults_named(&src.display().to_string(), None);
+    assert_eq!(named, Vec::<&str>::new(), "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

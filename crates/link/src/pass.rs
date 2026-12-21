@@ -62,14 +62,19 @@ pub struct Around {
     /// A source read ffmpeg asked for failed, or a mapped source failed or
     /// changed during the pass.
     pub source_failed: bool,
+    /// ffmpeg could not seek its input to where the pass starts
+    /// ([`scryer_transcode_command::faults::INPUT_SEEK_FAILED`]), so what it
+    /// wrote starts somewhere else.
+    pub seek_failed: bool,
 }
 
 /// The pass's end and the note that goes after ffmpeg's tail in the
 /// report (empty, or one line ending in `\n`). Checked in this order: a
 /// cancel or a stall decides first, then low scratch, then a failed upload,
 /// then a wait that failed, then a failed source (ffmpeg was given less
-/// than it asked for, so whatever it made is not the whole pass), then
-/// ffmpeg's own exit.
+/// than it asked for, so whatever it made is not the whole pass), then a
+/// failed seek (whatever it made starts in the wrong place), then ffmpeg's
+/// own exit.
 pub fn end_of(ended: Ended, around: Around, stall_limit: Duration) -> (PassEnd, String) {
     let end = match ended {
         Ended::Cancelled => PassEnd::PassCancelled,
@@ -79,6 +84,7 @@ pub fn end_of(ended: Ended, around: Around, stall_limit: Duration) -> (PassEnd, 
         _ if around.upload_failed => PassEnd::PassUploadFailed,
         Ended::WaitFailed(_) => PassEnd::PassWorkerError,
         Ended::Exited { .. } if around.source_failed => PassEnd::PassSourceFailed,
+        Ended::Exited { .. } if around.seek_failed => PassEnd::PassFfmpegFailed,
         Ended::Exited { success: false, .. } => PassEnd::PassFfmpegFailed,
         Ended::Exited { success: true, .. } => PassEnd::PassDone,
     };
@@ -89,6 +95,9 @@ pub fn end_of(ended: Ended, around: Around, stall_limit: Duration) -> (PassEnd, 
         (Ended::Cancelled, _) => "cancelled\n".into(),
         (Ended::WaitFailed(k), _) => format!("could not wait for ffmpeg: {k:?}\n"),
         (_, PassEnd::PassSourceFailed) => "a source read failed; the output is not complete\n".into(),
+        (Ended::Exited { success: true, .. }, PassEnd::PassFfmpegFailed) => {
+            "ffmpeg could not seek its input to where the pass starts; the output would start elsewhere\n".into()
+        }
         (Ended::Exited { .. }, _) => String::new(),
     };
     (end, note)
@@ -262,6 +271,11 @@ mod tests {
         assert_eq!(end_of(ok, none, LIMIT), (PassEnd::PassDone, String::new()));
         assert_eq!(end_of(failed, none, LIMIT).0, PassEnd::PassFfmpegFailed);
         assert_eq!(end_of(ok, Around { source_failed: true, ..none }, LIMIT).0, PassEnd::PassSourceFailed);
+        // A seek ffmpeg could not make fails a pass it otherwise finished.
+        let (end, note) = end_of(ok, Around { seek_failed: true, ..none }, LIMIT);
+        assert_eq!(end, PassEnd::PassFfmpegFailed);
+        assert!(note.contains("could not seek"), "{note}");
+        assert_eq!(end_of(ok, Around { source_failed: true, seek_failed: true, ..none }, LIMIT).0, PassEnd::PassSourceFailed);
         assert_eq!(end_of(failed, Around { upload_failed: true, source_failed: true, ..none }, LIMIT).0, PassEnd::PassUploadFailed);
         assert_eq!(end_of(Ended::Aborted, Around { scratch_low: true, ..none }, LIMIT).0, PassEnd::PassScratchLow);
         assert_eq!(end_of(Ended::Stalled, Around { scratch_low: true, ..none }, LIMIT).0, PassEnd::PassStalled);

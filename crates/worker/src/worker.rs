@@ -2472,7 +2472,8 @@ impl Worker {
                 failed
             }
         };
-        let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed };
+        let seek_failed = watch.fault.get().copied() == Some(scryer_transcode_command::faults::INPUT_SEEK_FAILED);
+        let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed, seek_failed };
         let (mut end, mut note) = end_of(end, around, stall);
         if supervised.lingering {
             let (e, n) = lingering_end(end, stop_wait);
@@ -3292,5 +3293,17 @@ mod tests {
         f.line("[libx265 @ 0x7c4ac58000] [error] Cannot open libx265 encoder.");
         f.flush();
         assert_eq!(w.fault.get().copied(), Some(scryer_transcode_command::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY));
+    }
+
+    /// ffmpeg's warning that it could not seek its input is kept as the
+    /// pass's fault even when the core asked only for errors.
+    #[test]
+    fn a_failed_input_seek_in_the_log_is_kept_at_any_level() {
+        let (log, d, w) = (Logger::quiet(), linux(), PassWatch::default());
+        log.set_core_level(Level::Error);
+        let mut f = StderrForward::new(&log, &d, &w, "job-1", 2);
+        f.line("[in#0/matroska,webm @ 0x1] [warning] could not seek to position 10.000");
+        f.flush();
+        assert_eq!(w.fault.get().copied(), Some(scryer_transcode_command::faults::INPUT_SEEK_FAILED));
     }
 }
