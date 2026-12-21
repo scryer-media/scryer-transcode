@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use scryer_transcode_command::{DiscFile, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Reader, ReaderMissing};
+use scryer_transcode_link::messages::EjectRefusal;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -136,24 +137,24 @@ impl DriveBackend for Fake {
         Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0, listed: Vec::new() })
     }
 
-    fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
+    fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {
         if drive != ID {
-            return Err("OPTICAL_DRIVE_NOT_FOUND");
+            return Err(EjectRefusal::DriveNotFound);
         }
         let mut state = self.lock();
         let current = self.refresh(&mut state);
         if state.open > 0 {
-            return Err("OPTICAL_DRIVE_BUSY");
+            return Err(EjectRefusal::DriveBusy);
         }
         // As a pass's end: an empty drive is a removed disc first.
         if current == DriveState::Empty {
-            return Err("OPTICAL_DISC_REMOVED");
+            return Err(EjectRefusal::DiscRemoved);
         }
         if state.generation != generation {
-            return Err("OPTICAL_DISC_CHANGED");
+            return Err(EjectRefusal::DiscChanged);
         }
         if current != DriveState::Ready {
-            return Err("OPTICAL_DISC_UNREADABLE");
+            return Err(EjectRefusal::DiscUnreadable);
         }
         state.ejected = true;
         self.notify();

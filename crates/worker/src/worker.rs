@@ -57,8 +57,8 @@ use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, clien
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedSource, codes};
 use scryer_transcode_link::messages::{
-    CrcAnswer, CrcQuery, DriveSource, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec, PrefetchUnit, Push,
-    PushReader, Ran, SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
+    CrcAnswer, CrcQuery, DriveSource, EjectRefusal, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec,
+    PrefetchUnit, Push, PushReader, Ran, SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
 };
 use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Activity, Around, Ended, PassWatch, end_of};
@@ -1299,8 +1299,18 @@ impl Worker {
             return match push {
                 Push::Job { job, .. } => self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None }),
                 Push::Pass { job, run, .. } => self.not_started(job, run, PassEnd::PassRefused),
-                Push::Eject { request, .. } => self.notify(Notice::Ejected { request, ok: false, reason: Some("OPTICAL_DRIVE_NOT_FOUND".into()) }),
-                _ => {}
+                Push::Eject { request, .. } => self.notify(Notice::ejected(request, Err(EjectRefusal::DriveNotFound))),
+                // Nothing to answer: the refusal is logged.
+                Push::KeyFiles { .. }
+                | Push::MakeMkvKey { .. }
+                | Push::Cancel { .. }
+                | Push::Retain { .. }
+                | Push::Recheck
+                | Push::LogLevel { .. }
+                | Push::ReleaseParked { .. }
+                | Push::Trial { .. }
+                | Push::CancelTrial { .. }
+                | Push::Unknown => {}
             };
         }
         match push {
@@ -1326,7 +1336,7 @@ impl Worker {
             }
             Push::Eject { request, drive, generation } => {
                 let result = self.eject(drive, generation).await;
-                self.notify(Notice::Ejected { request, ok: result.is_ok(), reason: result.err().map(String::from) });
+                self.notify(Notice::ejected(request, result));
             }
             Push::Pass { job, run, spec, keep_from, mapped } => {
                 let held = self.held.locked().job(&job);
@@ -1536,7 +1546,7 @@ impl Worker {
             let refused = match (&h.source, &drive) {
                 (JobSource::File(_), None) => false,
                 (JobSource::Drive(current), Some(requested)) => h.cancel.is_cancelled() || current != requested,
-                _ => true,
+                (JobSource::File(_), Some(_)) | (JobSource::Drive(_), None) => true,
             };
             if refused {
                 return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
@@ -2083,7 +2093,10 @@ impl Worker {
                             Some(read) => self.read_disc(h, run, read, dir, report).await,
                             None => PassEnd::PassRefused,
                         },
-                        _ => PassEnd::PassRefused,
+                        // A drive job runs disc passes only.
+                        PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => {
+                            PassEnd::PassRefused
+                        }
                     }
                 };
                 return;
@@ -2298,7 +2311,9 @@ impl Worker {
                     Ok(Resolved::Preview(steps, retries, outputs))
                 })
             }
-            _ => guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass),
+            PassKind::Transcode | PassKind::Remux | PassKind::DiscNavigation | PassKind::DiscRead | PassKind::Unknown => {
+                guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass)
+            }
         };
         let resolved = match resolved {
             Ok(r) => r,
@@ -2851,7 +2866,7 @@ impl<'a> StderrForward<'a> {
         match level {
             Level::Error => m::ffmpeg_lines("error").inc(),
             Level::Warn => m::ffmpeg_lines("warn").inc(),
-            _ => {}
+            Level::Info | Level::Debug | Level::Trace | Level::Unknown => {}
         }
         self.log.ffmpeg(level, self.job, self.run, text, repeats);
     }

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use mediaprobe::DiscReader;
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
-use scryer_transcode_link::messages::PassEnd;
+use scryer_transcode_link::messages::{EjectRefusal, PassEnd};
 use tokio::sync::watch;
 
 use crate::linux::{self, Access, DriveOps, Media, Tray};
@@ -64,7 +64,7 @@ fn describe(id: String, media: Option<Media>) -> Drive {
             (Access::Allowed, Some(true), _) | (Access::Allowed, None, Some(Tray::Ready)) => DriveState::Ready,
             (Access::Allowed, None, Some(Tray::Loading)) => DriveState::Loading,
             (Access::Allowed, None, Some(Tray::Faulted)) => DriveState::Faulted,
-            _ => DriveState::Unavailable,
+            (Access::Unavailable, _, _) | (Access::Allowed, None, None) => DriveState::Unavailable,
         };
     }
     drive
@@ -188,8 +188,8 @@ impl DriveBackend for Linux {
         Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic, listed_bytes: 0, listed: Vec::new() })
     }
 
-    fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
-        let device = self.devices().find(|d| d.id == drive).ok_or("OPTICAL_DRIVE_NOT_FOUND")?;
+    fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {
+        let device = self.devices().find(|d| d.id == drive).ok_or(EjectRefusal::DriveNotFound)?;
         let current = describe(device.id.clone(), self.media(&device).ok());
         crate::eject_checked(&current, generation, || (self.ops.eject)(&device.device))
     }
@@ -396,20 +396,20 @@ mod tests {
         assert_eq!(crate::eject_checked(&drive(DriveState::Ready, 3), 3, || open(Ok(()))), Ok(()));
         assert_eq!(opened.get(), 1);
         for (state, generation, code) in [
-            (DriveState::Empty, 3, "OPTICAL_DISC_REMOVED"),
-            (DriveState::Ready, 2, "OPTICAL_DISC_CHANGED"),
-            (DriveState::PermissionDenied, 3, "OPTICAL_DRIVE_PERMISSION_DENIED"),
-            (DriveState::Loading, 3, "OPTICAL_DISC_UNREADABLE"),
-            (DriveState::Faulted, 3, "OPTICAL_DISC_UNREADABLE"),
-            (DriveState::Unavailable, 3, "OPTICAL_DISC_UNREADABLE"),
+            (DriveState::Empty, 3, EjectRefusal::DiscRemoved),
+            (DriveState::Ready, 2, EjectRefusal::DiscChanged),
+            (DriveState::PermissionDenied, 3, EjectRefusal::DrivePermissionDenied),
+            (DriveState::Loading, 3, EjectRefusal::DiscUnreadable),
+            (DriveState::Faulted, 3, EjectRefusal::DiscUnreadable),
+            (DriveState::Unavailable, 3, EjectRefusal::DiscUnreadable),
         ] {
             assert_eq!(crate::eject_checked(&drive(state, 3), generation, || open(Ok(()))), Err(code));
         }
         assert_eq!(opened.get(), 1, "a refused eject never touches the tray");
         for (kind, code) in [
-            (io::ErrorKind::ResourceBusy, "OPTICAL_DRIVE_BUSY"),
-            (io::ErrorKind::PermissionDenied, "OPTICAL_DRIVE_PERMISSION_DENIED"),
-            (io::ErrorKind::NotFound, "OPTICAL_DRIVE_NOT_FOUND"),
+            (io::ErrorKind::ResourceBusy, EjectRefusal::DriveBusy),
+            (io::ErrorKind::PermissionDenied, EjectRefusal::DrivePermissionDenied),
+            (io::ErrorKind::NotFound, EjectRefusal::DriveNotFound),
         ] {
             assert_eq!(crate::eject_checked(&drive(DriveState::Ready, 3), 3, || open(Err(kind.into()))), Err(code));
         }

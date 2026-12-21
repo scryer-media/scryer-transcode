@@ -47,7 +47,7 @@ impl Ended {
     pub fn exit_code(&self) -> Option<i32> {
         match self {
             Ended::Exited { code, .. } => *code,
-            _ => None,
+            Ended::WaitFailed(_) | Ended::Cancelled | Ended::Aborted | Ended::Stalled => None,
         }
     }
 }

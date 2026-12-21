@@ -267,7 +267,15 @@ impl Route {
         match self {
             Self::Read { .. } | Self::KeyFile { .. } => "GET",
             Self::UploadBlock { .. } => "PUT",
-            _ => "POST",
+            Self::CheckIn
+            | Self::Heartbeat
+            | Self::Log
+            | Self::Control
+            | Self::UploadFinish { .. }
+            | Self::Crcs { .. }
+            | Self::Report { .. }
+            | Self::Park { .. }
+            | Self::Metrics => "POST",
         }
     }
 

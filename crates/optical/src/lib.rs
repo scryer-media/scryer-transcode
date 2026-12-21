@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use scryer_transcode_command::DiscFile;
 use scryer_transcode_link::checkin::{Drive, DriveState, OPTICAL_CONTRACT, Optical};
-use scryer_transcode_link::messages::{DriveSource, PassEnd};
+use scryer_transcode_link::messages::{DriveSource, EjectRefusal, PassEnd};
 use tokio::sync::watch;
 
 // The synthetic drive and reader exist for tests. A release is built with
@@ -51,7 +51,7 @@ pub trait DriveBackend: Send + Sync {
     fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, PassEnd>;
     /// The device a reader is given for this disc, refused like `open`.
     fn target(&self, drive: &str, generation: u64) -> Result<reader::DriveTarget, PassEnd>;
-    fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str>;
+    fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal>;
 }
 
 /// With no backend there is no hardware discovery or polling. Readers are
@@ -172,11 +172,11 @@ impl Inventory {
         self.backend.as_ref().map_or_else(|| self.idle.subscribe(), |b| b.watch())
     }
 
-    pub fn eject(&self, drive: &str, generation: u64) -> Result<(), &'static str> {
+    pub fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {
         if self.held_by_left_reader(drive) {
-            return Err("OPTICAL_DRIVE_BUSY");
+            return Err(EjectRefusal::DriveBusy);
         }
-        self.backend.as_ref().ok_or("OPTICAL_DRIVE_NOT_FOUND")?.eject(drive, generation)
+        self.backend.as_ref().ok_or(EjectRefusal::DriveNotFound)?.eject(drive, generation)
     }
 
     pub fn navigation(&self, source: &DriveSource, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, PassEnd> {
@@ -213,23 +213,23 @@ fn disc_end(state: &Drive, generation: u64) -> Result<(), PassEnd> {
 }
 
 /// Open the tray only for a ready drive holding the disc the caller saw.
-fn eject_checked(current: &Drive, generation: u64, eject: impl FnOnce() -> std::io::Result<()>) -> Result<(), &'static str> {
+fn eject_checked(current: &Drive, generation: u64, eject: impl FnOnce() -> std::io::Result<()>) -> Result<(), EjectRefusal> {
     match current.state {
-        DriveState::Empty => return Err("OPTICAL_DISC_REMOVED"),
-        DriveState::PermissionDenied => return Err("OPTICAL_DRIVE_PERMISSION_DENIED"),
-        _ => {}
+        DriveState::Empty => return Err(EjectRefusal::DiscRemoved),
+        DriveState::PermissionDenied => return Err(EjectRefusal::DrivePermissionDenied),
+        DriveState::Loading | DriveState::Ready | DriveState::Reading | DriveState::Unavailable | DriveState::Faulted | DriveState::Unknown => {}
     }
     if current.generation != generation {
-        return Err("OPTICAL_DISC_CHANGED");
+        return Err(EjectRefusal::DiscChanged);
     }
     if current.state != DriveState::Ready {
-        return Err("OPTICAL_DISC_UNREADABLE");
+        return Err(EjectRefusal::DiscUnreadable);
     }
     eject().map_err(|e| match e.kind() {
         // Mounted or locked by another program.
-        std::io::ErrorKind::ResourceBusy => "OPTICAL_DRIVE_BUSY",
-        std::io::ErrorKind::PermissionDenied => "OPTICAL_DRIVE_PERMISSION_DENIED",
-        _ => "OPTICAL_DRIVE_NOT_FOUND",
+        std::io::ErrorKind::ResourceBusy => EjectRefusal::DriveBusy,
+        std::io::ErrorKind::PermissionDenied => EjectRefusal::DrivePermissionDenied,
+        _ => EjectRefusal::DriveNotFound,
     })
 }
 

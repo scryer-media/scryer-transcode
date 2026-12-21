@@ -438,7 +438,31 @@ fn rank(end: PassEnd) -> u8 {
     match end {
         PassEnd::PassReaderReadError => 3,
         PassEnd::PassReaderAuthRefused => 2,
-        _ => 1,
+        PassEnd::PassReaderHashMismatch | PassEnd::PassReaderFailed => 1,
+        // Ends no message gives: ranked with the least, as before.
+        PassEnd::PassDone
+        | PassEnd::PassRefused
+        | PassEnd::PassFfmpegFailed
+        | PassEnd::PassStalled
+        | PassEnd::PassUploadFailed
+        | PassEnd::PassWorkerError
+        | PassEnd::PassSourceFailed
+        | PassEnd::PassScratchLow
+        | PassEnd::PassCancelled
+        | PassEnd::PassWorkerPanicked
+        | PassEnd::PassNotHeld
+        | PassEnd::PassStopTimedOut
+        | PassEnd::PassDiscChanged
+        | PassEnd::PassDiscRemoved
+        | PassEnd::PassDiscUnreadable
+        | PassEnd::PassDiscTooLarge
+        | PassEnd::PassReaderUnavailable
+        | PassEnd::PassReaderKeysMissing
+        | PassEnd::PassReaderRegistrationRequired
+        | PassEnd::PassReaderCannotOpen
+        | PassEnd::PassReaderDriveUnresolved
+        | PassEnd::PassFieldScanTimedOut
+        | PassEnd::Unknown => 1,
     }
 }
 

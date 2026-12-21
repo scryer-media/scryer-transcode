@@ -154,12 +154,12 @@ impl Worker {
         Some(optical)
     }
 
-    pub(super) async fn eject(&self, drive: String, generation: u64) -> Result<(), &'static str> {
-        let inv = self.inventory.clone().ok_or("OPTICAL_DISABLED")?;
+    pub(super) async fn eject(&self, drive: String, generation: u64) -> Result<(), EjectRefusal> {
+        let inv = self.inventory.clone().ok_or(EjectRefusal::Disabled)?;
         if self.held.locked().by_resource.contains_key(&format!("drive:{drive}")) {
-            return Err("OPTICAL_DRIVE_BUSY");
+            return Err(EjectRefusal::DriveBusy);
         }
-        let result = tokio::task::spawn_blocking(move || inv.eject(&drive, generation)).await.map_err(|_| "OPTICAL_DRIVE_NOT_FOUND")?;
+        let result = tokio::task::spawn_blocking(move || inv.eject(&drive, generation)).await.map_err(|_| EjectRefusal::DriveNotFound)?;
         self.refresh_drives.notify_one();
         result
     }

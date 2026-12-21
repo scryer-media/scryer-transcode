@@ -165,6 +165,8 @@ pub enum Notice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_bytes: Option<u64>,
     },
+    /// The answer to [`Push::Eject`]. `reason` is an [`EjectRefusal`]
+    /// code when `ok` is false; build it with [`Notice::ejected`].
     Ejected {
         request: String,
         ok: bool,
@@ -198,6 +200,66 @@ pub enum JobRefusal {
     ResourceUnavailable,
     #[serde(other)]
     Unknown,
+}
+
+/// Why a worker did not eject a disc, carried as [`Notice::Ejected`]'s
+/// `reason`. A released code is never renamed or reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EjectRefusal {
+    /// The worker runs without drives.
+    Disabled,
+    /// No drive has that id, or the eject failed for a reason the platform
+    /// does not name.
+    DriveNotFound,
+    /// A read holds the drive, or another program has it mounted or locked.
+    DriveBusy,
+    /// The worker may not open the drive.
+    DrivePermissionDenied,
+    /// The drive holds another disc than the one the eject names.
+    DiscChanged,
+    /// The drive is empty.
+    DiscRemoved,
+    /// The drive is not ready: loading, faulted or unavailable.
+    DiscUnreadable,
+}
+
+impl EjectRefusal {
+    /// Every refusal this build knows.
+    pub const ALL: &[EjectRefusal] = &[
+        EjectRefusal::Disabled,
+        EjectRefusal::DriveNotFound,
+        EjectRefusal::DriveBusy,
+        EjectRefusal::DrivePermissionDenied,
+        EjectRefusal::DiscChanged,
+        EjectRefusal::DiscRemoved,
+        EjectRefusal::DiscUnreadable,
+    ];
+
+    /// The stable code, as it travels on the wire.
+    pub fn code(self) -> &'static str {
+        match self {
+            EjectRefusal::Disabled => "OPTICAL_DISABLED",
+            EjectRefusal::DriveNotFound => "OPTICAL_DRIVE_NOT_FOUND",
+            EjectRefusal::DriveBusy => "OPTICAL_DRIVE_BUSY",
+            EjectRefusal::DrivePermissionDenied => "OPTICAL_DRIVE_PERMISSION_DENIED",
+            EjectRefusal::DiscChanged => "OPTICAL_DISC_CHANGED",
+            EjectRefusal::DiscRemoved => "OPTICAL_DISC_REMOVED",
+            EjectRefusal::DiscUnreadable => "OPTICAL_DISC_UNREADABLE",
+        }
+    }
+
+    /// The refusal a wire code names; `None` for a code this build does
+    /// not know, which a newer worker may send.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|r| r.code() == code)
+    }
+}
+
+impl Notice {
+    /// The answer to the eject `request`.
+    pub fn ejected(request: String, result: Result<(), EjectRefusal>) -> Self {
+        Self::Ejected { request, ok: result.is_ok(), reason: result.err().map(|r| r.code().to_owned()) }
+    }
 }
 
 /// Largest notice JSON.
@@ -940,7 +1002,19 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         Push::MakeMkvKey { key } if key.as_ref().is_some_and(|k| !k.is_valid()) || !attachment.is_empty() => {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid MakeMKV key"))
         }
-        _ => Ok(()),
+        Push::Job { .. }
+        | Push::Pass { .. }
+        | Push::Eject { .. }
+        | Push::KeyFiles { .. }
+        | Push::MakeMkvKey { .. }
+        | Push::Cancel { .. }
+        | Push::Retain { .. }
+        | Push::Recheck
+        | Push::LogLevel { .. }
+        | Push::ReleaseParked { .. }
+        | Push::Trial { .. }
+        | Push::CancelTrial { .. }
+        | Push::Unknown => Ok(()),
     }
 }
 
@@ -1578,5 +1652,33 @@ mod tests {
         }
         let p: Push = serde_json::from_str(r#"{"push":"release_parked","job":"j1"}"#).unwrap();
         assert_eq!(p, Push::ReleaseParked { job: "j1".into() });
+    }
+
+    #[test]
+    fn eject_refusal_codes_are_stable_and_distinct() {
+        let released = [
+            (EjectRefusal::Disabled, "OPTICAL_DISABLED"),
+            (EjectRefusal::DriveNotFound, "OPTICAL_DRIVE_NOT_FOUND"),
+            (EjectRefusal::DriveBusy, "OPTICAL_DRIVE_BUSY"),
+            (EjectRefusal::DrivePermissionDenied, "OPTICAL_DRIVE_PERMISSION_DENIED"),
+            (EjectRefusal::DiscChanged, "OPTICAL_DISC_CHANGED"),
+            (EjectRefusal::DiscRemoved, "OPTICAL_DISC_REMOVED"),
+            (EjectRefusal::DiscUnreadable, "OPTICAL_DISC_UNREADABLE"),
+        ];
+        assert_eq!(released.map(|(r, _)| r), EjectRefusal::ALL, "every refusal is listed");
+        let mut codes: Vec<&str> = EjectRefusal::ALL.iter().map(|r| r.code()).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), EjectRefusal::ALL.len(), "codes are distinct");
+        for (r, code) in released {
+            assert_eq!(r.code(), code);
+            assert_eq!(EjectRefusal::from_code(code), Some(r));
+            assert!(is_code(code));
+            let mut reader = NoticeReader::default();
+            reader.feed(&encode_notice(&Notice::ejected("r".into(), Err(r))).unwrap());
+            assert_eq!(reader.next_notice().unwrap(), Some(Notice::Ejected { request: "r".into(), ok: false, reason: Some(code.into()) }));
+        }
+        assert_eq!(EjectRefusal::from_code("OPTICAL_SOMETHING_NEWER"), None);
+        assert_eq!(serde_json::to_string(&Notice::ejected("r".into(), Ok(()))).unwrap(), r#"{"notice":"ejected","request":"r","ok":true}"#);
     }
 }
