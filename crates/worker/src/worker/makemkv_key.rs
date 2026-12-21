@@ -36,9 +36,26 @@ fn home(state: &Path) -> PathBuf {
     state.join(HOME_DIR)
 }
 
+/// Whether the state folder is there, checked as the start-up check of the
+/// state folder requires: a real folder of this user, closed to everyone
+/// else. Nothing is written or removed in a state folder that is not.
+fn checked_state(state: &Path) -> std::io::Result<bool> {
+    match crate::fsx::check_private_dir(state) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Write `key` as the one setting of the worker's MakeMKV home in `state`,
-/// both folders private; the home.
+/// both folders private; the home. A missing state folder is made private
+/// first; an existing one must already be ([`checked_state`]).
 pub(super) fn write(state: &Path, key: &MakeMkvKey) -> std::io::Result<PathBuf> {
+    // On Windows the state folder's protected DACL is applied again, as the
+    // state check at start-up does.
+    if !checked_state(state)? || cfg!(windows) {
+        crate::fsx::private_dir(state)?;
+    }
     let home = home(state);
     crate::fsx::private_dir(&home)?;
     let config = home.join(CONFIG_DIR);
@@ -49,8 +66,12 @@ pub(super) fn write(state: &Path, key: &MakeMkvKey) -> std::io::Result<PathBuf> 
 
 /// Remove the key from the worker's MakeMKV home in `state`: its settings
 /// file and a partial one, by those names. A folder that is not a real
-/// folder of this user is not entered. Whether a settings file was there.
+/// folder of this user is not entered, nor a state folder open to other
+/// users. Whether a settings file was there.
 pub(super) fn remove(state: &Path) -> std::io::Result<bool> {
+    if !checked_state(state)? {
+        return Ok(false);
+    }
     let home = home(state);
     let config = home.join(CONFIG_DIR);
     for dir in [&home, &config] {
@@ -84,11 +105,12 @@ impl Worker {
             self.log.add_secret(key.expose());
         }
         let on = self.inventory.is_some();
-        if on && own.is_some() && !cfg!(target_os = "linux") {
+        let takes = self.cfg.optical.makemkv_takes_key();
+        if on && own.is_some() && !takes {
             self.log.warn("worker::makemkv", "a MakeMKV key is taken on Linux only; on this platform register MakeMKV itself and pass --makemkv-registered");
         }
         let state = self.cfg.state.clone();
-        let own = own.filter(|_| on && cfg!(target_os = "linux"));
+        let own = own.filter(|_| on && takes);
         let wrote = own.is_some();
         let done = tokio::task::spawn_blocking(move || match own {
             Some(key) => write(&state, &key).map(Some),
@@ -114,7 +136,7 @@ impl Worker {
     pub(super) async fn take_makemkv_key(&self, key: Option<MakeMkvKey>) {
         if self.inventory.is_none() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed while disc reading is off; it is not taken");
-        } else if !cfg!(target_os = "linux") {
+        } else if !self.cfg.optical.makemkv_takes_key() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed; on this platform none is taken");
             return;
         } else if self.cfg.optical.makemkv_key.is_some() {
@@ -207,7 +229,10 @@ mod tests {
 
     #[test]
     fn the_key_is_written_owner_only_and_removed_by_its_names_alone() {
-        let state = crate::testutil::temp("makemkv-key-files");
+        let dir = crate::testutil::temp("makemkv-key-files");
+        let state = dir.join("state");
+        assert!(!remove(&state).unwrap(), "no state folder, nothing to do");
+        crate::fsx::private_dir(&state).unwrap();
         assert!(!remove(&state).unwrap(), "no home, nothing to do");
         let home = write(&state, &key()).unwrap();
         assert_eq!(home, state.join(HOME_DIR));
@@ -236,13 +261,39 @@ mod tests {
         assert_eq!(listing(&home.join(CONFIG_DIR)), neighbours);
         assert!(home.join(SETTINGS).exists() && state.join(SETTINGS).exists());
         assert!(!remove(&state).unwrap(), "already gone");
-        let _ = std::fs::remove_dir_all(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A state folder that is not there yet is made private before the key
+    /// goes into it; one that is there and open to other users is neither
+    /// written to nor cleaned, and keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn the_key_goes_only_into_a_private_state_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = crate::testutil::temp("makemkv-key-state");
+        let state = dir.join("state");
+        write(&state, &key()).unwrap();
+        assert_eq!(mode(&state), 0o700);
+        crate::fsx::check_private_dir(&state).unwrap();
+
+        let open = dir.join("open");
+        std::fs::create_dir_all(open.join(HOME_DIR).join(CONFIG_DIR)).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(open.join(HOME_DIR).join(CONFIG_DIR).join(SETTINGS), b"left").unwrap();
+        assert_eq!(write(&open, &key()).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(remove(&open).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(open.join(HOME_DIR).join(CONFIG_DIR).join(SETTINGS)).unwrap(), b"left");
+        assert_eq!(mode(&open), 0o755, "an open state folder is refused, never tightened");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_home_that_is_a_link_is_not_entered() {
-        let state = crate::testutil::temp("makemkv-key-link");
+        let state = crate::testutil::temp("makemkv-key-link").join("state");
+        crate::fsx::private_dir(&state).unwrap();
         let elsewhere = crate::testutil::temp("makemkv-key-elsewhere");
         std::fs::create_dir_all(elsewhere.join(CONFIG_DIR)).unwrap();
         std::fs::write(elsewhere.join(CONFIG_DIR).join(SETTINGS), b"app_Key = \"T-operator-fixture\"\n").unwrap();
@@ -250,15 +301,17 @@ mod tests {
         assert!(remove(&state).is_err());
         assert!(write(&state, &key()).is_err());
         assert_eq!(std::fs::read(elsewhere.join(CONFIG_DIR).join(SETTINGS)).unwrap(), b"app_Key = \"T-operator-fixture\"\n");
-        let _ = std::fs::remove_dir_all(state);
+        let _ = std::fs::remove_dir_all(state.parent().unwrap());
         let _ = std::fs::remove_dir_all(elsewhere);
     }
 
     /// A worker with disc reading on over a synthetic drive, its MakeMKV at
-    /// a path that need not exist, and its own key if `own`.
-    async fn worker(name: &str, own: bool, optical: bool) -> (PathBuf, Arc<Worker>, CancellationToken, Captured) {
+    /// a path that need not exist, and its own key if `own`; whether this
+    /// platform's MakeMKV takes a key is `linux`.
+    async fn worker(name: &str, own: bool, optical: bool, linux: bool) -> (PathBuf, Arc<Worker>, CancellationToken, Captured) {
         let dir = crate::testutil::temp(name);
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.makemkv_takes_key_here = Some(linux);
         cfg.optical.enabled = optical;
         cfg.optical.fake = Some(dir.join("slot"));
         cfg.optical.makemkv = Some(dir.join("makemkvcon"));
@@ -276,39 +329,63 @@ mod tests {
     #[tokio::test]
     async fn the_cores_key_is_written_only_without_one_of_the_workers_and_withdrawn() {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let (dir, w, stop, captured) = worker("makemkv-key-core", false, true).await;
-            w.take_makemkv_key(Some(key())).await;
-            if cfg!(target_os = "linux") {
-                assert_eq!(w.makemkv_keyed.get(), Some((dir.join("state").join(HOME_DIR), Registration::Core)));
-                assert!(settings(&dir).exists());
-            } else {
+            for linux in [true, false] {
+                let (dir, w, stop, captured) = worker("makemkv-key-core", false, true, linux).await;
+                w.take_makemkv_key(Some(key())).await;
+                if linux {
+                    assert_eq!(w.makemkv_keyed.get(), Some((dir.join("state").join(HOME_DIR), Registration::Core)));
+                    assert!(settings(&dir).exists());
+                } else {
+                    assert_eq!(w.makemkv_keyed.get(), None);
+                    assert!(!settings(&dir).exists(), "elsewhere no key is written");
+                }
+                w.take_makemkv_key(None).await;
                 assert_eq!(w.makemkv_keyed.get(), None);
-                assert!(!settings(&dir).exists(), "elsewhere no key is written");
-            }
-            w.take_makemkv_key(None).await;
-            assert_eq!(w.makemkv_keyed.get(), None);
-            assert!(!settings(&dir).exists(), "a withdrawn key is removed");
-            assert!(!captured.text().contains(SYNTHETIC), "the key was logged");
-            stop.cancel();
-            let _ = std::fs::remove_dir_all(dir);
+                assert!(!settings(&dir).exists(), "a withdrawn key is removed");
+                assert!(!captured.text().contains(SYNTHETIC), "the key was logged");
+                stop.cancel();
+                let _ = std::fs::remove_dir_all(dir);
 
-            // The worker's own key wins: Scryer's is never written.
-            let (dir, w, stop, captured) = worker("makemkv-key-own", true, true).await;
-            let own = if cfg!(target_os = "linux") { Some((dir.join("state").join(HOME_DIR), Registration::Worker)) } else { None };
-            assert_eq!(w.makemkv_keyed.get(), own);
-            let other = MakeMkvKey::parse("T-synthetic-fixture-other").unwrap();
-            w.take_makemkv_key(Some(other)).await;
-            w.take_makemkv_key(None).await;
-            assert_eq!(w.makemkv_keyed.get(), own);
-            if cfg!(target_os = "linux") {
-                assert_eq!(std::fs::read_to_string(settings(&dir)).unwrap(), format!("app_Key = \"{SYNTHETIC}\"\n"));
+                // The worker's own key wins: Scryer's is never written.
+                let (dir, w, stop, captured) = worker("makemkv-key-own", true, true, linux).await;
+                let own = if linux { Some((dir.join("state").join(HOME_DIR), Registration::Worker)) } else { None };
+                assert_eq!(w.makemkv_keyed.get(), own);
+                let other = MakeMkvKey::parse("T-synthetic-fixture-other").unwrap();
+                w.take_makemkv_key(Some(other)).await;
+                w.take_makemkv_key(None).await;
+                assert_eq!(w.makemkv_keyed.get(), own);
+                if linux {
+                    assert_eq!(std::fs::read_to_string(settings(&dir)).unwrap(), format!("app_Key = \"{SYNTHETIC}\"\n"));
+                } else {
+                    assert!(!settings(&dir).exists(), "elsewhere no key is written");
+                }
+                assert!(!captured.text().contains("synthetic-fixture"), "a key was logged");
+                stop.cancel();
+                let _ = std::fs::remove_dir_all(dir);
             }
-            assert!(!captured.text().contains("synthetic-fixture"), "a key was logged");
+        })
+        .await
+        .expect("the key was taken");
+    }
+
+    /// A first start with a key of the worker's own and no state folder yet:
+    /// the key is written, and the state folder it made passes the start-up
+    /// check that follows.
+    #[tokio::test]
+    async fn a_first_start_with_its_own_key_leaves_a_state_folder_the_start_accepts() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (dir, w, stop, _captured) = worker("makemkv-key-first-start", true, true, true).await;
+            assert_eq!(w.makemkv_keyed.get(), Some((dir.join("state").join(HOME_DIR), Registration::Worker)));
+            assert!(settings(&dir).exists());
+            let saved = crate::state::load(&dir.join("state")).expect("the state folder is private");
+            assert!(saved.is_none(), "nothing saved yet");
+            crate::state::save_key(&dir.join("state"), &scryer_transcode_link::Identity::generate()).unwrap();
+            assert!(crate::state::load(&dir.join("state")).unwrap().is_some());
             stop.cancel();
             let _ = std::fs::remove_dir_all(dir);
         })
         .await
-        .expect("the key was taken");
+        .expect("the start settled");
     }
 
     #[tokio::test]

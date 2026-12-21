@@ -134,6 +134,22 @@ pub struct OpticalConfig {
     /// one. Test controls, never link arguments.
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake_readers: Option<Vec<FakeReader>>,
+    /// Test control: whether MakeMKV takes a key from a settings file here,
+    /// in place of the platform's answer ([`OpticalConfig::makemkv_takes_key`]).
+    #[cfg(test)]
+    pub makemkv_takes_key_here: Option<bool>,
+}
+
+impl OpticalConfig {
+    /// Whether MakeMKV on this platform takes its key from a settings file
+    /// the worker can write: Linux only.
+    pub fn makemkv_takes_key(&self) -> bool {
+        #[cfg(test)]
+        if let Some(here) = self.makemkv_takes_key_here {
+            return here;
+        }
+        cfg!(target_os = "linux")
+    }
 }
 
 #[derive(Debug, Clone)]
