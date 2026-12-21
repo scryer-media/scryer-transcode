@@ -3,6 +3,7 @@ use super::*;
 use crate::config::OpticalConfig;
 use scryer_transcode_link::checkin::{DriveState, Optical};
 use scryer_transcode_optical::reader::freemkv::HandedKeys;
+use scryer_transcode_optical::reader::makemkv::KeyHome;
 
 /// The drive's status, by the cdrom driver's status ioctl on the block
 /// device opened without blocking, so the disc does not spin up.
@@ -50,7 +51,7 @@ fn open_drive(device: &std::path::Path) -> Option<std::fs::File> {
     file.metadata().ok()?.file_type().is_block_device().then_some(file)
 }
 
-pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys) -> Option<Inventory> {
+pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &KeyHome) -> Option<Inventory> {
     if !config.enabled {
         return None;
     }
@@ -77,17 +78,19 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys) -> Option<I
     let native = Inventory::default();
     // makemkvcon is looked for once, at start-up, by file metadata only.
     let makemkv = config.makemkv.clone().unwrap_or_else(crate::discover::makemkv);
-    Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref(), handed, makemkv)))
+    Some(native.with_readers(readers(config, std::env::current_exe().ok().as_deref(), handed, keyed, makemkv)))
 }
 
 /// The real readers: FreeMKV's helper beside the worker's executable, with
 /// the worker's own key files and those Scryer hands it, and MakeMKV at
-/// `makemkv`, named by `--makemkv` or found ([`crate::discover::makemkv`]);
-/// a missing one is reported missing. Neither is started here.
+/// `makemkv`, named by `--makemkv` or found ([`crate::discover::makemkv`]),
+/// with the worker's MakeMKV home once a key is written there; a missing
+/// one is reported missing. Neither is started here.
 fn readers(
     config: &OpticalConfig,
     worker: Option<&std::path::Path>,
     handed: &HandedKeys,
+    keyed: &KeyHome,
     makemkv: std::path::PathBuf,
 ) -> Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> {
     use scryer_transcode_optical::reader::freemkv::FreeMkv;
@@ -99,7 +102,7 @@ fn readers(
     // HOME is the worker's own: the settings file read for the
     // registration is the one MakeMKV is then given.
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    readers.push(Arc::new(MakeMkv { executable: makemkv, home, stated_registered: config.makemkv_registered }));
+    readers.push(Arc::new(MakeMkv { executable: makemkv, home, stated_registered: config.makemkv_registered, keyed: keyed.clone() }));
     readers
 }
 
@@ -250,10 +253,10 @@ mod tests {
         cfg.optical.makemkv = Some(makemkv.clone());
         cfg.optical.makemkv_registered = true;
         // Off: no inventory, so no adapter that could start anything.
-        assert!(inventory(&cfg.optical, &HandedKeys::default()).is_none());
+        assert!(inventory(&cfg.optical, &HandedKeys::default(), &KeyHome::default()).is_none());
         // On: both readers, from the worker's arguments and its own folder.
         let worker = dir.join("scryer-transcode-worker");
-        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), makemkv.clone());
+        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), makemkv.clone());
         use scryer_transcode_command::ReaderKind;
         assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
         for reader in &found {
@@ -263,7 +266,7 @@ mod tests {
         assert_eq!(found[0].check().missing, scryer_transcode_link::checkin::ReaderMissing::Keys);
         assert!(!makemkv_ran.exists() && !helper_ran.exists(), "a check started a reader");
         // No makemkvcon found: MakeMKV is listed, missing its executable.
-        let absent = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), dir.join("absent").join("makemkvcon"));
+        let absent = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), dir.join("absent").join("makemkvcon"));
         assert_eq!(absent[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
         assert!(!absent[1].check().ready);
     }
@@ -282,12 +285,12 @@ mod tests {
         let cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         let makemkv = dir.join("absent").join("makemkvcon");
         // A helper only in another folder (as on PATH) is not used.
-        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), makemkv.clone());
+        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), makemkv.clone());
         assert_eq!(found[0].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
         assert!(!found[0].check().ready);
         // The helper the release puts beside the worker is.
         let (_, beside_ran) = marking(&install, HELPER);
-        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), makemkv);
+        let found = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), makemkv);
         assert!(found[0].check().ready, "the helper beside the managed worker");
         assert!(!beside_ran.exists() && !elsewhere_ran.exists(), "a check started a reader");
     }
@@ -298,10 +301,10 @@ mod tests {
         let slot = dir.join("slot");
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         cfg.optical.fake = Some(slot.clone());
-        assert!(inventory(&cfg.optical, &HandedKeys::default()).is_none());
+        assert!(inventory(&cfg.optical, &HandedKeys::default(), &KeyHome::default()).is_none());
         cfg.optical.enabled = true;
         cfg.optical.drives.push(dir.join("other"));
-        assert!(inventory(&cfg.optical, &HandedKeys::default()).unwrap().checkin().drives.is_empty());
+        assert!(inventory(&cfg.optical, &HandedKeys::default(), &KeyHome::default()).unwrap().checkin().drives.is_empty());
         cfg.optical.drives.push(slot.clone());
         let stop = CancellationToken::new();
         tokio::time::timeout(Duration::from_secs(60), async {

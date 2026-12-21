@@ -10,6 +10,12 @@
 //! worker ends when the stream does. It takes the core's fingerprint
 //! (`--core-fingerprint`, public) instead of an enrolment string, and its
 //! state folder defaults to [`STDIO_STATE_DIR`] inside the scratch folder.
+//!
+//! The operator's MakeMKV registration key is a secret too, never an
+//! argument: it is read from the environment ([`MAKEMKV_KEY_ENV`], for a
+//! container's compose file) or from a file (`--makemkv-key-file FILE|-`),
+//! and checked ([`MakeMkvKey`]) before anything else starts. It wins over a
+//! key Scryer hands. No child process is given the worker's environment.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -20,6 +26,7 @@ use crate::discover;
 use crate::logging::Logger;
 use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::exit;
+use scryer_transcode_link::keys::{MAX_MAKEMKV_KEY, MIN_MAKEMKV_KEY, MakeMkvKey};
 use scryer_transcode_link::log::Level;
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +34,9 @@ use tokio_util::sync::CancellationToken;
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--image]
-  [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]]
+  [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]
+    [--makemkv-key-file FILE|-]]
+  environment: SCRYER_TRANSCODE_MAKEMKV_KEY, the MakeMKV registration key (or --makemkv-key-file)
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
   scryer-transcode-worker --version";
 
@@ -44,6 +53,11 @@ const MAX_CACHE_MIB: u64 = 64 << 10;
 const LOCAL_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 /// Largest enrolment file read.
 const MAX_ENROL_FILE: u64 = 4096;
+/// The environment variable holding the operator's MakeMKV registration
+/// key, the twin of `--makemkv-key-file`.
+pub const MAKEMKV_KEY_ENV: &str = "SCRYER_TRANSCODE_MAKEMKV_KEY";
+/// Largest MakeMKV key file read: the key and white space around it.
+const MAX_MAKEMKV_KEY_FILE: u64 = 4096;
 
 /// How the worker reaches the core.
 #[derive(Debug, PartialEq)]
@@ -58,8 +72,8 @@ enum Mode {
 /// The configuration, whether ffmpeg is still to be found (no `--ffmpeg`),
 /// and how the core is reached.
 /// Paths are taken as the OS gives them; every other argument and value is
-/// text.
-fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
+/// text. `env_key` is [`MAKEMKV_KEY_ENV`] as the process was given it.
+fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
     let mut it = args.into_iter();
     let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
     let mut optical = OpticalConfig::default();
@@ -86,6 +100,10 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
             }
             "--makemkv" => optical.makemkv = Some(path(&mut it)?),
             "--makemkv-registered" => optical.makemkv_registered = true,
+            "--makemkv-key-file" => {
+                let file = value(&mut it)?;
+                optical.makemkv_key = Some(read_makemkv_key(&file)?);
+            }
             #[cfg(any(test, feature = "optical-fake"))]
             "--optical-fake" => optical.fake = Some(path(&mut it)?),
             "--link-stdio" => stdio = true,
@@ -115,6 +133,13 @@ fn parse(args: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, Stri
         (None, _, _) => None,
     };
     let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
+    match env_key {
+        Some(_) if optical.makemkv_key.is_some() => return Err(format!("the MakeMKV key is given both in {MAKEMKV_KEY_ENV} and by --makemkv-key-file")),
+        // An empty variable, as a compose file leaves an unset one, is none.
+        Some(v) if v.is_empty() => {}
+        Some(v) => optical.makemkv_key = Some(v.to_str().and_then(MakeMkvKey::parse).ok_or_else(|| not_a_key(MAKEMKV_KEY_ENV))?),
+        None => {}
+    }
     let search = ffmpeg.is_none();
     let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_else(discover::path_name));
     cfg.optical = optical;
@@ -158,6 +183,21 @@ fn short_name(v: &str, what: &str) -> Result<String, String> {
     if ok { Ok(v.to_string()) } else { Err(format!("{what} takes up to 64 letters, digits, '.', '-' or '_'")) }
 }
 
+/// The refusal of a MakeMKV key out of bounds. Never quotes the value.
+fn not_a_key(source: &str) -> String {
+    format!("{source} does not hold a MakeMKV key: {MIN_MAKEMKV_KEY} to {MAX_MAKEMKV_KEY} letters, digits, '-', '_', '@', '.', '+', '/' or '='")
+}
+
+/// The MakeMKV key in the file at `path`, or on standard input for `-`.
+fn read_makemkv_key(path: &str) -> Result<MakeMkvKey, String> {
+    let r = if path == "-" {
+        MakeMkvKey::read(std::io::stdin(), MAX_MAKEMKV_KEY_FILE)
+    } else {
+        std::fs::File::open(path).and_then(|f| MakeMkvKey::read(f, MAX_MAKEMKV_KEY_FILE))
+    };
+    r.map_err(|e| format!("could not read the MakeMKV key file: {:?}", e.kind()))?.ok_or_else(|| not_a_key("--makemkv-key-file"))
+}
+
 fn read_enrolment(path: &str) -> Result<String, String> {
     use std::io::Read;
     let mut s = String::new();
@@ -175,7 +215,7 @@ fn read_enrolment(path: &str) -> Result<String, String> {
 /// [`scryer_transcode_link::exit`]. Blocks until the worker ends; call it
 /// from a process's `main`, never from inside an async runtime.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let (mut cfg, search, mode) = match parse(args.into_iter().collect()) {
+    let (mut cfg, search, mode) = match parse(args.into_iter().collect(), std::env::var_os(MAKEMKV_KEY_ENV)) {
         Ok(Some(c)) => c,
         Ok(None) => {
             println!("scryer-transcode-worker {} (link protocol {})", env!("CARGO_PKG_VERSION"), scryer_transcode_link::version::PROTOCOL_VERSION);
@@ -228,81 +268,121 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 mod tests {
     use super::*;
 
+    fn parse_(a: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
+        parse(a, None)
+    }
+
     fn args(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
     }
 
     #[test]
     fn optical_requires_an_explicit_switch_and_accepts_multiple_devices() {
-        let (c, _, _) = parse(args("--state s --scratch t --optical-drive a")).unwrap().unwrap();
+        let (c, _, _) = parse_(args("--state s --scratch t --optical-drive a")).unwrap().unwrap();
         assert!(!c.optical.enabled);
-        let (c, _, _) = parse(args("--state s --scratch t --optical --optical-drive a --optical-drive b")).unwrap().unwrap();
+        let (c, _, _) = parse_(args("--state s --scratch t --optical --optical-drive a --optical-drive b")).unwrap().unwrap();
         assert!(c.optical.enabled);
         assert_eq!(c.optical.drives, [PathBuf::from("a"), PathBuf::from("b")]);
-        assert!(parse(args("--state s --scratch t --optical-drive")).is_err());
+        assert!(parse_(args("--state s --scratch t --optical-drive")).is_err());
         assert!(c.optical.keydb.is_empty() && c.optical.makemkv.is_none() && !c.optical.makemkv_registered);
         let (c, _, _) =
-            parse(args("--state s --scratch t --optical --keydb keys/keydb.cfg --keydb keys/more.cfg --makemkv bin/makemkvcon --makemkv-registered"))
+            parse_(args("--state s --scratch t --optical --keydb keys/keydb.cfg --keydb keys/more.cfg --makemkv bin/makemkvcon --makemkv-registered"))
                 .unwrap()
                 .unwrap();
         assert_eq!(c.optical.keydb, [PathBuf::from("keys/keydb.cfg"), PathBuf::from("keys/more.cfg")]);
         assert_eq!(c.optical.makemkv, Some(PathBuf::from("bin/makemkvcon")));
         assert!(c.optical.makemkv_registered);
         for missing in ["--keydb", "--makemkv"] {
-            assert!(parse(args(&format!("--state s --scratch t --optical {missing}"))).is_err(), "{missing}");
+            assert!(parse_(args(&format!("--state s --scratch t --optical {missing}"))).is_err(), "{missing}");
         }
         // Room is kept for every key file Scryer may hand.
         let keys = |n: usize| (0..n).map(|i| format!(" --keydb k{i}.cfg")).collect::<String>();
-        let (c, _, _) = parse(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES)))).unwrap().unwrap();
+        let (c, _, _) = parse_(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES)))).unwrap().unwrap();
         assert_eq!(c.optical.keydb.len(), MAX_OWN_KEY_FILES);
         assert_eq!(
-            parse(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES + 1)))).err(),
+            parse_(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES + 1)))).err(),
             Some(format!("--keydb is given at most {MAX_OWN_KEY_FILES} times"))
         );
-        let (c, _, _) = parse(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
+        let (c, _, _) = parse_(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
         assert!(!c.optical.enabled);
         assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
     }
 
     #[test]
     fn the_command_line_is_bounded() {
-        let (c, search, mode) = parse(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
+        let (c, search, mode) = parse_(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
         assert_eq!(mode, Mode::Dial);
         assert!(search, "no --ffmpeg: the worker looks for one");
         assert_eq!(c.cache_units, 1024);
         assert!(c.hardware_only && c.launcher_image);
         assert_eq!(c.name.as_deref(), Some("box-1"));
-        let (c, search, _) = parse(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
+        let (c, search, _) = parse_(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
         assert!(!search, "an operator's path wins");
         assert_eq!((c.ffmpeg, c.ffmpeg_source), (PathBuf::from("/opt/ff/ffmpeg"), scryer_transcode_link::checkin::FfmpegSource::Operator));
-        assert!(parse(args("--state s")).is_err());
-        assert!(parse(args("--state s --scratch t --cache-mib 0")).is_err());
-        assert!(parse(args("--state s --scratch t --name has/slash")).is_err());
-        assert!(parse(args("--state s --scratch t --enrol scryer-tx1")).is_err(), "the enrolment string is never an argument");
-        assert!(parse(args("--version")).unwrap().is_none());
+        assert!(parse_(args("--state s")).is_err());
+        assert!(parse_(args("--state s --scratch t --cache-mib 0")).is_err());
+        assert!(parse_(args("--state s --scratch t --name has/slash")).is_err());
+        assert!(parse_(args("--state s --scratch t --enrol scryer-tx1")).is_err(), "the enrolment string is never an argument");
+        assert!(parse_(args("--version")).unwrap().is_none());
     }
 
     #[test]
     fn a_stdio_worker_takes_the_core_fingerprint_and_keeps_its_state_in_the_scratch() {
-        let (c, _, mode) = parse(args("--link-stdio --core-fingerprint abc --scratch /srv/scratch")).unwrap().unwrap();
+        let (c, _, mode) = parse_(args("--link-stdio --core-fingerprint abc --scratch /srv/scratch")).unwrap().unwrap();
         assert_eq!(mode, Mode::Stdio { core: "abc".into() });
         assert_eq!(c.state, PathBuf::from("/srv/scratch").join(STDIO_STATE_DIR));
-        let (c, _, _) = parse(args("--link-stdio --core-fingerprint abc --scratch t --state s")).unwrap().unwrap();
+        let (c, _, _) = parse_(args("--link-stdio --core-fingerprint abc --scratch t --state s")).unwrap().unwrap();
         assert_eq!(c.state, PathBuf::from("s"));
-        assert!(parse(args("--link-stdio --scratch t")).is_err(), "no core fingerprint");
-        assert!(parse(args("--link-stdio --core-fingerprint abc --scratch t --core h:1")).is_err());
-        assert!(parse(args("--core-fingerprint abc --state s --scratch t")).is_err());
+        assert!(parse_(args("--link-stdio --scratch t")).is_err(), "no core fingerprint");
+        assert!(parse_(args("--link-stdio --core-fingerprint abc --scratch t --core h:1")).is_err());
+        assert!(parse_(args("--core-fingerprint abc --state s --scratch t")).is_err());
     }
 
     #[test]
     fn a_stdio_worker_reads_discs_only_when_switched_on() {
-        let (c, _, mode) = parse(args("--link-stdio --core-fingerprint abc --scratch t")).unwrap().unwrap();
+        let (c, _, mode) = parse_(args("--link-stdio --core-fingerprint abc --scratch t")).unwrap().unwrap();
         assert_eq!(mode, Mode::Stdio { core: "abc".into() });
         assert!(!c.optical.enabled);
-        let (c, _, mode) = parse(args("--link-stdio --core-fingerprint abc --scratch t --optical")).unwrap().unwrap();
+        let (c, _, mode) = parse_(args("--link-stdio --core-fingerprint abc --scratch t --optical")).unwrap().unwrap();
         assert_eq!(mode, Mode::Stdio { core: "abc".into() });
         assert!(c.optical.enabled);
         assert!(c.optical.drives.is_empty() && c.optical.keydb.is_empty() && c.optical.makemkv.is_none());
+    }
+
+    #[test]
+    fn the_makemkv_key_comes_from_the_environment_or_a_file_and_is_checked() {
+        const KEY: &str = "T-synthetic-fixture-key";
+        let dir = crate::testutil::temp("cli-makemkv-key");
+        let file = dir.join("makemkv.key");
+        std::fs::write(&file, format!("{KEY}\n")).unwrap();
+        let base = "--state s --scratch t --optical";
+        let (c, _, _) = parse_(args(base)).unwrap().unwrap();
+        assert!(c.optical.makemkv_key.is_none());
+        let (c, _, _) = parse(args(base), Some(KEY.into())).unwrap().unwrap();
+        assert_eq!(c.optical.makemkv_key.unwrap().expose(), KEY);
+        let (c, _, _) = parse(args(base), Some("".into())).unwrap().unwrap();
+        assert!(c.optical.makemkv_key.is_none(), "an empty variable is none");
+        let mut a = args(&format!("{base} --makemkv-key-file"));
+        a.push(file.clone().into());
+        let (c, _, _) = parse(a.clone(), None).unwrap().unwrap();
+        assert_eq!(c.optical.makemkv_key.unwrap().expose(), KEY);
+        assert!(parse(a, Some(KEY.into())).is_err(), "given twice");
+        // A key out of bounds is refused, and the refusal does not quote it.
+        let bad = "T-synthetic fixture";
+        let e = parse(args(base), Some(bad.into())).unwrap_err();
+        assert!(e.contains(MAKEMKV_KEY_ENV) && !e.contains("synthetic"), "{e}");
+        std::fs::write(&file, "T-synthetic\"fixture").unwrap();
+        let mut a = args(&format!("{base} --makemkv-key-file"));
+        a.push(file.clone().into());
+        let e = parse(a, None).unwrap_err();
+        assert!(e.contains("--makemkv-key-file") && !e.contains("synthetic"), "{e}");
+        std::fs::write(&file, "T".repeat(MAX_MAKEMKV_KEY_FILE as usize + 10)).unwrap();
+        let mut a = args(&format!("{base} --makemkv-key-file"));
+        a.push(file.into());
+        assert!(parse(a, None).is_err(), "an oversized file");
+        assert!(parse_(args(&format!("{base} --makemkv-key {KEY}"))).is_err(), "the key is never an argument");
+        assert!(parse_(args(&format!("{base} --makemkv-key-file"))).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
@@ -312,10 +392,10 @@ mod tests {
         let odd = OsString::from_vec(b"/srv/scr\xffatch".to_vec());
         let mut a = args("--link-stdio --core-fingerprint abc --scratch");
         a.push(odd.clone());
-        let (c, _, _) = parse(a).unwrap().unwrap();
+        let (c, _, _) = parse_(a).unwrap().unwrap();
         assert_eq!(c.scratch, PathBuf::from(&odd));
         let mut a = args("--state s --scratch t --name");
         a.push(odd);
-        assert!(parse(a).is_err(), "a name is text");
+        assert!(parse_(a).is_err(), "a name is text");
     }
 }

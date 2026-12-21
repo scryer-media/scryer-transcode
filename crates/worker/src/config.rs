@@ -123,6 +123,11 @@ pub struct OpticalConfig {
     /// `--makemkv-registered`: the operator states a MakeMKV registration is
     /// present, where the worker cannot detect one (macOS and Windows).
     pub makemkv_registered: bool,
+    /// `SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`: the
+    /// operator's MakeMKV registration key, checked. Wins over the
+    /// registration in MakeMKV's own settings and over a key Scryer hands.
+    /// Its `Debug` shows no key.
+    pub makemkv_key: Option<scryer_transcode_link::keys::MakeMkvKey>,
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake: Option<PathBuf>,
     /// The fake readers of the synthetic drive, in place of its default
