@@ -69,6 +69,7 @@ async fn navigate() -> Result<()> {
             compare: None,
             length_us: None,
             disc_read: None,
+            title_read: None,
             stills: None,
             preview_clip: None,
         }),

@@ -247,6 +247,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
                 compare: None,
                 length_us: None,
                 disc_read: None,
+                title_read: None,
                 stills: None,
                 preview_clip: None,
             }),

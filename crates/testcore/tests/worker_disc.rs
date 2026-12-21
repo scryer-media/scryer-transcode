@@ -143,6 +143,7 @@ fn pass(id: &str, read: Option<DiscRead>) -> Push {
             compare: None,
             length_us: None,
             disc_read: read,
+            title_read: None,
             stills: None,
             preview_clip: None,
         }),

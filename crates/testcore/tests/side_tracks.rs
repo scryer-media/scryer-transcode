@@ -88,6 +88,7 @@ fn side_pass(format: SourceFormat, tracks: Vec<SideTrack>) -> PassSpec {
         threads: None,
         source: Some(Source { format, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
+        title_read: None,
         stills: None,
         preview_clip: None,
         video: None,

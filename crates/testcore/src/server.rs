@@ -371,11 +371,19 @@ impl TestCore {
                     m.insert(u.index, u.crc);
                 }
             }
-            Push::Pass { job, run, spec, .. }
-                if matches!(spec.kind, scryer_transcode_command::PassKind::DiscNavigation | scryer_transcode_command::PassKind::DiscRead) =>
-            {
+            Push::Pass { job, run, spec, .. } if spec.kind.is_drive() => {
                 if let Some(read) = &spec.disc_read {
                     let output_budget = read.files.iter().map(|f| f.length).sum();
+                    self.shared.end_job(&worker, job);
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
+                }
+                // A title scan sends nothing but its report.
+                if spec.kind == scryer_transcode_command::PassKind::DiscTitleScan {
+                    self.shared.end_job(&worker, job);
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: 0 });
+                }
+                if let Some(read) = &spec.title_read {
+                    let output_budget = read.titles.iter().map(|t| t.max_bytes).sum();
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
