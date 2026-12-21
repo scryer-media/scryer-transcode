@@ -156,19 +156,19 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        let checked =
-            self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await?;
-        checked.inspect_err(|end| self.drive_check_failed(h, run, "worker::optical::read", *end, report))
+        self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
+            .await
+            .flatten()
+            .inspect_err(|end| self.ended_without_reader(h, run, "worker::optical::read", *end, Why::DriveCheck { end: *end }, report))
     }
 
-    /// The drive's check before any reader ended `end`: say why, in the log,
-    /// the report's detail and its cause. Not for a cancel or a pass the
-    /// check refuses, whose end says it all.
-    pub(super) fn drive_check_failed(&self, h: &HeldJob, run: u32, target: &'static str, end: PassEnd, report: &mut PassReport) {
+    /// The pass ended `end` before any reader: say why, in the log, the
+    /// report's detail and its cause. Not for a cancel or a refused pass,
+    /// whose end says it all.
+    pub(super) fn ended_without_reader(&self, h: &HeldJob, run: u32, target: &'static str, end: PassEnd, why: Why, report: &mut PassReport) {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused) {
             return;
         }
-        let why = Why::DriveCheck { end };
         self.log_why(h, run, target, why.to_string(), report);
         report.read_cause = Some(why.cause());
     }

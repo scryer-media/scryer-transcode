@@ -132,14 +132,17 @@ impl Worker {
         });
         let (target, format) = self
             .supervise_work(h, "the drive's check before its title read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
-            .await?
-            .inspect_err(|end| self.drive_check_failed(h, run, LOG, *end, report))?;
+            .await
+            .flatten()
+            .inspect_err(|end| self.ended_without_reader(h, run, LOG, *end, Why::DriveCheck { end: *end }, report))?;
         let reader = inv.title_reader().filter(|r| r.reads(format));
         let Some(reader) = reader else {
             // A DVD, a disc of unknown format, or no MakeMKV: never another
             // reader instead.
-            report.tried.push(ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderUnavailable, cause: Some(Why::NotStarted.cause()) });
-            return Err(PassEnd::PassReaderUnavailable);
+            let (kind, end, why) = (ReaderKind::MakeMkv, PassEnd::PassReaderUnavailable, Why::NotStarted);
+            self.log_why(h, run, LOG, reader_line(kind, end, Some(&why), None), report);
+            report.tried.push(ReaderAttempt { reader: kind, end, cause: Some(why.cause()) });
+            return Err(end);
         };
         Ok(Prepared { inv, source: source.clone(), target, reader })
     }

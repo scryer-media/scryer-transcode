@@ -1,7 +1,8 @@
 //! Why a disc read did not end done, typed: what made a reader's end
 //! ([`crate::messages::ReaderAttempt::cause`]), a title's outcome
 //! ([`crate::titles::TitleResult::cause`]) or the end of a pass that tried
-//! no reader ([`crate::messages::PassReport::read_cause`]).
+//! no reader, a disc's navigation read among them
+//! ([`crate::messages::PassReport::read_cause`]).
 //!
 //! A [`ReadCause`] is a stable code and its facts, each in a field of its
 //! own. It names a file by its index in the pass's `disc_read.files` and a
@@ -10,7 +11,7 @@
 //!
 //! The field is optional and additive. An older core passes it by; an older
 //! worker sends none, and so does any worker whose end code already says all
-//! it knows (a cancel, a stall, a fault of its own).
+//! it knows (a cancel, a reader that stalls, a fault of its own).
 
 use serde::de::Deserializer;
 use serde::ser::Serializer;
@@ -27,8 +28,13 @@ use crate::messages::PassEnd;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReadCauseKind {
     /// The drive's check before any reader started failed: the disc is gone,
-    /// changed or unreadable, as the pass's end says.
+    /// changed or unreadable, or the drive did not answer in time, as the
+    /// pass's end says.
     DriveCheckFailed,
+    /// The drive's navigation read, which no reader takes part in, failed:
+    /// the disc is gone, changed or unreadable, or the drive did not answer
+    /// in time, as the pass's end says.
+    NavigationFailed,
     /// The scratch folder is short of room: `expected_bytes` needed,
     /// `actual_bytes` free (absent when that cannot be read).
     ScratchRoom,
@@ -88,7 +94,8 @@ pub enum ReadCauseKind {
     /// A folder on the way to the file cannot be listed: `file`,
     /// `expected_bytes`, `count`, `of`.
     FolderUnlistable,
-    /// The file's upload did not complete: `file` in a disc read.
+    /// The file's upload did not complete: `file` in a disc read. In a
+    /// navigation pass, the navigation's upload.
     UploadFailed,
     /// The file was sent and could not be removed from scratch: `file`.
     FileKept,
@@ -122,6 +129,7 @@ impl ReadCauseKind {
     /// Every kind this build knows, `Unknown` last.
     pub const ALL: &[ReadCauseKind] = &[
         Self::DriveCheckFailed,
+        Self::NavigationFailed,
         Self::ScratchRoom,
         Self::ScratchFolder,
         Self::ReaderNotStarted,
@@ -162,6 +170,7 @@ impl ReadCauseKind {
     pub fn code(self) -> &'static str {
         match self {
             Self::DriveCheckFailed => "READ_DRIVE_CHECK_FAILED",
+            Self::NavigationFailed => "READ_NAVIGATION_FAILED",
             Self::ScratchRoom => "READ_SCRATCH_ROOM",
             Self::ScratchFolder => "READ_SCRATCH_FOLDER",
             Self::ReaderNotStarted => "READ_READER_NOT_STARTED",

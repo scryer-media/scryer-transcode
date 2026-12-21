@@ -43,7 +43,7 @@ fn source(inv: &Inventory) -> DriveSource {
 #[test]
 fn insertion_watch_busy_swap_and_eject_preserve_both_media() {
     let fixture = Fixture::new();
-    let inv = Inventory::fake(fixture.tray());
+    let inv = Inventory::fake(fixture.tray(), None);
     let mut changes = inv.watch();
     assert_eq!(inv.checkin().drives[0].state, DriveState::Empty);
     assert!(!changes.has_changed().unwrap());
@@ -96,7 +96,7 @@ fn sorted_manifest_keeps_navigation_and_omits_stream_bytes() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
-    let inv = Inventory::fake(fixture.tray());
+    let inv = Inventory::fake(fixture.tray(), None);
     let mut disc = source(&inv);
     let mut frame = inv.navigation(&disc, || false).unwrap();
     let nav = decode(&frame).unwrap();
@@ -127,7 +127,7 @@ fn dvd_cancellation_releases_the_drive_and_only_information_files_travel() {
     fs::write(dvd.join("VIDEO_TS.IFO"), b"ifo").unwrap();
     fs::write(dvd.join("VIDEO_TS.BUP"), b"backup").unwrap();
     fs::write(dvd.join("VIDEO_TS.VOB"), b"movie").unwrap();
-    let inv = Inventory::fake(fixture.tray());
+    let inv = Inventory::fake(fixture.tray(), None);
     let disc = source(&inv);
     assert_eq!(inv.navigation(&disc, || inv.checkin().drives[0].state == DriveState::Reading), Err(PassEnd::PassCancelled));
     assert_eq!(inv.checkin().drives[0].state, DriveState::Ready);
@@ -173,7 +173,7 @@ fn fake_volume_refuses_symlinks_and_preserves_their_target() {
     let neighbor = fixture.0.join("neighbor");
     fs::write(&neighbor, b"unrelated").unwrap();
     std::os::unix::fs::symlink(&neighbor, fixture.tray().join("BDMV/MovieObject.bdmv")).unwrap();
-    let inv = Inventory::fake(fixture.tray());
+    let inv = Inventory::fake(fixture.tray(), None);
     assert_eq!(inv.navigation(&source(&inv), || false), Err(PassEnd::PassDiscUnreadable));
     assert_eq!(fs::read(neighbor).unwrap(), b"unrelated");
 }
@@ -200,7 +200,7 @@ fn a_drive_a_left_reader_holds_is_unavailable_until_that_reader_is_gone() {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();
     fixture.insert(b"index");
-    let inv = Inventory::fake(fixture.tray());
+    let inv = Inventory::fake(fixture.tray(), None);
     let disc = source(&inv);
     // A process standing for a reader an earlier worker left, which leads
     // its own group, recorded as reading this drive.

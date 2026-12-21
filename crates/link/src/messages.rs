@@ -700,10 +700,11 @@ pub struct PassReport {
     /// out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<ReaderAttempt>,
-    /// With a disc read or title pass that ended before it tried a reader:
-    /// why. Each reader tried carries its own ([`ReaderAttempt::cause`]).
-    /// `None` when the end says all there is, for other passes and from a
-    /// worker that does not report it.
+    /// With a navigation pass that did not end done, or a disc read or
+    /// title pass that ended before it tried a reader: why. Each reader
+    /// tried carries its own ([`ReaderAttempt::cause`]). `None` when the end
+    /// says all there is, for other passes and from a worker that does not
+    /// report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cause: Option<ReadCause>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

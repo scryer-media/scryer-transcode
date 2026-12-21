@@ -97,6 +97,10 @@ pub(super) enum Why {
     Reader(Cause),
     /// The drive's check before any reader ended so.
     DriveCheck { end: PassEnd },
+    /// The drive's navigation read ended so.
+    Navigation { end: PassEnd },
+    /// The navigation was read; its upload did not complete.
+    NavigationUpload,
     /// The reader was not started: it cannot be used for this disc.
     NotStarted,
     /// The reader ended well, and listed files are not as they must be.
@@ -129,6 +133,8 @@ impl fmt::Display for Why {
         match self {
             Self::Reader(cause) => cause.fmt(f),
             Self::DriveCheck { end } => write!(f, "the drive's check ended {}: no reader was started", end.code()),
+            Self::Navigation { end } => write!(f, "the drive's navigation read ended {}", end.code()),
+            Self::NavigationUpload => f.write_str("the disc's navigation was read but could not be sent"),
             Self::NotStarted => f.write_str("it cannot be used for this disc and was not started"),
             Self::Files(a) => write!(f, "{} of {} listed files not as listed, first {} of {} bytes: {}", a.count, a.of, a.path, a.length, a.fault),
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
@@ -178,6 +184,8 @@ impl Why {
                 Cause::NoFile => of(ReadCauseKind::TitleNoFile),
             },
             Self::DriveCheck { .. } => of(ReadCauseKind::DriveCheckFailed),
+            Self::Navigation { .. } => of(ReadCauseKind::NavigationFailed),
+            Self::NavigationUpload => of(ReadCauseKind::UploadFailed),
             Self::NotStarted => of(ReadCauseKind::ReaderNotStarted),
             Self::Files(a) => {
                 ReadCause { file: Some(a.index), count: Some(counted(a.count)), of: Some(counted(a.of)), expected_bytes: Some(a.length), ..a.fault.cause() }
@@ -327,6 +335,9 @@ mod tests {
             (Why::Reader(Cause::Unnamed), of(ReadCauseKind::TitleUnnamed)),
             (Why::Reader(Cause::NoFile), of(ReadCauseKind::TitleNoFile)),
             (Why::DriveCheck { end: PassEnd::PassDiscChanged }, of(ReadCauseKind::DriveCheckFailed)),
+            (Why::DriveCheck { end: PassEnd::PassStalled }, of(ReadCauseKind::DriveCheckFailed)),
+            (Why::Navigation { end: PassEnd::PassStopTimedOut }, of(ReadCauseKind::NavigationFailed)),
+            (Why::NavigationUpload, of(ReadCauseKind::UploadFailed)),
             (Why::NotStarted, of(ReadCauseKind::ReaderNotStarted)),
             (Why::Room { need: 9, free: Some(3) }, ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::ScratchRoom) }),
             (Why::Room { need: 9, free: None }, ReadCause { expected_bytes: Some(9), ..of(ReadCauseKind::ScratchRoom) }),

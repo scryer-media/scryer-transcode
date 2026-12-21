@@ -2120,7 +2120,7 @@ impl Worker {
                     PassEnd::PassRefused
                 } else {
                     match spec.kind {
-                        PassKind::DiscNavigation => self.navigate(h, source.clone(), run).await,
+                        PassKind::DiscNavigation => self.navigate(h, source.clone(), run, report).await,
                         PassKind::DiscRead => match &spec.disc_read {
                             Some(read) => self.read_disc(h, run, read, dir, report).await,
                             None => PassEnd::PassRefused,

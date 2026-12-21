@@ -311,7 +311,8 @@ impl TestCore {
         *self.shared.drop_after_blocks.lock().unwrap() = Some(n);
     }
 
-    /// Simulate a mismatch in the next whole-file digest, after block CRCs pass.
+    /// Refuse the next finished upload as a whole-file mismatch, after its
+    /// block CRCs passed and whether or not it names a digest.
     pub fn corrupt_next_digest(&self) {
         self.shared.corrupt_digest.store(true, Ordering::SeqCst);
     }
@@ -809,14 +810,9 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
                 // Dropping the seal fails the target.
                 return status(&mut respond, 409, Some("TESTCORE_FILE_CRC"));
             }
-            if let Some(digest) = f.blake3 {
-                let mut actual = scryer_transcode_link::blake3_digest(&data);
-                if s.corrupt_digest.swap(false, Ordering::SeqCst) {
-                    actual[0] ^= 1;
-                }
-                if digest != actual {
-                    return status(&mut respond, 409, Some("TESTCORE_FILE_DIGEST"));
-                }
+            let corrupt = s.corrupt_digest.swap(false, Ordering::SeqCst);
+            if corrupt || f.blake3.is_some_and(|digest| digest != scryer_transcode_link::blake3_digest(&data)) {
+                return status(&mut respond, 409, Some("TESTCORE_FILE_DIGEST"));
             }
             // The "rename": the file becomes the job's output only while the
             // lease stands.

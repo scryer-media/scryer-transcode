@@ -7,12 +7,12 @@ use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKin
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::log::Record;
-use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::cache::spill_key;
-use scryer_transcode_worker::config::{FakeGate, FakeReader, WorkerConfig};
+use scryer_transcode_worker::config::{FakeGate, FakeReader, KeyHome, MakeMkv, WorkerConfig};
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
@@ -177,13 +177,18 @@ fn job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(id: &str, read: Option<DiscRead>) -> Push {
+    let kind = if read.is_some() { PassKind::DiscRead } else { PassKind::DiscNavigation };
+    pass_of(id, kind, read)
+}
+
+fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
     Push::Pass {
         job: id.into(),
         run: 1,
         keep_from: None,
         mapped: None,
         spec: Box::new(PassSpec {
-            kind: if read.is_some() { PassKind::DiscRead } else { PassKind::DiscNavigation },
+            kind,
             source: None,
             threads: None,
             video: None,
@@ -201,10 +206,11 @@ fn pass(id: &str, read: Option<DiscRead>) -> Push {
     }
 }
 
-/// The worker's log line for the end of `job`'s pass: its last word on it,
-/// never an empty one.
+/// The worker's log line for the end of `job`'s pass, the one that carries
+/// its end code: its last word on it, never an empty one.
 async fn pass_ended(core: &TestCore, job: &str) -> Record {
-    let said = || core.logs().0.into_iter().map(|r| r.record).find(|r| r.target == "worker::pass" && r.job.as_deref() == Some(job));
+    let ended = |r: &Record| r.target == "worker::pass" && r.job.as_deref() == Some(job) && r.fields.iter().any(|(k, _)| k == "end");
+    let said = || core.logs().0.into_iter().map(|r| r.record).find(ended);
     match said() {
         Some(record) => record,
         None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
@@ -536,4 +542,168 @@ async fn changed_navigation_prevents_any_stream_upload() {
 #[tokio::test]
 async fn a_reordered_listing_cannot_upload_streams_at_the_wrong_indices() {
     tokio::time::timeout(LIMIT, run(Case::Reordered, Arc::new(Barrier::new(1)))).await.expect("listing refused");
+}
+
+/// A worker over a synthetic disc, for passes that end before a reader. It
+/// has FreeMKV, and MakeMKV as its title reader; neither is ever started.
+struct Bench {
+    dir: std::path::PathBuf,
+    core: TestCore,
+    source: DriveSource,
+    stop: CancellationToken,
+    runner: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Bench {
+    /// The disc is `files`, each with its bytes.
+    async fn start(name: &str, files: &[(&str, &[u8])], set: impl FnOnce(&mut WorkerConfig)) -> Self {
+        let dir = temp(name);
+        let slot = dir.join("slot");
+        for (path, bytes) in files {
+            let path = slot.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let core = TestCore::start().await.unwrap();
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.enabled = true;
+        cfg.optical.fake = Some(slot);
+        cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::FreeMkv), FakeReader::new(ReaderKind::MakeMkv)]);
+        cfg.optical.fake_title_reader = Some(MakeMkv { executable: dir.join("never-started"), home: None, stated_registered: true, keyed: KeyHome::default() });
+        cfg.scratch_floor_bytes = 0;
+        cfg.core = Some(core.addr.to_string());
+        cfg.enrol = Some(core.enrolment());
+        set(&mut cfg);
+        let stop = CancellationToken::new();
+        let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+        let runner = tokio::spawn(worker.run());
+        let drive = core
+            .wait_for(LIMIT, |e| match e {
+                Event::CheckIn(c) => c.optical?.drives.into_iter().find(|d| d.state == DriveState::Ready),
+                _ => None,
+            })
+            .await
+            .expect("fixture ready");
+        let source = DriveSource { drive: drive.id, generation: drive.generation, fingerprint: None };
+        Self { dir, core, source, stop, runner }
+    }
+
+    /// The report of a pass of `id`, a job of its own on `source`. Its one
+    /// line for people is also the log's `pass ended:` line.
+    async fn failed(&self, id: &str, source: DriveSource, pass: Push) -> Box<PassReport> {
+        self.core.push(&job(id, source), &[]).await.unwrap();
+        self.core.wait_taken(LIMIT, id).await.expect("the job is held");
+        self.core.push(&pass, &[]).await.unwrap();
+        let report = self
+            .core
+            .wait_for(LIMIT, |e| match e {
+                Event::Report { job, run: 1, report } if job == id => Some(report),
+                _ => None,
+            })
+            .await
+            .expect("a report");
+        assert_eq!(report.detail.lines().count(), 1, "{id}: {:?}", report.detail);
+        assert_eq!(pass_ended(&self.core, id).await.message, format!("pass ended: {}", report.detail));
+        report
+    }
+
+    /// Let go of a job whose pass failed; the drive takes the next one.
+    async fn release(&self, id: &str) {
+        self.core.push(&Push::Cancel { job: id.into() }, &[]).await.unwrap();
+        self.core.wait_released(LIMIT, id).await.expect("the drive is free");
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        self.runner.await.unwrap().unwrap();
+        let _ = fs::remove_dir_all(self.dir);
+    }
+}
+
+/// A navigation that cannot be read or sent and a title scan of a disc
+/// its reader does not take each say why, typed and in one line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_without_a_reader_says_why_it_ended() {
+    let bench = Bench::start("no-reader-why", &[("VIDEO_TS/VIDEO_TS.IFO", b"navigation"), ("VIDEO_TS/VTS_01_1.VOB", b"first stream")], |_| {}).await;
+    let of = ReadCause::new;
+
+    let stale = DriveSource { generation: bench.source.generation + 1, ..bench.source.clone() };
+    let report = bench.failed("stale", stale, pass("stale", None)).await;
+    assert_eq!((report.end, report.read_cause), (PassEnd::PassDiscChanged, Some(of(ReadCauseKind::NavigationFailed))));
+    assert_eq!(report.detail, "the drive's navigation read ended PASS_DISC_CHANGED");
+    bench.release("stale").await;
+
+    bench.core.corrupt_next_digest();
+    let report = bench.failed("unsent", bench.source.clone(), pass("unsent", None)).await;
+    assert_eq!((report.end, report.read_cause), (PassEnd::PassUploadFailed, Some(of(ReadCauseKind::UploadFailed))));
+    assert_eq!(report.detail, "the disc's navigation was read but could not be sent");
+    bench.release("unsent").await;
+
+    // The disc's fingerprint, from a navigation that is done.
+    bench.core.push(&job("nav", bench.source.clone()), &[]).await.unwrap();
+    bench.core.push(&pass("nav", None), &[]).await.unwrap();
+    let frame = bench
+        .core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job, target: Target::Navigation { run: 1 }, data } if job == "nav" => Some(data),
+            _ => None,
+        })
+        .await
+        .expect("navigation bytes");
+    let fingerprint = Some(scryer_transcode_link::navigation::decode(&frame).unwrap().fingerprint);
+    bench.core.wait_released(LIMIT, "nav").await.expect("the drive is free");
+
+    // The disc is a DVD, whose titles MakeMKV is not asked for.
+    let source = DriveSource { fingerprint, ..bench.source.clone() };
+    let report = bench.failed("scan", source, pass_of("scan", PassKind::DiscTitleScan, None)).await;
+    let end = PassEnd::PassReaderUnavailable;
+    assert_eq!(report.end, end);
+    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end, cause: Some(of(ReadCauseKind::ReaderNotStarted)) }]);
+    assert_eq!(report.read_cause, None);
+    assert_eq!(report.detail, "MakeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started");
+    bench.finish().await;
+}
+
+/// Opens a gate when dropped: a drive thread still blocked at it would keep
+/// a failed test from ending.
+struct OpenAtEnd(Arc<Notify>);
+
+impl Drop for OpenAtEnd {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// A drive that does not answer: the check before a read or a title scan,
+/// and the navigation read, stall and do not stop. Each says so, and holds
+/// the drive until it has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_that_does_not_answer_says_why_the_pass_ended() {
+    let gate = FakeGate { path: "BDMV/index.bdmv".into(), reached: Arc::new(Notify::new()), open: Arc::new(Notify::new()) };
+    let _open = OpenAtEnd(gate.open.clone());
+    let bench = Bench::start("silent-drive", &[("BDMV/index.bdmv", b"navigation"), (FIRST, b"first stream")], |cfg| {
+        cfg.optical.fake_gate = Some(gate.clone());
+        // Every pass here blocks at the gate; the few steps before it must
+        // each take less than this.
+        cfg.timeouts.pass_stall = Duration::from_secs(3);
+        cfg.timeouts.stop_wait = Duration::from_millis(10);
+    })
+    .await;
+    let source = DriveSource { fingerprint: Some([9; 32]), ..bench.source.clone() };
+    let read = DiscRead { readers: vec![ReaderKind::FreeMkv], files: vec![DiscFile { path: FIRST.into(), length: 12 }] };
+    let check = (ReadCauseKind::DriveCheckFailed, "the drive's check ended PASS_STOP_TIMED_OUT: no reader was started");
+    let navigation = (ReadCauseKind::NavigationFailed, "the drive's navigation read ended PASS_STOP_TIMED_OUT");
+    for (id, pass, (kind, line)) in
+        [("read", pass("read", Some(read)), check), ("scan", pass_of("scan", PassKind::DiscTitleScan, None), check), ("nav", pass("nav", None), navigation)]
+    {
+        let report = bench.failed(id, source.clone(), pass).await;
+        assert_eq!(report.end, PassEnd::PassStopTimedOut, "{id}");
+        assert_eq!(report.read_cause, Some(ReadCause::new(kind)), "{id}");
+        assert_eq!(report.detail, line, "{id}");
+        assert!(report.tried.is_empty(), "{id}");
+        tokio::time::timeout(LIMIT, gate.reached.notified()).await.expect("the drive is at the gate");
+        gate.open.notify_one();
+        bench.release(id).await;
+    }
+    bench.finish().await;
 }

@@ -1,4 +1,5 @@
 //! Drive access and navigation stay independent of encoder health.
+use super::why::Why;
 use super::*;
 use crate::config::OpticalConfig;
 use scryer_transcode_link::checkin::{DriveState, Optical};
@@ -61,7 +62,7 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
             return Some(Inventory::default());
         }
         let titles = config.fake_title_reader.clone().map(|m| Arc::new(m) as Arc<dyn scryer_transcode_optical::reader::titles::TitleReader>);
-        let fake = Inventory::fake(root.clone()).with_title_reader(titles);
+        let fake = Inventory::fake(root.clone(), config.fake_gate.clone()).with_title_reader(titles);
         return Some(match &config.fake_readers {
             Some(readers) => {
                 fake.with_readers(readers.iter().map(|r| Arc::new(r.clone()) as Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>).collect())
@@ -168,7 +169,8 @@ impl Worker {
         result
     }
 
-    pub(super) async fn navigate(&self, h: &HeldJob, source: DriveSource, run: u32) -> PassEnd {
+    pub(super) async fn navigate(&self, h: &HeldJob, source: DriveSource, run: u32, report: &mut PassReport) -> PassEnd {
+        const LOG: &str = "worker::optical::navigation";
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
         // The read looks at its stop between chunks; each look counts as
         // progress, so a read blocked on the device stalls.
@@ -180,18 +182,25 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        let data =
-            match self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await {
-                Ok(Ok(bytes)) => Bytes::from(bytes),
-                Ok(Err(end)) | Err(end) => return end,
-            };
+        let read = self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await;
+        let data = match read.flatten() {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(end) => {
+                self.ended_without_reader(h, run, LOG, end, Why::Navigation { end }, report);
+                return end;
+            }
+        };
         if h.cancel.is_cancelled() {
             return PassEnd::PassCancelled;
         }
         match self.upload_navigation(h, run, data).await {
             Ok(()) => PassEnd::PassDone,
             Err(_) if h.cancel.is_cancelled() => PassEnd::PassCancelled,
-            Err(_) => PassEnd::PassUploadFailed,
+            Err(_) => {
+                let end = PassEnd::PassUploadFailed;
+                self.ended_without_reader(h, run, LOG, end, Why::NavigationUpload, report);
+                end
+            }
         }
     }
 
