@@ -20,7 +20,8 @@ use scryer_transcode_command::{
     translate_field_scan,
 };
 use scryer_transcode_testcore::fixture::{
-    ffmpeg_under_test, filters, local_argv, mkv_blocks, quality, require, run_fixture, run_under_test, temp, video_encoder_under_test,
+    ffmpeg_under_test, filters, local_argv, mkv_blocks, moving_picture, mpeg2_fields, quality, require, run_fixture, run_under_test, temp,
+    video_encoder_under_test,
 };
 
 const SIZE: &str = "320x240";
@@ -35,7 +36,7 @@ fn s(v: &[&str]) -> Vec<String> {
 }
 
 fn moving(rate: &str, secs: u32) -> String {
-    format!("gradients=s={SIZE}:r={rate}:d={secs}:speed=0.05:n=4,format=yuv420p")
+    format!("{}:d={secs},format=yuv420p", moving_picture(SIZE, rate))
 }
 
 fn still(rate: &str, secs: u32) -> String {
@@ -52,10 +53,8 @@ const INTERLACE: &str = "tinterlace=mode=interleave_top,setfield=tff";
 /// frame at `start` s.
 fn mpeg2(dir: &Path, name: &str, graph: &str, progressive: bool, start: &str) -> PathBuf {
     let out = dir.join(format!("{name}.mkv"));
-    let mut args = s(&["-f", "lavfi", "-i", graph, "-output_ts_offset", start, "-c:v", "mpeg2video", "-q:v", "3", "-g", "15", "-bf", "2"]);
-    if !progressive {
-        args.extend(s(&["-flags", "+ildct+ilme", "-top", "1"]));
-    }
+    let mut args = s(&["-f", "lavfi", "-i", graph, "-output_ts_offset", start]);
+    args.extend(mpeg2_fields(progressive));
     args.push(out.display().to_string());
     run_fixture(&args);
     out
@@ -164,6 +163,31 @@ fn measure(src: &Path, duration_us: u64) -> FieldScan {
         }
     }
     FieldScan::of(first, spans)
+}
+
+/// The decoded pictures of a source, one hash each, by the fixture ffmpeg.
+fn pictures(src: &Path) -> Vec<String> {
+    let md5 = src.with_extension("md5");
+    run_fixture(&s(&["-i", &src.display().to_string(), "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", &md5.display().to_string()]));
+    let text = std::fs::read_to_string(&md5).unwrap();
+    text.lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect()
+}
+
+/// A source's field counts are only a test of the classifier when the
+/// source is the same every time: made twice, a fixture decodes to the same
+/// pictures.
+#[test]
+#[cfg_attr(not(fixture_has = "mpeg2video"), ignore = "needs the fixture ffmpeg's mpeg2video encoder")]
+fn field_fixtures_are_made_the_same_every_time() {
+    require(&["mpeg2video"], &[]);
+    let dir = temp("fields-same");
+    let graph = joined(&[moving("24000/1001", 20)], TELECINE);
+    let a = pictures(&mpeg2(&dir, "a", &graph, false, "0"));
+    let b = pictures(&mpeg2(&dir, "b", &graph, false, "0"));
+    assert_eq!(a.len(), 600);
+    let differ = a.iter().zip(&b).position(|(a, b)| a != b);
+    assert_eq!(differ, None, "the same fixture made twice decodes to other pictures from frame {differ:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn verdicts(scan: &FieldScan) -> Vec<SpanVerdict> {

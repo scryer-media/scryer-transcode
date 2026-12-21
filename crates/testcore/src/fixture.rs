@@ -164,6 +164,31 @@ fn run_with(bin: Option<PathBuf>, role: &str, args: &[String]) {
     assert!(out.status.success(), "{role} ffmpeg {} {args:?}: {}", bin.display(), String::from_utf8_lossy(&out.stderr));
 }
 
+/// A moving picture for sources made of fields: the lavfi `gradients`
+/// source, `size` at `rate`, its options open for the caller to extend
+/// (`:d=`, filters after a `,`). `gradients` draws its colours at random
+/// unless given ("random" is their default, whatever the seed) and places
+/// its line at random unless seeded, so both are pinned: every run reads the
+/// same picture. The colours are far apart in brightness, which is what
+/// `idet` compares, so its verdicts sit well clear of the field scan's
+/// thresholds.
+pub fn moving_picture(size: &str, rate: &str) -> String {
+    format!("gradients=s={size}:r={rate}:speed=0.05:n=4:seed=1:c0=0x102080:c1=0xf0e040:c2=0x30a050:c3=0xe04090")
+}
+
+/// The fixture ffmpeg's output options for an MPEG-2 source made of fields:
+/// coded as interlaced frames, top field first, unless `progressive`. One
+/// encoding thread: the slice-threaded `mpeg2video` encoder codes the same
+/// pictures differently from run to run, and a field scan's counts follow
+/// the coding noise.
+pub fn mpeg2_fields(progressive: bool) -> Vec<String> {
+    let mut args = vec!["-c:v", "mpeg2video", "-threads", "1", "-q:v", "3", "-g", "15", "-bf", "2"];
+    if !progressive {
+        args.extend(["-flags", "+ildct+ilme", "-top", "1"]);
+    }
+    args.into_iter().map(str::to_string).collect()
+}
+
 /// Run the fixture ffmpeg; panics with its log on failure.
 pub fn run_fixture(args: &[String]) {
     run_with(fixture_ffmpeg(), "fixture", args)

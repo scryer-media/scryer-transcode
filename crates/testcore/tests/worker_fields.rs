@@ -21,7 +21,9 @@ use scryer_transcode_link::crc64;
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::messages::{PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_link::metrics::MetricsSnapshot;
-use scryer_transcode_testcore::fixture::{ffmpeg_under_test, mkv_blocks, quality, require, run_fixture, temp, video_encoder_under_test};
+use scryer_transcode_testcore::fixture::{
+    ffmpeg_under_test, mkv_blocks, moving_picture, mpeg2_fields, quality, require, run_fixture, temp, video_encoder_under_test,
+};
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::WorkerConfig;
 use scryer_transcode_worker::logging::Logger;
@@ -148,15 +150,12 @@ fn frames(dir: &Path, uploads: &[(Target, Vec<u8>)]) -> usize {
 /// `progressive`.
 fn mpeg2(dir: &Path, name: &str, rate: &str, n: u32, after: &str, progressive: bool) -> PathBuf {
     let out = dir.join(format!("{name}.mkv"));
-    let mut graph = format!("gradients=s=320x240:r={rate}:speed=0.05:n=4,trim=end_frame={n},format=yuv420p");
+    let mut graph = format!("{},trim=end_frame={n},format=yuv420p", moving_picture("320x240", rate));
     if !after.is_empty() {
         graph = format!("{graph},{after}");
     }
-    let mut args: Vec<String> =
-        ["-f", "lavfi", "-i", &graph, "-c:v", "mpeg2video", "-q:v", "3", "-g", "15", "-bf", "2"].iter().map(|s| s.to_string()).collect();
-    if !progressive {
-        args.extend(["-flags", "+ildct+ilme", "-top", "1"].iter().map(|s| s.to_string()));
-    }
+    let mut args: Vec<String> = ["-f", "lavfi", "-i", &graph].iter().map(|s| s.to_string()).collect();
+    args.extend(mpeg2_fields(progressive));
     args.push(out.display().to_string());
     run_fixture(&args);
     out
