@@ -192,7 +192,11 @@ mod fake {
     }
 
     impl MenuClipFetcher for FakeMenuClips {
-        fn fetch(&self, drive: &DriveTarget, _: [u8; 32], _: &Path, cancel: CancellationToken) -> Fetch {
+        fn fetch(&self, drive: &DriveTarget, _: [u8; 32], dir: &Path, cancel: CancellationToken) -> Fetch {
+            // The real one writes its frame there.
+            if !dir.is_dir() {
+                return Box::pin(async { Fetched::fault(MenuClipsFault::HelperFailed) });
+            }
             self.runs.fetch_add(1, Ordering::SeqCst);
             let (fake, root) = (self.clone(), drive.device.clone());
             Box::pin(async move {

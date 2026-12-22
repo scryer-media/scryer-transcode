@@ -217,6 +217,17 @@ impl Worker {
                 return end;
             }
         };
+        // The helper's frame and its record are written there.
+        let folder = dir.to_path_buf();
+        match tokio::task::spawn_blocking(move || private_dir(&folder)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let end = PassEnd::PassScratchLow;
+                self.ended_without_reader(h, run, LOG, end, Why::Folder(e.kind()), report);
+                return end;
+            }
+            Err(_) => return PassEnd::PassWorkerError,
+        }
         // The fetch has a bound of its own, far below this one.
         let work = Work::task(|stop| fetcher.fetch(&target, fingerprint, dir, stop));
         let fetched = self.supervise_work(h, "the fetch of the disc's menu clips", work, &CancellationToken::new(), Some(PRE_COPY_STALL), || [0, 0]).await;
