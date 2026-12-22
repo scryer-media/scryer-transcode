@@ -80,7 +80,7 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, run: u32, spec: PassSpec) -> Push {
-    Push::Pass { job: job.into(), run, keep_from: None, mapped: None, spec: Box::new(spec) }
+    Push::Pass { job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
 }
 
 /// Every upload of `job` until its report.

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -234,11 +235,13 @@ pub struct FakeReader {
     /// Whether it is used for DVDs (MakeMKV is not).
     pub dvd: bool,
     pub faults: FakeFaults,
+    /// How many copies were started.
+    pub runs: Arc<AtomicU64>,
 }
 
 impl FakeReader {
     pub fn new(kind: ReaderKind) -> Self {
-        Self { kind, ready: true, missing: ReaderMissing::None, dvd: true, faults: FakeFaults::default() }
+        Self { kind, ready: true, missing: ReaderMissing::None, dvd: true, faults: FakeFaults::default(), runs: Arc::default() }
     }
 }
 
@@ -260,6 +263,7 @@ impl ReaderAdapter for FakeReader {
     }
 
     fn copy(&self, drive: &DriveTarget, into: &Path, events: crate::reader::EventSender, cancel: CancellationToken) -> Copy {
+        self.runs.fetch_add(1, Ordering::SeqCst);
         let (root, into, faults) = (drive.device.clone(), into.to_owned(), self.faults.clone());
         Box::pin(async move { copy_tree(root, into, faults, events, cancel).await.unwrap_or_else(Copied::ended) })
     }

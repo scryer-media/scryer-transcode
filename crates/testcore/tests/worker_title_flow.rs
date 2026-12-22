@@ -13,12 +13,14 @@ use std::time::Duration;
 use scryer_transcode_command::{PassKind, PassSpec, ReaderKind, TitleRead, TitleRequest, TitleSource};
 use scryer_transcode_link::api::Target;
 use scryer_transcode_link::checkin::DriveState;
+use scryer_transcode_link::chunks::{ReadId, Resume};
 use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::{FakeReader, KeyHome, MakeMkv, WorkerConfig};
+use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
 use tokio_util::sync::CancellationToken;
@@ -52,12 +54,13 @@ const TITLE_ZERO: &[u8] = b"synthetic title zero";
 /// the scan, and title reads that write the title's MKV and a file
 /// nobody asked for; title 2's read is refused by the drive. With a file
 /// `fail-scan` or `fail-read` beside it, the scan or title 2's read exits 7.
+/// Each scan and each title read adds a line to the file `runs` there.
 fn stand_in(dir: &std::path::Path, device: &str) -> std::path::PathBuf {
     let script = format!(
         "#!/bin/sh\n\
          if [ \"$3\" = info ]; then\necho 'DRV:0,2,999,12,\"SYNTHETIC DRIVE\",\"SYNTHETIC_DISC\",\"{device}\"'\necho 'TCOUNT:0'\nexit 0\nfi\n\
-         if [ \"$4\" = info ]; then\nif [ -e '{d}/fail-scan' ]; then exit 7; fi\ncat <<'EOF'\n{SCAN}EOF\nexit 0\nfi\n\
-         if [ \"$5\" = mkv ]; then\nif [ \"$7\" = 2 ] && [ -e '{d}/fail-read' ]; then exit 7; fi\n\
+         if [ \"$4\" = info ]; then\necho scan >> '{d}/runs'\nif [ -e '{d}/fail-scan' ]; then exit 7; fi\ncat <<'EOF'\n{SCAN}EOF\nexit 0\nfi\n\
+         if [ \"$5\" = mkv ]; then\necho \"title $7\" >> '{d}/runs'\nif [ \"$7\" = 2 ] && [ -e '{d}/fail-read' ]; then exit 7; fi\n\
          echo 'PRGV:0,0,65536'\necho 'PRGV:65536,65536,65536'\n\
          if [ \"$7\" = 0 ]; then printf '{zero}' > \"$8/SYNTH_t00.mkv\"; fi\n\
          if [ \"$7\" = 1 ]; then printf 'synthetic title one, past its cap' > \"$8/SYNTH_t01.mkv\"; fi\n\
@@ -104,7 +107,11 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, spec: PassSpec) -> Push {
-    Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, spec: Box::new(spec) }
+    Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+}
+
+fn resumed(job: &str, spec: PassSpec) -> Push {
+    Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume: Some(Resume { keep_secs: 3600 }), spec: Box::new(spec) }
 }
 
 async fn uploads_until_report(core: &TestCore, job: &str) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
@@ -140,9 +147,17 @@ fn request(source: TitleSource, clips: &[u32], max_bytes: u64) -> TitleRequest {
     TitleRequest { source, clips: clips.to_vec(), max_bytes }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
-    let dir = temp("title-flow");
+/// A worker with the synthetic disc and the stand-in, and the reference core.
+struct Rig {
+    core: TestCore,
+    slot: std::path::PathBuf,
+    source: DriveSource,
+    stop: CancellationToken,
+    runner: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+/// Start both and read the disc's fingerprint.
+async fn rig(dir: &std::path::Path) -> Rig {
     let slot = dir.join("slot");
     fs::create_dir_all(slot.join("BDMV/STREAM")).unwrap();
     fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
@@ -151,7 +166,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     let home = dir.join("home");
     fs::create_dir_all(home.join(".MakeMKV")).unwrap();
     fs::write(home.join(".MakeMKV/settings.conf"), "app_Key = \"T-synthetic-fixture\"\n").unwrap();
-    let exe = stand_in(&dir, slot.to_str().unwrap());
+    let exe = stand_in(dir, slot.to_str().unwrap());
 
     let core = TestCore::start().await.unwrap();
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
@@ -166,7 +181,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     cfg.enrol = Some(core.enrolment());
     let stop = CancellationToken::new();
     let worker: Arc<Worker> = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
-    let runner = tokio::spawn(worker.clone().run());
+    let runner = tokio::spawn(worker.run());
 
     // Check-in: MakeMKV, able to read titles.
     let drive = core
@@ -190,6 +205,14 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     let (report, uploads) = uploads_until_report(&core, "nav").await;
     assert_eq!(report.end, PassEnd::PassDone);
     source.fingerprint = Some(scryer_transcode_link::navigation::decode(&uploads[0].1).unwrap().fingerprint);
+
+    Rig { core, slot, source, stop, runner }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
+    let dir = temp("title-flow");
+    let Rig { core, slot, source, stop, runner } = rig(&dir).await;
 
     // The scan: its titles in the report, nothing uploaded.
     released(&core).await;
@@ -302,6 +325,68 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
 
     stop.cancel();
     runner.await.unwrap().unwrap();
-    drop(worker);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Titles whose upload failed are sent by the next run without MakeMKV. Only
+/// a title damaged meanwhile, or never read, is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn titles_kept_after_a_failed_upload_are_not_read_again() {
+    let dir = temp("title-resume");
+    let Rig { core, source, stop, runner, .. } = rig(&dir).await;
+    let titles = TitleRead { titles: vec![request(TitleSource::Playlist { number: 1 }, &[1, 2], 1000), request(TitleSource::Clip { number: 2 }, &[2], 1000)] };
+    let spec = spec(PassKind::DiscTitleRead, Some(titles));
+    let id = ReadId::of(&source.fingerprint.unwrap(), &spec).unwrap();
+    let kept = dir.join("scratch").join(WORK_DIR).join("kept").join(id.to_string());
+    let runs = || {
+        let lines = fs::read_to_string(dir.join("runs")).unwrap_or_default();
+        let _ = fs::remove_file(dir.join("runs"));
+        lines.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let title_one = b"synthetic title one, past its cap".to_vec();
+    let whole = [(Target::Title { run: 1, index: 0 }, TITLE_ZERO.to_vec()), (Target::Title { run: 1, index: 1 }, title_one.clone())];
+
+    // The first title to be refused, whether title 0 was damaged here and
+    // forgotten by the core before the run, what it reads and how many titles
+    // it sends.
+    for (job, refuse, damage, reads, sent) in [
+        ("failed", Some(0), false, &["scan", "title 0"][..], 0),
+        ("failed-again", Some(0), false, &[], 0),
+        ("second-refused", Some(1), false, &["scan", "title 1"], 1),
+        ("sent", None, false, &[], 2),
+        ("anew", Some(1), false, &["scan", "title 0", "title 1"], 1),
+        ("damaged", None, true, &["scan", "title 0"], 2),
+    ] {
+        released(&core).await;
+        if damage {
+            fs::write(kept.join("f0"), vec![b'x'; TITLE_ZERO.len()]).unwrap();
+            core.forget_read(id).unwrap();
+        }
+        core.refuse_chunked_finishes(refuse);
+        core.push(&drive_job(job, source.clone()), &[]).await.unwrap();
+        core.wait_taken(LIMIT, job).await.expect("the job is held");
+        core.push(&resumed(job, spec.clone()), &[]).await.unwrap();
+        let (report, mut uploads) = uploads_until_report(&core, job).await;
+        // Kept titles go up before the others are read.
+        uploads.sort_by_key(|(_, data)| data != TITLE_ZERO);
+        // MakeMKV names no damaged range, so a read sent whole ends so.
+        assert_eq!(report.end, if refuse.is_some() { PassEnd::PassUploadFailed } else { PassEnd::PassDiscUnreadable }, "{job}: {}", report.detail);
+        assert_eq!(uploads, whole[..sent], "{job}");
+        assert_eq!(runs(), reads, "{job}");
+        core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
+        if refuse.is_none() {
+            let results: Vec<_> = report.titles.iter().map(|t| (t.index, t.outcome, t.bytes, t.makemkv_title)).collect();
+            let done = |index, data: &[u8]| (index, TitleOutcome::Done, Some(data.len() as u64), Some(index));
+            assert_eq!(results, [done(0, TITLE_ZERO), done(1, &title_one)], "{job}");
+            let kept_use = report.kept.unwrap();
+            assert_eq!((kept_use.files, kept_use.damaged), (2, u32::from(damage)), "{job}");
+            assert_eq!((report.reader, report.tried.len()), (Some(ReaderKind::MakeMkv), usize::from(damage)), "{job}");
+        }
+    }
+
+    released(&core).await;
+    assert!(!kept.exists());
+    stop.cancel();
+    runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);
 }

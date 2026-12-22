@@ -192,6 +192,7 @@ fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
         run: 1,
         keep_from: None,
         mapped: None,
+        resume: None,
         spec: Box::new(PassSpec {
             kind,
             source: None,
