@@ -15,8 +15,11 @@
 //! first, and no reader starts when that was everything. Otherwise the reader
 //! that made what was just accepted goes first and no other follows it. Each
 //! file a reader writes is taken in, with its hashes, before it goes up. An
-//! upload that fails does not stop the reader: the read is kept whole, or, of
-//! a reader that did not end done, not at all.
+//! upload that fails because the core cannot be reached or is busy does not
+//! stop the reader: the read is kept whole, or, of a reader that did not end
+//! done, not at all. Any other failure of an upload would fail again, so it
+//! stops the reader and frees the drive. An upload that failed and was not
+//! made good is in the attempt's cause whatever the reader then ended with.
 //!
 //! Room for the whole disc is made sure of for each reader, once what the one
 //! before it left is gone.
@@ -31,13 +34,14 @@ use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
-use scryer_transcode_link::read_cause::ReadCause;
+use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
 use super::reading::{Ended, KeptUnsent, NotRead, Reading, Unsent};
 use super::why::{AtFault, Fault, Read, Why, reader_line};
+use crate::client::UploadError;
 
 /// The reader's tree within the run folder.
 const TREE: &str = "tree";
@@ -62,7 +66,13 @@ struct Copying<'a> {
     reading: Option<&'a mut Reading>,
     taken: BTreeMap<u32, KeptFile>,
     /// An upload failed while the reader ran; the rest wait for its end.
-    held_back: bool,
+    held_back: Option<HeldBack>,
+}
+
+/// An upload that failed while the reader ran.
+struct HeldBack {
+    index: u32,
+    error: UploadError,
 }
 
 impl Copying<'_> {
@@ -244,15 +254,26 @@ impl Worker {
             why: None,
             reading,
             taken: BTreeMap::new(),
-            held_back: false,
+            held_back: None,
         };
         let end = self.read_with(h, run, inv, source, target, adapter, &mut c, report).await;
         if end == PassEnd::PassDone {
             return (end, None);
         }
         let bytes = Read { done: c.done.load(Ordering::Relaxed), of: target.listed_bytes };
-        self.log_why(h, run, "worker::optical::read", reader_line(c.kind, end, c.why.as_ref(), Some(bytes)), report);
-        (end, c.why.as_ref().map(Why::cause))
+        let mut line = reader_line(c.kind, end, c.why.as_ref(), Some(bytes));
+        let mut cause = c.why.as_ref().map(Why::cause);
+        // Not when the pass ended for an upload, which is then the cause.
+        if let Some(HeldBack { index, error }) = c.held_back
+            && end != PassEnd::PassUploadFailed
+        {
+            let upload = Why::Upload { index, error };
+            line.push_str(&format!("; before that {upload}"));
+            let cause = cause.get_or_insert(ReadCause { file: Some(index), ..ReadCause::new(ReadCauseKind::UploadFailed) });
+            cause.upload = Some(error.fault());
+        }
+        self.log_why(h, run, "worker::optical::read", line, report);
+        (end, cause)
     }
 
     /// Tell people why a reader's end is not done: one line in the log, and
@@ -510,17 +531,22 @@ impl Worker {
     }
 
     /// Take listed file `index` in from `path`, its name in the reader's
-    /// tree, and send it. An upload that fails is tried again once the reader
-    /// has ended.
+    /// tree, and send it. An upload that may yet go through is tried again
+    /// once the reader has ended; any other failure ends the read.
     async fn take_file(&self, h: &HeldJob, run: u32, index: usize, path: String, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
         self.take(h, index, path, c).await?;
-        if c.held_back {
+        if c.held_back.is_some() {
             return Ok(());
         }
         match self.send_taken(h, run, index, c, report).await {
             Err(Unsent::Failed(error)) => {
-                c.held_back = true;
-                let said = Why::Upload { index: index as u32, error }.to_string();
+                let index = index as u32;
+                let why = Why::Upload { index, error };
+                if !error.error.may_pass() {
+                    return Err(c.fail(PassEnd::PassUploadFailed, why));
+                }
+                c.held_back = Some(HeldBack { index, error });
+                let said = why.to_string();
                 self.log.job(Level::Warn, "worker::optical::read", &h.job, Some(run), format!("{said}; it is kept and sent again once the reader has ended"));
                 Ok(())
             }
@@ -596,6 +622,7 @@ impl Worker {
                 Err(Unsent::Failed(error)) => return c.fail(PassEnd::PassUploadFailed, Why::Upload { index: index as u32, error }),
             }
         }
+        c.held_back = None;
         report.unreadable = c.reading.as_ref().map(|r| unreadable(r)).unwrap_or_default();
         match damage(&report.unreadable) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),

@@ -160,6 +160,15 @@ pub enum SendError {
 }
 
 impl SendError {
+    /// Whether the same send may go through later: the connection was lost,
+    /// or the core gave no answer or a busy one.
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Busy(_) | Self::TimedOut | Self::Connection(_) => true,
+            Self::Refused(_) | Self::Source(_) | Self::Damaged | Self::Stopped | Self::Internal => false,
+        }
+    }
+
     /// How one send failed: the link's kind of it.
     fn of(e: &anyhow::Error) -> Self {
         match e.downcast_ref::<LinkError>().map(LinkError::kind) {

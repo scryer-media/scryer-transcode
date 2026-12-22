@@ -261,6 +261,8 @@ struct Shared {
     corrupt_chunk: Mutex<Option<u32>>,
     /// Files from this index on have their chunked finish refused.
     refuse_chunked: Mutex<Option<u32>>,
+    /// Files from this index on are told to come back later with theirs.
+    busy_chunked: Mutex<Option<u32>>,
 }
 
 pub struct TestCore {
@@ -317,6 +319,7 @@ impl TestCore {
             chunk_fuse: Default::default(),
             corrupt_chunk: Default::default(),
             refuse_chunked: Default::default(),
+            busy_chunked: Default::default(),
         });
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
         tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
@@ -393,6 +396,12 @@ impl TestCore {
     /// a reason no worker knows; `None` takes them all again.
     pub fn refuse_chunked_finishes(&self, from: Option<u32>) {
         *self.shared.refuse_chunked.lock().unwrap() = from;
+    }
+
+    /// Answer the finish of every file sent in chunks from this index on as a
+    /// busy core does; `None` takes them all again.
+    pub fn busy_chunked_finishes(&self, from: Option<u32>) {
+        *self.shared.busy_chunked.lock().unwrap() = from;
     }
 
     /// The chunks that arrived since this was last asked, in order.
@@ -1046,6 +1055,9 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
                 Err(e) => return refuse(&mut respond, &e),
             };
             let Some((read, index)) = s.read_of(upload.job(), upload.target()) else { return status(&mut respond, 404, None) };
+            if s.busy_chunked.lock().unwrap().is_some_and(|from| index >= from) {
+                return status(&mut respond, 503, Some(ErrorKind::Busy.code()));
+            }
             if s.refuse_chunked.lock().unwrap().is_some_and(|from| index >= from) || s.corrupt_digest.swap(false, Ordering::SeqCst) {
                 return status(&mut respond, 409, Some("TESTCORE_FILE_DIGEST"));
             }
