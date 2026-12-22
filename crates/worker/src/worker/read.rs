@@ -15,10 +15,12 @@
 //! first, and no reader starts when that was everything. Otherwise the reader
 //! that made what was just accepted goes first and no other follows it. Each
 //! file a reader writes is taken in, with its hashes, before it goes up. An
-//! upload that fails because the core cannot be reached or is busy does not
-//! stop the reader: the read is kept whole, or, of a reader that did not end
-//! done, not at all. Any other failure of an upload would fail again, so it
-//! stops the reader and frees the drive. An upload that failed and was not
+//! upload that fails because the core cannot be reached, is busy, or has no
+//! room for the file, cannot store it or could not verify it, does not stop
+//! the reader: the read is kept whole, or, of a reader that did not end done,
+//! not at all, and the next run sends what is missing without the disc. Any
+//! other failure of an upload, as one whose job is over, stops the reader and
+//! frees the drive. An upload that failed and was not
 //! made good is in the attempt's cause whatever the reader then ended with.
 //!
 //! Room for the whole disc is made sure of for each reader, once what the one
@@ -550,8 +552,9 @@ impl Worker {
     }
 
     /// Take listed file `index` in from `path`, its name in the reader's
-    /// tree, and send it. An upload that may yet go through is tried again
-    /// once the reader has ended; any other failure ends the read.
+    /// tree, and send it. An upload that failed for the core's connection or
+    /// its store is tried again once the reader has ended; any other failure
+    /// ends the read.
     async fn take_file(&self, h: &HeldJob, run: u32, index: usize, path: String, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), PassEnd> {
         self.take(h, index, path, c).await?;
         if c.held_back.is_some() {
@@ -561,7 +564,7 @@ impl Worker {
             Err(Unsent::Failed(error)) => {
                 let index = index as u32;
                 let why = Why::Upload { index, error };
-                if !error.error.may_pass() {
+                if !error.error.spares_the_read() {
                     return Err(c.fail(PassEnd::PassUploadFailed, why));
                 }
                 c.held_back = Some(HeldBack { index, error });

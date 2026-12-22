@@ -457,24 +457,66 @@ async fn a_chunk_the_core_holds_may_change_on_the_worker() {
     rig.end().await;
 }
 
-/// A core with no room for the read answers so, and the reader does not go on
-/// with a disc nobody can take.
+/// The core's store refuses the first file while the reader runs, for good:
+/// the reader goes on, the read is kept whole, and the next run sends it
+/// without the disc.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_core_without_room_stops_the_reader() {
-    let mut gated = reader();
-    // Never opened: only being stopped ends this reader.
-    gated.faults.gate = Some(gate(SECOND));
-    let rig = Rig::new("store-full", gated).await;
-    rig.core.fail_store(Some(std::io::ErrorKind::StorageFull));
-    let (report, uploads) = rig.run("read", DAY).await;
-    assert_eq!(report.end, PassEnd::PassUploadFailed, "{}", report.detail);
-    assert!(uploads.is_empty());
-    let cause = report.tried[0].cause.clone().unwrap();
-    assert_eq!((cause.kind, cause.file), (ReadCauseKind::UploadFailed, Some(0)));
-    assert_eq!(cause.upload.unwrap().reason, Some(ErrorKind::StoreFull));
-    assert_eq!(rig.reads(), 1);
-    rig.keeps_nothing().await;
-    rig.end().await;
+async fn a_core_whose_store_fails_mid_read_does_not_cost_the_read() {
+    for (kind, reason) in [(std::io::ErrorKind::StorageFull, ErrorKind::StoreFull), (std::io::ErrorKind::PermissionDenied, ErrorKind::StoreFailed)] {
+        let mut gated = reader();
+        let second = gate(SECOND);
+        gated.faults.gate = Some(second.clone());
+        let rig = Rig::new(&format!("store-{}", reason.code()), gated).await;
+        rig.core.fail_store(Some(kind));
+        // The second file is copied only once the first was refused.
+        let refused = async {
+            tokio::time::timeout(LIMIT, second.reached.notified()).await.expect("the reader is at the second file");
+            let mut seen = Vec::new();
+            while seen.is_empty() {
+                tokio::task::yield_now().await;
+                seen = rig.core.take_chunks_seen();
+            }
+            assert!(seen.iter().all(|chunk| chunk.stored.is_none()));
+            second.open.notify_one();
+        };
+        let ((report, uploads), refused) = tokio::join!(rig.run("one", DAY), tokio::time::timeout(LIMIT, refused));
+        refused.expect("the first file was refused");
+        assert_eq!(report.end, PassEnd::PassUploadFailed, "{}", report.detail);
+        assert!(uploads.is_empty());
+        let cause = report.tried[0].cause.clone().unwrap();
+        assert_eq!((cause.kind, cause.file), (ReadCauseKind::UploadFailed, Some(0)));
+        assert_eq!(cause.upload.unwrap().reason, Some(reason));
+        assert_eq!(fs::metadata(rig.kept().join("f1")).unwrap().len(), SECOND_DATA.len() as u64);
+
+        rig.core.fail_store(None);
+        rig.core.take_chunks_seen();
+        let (report, uploads) = rig.run("two", DAY).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        assert_eq!(uploads, whole());
+        assert_eq!(sent(&rig.core.take_chunks_seen()), all_written());
+        assert_eq!(rig.reads(), 1);
+        rig.keeps_nothing().await;
+        rig.end().await;
+    }
+}
+
+/// The core takes nothing more of the job, as one that has let it go: the
+/// reader is stopped, and nothing of the read is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_whose_job_is_over_stops_and_is_not_kept() {
+    for reason in [ErrorKind::LeaseUnknown, ErrorKind::UploadQuota] {
+        let mut gated = reader();
+        // Never opened: only being stopped ends this reader.
+        gated.faults.gate = Some(gate(SECOND));
+        let rig = Rig::new(&format!("over-{}", reason.code()), gated).await;
+        rig.core.refuse_chunks(Some(reason));
+        let (report, uploads) = rig.run("read", DAY).await;
+        assert_eq!(report.end, PassEnd::PassUploadFailed, "{}", report.detail);
+        assert!(uploads.is_empty());
+        assert_eq!(report.tried[0].cause.as_ref().unwrap().upload.unwrap().reason, Some(reason));
+        rig.keeps_nothing().await;
+        rig.end().await;
+    }
 }
 
 /// A busy core does not stop the reader. When the reader then fails, its

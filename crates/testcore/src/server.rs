@@ -255,6 +255,8 @@ struct Shared {
     chunks: Mutex<Arc<ChunkStore>>,
     /// Every chunk fails to be stored with this.
     store_fault: Mutex<Option<std::io::ErrorKind>>,
+    /// Every chunk is refused with this and not stored.
+    refuse_chunks: Mutex<Option<ErrorKind>>,
     /// The disc of each drive job, and the read each run of one is for.
     discs: Mutex<HashMap<String, [u8; 32]>>,
     disc_reads: Mutex<HashMap<(String, u32), ReadId>>,
@@ -317,6 +319,7 @@ impl TestCore {
             corrupt_key_files: Default::default(),
             chunks: Mutex::new(Arc::new(ChunkStore::open(crate::fixture::temp("core-chunks"))?)),
             store_fault: Mutex::default(),
+            refuse_chunks: Mutex::default(),
             discs: Default::default(),
             disc_reads: Default::default(),
             chunks_seen: Default::default(),
@@ -439,6 +442,12 @@ impl TestCore {
     /// Fail to store every chunk with `kind` from now on, or none.
     pub fn fail_store(&self, kind: Option<std::io::ErrorKind>) {
         *self.shared.store_fault.lock().unwrap() = kind;
+    }
+
+    /// Refuse every chunk with `kind` from now on, or none, as for a job the
+    /// core has let go. Reports are still taken.
+    pub fn refuse_chunks(&self, kind: Option<ErrorKind>) {
+        *self.shared.refuse_chunks.lock().unwrap() = kind;
     }
 
     /// The import `read` was for is over: drop it here and on the worker.
@@ -1055,6 +1064,9 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
                 Ok(admitted) => admitted,
                 Err(e) => return refuse(&mut respond, &e),
             };
+            if let Some(kind) = *s.refuse_chunks.lock().unwrap() {
+                return refuse(&mut respond, &scryer_transcode_link::LinkError::new(kind, "refused by the test"));
+            }
             if s.corrupt_chunk.lock().unwrap().take_if(|c| *c == chunk).is_some() {
                 data[0] ^= 1;
             }

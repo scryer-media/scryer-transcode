@@ -169,6 +169,22 @@ impl SendError {
         }
     }
 
+    /// Whether a disc's reader goes on after this, so that its read is kept
+    /// whole for the next run: a send that may go through later, and a file
+    /// the core has no room for, cannot store or could not verify. The core
+    /// refused that file, not the read. A lease that ended, a request the core
+    /// does not take, an answer this build does not know and a fault on this
+    /// worker stop the reader.
+    pub fn spares_the_read(&self) -> bool {
+        use ErrorKind::{ChunkMismatch, StoreFailed, StoreFull, UploadIncomplete, UploadMismatch};
+        match self {
+            Self::Refused(answer) => {
+                matches!(answer.reason, Some(StoreFull | StoreFailed | ChunkMismatch | UploadMismatch | UploadIncomplete))
+            }
+            Self::Busy(_) | Self::TimedOut | Self::Connection(_) | Self::Source(_) | Self::Damaged | Self::Stopped | Self::Internal => self.may_pass(),
+        }
+    }
+
     /// How one send failed: the link's kind of it.
     fn of(e: &anyhow::Error) -> Self {
         match e.downcast_ref::<LinkError>().map(LinkError::kind) {
