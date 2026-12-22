@@ -14,6 +14,7 @@ use scryer_transcode_link::api::{Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, PrefetchUnit, Push, ReaderAttempt};
+use scryer_transcode_testcore::avif::Avif;
 use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::WorkerConfig;
@@ -270,7 +271,9 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         stills.stills = Some(Stills { frames: vec![S, 3 * S, 5 * S, 8 * S], tile: Some(2), width: Some(64), tonemap: None });
         let uploads = preview(&core, "still", &data, stills).await;
         assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 1, index: 0 }]);
-        assert_eq!(&uploads[0].1[4..12], b"ftypavif", "an AVIF");
+        // Two by two of 64x36.
+        let sheet = Avif::still(&uploads[0].1).expect("a still AVIF");
+        assert_eq!((sheet.width, sheet.height), (128, 72));
         let mut clip = PassSpec { source, ..spec(PassKind::PreviewClip) };
         clip.preview_clip = Some(PreviewClip { start: 2 * S, length: 3 * S, tonemap: None });
         let uploads = preview(&core, "clip", &data, clip).await;

@@ -1147,10 +1147,18 @@ fn tile(s: &crate::spec::Stills) -> String {
 
 /// The sheets of a stills pass, each one intra frame in its own AVIF file,
 /// at a quality near a JPEG's at 3.
+///
+/// The `avif` muxer writes the file's codec configuration (`av1C`), which a
+/// browser needs, from the encoder's global header. ffmpeg asks an encoder
+/// for one only when the muxer it opened wants it, and that is `image2`,
+/// which does not say so for the `avif` muxer it opens per file: so the
+/// command asks. Without it `av1C` is empty and only lenient readers show
+/// the picture.
 fn sheets(out: &mut Out, s: &crate::spec::Stills) {
     out.opt("-frames:v", s.sheets().to_string());
     out.opt("-c:v", STILL_ENCODER);
     out.all(["-still-picture", "1", "-cpu-used", "6", "-crf", "20"]);
+    out.opt("-flags:v", "+global_header");
     out.opt("-f", STILL_MUXERS[0]);
     out.opt("-start_number", "0");
     out.push(STILL_PATTERN);
