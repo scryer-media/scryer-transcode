@@ -236,6 +236,21 @@ fn filter(name: &str, opts: &[(&str, String)]) -> String {
     s
 }
 
+/// The most terms [`sum`] writes in a row.
+const SUM_TERMS: usize = 8;
+
+/// The sum of `terms` as an ffmpeg expression whose depth grows with the
+/// logarithm of their number. ffmpeg nests `a+b+c` a level per term and
+/// refuses an expression a hundred levels deep (`MAX_DEPTH` in its
+/// `eval.c`), so more than [`SUM_TERMS`] are summed in halves.
+fn sum(terms: &[String]) -> String {
+    if terms.len() <= SUM_TERMS {
+        return terms.join("+");
+    }
+    let (first, second) = terms.split_at(terms.len() / 2);
+    format!("({})+({})", sum(first), sum(second))
+}
+
 /// Leaves out a copied track's packets below `t`. A packet the demuxer
 /// gives no pts (a Matroska lace after the first, for one) is judged by its
 /// dts: `pts` then reads as NOPTS, the most negative number, and
@@ -1032,7 +1047,7 @@ fn preview_steps(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: 
                 let first = micros(times[0] - from);
                 chain.push(filter("setpts", &[("expr", format!("PTS+gt(STARTT,{first})*{}/TB", micros(STILL_RUN_LATE_US)))]));
             }
-            chain.push(filter("select", &[("expr", picks.join("+"))]));
+            chain.push(filter("select", &[("expr", sum(&picks))]));
             chain.extend(s.tonemap.as_ref().map(tonemap_chain).unwrap_or_default());
             // Square pixels at the picture's shape, in full range, which the
             // AVIF records.
@@ -1147,10 +1162,18 @@ fn tile(s: &crate::spec::Stills) -> String {
 
 /// The sheets of a stills pass, each one intra frame in its own AVIF file,
 /// at a quality near a JPEG's at 3.
+///
+/// The `avif` muxer writes the file's codec configuration (`av1C`), which a
+/// browser needs, from the encoder's global header. ffmpeg asks an encoder
+/// for one only when the muxer it opened wants it, and that is `image2`,
+/// which does not say so for the `avif` muxer it opens per file: so the
+/// command asks. Without it `av1C` is empty and only lenient readers show
+/// the picture.
 fn sheets(out: &mut Out, s: &crate::spec::Stills) {
     out.opt("-frames:v", s.sheets().to_string());
     out.opt("-c:v", STILL_ENCODER);
     out.all(["-still-picture", "1", "-cpu-used", "6", "-crf", "20"]);
+    out.opt("-flags:v", "+global_header");
     out.opt("-f", STILL_MUXERS[0]);
     out.opt("-start_number", "0");
     out.push(STILL_PATTERN);

@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use scryer_transcode_command::{PassKind, PassSpec, PreviewClip, SideTrack, Source, SourceFormat, Stills};
+use scryer_transcode_command::{InputVideoCodec, MAX_STILL_FRAMES, PassKind, PassSpec, PreviewClip, SideTrack, Source, SourceFormat, Stills, still_runs};
 use scryer_transcode_link::api::{Target, UNIT};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::messages::{PassEnd, PassReport, PrefetchUnit, Push};
+use scryer_transcode_testcore::avif::{Avif, Colour, is_yuv420p8};
 use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, require, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::WorkerConfig;
@@ -85,14 +86,30 @@ async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSp
     (report, uploads)
 }
 
-/// The width and height an AVIF file's image spatial extents (`ispe`)
-/// state, after checking it is an ISO file of the `avif` brand.
+/// A worker on the ffmpeg under test, linked to `core`, its folders in
+/// `dir`; the token stops its task.
+async fn worker(core: &TestCore, dir: &std::path::Path) -> (Arc<Worker>, tokio_util::sync::CancellationToken, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().expect("an ffmpeg under test"));
+    cfg.enrol = Some(core.enrolment());
+    cfg.core = Some(core.addr.to_string());
+    cfg.scratch_floor_bytes = 0;
+    cfg.cache_units = 16;
+    cfg.nice = false;
+    cfg.intervals.heartbeat = Duration::from_millis(200);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let w: Arc<Worker> = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.expect("worker");
+    let r = w.clone();
+    let task = tokio::spawn(async move { r.run().await });
+    (w, stop, task)
+}
+
+/// The width and height of an uploaded still, after checking it is an AVIF
+/// whose properties say what its coded picture does ([`Avif::still`]):
+/// 8-bit 4:2:0 in full range.
 fn avif_size(data: &[u8]) -> (u32, u32) {
-    assert_eq!(&data[4..12], b"ftypavif", "an AVIF starts with its ftyp box and the avif brand");
-    let at = data.windows(4).position(|w| w == b"ispe").expect("an ispe box");
-    let word = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
-    // After the box type: version and flags, then width and height.
-    (word(at + 8), word(at + 12))
+    let a = Avif::still(data).expect("a still AVIF");
+    assert!(is_yuv420p8(&a.coding) && a.colour.full_range, "{a:?}");
+    (a.width, a.height)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -127,17 +144,7 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     for j in ["encode", "still"] {
         core.add_source(&format!("src-{j}"), data.clone());
     }
-    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().expect("an ffmpeg under test"));
-    cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
-    cfg.scratch_floor_bytes = 0;
-    cfg.cache_units = 16;
-    cfg.nice = false;
-    cfg.intervals.heartbeat = Duration::from_millis(200);
-    let stop = tokio_util::sync::CancellationToken::new();
-    let w: Arc<Worker> = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.expect("worker");
-    let r = w.clone();
-    let task = tokio::spawn(async move { r.run().await });
+    let (w, stop, task) = worker(&core, &dir).await;
     let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
     assert!(checkin.previews, "the ffmpeg under test lists select, tile, concat, libaom-av1, rawvideo, image2, avif and matroska");
 
@@ -227,6 +234,132 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     let _ = tokio::time::timeout(LIMIT, task).await.expect("the worker stops");
     drop(w);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Passes with more times in one run than ffmpeg takes in a plain sum, on
+/// the worker, each writing every sheet, a valid AVIF, with the right frame
+/// in every cell: the most times a pass takes; a scrub strip (a frame every
+/// 2 s over a title's first 4 minutes and last 2); four frames after each of
+/// 30 chapters close enough to read in one run; and four after each of 30
+/// spread over a DVD title, whose program stream is always one run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(
+        under_test_found,
+        under_test_floor,
+        fixture_has = "libx264",
+        fixture_has = "mpeg2video",
+        fixture_has = "libaom-av1",
+        under_test_has = "libaom-av1",
+        under_test_has = "rawvideo",
+        under_test_has = "libx264",
+        under_test_has = "aac",
+        under_test_muxer = "image2",
+        under_test_muxer = "avif",
+        under_test_muxer = "matroska"
+    )),
+    ignore = "needs the fixture ffmpeg's libx264, mpeg2video and libaom-av1, and an ffmpeg under test at the worker's floor with libaom-av1, rawvideo, libx264, aac, image2, avif and matroska"
+)]
+async fn a_stills_run_of_many_times_makes_every_still() {
+    require(&["libx264", "mpeg2video", "libaom-av1"], &["libaom-av1", "rawvideo", "libx264", "aac"]);
+    let dir = temp("many-stills");
+    let read = |name: &str, args: &[&str]| Bytes::from(std::fs::read(slots(&dir, name, args)).unwrap());
+    let mkv = read("n.mkv", &["-c:v", "libx264", "-qp", "0", "-f", "matroska"]);
+    let vob = read("n.vob", &["-c:v", "mpeg2video", "-q:v", "1", "-f", "vob"]);
+    let core = TestCore::start().await.unwrap();
+    core.add_source("src-mkv", mkv.clone());
+    core.add_source("src-vob", vob.clone());
+    let (w, stop, task) = worker(&core, &dir).await;
+    let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
+    assert!(checkin.previews);
+
+    let chapters = |apart: u64| (0..30).flat_map(|c| (0..4).map(move |i| c * apart + S / 2 + i * S)).collect::<Vec<u64>>();
+    let matroska = Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None };
+    let program = Source { format: SourceFormat::Mpeg, video_codec: Some(InputVideoCodec::Mpeg2video), ..matroska };
+    let cases: [(&str, &str, &Bytes, Source, u32, Vec<u64>, usize); 4] = [
+        ("the most", "mkv", &mkv, matroska, 10, (0..MAX_STILL_FRAMES as u64).map(|i| i * S / 2).collect(), 1),
+        ("a scrub strip", "mkv", &mkv, matroska, 10, (0..120).chain(140..200).map(|i| i * 2 * S).collect(), 2),
+        ("close chapters", "mkv", &mkv, matroska, 4, chapters(10 * S), 1),
+        ("a DVD's chapters", "vob", &vob, program, 4, chapters(13_200_000), 30),
+    ];
+    let mut failed = Vec::new();
+    for (number, (case, source, data, format, columns, frames, runs)) in (1..).zip(cases) {
+        assert_eq!(still_runs(&frames).len(), runs, "{case}");
+        let stills = Stills { frames: frames.clone(), tile: Some(columns), width: None, tonemap: None };
+        let (sheets, (_, rows)) = (stills.sheets(), stills.layout());
+        let mut spec = spec(PassKind::Stills, Some(stills), None);
+        spec.source = Some(format);
+        let (report, uploads) = run(&core, source, number, data, spec).await;
+        if report.end != PassEnd::PassDone {
+            failed.push(format!(
+                "{case}: {:?}, fault {:?}, exit {:?}, {} uploads: {}",
+                report.end,
+                report.fault,
+                report.exit_code,
+                uploads.len(),
+                report.detail
+            ));
+            continue;
+        }
+        assert_eq!(
+            uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            (0..sheets).map(|index| Target::Still { run: number, index }).collect::<Vec<_>>(),
+            "{case}"
+        );
+        let mut shown = Vec::new();
+        for (target, avif) in &uploads {
+            assert_eq!(avif_size(avif), (64 * columns, 36 * rows), "{case} {target:?}");
+            shown.extend(sheet_slots(&dir, avif, columns as usize, rows as usize));
+        }
+        // The first frame at or after each time, by the slot it lies in.
+        let want: Vec<u64> = frames.iter().map(|t| (t * 25).div_ceil(S) / 5).collect();
+        assert_eq!(shown[..want.len()], want, "{case}");
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+
+    stop.cancel();
+    let _ = tokio::time::timeout(LIMIT, task).await.expect("the worker stops");
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 400 s at 25 frames a second, 64x36, each fifth of a second (a slot of
+/// five frames) one flat colour that says its number (see
+/// [`frame_number`]), encoded and wrapped as `args` say.
+fn slots(dir: &std::path::Path, name: &str, args: &[&str]) -> std::path::PathBuf {
+    let out = dir.join(name);
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    scryer_transcode_testcore::fixture::run_fixture(
+        &[
+            s(&["-f", "lavfi", "-i", "color=c=black:s=64x36:r=5:d=400,format=yuv420p,geq=lum=16+4*mod(N\\,50):cb=16+4*floor(N/50):cr=128,fps=25"]),
+            s(&["-pix_fmt", "yuv420p", "-g", "12"]),
+            s(args),
+            vec![out.display().to_string()],
+        ]
+        .concat(),
+    );
+    out
+}
+
+/// The slot (see [`slots`]) each cell of a sheet of 64x36 stills shows, row
+/// by row, read at the cell's middle.
+fn sheet_slots(dir: &std::path::Path, avif: &[u8], columns: usize, rows: usize) -> Vec<u64> {
+    let file = dir.join("sheet.avif");
+    std::fs::write(&file, avif).unwrap();
+    let out = std::process::Command::new(scryer_transcode_testcore::fixture::fixture_ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(&file)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (w, h) = (64 * columns, 36 * rows);
+    assert_eq!(out.stdout.len(), w * h * 3 / 2);
+    let cell = |i: usize| {
+        let (x, y) = (i % columns * 64 + 32, i / columns * 36 + 18);
+        frame_number(out.stdout[y * w + x], out.stdout[w * h + y / 2 * (w / 2) + x / 2])
+    };
+    (0..columns * rows).map(cell).collect()
 }
 
 /// The clip pass's own command, run by the ffmpeg under test on a source
@@ -488,6 +621,93 @@ fn a_stills_run_that_lands_late_says_so_and_its_retry_keeps_the_frames() {
                 }
                 None => assert!(still_run_landed_late(time), "g{gop} run {i} retried lands late again: {time:?}"),
             }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every way a stills pass writes a picture gives an AVIF a browser takes:
+/// its `av1C` is there and says what the coded picture does, as do its size,
+/// depth and colour ([`Avif::still`]); the source's colour description is
+/// carried and the range is full. One still (a menu background), several
+/// sheets from one run, and a sheet laid out from several runs' parts; from
+/// progressive and interlaced H.264 in MPEG-TS.
+#[test]
+#[cfg_attr(
+    not(all(
+        under_test_found,
+        under_test_floor,
+        fixture_has = "libx264",
+        under_test_has = "libaom-av1",
+        under_test_has = "rawvideo",
+        under_test_muxer = "image2",
+        under_test_muxer = "avif",
+        under_test_muxer = "matroska"
+    )),
+    ignore = "needs the fixture ffmpeg's libx264 encoder, and an ffmpeg under test at the worker's floor with libaom-av1, rawvideo, image2, avif and matroska"
+)]
+fn every_still_is_an_avif_whose_configuration_matches_its_picture() {
+    use std::process::Command;
+
+    use scryer_transcode_command::{Codecs, Filters, Input, PassContext, still_file, translate_preview};
+    use scryer_transcode_testcore::fixture::{local_dialect, localize, run_fixture};
+
+    const LOCAL_URL: &str = "http://127.0.0.1:1/s/0";
+    require(&["libx264"], &["libaom-av1", "rawvideo"]);
+    let dir = temp("still-avif");
+    let dialect = local_dialect();
+    let bt709 = Colour { primaries: 1, transfer: 1, matrix: 1, full_range: true };
+    let unspecified = Colour { primaries: 2, transfer: 2, matrix: 2, full_range: true };
+    let tagged = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,";
+    let sources = [("progressive", tagged, &[][..], bt709), ("interlaced", "", &["-flags", "+ildct+ilme", "-x264opts", "tff=1"][..], unspecified)];
+    for (name, colour_filter, fields, colour) in sources {
+        let src = dir.join(format!("{name}.ts"));
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        run_fixture(
+            &[
+                s(&["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=40", "-vf", &format!("{colour_filter}format=yuv420p")]),
+                s(&["-c:v", "libx264", "-preset", "veryfast", "-g", "25"]),
+                s(fields),
+                s(&["-f", "mpegts", &src.display().to_string()]),
+            ]
+            .concat(),
+        );
+        // Times, frames a row, width, and the size of each file expected.
+        let seconds = |v: &[u64]| v.iter().map(|t| t * S).collect::<Vec<_>>();
+        let long: Vec<u64> = (0..70).map(|i| 5 * S + i * S / 5).collect();
+        let cases: [(&str, Vec<u64>, Option<u32>, Option<u32>, &[(u32, u32)]); 3] = [
+            ("still", seconds(&[4]), None, None, &[(320, 180)]),
+            ("sheets", long, Some(10), Some(64), &[(640, 216), (640, 216)]),
+            ("runs", seconds(&[1, 2, 30]), Some(2), Some(64), &[(128, 72)]),
+        ];
+        for (case, frames, tile, width, want) in cases {
+            let mut spec = spec(PassKind::Stills, Some(Stills { frames, tile, width, tonemap: None }), None);
+            spec.source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
+            let devices = std::collections::HashMap::new();
+            let ctx = PassContext {
+                input: Input::Link(LOCAL_URL),
+                devices: &devices,
+                filters: Filters::Unknown,
+                decoders: Codecs::Unknown,
+                encoders: Codecs::Unknown,
+                fork: None,
+            };
+            let out = dir.join(format!("{name}-{case}"));
+            std::fs::create_dir_all(&out).unwrap();
+            for step in translate_preview(&spec, &dialect, &ctx, None).expect("a stills pass") {
+                let argv = localize(step, &src, &out, &out.join("side"));
+                let run =
+                    Command::new(ffmpeg_under_test().unwrap()).args(["-hide_banner"]).args(dialect.log_level()).args(&argv).current_dir(&out).output().unwrap();
+                assert!(run.status.success(), "{name} {case}: {}", String::from_utf8_lossy(&run.stderr));
+            }
+            for (i, size) in want.iter().enumerate() {
+                let data = std::fs::read(out.join(still_file(i as u32))).unwrap();
+                let a = Avif::still(&data).unwrap_or_else(|e| panic!("{name} {case} {i}: {e:#}"));
+                assert_eq!((a.width, a.height), *size, "{name} {case} {i}");
+                assert!(is_yuv420p8(&a.coding), "{name} {case} {i}: {a:?}");
+                assert_eq!(a.colour, colour, "{name} {case} {i}");
+            }
+            assert!(!out.join(still_file(want.len() as u32)).exists(), "{name} {case}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
