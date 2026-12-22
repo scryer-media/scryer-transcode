@@ -649,8 +649,8 @@ impl Worker {
             m::scratch_used_bytes().set(total.saturating_sub(free).min(i64::MAX as u64) as i64);
             m::scratch_free_bytes().set(free.min(i64::MAX as u64) as i64);
         }
-        // Reads kept for later make way for a pass, so their bytes are not
-        // missing.
+        // Reads kept for later make way before a pass is refused or stopped
+        // for lack of room, so their bytes are not missing.
         let usable = free.map(|f| f.saturating_add(self.kept.idle_bytes()));
         let health = checkin::assess(&self.health_inputs(usable));
         let f = self.facts.locked();
@@ -2188,10 +2188,6 @@ impl Worker {
             report.end = PassEnd::PassRefused;
             return;
         }
-        // Reads kept for later never keep an encode from its scratch.
-        if self.kept.idle_bytes() > 0 {
-            let _ = self.room(self.cfg.scratch_floor_bytes).await;
-        }
         let problems = self.blocking_problems().await;
         if !problems.is_empty() {
             if let Some(p) = problems.iter().find(|p| p.code == ProblemCode::FfmpegTooOld) {
@@ -2207,6 +2203,15 @@ impl Worker {
             report.end = PassEnd::PassRefused;
             report.detail = format!("health: {}", problems.iter().map(|p| p.code.code().to_string()).collect::<Vec<_>>().join(", "));
             report.problems = problems;
+            return;
+        }
+        // The floor above counts reads kept for later as free. When it is not
+        // reached without them, they make way now.
+        if self.kept.idle_bytes() > 0
+            && let Err((end, why)) = self.room(self.cfg.scratch_floor_bytes).await
+        {
+            report.end = end;
+            report.detail = why.map(|why| why.to_string()).unwrap_or_default();
             return;
         }
         let (devices, release, fork, listed, decoders, encoders, identity, conversions, muxers, bitstream_filters) = {
@@ -2685,7 +2690,7 @@ impl Worker {
             r
         };
         let segments = async {
-            let site = UploadSegments { links: &self.links, job, run, dir, stop: &quit, limit: stall, cache, scratch: &self.cfg.scratch };
+            let site = UploadSegments { links: &self.links, job, run, dir, stop: &quit, limit: stall, cache, scratch: &self.cfg.scratch, kept: &self.kept };
             let how = SegmentWatch { list, poll: SEGMENT_POLL, floor_bytes: self.cfg.scratch_floor_bytes };
             let r = watch_segments(&site, how, &watch, &abort).await;
             if r.is_err() {
@@ -3052,6 +3057,7 @@ struct UploadSegments<'a> {
     limit: Duration,
     cache: &'a Arc<JobCache>,
     scratch: &'a Path,
+    kept: &'a Arc<kept::KeptReads>,
 }
 
 impl SegmentSite for UploadSegments<'_> {
@@ -3079,6 +3085,12 @@ impl SegmentSite for UploadSegments<'_> {
     async fn measure(&self, free: bool) -> (u64, Option<u64>) {
         let (d, scratch) = (self.dir.to_path_buf(), self.scratch.to_path_buf());
         tokio::task::spawn_blocking(move || (dir_bytes(&d), if free { sysinfo::disk_space(&scratch).map(|s| s.1) } else { None })).await.unwrap_or((0, None))
+    }
+
+    /// Disc reads kept for later make way before the encode is stopped.
+    async fn make_room(&self, need: u64) -> Option<u64> {
+        let (kept, scratch) = (self.kept.clone(), self.scratch.to_path_buf());
+        tokio::task::spawn_blocking(move || kept.make_room(need, || sysinfo::disk_space(&scratch).map(|s| s.1))).await.ok().flatten()
     }
 }
 
@@ -3180,6 +3192,74 @@ async fn measure_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoSource;
+    impl SourceRead for NoSource {
+        fn read<'a>(&'a self, _: &'a str, _: u64, _: u64) -> crate::cache::BoxFuture<'a, anyhow::Result<Bytes>> {
+            Box::pin(async { bail!("not asked for") })
+        }
+    }
+
+    /// An encode beside reads kept for later: a scratch that has room keeps
+    /// them all, one that falls below its floor gives up the longest unused
+    /// and no more, and the encode goes on. When all of them would not be
+    /// enough none goes, and it is stopped.
+    #[tokio::test]
+    async fn an_encode_short_of_room_takes_it_from_the_reads_kept_for_later() {
+        const FLOOR: u64 = 10;
+        // Free beside the reads, and whether the older read, the newer one and
+        // the encode are still there.
+        for (case, free, left) in [("fits", 10, (true, true, true)), ("short", 9, (false, true, true)), ("hopeless", 1, (true, true, false))] {
+            let scratch = std::env::temp_dir().join(format!("scryer-worker-room-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            let read = |n: u64| scratch.join("kept").join(format!("{n:032x}"));
+            let now = crate::logging::now_ms();
+            for n in [1, 2] {
+                std::fs::create_dir_all(read(n)).unwrap();
+                std::fs::write(read(n).join("f0"), [0; 3]).unwrap();
+                let json = format!(
+                    r#"{{"hashes_unverified":false,"used_ms":{},"keep_secs":86400,"reader":{},"files":{{"0":{{"size":3,"crc":0,"damage":"none"}}}}}}"#,
+                    now - 10_000 + n,
+                    serde_json::to_string(&scryer_transcode_command::ReaderKind::FreeMkv).unwrap()
+                );
+                std::fs::write(read(n).join("read.json"), json).unwrap();
+            }
+            private_dir(&scratch.join("kept")).unwrap();
+            for n in [1, 2] {
+                private_dir(&read(n)).unwrap();
+            }
+            let run = scratch.join("run");
+            std::fs::create_dir(&run).unwrap();
+            let kept = Arc::new(kept::KeptReads::load(&scratch));
+            assert_eq!(kept.idle_bytes(), 6, "{case}");
+            let gone = [read(1), read(2)];
+            crate::fault::set_free(&scratch, move || free + 3 * gone.iter().filter(|r| !r.exists()).count() as u64);
+
+            let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+            let cache = JobCache::new("job-1", "h", UNIT, bounds, scratch.join("s"), Arc::new(NoSource), Logger::quiet());
+            let (links, stop, abort, watch) = (Arc::new(Links::default()), CancellationToken::new(), CancellationToken::new(), PassWatch::default());
+            let site =
+                UploadSegments { links: &links, job: "job-1", run: 1, dir: &run, stop: &stop, limit: LIMIT, cache: &cache, scratch: &scratch, kept: &kept };
+            let how = SegmentWatch { list: None, poll: LIMIT, floor_bytes: FLOOR };
+            // The first look is at an encode that runs.
+            let looks = async {
+                while watch.peak_scratch.load(Ordering::Relaxed) == 0 && !abort.is_cancelled() {
+                    tokio::task::yield_now().await;
+                }
+                watch.exited.store(true, Ordering::SeqCst);
+                watch.exit.notify_one();
+            };
+            std::fs::write(run.join("v0000.mkv"), b"x").unwrap();
+            let (r, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(watch_segments(&site, how, &watch, &abort), looks) }).await.unwrap();
+            r.unwrap();
+            assert_eq!((read(1).exists(), read(2).exists(), !abort.is_cancelled()), left, "{case}");
+            assert_eq!(watch.scratch_low.load(Ordering::SeqCst), !left.2, "{case}");
+            assert!(run.join("v0000.mkv").exists());
+            std::fs::remove_dir_all(&scratch).unwrap();
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(60);
 
     #[test]
     fn a_trial_end_is_made_fit_for_its_notice() {
