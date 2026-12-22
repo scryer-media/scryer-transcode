@@ -71,12 +71,23 @@ pub(super) struct Reading {
     read: bool,
     /// An accepted file's data goes at once: the files are read one by one.
     one_by_one: bool,
+    menu_first: bool,
 }
 
 impl Reading {
     /// The files kept, in listing order.
     pub fn files(&self) -> Vec<(u32, KeptFile)> {
         self.copy.iter().flat_map(|c| c.files()).map(|(&i, f)| (i, f.clone())).collect()
+    }
+
+    /// The core asked for the menu's files ahead of the rest.
+    pub fn menu_first(&self) -> bool {
+        self.menu_first
+    }
+
+    /// The read's own folder.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn bytes(&self) -> u64 {
@@ -251,6 +262,7 @@ impl Worker {
             unverified: false,
             read: false,
             one_by_one: spec.title_read.is_some(),
+            menu_first: resume.menu_first,
         });
         Ok(())
     }

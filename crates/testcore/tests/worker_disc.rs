@@ -222,6 +222,7 @@ fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
             title_read: None,
             stills: None,
             preview_clip: None,
+            menu_text: None,
         }),
     }
 }

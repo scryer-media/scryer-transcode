@@ -693,6 +693,12 @@ pub struct Optical {
     /// built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_reads: bool,
+    /// The worker takes `disc_menu_clips` passes ([`crate::menu_clips`]).
+    /// Whether one can bring anything (a registration, MakeMKV's library)
+    /// is found when it runs, and its report says. Absent, so false, from
+    /// workers built before it; a core ignores it if built before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu_clips: bool,
 }
 
 impl Optical {
@@ -834,6 +840,11 @@ pub struct CheckIn {
     /// Preview generation is independent of drive support.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub previews: bool,
+    /// The worker reads the text on a menu's buttons
+    /// (`PassKind::MenuText`), on the preview resource. Absent (an older
+    /// worker, or an ffmpeg without the `ocr` filter): it does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu_text: bool,
     /// The ids of the key files Scryer handed ([`crate::keys`]) that the
     /// worker holds and uses, as its last [`crate::messages::Notice::KeyFilesHeld`]
     /// said, so a core that reconnects knows them without waiting for one.
@@ -1117,7 +1128,25 @@ pub(crate) mod tests {
                 label: Some("Synthetic".into()),
             }],
             resume_reads: false,
+            menu_clips: false,
         }
+    }
+
+    #[test]
+    fn the_menu_clip_fetch_is_announced_and_older_peers_pass_it_by() {
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            contract: u32,
+        }
+        let mut o = optical();
+        let old = serde_json::to_value(&o).unwrap();
+        assert!(old.get("menu_clips").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().menu_clips);
+        o.menu_clips = true;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["menu_clips"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
+        assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
     }
 
     #[test]
@@ -1435,6 +1464,7 @@ pub(crate) mod tests {
             optical: None,
             optical_off: false,
             previews: false,
+            menu_text: false,
             key_files_held: None,
             status: Status {
                 checkin_rev: 1,

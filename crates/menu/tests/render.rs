@@ -3,8 +3,8 @@
 
 use scryer_transcode_menu::{
     ButtonState, ColourMatrix, DiscMenu, IMAGE_SIDE_LIMIT, MENU_BYTES, MenuButton, MenuColours, MenuHighlight, MenuImage, MenuPage, MenuRect, MenuSubpicture,
-    MenuTarget, PALETTE_BYTES, RenderError, SubpictureTime, codes, decode_subpicture, decode_subpicture_at, describe_menu, palette_rgba, render_composite,
-    render_image, render_page,
+    MenuTarget, PALETTE_BYTES, Picture, RenderError, SubpictureTime, codes, decode_subpicture, decode_subpicture_at, describe_menu, palette_rgba,
+    render_composite, render_image, render_page,
 };
 
 /// A palette with `entries` as (index, Y, Cr, Cb, alpha); the rest zero.
@@ -70,11 +70,24 @@ fn a_buttons_pixels_and_alpha_come_out_as_authored() {
     let (w, h, decoded) = decode_png(&pic.to_png().unwrap());
     assert_eq!((w, h), (3, 2));
     assert_eq!(decoded, pic.rgba);
+    assert_eq!(Picture::from_png(&pic.to_png().unwrap()), Ok(pic.clone()));
 
     // Entry 255 is transparent even when the disc defines it opaque.
     let mut p = grey_palette();
     p[1020..].copy_from_slice(&[235, 128, 128, 255]);
     assert_eq!(palette_rgba(&p, ColourMatrix::Bt709).unwrap()[255], clear);
+}
+
+#[test]
+fn a_png_that_is_not_a_menu_picture_is_refused() {
+    let mut grey = Vec::new();
+    let mut encoder = png::Encoder::new(&mut grey, 1, 1);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.write_header().unwrap().write_image_data(&[0]).unwrap();
+    let whole = Picture { width: 1, height: 2, rgba: vec![9; 8] }.to_png().unwrap();
+    for data in [&grey[..], b"not a png", b"", &whole[..whole.len() / 2]] {
+        assert_eq!(Picture::from_png(data), Err(RenderError::Png));
+    }
 }
 
 #[test]

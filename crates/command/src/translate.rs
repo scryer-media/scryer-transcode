@@ -713,7 +713,7 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
-    if spec.kind.is_drive() || matches!(spec.kind, PassKind::Stills | PassKind::PreviewClip) {
+    if spec.kind.is_drive() || matches!(spec.kind, PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText) {
         return no(codes::SPEC, "this pass needs a dedicated runner");
     }
     if spec.kind == PassKind::Compare {
@@ -822,6 +822,7 @@ pub fn translate_compare(
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         compare: None,
     };
     from_copy.validate()?;
@@ -1215,6 +1216,8 @@ pub fn translate_presence(spec: &PassSpec, ctx: &PassContext) -> Result<Command,
 
 /// The filters a field scan ([`translate_field_scan`]) runs.
 pub const FIELD_SCAN_FILTERS: [&str; 2] = ["idet", "metadata"];
+/// The filters a menu text pass ([`translate_menu_text`]) runs.
+pub const MENU_TEXT_FILTERS: [&str; 3] = ["scale", "ocr", "metadata"];
 /// The muxer a field scan writes its frames to: nothing is kept.
 pub const FIELD_SCAN_MUXER: &str = "null";
 /// The encoder a field scan gives the null muxer its frames through:
@@ -1280,6 +1283,50 @@ pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&
     // filter list.
     out.chain("-vf", &["idet".to_string(), "metadata=mode=print:file=pipe\\\\:1".to_string()]);
     // The null muxer takes any encoder's packets.
+    out.opt("-c:v", FIELD_SCAN_ENCODER);
+    out.opt("-f", FIELD_SCAN_MUXER);
+    out.push("-");
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// The command that reads a [`PassKind::MenuText`] pass's pictures: each
+/// frame at twice its size, at which Tesseract reads small type better, as
+/// one block of text; `metadata` prints what was read to standard output,
+/// for [`crate::menu_text::read_menu_text`]. A block and not a single line:
+/// told it holds a line, Tesseract invents letters for an empty picture.
+/// The character whitelist is emptied, since the filter's own allows ASCII
+/// alone. Refused with [`codes::FILTER`], naming the filter, when this
+/// ffmpeg lists no `ocr`.
+pub fn translate_menu_text(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Command, Refusal> {
+    spec.validate()?;
+    let Some(text) = spec.menu_text else {
+        return no(codes::SPEC, "not a menu text pass");
+    };
+    let source = spec.source.expect("validated");
+    let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
+    if let Some(missing) = MENU_TEXT_FILTERS.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(
+            Refusal::new(codes::FILTER, format!("reading a menu's text needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing)
+        );
+    }
+    if muxers.is_some_and(|m| !m.iter().any(|n| n == FIELD_SCAN_MUXER)) {
+        return no(codes::MUXER, format!("this ffmpeg has no {FIELD_SCAN_MUXER} muxer, which reading a menu's text writes to"));
+    }
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    out.opt("-f", demuxer);
+    source_input(&mut out, ctx.input);
+    out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    out.opt("-frames:v", text.pictures.to_string());
+    // The colons of `pipe:1` are escaped as in `translate_field_scan`.
+    out.chain(
+        "-vf",
+        &[
+            "scale=w=iw*2:h=ih*2:flags=lanczos".to_string(),
+            format!("ocr=language={}:whitelist=:psm=6", text.language.tesseract()),
+            "metadata=mode=print:key=lavfi.ocr.text:file=pipe\\\\:1".to_string(),
+        ],
+    );
     out.opt("-c:v", FIELD_SCAN_ENCODER);
     out.opt("-f", FIELD_SCAN_MUXER);
     out.push("-");

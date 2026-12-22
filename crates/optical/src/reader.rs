@@ -15,7 +15,7 @@ use scryer_transcode_link::checkin::{DiscFormat, Reader};
 use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
-mod child;
+pub(crate) mod child;
 mod events;
 mod finished;
 pub mod freemkv;
@@ -23,7 +23,7 @@ pub mod leftover;
 pub mod makemkv;
 pub mod titles;
 
-pub use events::{EventReceiver, EventSender, MAX_READER_FILES, events};
+pub use events::{Activity, EventReceiver, EventSender, MAX_READER_FILES, events};
 pub use finished::{Finished, Watched};
 
 /// The drive a reader reads. Paths stay on the worker.

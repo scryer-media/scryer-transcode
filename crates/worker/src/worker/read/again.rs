@@ -170,6 +170,7 @@ fn leaves_files(end: PassEnd) -> bool {
         | PassEnd::PassSourceFailed
         | PassEnd::PassDiscTooLarge
         | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassMenuTextTimedOut
         | PassEnd::PassTitleNotMapped
         | PassEnd::PassTitleTooLarge
         | PassEnd::Unknown => false,
@@ -344,13 +345,13 @@ impl Worker {
             self.log.job(Level::Info, LOG, &h.job, Some(run), format!("{count} files of {bytes} bytes the reader finished are kept for the next read"));
         }
         c.taken = files;
-        for index in c.taken.keys().copied().collect::<Vec<_>>() {
-            match self.send_taken(h, run, index as usize, c, report).await {
+        for index in c.order() {
+            match self.send_taken(h, run, index, c, report).await {
                 Ok(()) => {}
                 Err(Unsent::Cancelled) => return PassEnd::PassCancelled,
                 Err(Unsent::Failed(error)) => {
                     // They are kept, and go up first in the next run.
-                    c.held_back.get_or_insert(HeldBack { index, error });
+                    c.held_back.get_or_insert(HeldBack { index: index as u32, error });
                     return end;
                 }
             }

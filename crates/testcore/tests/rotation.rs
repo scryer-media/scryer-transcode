@@ -25,6 +25,7 @@ fn spec() -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: Some(VideoEncode {
             encoder: VideoEncoder::X265,
             stream: None,

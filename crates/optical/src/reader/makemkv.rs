@@ -2,8 +2,9 @@
 //!
 //! `makemkvcon backup --decrypt --noscan -r --progress=-same disc:<index> <into>`
 //! with `HOME` set to the folder whose `.MakeMKV/settings.conf` was read for
-//! the registration. It is run only for a read, only with a registration
-//! present; never for a version, a check or a probe.
+//! the registration. It is run only for a read, and by its own library to
+//! fetch a disc's menu clips ([`crate::menu_clips`]), and only with a
+//! registration present; never for a version, a check or a probe.
 //!
 //! On Linux MakeMKV reads its registration key from `app_Key` in
 //! `$HOME/.MakeMKV/settings.conf`. The registration a read uses, and the
@@ -426,6 +427,7 @@ fn title_end(end: PassEnd) -> super::titles::TitleEnd {
         | PassEnd::PassReaderCannotOpen
         | PassEnd::PassReaderDriveUnresolved
         | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassMenuTextTimedOut
         | PassEnd::PassTitleNotMapped
         | PassEnd::PassTitleTooLarge
         | PassEnd::Unknown => TitleEnd::Title(TitleOutcome::Failed),
@@ -777,6 +779,7 @@ fn rank(end: PassEnd) -> u8 {
         | PassEnd::PassReaderCannotOpen
         | PassEnd::PassReaderDriveUnresolved
         | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassMenuTextTimedOut
         | PassEnd::PassTitleNotMapped
         | PassEnd::PassTitleTooLarge
         | PassEnd::Unknown => 1,

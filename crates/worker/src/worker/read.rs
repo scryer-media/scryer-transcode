@@ -40,8 +40,9 @@ use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
-use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
+use scryer_transcode_optical::reader::{Copied, DriveTarget, EventReceiver, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
+use super::early::{MenuFirst, MenuOrder};
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
 use super::reading::{Ended, KeptUnsent, NotRead, Reading, Unsent};
@@ -81,6 +82,10 @@ struct Copying<'a> {
     held_back: Option<HeldBack>,
     /// The reader's copy was started.
     started: bool,
+    /// With a read that sends its menu first: what does so, until the copy
+    /// starts, and which files that made out to be the menu's.
+    menu: Option<MenuFirst>,
+    menu_order: MenuOrder,
 }
 
 /// An upload that failed while the reader ran.
@@ -121,6 +126,15 @@ impl Copying<'_> {
     fn out(&self, index: usize) -> bool {
         let key = index as u32;
         self.uploaded[index] || self.taken.contains_key(&key) || self.compared.contains_key(&key)
+    }
+
+    /// Every listed file in the order to send them once the reader ended:
+    /// the menu's before the episodes, when they did not go already.
+    fn order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = self.menu_order.locked().iter().map(|&index| index as usize).collect();
+        let rest: Vec<usize> = (0..self.files.len()).filter(|index| !order.contains(index)).collect();
+        order.extend(rest);
+        order
     }
 
     fn set_unreadable(&mut self, index: usize, bytes: Option<u64>) {
@@ -166,8 +180,8 @@ impl Worker {
         {
             return end;
         }
-        let target = match self.prepare_read(h, run, &inv, source, &read.files, report).await {
-            Ok(target) => target,
+        let (target, navigation) = match self.prepare_read(h, run, &inv, source, &read.files, report).await {
+            Ok((target, navigation)) => (target, Arc::new(navigation)),
             Err(end) => return end,
         };
         let missing = Missing::of(&read.files, &reading.as_ref().map(Reading::files).unwrap_or_default());
@@ -207,7 +221,7 @@ impl Worker {
                     continue;
                 }
             };
-            let attempt = self.with_reader(h, run, read, &inv, source, &target, adapter, fetch, dir, reading.as_mut(), report).await;
+            let attempt = self.with_reader(h, run, read, &inv, source, (&target, &navigation), adapter, fetch, dir, reading.as_mut(), report).await;
             report.tried.push(attempt);
             end = Some(attempt.end);
         }
@@ -215,7 +229,8 @@ impl Worker {
     }
 
     /// The disc is the job's by generation and fingerprint, and its stream
-    /// files are the pass's listing, before any reader starts.
+    /// files are the pass's listing, before any reader starts. Returns its
+    /// navigation frame beside the reader's target.
     async fn prepare_read(
         &self,
         h: &HeldJob,
@@ -224,7 +239,7 @@ impl Worker {
         source: &DriveSource,
         files: &[DiscFile],
         report: &mut PassReport,
-    ) -> Result<DriveTarget, PassEnd> {
+    ) -> Result<(DriveTarget, Vec<u8>), PassEnd> {
         let (inv, source, files) = (inv.clone(), source.clone(), files.to_vec());
         let steps = Arc::new(AtomicU64::new(0));
         let counted = steps.clone();
@@ -255,19 +270,23 @@ impl Worker {
     /// done, and how far it said it got.
     #[allow(clippy::too_many_arguments)]
     async fn with_reader(
-        &self,
+        self: &Arc<Self>,
         h: &HeldJob,
         run: u32,
         read: &DiscRead,
         inv: &Inventory,
         source: &DriveSource,
-        target: &DriveTarget,
+        (target, navigation): (&DriveTarget, &Arc<Vec<u8>>),
         adapter: Arc<dyn ReaderAdapter>,
         fetch: Fetch,
         dir: &Path,
         reading: Option<&mut Reading>,
         report: &mut PassReport,
     ) -> ReaderAttempt {
+        let menu = reading
+            .as_ref()
+            .filter(|r| r.menu_first())
+            .map(|r| MenuFirst::new(adapter.finished(), navigation.clone(), &read.files, dir.join(TREE), r.dir().to_path_buf()));
         let mut c = Copying {
             files: &read.files,
             tree: dir.join(TREE),
@@ -285,6 +304,8 @@ impl Worker {
             finishing: Finishing::new(adapter.finished()),
             held_back: None,
             started: false,
+            menu_order: menu.as_ref().map(MenuFirst::order).unwrap_or_default(),
+            menu,
         };
         let end = self.read_with(h, run, inv, source, target, adapter, fetch, &mut c, report).await;
         let bytes = Read { done: c.done.load(Ordering::Relaxed), of: target.listed_bytes };
@@ -322,7 +343,7 @@ impl Worker {
 
     #[allow(clippy::too_many_arguments)]
     async fn read_with(
-        &self,
+        self: &Arc<Self>,
         h: &HeldJob,
         run: u32,
         inv: &Inventory,
@@ -386,9 +407,10 @@ impl Worker {
     }
 
     /// Run the reader, supervised like ffmpeg, uploading each file it
-    /// reports done.
+    /// reports done, and beside that the menu's files ahead of the others
+    /// ([`super::early`]).
     async fn copy(
-        &self,
+        self: &Arc<Self>,
         h: &HeldJob,
         run: u32,
         target: &DriveTarget,
@@ -398,8 +420,11 @@ impl Worker {
     ) -> Result<Copied, PassEnd> {
         // Bounded however fast the reader reports: progress is coalesced
         // while a file goes up.
-        let (events, mut received) = events();
+        let (events, received) = events();
         let (target, tree) = (target.clone(), c.tree.clone());
+        // What is kept now went up before this reader started.
+        let earlier = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
+        let menu = c.menu.take().map(|menu| (menu.beside(earlier), received.activity()));
         h.reader.begin(run, target.listed_bytes);
         c.started = true;
         let work = Work::task(|stop| {
@@ -416,6 +441,32 @@ impl Worker {
             [done.load(Ordering::Relaxed), preparing.load(Ordering::Relaxed)]
         });
         tokio::pin!(supervised);
+        let early = async {
+            match menu {
+                Some((menu, activity)) => self.send_menu_first(h, run, menu, activity).await,
+                None => std::future::pending().await,
+            }
+        };
+        let copying = self.take_events(h, run, supervised, received, &abort, c, report);
+        tokio::select! {
+            copied = copying => copied,
+            never = early => match never {},
+        }
+    }
+
+    /// The reader's events until it ends as `supervised` says, and those it
+    /// sent before that.
+    #[allow(clippy::too_many_arguments)]
+    async fn take_events(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        mut supervised: std::pin::Pin<&mut impl Future<Output = Result<Copied, PassEnd>>>,
+        mut received: EventReceiver,
+        abort: &CancellationToken,
+        c: &mut Copying<'_>,
+        report: &mut PassReport,
+    ) -> Result<Copied, PassEnd> {
         let mut failed = None;
         let copied = loop {
             tokio::select! {
@@ -670,7 +721,7 @@ impl Worker {
         if let Err(ended) = reading.keep(kind, files).await {
             return c.unkept(ended);
         }
-        for index in 0..c.files.len() {
+        for index in c.order() {
             match self.send_taken(h, run, index, c, report).await {
                 Ok(()) => {}
                 Err(Unsent::Cancelled) => return PassEnd::PassCancelled,

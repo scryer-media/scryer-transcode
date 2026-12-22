@@ -330,6 +330,7 @@ mod tests {
             title_read: None,
             stills: None,
             preview_clip: None,
+            menu_text: None,
             video: None,
             tracks: vec![SideTrack::Copy {
                 stream: 0,

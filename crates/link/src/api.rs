@@ -142,6 +142,11 @@ pub enum Target {
     Navigation {
         run: u32,
     },
+    /// The menu clips fetched ahead of a read ([`crate::menu_clips`]):
+    /// `r<run>-menu`.
+    MenuClips {
+        run: u32,
+    },
     Disc {
         run: u32,
         index: u32,
@@ -169,6 +174,7 @@ impl Target {
             Self::CompareSource { run } => format!("r{run}-cmp-source"),
             Self::CompareEncode { run } => format!("r{run}-cmp-encode"),
             Self::Navigation { run } => format!("r{run}-nav"),
+            Self::MenuClips { run } => format!("r{run}-menu"),
             Self::Disc { run, index } => format!("r{run}-d{index}"),
             Self::Still { run, index } => format!("r{run}-s{index}"),
             Self::Clip { run } => format!("r{run}-clip"),
@@ -185,6 +191,7 @@ impl Target {
             "cmp-source" => return Some(Self::CompareSource { run }),
             "cmp-encode" => return Some(Self::CompareEncode { run }),
             "nav" => return Some(Self::Navigation { run }),
+            "menu" => return Some(Self::MenuClips { run }),
             "clip" => return Some(Self::Clip { run }),
             _ => {}
         }
@@ -207,6 +214,7 @@ impl Target {
             | Self::CompareSource { run }
             | Self::CompareEncode { run }
             | Self::Navigation { run }
+            | Self::MenuClips { run }
             | Self::Disc { run, .. }
             | Self::Still { run, .. }
             | Self::Clip { run }
@@ -423,6 +431,7 @@ mod tests {
             Route::UploadBlock { job: "job_1".into(), target: Target::CompareSource { run: 1 }, offset: 0 },
             Route::UploadFinish { job: "job_1".into(), target: Target::CompareEncode { run: 1 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::Navigation { run: 2 }, offset: 0 },
+            Route::UploadBlock { job: "job_1".into(), target: Target::MenuClips { run: 2 }, offset: 0 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Disc { run: 3, index: 99_999 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },

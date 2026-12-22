@@ -33,6 +33,7 @@ pub mod keys;
 pub mod listings;
 pub mod log;
 pub mod mapped;
+pub mod menu_clips;
 pub mod messages;
 pub mod metrics;
 pub mod navigation;

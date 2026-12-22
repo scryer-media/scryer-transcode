@@ -29,6 +29,7 @@ use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::exit;
 use scryer_transcode_link::keys::{MAX_MAKEMKV_KEY, MIN_MAKEMKV_KEY, MakeMkvKey};
 use scryer_transcode_link::log::Level;
+use scryer_transcode_optical::menu_clips::helper;
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
@@ -277,13 +278,20 @@ fn read_enrolment(path: &str) -> Result<String, String> {
 /// runtime of its own, and return how it ended: `0`, or a code from
 /// [`scryer_transcode_link::exit`]. Blocks until the worker ends; call it
 /// from a process's `main`, never from inside an async runtime.
+///
+/// With [`helper::SUBCOMMAND`] as the first argument this process is not a
+/// worker but the helper one started, and ends with the fetch it was given.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|first| first == helper::SUBCOMMAND).is_some() {
+        return helper::main(args);
+    }
     // MAKEMKV_KEY_ENV stays in the process environment: removing it is
     // sound only while no other thread reads the environment, which a
     // program carrying the worker cannot promise, and would not erase the
     // bytes the process was started with. No child is given the worker's
     // environment.
-    let (mut cfg, search, mode) = match parse(args.into_iter().collect(), std::env::var_os(MAKEMKV_KEY_ENV)) {
+    let (mut cfg, search, mode) = match parse(args.collect(), std::env::var_os(MAKEMKV_KEY_ENV)) {
         Ok(Some(c)) => c,
         Ok(None) => {
             println!("scryer-transcode-worker {} (link protocol {})", env!("CARGO_PKG_VERSION"), scryer_transcode_link::version::PROTOCOL_VERSION);

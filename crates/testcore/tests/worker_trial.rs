@@ -196,6 +196,7 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::copy(0)],
         attachments: false,

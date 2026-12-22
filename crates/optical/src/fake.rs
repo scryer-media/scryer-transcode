@@ -301,15 +301,20 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
     let mut results = Vec::new();
     let mut rewrite = None;
     for (path, length) in files {
-        if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
-            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new(), cause: None });
-        }
         if let Some(gate) = faults.gate.as_ref().filter(|g| g.path == path) {
+            // The last progress of a file goes out before the file has its
+            // final name. A real reader reports again with its next file.
+            if done > 0 {
+                events.send(ReaderEvent::Progress { bytes_done: done, bytes_total: total });
+            }
             gate.reached.notify_one();
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(Copied { end: PassEnd::PassCancelled, files: results, hashes_unverified: false, said: String::new(), cause: None }),
                 _ = gate.open.notified() => {}
             }
+        }
+        if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
+            return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new(), cause: None });
         }
         if faults.skip.as_deref() == Some(path.as_str()) {
             continue;

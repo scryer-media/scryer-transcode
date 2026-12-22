@@ -238,6 +238,25 @@ impl Picture {
         writer.finish().map_err(|_| RenderError::Png)?;
         Ok(out)
     }
+
+    /// The picture a [`Self::to_png`] PNG holds. Any other kind of PNG, or
+    /// one with a side past [`IMAGE_SIDE_LIMIT`], is refused.
+    pub fn from_png(data: &[u8]) -> Result<Self, RenderError> {
+        let limits = png::Limits { bytes: MENU_BYTES };
+        let mut reader = png::Decoder::new_with_limits(std::io::Cursor::new(data), limits).read_info().map_err(|_| RenderError::Png)?;
+        let info = reader.info();
+        let side = |side: u32| u16::try_from(side).ok().filter(|side| *side <= IMAGE_SIDE_LIMIT).ok_or(RenderError::Png);
+        let (width, height) = (side(info.width)?, side(info.height)?);
+        if (info.color_type, info.bit_depth) != (png::ColorType::Rgba, png::BitDepth::Eight) {
+            return Err(RenderError::Png);
+        }
+        let mut rgba = vec![0; usize::from(width) * usize::from(height) * 4];
+        if reader.output_buffer_size() != Some(rgba.len()) {
+            return Err(RenderError::Png);
+        }
+        reader.next_frame(&mut rgba).map_err(|_| RenderError::Png)?;
+        Ok(Self { width, height, rgba })
+    }
 }
 
 /// A button's hot zone on its page.

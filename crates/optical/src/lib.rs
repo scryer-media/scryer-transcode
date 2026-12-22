@@ -18,12 +18,20 @@ compile_error!("the optical-fake feature is for test builds only and is never bu
 mod fake;
 #[cfg(any(test, feature = "optical-fake"))]
 pub use fake::{FakeFaults, FakeGate, FakeReader};
+#[cfg(any(test, feature = "optical-fake"))]
+pub use menu_clips::FakeMenuClips;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod decrypt;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_backend;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+pub mod menu;
+pub mod menu_clips;
+#[cfg(any(test, feature = "optical-fake"))]
+pub mod menu_fixture;
 pub mod navigation;
 pub mod reader;
 #[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
@@ -66,6 +74,9 @@ pub struct Inventory {
     left: Arc<Mutex<Vec<reader::leftover::Recorded>>>,
     /// The reader of chosen titles (MakeMKV), when the worker has one.
     title_reader: Option<Arc<dyn reader::titles::TitleReader>>,
+    /// What fetches a disc's menu clips ahead of a read, when the worker
+    /// answers that at all.
+    menu_clips: Option<Arc<dyn menu_clips::MenuClipFetcher>>,
 }
 
 impl Inventory {
@@ -111,6 +122,12 @@ impl Inventory {
         Self { title_reader, ..self }
     }
 
+    /// What fetches menu clips. The check-in says the worker answers a
+    /// request for them, which may still be a typed refusal.
+    pub fn with_menu_clips(self, menu_clips: Option<Arc<dyn menu_clips::MenuClipFetcher>>) -> Self {
+        Self { menu_clips, ..self }
+    }
+
     /// Readers left running by an earlier process of this worker that
     /// could not be ended ([`reader::leftover::Left::Running`]). Each drive
     /// one holds is reported unavailable, and is not read, opened or
@@ -139,6 +156,7 @@ impl Inventory {
         Optical {
             contract: OPTICAL_CONTRACT,
             resume_reads: true,
+            menu_clips: self.menu_clips.is_some(),
             drives: self
                 .backend
                 .as_ref()
@@ -159,8 +177,9 @@ impl Inventory {
 
     /// Before a reader starts: the disc is the one the job names, by
     /// generation and fingerprint, and its stream files are `files` in
-    /// order. Returns the device the reader is given.
-    pub fn prepare_read(&self, source: &DriveSource, files: &[DiscFile], cancelled: impl Fn() -> bool) -> Result<reader::DriveTarget, PassEnd> {
+    /// order. Returns the device the reader is given, and the disc's
+    /// navigation frame.
+    pub fn prepare_read(&self, source: &DriveSource, files: &[DiscFile], cancelled: impl Fn() -> bool) -> Result<(reader::DriveTarget, Vec<u8>), PassEnd> {
         if source.fingerprint.is_none() || files.is_empty() {
             return Err(PassEnd::PassRefused);
         }
@@ -176,7 +195,8 @@ impl Inventory {
         let mut target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
         target.listed_bytes = files.iter().map(|f| f.length).sum();
         target.listed = nav.entries.iter().map(|e| e.path.clone()).collect();
-        Ok(target)
+        drop(nav);
+        Ok((target, frame))
     }
 
     /// Before a title scan or title read starts: the disc is the one the job
@@ -195,6 +215,21 @@ impl Inventory {
         }
         let target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
         Ok((target, format))
+    }
+
+    /// Before menu clips are fetched: the drive holds the disc the job names,
+    /// by generation. The fetch checks its fingerprint, on its own look at
+    /// the disc.
+    pub fn prepare_menu_clips(&self, source: &DriveSource) -> Result<reader::DriveTarget, PassEnd> {
+        if self.held_by_left_reader(&source.drive) {
+            return Err(PassEnd::PassDiscUnreadable);
+        }
+        self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)
+    }
+
+    /// What fetches menu clips, when this worker has it.
+    pub fn menu_clips(&self) -> Option<Arc<dyn menu_clips::MenuClipFetcher>> {
+        self.menu_clips.clone()
     }
 
     /// The reader that reads chosen titles, when this worker has one.
