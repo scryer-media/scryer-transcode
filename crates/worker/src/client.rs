@@ -707,13 +707,15 @@ impl Links {
     /// are missing (a core that restarted may have forgotten its latest).
     /// Each chunk is checked against its hash in `kept` before it leaves: one
     /// that is not what was read from the disc ends the upload
-    /// [`SendError::Damaged`]. `tally` counts as it goes.
+    /// [`SendError::Damaged`]. So does a chunk to send without `file`, which is
+    /// `None` when the core accepted the file earlier and its data is gone
+    /// from here. `tally` counts as it goes.
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_chunks(
         self: &Arc<Self>,
         job: &str,
         target: Target,
-        file: Arc<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
         kept: Arc<ChunkMap>,
         crc: u64,
         tally: &mut Tally,
@@ -732,7 +734,7 @@ impl Links {
         self: &Arc<Self>,
         job: &str,
         target: Target,
-        file: Arc<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
         kept: Arc<ChunkMap>,
         crc: u64,
         tally: &mut Tally,
@@ -748,14 +750,17 @@ impl Links {
                 tally.held += u64::from(kept.chunks()) - missing.len() as u64;
             }
             let none_missing = missing.is_empty();
+            if file.is_none() && !none_missing {
+                return Err(failed(SendError::Damaged));
+            }
             let mut missing = missing.into_iter();
             let mut puts = JoinSet::new();
             loop {
                 while puts.len() < UPLOADS_IN_FLIGHT
                     && let Some(index) = missing.next()
                 {
-                    let (me, job, stop) = (self.clone(), job.to_string(), stop.clone());
-                    let (file, kept) = (file.clone(), kept.clone());
+                    let Some(file) = file.clone() else { break };
+                    let (me, job, stop, kept) = (self.clone(), job.to_string(), stop.clone(), kept.clone());
                     puts.spawn(async move { me.send_chunk(&job, target, file, &kept, index, &stop, limit).await });
                 }
                 match puts.join_next().await {

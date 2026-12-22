@@ -18,6 +18,9 @@
 //! upload that fails does not stop the reader: the read is kept whole, or, of
 //! a reader that did not end done, not at all.
 //!
+//! Room for the whole disc is made sure of for each reader, once what the one
+//! before it left is gone.
+//!
 //! A reader that ends other than done leaves one line in the log and in the
 //! report's detail saying why, and the same as a typed cause on its attempt
 //! ([`super::why`]). So does a next reader that cannot be used: it is never
@@ -33,7 +36,7 @@ use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, Read
 
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
-use super::reading::{NotRead, Reading, Unsent};
+use super::reading::{Ended, KeptUnsent, NotRead, Reading, Unsent};
 use super::why::{AtFault, Fault, Read, Why, reader_line};
 
 /// The reader's tree within the run folder.
@@ -74,6 +77,12 @@ impl Copying<'_> {
     /// End `end` for `why`.
     fn fail(&mut self, end: PassEnd, why: Why) -> PassEnd {
         self.why = Some(why);
+        end
+    }
+
+    /// End for a step of the kept read that failed.
+    fn unkept(&mut self, (end, why): Ended) -> PassEnd {
+        self.why = why;
         end
     }
 
@@ -119,9 +128,7 @@ impl Worker {
             Ok(target) => target,
             Err(end) => return end,
         };
-        // The whole disc must fit at once: a reader without file events
-        // holds every file until it ends.
-        let need = read.files.iter().fold(self.cfg.scratch_floor_bytes, |n, f| n.saturating_add(f.length));
+        let need = self.room_for(&read.files);
         // Files kept of this read go before a reader writes them anew.
         let kept = reading.as_ref().map_or(0, Reading::bytes);
         if let Err((end, why)) = self.room(need.saturating_sub(kept)).await {
@@ -164,6 +171,12 @@ impl Worker {
             end = Some(e);
         }
         end.unwrap_or(PassEnd::PassReaderUnavailable)
+    }
+
+    /// The whole disc must fit at once, above the floor: a reader without file
+    /// events holds every file until it ends.
+    fn room_for(&self, files: &[DiscFile]) -> u64 {
+        files.iter().fold(self.cfg.scratch_floor_bytes, |n, f| n.saturating_add(f.length))
     }
 
     /// The disc is the job's by generation and fingerprint, and its stream
@@ -265,9 +278,9 @@ impl Worker {
         report: &mut PassReport,
     ) -> PassEnd {
         if let Some(reading) = c.reading.as_mut()
-            && let Err(why) = reading.clear().await
+            && let Err(ended) = reading.clear().await
         {
-            return c.fail(PassEnd::PassScratchLow, why);
+            return c.unkept(ended);
         }
         let fresh = c.tree.clone();
         let cleared = tokio::task::spawn_blocking(move || {
@@ -281,6 +294,9 @@ impl Worker {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return c.fail(PassEnd::PassScratchLow, Why::Folder(e.kind())),
             Err(_) => return PassEnd::PassWorkerError,
+        }
+        if let Err(ended) = self.room(self.room_for(c.files)).await {
+            return c.unkept(ended);
         }
         let end = match self.copy(h, run, target, adapter.as_ref(), c, report).await {
             Ok(copied) => {
@@ -475,8 +491,12 @@ impl Worker {
     async fn deliver_kept(&self, h: &HeldJob, run: u32, reading: &mut Reading, report: &mut PassReport) -> Option<PassEnd> {
         const LOG: &str = "worker::optical::read";
         if let Err((end, failed)) = self.send_kept_first(h, |index| Target::Disc { run, index }, reading, report).await {
-            if let Some((index, error)) = failed {
-                self.ended_without_reader(h, run, LOG, end, Why::Upload { index, error }, report);
+            let why = failed.map(|failed| match failed {
+                KeptUnsent::Upload(index, error) => Why::Upload { index, error },
+                KeptUnsent::Folder(why) => why,
+            });
+            if let Some(why) = why {
+                self.ended_without_reader(h, run, LOG, end, why, report);
             }
             return Some(end);
         }
@@ -566,8 +586,8 @@ impl Worker {
                 reading.settle(*index, file.damage);
             }
         }
-        if let Err(why) = reading.keep(kind, hashes_unverified, files).await {
-            return c.fail(PassEnd::PassScratchLow, why);
+        if let Err(ended) = reading.keep(kind, hashes_unverified, files).await {
+            return c.unkept(ended);
         }
         for index in 0..c.files.len() {
             match self.send_taken(h, run, index, c, report).await {

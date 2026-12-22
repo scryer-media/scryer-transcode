@@ -4,7 +4,9 @@
 //! the link.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::LockExt;
 
@@ -18,6 +20,39 @@ pub enum Fault {
     /// The pass wakes the notify as it starts, runs nothing, and ends
     /// `PASS_CANCELLED` when its job is cancelled.
     HoldUntilCancelled(std::sync::Arc<tokio::sync::Notify>),
+}
+
+/// Free bytes of a scratch folder, as a test says.
+type Free = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn volumes() -> &'static Mutex<HashMap<PathBuf, Free>> {
+    static T: OnceLock<Mutex<HashMap<PathBuf, Free>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// From now on the volume of `scratch`, spelled as in the worker's settings,
+/// has as many bytes free as `free` says when it is asked.
+pub fn set_free(scratch: &Path, free: impl Fn() -> u64 + Send + Sync + 'static) {
+    volumes().locked().insert(scratch.to_path_buf(), std::sync::Arc::new(free));
+}
+
+pub(crate) fn free(scratch: &Path) -> Option<u64> {
+    let free = volumes().locked().get(scratch).cloned()?;
+    Some(free())
+}
+
+fn impatient() -> &'static Mutex<HashMap<String, Duration>> {
+    static T: OnceLock<Mutex<HashMap<String, Duration>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// The passes of `job` try to send a kept file again only for `limit`.
+pub fn set_patience(job: &str, limit: Duration) {
+    impatient().locked().insert(job.to_string(), limit);
+}
+
+pub(crate) fn patience(job: &str) -> Option<Duration> {
+    impatient().locked().get(job).copied()
 }
 
 fn table() -> &'static Mutex<HashMap<String, (Fault, u32)>> {

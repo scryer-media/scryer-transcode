@@ -20,6 +20,7 @@ use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::{FakeReader, KeyHome, MakeMkv, WorkerConfig};
+use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
@@ -386,6 +387,55 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
 
     released(&core).await;
     assert!(!kept.exists());
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The bytes of MKVs and kept titles anywhere under `dir`.
+fn title_bytes(dir: &std::path::Path) -> u64 {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => title_bytes(&e.path()),
+            Ok(m) if matches!(e.file_name().to_str(), Some(n) if n.ends_with(".mkv") || n == "f0" || n == "f1") => m.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Two titles on a scratch with room for one: the first leaves it once the
+/// core has accepted it, and a run after a failure goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn titles_need_room_for_one_at_a_time() {
+    let dir = temp("title-room");
+    let Rig { core, source, stop, runner, .. } = rig(&dir).await;
+    let scratch = dir.join("scratch").join(WORK_DIR);
+    let volume = scratch.clone();
+    fault::set_free(&scratch, move || 1000 - title_bytes(&volume));
+    let titles = TitleRead { titles: vec![request(TitleSource::Playlist { number: 1 }, &[1, 2], 1000), request(TitleSource::Clip { number: 2 }, &[2], 1000)] };
+    let spec = spec(PassKind::DiscTitleRead, Some(titles));
+    let id = ReadId::of(&source.fingerprint.unwrap(), &spec).unwrap();
+    for (job, refuse, sent, reads) in [("one", Some(1), 1, "scan\ntitle 0\ntitle 1\n"), ("two", None, 2, "")] {
+        released(&core).await;
+        let _ = fs::remove_file(dir.join("runs"));
+        core.refuse_chunked_finishes(refuse);
+        core.push(&drive_job(job, source.clone()), &[]).await.unwrap();
+        core.wait_taken(LIMIT, job).await.expect("the job is held");
+        core.push(&resumed(job, spec.clone()), &[]).await.unwrap();
+        let (report, uploads) = uploads_until_report(&core, job).await;
+        assert_eq!(report.end, if refuse.is_some() { PassEnd::PassUploadFailed } else { PassEnd::PassDiscUnreadable }, "{job}: {}", report.detail);
+        assert_eq!(uploads.len(), sent, "{job}");
+        assert_eq!(fs::read_to_string(dir.join("runs")).unwrap_or_default(), reads, "{job}");
+        if refuse.is_some() {
+            let kept = scratch.join("kept").join(id.to_string());
+            assert!(!kept.join("f0").exists() && kept.join("f0.map").exists() && kept.join("f1").exists());
+        }
+        core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
+    }
+    released(&core).await;
     stop.cancel();
     runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);

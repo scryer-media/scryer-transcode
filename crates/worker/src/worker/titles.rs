@@ -18,7 +18,8 @@
 //!
 //! With a pass whose read is kept ([`super::reading`]), the titles kept go up
 //! first; nothing is scanned when that was all of them, and only the others
-//! are read. A title is kept from the moment its MKV is whole.
+//! are read. A title is kept from the moment its MKV is whole until the core
+//! has accepted it, so there is never more than one read and not yet sent.
 //!
 //! A pass that ends other than done leaves one line in the log and in the
 //! report's detail saying why, and the same as typed causes on the attempt
@@ -32,7 +33,7 @@ use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent,
 
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
-use super::reading::{NotRead, Reading, Unsent as NotSent};
+use super::reading::{KeptUnsent, NotRead, Reading, Unsent as NotSent};
 use super::why::{Fault, Read, Unsent, Why, reader_line};
 
 /// The scan's folder within the run folder.
@@ -104,8 +105,12 @@ impl Worker {
             kept.extend(reading.files().into_iter().filter(|(index, _)| reading.accepted().contains_key(index)));
             let end = match sent {
                 Err((end, failed)) => {
-                    if let Some((_, error)) = failed {
-                        self.ended_without_reader(h, run, LOG, end, Why::MkvUpload(error), report);
+                    let why = failed.map(|failed| match failed {
+                        KeptUnsent::Upload(_, error) => Why::MkvUpload(error),
+                        KeptUnsent::Folder(why) => why,
+                    });
+                    if let Some(why) = why {
+                        self.ended_without_reader(h, run, LOG, end, why, report);
                     }
                     Some(end)
                 }
@@ -414,9 +419,9 @@ impl Worker {
             };
             (file.damage, file.title) = (Damage::Unplaced, Some(title));
             report.peak_scratch_bytes = report.peak_scratch_bytes.max(bytes);
-            if let Err(failed) = reading.keep(p.reader.kind(), copy.hashes_unverified, BTreeMap::from([(index, file.clone())])).await {
-                *why = Some(failed);
-                return Err(PassEnd::PassScratchLow);
+            if let Err((end, failed)) = reading.keep(p.reader.kind(), copy.hashes_unverified, BTreeMap::from([(index, file.clone())])).await {
+                *why = failed;
+                return Err(end);
             }
             return match self.send_kept(h, Target::Title { run, index }, index, &file, reading).await {
                 Ok(()) => {
