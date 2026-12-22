@@ -6,9 +6,10 @@ use std::{fs, sync::Arc, time::Duration};
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
+use scryer_transcode_link::error::ErrorKind;
 use scryer_transcode_link::log::Record;
 use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
-use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
+use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::cache::spill_key;
@@ -20,6 +21,10 @@ use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: Duration = Duration::from_secs(120);
+
+/// [`TestCore::corrupt_next_digest`] refuses with a reason of its own, which
+/// no worker knows.
+const DIGEST_REFUSED: UploadFault = UploadFault { stage: UploadStage::Finish, kind: UploadFaultKind::Refused, status: Some(409), reason: None };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Case {
@@ -138,7 +143,7 @@ impl Case {
             Case::Damage | Case::Retracted => Some(ReadCause { count: Some(1), ..of(ReadCauseKind::Damaged) }),
             Case::Removed => Some(ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
             Case::NoReader => Some(of(ReadCauseKind::ReaderNotStarted)),
-            Case::DigestMismatch => Some(ReadCause { file: Some(0), ..of(ReadCauseKind::UploadFailed) }),
+            Case::DigestMismatch => Some(ReadCause { file: Some(0), upload: Some(DIGEST_REFUSED), ..of(ReadCauseKind::UploadFailed) }),
             Case::Changed | Case::Reordered => Some(of(ReadCauseKind::DriveCheckFailed)),
             // Done, or a fake reader's end, which says no more.
             Case::Resume
@@ -444,6 +449,12 @@ async fn run(case: Case, gate: Arc<Barrier>) {
             Case::DigestMismatch => {
                 assert_eq!(report.end, PassEnd::PassUploadFailed);
                 assert!(uploaded.is_empty());
+                let why = format!(
+                    "listed file 0 could not be sent: the finish of {} bytes: the core refused it with 409 without a reason this worker knows",
+                    first.len()
+                );
+                assert!(report.detail.contains(&why), "{}", report.detail);
+                assert!(pass_ended(&core, "read").await.message.contains(&why));
             }
             Case::Changed | Case::Reordered => {
                 assert_eq!(report.end, PassEnd::PassDiscChanged);
@@ -613,6 +624,23 @@ impl Bench {
         self.core.wait_released(LIMIT, id).await.expect("the drive is free");
     }
 
+    /// The source with the disc's fingerprint, from a navigation of it.
+    async fn fingerprinted(&self) -> DriveSource {
+        self.core.push(&job("nav", self.source.clone()), &[]).await.unwrap();
+        self.core.push(&pass("nav", None), &[]).await.unwrap();
+        let frame = self
+            .core
+            .wait_for(LIMIT, |e| match e {
+                Event::Uploaded { job, target: Target::Navigation { run: 1 }, data } if job == "nav" => Some(data),
+                _ => None,
+            })
+            .await
+            .expect("navigation bytes");
+        let fingerprint = Some(scryer_transcode_link::navigation::decode(&frame).unwrap().fingerprint);
+        self.core.wait_released(LIMIT, "nav").await.expect("the drive is free");
+        DriveSource { fingerprint, ..self.source.clone() }
+    }
+
     async fn finish(self) {
         self.stop.cancel();
         self.runner.await.unwrap().unwrap();
@@ -635,32 +663,68 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
 
     bench.core.corrupt_next_digest();
     let report = bench.failed("unsent", bench.source.clone(), pass("unsent", None)).await;
-    assert_eq!((report.end, report.read_cause), (PassEnd::PassUploadFailed, Some(of(ReadCauseKind::UploadFailed))));
-    assert_eq!(report.detail, "the disc's navigation was read but could not be sent");
+    assert_eq!(
+        (report.end, report.read_cause),
+        (PassEnd::PassUploadFailed, Some(ReadCause { upload: Some(DIGEST_REFUSED), ..of(ReadCauseKind::UploadFailed) }))
+    );
+    let why = "the disc's navigation was read but could not be sent: the finish of ";
+    assert!(report.detail.starts_with(why) && report.detail.ends_with("409 without a reason this worker knows"), "{}", report.detail);
     bench.release("unsent").await;
 
-    // The disc's fingerprint, from a navigation that is done.
-    bench.core.push(&job("nav", bench.source.clone()), &[]).await.unwrap();
-    bench.core.push(&pass("nav", None), &[]).await.unwrap();
-    let frame = bench
-        .core
-        .wait_for(LIMIT, |e| match e {
-            Event::Uploaded { job, target: Target::Navigation { run: 1 }, data } if job == "nav" => Some(data),
-            _ => None,
-        })
-        .await
-        .expect("navigation bytes");
-    let fingerprint = Some(scryer_transcode_link::navigation::decode(&frame).unwrap().fingerprint);
-    bench.core.wait_released(LIMIT, "nav").await.expect("the drive is free");
-
     // The disc is a DVD, whose titles MakeMKV is not asked for.
-    let source = DriveSource { fingerprint, ..bench.source.clone() };
+    let source = bench.fingerprinted().await;
     let report = bench.failed("scan", source, pass_of("scan", PassKind::DiscTitleScan, None)).await;
     let end = PassEnd::PassReaderUnavailable;
     assert_eq!(report.end, end);
     assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end, cause: Some(of(ReadCauseKind::ReaderNotStarted)) }]);
     assert_eq!(report.read_cause, None);
     assert_eq!(report.detail, "MakeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started");
+    bench.finish().await;
+}
+
+/// A core still checking a file when the link drops: the worker sends the
+/// finish again on the next link, is told to wait, and the file it already
+/// sent counts. Nothing is read or sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finish_still_being_checked_outlives_its_link() {
+    let bench = Bench::start("slow-finish", &[("BDMV/index.bdmv", b"navigation"), (FIRST, b"first stream")], |_| {}).await;
+    let core = &bench.core;
+    let source = bench.fingerprinted().await;
+    core.set_retain(vec!["read".into()]);
+    core.hold_finishes(true);
+    core.push(&job("read", source), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the job is held");
+    let read = DiscRead { readers: vec![ReaderKind::FreeMkv], files: vec![DiscFile { path: FIRST.into(), length: 12 }] };
+    core.push(&pass("read", Some(read)), &[]).await.unwrap();
+    let disc = Target::Disc { run: 1, index: 0 };
+    core.wait_for(LIMIT, |e| matches!(e, Event::FinishHeld { job, target } if job == "read" && target == disc).then_some(()))
+        .await
+        .expect("the core checks the file");
+    core.drop_link();
+    let refused = core
+        .wait_for(LIMIT, |e| match e {
+            Event::FinishRefused { job, target, kind } if job == "read" && target == disc => Some(kind),
+            Event::Report { job, report, .. } if job == "read" => panic!("ended while the core checked: {}", report.detail),
+            _ => None,
+        })
+        .await
+        .expect("the finish is sent again");
+    assert_eq!(refused, ErrorKind::Busy);
+    core.hold_finishes(false);
+    let mut uploaded = Vec::new();
+    let report = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job, target, data } if job == "read" => {
+                uploaded.push((target, data));
+                None
+            }
+            Event::Report { job, run: 1, report } if job == "read" => Some(report),
+            _ => None,
+        })
+        .await
+        .expect("a report");
+    assert_eq!((report.end, report.detail.as_str()), (PassEnd::PassDone, ""));
+    assert_eq!(uploaded, [(disc, b"first stream".to_vec())]);
     bench.finish().await;
 }
 

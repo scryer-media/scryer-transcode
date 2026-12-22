@@ -2417,7 +2417,7 @@ impl Worker {
             let quit = h.cancel.child_token();
             if let Err(e) = self.links.upload(&h.job, target, &dir.join(file), &quit, stall).await {
                 report.end = PassEnd::PassUploadFailed;
-                return Err(e.context(format!("upload {}", target.name())));
+                return Err(anyhow::Error::new(e).context(format!("upload {}", target.name())));
             }
         }
         Ok(())
@@ -2516,7 +2516,7 @@ impl Worker {
             let quit = h.cancel.child_token();
             if let Err(e) = self.links.upload(&h.job, target, &path, &quit, stall).await {
                 report.end = PassEnd::PassUploadFailed;
-                return Err(e.context(format!("upload {}", target.name())));
+                return Err(anyhow::Error::new(e).context(format!("upload {}", target.name())));
             }
         }
         Ok(())
@@ -2761,7 +2761,7 @@ impl Worker {
         if let Ok(Some((size, crc, attachments))) = side_r {
             if let Err(e) = self.links.finish(job, Target::Side { run }, size, crc, &quit, stall).await {
                 report.end = PassEnd::PassUploadFailed;
-                return Err(e.context(format!("finish r{run}-side")));
+                return Err(anyhow::Error::new(e).context(format!("finish r{run}-side")));
             }
             report.attachments = attachments;
         }

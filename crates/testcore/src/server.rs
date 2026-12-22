@@ -98,6 +98,18 @@ pub enum Event {
         target: Target,
         offset: u64,
     },
+    /// An upload's finish is being checked while finishes are held
+    /// ([`TestCore::hold_finishes`]).
+    FinishHeld {
+        job: String,
+        target: Target,
+    },
+    /// An upload's finish was refused with this kind.
+    FinishRefused {
+        job: String,
+        target: Target,
+        kind: ErrorKind,
+    },
     Closed,
 }
 
@@ -207,6 +219,7 @@ struct Shared {
     corrupt_digest: AtomicBool,
     /// Hold one job's uploads, or all of them for an empty id.
     hold_blocks: tokio::sync::watch::Sender<Option<String>>,
+    hold_finishes: tokio::sync::watch::Sender<bool>,
     /// Announced key files by id, and whether to serve their first byte
     /// changed.
     key_files: Mutex<HashMap<String, Bytes>>,
@@ -249,6 +262,7 @@ impl TestCore {
             drop_after_blocks: Default::default(),
             corrupt_digest: Default::default(),
             hold_blocks: tokio::sync::watch::channel(None).0,
+            hold_finishes: tokio::sync::watch::channel(false).0,
             key_files: Default::default(),
             corrupt_key_files: Default::default(),
         });
@@ -326,6 +340,13 @@ impl TestCore {
     /// Hold just this job's uploads until released by hold_blocks(false).
     pub fn hold_job(&self, job: &str) {
         self.shared.hold_blocks.send_replace(Some(job.into()));
+    }
+
+    /// Keep checking every finish that arrives from now on, as a core slow
+    /// to read the file back does (each is announced as an
+    /// [`Event::FinishHeld`]), or let them go on.
+    pub fn hold_finishes(&self, on: bool) {
+        self.shared.hold_finishes.send_replace(on);
     }
 
     /// Source reads served so far.
@@ -802,8 +823,16 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             };
             let sealed = match s.leases.seal(&upload, &f) {
                 Ok(x) => x,
-                Err(e) => return refuse(&mut respond, &e),
+                Err(e) => {
+                    refuse(&mut respond, &e)?;
+                    let _ = s.events.send(Event::FinishRefused { job: upload.job().to_string(), target: upload.target(), kind: e.kind() }).await;
+                    return Ok(());
+                }
             };
+            if *s.hold_finishes.borrow() {
+                let _ = s.events.send(Event::FinishHeld { job: upload.job().to_string(), target: upload.target() }).await;
+                let _ = s.hold_finishes.subscribe().wait_for(|held| !held).await;
+            }
             let key = (upload.job().to_string(), upload.target());
             let data = s.uploads.lock().unwrap().remove(&key).unwrap_or_default();
             if data.len() as u64 != f.size || crc64(&data) != f.crc {

@@ -94,8 +94,8 @@ pub enum ReadCauseKind {
     /// A folder on the way to the file cannot be listed: `file`,
     /// `expected_bytes`, `count`, `of`.
     FolderUnlistable,
-    /// The file's upload did not complete: `file` in a disc read. In a
-    /// navigation pass, the navigation's upload.
+    /// The file's upload did not complete: `file` in a disc read, and
+    /// `upload`. In a navigation pass, the navigation's upload.
     UploadFailed,
     /// The file was sent and could not be removed from scratch: `file`.
     FileKept,
@@ -227,6 +227,75 @@ impl<'de> Deserialize<'de> for ReadCauseKind {
     }
 }
 
+/// The request of an upload that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UploadStage {
+    #[serde(rename = "UPLOAD_BLOCK")]
+    Block,
+    /// Every block was accepted.
+    #[serde(rename = "UPLOAD_FINISH")]
+    Finish,
+    /// A stage this build does not know.
+    #[serde(rename = "UNKNOWN", other)]
+    Unknown,
+}
+
+/// How an upload's request failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UploadFaultKind {
+    /// The core refused it for good: `status`, `reason`.
+    #[serde(rename = "UPLOAD_REFUSED")]
+    Refused,
+    /// The core still could not take it when the worker stopped trying:
+    /// `status`, `reason`.
+    #[serde(rename = "UPLOAD_BUSY")]
+    Busy,
+    /// The core did not answer in time.
+    #[serde(rename = "UPLOAD_TIMED_OUT")]
+    TimedOut,
+    /// The connection failed: `reason` is the link's own code.
+    #[serde(rename = "UPLOAD_CONNECTION_FAILED")]
+    ConnectionFailed,
+    /// The worker could not read what it was sending.
+    #[serde(rename = "UPLOAD_SOURCE_UNREADABLE")]
+    SourceUnreadable,
+    /// The worker stopped sending.
+    #[serde(rename = "UPLOAD_STOPPED")]
+    Stopped,
+    /// A fault of the worker's own.
+    #[serde(rename = "UPLOAD_WORKER_FAILED")]
+    WorkerFailed,
+    /// A fault this build does not know.
+    #[serde(rename = "UNKNOWN", other)]
+    Unknown,
+}
+
+/// Where and how an upload failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFault {
+    pub stage: UploadStage,
+    pub kind: UploadFaultKind,
+    /// The HTTP status the core answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The link's code; absent when there was none or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "link_code")]
+    pub reason: Option<ErrorKind>,
+}
+
+/// An [`ErrorKind`] as its code; one this build does not know reads as none.
+mod link_code {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(kind: &Option<ErrorKind>, s: S) -> Result<S::Ok, S::Error> {
+        kind.map(ErrorKind::code).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ErrorKind>, D::Error> {
+        Ok(Option::<String>::deserialize(d)?.and_then(|code| ErrorKind::from_code(&code)))
+    }
+}
+
 /// A cause and its facts; [`ReadCauseKind`] says which facts go with which
 /// kind. A fact is absent when it does not apply or is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +331,9 @@ pub struct ReadCause {
     /// How the reader had ended before the disc was found not to be held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<PassEnd>,
+    /// Where and how the upload failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<UploadFault>,
 }
 
 impl ReadCause {
@@ -279,6 +351,7 @@ impl ReadCause {
             error: None,
             exit_status: None,
             before: None,
+            upload: None,
         }
     }
 
@@ -341,6 +414,12 @@ mod tests {
             error: Some(7000),
             exit_status: Some(-1),
             before: Some(PassEnd::PassReaderFailed),
+            upload: Some(UploadFault {
+                stage: UploadStage::Finish,
+                kind: UploadFaultKind::Refused,
+                status: Some(409),
+                reason: Some(ErrorKind::UploadMismatch),
+            }),
         };
         assert_eq!(serde_json::from_slice::<ReadCause>(&serde_json::to_vec(&all).unwrap()).unwrap(), all);
         assert_eq!(serde_json::to_value(ReadCause::new(ReadCauseKind::ReaderKilled)).unwrap(), serde_json::json!({"kind": "READ_READER_KILLED"}));
@@ -351,6 +430,32 @@ mod tests {
         let newer = r#"{"kind":"READ_NEW_CONDITION","file":3,"new_fact":{"a":1},"before":"PASS_NEW_END"}"#;
         let read: ReadCause = serde_json::from_str(newer).unwrap();
         assert_eq!(read, ReadCause { file: Some(3), before: Some(PassEnd::Unknown), ..ReadCause::new(ReadCauseKind::Unknown) });
+    }
+
+    #[test]
+    fn an_upload_fault_travels_as_codes_and_reads_what_it_does_not_know() {
+        use UploadFaultKind as Kind;
+        let fault = |kind| UploadFault { stage: UploadStage::Block, kind, status: None, reason: None };
+        for (kind, code) in [
+            (Kind::Refused, "UPLOAD_REFUSED"),
+            (Kind::Busy, "UPLOAD_BUSY"),
+            (Kind::TimedOut, "UPLOAD_TIMED_OUT"),
+            (Kind::ConnectionFailed, "UPLOAD_CONNECTION_FAILED"),
+            (Kind::SourceUnreadable, "UPLOAD_SOURCE_UNREADABLE"),
+            (Kind::Stopped, "UPLOAD_STOPPED"),
+            (Kind::WorkerFailed, "UPLOAD_WORKER_FAILED"),
+        ] {
+            let json = serde_json::json!({"stage": "UPLOAD_BLOCK", "kind": code});
+            assert_eq!(serde_json::to_value(fault(kind)).unwrap(), json);
+            assert_eq!(serde_json::from_value::<UploadFault>(json).unwrap(), fault(kind));
+        }
+        let busy = UploadFault { stage: UploadStage::Finish, kind: Kind::Busy, status: Some(503), reason: Some(ErrorKind::Busy) };
+        let json = serde_json::json!({"stage": "UPLOAD_FINISH", "kind": "UPLOAD_BUSY", "status": 503, "reason": "LINK_BUSY"});
+        assert_eq!(serde_json::to_value(busy).unwrap(), json);
+        assert_eq!(serde_json::from_value::<UploadFault>(json).unwrap(), busy);
+        let newer = r#"{"stage":"UPLOAD_NEW","kind":"UPLOAD_NEW","status":418,"reason":"LINK_NEW"}"#;
+        let read: UploadFault = serde_json::from_str(newer).unwrap();
+        assert_eq!(read, UploadFault { stage: UploadStage::Unknown, kind: Kind::Unknown, status: Some(418), reason: None });
     }
 
     #[test]

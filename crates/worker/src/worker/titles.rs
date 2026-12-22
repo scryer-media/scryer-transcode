@@ -370,11 +370,11 @@ impl Worker {
         tokio::select! {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
             result = self.links.upload_open(&h.job, target, opened, length, &h.cancel, self.cfg.timeouts.pass_stall) => {
-                if result.is_err() {
+                if let Err(error) = result {
                     if h.cancel.is_cancelled() {
                         return Err(PassEnd::PassCancelled);
                     }
-                    *why = Some(Why::MkvUpload);
+                    *why = Some(Why::MkvUpload(error));
                     return Err(PassEnd::PassUploadFailed);
                 }
             }

@@ -447,12 +447,11 @@ impl Worker {
         tokio::select! {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
             result = self.links.upload_open(&h.job, target, opened, file.length, &h.cancel, self.cfg.timeouts.pass_stall) => {
-                if result.is_err() {
+                if let Err(error) = result {
                     if h.cancel.is_cancelled() {
                         return Err(PassEnd::PassCancelled);
                     }
-                    let path = file.path.clone();
-                    return Err(c.fail(PassEnd::PassUploadFailed, Why::Upload { index: index as u32, path }));
+                    return Err(c.fail(PassEnd::PassUploadFailed, Why::Upload { index: index as u32, error }));
                 }
             }
         }

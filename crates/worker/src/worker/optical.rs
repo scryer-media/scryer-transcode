@@ -1,6 +1,7 @@
 //! Drive access and navigation stay independent of encoder health.
 use super::why::Why;
 use super::*;
+use crate::client::UploadError;
 use crate::config::OpticalConfig;
 use scryer_transcode_link::checkin::{DriveState, Optical};
 use scryer_transcode_optical::reader::freemkv::HandedKeys;
@@ -196,9 +197,9 @@ impl Worker {
         match self.upload_navigation(h, run, data).await {
             Ok(()) => PassEnd::PassDone,
             Err(_) if h.cancel.is_cancelled() => PassEnd::PassCancelled,
-            Err(_) => {
+            Err(error) => {
                 let end = PassEnd::PassUploadFailed;
-                self.ended_without_reader(h, run, LOG, end, Why::NavigationUpload, report);
+                self.ended_without_reader(h, run, LOG, end, Why::NavigationUpload(error), report);
                 end
             }
         }
@@ -206,7 +207,7 @@ impl Worker {
 
     // The manifest and navigation bytes are already bounded and in memory.
     // Reuse slices directly, without creating a second copy in scratch.
-    async fn upload_navigation(&self, h: &HeldJob, run: u32, data: Bytes) -> anyhow::Result<()> {
+    async fn upload_navigation(&self, h: &HeldJob, run: u32, data: Bytes) -> Result<(), UploadError> {
         let target = Target::Navigation { run };
         let limit = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
         let mut crc = crc64(&[]);

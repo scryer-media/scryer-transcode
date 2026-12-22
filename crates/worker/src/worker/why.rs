@@ -14,6 +14,7 @@ use scryer_transcode_optical::reader::Cause;
 use scryer_transcode_optical::reader::titles::ScanRefused;
 
 use super::in_tree::Unresolved;
+use crate::client::UploadError;
 
 /// What is wrong with a file a reader ended well without.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +101,7 @@ pub(super) enum Why {
     /// The drive's navigation read ended so.
     Navigation { end: PassEnd },
     /// The navigation was read; its upload did not complete.
-    NavigationUpload,
+    NavigationUpload(UploadError),
     /// The reader was not started: it cannot be used for this disc.
     NotStarted,
     /// The reader ended well, and listed files are not as they must be.
@@ -110,7 +111,7 @@ pub(super) enum Why {
     /// The run's folder for the reader could not be made empty.
     Folder(io::ErrorKind),
     /// The upload of a listed file did not complete.
-    Upload { index: u32, path: String },
+    Upload { index: u32, error: UploadError },
     /// A sent file could not be removed from the reader's folder.
     Kept { index: u32, path: String, kind: io::ErrorKind },
     /// Every file went up, `known` of them with this many unreadable bytes
@@ -125,7 +126,7 @@ pub(super) enum Why {
     /// The title's MKV is not as the reader's end said.
     Mkv(Fault),
     /// The title's MKV was read; its upload did not complete.
-    MkvUpload,
+    MkvUpload(UploadError),
 }
 
 impl fmt::Display for Why {
@@ -134,13 +135,13 @@ impl fmt::Display for Why {
             Self::Reader(cause) => cause.fmt(f),
             Self::DriveCheck { end } => write!(f, "the drive's check ended {}: no reader was started", end.code()),
             Self::Navigation { end } => write!(f, "the drive's navigation read ended {}", end.code()),
-            Self::NavigationUpload => f.write_str("the disc's navigation was read but could not be sent"),
+            Self::NavigationUpload(error) => write!(f, "the disc's navigation was read but could not be sent: {error}"),
             Self::NotStarted => f.write_str("it cannot be used for this disc and was not started"),
             Self::Files(a) => write!(f, "{} of {} listed files not as listed, first {} of {} bytes: {}", a.count, a.of, a.path, a.length, a.fault),
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
             Self::Room { need, free: None } => write!(f, "the scratch folder's free space cannot be read and the read needs {need} bytes"),
             Self::Folder(kind) => write!(f, "the reader's folder could not be cleared ({kind})"),
-            Self::Upload { path, .. } => write!(f, "{path} could not be sent"),
+            Self::Upload { index, error } => write!(f, "listed file {index} could not be sent: {error}"),
             Self::Kept { path, kind, .. } => write!(f, "{path} was sent but could not be removed from scratch ({kind})"),
             Self::Damage { known, bytes, unknown } => {
                 write!(f, "every file was sent; {known} with {bytes} unreadable bytes, {unknown} that the reader cannot vouch for")
@@ -158,7 +159,7 @@ impl fmt::Display for Why {
                 TitleUnmapped::Unknown => "it maps to no title of MakeMKV's",
             }),
             Self::Mkv(fault) => write!(f, "its MKV is not as MakeMKV left it: {fault}"),
-            Self::MkvUpload => f.write_str("its MKV could not be sent"),
+            Self::MkvUpload(error) => write!(f, "its MKV could not be sent: {error}"),
         }
     }
 }
@@ -185,14 +186,14 @@ impl Why {
             },
             Self::DriveCheck { .. } => of(ReadCauseKind::DriveCheckFailed),
             Self::Navigation { .. } => of(ReadCauseKind::NavigationFailed),
-            Self::NavigationUpload => of(ReadCauseKind::UploadFailed),
+            Self::NavigationUpload(error) | Self::MkvUpload(error) => ReadCause { upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::NotStarted => of(ReadCauseKind::ReaderNotStarted),
             Self::Files(a) => {
                 ReadCause { file: Some(a.index), count: Some(counted(a.count)), of: Some(counted(a.of)), expected_bytes: Some(a.length), ..a.fault.cause() }
             }
             Self::Room { need, free } => ReadCause { expected_bytes: Some(*need), actual_bytes: *free, ..of(ReadCauseKind::ScratchRoom) },
             Self::Folder(_) => of(ReadCauseKind::ScratchFolder),
-            Self::Upload { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::UploadFailed) },
+            Self::Upload { index, error } => ReadCause { file: Some(*index), upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
             Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
             Self::Disc { before } => ReadCause { before: Some(*before), ..of(ReadCauseKind::DiscNotHeld) },
@@ -202,7 +203,6 @@ impl Why {
             }
             Self::Unmapped(_) => of(ReadCauseKind::TitleNotMapped),
             Self::Mkv(fault) => fault.cause(),
-            Self::MkvUpload => of(ReadCauseKind::UploadFailed),
         }
     }
 }
@@ -283,6 +283,9 @@ impl Unsent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{Refusal, SendError, Sending};
+    use scryer_transcode_link::error::ErrorKind;
+    use scryer_transcode_link::read_cause::{UploadFault, UploadFaultKind, UploadStage};
 
     #[test]
     fn the_first_file_at_fault_is_named_with_both_lengths_and_a_count() {
@@ -319,6 +322,11 @@ mod tests {
     fn every_other_cause_travels_with_its_facts_and_no_text() {
         let of = ReadCause::new;
         let path = || "BDMV/STREAM/00001.M2TS".to_owned();
+        let refusal = Refusal { status: 409, reason: Some(ErrorKind::UploadMismatch) };
+        let refused = UploadError { sending: Sending::Finish(9), error: SendError::Refused(refusal) };
+        let late = UploadError { sending: Sending::Block(4), error: SendError::TimedOut };
+        let mismatch = UploadFault { stage: UploadStage::Finish, kind: UploadFaultKind::Refused, status: Some(409), reason: Some(ErrorKind::UploadMismatch) };
+        let timed_out = UploadFault { stage: UploadStage::Block, kind: UploadFaultKind::TimedOut, status: None, reason: None };
         for (why, cause) in [
             (Why::Reader(Cause::Overlong), of(ReadCauseKind::ReaderOutputOverlong)),
             (Why::Reader(Cause::Garbled), of(ReadCauseKind::ReaderOutputGarbled)),
@@ -337,12 +345,12 @@ mod tests {
             (Why::DriveCheck { end: PassEnd::PassDiscChanged }, of(ReadCauseKind::DriveCheckFailed)),
             (Why::DriveCheck { end: PassEnd::PassStalled }, of(ReadCauseKind::DriveCheckFailed)),
             (Why::Navigation { end: PassEnd::PassStopTimedOut }, of(ReadCauseKind::NavigationFailed)),
-            (Why::NavigationUpload, of(ReadCauseKind::UploadFailed)),
+            (Why::NavigationUpload(late), ReadCause { upload: Some(timed_out), ..of(ReadCauseKind::UploadFailed) }),
             (Why::NotStarted, of(ReadCauseKind::ReaderNotStarted)),
             (Why::Room { need: 9, free: Some(3) }, ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::ScratchRoom) }),
             (Why::Room { need: 9, free: None }, ReadCause { expected_bytes: Some(9), ..of(ReadCauseKind::ScratchRoom) }),
             (Why::Folder(io::ErrorKind::PermissionDenied), of(ReadCauseKind::ScratchFolder)),
-            (Why::Upload { index: 2, path: path() }, ReadCause { file: Some(2), ..of(ReadCauseKind::UploadFailed) }),
+            (Why::Upload { index: 2, error: refused }, ReadCause { file: Some(2), upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),
             (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
             (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
@@ -356,7 +364,7 @@ mod tests {
             ),
             (Why::Unmapped(TitleUnmapped::NotListed), of(ReadCauseKind::TitleNotMapped)),
             (Why::Mkv(Fault::Length(5)), ReadCause { actual_bytes: Some(5), ..of(ReadCauseKind::FileLength) }),
-            (Why::MkvUpload, of(ReadCauseKind::UploadFailed)),
+            (Why::MkvUpload(refused), ReadCause { upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),
         ] {
             assert_eq!(why.cause(), cause, "{why:?}");
             assert!(why.cause().validate().is_ok());
