@@ -4,8 +4,11 @@ use super::*;
 use crate::client::UploadError;
 use crate::config::OpticalConfig;
 use scryer_transcode_link::checkin::{DriveState, Optical};
+use scryer_transcode_link::menu_clips::MenuClipsReason;
+use scryer_transcode_optical::menu_clips::{FetchEnd, Fetched, LibraryFetcher, MenuClipFetcher};
+use scryer_transcode_optical::reader::PRE_COPY_STALL;
 use scryer_transcode_optical::reader::freemkv::HandedKeys;
-use scryer_transcode_optical::reader::makemkv::KeyHome;
+use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 
 /// The drive's status, by the cdrom driver's status ioctl on the block
 /// device opened without blocking, so the disc does not spin up.
@@ -64,6 +67,8 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
         }
         let titles = config.fake_title_reader.clone().map(|m| Arc::new(m) as Arc<dyn scryer_transcode_optical::reader::titles::TitleReader>);
         let fake = Inventory::fake(root.clone(), config.fake_gate.clone()).with_title_reader(titles);
+        let menu_clips = config.fake_menu_clips.clone().map(|m| Arc::new(m) as Arc<dyn MenuClipFetcher>);
+        let fake = fake.with_menu_clips(menu_clips);
         return Some(match &config.fake_readers {
             Some(readers) => {
                 fake.with_readers(readers.iter().map(|r| Arc::new(r.clone()) as Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>).collect())
@@ -81,8 +86,11 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
     let native = Inventory::default();
     // makemkvcon is looked for once, at start-up, by file metadata only.
     let makemkv = config.makemkv.clone().unwrap_or_else(crate::discover::makemkv);
-    let (readers, titles) = readers(config, std::env::current_exe().ok().as_deref(), handed, keyed, makemkv);
-    Some(native.with_readers(readers).with_title_reader(Some(titles)))
+    let worker = std::env::current_exe().ok();
+    let (readers, makemkv) = readers(config, worker.as_deref(), handed, keyed, makemkv);
+    // MakeMKV's library runs in this executable, started again.
+    let menu_clips = worker.map(|worker| Arc::new(LibraryFetcher { makemkv: makemkv.clone(), worker }) as Arc<dyn MenuClipFetcher>);
+    Some(native.with_readers(readers).with_title_reader(Some(makemkv)).with_menu_clips(menu_clips))
 }
 
 /// The real readers: FreeMKV's helper beside the worker's executable, with
@@ -97,9 +105,8 @@ fn readers(
     handed: &HandedKeys,
     keyed: &KeyHome,
     makemkv: std::path::PathBuf,
-) -> (Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>>, Arc<dyn scryer_transcode_optical::reader::titles::TitleReader>) {
+) -> (Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>>, Arc<MakeMkv>) {
     use scryer_transcode_optical::reader::freemkv::FreeMkv;
-    use scryer_transcode_optical::reader::makemkv::MakeMkv;
     let mut readers: Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> = Vec::new();
     if let Some(worker) = worker {
         readers.push(Arc::new(FreeMkv::beside(worker, config.keydb.clone(), handed.clone())));
@@ -191,24 +198,75 @@ impl Worker {
                 return end;
             }
         };
+        self.send_frame(h, run, LOG, Target::Navigation { run }, data, Why::NavigationUpload, report).await
+    }
+
+    /// Fetch the disc's menu clips through MakeMKV's library, ahead of any
+    /// read, and send them as a file of their own.
+    pub(super) async fn fetch_menu_clips(&self, h: &HeldJob, source: &DriveSource, run: u32, dir: &std::path::Path, report: &mut PassReport) -> PassEnd {
+        const LOG: &str = "worker::optical::menu";
+        let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
+        let (Some(fetcher), Some(fingerprint)) = (inv.menu_clips(), source.fingerprint) else { return PassEnd::PassRefused };
+        let of = source.clone();
+        let work = Work::blocking(move |_| inv.prepare_menu_clips(&of));
+        let ready = self.supervise_work(h, "the drive's check before its menu clips", work, &CancellationToken::new(), None, || [0, 0]).await;
+        let target = match ready.flatten() {
+            Ok(target) => target,
+            Err(end) => {
+                self.ended_without_reader(h, run, LOG, end, Why::DriveCheck { end }, report);
+                return end;
+            }
+        };
+        // The fetch has a bound of its own, far below this one.
+        let work = Work::task(|stop| fetcher.fetch(&target, fingerprint, dir, stop));
+        let fetched = self.supervise_work(h, "the fetch of the disc's menu clips", work, &CancellationToken::new(), Some(PRE_COPY_STALL), || [0, 0]).await;
+        let Fetched { result, said } = match fetched {
+            Ok(fetched) => fetched,
+            Err(end) => return end,
+        };
+        for line in super::read::said_lines(&said) {
+            self.log.job(Level::Info, LOG, &h.job, Some(run), line);
+        }
+        match result {
+            Ok(frame) => self.send_frame(h, run, LOG, Target::MenuClips { run }, Bytes::from(frame), Why::MenuClipsUpload, report).await,
+            Err(FetchEnd::Pass(end)) => end,
+            Err(FetchEnd::Fault(fault)) => {
+                report.menu_clips = Some(MenuClipsReason::Known(fault));
+                self.log_why(h, run, LOG, format!("the disc's menu clips were not fetched: {}", fault.code()), report);
+                fault.end()
+            }
+        }
+    }
+
+    /// Send `data`, the whole of what a pass made, as `target`.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_frame(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        log: &'static str,
+        target: Target,
+        data: Bytes,
+        why: impl FnOnce(UploadError) -> Why,
+        report: &mut PassReport,
+    ) -> PassEnd {
         if h.cancel.is_cancelled() {
             return PassEnd::PassCancelled;
         }
-        match self.upload_navigation(h, run, data).await {
+        match self.upload_bytes(h, target, data).await {
             Ok(()) => PassEnd::PassDone,
             Err(_) if h.cancel.is_cancelled() => PassEnd::PassCancelled,
             Err(error) => {
                 let end = PassEnd::PassUploadFailed;
-                self.ended_without_reader(h, run, LOG, end, Why::NavigationUpload(error), report);
+                self.ended_without_reader(h, run, log, end, why(error), report);
                 end
             }
         }
     }
 
-    // The manifest and navigation bytes are already bounded and in memory.
+    // Navigation and menu clips are already bounded and in memory.
     // Reuse slices directly, without creating a second copy in scratch.
-    async fn upload_navigation(&self, h: &HeldJob, run: u32, data: Bytes) -> Result<(), UploadError> {
-        let target = Target::Navigation { run };
+    async fn upload_bytes(&self, h: &HeldJob, target: Target, data: Bytes) -> Result<(), UploadError> {
         let limit = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
         let mut crc = crc64(&[]);
         for start in (0..data.len()).step_by(UPLOAD_BLOCK) {
@@ -274,7 +332,7 @@ mod tests {
         use scryer_transcode_command::ReaderKind;
         assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
         // MakeMKV alone reads chosen titles.
-        assert_eq!(titles.kind(), ReaderKind::MakeMkv);
+        assert_eq!(scryer_transcode_optical::reader::titles::TitleReader::kind(&*titles), ReaderKind::MakeMkv);
         for reader in &found {
             assert_eq!(reader.check().version, None);
         }

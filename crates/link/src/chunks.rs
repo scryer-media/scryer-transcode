@@ -123,8 +123,8 @@
 //! A disc's menu can be shown long before its episodes are copied, so with
 //! [`Resume::menu_first`] the worker sends the few files the menu is drawn
 //! from as soon as its reader is done with them, and finishes them. They are
-//! the read's own files, sent like any other, and what was said of them is
-//! [`provisional`](AcceptedFile::provisional).
+//! the read's own files, sent like any other. Nothing is said of how well they
+//! were read until the reader has ended.
 //!
 //! When the reader has ended the worker hashes them again. If one is not what
 //! was sent it sends the chunks that differ and finishes it again, under the

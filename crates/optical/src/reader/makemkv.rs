@@ -2,8 +2,9 @@
 //!
 //! `makemkvcon backup --decrypt --noscan -r --progress=-same disc:<index> <into>`
 //! with `HOME` set to the folder whose `.MakeMKV/settings.conf` was read for
-//! the registration. It is run only for a read, only with a registration
-//! present; never for a version, a check or a probe.
+//! the registration. It is run only for a read, and by its own library to
+//! fetch a disc's menu clips ([`crate::menu_clips`]), and only with a
+//! registration present; never for a version, a check or a probe.
 //!
 //! On Linux MakeMKV reads its registration key from `app_Key` in
 //! `$HOME/.MakeMKV/settings.conf`. The registration a read uses, and the
@@ -48,7 +49,7 @@ use scryer_transcode_link::titles::TitleOutcome;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
+use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
 /// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
@@ -223,6 +224,12 @@ impl ReaderAdapter for MakeMkv {
 
     fn per_file(&self) -> bool {
         false
+    }
+
+    /// It writes each file in place under its own name, one after another,
+    /// and a file can have its full length before its bytes are right.
+    fn finished(&self) -> Finished {
+        Finished::NextStarted
     }
 
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {

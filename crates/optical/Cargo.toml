@@ -14,16 +14,11 @@ repository.workspace = true
 # optimized build with this feature does not compile.
 optical-fake = []
 
-# The disc filesystem reader alone, without the parser. Only the Linux
-# backend reads a device's filesystem; its tests run on every Unix host.
-[target.'cfg(target_os = "linux")'.dependencies]
-mediaprobe = { version = "0.4.2", default-features = false, features = ["disc-reader"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-mediaprobe = { version = "0.4.2", default-features = false, features = ["disc-reader"] }
-
 [dependencies]
 blake3 = { workspace = true }
+# The disc filesystem reader, and the menu reader Scryer draws a menu with:
+# which clips a menu opens is learned by reading it.
+mediaprobe = { version = "0.4.2", default-features = false, features = ["probe"] }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
 # The FreeMKV helper's event format only; the helper links the library.

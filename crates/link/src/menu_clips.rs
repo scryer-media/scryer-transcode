@@ -2,9 +2,9 @@
 //! the stream files a Blu-ray's menu is drawn from, decrypted, and nothing
 //! else of the disc.
 //!
-//! They are a source to draw a menu from and are never files of a read. The
-//! library that decrypts them does not write quite the bytes a backup of the
-//! disc has, and a long clip is cut to its first [`MAX_CLIP_BYTES`]. So they
+//! They are a source to draw a menu from and are never files of a read: they
+//! come before there is one, no read's end verifies them, and a long clip is
+//! cut to its first [`MAX_CLIP_BYTES`]. So they
 //! have an upload target of their own
 //! ([`Target::MenuClips`](crate::api::Target::MenuClips)), are checked against
 //! the BLAKE3 of what was sent and no other, and are thrown away once the read
@@ -146,7 +146,8 @@ pub enum MenuClipsFault {
     OpenFailed,
     /// It did not finish in time and was stopped.
     TimedOut,
-    /// A clip the menu names is not on the disc.
+    /// The menu could not be followed to its clips, or one it names is not
+    /// on the disc.
     ClipNotFound,
     /// The library could not decrypt a clip.
     DecryptFailed,

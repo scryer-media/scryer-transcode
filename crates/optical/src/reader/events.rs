@@ -29,6 +29,8 @@ struct Waiting {
 struct Shared {
     waiting: Mutex<Waiting>,
     ready: Notify,
+    /// Rung with every event, for [`Activity`].
+    activity: Notify,
     senders: AtomicUsize,
     /// Every event sent, for a test of what a reader sends.
     #[cfg(test)]
@@ -46,6 +48,17 @@ pub struct EventSender(Arc<Shared>);
 
 /// The read's side.
 pub struct EventReceiver(Arc<Shared>);
+
+/// Rings whenever the reader sent anything, for one waiter beside the
+/// [`EventReceiver`], which may be busy with an event for long.
+pub struct Activity(Arc<Shared>);
+
+impl Activity {
+    /// Until an event was sent since this last returned.
+    pub async fn next(&mut self) {
+        self.0.activity.notified().await;
+    }
+}
 
 /// A new pair.
 pub fn events() -> (EventSender, EventReceiver) {
@@ -66,6 +79,7 @@ impl EventSender {
         }
         drop(w);
         self.0.ready.notify_one();
+        self.0.activity.notify_one();
     }
 }
 
@@ -85,6 +99,10 @@ impl Drop for EventSender {
 }
 
 impl EventReceiver {
+    pub fn activity(&self) -> Activity {
+        Activity(self.0.clone())
+    }
+
     /// Every event sent so far, in order, coalesced or not.
     #[cfg(test)]
     #[cfg_attr(not(unix), allow(dead_code, reason = "the reader tests that read it run on unix"))]

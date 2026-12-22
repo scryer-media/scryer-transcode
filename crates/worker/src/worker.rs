@@ -155,6 +155,7 @@ const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
+mod early;
 mod in_tree;
 mod kept;
 mod keys;
@@ -1255,6 +1256,7 @@ impl Worker {
             titles: vec![],
             kept: None,
             accepted: vec![],
+            menu_clips: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1860,6 +1862,7 @@ impl Worker {
                 titles: vec![],
                 kept: None,
                 accepted: vec![],
+                menu_clips: None,
             };
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(started) = me.injected_fault(&hh.job) {
@@ -1907,6 +1910,7 @@ impl Worker {
                 titles: vec![],
                 kept: None,
                 accepted: vec![],
+                menu_clips: None,
             },
         };
         let stuck = h.stuck.locked().take();
@@ -2091,6 +2095,7 @@ impl Worker {
             titles: vec![],
             kept: None,
             accepted: vec![],
+            menu_clips: None,
         }
     }
 
@@ -2177,6 +2182,7 @@ impl Worker {
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run, report).await,
+                        PassKind::DiscMenuClips => self.fetch_menu_clips(h, source, run, dir, report).await,
                         PassKind::DiscRead => match &spec.disc_read {
                             Some(read) => self.read_disc(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
@@ -2431,6 +2437,7 @@ impl Worker {
             PassKind::Transcode
             | PassKind::Remux
             | PassKind::DiscNavigation
+            | PassKind::DiscMenuClips
             | PassKind::DiscRead
             | PassKind::DiscTitleScan
             | PassKind::DiscTitleRead

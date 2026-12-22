@@ -308,6 +308,7 @@ mod tests {
                 contract: scryer_transcode_link::checkin::OPTICAL_CONTRACT,
                 readers: vec![],
                 drives: vec![],
+                menu_clips: false,
             };
             assert!(self.leases.allow_resumed_read(W, "job", 0, &spec, &optical));
         }

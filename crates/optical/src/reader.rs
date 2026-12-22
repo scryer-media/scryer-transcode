@@ -15,14 +15,16 @@ use scryer_transcode_link::checkin::{DiscFormat, Reader};
 use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
-mod child;
+pub(crate) mod child;
 mod events;
+mod finished;
 pub mod freemkv;
 pub mod leftover;
 pub mod makemkv;
 pub mod titles;
 
-pub use events::{EventReceiver, EventSender, MAX_READER_FILES, events};
+pub use events::{Activity, EventReceiver, EventSender, MAX_READER_FILES, events};
+pub use finished::{Finished, Watched};
 
 /// The drive a reader reads. Paths stay on the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +179,9 @@ pub trait ReaderAdapter: Send + Sync {
     /// Whether it reports [`ReaderEvent::FileDone`]. Without that, its files
     /// are taken when it ends.
     fn per_file(&self) -> bool;
+
+    /// How the tree shows that it is done with a file while it still copies.
+    fn finished(&self) -> Finished;
 
     /// Write the disc's file tree under `into`, emitting events, until done
     /// or `cancel` is cancelled.

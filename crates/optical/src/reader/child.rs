@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
 use scryer_transcode_run::child::{Tree, own_tree, tree};
 use scryer_transcode_run::process::{READER_ENV, command, start};
@@ -23,7 +24,7 @@ pub(crate) const MAX_SAID: usize = 4096;
 /// How long, once a reader's tree is gone, its standard error may take to
 /// close. Only a process that left the tree holds it longer; what was read
 /// by then is dropped rather than wait on it.
-const SAID_CLOSES: std::time::Duration = std::time::Duration::from_secs(5);
+const SAID_CLOSES: Duration = Duration::from_secs(5);
 
 /// How a child ended.
 #[derive(Debug)]
@@ -87,8 +88,21 @@ impl Drop for Recorded {
 /// [`MAX_SAID`] bytes of its standard error. A child that cannot be
 /// recorded in `recording` is not run.
 pub(crate) async fn run(cmd: tokio::process::Command, recording: Option<Recording>, cancel: &CancellationToken, on_line: impl FnMut(&str)) -> (Ran, String) {
+    run_asked_to_end(cmd, recording, None, cancel, on_line).await
+}
+
+/// [`run`] for a child that ends itself, and what may have left its tree,
+/// when its standard input closes: on a stop that is closed first, and the
+/// tree is killed once the child has exited or `within` has passed.
+pub(crate) async fn run_asked_to_end(
+    cmd: tokio::process::Command,
+    recording: Option<Recording>,
+    within: Option<Duration>,
+    cancel: &CancellationToken,
+    on_line: impl FnMut(&str),
+) -> (Ran, String) {
     let mut said = None;
-    let ran = supervise(cmd, recording, cancel, on_line, &mut said).await;
+    let ran = supervise(cmd, recording, within, cancel, on_line, &mut said).await;
     let said = match said {
         // Its tree is gone, so the pipe has closed or soon will.
         Some(mut task) => match tokio::time::timeout(SAID_CLOSES, &mut task).await {
@@ -106,6 +120,7 @@ pub(crate) async fn run(cmd: tokio::process::Command, recording: Option<Recordin
 async fn supervise(
     mut cmd: tokio::process::Command,
     recording: Option<Recording>,
+    within: Option<Duration>,
     cancel: &CancellationToken,
     mut on_line: impl FnMut(&str),
     said: &mut Option<tokio::task::JoinHandle<String>>,
@@ -134,7 +149,7 @@ async fn supervise(
         }
     }
     // Held until the child is reaped; it closes when this process goes.
-    let _parent_pipe = child.stdin.take();
+    let mut parent_pipe = child.stdin.take();
     if let Some(stderr) = child.stderr.take() {
         *said = Some(tokio::spawn(tail(stderr)));
     }
@@ -149,6 +164,7 @@ async fn supervise(
         let mut bounded = (&mut out).take(MAX_LINE as u64 + 1);
         let read = tokio::select! {
             _ = cancel.cancelled() => {
+                ask_to_end(&mut parent_pipe, &tree, within).await;
                 stop(&mut child, &mut tree).await;
                 return Ran::Cancelled;
             }
@@ -167,6 +183,7 @@ async fn supervise(
     // tree before the child is reaped.
     tokio::select! {
         _ = cancel.cancelled() => {
+            ask_to_end(&mut parent_pipe, &tree, within).await;
             stop(&mut child, &mut tree).await;
             return Ran::Cancelled;
         }
@@ -197,6 +214,14 @@ async fn tail(mut input: impl tokio::io::AsyncRead + Unpin) -> String {
         kept.drain(..kept.len() - MAX_SAID);
     }
     String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// Close the child's standard input and wait up to `within` for it to exit.
+async fn ask_to_end(parent_pipe: &mut Option<tokio::process::ChildStdin>, tree: &Tree, within: Option<Duration>) {
+    if let Some(within) = within {
+        drop(parent_pipe.take());
+        let _ = tokio::time::timeout(within, tree.exited()).await;
+    }
 }
 
 /// Kill the child's whole tree and wait for the child.

@@ -543,15 +543,22 @@ impl TestCore {
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
+                if spec.kind == scryer_transcode_command::PassKind::DiscMenuClips {
+                    self.shared.end_job(&worker, job);
+                    let output_budget = scryer_transcode_link::menu_clips::MAX_MENU_CLIPS_BYTES;
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
+                }
                 let c = self.shared.checkin.lock().unwrap();
-                if resume.is_some() {
+                if let Some(resume) = resume {
                     let fingerprint = self.shared.discs.lock().unwrap().get(job).copied();
                     let read = fingerprint.and_then(|f| ReadId::of(&f, spec)).ok_or_else(|| anyhow::anyhow!("no disc to resume"))?;
                     let optical = c.as_ref().and_then(|c| c.optical.as_ref());
-                    anyhow::ensure!(
-                        optical.is_some_and(|o| self.shared.leases.allow_resumed_read(&worker, job, *run, spec, o)),
-                        "resumed read was not granted"
-                    );
+                    let leases = &self.shared.leases;
+                    let granted = optical.is_some_and(|o| match resume.menu_first {
+                        true => leases.allow_menu_first_read(&worker, job, *run, spec, o),
+                        false => leases.allow_resumed_read(&worker, job, *run, spec, o),
+                    });
+                    anyhow::ensure!(granted, "resumed read was not granted");
                     self.shared.disc_reads.lock().unwrap().insert((job.clone(), *run), read);
                 } else {
                     anyhow::ensure!(c.as_ref().is_some_and(|c| self.shared.leases.allow_pass(&worker, job, *run, spec, c)), "drive pass was not granted");

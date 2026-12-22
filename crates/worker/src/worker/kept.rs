@@ -899,7 +899,21 @@ pub(super) fn take_in(dir: &Path, index: u32, tree: &Path, path: &str, length: u
 /// synced with its folder.
 fn hash(dir: &Path, name: &str, length: u64, stop: &CancellationToken) -> io::Result<(ChunkMap, u64)> {
     let (file, found) = in_tree::open(dir, name)?;
-    let mut map = ChunkMap::new(length).filter(|_| found == length).ok_or(io::ErrorKind::InvalidData)?;
+    if found != length {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let hashed = hash_open(&file, length, stop)?;
+    drop(file);
+    // Windows syncs only a file opened for writing.
+    let path = dir.join(name);
+    File::options().write(true).open(&path)?.sync_all()?;
+    sync_parent(&path)?;
+    Ok(hashed)
+}
+
+/// The chunk hashes and CRC64-NVMe of the first `length` bytes of `file`.
+pub(super) fn hash_open(file: &File, length: u64, stop: &CancellationToken) -> io::Result<(ChunkMap, u64)> {
+    let mut map = ChunkMap::new(length).ok_or(io::ErrorKind::InvalidData)?;
     let mut buf = Vec::new();
     let mut crc = crc64(&[]);
     for index in 0..map.chunks() {
@@ -908,15 +922,10 @@ fn hash(dir: &Path, name: &str, length: u64, stop: &CancellationToken) -> io::Re
         }
         let (offset, len) = chunk_span(length, index).ok_or(io::ErrorKind::InvalidData)?;
         buf.resize(len.min(CHUNK) as usize, 0);
-        read_exact_at(&file, &mut buf, offset)?;
+        read_exact_at(file, &mut buf, offset)?;
         crc = crc_turbo::checksum_combine(crc_turbo::CrcAlgorithm::Crc64Nvme, crc, crc64(&buf), len);
         map.set(index, chunk_hash(length, index, &buf));
     }
-    drop(file);
-    // Windows syncs only a file opened for writing.
-    let path = dir.join(name);
-    File::options().write(true).open(&path)?.sync_all()?;
-    sync_parent(&path)?;
     Ok((map, crc))
 }
 
