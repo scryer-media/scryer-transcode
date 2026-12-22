@@ -581,6 +581,8 @@ pub enum PassEnd {
     /// worker's bound; nothing was encoded. A source too slow to sample is
     /// a fault, never taken as a class.
     PassFieldScanTimedOut,
+    /// A menu text pass did not read its pictures within the worker's bound.
+    PassMenuTextTimedOut,
     /// A disc title read: a requested title maps to no single title of
     /// MakeMKV's scan, so it was not read ([`crate::titles::TitleUnmapped`]
     /// says why for each); every other title was tried.
@@ -622,6 +624,7 @@ impl PassEnd {
         PassEnd::PassReaderAuthRefused,
         PassEnd::PassReaderDriveUnresolved,
         PassEnd::PassFieldScanTimedOut,
+        PassEnd::PassMenuTextTimedOut,
         PassEnd::PassTitleNotMapped,
         PassEnd::PassTitleTooLarge,
         PassEnd::Unknown,
@@ -656,6 +659,7 @@ impl PassEnd {
             PassEnd::PassReaderAuthRefused => "PASS_READER_AUTH_REFUSED",
             PassEnd::PassReaderDriveUnresolved => "PASS_READER_DRIVE_UNRESOLVED",
             PassEnd::PassFieldScanTimedOut => "PASS_FIELD_SCAN_TIMED_OUT",
+            PassEnd::PassMenuTextTimedOut => "PASS_MENU_TEXT_TIMED_OUT",
             PassEnd::PassTitleNotMapped => "PASS_TITLE_NOT_MAPPED",
             PassEnd::PassTitleTooLarge => "PASS_TITLE_TOO_LARGE",
             PassEnd::Unknown => "UNKNOWN",
@@ -835,6 +839,10 @@ pub struct PassReport {
     /// before the samples were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,
+    /// With a `menu_text` pass that is done: what each picture says, in the
+    /// reel's order. `None` for other passes and ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_text: Option<Vec<scryer_transcode_command::menu_text::PictureText>>,
     /// With a `disc_title_scan` pass that read MakeMKV's scan: its titles.
     /// `None` for other passes and from a worker that does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1093,6 +1101,15 @@ impl PassReport {
         if self.fields.as_ref().is_some_and(|f| f.spans.len() > scryer_transcode_command::field_scan::MAX_SPANS) {
             return bad("too many field spans".into());
         }
+        if let Some(texts) = &self.menu_text {
+            use scryer_transcode_command::menu_text::{MAX_MENU_PICTURES, PictureText};
+            if texts.len() > MAX_MENU_PICTURES || !texts.iter().all(PictureText::within) {
+                return bad("menu text out of bounds".into());
+            }
+            if texts.iter().any(|t| matches!(t, PictureText::Read { text } if !crate::text::is_clean(text))) {
+                return Err(LinkError::new(ErrorKind::TextUnprintable, "menu text"));
+            }
+        }
         let mut files = std::collections::HashSet::new();
         if self.unreadable.len() > scryer_transcode_command::MAX_DISC_FILES
             || self.unreadable.iter().any(|f| {
@@ -1296,6 +1313,7 @@ mod tests {
             title_read: None,
             stills: None,
             preview_clip: None,
+            menu_text: None,
             video: None,
             tracks: vec![SideTrack::Copy {
                 stream: 0,
@@ -1834,6 +1852,7 @@ mod tests {
             carried: None,
             fields: None,
             title_scan: None,
+            menu_text: None,
             titles: vec![],
             kept: None,
             accepted: vec![],

@@ -444,6 +444,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video,
         tracks,
         attachments: false,

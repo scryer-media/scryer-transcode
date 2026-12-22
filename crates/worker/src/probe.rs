@@ -155,9 +155,8 @@ pub enum FieldReadStop {
 const FIELD_READ_REAP: Duration = Duration::from_secs(10);
 
 /// The `metadata` print of one `scryer_transcode_command::translate_field_scan`
-/// command run to its end; at most
-/// [`scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT`] bytes are kept
-/// and the rest dropped so ffmpeg never stalls on a full pipe. A read that
+/// or `scryer_transcode_command::translate_menu_text` command run to its
+/// end; at most `keep` bytes are kept and the rest dropped so ffmpeg never stalls on a full pipe. A read that
 /// ends early (the source ends) is kept: its counts say how far it got.
 ///
 /// The read races `cancel` and `deadline`, checked first and in that
@@ -173,6 +172,7 @@ const FIELD_READ_REAP: Duration = Duration::from_secs(10);
 pub async fn field_read(
     ffmpeg: &Path,
     args: &[String],
+    keep: usize,
     route: Option<&crate::loopback::RouteHandle>,
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
@@ -191,7 +191,7 @@ pub async fn field_read(
         let finish = async {
             let mut out = Vec::new();
             if let Some(pipe) = pipe.as_mut() {
-                (&mut *pipe).take(scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT as u64).read_to_end(&mut out).await?;
+                (&mut *pipe).take(keep as u64).read_to_end(&mut out).await?;
                 tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
             }
             let status = child.wait().await?;

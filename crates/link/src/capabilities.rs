@@ -224,6 +224,15 @@ impl FfmpegCapabilities {
             && STILL_MUXERS.iter().all(|m| self.muxers.iter().any(|n| n == m))
     }
 
+    /// Whether this build reads a menu's text: it lists the filters and the
+    /// muxer that pass needs. The caller also asks whether it is Scryer's
+    /// own build, whose `ocr` filter has the language data and the option
+    /// the pass sets.
+    pub fn reads_menu_text(&self) -> bool {
+        scryer_transcode_command::MENU_TEXT_FILTERS.iter().all(|f| self.filters.iter().any(|n| n == f))
+            && self.muxers.iter().any(|n| n == scryer_transcode_command::FIELD_SCAN_MUXER)
+    }
+
     /// Make the free text fit for display: what ffmpeg prints is not ours
     /// to refuse, so it is cleaned before it is sent.
     pub fn scrub(&mut self) {

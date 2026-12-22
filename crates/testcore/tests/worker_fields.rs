@@ -73,6 +73,7 @@ fn measuring(encoder: VideoEncoder, duration_us: u64) -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: Some(video(encoder, Some(Fields::Measure { duration_us }))),
         tracks: vec![],
         attachments: false,

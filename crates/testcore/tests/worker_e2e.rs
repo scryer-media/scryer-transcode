@@ -246,6 +246,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
                 title_read: None,
                 stills: None,
                 preview_clip: None,
+                menu_text: None,
             }),
         };
         core.push(&drive_job("stale", first.unwrap()), &[]).await.unwrap();

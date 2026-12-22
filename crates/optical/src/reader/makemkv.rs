@@ -413,6 +413,7 @@ fn title_end(end: PassEnd) -> super::titles::TitleEnd {
         | PassEnd::PassReaderCannotOpen
         | PassEnd::PassReaderDriveUnresolved
         | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassMenuTextTimedOut
         | PassEnd::PassTitleNotMapped
         | PassEnd::PassTitleTooLarge
         | PassEnd::Unknown => TitleEnd::Title(TitleOutcome::Failed),
@@ -740,6 +741,7 @@ fn rank(end: PassEnd) -> u8 {
         | PassEnd::PassReaderCannotOpen
         | PassEnd::PassReaderDriveUnresolved
         | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassMenuTextTimedOut
         | PassEnd::PassTitleNotMapped
         | PassEnd::PassTitleTooLarge
         | PassEnd::Unknown => 1,

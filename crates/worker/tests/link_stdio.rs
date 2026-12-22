@@ -115,6 +115,7 @@ fn spec() -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::copy(0)],
         attachments: false,

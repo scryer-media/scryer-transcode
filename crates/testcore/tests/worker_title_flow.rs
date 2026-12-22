@@ -93,6 +93,7 @@ fn spec(kind: PassKind, title_read: Option<TitleRead>) -> PassSpec {
         title_read,
         stills: None,
         preview_clip: None,
+        menu_text: None,
     }
 }
 

@@ -50,6 +50,7 @@ fn spec(attachments: bool) -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::Copy { stream: 0, stream_id: None, drop_before: None, subtitle: None, title: Default::default(), default: Default::default() }],
         attachments,

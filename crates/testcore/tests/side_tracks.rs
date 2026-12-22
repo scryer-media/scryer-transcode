@@ -91,6 +91,7 @@ fn side_pass(format: SourceFormat, tracks: Vec<SideTrack>) -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: None,
         tracks,
         attachments: false,

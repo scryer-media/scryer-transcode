@@ -118,6 +118,7 @@ fn pass(seek_cs: u32, video: VideoEncode) -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: Some(video),
         tracks: vec![],
         attachments: false,

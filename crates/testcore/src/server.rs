@@ -565,7 +565,10 @@ impl TestCore {
                 }
             }
             Push::Pass { job, run, spec, .. }
-                if matches!(spec.kind, scryer_transcode_command::PassKind::Stills | scryer_transcode_command::PassKind::PreviewClip) =>
+                if matches!(
+                    spec.kind,
+                    scryer_transcode_command::PassKind::Stills | scryer_transcode_command::PassKind::PreviewClip | scryer_transcode_command::PassKind::MenuText
+                ) =>
             {
                 let c = self.shared.checkin.lock().unwrap();
                 anyhow::ensure!(c.as_ref().is_some_and(|c| self.shared.leases.allow_pass(&worker, job, *run, spec, c)), "preview pass was not granted");
