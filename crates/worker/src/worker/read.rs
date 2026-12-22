@@ -12,11 +12,16 @@
 //! link the reader left in its tree ([`in_tree`]).
 //!
 //! A reader that ends other than done leaves one line in the log and in the
-//! report's detail saying why ([`super::why`]).
+//! report's detail saying why, and the same as a typed cause on its attempt
+//! ([`super::why`]). So does a next reader that cannot be used: it is never
+//! started, its attempt says what it lacks, and the pass keeps the end of the
+//! reader before it. A drive's check that fails before any reader leaves its
+//! line too, and its cause on the pass.
 use super::*;
 use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
+use scryer_transcode_link::read_cause::ReadCause;
 use scryer_transcode_optical::reader::{Copied, DriveTarget, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
 use super::in_tree;
@@ -60,7 +65,7 @@ impl Copying<'_> {
 
     /// The reader failed on the one listed file looked at.
     fn file_fault(&mut self, index: usize, fault: Fault) -> PassEnd {
-        let at = AtFault::first(self.files.get(index).map(|f| (f.path.as_str(), f.length, Some(fault))));
+        let at = AtFault::first(self.files.get(index).map(|f| (index as u32, f.path.as_str(), f.length, Some(fault))));
         self.why = at.map(Why::Files);
         PassEnd::PassReaderFailed
     }
@@ -78,7 +83,7 @@ impl Worker {
     pub(super) async fn read_disc(self: &Arc<Self>, h: &HeldJob, run: u32, read: &DiscRead, dir: &Path, report: &mut PassReport) -> PassEnd {
         let JobSource::Drive(source) = &h.source else { return PassEnd::PassRefused };
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
-        let target = match self.prepare_read(h, &inv, source, &read.files).await {
+        let target = match self.prepare_read(h, run, &inv, source, &read.files, report).await {
             Ok(target) => target,
             Err(end) => return end,
         };
@@ -89,7 +94,9 @@ impl Worker {
         match tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await {
             Ok(Some((_, free))) if free >= need => {}
             Ok(space) => {
-                self.log_why(h, run, "worker::optical::read", Why::Room { need, free: space.map(|(_, free)| free) }.to_string(), report);
+                let why = Why::Room { need, free: space.map(|(_, free)| free) };
+                self.log_why(h, run, "worker::optical::read", why.to_string(), report);
+                report.read_cause = Some(why.cause());
                 return PassEnd::PassScratchLow;
             }
             Err(_) => return PassEnd::PassWorkerError,
@@ -110,21 +117,20 @@ impl Worker {
             }
             let adapter = match usable(&inv, kind, format).await {
                 Ok(adapter) => adapter,
-                // The first reader's own end; a later one that cannot be
-                // used is never started and leaves the end as it was.
-                Err(e) if end.is_none() => {
+                Err(e) => {
                     self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
-                    report.tried.push(ReaderAttempt { reader: kind, end: e });
+                    report.tried.push(ReaderAttempt { reader: kind, end: e, cause: Some(Why::NotStarted.cause()) });
+                    // The first reader's own end; a later one that cannot be
+                    // used is never started and leaves the end as it was.
+                    if end.is_some() {
+                        break;
+                    }
                     end = Some(e);
                     continue;
                 }
-                Err(e) => {
-                    self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
-                    break;
-                }
             };
-            let e = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, report).await;
-            report.tried.push(ReaderAttempt { reader: kind, end: e });
+            let (e, cause) = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, report).await;
+            report.tried.push(ReaderAttempt { reader: kind, end: e, cause });
             end = Some(e);
         }
         end.unwrap_or(PassEnd::PassReaderUnavailable)
@@ -132,7 +138,15 @@ impl Worker {
 
     /// The disc is the job's by generation and fingerprint, and its stream
     /// files are the pass's listing, before any reader starts.
-    async fn prepare_read(&self, h: &HeldJob, inv: &Inventory, source: &DriveSource, files: &[DiscFile]) -> Result<DriveTarget, PassEnd> {
+    async fn prepare_read(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        inv: &Inventory,
+        source: &DriveSource,
+        files: &[DiscFile],
+        report: &mut PassReport,
+    ) -> Result<DriveTarget, PassEnd> {
         let (inv, source, files) = (inv.clone(), source.clone(), files.to_vec());
         let steps = Arc::new(AtomicU64::new(0));
         let counted = steps.clone();
@@ -142,10 +156,24 @@ impl Worker {
                 stop.is_cancelled()
             })
         });
-        self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await?
+        self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
+            .await
+            .flatten()
+            .inspect_err(|end| self.ended_without_reader(h, run, "worker::optical::read", *end, Why::DriveCheck { end: *end }, report))
     }
 
-    /// One reader from an empty tree to its end.
+    /// The pass ended `end` before any reader: say why, in the log, the
+    /// report's detail and its cause. Not for a cancel or a refused pass,
+    /// whose end says it all.
+    pub(super) fn ended_without_reader(&self, h: &HeldJob, run: u32, target: &'static str, end: PassEnd, why: Why, report: &mut PassReport) {
+        if matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused) {
+            return;
+        }
+        self.log_why(h, run, target, why.to_string(), report);
+        report.read_cause = Some(why.cause());
+    }
+
+    /// One reader from an empty tree to its end, and why it is not done.
     #[allow(clippy::too_many_arguments)]
     async fn with_reader(
         &self,
@@ -158,7 +186,7 @@ impl Worker {
         adapter: Arc<dyn ReaderAdapter>,
         dir: &Path,
         report: &mut PassReport,
-    ) -> PassEnd {
+    ) -> (PassEnd, Option<ReadCause>) {
         let mut c = Copying {
             files: &read.files,
             tree: dir.join(TREE),
@@ -172,11 +200,12 @@ impl Worker {
             why: None,
         };
         let end = self.read_with(h, run, inv, source, target, adapter, &mut c, report).await;
-        if end != PassEnd::PassDone {
-            let bytes = Read { done: c.done.load(Ordering::Relaxed), of: target.listed_bytes };
-            self.log_why(h, run, "worker::optical::read", reader_line(c.kind, end, c.why.as_ref(), Some(bytes)), report);
+        if end == PassEnd::PassDone {
+            return (end, None);
         }
-        end
+        let bytes = Read { done: c.done.load(Ordering::Relaxed), of: target.listed_bytes };
+        self.log_why(h, run, "worker::optical::read", reader_line(c.kind, end, c.why.as_ref(), Some(bytes)), report);
+        (end, c.why.as_ref().map(Why::cause))
     }
 
     /// Tell people why a reader's end is not done: one line in the log, and
@@ -368,13 +397,13 @@ impl Worker {
                 None => faults[index] = Some(Fault::Unnamed),
             }
         }
-        if let Some(at) = AtFault::first(c.files.iter().zip(faults).map(|(f, fault)| (f.path.as_str(), f.length, fault))) {
+        if let Some(at) = AtFault::first((0..).zip(c.files).zip(faults).map(|((index, f), fault)| (index, f.path.as_str(), f.length, fault))) {
             return c.fail(PassEnd::PassReaderFailed, Why::Files(at));
         }
         // Every file still to go up is there at its listed length before any
         // does: a tree with one missing or short is never sent in part.
         let pending: Vec<usize> = (0..c.files.len()).filter(|&index| !c.uploaded[index]).collect();
-        let (tree, files) = (c.tree.clone(), pending.iter().map(|&index| c.files[index].clone()).collect::<Vec<_>>());
+        let (tree, files) = (c.tree.clone(), pending.iter().map(|&index| (index as u32, c.files[index].clone())).collect::<Vec<_>>());
         let found = match tokio::task::spawn_blocking(move || found(&tree, &files)).await {
             Ok(Ok(found)) => found,
             Ok(Err(at)) => return c.fail(PassEnd::PassReaderFailed, Why::Files(at)),
@@ -418,12 +447,11 @@ impl Worker {
         tokio::select! {
             _ = h.cancel.cancelled() => return Err(PassEnd::PassCancelled),
             result = self.links.upload_open(&h.job, target, opened, file.length, &h.cancel, self.cfg.timeouts.pass_stall) => {
-                if result.is_err() {
+                if let Err(error) = result {
                     if h.cancel.is_cancelled() {
                         return Err(PassEnd::PassCancelled);
                     }
-                    let path = file.path.clone();
-                    return Err(c.fail(PassEnd::PassUploadFailed, Why::Upload { path }));
+                    return Err(c.fail(PassEnd::PassUploadFailed, Why::Upload { index: index as u32, error }));
                 }
             }
         }
@@ -436,25 +464,26 @@ impl Worker {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 let path = file.path.clone();
-                Err(c.fail(PassEnd::PassWorkerError, Why::Kept { path, kind: e.kind() }))
+                Err(c.fail(PassEnd::PassWorkerError, Why::Kept { index: index as u32, path, kind: e.kind() }))
             }
             Err(_) => Err(PassEnd::PassWorkerError),
         }
     }
 }
 
-/// The name each of `files` has in `tree`, when every one is there at its
-/// listed length, or the first that is not and how many are not.
-fn found(tree: &Path, files: &[DiscFile]) -> Result<Vec<String>, AtFault> {
-    let listed: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+/// The name each of `files`, by its listing index, has in `tree`, when
+/// every one is there at its listed length, or the first that is not and
+/// how many are not.
+fn found(tree: &Path, files: &[(u32, DiscFile)]) -> Result<Vec<String>, AtFault> {
+    let listed: Vec<&str> = files.iter().map(|(_, f)| f.path.as_str()).collect();
     let resolved = in_tree::resolve(tree, &listed);
-    let faults = files.iter().zip(&resolved).map(|(file, found)| {
+    let faults = files.iter().zip(&resolved).map(|((index, file), found)| {
         let fault = match found.as_ref().map(|path| in_tree::open(tree, path)) {
             Ok(Ok((_, length))) => (length != file.length).then_some(Fault::Length(length)),
             Ok(Err(e)) => Some(Fault::Unopened(e.kind())),
             Err(why) => Some(Fault::NotFound(*why)),
         };
-        (file.path.as_str(), file.length, fault)
+        (*index, file.path.as_str(), file.length, fault)
     });
     match AtFault::first(faults) {
         Some(at) => Err(at),

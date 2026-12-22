@@ -177,6 +177,9 @@ pub async fn field_read(
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, FieldReadStop> {
+    if let Some(route) = route {
+        route.starting();
+    }
     let mut child =
         ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
     let _ = scryer_transcode_run::child::after_spawn(&child);
@@ -389,7 +392,10 @@ fn device_args(family: HwFamily, node: Option<&str>, depth: ProbeDepth) -> (Vec<
             format!("format={f},hwupload=extra_hw_frames=64"),
         ),
         (HwFamily::Vulkan, _) => (strings(&["-init_hw_device", "vulkan=hw", "-filter_hw_device", "hw"]), format!("format={f},hwupload")),
-        _ => (vec![], format!("format={f}")),
+        // The platform's own device, or a family that is not probed.
+        (HwFamily::Vaapi | HwFamily::Qsv, None) | (HwFamily::Nvenc | HwFamily::Videotoolbox | HwFamily::Amf | HwFamily::Unknown, _) => {
+            (vec![], format!("format={f}"))
+        }
     }
 }
 
@@ -612,7 +618,7 @@ pub fn conversion_args(
 pub fn pass_filters(listed: &[String], dialect: &Dialect, spec: &PassSpec, proven: &[DeviceConversion]) -> Vec<String> {
     let pass = spec.video.as_ref().and_then(|v| match &v.decode {
         Decode::Hardware { device } => v.encoder.family().map(|f| (f, device.as_deref(), ConversionFormat::for_pass(v))),
-        _ => None,
+        Decode::Software | Decode::Unknown => None,
     });
     let ran = |f: HwFamily| {
         pass.is_some_and(|(family, device, format)| {

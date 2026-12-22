@@ -754,6 +754,10 @@ impl Leases {
     /// CRC64-NVMe and then [`Leases::commit`]s; dropping the [`Sealed`]
     /// fails the target.
     ///
+    /// A finish sent again (its connection was lost) while the first one is
+    /// still being checked is refused as [`ErrorKind::Busy`]: sent again
+    /// later, it hears how the first one ended.
+    ///
     /// A target that was sent no block is refused without keeping any
     /// state, except for an empty side stream or a listed zero-length
     /// disc file. An empty video segment is never sealed.
@@ -778,6 +782,9 @@ impl Leases {
         };
         if t.phase == Phase::Committed && t.received == fin.size {
             return Err(LinkError::new(ErrorKind::UploadCommitted, "the target was already committed at this size"));
+        }
+        if t.phase == Phase::Sealed && t.received == fin.size {
+            return Err(LinkError::new(ErrorKind::Busy, "the target's finish is still being checked"));
         }
         if t.phase != Phase::Open {
             return Err(mismatch("the target is no longer open"));
@@ -1455,6 +1462,8 @@ mod tests {
         let fin = UploadFinish { size: 2 * m + 10, crc: 0, blake3: None };
         let sealed = l.seal(&up, &fin).unwrap();
         assert_eq!(l.admit(&up, 2 * m + 10, 1).err().unwrap().kind(), ErrorKind::UploadMismatch, "a sealed target takes no blocks");
+        assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::Busy, "still being checked: ask again");
+        assert_eq!(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch, "another size");
         let renamed = l.commit(sealed, || Ok("renamed")).unwrap();
         assert_eq!(renamed, "renamed");
         assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once; a resent finish is told so");

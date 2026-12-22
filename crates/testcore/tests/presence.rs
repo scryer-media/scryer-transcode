@@ -101,7 +101,7 @@ async fn a_declared_stream_the_program_stream_lacks_is_not_carried() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(all(fixture_has = "mpeg2video", fixture_has = "ac3", under_test_found, under_test_floor)),
-    ignore = "needs the fixture ffmpeg's mpeg2video and ac3 encoders and an ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's mpeg2video and ac3 encoders and an ffmpeg under test at the worker's floor"
 )]
 async fn the_worker_lists_a_linked_title_s_streams() {
     use std::sync::Arc;

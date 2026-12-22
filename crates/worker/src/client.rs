@@ -15,6 +15,7 @@ use scryer_transcode_link::api::{
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::messages::UploadFinish;
+use scryer_transcode_link::read_cause::{UploadFault, UploadFaultKind, UploadStage};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -41,13 +42,26 @@ pub struct Block {
 /// of the worker's `request` timeout.
 pub const DEFAULT_REQUEST: Duration = Duration::from_secs(60);
 
+/// The slowest a core is taken to read an upload back, hash it and sync it
+/// before it answers the finish, in bytes a second. A core on a slow disk or
+/// without optimized hashes is well above it.
+const FINISH_RATE: u64 = 8 << 20;
+
+/// How much longer than any other request the finish of `size` bytes may
+/// take. A core that is gone is noticed by the connection's pings, long
+/// before this runs out.
+fn finish_allowance(size: u64) -> Duration {
+    Duration::from_secs(size.div_ceil(FINISH_RATE))
+}
+
 /// Every request is bounded by `request`. A request that carries no source
 /// or output data must finish within it. A `READ` or an upload block may
 /// take longer as a whole, but every step of it (a slot on the connection,
 /// room to send more, the answer's head, each piece of the answer's body)
 /// must make progress within `request`, so a slow link is not cut off and
 /// a stalled one is. A request that runs out of time fails with
-/// [`ErrorKind::Timeout`].
+/// [`ErrorKind::Timeout`]. An upload's finish gets longer, by its file's
+/// size.
 #[derive(Clone)]
 pub struct Link {
     send: h2::client::SendRequest<Bytes>,
@@ -86,7 +100,125 @@ impl Answer {
     fn reason_is(&self, kind: ErrorKind) -> bool {
         self.reason.as_deref() == Some(kind.code())
     }
+
+    fn refusal(&self) -> Refusal {
+        Refusal { status: self.status, reason: self.reason.as_deref().and_then(ErrorKind::from_code) }
+    }
 }
+
+/// What the core answered instead of taking a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: u16,
+    /// Its `x-reason`, when it is a code this build knows.
+    pub reason: Option<ErrorKind>,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.reason {
+            Some(kind) => write!(f, "{} {}", self.status, kind.code()),
+            None => write!(f, "{} without a reason this worker knows", self.status),
+        }
+    }
+}
+
+/// Why a request that is sent again until it settles did not go through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// The core refused it for good.
+    Refused(Refusal),
+    /// The core still could not take it when patience ran out.
+    Busy(Refusal),
+    /// The last send had no answer in time.
+    TimedOut,
+    /// The connection failed.
+    Connection(ErrorKind),
+    /// What was to be sent could not be read.
+    Source(std::io::ErrorKind),
+    Stopped,
+    /// A fault of the worker's own.
+    Internal,
+}
+
+impl SendError {
+    /// How one send failed: the link's kind of it.
+    fn of(e: &anyhow::Error) -> Self {
+        match e.downcast_ref::<LinkError>().map(LinkError::kind) {
+            Some(ErrorKind::Timeout) => Self::TimedOut,
+            Some(kind) => Self::Connection(kind),
+            None => Self::Internal,
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(answer) => write!(f, "the core refused it with {answer}"),
+            Self::Busy(answer) => write!(f, "the core kept answering {answer}"),
+            Self::TimedOut => f.write_str("the core did not answer in time"),
+            Self::Connection(kind) => write!(f, "the connection failed ({})", kind.code()),
+            Self::Source(kind) => write!(f, "it could not be read ({kind})"),
+            Self::Stopped => f.write_str("the worker stopped sending"),
+            Self::Internal => f.write_str("the worker failed while sending it"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+/// The request of an upload that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sending {
+    /// The block at this offset.
+    Block(u64),
+    /// The finish, of this many bytes.
+    Finish(u64),
+}
+
+/// Why an upload did not complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadError {
+    pub sending: Sending,
+    pub error: SendError,
+}
+
+impl UploadError {
+    fn block(offset: u64, error: SendError) -> Self {
+        Self { sending: Sending::Block(offset), error }
+    }
+
+    /// The failure as it travels.
+    pub fn fault(&self) -> UploadFault {
+        let stage = match self.sending {
+            Sending::Block(_) => UploadStage::Block,
+            Sending::Finish(_) => UploadStage::Finish,
+        };
+        let of = |kind| UploadFault { stage, kind, status: None, reason: None };
+        let answered = |kind, a: Refusal| UploadFault { status: Some(a.status), reason: a.reason, ..of(kind) };
+        match self.error {
+            SendError::Refused(a) => answered(UploadFaultKind::Refused, a),
+            SendError::Busy(a) => answered(UploadFaultKind::Busy, a),
+            SendError::TimedOut => of(UploadFaultKind::TimedOut),
+            SendError::Connection(kind) => UploadFault { reason: Some(kind), ..of(UploadFaultKind::ConnectionFailed) },
+            SendError::Source(_) => of(UploadFaultKind::SourceUnreadable),
+            SendError::Stopped => of(UploadFaultKind::Stopped),
+            SendError::Internal => of(UploadFaultKind::WorkerFailed),
+        }
+    }
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.sending {
+            Sending::Block(offset) => write!(f, "the block at byte {offset}: {}", self.error),
+            Sending::Finish(size) => write!(f, "the finish of {size} bytes: {}", self.error),
+        }
+    }
+}
+
+impl std::error::Error for UploadError {}
 
 /// A failed request that may succeed when sent again, on this connection
 /// or the next one: the connection failed or ran out of time.
@@ -113,6 +245,12 @@ impl Link {
 
     pub fn is_up(&self) -> bool {
         !self.down.is_cancelled()
+    }
+
+    /// This link with `more` time for each request.
+    fn allowing(mut self, more: Duration) -> Self {
+        self.request = self.request.saturating_add(more);
+        self
     }
 
     pub fn request_timeout(&self) -> Duration {
@@ -243,29 +381,38 @@ impl Link {
     /// One request on whichever link is up, sent again after a growing pause
     /// while the connection fails or the core is busy, until `stop` or until
     /// `patience` has passed without an answer that settles it. `settled`
-    /// reads an answer: `Some(Ok)` ends with that value, `Some(Err)` is a
-    /// refusal that sending again will not change, `None` sends again.
+    /// reads an answer: `Settled::Done` ends with that value,
+    /// `Settled::Refused` is a refusal that sending again will not change,
+    /// `Settled::Again` sends again.
     async fn resend<T, F: Future<Output = anyhow::Result<Answer>>>(
         links: &Links,
         stop: &CancellationToken,
         patience: &mut Patience,
         mut send: impl FnMut(Link) -> F,
-        mut settled: impl FnMut(&Answer) -> Option<anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
+        mut settled: impl FnMut(&Answer) -> Settled<T>,
+    ) -> Result<T, SendError> {
         loop {
-            let Some(link) = links.up(stop).await else { bail!("stopped") };
+            let Some(link) = links.up(stop).await else { return Err(SendError::Stopped) };
             let last = match send(link).await {
                 Ok(a) => match settled(&a) {
-                    Some(r) => return r,
-                    None => a.fail("sent again"),
+                    Settled::Done(value) => return Ok(value),
+                    Settled::Refused => return Err(SendError::Refused(a.refusal())),
+                    Settled::Again => SendError::Busy(a.refusal()),
                 },
-                Err(e) if worth_resending(&e) => e,
-                Err(e) => return Err(e),
+                Err(e) if worth_resending(&e) => SendError::of(&e),
+                Err(e) => return Err(SendError::of(&e)),
             };
             patience.wait(stop, last).await?;
             metrics::m::resends().inc();
         }
     }
+}
+
+/// What an answer means for a request that may be sent again.
+enum Settled<T> {
+    Done(T),
+    Refused,
+    Again,
 }
 
 /// First pause before a request is sent again, doubling up to
@@ -294,13 +441,13 @@ impl Patience {
     }
 
     /// Pause before sending again; `last` once out of patience or stopped.
-    async fn wait(&mut self, stop: &CancellationToken, last: anyhow::Error) -> anyhow::Result<()> {
+    async fn wait(&mut self, stop: &CancellationToken, last: SendError) -> Result<(), SendError> {
         if self.since.elapsed() >= self.limit {
-            return Err(last.context(format!("no progress within {:?}", self.limit)));
+            return Err(last);
         }
         let pause = self.pause.min(self.limit.saturating_sub(self.since.elapsed())).max(Duration::from_millis(1));
         tokio::select! {
-            _ = stop.cancelled() => return Err(last.context("stopped")),
+            _ = stop.cancelled() => return Err(SendError::Stopped),
             _ = tokio::time::sleep(pause) => {}
         }
         self.pause = (self.pause * 2).min(RESEND_PAUSE_MAX);
@@ -345,7 +492,7 @@ impl Links {
     /// One upload block, sent again until the core holds it: answered 204,
     /// or refused as below the bytes it already holds in order (the answer
     /// to an earlier send was lost with its connection).
-    pub async fn put_block(&self, job: &str, target: Target, block: Block, stop: &CancellationToken, limit: Duration) -> anyhow::Result<()> {
+    pub async fn put_block(&self, job: &str, target: Target, block: Block, stop: &CancellationToken, limit: Duration) -> Result<(), UploadError> {
         let Block { offset, data, crc } = block;
         let end = offset + data.len() as u64;
         let route = Route::UploadBlock { job: job.into(), target, offset };
@@ -360,13 +507,13 @@ impl Links {
             },
             |a: &Answer| {
                 if a.status == 204 || (a.status == 409 && a.reason_is(ErrorKind::UploadOffset) && a.received.is_some_and(|r| r >= end)) {
-                    Some(Ok(()))
+                    Settled::Done(())
                 } else if a.busy() || (a.status == 409 && a.reason_is(ErrorKind::UploadOffset)) {
                     // Held but not yet in order, or still being written from
                     // an earlier send: settles once the blocks before it are in.
-                    None
+                    Settled::Again
                 } else {
-                    Some(Err(a.fail(&format!("upload {}@{offset}", target.name()))))
+                    Settled::Refused
                 }
             },
         )
@@ -375,36 +522,48 @@ impl Links {
             metrics::m::upload_blocks().inc();
             metrics::m::upload_bytes().add(data.len() as u64);
         }
-        sent
+        sent.map_err(|error| UploadError::block(offset, error))
     }
 
     /// Finish an upload of `size` bytes with CRC `crc`, sent again until the
     /// core answers. A finish the core already committed at this size (its
-    /// answer was lost) counts as accepted, without an `x-keep-from`.
-    pub async fn finish(&self, job: &str, target: Target, size: u64, crc: u64, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
+    /// answer was lost) counts as accepted, without an `x-keep-from`. The
+    /// core checks the whole file before it answers, so both one answer and
+    /// `limit` are given longer the larger the file is.
+    pub async fn finish(&self, job: &str, target: Target, size: u64, crc: u64, stop: &CancellationToken, limit: Duration) -> Result<Option<u64>, UploadError> {
         self.finish_with(job, target, UploadFinish { size, crc, blake3: None }, stop, limit).await
     }
 
-    async fn finish_with(&self, job: &str, target: Target, finish: UploadFinish, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
+    async fn finish_with(
+        &self,
+        job: &str,
+        target: Target,
+        finish: UploadFinish,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<Option<u64>, UploadError> {
         let route = Route::UploadFinish { job: job.into(), target };
-        let body = Bytes::from(serde_json::to_vec(&finish)?);
-        let mut patience = Patience::new(limit);
+        let failed = |error| UploadError { sending: Sending::Finish(finish.size), error };
+        let body = Bytes::from(serde_json::to_vec(&finish).map_err(|_| failed(SendError::Internal))?);
+        let allowance = finish_allowance(finish.size);
+        let mut patience = Patience::new(limit.saturating_add(allowance));
         Link::resend(
             self,
             stop,
             &mut patience,
             |link: Link| {
                 let (route, body) = (route.clone(), body.clone());
-                async move { link.call(&route, &[], body, SMALL_ANSWER).await }
+                async move { link.allowing(allowance).call(&route, &[], body, SMALL_ANSWER).await }
             },
             |a: &Answer| match a.status {
-                204 => Some(Ok(a.keep_from)),
-                409 if a.reason_is(ErrorKind::UploadCommitted) => Some(Ok(None)),
-                _ if a.busy() => None,
-                _ => Some(Err(a.fail(&format!("finish {}", target.name())))),
+                204 => Settled::Done(a.keep_from),
+                409 if a.reason_is(ErrorKind::UploadCommitted) => Settled::Done(None),
+                _ if a.busy() => Settled::Again,
+                _ => Settled::Refused,
             },
         )
         .await
+        .map_err(failed)
     }
 
     /// Upload a scratch file in blocks (each with its CRC64-NVMe, several in
@@ -415,7 +574,14 @@ impl Links {
     /// connection fails is sent again on the next link (see
     /// [`put_block`](Self::put_block)); the upload fails when `limit` passes
     /// without progress, or at `stop`.
-    pub async fn upload(self: &Arc<Self>, job: &str, target: Target, path: &Path, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
+    pub async fn upload(
+        self: &Arc<Self>,
+        job: &str,
+        target: Target,
+        path: &Path,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<Option<u64>, UploadError> {
         let r = self.upload_file(job, target, path, stop, limit).await;
         if r.is_err() {
             metrics::m::upload_failures().inc();
@@ -432,7 +598,7 @@ impl Links {
         size: u64,
         stop: &CancellationToken,
         limit: Duration,
-    ) -> anyhow::Result<Option<u64>> {
+    ) -> Result<Option<u64>, UploadError> {
         let r = self.upload_from(job, target, Arc::new(file), size, stop, limit).await;
         if r.is_err() {
             metrics::m::upload_failures().inc();
@@ -440,14 +606,23 @@ impl Links {
         r
     }
 
-    async fn upload_file(self: &Arc<Self>, job: &str, target: Target, path: &Path, stop: &CancellationToken, limit: Duration) -> anyhow::Result<Option<u64>> {
+    async fn upload_file(
+        self: &Arc<Self>,
+        job: &str,
+        target: Target,
+        path: &Path,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<Option<u64>, UploadError> {
         let path = path.to_owned();
         let (file, size) = tokio::task::spawn_blocking(move || {
             let file = Arc::new(std::fs::File::open(path)?);
             let size = file.metadata()?.len();
             std::io::Result::Ok((file, size))
         })
-        .await??;
+        .await
+        .map_err(|_| UploadError::block(0, SendError::Internal))?
+        .map_err(|e| UploadError::block(0, SendError::Source(e.kind())))?;
         self.upload_from(job, target, file, size, stop, limit).await
     }
 
@@ -459,7 +634,7 @@ impl Links {
         size: u64,
         stop: &CancellationToken,
         limit: Duration,
-    ) -> anyhow::Result<Option<u64>> {
+    ) -> Result<Option<u64>, UploadError> {
         let mut crc = crc64(&[]);
         // Feed the digest in file order, before concurrent sends or retries.
         let mut digest = matches!(target, Target::Disc { .. } | Target::Title { .. }).then(|| Box::new(blake3::Hasher::new()));
@@ -478,7 +653,9 @@ impl Links {
                     }
                     std::io::Result::Ok((buf, digest))
                 })
-                .await??;
+                .await
+                .map_err(|_| UploadError::block(at, SendError::Internal))?
+                .map_err(|e| UploadError::block(at, SendError::Source(e.kind())))?;
                 digest = next_digest;
                 let c = crc64(&buf);
                 crc = crc_turbo::checksum_combine(crc_turbo::CrcAlgorithm::Crc64Nvme, crc, c, len as u64);
@@ -488,12 +665,12 @@ impl Links {
                     let data = Bytes::from(buf);
                     me.put_block(&job, target, Block { offset: at, data: data.clone(), crc: c }, &stop, limit).await?;
                     // The buffer comes back when the connection let go of it.
-                    anyhow::Ok(data.try_into_mut().ok().map(Vec::from))
+                    Ok::<_, UploadError>(data.try_into_mut().ok().map(Vec::from))
                 });
             }
             match puts.join_next().await {
                 None => break,
-                Some(r) => spare.extend(r??),
+                Some(r) => spare.extend(r.map_err(|_| UploadError::block(offset, SendError::Internal))??),
             }
         }
         let blake3 = digest.map(|hash| *hash.finalize().as_bytes());
@@ -512,14 +689,15 @@ impl Links {
         };
         Link::resend(self, stop, &mut patience, send, |a: &Answer| {
             if a.ok() {
-                Some(Ok(true))
+                Settled::Done(true)
             } else if a.busy() {
-                None
+                Settled::Again
             } else {
-                Some(Ok(false))
+                Settled::Done(false)
             }
         })
         .await
+        .map_err(Into::into)
     }
 }
 
@@ -884,6 +1062,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A core that takes minutes to read a large file back is given them:
+    /// one finish, sent once, however long past the request bound and the
+    /// patience of any other request its answer comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_waits_for_a_core_that_checks_a_large_file() {
+        let (link, mut rx) = pair(REQUEST).await;
+        let links = Links::default();
+        links.set(Some(link));
+        let size = 50u64 << 30;
+        let server = tokio::spawn(async move {
+            let (req, mut r) = rx.recv().await.unwrap();
+            let _ = body_of(req.into_body()).await;
+            tokio::time::sleep(finish_allowance(size)).await;
+            r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+            assert!(rx.try_recv().is_err(), "sent once");
+            rx
+        });
+        let start = tokio::time::Instant::now();
+        links.finish("job_1", Target::Disc { run: 1, index: 0 }, size, 0, &CancellationToken::new(), REQUEST).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(6400));
+        server.await.unwrap();
+    }
+
+    /// Each way a request fails is told with the request it was, and a core
+    /// that never answers a small finish is still given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_upload_says_which_request_failed_and_how() {
+        let (link, mut rx) = pair(REQUEST).await;
+        let links = Links::default();
+        links.set(Some(link));
+        let server = tokio::spawn(async move {
+            let mut silent = Vec::new();
+            while let Some((req, mut r)) = rx.recv().await {
+                let job = req.uri().path().split('/').nth(3).unwrap().to_owned();
+                let _ = body_of(req.into_body()).await;
+                match job.as_str() {
+                    "refused" => drop(r.send_response(refusal(413, ErrorKind::UploadQuota, None), true).unwrap()),
+                    "busy" => drop(r.send_response(refusal(503, ErrorKind::Busy, None), true).unwrap()),
+                    _ => silent.push(r),
+                }
+            }
+        });
+        let (stop, target) = (CancellationToken::new(), Target::Disc { run: 1, index: 0 });
+        let refused = Refusal { status: 413, reason: Some(ErrorKind::UploadQuota) };
+        let data = Bytes::from_static(b"data");
+        let block = Block { offset: 8, crc: crc64(&data), data };
+        let e = links.put_block("refused", target, block, &stop, REQUEST).await.unwrap_err();
+        assert_eq!(e, UploadError { sending: Sending::Block(8), error: SendError::Refused(refused) });
+        assert_eq!(e.to_string(), "the block at byte 8: the core refused it with 413 LINK_UPLOAD_QUOTA");
+        for (job, error, line) in [
+            ("refused", SendError::Refused(refused), "the finish of 4 bytes: the core refused it with 413 LINK_UPLOAD_QUOTA"),
+            ("busy", SendError::Busy(Refusal { status: 503, reason: Some(ErrorKind::Busy) }), "the finish of 4 bytes: the core kept answering 503 LINK_BUSY"),
+            ("silent", SendError::TimedOut, "the finish of 4 bytes: the core did not answer in time"),
+        ] {
+            let e = links.finish(job, target, 4, 0, &stop, REQUEST).await.unwrap_err();
+            assert_eq!((e, e.to_string().as_str()), (UploadError { sending: Sending::Finish(4), error }, line));
+        }
+        links.set(None);
+        stop.cancel();
+        let e = links.finish("silent", target, 4, 0, &stop, REQUEST).await.unwrap_err();
+        assert_eq!(e.error, SendError::Stopped);
+        server.abort();
+    }
+
     /// A pass report the core answers as busy is sent again until it is
     /// accepted; a refusal that is not busy ends it as not accepted.
     #[tokio::test(start_paused = true)]
@@ -923,7 +1165,7 @@ mod tests {
         let mut p = Patience::new(Duration::from_secs(5));
         let start = tokio::time::Instant::now();
         let mut waits = 0;
-        while p.wait(&stop, anyhow::anyhow!("x")).await.is_ok() {
+        while p.wait(&stop, SendError::TimedOut).await.is_ok() {
             waits += 1;
             if waits == 3 {
                 p.progressed();

@@ -26,7 +26,7 @@ use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
 };
 use scryer_transcode_link::body::{read_body, send_all};
-use scryer_transcode_link::checkin::{CheckIn, Heartbeat, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode};
+use scryer_transcode_link::checkin::{CheckIn, Heartbeat, JobState, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode, Status};
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
@@ -97,6 +97,18 @@ pub enum Event {
         job: String,
         target: Target,
         offset: u64,
+    },
+    /// An upload's finish is being checked while finishes are held
+    /// ([`TestCore::hold_finishes`]).
+    FinishHeld {
+        job: String,
+        target: Target,
+    },
+    /// An upload's finish was refused with this kind.
+    FinishRefused {
+        job: String,
+        target: Target,
+        kind: ErrorKind,
     },
     Closed,
 }
@@ -207,6 +219,7 @@ struct Shared {
     corrupt_digest: AtomicBool,
     /// Hold one job's uploads, or all of them for an empty id.
     hold_blocks: tokio::sync::watch::Sender<Option<String>>,
+    hold_finishes: tokio::sync::watch::Sender<bool>,
     /// Announced key files by id, and whether to serve their first byte
     /// changed.
     key_files: Mutex<HashMap<String, Bytes>>,
@@ -249,6 +262,7 @@ impl TestCore {
             drop_after_blocks: Default::default(),
             corrupt_digest: Default::default(),
             hold_blocks: tokio::sync::watch::channel(None).0,
+            hold_finishes: tokio::sync::watch::channel(false).0,
             key_files: Default::default(),
             corrupt_key_files: Default::default(),
         });
@@ -311,7 +325,8 @@ impl TestCore {
         *self.shared.drop_after_blocks.lock().unwrap() = Some(n);
     }
 
-    /// Simulate a mismatch in the next whole-file digest, after block CRCs pass.
+    /// Refuse the next finished upload as a whole-file mismatch, after its
+    /// block CRCs passed and whether or not it names a digest.
     pub fn corrupt_next_digest(&self) {
         self.shared.corrupt_digest.store(true, Ordering::SeqCst);
     }
@@ -325,6 +340,13 @@ impl TestCore {
     /// Hold just this job's uploads until released by hold_blocks(false).
     pub fn hold_job(&self, job: &str) {
         self.shared.hold_blocks.send_replace(Some(job.into()));
+    }
+
+    /// Keep checking every finish that arrives from now on, as a core slow
+    /// to read the file back does (each is announced as an
+    /// [`Event::FinishHeld`]), or let them go on.
+    pub fn hold_finishes(&self, on: bool) {
+        self.shared.hold_finishes.send_replace(on);
     }
 
     /// Source reads served so far.
@@ -454,6 +476,35 @@ impl TestCore {
         })
         .await
     }
+
+    /// The worker says it holds `job`, within `limit`. Push the job's pass
+    /// only after this: until then the worker goes on saying so, and what it
+    /// says of the job later ([`Self::wait_released`]) cannot have been said
+    /// before it took it. Events before it are dropped.
+    pub async fn wait_taken(&self, limit: Duration, job: &str) -> Option<()> {
+        self.wait_for(limit, |e| lists_job(&e, job)?.then_some(())).await
+    }
+
+    /// The worker says it no longer holds `job`, within `limit`: the job's
+    /// resource takes the next one. A worker frees a done job's resource only
+    /// once the core has accepted the job's report, so the report alone does
+    /// not say so. Call it after [`Self::wait_taken`] for the same job.
+    /// Events before it are dropped.
+    pub async fn wait_released(&self, limit: Duration, job: &str) -> Option<()> {
+        self.wait_for(limit, |e| (!lists_job(&e, job)?).then_some(())).await
+    }
+}
+
+/// Whether the status in `e` lists `job` as held; `None` for an event that
+/// carries no status. A worker sends its check-ins and heartbeats one after
+/// another, so they arrive in the order they were made.
+fn lists_job(e: &Event, job: &str) -> Option<bool> {
+    let status: &Status = match e {
+        Event::CheckIn(c) => &c.status,
+        Event::Heartbeat(h) => &h.status,
+        _ => return None,
+    };
+    Some(status.jobs.iter().any(|j| matches!(j, JobState::Running { job: held, .. } if held == job)))
 }
 
 impl Shared {
@@ -772,22 +823,25 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             };
             let sealed = match s.leases.seal(&upload, &f) {
                 Ok(x) => x,
-                Err(e) => return refuse(&mut respond, &e),
+                Err(e) => {
+                    refuse(&mut respond, &e)?;
+                    let _ = s.events.send(Event::FinishRefused { job: upload.job().to_string(), target: upload.target(), kind: e.kind() }).await;
+                    return Ok(());
+                }
             };
+            if *s.hold_finishes.borrow() {
+                let _ = s.events.send(Event::FinishHeld { job: upload.job().to_string(), target: upload.target() }).await;
+                let _ = s.hold_finishes.subscribe().wait_for(|held| !held).await;
+            }
             let key = (upload.job().to_string(), upload.target());
             let data = s.uploads.lock().unwrap().remove(&key).unwrap_or_default();
             if data.len() as u64 != f.size || crc64(&data) != f.crc {
                 // Dropping the seal fails the target.
                 return status(&mut respond, 409, Some("TESTCORE_FILE_CRC"));
             }
-            if let Some(digest) = f.blake3 {
-                let mut actual = scryer_transcode_link::blake3_digest(&data);
-                if s.corrupt_digest.swap(false, Ordering::SeqCst) {
-                    actual[0] ^= 1;
-                }
-                if digest != actual {
-                    return status(&mut respond, 409, Some("TESTCORE_FILE_DIGEST"));
-                }
+            let corrupt = s.corrupt_digest.swap(false, Ordering::SeqCst);
+            if corrupt || f.blake3.is_some_and(|digest| digest != scryer_transcode_link::blake3_digest(&data)) {
+                return status(&mut respond, 409, Some("TESTCORE_FILE_DIGEST"));
             }
             // The "rename": the file becomes the job's output only while the
             // lease stands.

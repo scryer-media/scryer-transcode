@@ -21,6 +21,11 @@
 //! (`LINK_UPLOAD_OFFSET`) also carries `x-received`: the bytes the target
 //! holds in order, so a worker resending after a lost answer or a
 //! reconnect goes on from there.
+//!
+//! The core reads a whole upload back before it answers its finish, so the
+//! answer may take minutes for a large file. The worker waits longer the
+//! larger the file is. A finish sent again meanwhile is refused as
+//! `LINK_BUSY`, and once the file is committed as `LINK_UPLOAD_COMMITTED`.
 
 use crate::error::{ErrorKind, LinkError};
 

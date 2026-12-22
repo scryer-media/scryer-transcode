@@ -138,6 +138,10 @@ pub struct OpticalConfig {
     /// one. Test controls, never link arguments.
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake_readers: Option<Vec<FakeReader>>,
+    /// Where a read of the synthetic drive's own navigation blocks, as on a
+    /// device that does not answer. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_gate: Option<FakeGate>,
     /// The synthetic drive's reader of chosen titles: a MakeMKV adapter
     /// whose executable is a stand-in. Test controls, never link arguments.
     #[cfg(any(test, feature = "optical-fake"))]

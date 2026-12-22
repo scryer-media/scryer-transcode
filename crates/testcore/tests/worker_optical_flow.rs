@@ -27,23 +27,26 @@ const S: u64 = 1_000_000;
 const FIRST: &str = "BDMV/STREAM/00001.m2ts";
 const SECOND: &str = "BDMV/STREAM/00002.m2ts";
 
-/// Whether the fixture ffmpeg can make the source and the ffmpeg under
-/// test can make stills and a clip of it.
-const PREVIEWS: bool = cfg!(all(
-    under_test_found,
-    under_test_floor,
-    fixture_has = "libx264",
-    fixture_has = "ac3",
-    under_test_has = "libaom-av1",
-    under_test_muxer = "image2",
-    under_test_muxer = "avif",
-    under_test_has = "libx264",
-    under_test_has = "aac",
-    under_test_filter = "select",
-    under_test_filter = "tile",
-    under_test_filter = "scale",
-    under_test_filter = "format"
-));
+/// What the stills and clip passes need, and whether this build has it: the
+/// fixture ffmpeg makes the source, the ffmpeg under test makes the
+/// previews.
+const PREVIEW_NEEDS: &[(&str, bool)] = &[
+    ("the fixture ffmpeg's libx264 encoder", cfg!(fixture_has = "libx264")),
+    ("the fixture ffmpeg's ac3 encoder", cfg!(fixture_has = "ac3")),
+    ("an ffmpeg under test at the worker's floor", cfg!(under_test_floor)),
+    ("the libaom-av1 encoder", cfg!(under_test_has = "libaom-av1")),
+    ("the rawvideo encoder", cfg!(under_test_has = "rawvideo")),
+    ("the libx264 encoder", cfg!(under_test_has = "libx264")),
+    ("the aac encoder", cfg!(under_test_has = "aac")),
+    ("the select filter", cfg!(under_test_filter = "select")),
+    ("the tile filter", cfg!(under_test_filter = "tile")),
+    ("the concat filter", cfg!(under_test_filter = "concat")),
+    ("the scale filter", cfg!(under_test_filter = "scale")),
+    ("the format filter", cfg!(under_test_filter = "format")),
+    ("the image2 muxer", cfg!(under_test_muxer = "image2")),
+    ("the avif muxer", cfg!(under_test_muxer = "avif")),
+    ("the matroska muxer", cfg!(under_test_muxer = "matroska")),
+];
 
 fn spec(kind: PassKind) -> PassSpec {
     PassSpec {
@@ -98,8 +101,22 @@ async fn uploads_until_report(core: &TestCore, job: &str) -> (Box<PassReport>, V
     (report, uploads)
 }
 
-/// A preview pass over `data`, a job of its own on the preview resource.
-async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+/// A check-in with no job held and the drive ready: the drive takes the next
+/// job. The worker frees it only once the core has accepted the last job's
+/// report. Call it after `wait_taken` for that job, so that a check-in from
+/// before the job cannot answer.
+async fn released(core: &TestCore) {
+    core.wait_for(LIMIT, |e| match e {
+        Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("the pass released its drive");
+}
+
+/// A preview pass over `data`, a job of its own on the preview resource, which
+/// is free again when this returns.
+async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> Vec<(Target, Vec<u8>)> {
     core.add_source(&format!("src-{job}"), data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
@@ -113,28 +130,37 @@ async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (B
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
+    core.wait_taken(LIMIT, job).await.expect("the preview job is held");
     core.push(&pass(job, 1, spec), &[]).await.unwrap();
-    uploads_until_report(core, job).await
+    let (report, uploads) = uploads_until_report(core, job).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    core.wait_released(LIMIT, job).await.expect("the preview resource is free");
+    uploads
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let dir = temp("optical-flow");
+    let lacks: Vec<&str> = PREVIEW_NEEDS.iter().filter(|(_, has)| !has).map(|(need, _)| *need).collect();
+    let can_preview = lacks.is_empty();
     // The synthetic disc: an index and two stream files, the first a
     // playable transport stream when the fixture ffmpeg can make one.
     let slot = dir.join("slot");
     let streams = slot.join("BDMV/STREAM");
     fs::create_dir_all(&streams).unwrap();
     fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
-    let first =
-        if PREVIEWS { fs::read(av_source(&dir, "playable", &["-c:a", "ac3", "-b:a", "192k"], 48000, "ts")).unwrap() } else { vec![0x47; 2 * UPLOAD_BLOCK + 3] };
+    let first = if can_preview {
+        fs::read(av_source(&dir, "playable", &["-c:a", "ac3", "-b:a", "192k"], 48000, "ts")).unwrap()
+    } else {
+        vec![0x47; 2 * UPLOAD_BLOCK + 3]
+    };
     let second = b"second stream".to_vec();
     fs::write(slot.join(FIRST), &first).unwrap();
     fs::write(slot.join(SECOND), &second).unwrap();
 
     let core = TestCore::start().await.unwrap();
     let scratch = dir.join("scratch");
-    let ffmpeg = ffmpeg_under_test().filter(|_| PREVIEWS).unwrap_or_else(|| dir.join("missing-ffmpeg"));
+    let ffmpeg = ffmpeg_under_test().filter(|_| can_preview).unwrap_or_else(|| dir.join("missing-ffmpeg"));
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), ffmpeg);
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
@@ -188,6 +214,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     // Navigation: the listing, with every file at its length.
     let mut source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
     core.push(&drive_job("nav", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "nav").await.expect("the navigation job is held");
     core.push(&pass("nav", 1, spec(PassKind::DiscNavigation)), &[]).await.unwrap();
     let frame = core
         .wait_for(LIMIT, |e| match e {
@@ -210,6 +237,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
         .await
         .expect("the navigation report");
     assert_eq!(end, PassEnd::PassDone);
+    released(&core).await;
 
     // The read: every stream file up as a disc file, in listing order, its
     // bytes and BLAKE3 as on the disc (the core checks the worker's digest
@@ -220,45 +248,37 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let mut read = spec(PassKind::DiscRead);
     read.disc_read = Some(DiscRead { readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv], files });
     core.push(&drive_job("read", source.clone()), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the read job is held");
     core.push(&pass("read", 1, read), &[]).await.unwrap();
     let (report, uploads) = uploads_until_report(&core, "read").await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(report.reader, Some(ReaderKind::FreeMkv));
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassDone }]);
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone)]);
     assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Disc { run: 1, index: 0 }, Target::Disc { run: 1, index: 1 }]);
     for ((_, got), want) in uploads.iter().zip([&first, &second]) {
         assert_eq!(got.len(), want.len());
         assert_eq!(scryer_transcode_link::blake3_digest(got), scryer_transcode_link::blake3_digest(want));
     }
-    core.wait_for(LIMIT, |e| match e {
-        Event::CheckIn(c) if c.status.jobs.is_empty() && c.optical.as_ref()?.drives.iter().any(|d| d.state == DriveState::Ready) => Some(()),
-        _ => None,
-    })
-    .await
-    .expect("the read released its drive");
+    released(&core).await;
 
     // Previews of what was read, where the ffmpeg under test can make them.
-    if PREVIEWS {
+    if can_preview {
         assert!(previews, "the worker offers previews on an ffmpeg that can make them");
         let data = Bytes::from(uploads[0].1.clone());
         let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
         let mut stills = PassSpec { source: source.clone(), ..spec(PassKind::Stills) };
         stills.stills = Some(Stills { frames: vec![S, 3 * S, 5 * S, 8 * S], tile: Some(2), width: Some(64), tonemap: None });
-        let (report, uploads) = preview(&core, "still", &data, stills).await;
-        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        let uploads = preview(&core, "still", &data, stills).await;
         assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Still { run: 1, index: 0 }]);
         assert_eq!(&uploads[0].1[4..12], b"ftypavif", "an AVIF");
         let mut clip = PassSpec { source, ..spec(PassKind::PreviewClip) };
         clip.preview_clip = Some(PreviewClip { start: 2 * S, length: 3 * S, tonemap: None });
-        let (report, uploads) = preview(&core, "clip", &data, clip).await;
-        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        let uploads = preview(&core, "clip", &data, clip).await;
         assert_eq!(uploads.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [Target::Clip { run: 1 }]);
         assert!(uploads[0].1.windows(4).any(|w| w == b"moov"), "an MP4");
         eprintln!("optical flow: the stills and clip passes ran");
     } else {
-        eprintln!(
-            "optical flow: the stills and clip passes were skipped: they need libx264 and ac3 in the fixture ffmpeg, and libaom-av1, libx264, aac, select, tile, scale, format, image2 and avif in the ffmpeg under test"
-        );
+        eprintln!("optical flow: the stills and clip passes were skipped: missing {}", lacks.join(", "));
     }
 
     // Eject: answered, and the fake drive holds the tray open after it. The

@@ -71,4 +71,30 @@ pub(crate) mod testutil {
         std::fs::create_dir_all(&d).unwrap();
         d
     }
+
+    /// A child process, killed and reaped when dropped, a failing test
+    /// included: nothing a test starts outlives it.
+    pub struct Reaped(pub std::process::Child);
+
+    impl Reaped {
+        /// How the child exited, once it has; `None` when it still runs
+        /// after `bound`, a failure bound and never a wait of that length.
+        #[cfg(unix)]
+        pub fn exited(&mut self, bound: std::time::Duration) -> Option<std::process::ExitStatus> {
+            let give_up = std::time::Instant::now() + bound;
+            loop {
+                match self.0.try_wait().unwrap() {
+                    None if std::time::Instant::now() < give_up => std::thread::yield_now(),
+                    status => return status,
+                }
+            }
+        }
+    }
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 }

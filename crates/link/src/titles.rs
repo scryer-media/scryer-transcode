@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use scryer_transcode_command::{MAX_DISC_NUMBER, MAX_READ_TITLES, MAX_TITLE_CLIPS, TitleRequest, TitleSource};
 
 use crate::error::{ErrorKind, LinkError};
+use crate::read_cause::ReadCause;
 
 /// Most titles a scan reports. A Blu-ray holds at most 2000 playlists;
 /// MakeMKV may add clips of their own, and a scan past this is refused, not
@@ -186,6 +187,10 @@ pub struct TitleResult {
     /// The MakeMKV title the request mapped to, for people.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub makemkv_title: Option<u32>,
+    /// Why the title was not sent, where known; `None` with
+    /// [`TitleOutcome::Done`] and from a worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<ReadCause>,
 }
 
 /// Check a report's title results: at most [`MAX_READ_TITLES`], one per
@@ -205,6 +210,9 @@ pub fn validate_results(results: &[TitleResult]) -> Result<(), LinkError> {
         }
         if r.bytes.is_some_and(|b| b > crate::api::MAX_OUTPUT_BYTES) || r.makemkv_title.is_some_and(|t| t > MAX_MAKEMKV_TITLE) {
             return bad();
+        }
+        if let Some(cause) = &r.cause {
+            cause.validate()?;
         }
     }
     Ok(())
@@ -394,11 +402,13 @@ mod tests {
         big.titles[0].source = pl(100_000, None);
         assert!(big.validate().is_err());
 
-        let done = |index| TitleResult { index, outcome: TitleOutcome::Done, unmapped: None, bytes: Some(1), makemkv_title: Some(0) };
+        let done = |index| TitleResult { index, outcome: TitleOutcome::Done, unmapped: None, bytes: Some(1), makemkv_title: Some(0), cause: None };
         assert!(validate_results(&[done(0), done(1)]).is_ok());
         assert!(validate_results(&[done(0), done(0)]).is_err());
+        let past = ReadCause { title: Some(MAX_READ_TITLES as u32), ..ReadCause::new(crate::read_cause::ReadCauseKind::ReaderExited) };
+        assert!(validate_results(&[TitleResult { outcome: TitleOutcome::Failed, cause: Some(past), ..done(0) }]).is_err(), "a cause past its bounds");
         assert!(validate_results(&[done(MAX_READ_TITLES as u32)]).is_err());
-        let unmapped = TitleResult { index: 0, outcome: TitleOutcome::NotMapped, unmapped: None, bytes: None, makemkv_title: None };
+        let unmapped = TitleResult { index: 0, outcome: TitleOutcome::NotMapped, unmapped: None, bytes: None, makemkv_title: None, cause: None };
         assert!(validate_results(&[unmapped.clone()]).is_err(), "not mapped needs a reason");
         assert!(validate_results(&[TitleResult { unmapped: Some(TitleUnmapped::NotListed), ..unmapped }]).is_ok());
         assert!(validate_results(&[TitleResult { unmapped: Some(TitleUnmapped::NotListed), ..done(0) }]).is_err());

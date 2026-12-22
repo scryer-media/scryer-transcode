@@ -247,9 +247,22 @@ mod tests {
         }
     }
 
+    /// A process group a test starts, killed whole and its leader reaped when
+    /// dropped, a failing test included.
+    struct Group(std::process::Child);
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            // SAFETY: only signals the group this test started; its leader is
+            // reaped nowhere else, so the id still names it.
+            unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+
     /// A group leader this test starts, its record, and a pipe whose end
     /// closes when the last process of the group is gone.
-    fn left_reader(tag: &str) -> (PathBuf, std::process::Child, std::fs::File) {
+    fn left_reader(tag: &str) -> (PathBuf, Group, std::fs::File) {
         use std::os::unix::process::CommandExt;
         let run = std::env::temp_dir().join(format!("scryer-txc-left-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&run);
@@ -257,30 +270,33 @@ mod tests {
         // The leader and a process it starts both hold the pipe's write end.
         let mut c = std::process::Command::new("sh");
         c.args(["-c", "sleep 600 & wait"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0);
-        let mut child = c.spawn().unwrap();
-        let out = child.stdout.take().unwrap();
-        assert!(record(&run.join(RECORD), child.id(), "sr0").unwrap(), "the system tells the start time");
-        (run, child, std::fs::File::from(std::os::fd::OwnedFd::from(out)))
+        let mut group = Group(c.spawn().unwrap());
+        let out = group.0.stdout.take().unwrap();
+        assert!(record(&run.join(RECORD), group.0.id(), "sr0").unwrap(), "the system tells the start time");
+        (run, group, std::fs::File::from(std::os::fd::OwnedFd::from(out)))
     }
 
     #[test]
     fn a_reader_left_running_is_ended_with_its_tree() {
-        let (run, mut child, mut out) = left_reader("running");
-        let pid = child.id();
+        let (run, group, mut out) = left_reader("running");
+        let pid = group.0.id();
         match end_left_reader(&run) {
             Left::Ended(r) => assert_eq!((r.pid, r.drive.as_str()), (pid, "sr0")),
             other => panic!("{other:?}"),
         }
-        // Every process of the group is gone: the pipe reads its end.
-        let mut rest = Vec::new();
-        io::Read::read_to_end(&mut out, &mut rest).unwrap();
-        child.wait().unwrap();
+        // Every process of the group is gone: the pipe reads its end. The
+        // bound is for a process left running, whose end is minutes away.
+        let (ended, end) = std::sync::mpsc::channel();
+        let reading = std::thread::spawn(move || ended.send(io::Read::read_to_end(&mut out, &mut Vec::new())));
+        end.recv_timeout(Duration::from_secs(60)).expect("the whole group was ended").unwrap();
+        reading.join().unwrap().unwrap();
+        drop(group);
         let _ = std::fs::remove_dir_all(run);
     }
 
     #[test]
     fn a_record_whose_process_is_gone_or_another_touches_nothing() {
-        let (run, mut child, _out) = left_reader("other");
+        let (run, group, _out) = left_reader("other");
         let recorded = read_record(&run.join(RECORD)).unwrap();
         // The same pid with another start time: a different process.
         std::fs::write(run.join(RECORD), Recorded { start: recorded.start + 1, ..recorded.clone() }.line()).unwrap();
@@ -291,9 +307,7 @@ mod tests {
         assert_eq!(end_left_reader(&run), Left::Gone);
         std::fs::remove_file(run.join(RECORD)).unwrap();
         assert_eq!(end_left_reader(&run), Left::None);
-        // SAFETY: only signals the group this test started.
-        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-        child.wait().unwrap();
+        drop(group);
         let _ = std::fs::remove_dir_all(run);
     }
 }

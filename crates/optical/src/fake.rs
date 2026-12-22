@@ -24,6 +24,7 @@ const ID: &str = "fake";
 #[derive(Clone)]
 pub(crate) struct Fake {
     root: PathBuf,
+    gate: Option<FakeGate>,
     state: Arc<Mutex<State>>,
     changes: watch::Sender<u64>,
 }
@@ -64,8 +65,8 @@ impl Fake {
         Ok(Folder(self.clone()))
     }
 
-    pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root, state: Arc::default(), changes: watch::Sender::default() }
+    pub(crate) fn new(root: PathBuf, gate: Option<FakeGate>) -> Self {
+        Self { root, gate, state: Arc::default(), changes: watch::Sender::default() }
     }
 
     fn notify(&self) {
@@ -179,6 +180,10 @@ impl DiscFolder for Folder {
     }
 
     fn read(&self, path: &str) -> Result<Box<dyn Read>, PassEnd> {
+        if let Some(gate) = self.0.gate.as_ref().filter(|g| g.path == path) {
+            gate.reached.notify_one();
+            tokio::runtime::Handle::current().block_on(gate.open.notified());
+        }
         Tree { root: self.0.root.clone() }.read(path)
     }
 }
@@ -211,7 +216,7 @@ pub struct FakeFaults {
 }
 
 /// The fake reader rings `reached` before copying `path`, then waits for
-/// `open`.
+/// `open`. The fake drive does so before it opens `path` for navigation.
 #[derive(Debug, Clone)]
 pub struct FakeGate {
     pub path: String,

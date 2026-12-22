@@ -597,9 +597,10 @@ fn format_names(text: &str, want: char) -> Vec<String> {
         .collect()
 }
 
-/// `-filters`: ` TS aap  AA->A  Apply ...`.
+/// `-filters`: ` TS aap  AA->A  Apply ...`. A row is known by its pads:
+/// releases before 8.1 print no line of dashes after the legend.
 fn filter_names(text: &str) -> Vec<String> {
-    after_rule(text)
+    text.lines()
         .filter_map(|l| {
             let mut t = l.split_whitespace();
             let (_flags, name, io) = (t.next()?, t.next()?, t.next()?);
@@ -951,6 +952,45 @@ hevc_vaapi AVOptions:
         assert_eq!(bsf_names("Bitstream filters:\naac_adtstoasc\nav1_frame_merge\n\n"), ["aac_adtstoasc", "av1_frame_merge"]);
         let protocols = "Supported file protocols:\nInput:\n  async\n  file\n  pipe\nOutput:\n  file\n  pipe\n  tee\n";
         assert_eq!(protocol_names(protocols), (vec!["async".into(), "file".into(), "pipe".into()], vec!["file".into(), "pipe".into(), "tee".into()]));
+    }
+
+    /// What releases 6 to 9 print around each table: the legends grow and
+    /// lose columns, the line of dashes changes length and, for filters,
+    /// comes only with 8.1. The names are read from each.
+    #[test]
+    fn every_release_shape_of_a_table_reads() {
+        const TWO: &str = " D. = Demuxing supported\n .E = Muxing supported\n";
+        const THREE: &str = " D.. = Demuxing supported\n .E. = Muxing supported\n ..d = Is a device\n";
+        let formats = [
+            ("6", format!("File formats:\n{TWO} --\n D  aa              Audible AA\n  E avif            AVIF\n DE matroska        Matroska\n")),
+            ("7 to 9", format!("Formats:\n{THREE} ---\n D   aa              Audible AA\n  E  avif            AVIF\n DE  matroska        Matroska\n")),
+            ("a longer rule", format!("Formats:\n{THREE} ------\n D   aa              Audible AA\n  E  avif            AVIF\n DE  matroska        Matroska\n")),
+        ];
+        for (release, text) in &formats {
+            assert_eq!(read_muxers(ok(text.as_bytes())).unwrap(), ["avif", "matroska"], "{release}");
+            assert_eq!(read_demuxers(ok(text.as_bytes())).unwrap(), ["aa", "matroska"], "{release}");
+        }
+
+        const PADS: &str =
+            "  A = Audio input/output\n  V = Video input/output\n  N = Dynamic number and/or type of input/output\n  | = Source or sink filter\n";
+        const WITH_COMMANDS: &str = "  T.. = Timeline support\n  .S. = Slice threading\n  ..C = Command support\n";
+        const WITHOUT: &str = "  T. = Timeline support\n  .S = Slice threading\n";
+        let filters = [
+            ("6 and 7", format!("Filters:\n{WITH_COMMANDS}{PADS} TSC scale             V->V       Scale.\n ... buffer            |->V       Buffer.\n")),
+            ("8.0", format!("Filters:\n{WITHOUT}{PADS} TS scale             V->V       Scale.\n .. buffer            |->V       Buffer.\n")),
+            ("8.1 and 9", format!("Filters:\n{WITHOUT}{PADS}  ------\n TS scale             V->V       Scale.\n .. buffer            |->V       Buffer.\n")),
+        ];
+        for (release, text) in &filters {
+            assert_eq!(read_filters(ok(text.as_bytes())).unwrap(), ["scale", "buffer"], "{release}");
+        }
+
+        for rule in [" ------", " -------", " ---"] {
+            let codecs = format!(
+                "Encoders:\n V..... = Video\n .....D = Supports direct rendering method 1\n{rule}\n V....D libaom-av1           libaom AV1 (codec av1)\n"
+            );
+            let names: Vec<String> = read_encoders(ok(codecs.as_bytes())).unwrap().into_iter().map(|e| e.name).collect();
+            assert_eq!(names, ["libaom-av1"], "{rule}");
+        }
     }
 
     #[test]

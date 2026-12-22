@@ -73,10 +73,11 @@ impl Inventory {
         Self { backend: Some(backend), ..Self::default() }
     }
 
-    /// The synthetic drive over `root`, with the fake reader as FreeMKV.
+    /// The synthetic drive over `root`, with the fake reader as FreeMKV. A
+    /// read of the drive's own of the gate's file blocks at it.
     #[cfg(any(test, feature = "optical-fake"))]
-    pub fn fake(root: std::path::PathBuf) -> Self {
-        Self::new(Arc::new(fake::Fake::new(root))).with_readers(vec![Arc::new(FakeReader::new(scryer_transcode_command::ReaderKind::FreeMkv))])
+    pub fn fake(root: std::path::PathBuf, gate: Option<FakeGate>) -> Self {
+        Self::new(Arc::new(fake::Fake::new(root, gate))).with_readers(vec![Arc::new(FakeReader::new(scryer_transcode_command::ReaderKind::FreeMkv))])
     }
 
     /// The macOS drive, through Disk Arbitration and its mounted volume.

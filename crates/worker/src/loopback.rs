@@ -142,6 +142,14 @@ impl RouteHandle {
         self.source_failed.load(Ordering::Acquire)
     }
 
+    /// The route's next ffmpeg is about to start: the one before it is
+    /// served no more, and a connection made before [`Self::set_pid`] names
+    /// the new one waits for it instead of being refused.
+    pub fn starting(&self) {
+        let _ = self.pid.send(None);
+        self.lb.pids.send_modify(|g| *g += 1);
+    }
+
     /// The pass's ffmpeg started: only it is served.
     pub fn set_pid(&self, pid: u32) {
         let _ = self.pid.send(Some(pid));
@@ -376,7 +384,7 @@ async fn peer_closed(s: &TcpStream) {
 mod tests {
     use super::*;
     use crate::cache::{BoxFuture, CacheBounds, SourceRead};
-    use crate::testutil::temp;
+    use crate::testutil::{Reaped, temp};
     use bytes::Bytes;
 
     #[test]
@@ -455,6 +463,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A pass's next ffmpeg can connect before its pid is known: it waits
+    /// for it, and is not refused because the route named the one before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_ffmpeg_on_a_route_waits_for_its_pid() {
+        let shutdown = CancellationToken::new();
+        let lb = Loopback::start(shutdown.clone(), Logger::quiet()).await.unwrap();
+        let d = temp("loopback-next");
+        let cache = cache(&d);
+        let route = lb.register(cache.clone());
+        let path = route.url().split_once(&format!(":{}", lb.port)).unwrap().1.to_string();
+        // The ffmpeg before: another process.
+        route.set_pid(1);
+        route.starting();
+        let port = lb.port;
+        let early = tokio::spawn(async move { get(port, &path).await });
+        until("the early connection waits", || early.is_finished() || lb.pid_waiters.available_permits() < MAX_PID_WAITERS).await;
+        route.set_pid(std::process::id());
+        let got = early.await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 206"), "{got}");
+        assert_eq!(lb.refused.load(Ordering::Relaxed), 0);
+        drop(route);
+        cache.close(true);
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Real time a paused-clock test waits on the kernel, or on the server's
     /// tasks, before it fails.
     const BOUND: Duration = Duration::from_secs(60);
@@ -504,17 +538,6 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < give_up, "{what}");
             tokio::task::yield_now().await;
-        }
-    }
-
-    /// A child process, killed and reaped when dropped, a failing test
-    /// included: nothing it started outlives it.
-    struct Reaped(std::process::Child);
-
-    impl Drop for Reaped {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
         }
     }
 

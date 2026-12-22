@@ -302,8 +302,8 @@ pub mod m {
 
     /// `reason`: a mapped source code: why a pass that named a mapped
     /// source read over the link, or why its mapped read failed.
-    pub fn mapped_fallbacks(reason: &'static str) -> Counter {
-        global().counter("scryer_worker_mapped_fallbacks_total", "Mapped sources not used or failed, by reason.", &[("reason", reason)])
+    pub fn mapped_fallbacks(fault: scryer_transcode_link::mapped::MappedFault) -> Counter {
+        global().counter("scryer_worker_mapped_fallbacks_total", "Mapped sources not used or failed, by reason.", &[("reason", fault.code())])
     }
 
     /// `class`: `ok`, `error` (a non-zero exit) or `signal`.

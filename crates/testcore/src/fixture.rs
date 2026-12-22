@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use scryer_transcode_command::{
     Codecs, Command as PassCommand, Dialect, PassContext, PassSpec, RateControl, Refusal, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, VideoEncoder, X265Speed,
 };
+use scryer_transcode_link::listings::{Query, read_decoders, read_version};
 
+use crate::caps;
 use crate::compose::Quality;
 
 /// A fresh, empty folder under the system temporary folder.
@@ -63,31 +65,23 @@ pub fn ffmpeg_under_test() -> Option<PathBuf> {
 /// The release of the ffmpeg under test, read as the worker reads it.
 /// `None` without one or for a build from git.
 pub fn ffmpeg_release() -> Option<scryer_transcode_link::checkin::FfmpegRelease> {
-    let out = Command::new(ffmpeg_under_test()?).args(["-hide_banner", "-version"]).output().ok()?;
-    scryer_transcode_link::checkin::FfmpegRelease::from_version_line(String::from_utf8_lossy(&out.stdout).lines().next()?)
+    caps::listed(&ffmpeg_under_test()?, Query::Version, read_version).ok()?.release()
 }
 
-/// The encoders an ffmpeg lists, by name.
+/// The encoders an ffmpeg lists, by name, read as the worker reads them.
 pub fn encoders(ffmpeg: &Path) -> Vec<String> {
-    listing(ffmpeg, "-encoders")
+    caps::encoders(ffmpeg).unwrap_or_else(|e| panic!("the encoders of {}: {e:?}", ffmpeg.display()))
 }
 
 /// The decoders an ffmpeg lists, by name.
 pub fn decoders(ffmpeg: &Path) -> Vec<String> {
-    listing(ffmpeg, "-decoders")
+    let listed = caps::listed(ffmpeg, Query::Decoders, read_decoders);
+    listed.unwrap_or_else(|e| panic!("the decoders of {}: {e:?}", ffmpeg.display())).into_iter().map(|d| d.name).collect()
 }
 
-/// The filters an ffmpeg lists, read as the worker reads them.
+/// The filters an ffmpeg lists.
 pub fn filters(ffmpeg: &Path) -> Vec<String> {
-    use scryer_transcode_link::listings::{Output, read_filters};
-    let out = Command::new(ffmpeg).args(["-hide_banner", "-filters"]).output().unwrap_or_else(|e| panic!("ffmpeg -filters: {e}"));
-    read_filters(Some(Output { success: out.status.success(), stdout: &out.stdout })).expect("the filter listing")
-}
-
-/// `-encoders` and `-decoders` print the same table.
-fn listing(ffmpeg: &Path, which: &str) -> Vec<String> {
-    let out = Command::new(ffmpeg).args(["-hide_banner", which]).output().unwrap_or_else(|e| panic!("ffmpeg {which}: {e}"));
-    crate::caps::encoder_names(&String::from_utf8_lossy(&out.stdout))
+    caps::filters(ffmpeg).unwrap_or_else(|e| panic!("the filters of {}: {e:?}", ffmpeg.display()))
 }
 
 /// Which of `wanted` the fixture ffmpeg and the ffmpeg under test lack,
@@ -147,13 +141,14 @@ pub fn video_encoder_under_test() -> VideoEncoder {
 fn video_encoder_name_under_test() -> String {
     let bin = ffmpeg_under_test().expect("no ffmpeg under test");
     let have = encoders(&bin);
-    let pick =
-        match std::env::var("SCRYER_TX_E2E_ENCODER") {
-            Ok(e) if !e.is_empty() => e,
-            _ => crate::caps::VIDEO_ENCODERS.iter().find(|e| have.iter().any(|h| h == *e)).map(|e| e.to_string()).unwrap_or_else(|| {
-                panic!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), crate::caps::VIDEO_ENCODERS.join(", "))
-            }),
-        };
+    let pick = match std::env::var("SCRYER_TX_E2E_ENCODER") {
+        Ok(e) if !e.is_empty() => e,
+        _ => caps::VIDEO_ENCODERS
+            .iter()
+            .find(|e| have.iter().any(|h| h == *e))
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| panic!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), caps::VIDEO_ENCODERS.join(", "))),
+    };
     assert!(have.contains(&pick), "the ffmpeg under test ({}) has no {pick} encoder", bin.display());
     pick
 }

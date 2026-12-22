@@ -29,7 +29,9 @@ use scryer_transcode_link::keys::MakeMkvKey;
 pub(super) const HOME_DIR: &str = "makemkv-home";
 const CONFIG_DIR: &str = ".MakeMKV";
 const SETTINGS: &str = "settings.conf";
-/// The name [`crate::fsx::write_private`] writes before the rename.
+/// The name [`crate::fsx::write_private`] writes before the rename. On Unix
+/// the removal takes it from `C_NAMES`, which a test holds to this one.
+#[cfg(any(not(unix), test))]
 const SETTINGS_TMP: &str = "settings.tmp";
 /// The same names, as the removal on Unix gives them to the system.
 #[cfg(unix)]
