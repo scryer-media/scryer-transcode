@@ -55,9 +55,11 @@ struct Prepared {
 struct Progress {
     before: u64,
     total: u64,
-    notice: Option<(u64, Instant)>,
     /// The most bytes MakeMKV said it had read, of `total`.
     read: u64,
+    /// The last request MakeMKV reads a title for, by its index: it has
+    /// ended for the pass when that title's read has.
+    last: Option<u32>,
 }
 
 impl Worker {
@@ -257,6 +259,21 @@ impl Worker {
     ) -> PassEnd {
         let mapped = titles::map(&read.titles, &scan.report.titles);
         let estimates: BTreeMap<u32, Option<u64>> = scan.report.titles.iter().map(|t| (t.index, t.bytes)).collect();
+        // The scan's estimate of a title, when that is past what was asked for.
+        let too_large = |title: u32, max_bytes: u64| estimates.get(&title).copied().flatten().filter(|bytes| *bytes > max_bytes);
+        progress.last = read
+            .titles
+            .iter()
+            .zip(&mapped)
+            .zip(0..)
+            .filter(|((request, mapping), index)| {
+                !kept.contains_key(index) && mapping.as_ref().is_ok_and(|title| too_large(*title, request.max_bytes).is_none())
+            })
+            .map(|(_, index)| index)
+            .last();
+        if progress.last.is_some() {
+            h.reader.begin(run, progress.total);
+        }
         let mut stopped: Option<PassEnd> = None;
         for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {
             let index = index as u32;
@@ -276,7 +293,7 @@ impl Worker {
                     }
                     Ok(title) => {
                         result.makemkv_title = Some(title);
-                        if let Some(bytes) = estimates.get(&title).copied().flatten().filter(|bytes| *bytes > request.max_bytes) {
+                        if let Some(bytes) = too_large(title, request.max_bytes) {
                             result.outcome = TitleOutcome::TooLarge;
                             told = Some(Why::TooLarge { bytes, max: request.max_bytes, estimate: true });
                         } else {
@@ -286,7 +303,14 @@ impl Worker {
                                     result.bytes = Some(bytes);
                                 }
                                 Ok(Err(outcome)) => result.outcome = outcome,
-                                Err(end) => stopped = Some(end),
+                                Err(end) => {
+                                    // No title after it is read. One that did
+                                    // not stop in time may still run.
+                                    if !matches!(end, PassEnd::PassCancelled | PassEnd::PassStopTimedOut) {
+                                        h.reader.finished();
+                                    }
+                                    stopped = Some(end);
+                                }
                             }
                         }
                     }
@@ -365,7 +389,17 @@ impl Worker {
     ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
         let (events, mut received) = events();
         let (reader, target, scan, folder) = (p.reader.clone(), p.target.clone(), scan.clone(), into.to_path_buf());
-        let work = Work::task(move |stop| reader.read(&target, &scan, title, &folder, max_bytes, events, stop));
+        let ends = (progress.last == Some(index)).then(|| h.reader.clone());
+        let work = Work::task(move |stop| {
+            let read = reader.read(&target, &scan, title, &folder, max_bytes, events, stop);
+            async move {
+                let copy = read.await;
+                if let Some(reader) = ends {
+                    reader.finished();
+                }
+                copy
+            }
+        });
         let (done, preparing) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (d, w) = (done.clone(), preparing.clone());
         let abort = CancellationToken::new();
@@ -375,11 +409,11 @@ impl Worker {
         let copy = loop {
             tokio::select! {
                 copy = &mut supervised => break copy?,
-                Some(event) = received.recv() => self.on_title_event(h, run, event, &done, &preparing, progress),
+                Some(event) = received.recv() => self.on_title_event(h, event, &done, &preparing, progress),
             }
         };
         while let Some(event) = received.try_recv() {
-            self.on_title_event(h, run, event, &done, &preparing, progress);
+            self.on_title_event(h, event, &done, &preparing, progress);
         }
         report.hashes_unverified |= copy.hashes_unverified;
         *why = copy.cause.map(Why::Reader);
@@ -465,7 +499,7 @@ impl Worker {
         Ok(Ok(length))
     }
 
-    fn on_title_event(&self, h: &HeldJob, run: u32, event: ReaderEvent, done: &AtomicU64, preparing: &AtomicU64, progress: &mut Progress) {
+    fn on_title_event(&self, h: &HeldJob, event: ReaderEvent, done: &AtomicU64, preparing: &AtomicU64, progress: &mut Progress) {
         match event {
             ReaderEvent::Preparing => {
                 if done.load(Ordering::Relaxed) == 0 {
@@ -476,13 +510,7 @@ impl Worker {
                 done.fetch_max(bytes_done, Ordering::Relaxed);
                 let read = progress.before.saturating_add(bytes_done).min(progress.total);
                 progress.read = progress.read.max(read);
-                let due = progress.notice.is_none_or(|(previous, at)| {
-                    read > previous && (read == progress.total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS))
-                });
-                if due {
-                    self.notify(Notice::PassProgress { job: h.job.clone(), run, encoded_us: 0, read_bytes: Some(read), total_bytes: Some(progress.total) });
-                    progress.notice = Some((read, Instant::now()));
-                }
+                h.reader.read(read, progress.total);
             }
             // A title read reports no files.
             ReaderEvent::FileDone { .. } => {}

@@ -59,7 +59,6 @@ struct Copying<'a> {
     /// Signs of work before the copy started, for the pre-copy bound.
     preparing: Arc<AtomicU64>,
     removed: u64,
-    notice: Option<(u64, Instant)>,
     /// Why the reader's end is not done, once known.
     why: Option<Why>,
     /// With a read that is kept: it, and what this reader added to it.
@@ -267,7 +266,6 @@ impl Worker {
             done: Arc::default(),
             preparing: Arc::default(),
             removed: 0,
-            notice: None,
             why: None,
             reading,
             taken: BTreeMap::new(),
@@ -379,7 +377,15 @@ impl Worker {
         // while a file goes up.
         let (events, mut received) = events();
         let (target, tree) = (target.clone(), c.tree.clone());
-        let work = Work::task(|stop| adapter.copy(&target, &tree, events, stop));
+        h.reader.begin(run, target.listed_bytes);
+        let work = Work::task(|stop| {
+            let (copy, reader) = (adapter.copy(&target, &tree, events, stop), h.reader.clone());
+            async move {
+                let copied = copy.await;
+                reader.finished();
+                copied
+            }
+        });
         let abort = CancellationToken::new();
         let (done, preparing) = (c.done.clone(), c.preparing.clone());
         let supervised = self.supervise_work(h, "the disc reader", work, &abort, Some(PRE_COPY_STALL), move || {
@@ -423,13 +429,7 @@ impl Worker {
             ReaderEvent::Progress { bytes_done, bytes_total } => {
                 c.done.fetch_max(bytes_done, Ordering::Relaxed);
                 report.peak_scratch_bytes = report.peak_scratch_bytes.max(bytes_done.saturating_sub(c.removed));
-                let due = c.notice.is_none_or(|(previous, at)| {
-                    bytes_done > previous && (bytes_done == bytes_total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS))
-                });
-                if due {
-                    self.notify(Notice::PassProgress { job: h.job.clone(), run, encoded_us: 0, read_bytes: Some(bytes_done), total_bytes: Some(bytes_total) });
-                    c.notice = Some((bytes_done, Instant::now()));
-                }
+                h.reader.read(bytes_done, bytes_total);
                 Ok(())
             }
             ReaderEvent::FileDone { path, bytes_unreadable } => {

@@ -161,6 +161,7 @@ mod keys;
 mod makemkv_key;
 mod optical;
 mod read;
+mod reader_progress;
 mod reading;
 mod titles;
 mod why;
@@ -205,6 +206,8 @@ struct HeldJob {
     /// A mapped read failed in a pass of this job: later passes read over
     /// the link.
     mapped_failed: AtomicBool,
+    /// What the core is told of the reader of a disc read.
+    reader: Arc<reader_progress::ReaderProgress>,
     /// The ffmpeg or other work of the pass that just ended, when it was
     /// stopped and did not end in time; the pass's end hands it to
     /// [`Worker::wait_out`].
@@ -318,7 +321,7 @@ pub struct Worker {
     facts_changed: Notify,
     /// Framed notices for the control stream's request body, while a
     /// session is up.
-    notices: Mutex<Option<mpsc::Sender<Bytes>>>,
+    notices: reader_progress::NoticeQueue,
     /// The link that is up, for everything that outlives a connection.
     links: Arc<Links>,
     /// Disc reads kept until the core has them.
@@ -565,7 +568,7 @@ impl Worker {
             busy: watch::channel(false).0,
             recheck_now: Notify::new(),
             facts_changed: Notify::new(),
-            notices: Mutex::new(None),
+            notices: Arc::default(),
             links: Arc::new(Links::default()),
             kept,
             ledger: Mutex::new(ledger),
@@ -1064,6 +1067,7 @@ impl Worker {
         // log line beside it still says what happened.
         let (ntx, mut nrx) = mpsc::channel::<Bytes>(NOTICE_QUEUE);
         *self.notices.locked() = Some(ntx);
+        self.tell_finished_readers();
         let s = session.clone();
         tokio::spawn(async move {
             loop {
@@ -1097,6 +1101,18 @@ impl Worker {
             }
         }
         Err(anyhow!("control stream ended"))
+    }
+
+    /// The core may not have heard that the reader of a run under way ended:
+    /// the link was down, or it is a core started since.
+    fn tell_finished_readers(&self) {
+        let held: Vec<_> = self.held.locked().by_resource.values().cloned().collect();
+        for h in held {
+            let run = *h.run.borrow();
+            if let Some(run) = run {
+                h.reader.tell_finished_again(run);
+            }
+        }
     }
 
     /// Shutdown with the link up: the passes end and report themselves
@@ -1248,14 +1264,7 @@ impl Worker {
 
     /// Queue a notice for the control stream. Never waits.
     fn notify(&self, n: Notice) {
-        let frame = match encode_notice(&n) {
-            Ok(f) => f,
-            Err(e) => return self.log.warn("worker::link", format!("notice not sent: {e}")),
-        };
-        let sent = self.notices.locked().as_ref().is_some_and(|q| q.try_send(frame).is_ok());
-        if !sent {
-            self.log.warn("worker::link", "notice not sent: the control stream is down or its queue is full");
-        }
+        reader_progress::send_notice(&self.notices, &self.log, &n);
     }
 
     fn job_dir(&self, job: &str) -> PathBuf {
@@ -1655,6 +1664,7 @@ impl Worker {
         let replaced = jobs.by_resource.get(resource).filter(|old| old.running()).cloned();
         let held = Arc::new(HeldJob {
             job: job.clone(),
+            reader: Arc::new(reader_progress::ReaderProgress::new(job.clone(), self.notices.clone(), self.log.clone())),
             source,
             cancel: self.shutdown.child_token(),
             run: watch::channel(None).0,
@@ -2736,7 +2746,7 @@ impl Worker {
                 || watch.activity(cache.served_bytes.load(Ordering::Relaxed)),
                 || {
                     if let Some(encoded_us) = encoded.due(watch.furthest().out_time_us, Instant::now()) {
-                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us, read_bytes: None, total_bytes: None });
+                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us, read_bytes: None, total_bytes: None, reader_phase: None });
                     }
                     std::future::ready(())
                 },

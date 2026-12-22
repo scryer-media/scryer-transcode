@@ -170,6 +170,13 @@ pub enum Notice {
     /// (`out_time_us`, counted from the pass's first output timestamp), in
     /// µs. Sent at most every [`PROGRESS_NOTICE_EVERY_SECS`] and only when it
     /// rose. A core that does not know it ignores it.
+    ///
+    /// A disc read counts `read_bytes` of `total_bytes` instead, and says in
+    /// `reader_phase` whether its reader still runs. The notice that it
+    /// ended is sent as soon as it did, however it ended and however far it
+    /// had read. A read that goes on with another reader is `READER_READING`
+    /// again. Absent from a worker older than the field and from an encode;
+    /// an older core passes it by.
     PassProgress {
         job: String,
         run: u32,
@@ -178,6 +185,8 @@ pub enum Notice {
         read_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reader_phase: Option<ReaderPhase>,
     },
     /// The answer to [`Push::Eject`]. `reason` is there exactly when `ok`
     /// is false; build it with [`Notice::ejected`].
@@ -199,6 +208,22 @@ pub enum Notice {
 
 /// The least time between two [`Notice::PassProgress`] of one pass.
 pub const PROGRESS_NOTICE_EVERY_SECS: u64 = 2;
+
+/// Whether the reader of a disc read still runs, in
+/// [`Notice::PassProgress`]. A released code is never renamed or reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReaderPhase {
+    /// The reader runs, or the read has more for it to read.
+    #[serde(rename = "READER_READING")]
+    Reading,
+    /// The reader's process has ended, well or not. What it read may still
+    /// be on its way to the core.
+    #[serde(rename = "READER_FINISHED")]
+    Finished,
+    /// A phase a newer worker sends that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
 
 /// Why a worker did not take a pushed job. A released code is never renamed
 /// or reused.
@@ -1328,7 +1353,7 @@ mod tests {
             assert_eq!(reader.next_push().unwrap(), Some((push, Bytes::new())));
         }
         for notice in [
-            Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12) },
+            Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12), reader_phase: None },
             Notice::JobRefused { job: "j".into(), reason: JobRefusal::ResourceUnavailable, held: None },
             Notice::Ejected { request: "r".into(), ok: true, reason: None },
             Notice::ejected("r".into(), Err(EjectRefusal::DriveBusy)),
@@ -1338,7 +1363,10 @@ mod tests {
             assert_eq!(reader.next_notice().unwrap(), Some(notice));
         }
         assert!(encode_notice(&Notice::Ejected { request: "r".into(), ok: false, reason: None }).is_err());
-        assert!(encode_notice(&Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(10), total_bytes: Some(5) }).is_err());
+        assert!(
+            encode_notice(&Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(10), total_bytes: Some(5), reader_phase: None })
+                .is_err()
+        );
     }
 
     #[test]
@@ -1541,11 +1569,36 @@ mod tests {
 
     #[test]
     fn pass_progress_round_trips() {
-        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000, read_bytes: None, total_bytes: None };
+        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000, read_bytes: None, total_bytes: None, reader_phase: None };
         let f = encode_notice(&n).unwrap();
         let mut r = NoticeReader::default();
         r.feed(&f);
         assert_eq!(r.next_notice().unwrap(), Some(n));
+    }
+
+    /// The reader's phase is additive: a worker from before it sends none,
+    /// a phase this build does not know keeps the notice, and a core from
+    /// before it reads the rest of the notice.
+    #[test]
+    fn a_readers_phase_travels_as_its_code_beside_the_bytes() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "notice", rename_all = "snake_case")]
+        enum OlderNotice {
+            PassProgress { job: String, run: u32, encoded_us: u64, read_bytes: Option<u64>, total_bytes: Option<u64> },
+        }
+        let notice = |reader_phase| Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12), reader_phase };
+        for (phase, code) in [(ReaderPhase::Reading, "READER_READING"), (ReaderPhase::Finished, "READER_FINISHED")] {
+            let json = serde_json::to_value(notice(Some(phase))).unwrap();
+            assert_eq!(json["reader_phase"], code);
+            let mut r = NoticeReader::default();
+            r.feed(&encode_notice(&notice(Some(phase))).unwrap());
+            assert_eq!(r.next_notice().unwrap(), Some(notice(Some(phase))));
+            let older: OlderNotice = serde_json::from_value(json).unwrap();
+            assert_eq!(older, OlderNotice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12) });
+        }
+        let said = |phase: &str| format!(r#"{{"notice":"pass_progress","job":"j","run":1,"encoded_us":0,"read_bytes":9,"total_bytes":12{phase}}}"#);
+        assert_eq!(serde_json::from_str::<Notice>(&said("")).unwrap(), notice(None));
+        assert_eq!(serde_json::from_str::<Notice>(&said(r#","reader_phase":"READER_LATER""#)).unwrap(), notice(Some(ReaderPhase::Unknown)));
     }
 
     #[test]
