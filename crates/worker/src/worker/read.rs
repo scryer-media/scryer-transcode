@@ -115,6 +115,23 @@ impl Copying<'_> {
             self.unreadable.insert(index as u32, bytes);
         }
     }
+
+    /// What the reader said of file `index`.
+    fn damage(&self, index: u32) -> Damage {
+        self.unreadable.get(&index).map_or(Damage::None, |bytes| Damage::of(*bytes))
+    }
+
+    /// The reader ended: what it said of the files that went up while it ran,
+    /// its `last` word when it ended done. A file accepted from the earlier
+    /// read keeps that read's.
+    fn settle(&mut self, hashes_unverified: bool, last: bool) {
+        for index in (0..self.files.len()).filter(|&i| self.uploaded[i]).map(|i| i as u32) {
+            let damage = self.damage(index);
+            if let Some(reading) = self.reading.as_mut() {
+                reading.settle(index, damage, hashes_unverified, last);
+            }
+        }
+    }
 }
 
 impl Worker {
@@ -449,6 +466,7 @@ impl Worker {
     async fn finish(&self, h: &HeldJob, run: u32, copied: Copied, c: &mut Copying<'_>, report: &mut PassReport) -> PassEnd {
         report.hashes_unverified = copied.hashes_unverified || c.reading.as_ref().is_some_and(|r| r.unverified());
         if copied.end != PassEnd::PassDone {
+            c.settle(copied.hashes_unverified, false);
             c.why = copied.cause.map(Why::Reader);
             return copied.end;
         }
@@ -474,6 +492,7 @@ impl Worker {
                 None => faults[index] = Some(Fault::Unnamed),
             }
         }
+        c.settle(copied.hashes_unverified, true);
         if let Some(at) = AtFault::first((0..).zip(c.files).zip(faults).map(|((index, f), fault)| (index, f.path.as_str(), f.length, fault))) {
             return c.fail(PassEnd::PassReaderFailed, Why::Files(at));
         }
@@ -558,7 +577,8 @@ impl Worker {
     async fn take(&self, h: &HeldJob, index: usize, path: String, c: &mut Copying<'_>) -> Result<(), PassEnd> {
         let Some(reading) = c.reading.as_ref() else { return Err(PassEnd::PassWorkerError) };
         match reading.take_in(index as u32, &c.tree, path, c.files[index].length, &h.cancel).await {
-            Ok(file) => {
+            Ok(mut file) => {
+                file.damage = c.damage(index as u32);
                 c.taken.insert(index as u32, file);
                 Ok(())
             }
@@ -578,7 +598,7 @@ impl Worker {
         if reading.accepted().contains_key(&key) {
             return Ok(());
         }
-        self.send_kept(h, Target::Disc { run, index: key }, key, file, reading).await?;
+        self.send_kept(h, Target::Disc { run, index: key }, key, file, c.kind, reading).await?;
         c.uploaded[index] = true;
         report.reader = Some(c.kind);
         Ok(())
@@ -600,19 +620,14 @@ impl Worker {
                 return end;
             }
         }
-        for (index, file) in &mut c.taken {
-            file.damage = c.unreadable.get(index).map_or(Damage::None, |bytes| Damage::of(*bytes));
+        let mut files = std::mem::take(&mut c.taken);
+        for (index, file) in &mut files {
+            (file.damage, file.hashes_unverified) = (c.damage(*index), hashes_unverified);
         }
-        let (kind, files) = (c.kind, c.taken.clone());
+        c.taken = files.clone();
+        let kind = c.kind;
         let Some(reading) = c.reading.as_mut() else { return PassEnd::PassWorkerError };
-        // A file that went up while the reader ran has its final word now;
-        // one accepted from the earlier read keeps that read's.
-        for (index, file) in &files {
-            if c.uploaded[*index as usize] {
-                reading.settle(*index, file.damage);
-            }
-        }
-        if let Err(ended) = reading.keep(kind, hashes_unverified, files).await {
+        if let Err(ended) = reading.keep(kind, files).await {
             return c.unkept(ended);
         }
         for index in 0..c.files.len() {

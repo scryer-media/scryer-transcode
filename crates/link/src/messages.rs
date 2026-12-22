@@ -805,6 +805,15 @@ pub struct PassReport {
     /// while the pass ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<crate::chunks::KeptUse>,
+    /// With a pass that asked for it (`resume` in [`Push::Pass`]), however it
+    /// ended: how well each file (or title) of the read that the core has
+    /// accepted was read, those of earlier passes included whose report was
+    /// not answered. The core stores them before it answers this report 2xx,
+    /// which is what lets the worker forget them ([`crate::chunks`]). Empty for
+    /// other passes, when nothing was accepted, and from an older worker: a
+    /// file accepted and not named here or before is not known to be good.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<crate::chunks::AcceptedFile>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -945,8 +954,9 @@ fn is_code(c: &str) -> bool {
 /// Longest [`PassReport::detail`], in bytes.
 pub const MAX_DETAIL: usize = 32 * 1024;
 /// Largest encoded [`PassReport`]: room for a detail and an argument list
-/// of quotes and backslashes, problems and one damage record per file.
-pub const MAX_REPORT: usize = (1 << 20) + 48 * scryer_transcode_command::MAX_DISC_FILES;
+/// of quotes and backslashes, problems, and one damage record and one
+/// [`crate::chunks::AcceptedFile`] per file.
+pub const MAX_REPORT: usize = (1 << 20) + (48 + 288) * scryer_transcode_command::MAX_DISC_FILES;
 
 impl PassReport {
     /// Make `detail` fit [`PassReport::validate`]: `\r\n` and lone `\r`
@@ -1037,6 +1047,16 @@ impl PassReport {
             })
         {
             return bad("invalid unreadable files".into());
+        }
+        let mut accepted = std::collections::HashSet::new();
+        if self.accepted.len() > scryer_transcode_command::MAX_DISC_FILES
+            || self.accepted.iter().any(|f| {
+                f.index as usize >= scryer_transcode_command::MAX_DISC_FILES
+                    || !accepted.insert(f.index)
+                    || f.unreadable.and_then(|d| d.bytes).is_some_and(|n| n == 0 || n > crate::api::MAX_OUTPUT_BYTES)
+            })
+        {
+            return bad("invalid accepted files".into());
         }
         if self.guard.as_deref().is_some_and(|g| !is_code(g)) {
             return bad("guard code".into());
@@ -1721,6 +1741,7 @@ mod tests {
             title_scan: None,
             titles: vec![],
             kept: None,
+            accepted: vec![],
         }
     }
 
@@ -1777,6 +1798,48 @@ mod tests {
         r.tried = vec![ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone)];
         assert!(r.validate().is_err(), "a reader that ran is the one named");
         assert!(serde_json::to_value(report("")).unwrap().get("kept").is_none());
+    }
+
+    /// What a report says of the files accepted, on the wire, to and from an
+    /// end that does not know of it.
+    #[test]
+    fn a_report_of_accepted_files_is_additive() {
+        use crate::chunks::{AcceptedFile, FileDamage};
+        let good = AcceptedFile { index: 0, blake3: [7; 32], reader: ReaderKind::FreeMkv, unreadable: None, hashes_unverified: false, provisional: false };
+        let bad = |index, bytes| AcceptedFile { index, unreadable: Some(FileDamage { bytes }), ..good };
+        let mut r = report("");
+        r.end = PassEnd::PassUploadFailed;
+        r.accepted = vec![good, bad(1, Some(4096)), AcceptedFile { hashes_unverified: true, provisional: true, ..bad(2, None) }];
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        let hash = vec![7; 32];
+        let mut json = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            json["accepted"],
+            serde_json::json!([
+                {"index": 0, "blake3": hash, "reader": "free_mkv"},
+                {"index": 1, "blake3": hash, "reader": "free_mkv", "unreadable": {"bytes": 4096}},
+                {"index": 2, "blake3": hash, "reader": "free_mkv", "unreadable": {"bytes": null}, "hashes_unverified": true, "provisional": true},
+            ])
+        );
+        // A newer worker's reader and fields are no reason to refuse it.
+        json["accepted"][0]["reader"] = "a_newer_reader".into();
+        json["accepted"][0]["a_newer_field"] = 1.into();
+        let newer = PassReport::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(newer.accepted[0], AcceptedFile { reader: ReaderKind::Unknown, ..good });
+        // An older worker sends none, and a pass without any names none. An
+        // older core reads past it as this one does past a field it lacks.
+        assert!(serde_json::to_value(report("")).unwrap().get("accepted").is_none());
+        json["a_field_this_core_lacks"] = json["accepted"].take();
+        json.as_object_mut().unwrap().remove("accepted");
+        assert!(PassReport::decode(&serde_json::to_vec(&json).unwrap()).unwrap().accepted.is_empty());
+        for wrong in [vec![good, good], vec![bad(1, Some(0))], vec![AcceptedFile { index: scryer_transcode_command::MAX_DISC_FILES as u32, ..good }]] {
+            r.accepted = wrong;
+            assert!(r.encode().is_err());
+        }
+        // The largest fits.
+        let largest = AcceptedFile { blake3: [255; 32], hashes_unverified: true, provisional: true, ..bad(99_999, Some(crate::api::MAX_OUTPUT_BYTES)) };
+        r.accepted = (0..scryer_transcode_command::MAX_DISC_FILES as u32).map(|index| AcceptedFile { index, ..largest }).collect();
+        assert!(r.encode().unwrap().len() < MAX_REPORT - (1 << 20));
     }
 
     fn scryer_ffmpeg() -> crate::checkin::Ffmpeg {

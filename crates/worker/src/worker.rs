@@ -1238,6 +1238,7 @@ impl Worker {
             title_scan: None,
             titles: vec![],
             kept: None,
+            accepted: vec![],
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1848,6 +1849,7 @@ impl Worker {
                 title_scan: None,
                 titles: vec![],
                 kept: None,
+                accepted: vec![],
             };
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(started) = me.injected_fault(&hh.job) {
@@ -1894,6 +1896,7 @@ impl Worker {
                 title_scan: None,
                 titles: vec![],
                 kept: None,
+                accepted: vec![],
             },
         };
         let stuck = h.stuck.locked().take();
@@ -1961,8 +1964,8 @@ impl Worker {
         };
         let read = reading.locked().take();
         if let Some(read) = read {
-            let delivered = accepted && read.delivered();
-            let _ = tokio::task::spawn_blocking(move || read.close(delivered)).await;
+            // An answered report was heard: the core has what it said.
+            let _ = tokio::task::spawn_blocking(move || read.close(accepted)).await;
         }
         if done && accepted {
             self.forget(&h);
@@ -2077,6 +2080,7 @@ impl Worker {
             title_scan: None,
             titles: vec![],
             kept: None,
+            accepted: vec![],
         }
     }
 
@@ -2179,6 +2183,9 @@ impl Worker {
                     }
                 };
                 report.kept = reading.as_mut().map(|r| r.ended(report.end));
+                if let Some(reading) = reading.as_mut() {
+                    report.accepted = self.said_of_accepted(h, run, reading).await;
+                }
                 *left.locked() = reading;
                 return;
             }
@@ -3218,7 +3225,7 @@ mod tests {
                 std::fs::create_dir_all(read(n)).unwrap();
                 std::fs::write(read(n).join("f0"), [0; 3]).unwrap();
                 let json = format!(
-                    r#"{{"hashes_unverified":false,"used_ms":{},"keep_secs":86400,"reader":{},"files":{{"0":{{"size":3,"crc":0,"damage":"none"}}}}}}"#,
+                    r#"{{"used_ms":{},"keep_secs":86400,"reader":{},"files":{{"0":{{"size":3,"crc":0,"damage":"none"}}}}}}"#,
                     now - 10_000 + n,
                     serde_json::to_string(&scryer_transcode_command::ReaderKind::FreeMkv).unwrap()
                 );

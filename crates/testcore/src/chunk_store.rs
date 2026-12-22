@@ -3,9 +3,10 @@
 //!
 //! A read is one folder named by its [`ReadId`]. File `index` of it is
 //! `<index>.part` while chunks are missing and `<index>.done` once accepted,
-//! beside `<index>.map`, the [`ChunkMap`] of the chunks verified on the disk.
-//! Nothing else is known of a file, so a store opened again on the same folder
-//! answers as the one before it did. The functions block.
+//! beside `<index>.map`, the [`ChunkMap`] of the chunks verified on the disk,
+//! and `<index>.said`, what reports said of how well it was read
+//! ([`AcceptedFile`]). Nothing else is known of a file, so a store opened again
+//! on the same folder answers as the one before it did. The functions block.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -13,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use scryer_transcode_link::accept::{ChunkWrite, HeldFile};
-use scryer_transcode_link::chunks::{ChunkMap, Hash, ReadId, chunk_hash, chunk_span};
-use scryer_transcode_link::{ErrorKind, LinkError};
+use scryer_transcode_link::chunks::{AcceptedFile, ChunkMap, Hash, ReadId, chunk_hash, chunk_span};
+use scryer_transcode_link::{ErrorKind, LinkError, blake3_digest};
 
 /// What became of a chunk that was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,12 +105,62 @@ impl ChunkStore {
     /// Keep `map`: once this returns, a crash leaves this map and not the one
     /// before it, so the bytes it no longer names may be overwritten.
     fn keep(&self, read: ReadId, index: u32, map: &ChunkMap) -> io::Result<()> {
+        self.replace(read, index, "map", &map.encode())
+    }
+
+    fn replace(&self, read: ReadId, index: u32, kind: &str, data: &[u8]) -> io::Result<()> {
         let tmp = self.file(read, index, "tmp");
         let mut f = File::create(&tmp)?;
-        f.write_all(&map.encode())?;
+        f.write_all(data)?;
         f.sync_all()?;
-        fs::rename(tmp, self.file(read, index, "map"))?;
+        fs::rename(tmp, self.file(read, index, kind))?;
         sync_names(&self.folder(read))
+    }
+
+    /// The BLAKE3 file `index` was accepted by, when it is accepted.
+    fn accepted_by(&self, read: ReadId, index: u32) -> io::Result<Option<Hash>> {
+        let done = match fs::metadata(self.file(read, index, "done")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            r => r?,
+        };
+        if done.len() == 0 {
+            return Ok(Some(blake3_digest(&[])));
+        }
+        Ok(ChunkMap::decode(&fs::read(self.file(read, index, "map"))?).and_then(|m| m.root()))
+    }
+
+    /// Store what a report says of the files of `read` it was sent for, before
+    /// it is answered. It counts for a file accepted by the same BLAKE3, and is
+    /// joined to what was said of those bytes before.
+    pub fn note(&self, read: ReadId, said: &[AcceptedFile]) -> Result<(), LinkError> {
+        let _turn = self.turn.lock().unwrap();
+        for new in said {
+            if self.accepted_by(read, new.index).map_err(failed)? != Some(new.blake3) {
+                continue;
+            }
+            let earlier = self.record(read, new.index).map_err(failed)?;
+            let joined = earlier.map_or(*new, |earlier| new.after(&earlier));
+            if earlier != Some(joined) {
+                let json = serde_json::to_vec(&joined).map_err(|e| failed(e.into()))?;
+                self.replace(read, new.index, "said", &json).map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&self, read: ReadId, index: u32) -> io::Result<Option<AcceptedFile>> {
+        match fs::read(self.file(read, index, "said")) {
+            Ok(json) => Ok(serde_json::from_slice(&json).ok()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// How well accepted file `index` was read. `None`: it is not accepted, or
+    /// nobody said, and it is not to be taken for a good one.
+    pub fn said(&self, read: ReadId, index: u32) -> io::Result<Option<AcceptedFile>> {
+        let accepted = self.accepted_by(read, index)?;
+        Ok(self.record(read, index)?.filter(|said| Some(said.blake3) == accepted))
     }
 
     /// An accepted file whose bytes the run that now holds the read is about
@@ -220,10 +271,10 @@ impl HeldFile for Locked<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scryer_transcode_command::ReaderKind;
     use scryer_transcode_link::accept::{Authorized, JobGrant, Leases, UploadLimits};
     use scryer_transcode_link::api::{Route, Target};
-    use scryer_transcode_link::blake3_digest;
-    use scryer_transcode_link::chunks::CHUNK;
+    use scryer_transcode_link::chunks::{CHUNK, FileDamage};
     use scryer_transcode_link::messages::UploadFinish;
 
     const W: &str = "worker-a";
@@ -297,6 +348,43 @@ mod tests {
         fn end(self) {
             fs::remove_dir_all(self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn what_was_said_of_a_file_stays_with_its_bytes() {
+        let (old, new) = (vec![1; 100], vec![2; 100]);
+        let mut c = Core::new("chunk-said", 100);
+        let good = |file: &[u8]| AcceptedFile {
+            index: 0,
+            blake3: blake3_digest(file),
+            reader: ReaderKind::FreeMkv,
+            unreadable: None,
+            hashes_unverified: false,
+            provisional: false,
+        };
+        let bad = AcceptedFile { unreadable: Some(FileDamage { bytes: Some(5) }), ..good(&old) };
+        let said = |c: &Core| c.store.said(c.read, 0).unwrap();
+        c.send(&old, 0).unwrap();
+        c.store.note(c.read, &[bad]).unwrap();
+        c.finish(&old, |f| f).unwrap();
+        assert_eq!(said(&c), None, "said before it was accepted");
+        // An older worker says nothing: the file is accepted and unknown.
+        c.store.note(c.read, &[]).unwrap();
+        assert_eq!(said(&c), None);
+        c.store.note(c.read, &[bad, AcceptedFile { index: 1, ..bad }, good(&new)]).unwrap();
+        assert_eq!((said(&c), c.store.said(c.read, 1).unwrap()), (Some(bad), None));
+        c.store = ChunkStore::open(c.dir.clone()).unwrap();
+        c.store.note(c.read, &[good(&old)]).unwrap();
+        assert_eq!(said(&c), Some(bad), "damage is not taken back");
+        // Other bytes: nothing said of them yet.
+        c.run();
+        c.send(&new, 0).unwrap();
+        assert_eq!(said(&c), None, "in progress again");
+        c.finish(&new, |f| f).unwrap();
+        assert_eq!(said(&c), None);
+        c.store.note(c.read, &[good(&new)]).unwrap();
+        assert_eq!(said(&c), Some(good(&new)));
+        c.end();
     }
 
     #[test]

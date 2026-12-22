@@ -29,7 +29,7 @@ use scryer_transcode_link::api::{
 };
 use scryer_transcode_link::body::{read_body, send_all};
 use scryer_transcode_link::checkin::{CheckIn, Heartbeat, JobState, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode, Status};
-use scryer_transcode_link::chunks::{CHUNK_HASH_HEADER, ReadId, parse_hash_header};
+use scryer_transcode_link::chunks::{AcceptedFile, CHUNK_HASH_HEADER, ReadId, parse_hash_header};
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
@@ -412,6 +412,16 @@ impl TestCore {
     /// Lose everything held of `read`, as a core without its store.
     pub fn forget_read(&self, read: ReadId) -> std::io::Result<()> {
         self.shared.chunks().forget(read)
+    }
+
+    /// Whether file `index` of `read` is accepted.
+    pub fn has_accepted(&self, read: ReadId, index: u32) -> bool {
+        self.shared.chunks().accepted(read, index).is_ok()
+    }
+
+    /// How well accepted file `index` of `read` was read, as reports said.
+    pub fn said(&self, read: ReadId, index: u32) -> std::io::Result<Option<AcceptedFile>> {
+        self.shared.chunks().said(read, index)
     }
 
     /// Open the store of received chunks anew from its folder, as a core
@@ -1086,9 +1096,17 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
                 // Decided before the event goes out: a test that turns
                 // refusals off once it sees the event does not change this
                 // answer, nor end the job behind its back.
-                let refuse = s.refuse_reports.load(Ordering::Relaxed);
+                let refused = s.refuse_reports.load(Ordering::Relaxed);
+                // An answered report is one whose word on its files is stored.
+                let read = s.disc_reads.lock().unwrap().get(&(pass.job().to_string(), pass.run())).copied();
+                if let Some(read) = read.filter(|_| !refused) {
+                    let (store, said) = (s.chunks(), r.accepted.clone());
+                    if let Err(e) = tokio::task::spawn_blocking(move || store.note(read, &said)).await? {
+                        return refuse(&mut respond, &e);
+                    }
+                }
                 let _ = s.events.send(Event::Report { job: pass.job().to_string(), run: pass.run(), report: Box::new(r) }).await;
-                if refuse {
+                if refused {
                     return status(&mut respond, 503, Some("TESTCORE_REPORT_REFUSED"));
                 }
                 // A done pass ends the job here (this core runs one pass per
