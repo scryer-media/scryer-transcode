@@ -2361,7 +2361,12 @@ impl Worker {
                     PassSource::Link { route, .. } => Some(route),
                     PassSource::Mapped(_) => None,
                 };
-                match measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan).await {
+                let scan = measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan);
+                let scan = match h.source.cache() {
+                    Some(cache) => cache.confirming_nothing(scan).await,
+                    None => scan.await,
+                };
+                match scan {
                     Ok(scan) => {
                         measured = scan.resolve(spec);
                         report.fields = Some(scan);
@@ -3053,8 +3058,8 @@ async fn upload_side(
 /// The worker's run folder as a [`SegmentSite`]: each closed segment is
 /// uploaded to the core and, once the core accepted it, removed from the
 /// run folder. A segment the core says the source can be released up to
-/// moves the cache's hold byte; closed segments waiting to go up let the
-/// cache release units it holds for a stuck pass.
+/// moves the cache's hold byte; while none is closed and waiting to go up,
+/// as in a pass that writes no segments, a hold that reads wait on is let go.
 struct UploadSegments<'a> {
     links: &'a Arc<Links>,
     job: &'a str,
@@ -3264,6 +3269,49 @@ mod tests {
             assert!(run.join("v0000.mkv").exists());
             std::fs::remove_dir_all(&scratch).unwrap();
         }
+    }
+
+    /// A source of zeros.
+    struct Zeros;
+    impl SourceRead for Zeros {
+        fn read<'a>(&'a self, _: &'a str, _: u64, length: u64) -> crate::cache::BoxFuture<'a, anyhow::Result<Bytes>> {
+            Box::pin(async move { Ok(Bytes::from(vec![0; length as usize])) })
+        }
+    }
+
+    /// A pass that writes no segments (a copy of streams) confirms none, so
+    /// the hold it starts with never moves. It still reads a source longer
+    /// than the hold may keep on scratch.
+    #[tokio::test]
+    async fn a_pass_without_segments_reads_past_the_hold() {
+        let scratch = crate::testutil::temp("hold-without-segments");
+        let run = scratch.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let units = 2 * crate::cache::hold_cap(bounds.cap_units, bounds.slice_units) as u64;
+        let cache = JobCache::new("job-1", "h", units * UNIT, bounds, scratch.join("s"), Arc::new(Zeros), Logger::quiet());
+        cache.set_hold_byte(Some(0));
+        let (links, stop, abort, watch) = (Arc::new(Links::default()), CancellationToken::new(), CancellationToken::new(), PassWatch::default());
+        let kept = Arc::new(kept::KeptReads::load(&scratch));
+        let site = UploadSegments { links: &links, job: "job-1", run: 1, dir: &run, stop: &stop, limit: LIMIT, cache: &cache, scratch: &scratch, kept: &kept };
+        let how = SegmentWatch { list: None, poll: Duration::from_millis(1), floor_bytes: 0 };
+        let read = async {
+            let mut read = Ok(());
+            for u in 0..units {
+                if let Err(e) = cache.get(u).await {
+                    read = Err(e);
+                    break;
+                }
+            }
+            watch.exited.store(true, Ordering::SeqCst);
+            watch.exit.notify_one();
+            read
+        };
+        let (watched, read) = tokio::time::timeout(LIMIT, async { tokio::join!(watch_segments(&site, how, &watch, &abort), read) }).await.unwrap();
+        watched.unwrap();
+        read.unwrap();
+        cache.close(true);
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 
     const LIMIT: Duration = Duration::from_secs(60);

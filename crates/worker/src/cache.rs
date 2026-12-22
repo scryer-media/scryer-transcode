@@ -479,6 +479,23 @@ impl JobCache {
         self.changed.notify_waiters();
     }
 
+    /// Run `work`, which reads the source and finishes no segment: a hold its
+    /// reads wait on is let go ([`Self::release_if_stuck`]).
+    pub async fn confirming_nothing<T>(self: &Arc<Self>, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        loop {
+            // Listening before the look, so a stop between the two is seen.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            self.release_if_stuck(0);
+            tokio::select! {
+                done = &mut work => return done,
+                _ = changed => {}
+            }
+        }
+    }
+
     /// Write the pinned pre-fetch units to scratch once, so a restarted
     /// worker has them without the core sending them again.
     /// Refused once the cache is closed, so a write cannot recreate the
@@ -1403,6 +1420,25 @@ mod tests {
         cache.release_if_stuck(0);
         tokio::time::timeout(Duration::from_secs(30), reader).await.expect("reader finished").unwrap();
         assert!(cache.peak_held.load(Ordering::Relaxed) as usize <= cache.hold_cap);
+        cache.close(true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Reads that finish no segment go past the bound of a hold.
+    #[tokio::test]
+    async fn work_that_confirms_nothing_reads_past_the_hold() {
+        let d = temp("hold-nothing");
+        let size = 400 * UNIT;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let cache = JobCache::new("sample-job", "h", size, bounds(8), d.join(SPILL_ROOT).join(spill_key("sample-job")), src, Logger::quiet());
+        cache.set_hold_byte(Some(0));
+        let read = cache.confirming_nothing(async {
+            for u in 0..400 {
+                assert_eq!(cache.get(u).await.unwrap().len() as u64, UNIT, "unit {u}");
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), read).await.expect("the reads finish");
+        assert_eq!(cache.hold_released.load(Ordering::Relaxed), 1);
         cache.close(true);
         let _ = std::fs::remove_dir_all(&d);
     }

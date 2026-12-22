@@ -25,7 +25,7 @@ pub trait SegmentSite: Sync {
     fn read_list(&self, list: &str) -> impl Future<Output = String> + Send;
 
     /// `waiting` segments are closed and not yet taken. Called before they
-    /// are taken, at every look.
+    /// are taken, at every look; always 0 for a pass that writes none.
     fn closed_waiting(&self, waiting: usize) {
         let _ = waiting;
     }
@@ -85,6 +85,8 @@ pub async fn watch_segments<S: SegmentSite>(site: &S, how: SegmentWatch<'_>, wat
                 watch.segments_up.fetch_add(size, Ordering::Relaxed);
                 done += 1;
             }
+        } else {
+            site.closed_waiting(0);
         }
         let (now, mut free) = site.measure(how.floor_bytes > 0 && !last).await;
         watch.scratch_now.store(now, Ordering::Relaxed);
@@ -230,6 +232,16 @@ mod tests {
         let (r, ()) = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(run, drive) }).await.expect("the exit ends the watch");
         r.unwrap();
         assert_eq!(*site.taken.lock().unwrap(), vec![(0, "v0000.mkv".into()), (1, "v0001.mkv".into())]);
+    }
+
+    /// A pass that writes no segments never has one waiting, and the site is
+    /// told so: what it holds until a segment is confirmed can go.
+    #[tokio::test]
+    async fn a_pass_without_segments_has_none_waiting() {
+        let (site, watch) = (Script::default(), PassWatch::default());
+        watch.exited.store(true, Ordering::SeqCst);
+        watch_segments(&site, SegmentWatch { list: None, ..HOW }, &watch, &CancellationToken::new()).await.unwrap();
+        assert_eq!(*site.waiting.lock().unwrap(), vec![0]);
     }
 
     #[tokio::test]
