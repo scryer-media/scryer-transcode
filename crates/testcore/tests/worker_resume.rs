@@ -23,9 +23,12 @@ use scryer_transcode_worker::config::{FakeGate, FakeReader, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
-use scryer_transcode_worker::worker::Worker;
+use scryer_transcode_worker::worker::{StartFailure, Worker};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+mod common;
+use common::scratch_let_go;
 
 const LIMIT: Duration = Duration::from_secs(180);
 const SECOND: &str = "BDMV/STREAM/00002.m2ts";
@@ -146,6 +149,7 @@ impl Rig {
             stop.cancel();
             tokio::time::timeout(LIMIT, runner).await.expect("the worker stopped").unwrap().unwrap();
             self.core.wait_for(LIMIT, |e| matches!(e, Event::Closed).then_some(())).await.expect("its connection closed");
+            scratch_let_go(&self.cfg.scratch, LIMIT).await;
         }
     }
 
@@ -600,6 +604,24 @@ async fn damage_no_report_delivered_is_in_the_next_one() {
         rig.keeps_nothing().await;
         rig.end().await;
     }
+}
+
+/// A worker's run has returned and something still holds the worker, as a
+/// task of it that has not ended does: the scratch folder stays its own, and
+/// the next worker starts once that holder is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_worker_lets_go_of_the_scratch_with_its_last_holder() {
+    let mut rig = Rig::new("let-go", reader()).await;
+    rig.stop().await;
+    let stop = CancellationToken::new();
+    let held = Worker::new(rig.cfg.clone(), Logger::quiet(), stop.clone()).await.expect("the first worker let go");
+    stop.cancel();
+    tokio::time::timeout(LIMIT, held.clone().run()).await.expect("the worker stopped").unwrap();
+    let refused = Worker::new(rig.cfg.clone(), Logger::quiet(), CancellationToken::new()).await.err().expect("the scratch folder is held");
+    assert_eq!(refused.downcast_ref::<StartFailure>(), Some(&StartFailure::ScratchLocked));
+    tokio::join!(scratch_let_go(&rig.cfg.scratch, LIMIT), async move { drop(held) });
+    rig.start().await;
+    rig.end().await;
 }
 
 /// The worker is stopped while its reader runs. None of the read is kept, but

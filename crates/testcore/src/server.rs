@@ -12,7 +12,7 @@
 //! worker sends in chunks in a [`ChunkStore`], and hands everything the
 //! worker sends to the test as [`Event`]s.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,6 +113,7 @@ pub enum Event {
         target: Target,
         kind: ErrorKind,
     },
+    /// A connection ended. No check-in or heartbeat of it comes after this.
     Closed,
 }
 
@@ -232,6 +233,8 @@ struct Shared {
     control: Mutex<Option<(usize, mpsc::Sender<Bytes>)>>,
     control_ready: Notify,
     closer: Mutex<Option<(usize, Closer)>>,
+    /// The connections that are up, each by its [`conn_id`].
+    open: Mutex<HashSet<usize>>,
     reads: AtomicU64,
     /// Answer pass reports with 503, so the worker keeps holding the job.
     refuse_reports: AtomicBool,
@@ -302,6 +305,7 @@ impl TestCore {
             control: Default::default(),
             control_ready: Notify::new(),
             closer: Default::default(),
+            open: Default::default(),
             reads: Default::default(),
             refuse_reports: Default::default(),
             refuse_parks: Default::default(),
@@ -668,6 +672,18 @@ impl Shared {
         }
     }
 
+    /// Tell the test what `who` says of itself, unless its connection has
+    /// ended: a request runs in its own task, which can outlive that, and a
+    /// test would take what it says for the next worker's.
+    async fn tell(&self, who: &Accepted, event: impl FnOnce() -> Event) {
+        let Ok(room) = self.events.reserve().await else { return };
+        // Held over the send: `closed` takes it too.
+        let open = self.open.lock().unwrap();
+        if open.contains(&conn_id(who)) {
+            room.send(event());
+        }
+    }
+
     fn keep_logs(&self, worker: &str, records: Vec<Received>, bytes: u64, dropped: u64) {
         let mut logs = self.logs.lock().unwrap();
         let s = logs.entry(worker.to_string()).or_default();
@@ -692,6 +708,7 @@ impl Handler for Shared {
     fn opened(&self, accepted: &Accepted, _peer: &str, closer: Closer) {
         *self.worker.lock().unwrap() = Some(accepted.worker_id.clone());
         *self.closer.lock().unwrap() = Some((conn_id(accepted), closer));
+        self.open.lock().unwrap().insert(conn_id(accepted));
         let _ = self.events.try_send(Event::Connected(accepted.clone()));
     }
 
@@ -732,6 +749,8 @@ impl Handler for Shared {
                 *c = None;
             }
         }
+        let mut open = self.open.lock().unwrap();
+        open.remove(&id);
         let _ = self.events.try_send(Event::Closed);
     }
 }
@@ -809,15 +828,18 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
     match authorized {
         Authorized::CheckIn => match CheckIn::decode_for(&read_body(&mut body, MAX_CHECKIN).await?, &who) {
             Ok(c) => {
-                *s.checkin.lock().unwrap() = Some(c.clone());
-                let _ = s.events.send(Event::CheckIn(Box::new(c))).await;
+                s.tell(&who, || {
+                    *s.checkin.lock().unwrap() = Some(c.clone());
+                    Event::CheckIn(Box::new(c))
+                })
+                .await;
                 status(&mut respond, 204, None)
             }
             Err(e) => refuse(&mut respond, &e),
         },
         Authorized::Heartbeat => match Heartbeat::decode(&read_body(&mut body, MAX_HEARTBEAT).await?) {
             Ok(h) => {
-                let _ = s.events.send(Event::Heartbeat(Box::new(h))).await;
+                s.tell(&who, || Event::Heartbeat(Box::new(h))).await;
                 status(&mut respond, 204, None)
             }
             Err(e) => refuse(&mut respond, &e),
@@ -1118,5 +1140,35 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             }
             Err(e) => refuse(&mut respond, &e),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scryer_transcode_link::version::{Distribution, HelloFacts, Platform, ProtocolRange, Semver};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_says_nothing_of_itself_after_it_closed() {
+        let core = TestCore::start().await.unwrap();
+        let who = Accepted {
+            worker_id: "w".into(),
+            name: "w".into(),
+            enrolled_now: false,
+            protocol: 1,
+            worker_range: ProtocolRange { current: 1, min: 1 },
+            facts: HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: Distribution::Unknown },
+        };
+        let said = || Event::Log { records: vec![], dropped: 0 };
+        core.shared.opened(&who, "test", Closer::default());
+        core.shared.tell(&who, said).await;
+        core.shared.closed(&who);
+        core.shared.tell(&who, said).await;
+        let mut events = core.events.lock().await;
+        assert!(matches!(events.try_recv(), Ok(Event::Connected(_))));
+        assert!(matches!(events.try_recv(), Ok(Event::Log { .. })));
+        assert!(matches!(events.try_recv(), Ok(Event::Closed)));
+        assert!(events.try_recv().is_err(), "nothing after the end");
     }
 }
