@@ -83,6 +83,12 @@ pub mod codes {
     /// A notice the worker sent up the control stream did not decode or
     /// breaks one of its bounds.
     pub const NOTICE_INVALID: &str = "LINK_NOTICE_INVALID";
+    /// A chunk of a disc file is not what its hash says, as it arrived or as
+    /// it was read back from the core's disk. Sent alone again.
+    pub const CHUNK_MISMATCH: &str = "LINK_CHUNK_MISMATCH";
+    /// A finish for a file sent in chunks some of which the core does not
+    /// hold: the worker asks which and sends them.
+    pub const UPLOAD_INCOMPLETE: &str = "LINK_UPLOAD_INCOMPLETE";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -118,6 +124,8 @@ pub mod codes {
         LOG_QUOTA,
         CHECKIN_MISMATCH,
         NOTICE_INVALID,
+        CHUNK_MISMATCH,
+        UPLOAD_INCOMPLETE,
     ];
 }
 
@@ -157,6 +165,8 @@ pub enum ErrorKind {
     LogQuota,
     CheckinMismatch,
     NoticeInvalid,
+    ChunkMismatch,
+    UploadIncomplete,
 }
 
 impl ErrorKind {
@@ -194,6 +204,8 @@ impl ErrorKind {
         Self::LogQuota,
         Self::CheckinMismatch,
         Self::NoticeInvalid,
+        Self::ChunkMismatch,
+        Self::UploadIncomplete,
     ];
 
     pub fn code(self) -> &'static str {
@@ -232,6 +244,8 @@ impl ErrorKind {
             Self::LogQuota => LOG_QUOTA,
             Self::CheckinMismatch => CHECKIN_MISMATCH,
             Self::NoticeInvalid => NOTICE_INVALID,
+            Self::ChunkMismatch => CHUNK_MISMATCH,
+            Self::UploadIncomplete => UPLOAD_INCOMPLETE,
         }
     }
 

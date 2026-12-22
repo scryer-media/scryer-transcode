@@ -235,6 +235,9 @@ pub enum UploadStage {
     /// Every block was accepted.
     #[serde(rename = "UPLOAD_FINISH")]
     Finish,
+    /// Asking which chunks of a file the core holds ([`crate::chunks`]).
+    #[serde(rename = "UPLOAD_ASK")]
+    Ask,
     /// A stage this build does not know.
     #[serde(rename = "UNKNOWN", other)]
     Unknown,
@@ -259,6 +262,9 @@ pub enum UploadFaultKind {
     /// The worker could not read what it was sending.
     #[serde(rename = "UPLOAD_SOURCE_UNREADABLE")]
     SourceUnreadable,
+    /// What the worker kept to send is no longer what it read from the disc.
+    #[serde(rename = "UPLOAD_SOURCE_DAMAGED")]
+    SourceDamaged,
     /// The worker stopped sending.
     #[serde(rename = "UPLOAD_STOPPED")]
     Stopped,
@@ -442,6 +448,7 @@ mod tests {
             (Kind::TimedOut, "UPLOAD_TIMED_OUT"),
             (Kind::ConnectionFailed, "UPLOAD_CONNECTION_FAILED"),
             (Kind::SourceUnreadable, "UPLOAD_SOURCE_UNREADABLE"),
+            (Kind::SourceDamaged, "UPLOAD_SOURCE_DAMAGED"),
             (Kind::Stopped, "UPLOAD_STOPPED"),
             (Kind::WorkerFailed, "UPLOAD_WORKER_FAILED"),
         ] {
@@ -453,6 +460,8 @@ mod tests {
         let json = serde_json::json!({"stage": "UPLOAD_FINISH", "kind": "UPLOAD_BUSY", "status": 503, "reason": "LINK_BUSY"});
         assert_eq!(serde_json::to_value(busy).unwrap(), json);
         assert_eq!(serde_json::from_value::<UploadFault>(json).unwrap(), busy);
+        assert_eq!(serde_json::to_value(UploadStage::Ask).unwrap(), "UPLOAD_ASK");
+        assert_eq!(serde_json::from_str::<UploadStage>(r#""UPLOAD_ASK""#).unwrap(), UploadStage::Ask);
         let newer = r#"{"stage":"UPLOAD_NEW","kind":"UPLOAD_NEW","status":418,"reason":"LINK_NEW"}"#;
         let read: UploadFault = serde_json::from_str(newer).unwrap();
         assert_eq!(read, UploadFault { stage: UploadStage::Unknown, kind: Kind::Unknown, status: Some(418), reason: None });

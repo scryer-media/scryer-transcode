@@ -9,7 +9,8 @@
 //! records ([`log`]); what its ffmpeg lists is read by [`listings`]; the
 //! protocol and worker versions are judged with [`version`]. The
 //! operator's own disc key files reach workers through [`keys`]; why a disc
-//! read did not end done is a [`read_cause`].
+//! read did not end done is a [`read_cause`]. The files of a disc read can
+//! go up in chunks that outlive the run and the job ([`chunks`]).
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -22,6 +23,7 @@ pub mod attachments;
 pub mod body;
 pub mod capabilities;
 pub mod checkin;
+pub mod chunks;
 pub mod crypto;
 pub mod enrol;
 pub mod error;
