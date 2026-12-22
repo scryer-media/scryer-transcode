@@ -27,9 +27,12 @@ use crate::messages::PassEnd::{self, PassDiscTooLarge as TooLarge, PassDiscUnrea
 /// The most clips one menu is drawn from.
 pub const MAX_CLIPS: usize = 64;
 /// The most of one clip that is fetched: its graphics are at its start.
-pub const MAX_CLIP_BYTES: u64 = 32 << 20;
-/// The largest frame.
-pub const MAX_MENU_CLIPS_BYTES: u64 = 128 << 20;
+pub const MAX_CLIP_BYTES: u64 = 8 << 20;
+/// The most clips the menu's reader looks for graphics in. Those of a disc's
+/// episodes can be among them, so each may be longer than is fetched.
+const SEARCHED_CLIPS: u64 = 16;
+/// The largest frame: every clip searched, and their list.
+pub const MAX_MENU_CLIPS_BYTES: u64 = SEARCHED_CLIPS * MAX_CLIP_BYTES + (1 << 20);
 
 /// One clip of the frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
