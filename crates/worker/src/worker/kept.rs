@@ -133,6 +133,20 @@ impl Damage {
     }
 }
 
+/// How far a kept file is known to hold the disc's bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Standing {
+    /// Its reader ended done.
+    #[default]
+    Settled,
+    /// Its reader was done with it and then failed: another read of the disc
+    /// is to give the same bytes.
+    Unconfirmed,
+    /// Another read gave other bytes.
+    Disagrees,
+}
+
 /// A kept file in `read.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Facts {
@@ -149,6 +163,8 @@ struct Facts {
     /// The core accepted it and its data is gone from here.
     #[serde(default)]
     sent: bool,
+    #[serde(default)]
+    standing: Standing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +198,7 @@ pub(super) struct KeptFile {
     pub title: Option<u32>,
     /// The core accepted it and its data is gone from here.
     pub sent: bool,
+    pub standing: Standing,
     pub map: Arc<ChunkMap>,
 }
 
@@ -641,7 +658,10 @@ impl KeptCopy {
             match map.filter(|m| whole && m.whole() && m.size() == f.size) {
                 Some(map) => {
                     let (map, hashes_unverified) = (Arc::new(map), f.hashes_unverified);
-                    files.insert(index, KeptFile { size: f.size, crc: f.crc, damage: f.damage, hashes_unverified, title: f.title, sent: f.sent, map });
+                    files.insert(
+                        index,
+                        KeptFile { size: f.size, crc: f.crc, damage: f.damage, hashes_unverified, title: f.title, sent: f.sent, standing: f.standing, map },
+                    );
                 }
                 None => lost += 1,
             }
@@ -702,7 +722,15 @@ impl KeptCopy {
     }
 
     fn manifest(&self) -> Manifest {
-        let facts = |f: &KeptFile| Facts { size: f.size, crc: f.crc, damage: f.damage, hashes_unverified: f.hashes_unverified, title: f.title, sent: f.sent };
+        let facts = |f: &KeptFile| Facts {
+            size: f.size,
+            crc: f.crc,
+            damage: f.damage,
+            hashes_unverified: f.hashes_unverified,
+            title: f.title,
+            sent: f.sent,
+            standing: f.standing,
+        };
         let files = self.files.iter().map(|(&i, f)| (i, facts(f))).collect();
         let used_ms = crate::logging::now_ms();
         Manifest { reader: self.reader, used_ms, keep_secs: self.keep_secs, files, owed: self.owed.clone() }
@@ -759,14 +787,16 @@ impl KeptCopy {
     /// already. When its room is `done_with`, it stays named and its data goes.
     /// Blocks.
     pub fn accepted(&mut self, index: u32, file: &KeptFile, reader: ReaderKind, done_with: bool) -> io::Result<()> {
-        let provisional = !self.files.contains_key(&index);
+        let named = self.files.get(&index).map(|f| f.standing);
+        let provisional = named.is_none_or(|standing| standing == Standing::Unconfirmed);
         if let Some(blake3) = file.map.root() {
             let (unreadable, hashes_unverified) = (file.damage.told(), file.hashes_unverified);
-            self.note(AcceptedFile { index, blake3, reader, unreadable, hashes_unverified, provisional });
+            let reads_disagree = named == Some(Standing::Disagrees);
+            self.note(AcceptedFile { index, blake3, reader, unreadable, hashes_unverified, provisional, reads_disagree });
         }
         if done_with {
             self.sent(index)
-        } else if provisional && file.damage != Damage::None {
+        } else if named.is_none() && file.damage != Damage::None {
             self.save()
         } else {
             Ok(())
@@ -787,6 +817,26 @@ impl KeptCopy {
         if let Some(&earlier) = self.owed.get(&index) {
             self.note(AcceptedFile { unreadable: damage.told(), hashes_unverified, provisional: !last, ..earlier });
         }
+    }
+
+    /// A second read of kept file `index` ended with it. In memory until the next write.
+    pub fn compared(&mut self, index: u32, compared: Compared) {
+        let Some(file) = self.files.get_mut(&index).filter(|f| f.standing != Standing::Disagrees) else { return };
+        match compared {
+            Compared::Stands { damage, hashes_unverified } => {
+                (file.damage, file.standing) = (damage, Standing::Settled);
+                file.hashes_unverified |= hashes_unverified;
+                let hashes_unverified = file.hashes_unverified;
+                self.settle(index, damage, hashes_unverified, true);
+            }
+            Compared::Other => {
+                (file.damage, file.standing) = (Damage::Unplaced, Standing::Disagrees);
+                if let Some(&earlier) = self.owed.get(&index) {
+                    self.note(AcceptedFile { unreadable: Damage::Unplaced.told(), provisional: false, reads_disagree: true, ..earlier });
+                }
+            }
+        }
+        self.unsaved = true;
     }
 
     /// What is known of the damage of accepted file `index`.
@@ -861,6 +911,17 @@ impl KeptCopy {
     }
 }
 
+/// What a second read of a kept file gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Compared {
+    /// The kept bytes stand, and this is known of them now.
+    Stands {
+        damage: Damage,
+        hashes_unverified: bool,
+    },
+    Other,
+}
+
 /// Why [`take_in`] took nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NotTaken {
@@ -889,7 +950,16 @@ pub(super) fn take_in(dir: &Path, index: u32, tree: &Path, path: &str, length: u
         .and_then(|()| hash(dir, &data, length, stop))
         .and_then(|(map, crc)| write_private(&dir.join(map_name(index)), &map.encode()).map(|()| (map, crc)));
     match taken {
-        Ok((map, crc)) => Ok(KeptFile { size: length, crc, damage: Damage::None, hashes_unverified: false, title: None, sent: false, map: Arc::new(map) }),
+        Ok((map, crc)) => Ok(KeptFile {
+            size: length,
+            crc,
+            damage: Damage::None,
+            hashes_unverified: false,
+            title: None,
+            sent: false,
+            standing: Standing::Settled,
+            map: Arc::new(map),
+        }),
         Err(_) if stop.is_cancelled() => Err(NotTaken::Stopped),
         Err(e) => Err(NotTaken::Scratch(e.kind())),
     }
@@ -899,7 +969,21 @@ pub(super) fn take_in(dir: &Path, index: u32, tree: &Path, path: &str, length: u
 /// synced with its folder.
 fn hash(dir: &Path, name: &str, length: u64, stop: &CancellationToken) -> io::Result<(ChunkMap, u64)> {
     let (file, found) = in_tree::open(dir, name)?;
-    let mut map = ChunkMap::new(length).filter(|_| found == length).ok_or(io::ErrorKind::InvalidData)?;
+    if found != length {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let hashed = hash_open(&file, length, stop)?;
+    drop(file);
+    // Windows syncs only a file opened for writing.
+    let path = dir.join(name);
+    File::options().write(true).open(&path)?.sync_all()?;
+    sync_parent(&path)?;
+    Ok(hashed)
+}
+
+/// The chunk hashes and CRC64-NVMe of the first `length` bytes of `file`.
+pub(super) fn hash_open(file: &File, length: u64, stop: &CancellationToken) -> io::Result<(ChunkMap, u64)> {
+    let mut map = ChunkMap::new(length).ok_or(io::ErrorKind::InvalidData)?;
     let mut buf = Vec::new();
     let mut crc = crc64(&[]);
     for index in 0..map.chunks() {
@@ -908,15 +992,10 @@ fn hash(dir: &Path, name: &str, length: u64, stop: &CancellationToken) -> io::Re
         }
         let (offset, len) = chunk_span(length, index).ok_or(io::ErrorKind::InvalidData)?;
         buf.resize(len.min(CHUNK) as usize, 0);
-        read_exact_at(&file, &mut buf, offset)?;
+        read_exact_at(file, &mut buf, offset)?;
         crc = crc_turbo::checksum_combine(crc_turbo::CrcAlgorithm::Crc64Nvme, crc, crc64(&buf), len);
         map.set(index, chunk_hash(length, index, &buf));
     }
-    drop(file);
-    // Windows syncs only a file opened for writing.
-    let path = dir.join(name);
-    File::options().write(true).open(&path)?.sync_all()?;
-    sync_parent(&path)?;
     Ok((map, crc))
 }
 

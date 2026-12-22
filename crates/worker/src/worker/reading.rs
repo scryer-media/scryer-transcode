@@ -10,12 +10,12 @@
 //! A title is read alone, and leaves this worker's disk as soon as the core
 //! has accepted it, so a pass needs room for one title at a time. A whole-disc
 //! reader reads every file whatever is missing, so its files stay until all of
-//! them are accepted; when one is missing the whole read is taken in anew, and
-//! only the chunks the core does not hold are sent of it.
+//! them are accepted. When some are missing it reads the whole disc again, and
+//! the files kept are compared with what it then reads ([`super::read`]).
 use super::*;
 use scryer_transcode_link::chunks::{AcceptedFile, KeptUse, ReadId, Resume};
 
-use super::kept::{Damage, KeptCopy, KeptError, KeptFile, NotTaken, take_in};
+use super::kept::{Compared, Damage, KeptCopy, KeptError, KeptFile, NotTaken, Standing, take_in};
 use super::why::{Fault, Why};
 use crate::client::{SendError, Sending, Tally, UploadError};
 use scryer_transcode_command::ReaderKind;
@@ -83,6 +83,10 @@ impl Reading {
         self.copy.as_ref().map_or(0, KeptCopy::bytes)
     }
 
+    pub fn has_files(&self) -> bool {
+        self.copy.as_ref().is_some_and(|c| !c.files().is_empty())
+    }
+
     pub fn reader(&self) -> Option<ReaderKind> {
         self.copy.as_ref().and_then(KeptCopy::reader)
     }
@@ -91,9 +95,30 @@ impl Reading {
         &self.accepted
     }
 
-    /// The core has all this pass is to deliver.
+    /// File `index`, when it is kept.
+    pub fn kept(&self, index: u32) -> Option<KeptFile> {
+        self.copy.as_ref().and_then(|c| c.files().get(&index)).cloned()
+    }
+
+    /// Files or titles the pass is to deliver.
+    pub fn of(&self) -> usize {
+        self.of
+    }
+
+    /// The core has all this pass is to deliver, and no other read is to
+    /// confirm any of it.
     pub fn complete(&self) -> bool {
-        self.accepted.len() == self.of
+        let unconfirmed = |c: &KeptCopy| c.files().values().any(|f| f.standing == Standing::Unconfirmed);
+        self.accepted.len() == self.of && !self.copy.as_ref().is_some_and(unconfirmed)
+    }
+
+    /// What a second read of kept file `index` gave. On the disk with the
+    /// next write.
+    pub fn compared(&mut self, index: u32, compared: Compared) {
+        if let Some(copy) = self.copy.as_mut() {
+            copy.compared(index, compared);
+        }
+        self.told(index);
     }
 
     pub fn unverified(&self) -> bool {

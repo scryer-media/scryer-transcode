@@ -108,6 +108,9 @@ pub(super) enum Why {
     Files(AtFault),
     /// The scratch folder is short of room; `free` when it could be asked.
     Room { need: u64, free: Option<u64> },
+    /// It is short of room for the whole disc again beside the `kept` bytes
+    /// of an earlier read, which stay.
+    RereadRoom { need: u64, free: Option<u64>, kept: u64 },
     /// The run's folder for the reader could not be made empty.
     Folder(io::ErrorKind),
     /// Another pass used the kept read for as long as this one waited.
@@ -119,6 +122,9 @@ pub(super) enum Why {
     /// Every file went up, `known` of them with this many unreadable bytes
     /// in all, `unknown` with damage the reader cannot rule out or place.
     Damage { known: usize, bytes: u64, unknown: usize },
+    /// Another read of the disc gave other bytes for `count` of `of` files,
+    /// the first of them `index`.
+    ReadsDisagree { index: u32, count: usize, of: usize },
     /// The disc is not the job's any more; the reader had ended `before`.
     Disc { before: PassEnd },
     /// The title's MKV is, or by MakeMKV's estimate would be, over the cap.
@@ -142,12 +148,19 @@ impl fmt::Display for Why {
             Self::Files(a) => write!(f, "{} of {} listed files not as listed, first {} of {} bytes: {}", a.count, a.of, a.path, a.length, a.fault),
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
             Self::Room { need, free: None } => write!(f, "the scratch folder's free space cannot be read and the read needs {need} bytes"),
+            Self::RereadRoom { need, free, kept } => {
+                let free = free.map_or("an unknown number of".to_owned(), |free| free.to_string());
+                write!(f, "the scratch folder has {free} bytes free and reading the disc again needs {need} beside the {kept} kept of it")
+            }
             Self::Folder(kind) => write!(f, "the reader's folder could not be cleared ({kind})"),
             Self::KeptInUse => f.write_str("another pass still uses what was kept of this read"),
             Self::Upload { index, error } => write!(f, "listed file {index} could not be sent: {error}"),
             Self::Kept { path, kind, .. } => write!(f, "{path} was sent but could not be removed from scratch ({kind})"),
             Self::Damage { known, bytes, unknown } => {
                 write!(f, "every file was sent; {known} with {bytes} unreadable bytes, {unknown} that the reader cannot vouch for")
+            }
+            Self::ReadsDisagree { index, count, of } => {
+                write!(f, "every file was sent; two reads of the disc gave other bytes for {count} of {of} files, first listed file {index}")
             }
             Self::Disc { before } => write!(f, "the disc is no longer the one this job reads; the reader had ended {}", before.code()),
             Self::TooLarge { bytes, max, estimate: true } => write!(f, "MakeMKV estimates {bytes} bytes and at most {max} were asked for"),
@@ -195,11 +208,15 @@ impl Why {
                 ReadCause { file: Some(a.index), count: Some(counted(a.count)), of: Some(counted(a.of)), expected_bytes: Some(a.length), ..a.fault.cause() }
             }
             Self::Room { need, free } => ReadCause { expected_bytes: Some(*need), actual_bytes: *free, ..of(ReadCauseKind::ScratchRoom) },
+            Self::RereadRoom { need, free, .. } => ReadCause { expected_bytes: Some(*need), actual_bytes: *free, ..of(ReadCauseKind::RereadRoom) },
             Self::Folder(_) => of(ReadCauseKind::ScratchFolder),
             Self::KeptInUse => of(ReadCauseKind::KeptInUse),
             Self::Upload { index, error } => ReadCause { file: Some(*index), upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
             Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
+            Self::ReadsDisagree { index, count, of: all } => {
+                ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::ReadsDisagree) }
+            }
             Self::Disc { before } => ReadCause { before: Some(*before), ..of(ReadCauseKind::DiscNotHeld) },
             Self::TooLarge { bytes, max, estimate } => {
                 let kind = if *estimate { ReadCauseKind::TitleEstimateTooLarge } else { ReadCauseKind::TitleTooLarge };
@@ -353,6 +370,11 @@ mod tests {
             (Why::NotStarted, of(ReadCauseKind::ReaderNotStarted)),
             (Why::Room { need: 9, free: Some(3) }, ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::ScratchRoom) }),
             (Why::Room { need: 9, free: None }, ReadCause { expected_bytes: Some(9), ..of(ReadCauseKind::ScratchRoom) }),
+            (
+                Why::RereadRoom { need: 9, free: Some(3), kept: 4 },
+                ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::RereadRoom) },
+            ),
+            (Why::ReadsDisagree { index: 2, count: 1, of: 3 }, ReadCause { file: Some(2), count: Some(1), of: Some(3), ..of(ReadCauseKind::ReadsDisagree) }),
             (Why::Folder(io::ErrorKind::PermissionDenied), of(ReadCauseKind::ScratchFolder)),
             (Why::KeptInUse, of(ReadCauseKind::KeptInUse)),
             (Why::Upload { index: 2, error: refused }, ReadCause { file: Some(2), upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),

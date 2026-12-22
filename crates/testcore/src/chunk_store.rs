@@ -361,6 +361,7 @@ mod tests {
             unreadable: None,
             hashes_unverified: false,
             provisional: false,
+            reads_disagree: false,
         };
         let bad = AcceptedFile { unreadable: Some(FileDamage { bytes: Some(5) }), ..good(&old) };
         let said = |c: &Core| c.store.said(c.read, 0).unwrap();

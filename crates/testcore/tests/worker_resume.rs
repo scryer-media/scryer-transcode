@@ -14,12 +14,12 @@ use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
 use scryer_transcode_link::error::ErrorKind;
-use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
 use scryer_transcode_testcore::chunk_store::Stored;
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{ChunkSeen, Event, TestCore};
-use scryer_transcode_worker::config::{FakeGate, FakeReader, WorkerConfig};
+use scryer_transcode_worker::config::{FakeFaults, FakeGate, FakeReader, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
@@ -174,6 +174,11 @@ impl Rig {
     /// One job with one pass to its report, then the job let go.
     async fn run(&self, job: &str, resume: Option<Resume>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
         self.push(job, resume).await;
+        self.report(job).await
+    }
+
+    /// The report of `job`, whose pass runs, then the job let go.
+    async fn report(&self, job: &str) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
         let mut uploads = Vec::new();
         let report = self
             .core
@@ -261,7 +266,15 @@ impl Rig {
 
 /// What is said of file `index`, read whole by [`reader`] as `data`.
 fn good(index: u32, data: &[u8]) -> AcceptedFile {
-    AcceptedFile { index, blake3: blake3_digest(data), reader: ReaderKind::FreeMkv, unreadable: None, hashes_unverified: false, provisional: false }
+    AcceptedFile {
+        index,
+        blake3: blake3_digest(data),
+        reader: ReaderKind::FreeMkv,
+        unreadable: None,
+        hashes_unverified: false,
+        provisional: false,
+        reads_disagree: false,
+    }
 }
 
 /// The second stream as a reader that could not read its first four bytes
@@ -308,6 +321,11 @@ fn late_reader() -> FakeReader {
 /// Stop before copying `path`; the test rings `open`.
 fn gate(path: &str) -> FakeGate {
     FakeGate { path: path.into(), reached: Arc::default(), open: Arc::default() }
+}
+
+/// A copy that ends `end` just before `path`.
+fn fails_before(path: &str, end: PassEnd) -> FakeFaults {
+    FakeFaults { end_before: Some((path.into(), end)), ..FakeFaults::default() }
 }
 
 const BUSY: UploadFault = UploadFault { stage: UploadStage::Finish, kind: UploadFaultKind::Busy, status: Some(503), reason: Some(ErrorKind::Busy) };
@@ -521,34 +539,23 @@ async fn a_read_whose_job_is_over_stops_and_is_not_kept() {
 }
 
 /// A busy core does not stop the reader. When the reader then fails, its
-/// attempt says both, and the next reader, which has room only because what
-/// the first one left is gone, has its files go up.
+/// attempt says both, and the next run sends what it finished first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_held_back_is_in_the_cause_of_the_reader_that_then_failed() {
-    let (mut failing, mut next) = (reader(), FakeReader::new(ReaderKind::MakeMkv));
-    failing.faults.end_before = Some((SECOND.into(), PassEnd::PassReaderFailed));
-    let start = gate("BDMV/STREAM/00001.m2ts");
-    next.faults.gate = Some(start.clone());
-    let second_reads = next.runs.clone();
-    let rig = Rig::with("held-back", vec![failing, next]).await;
-    fault::set_patience("read", Duration::from_secs(1));
-    let (kept, disc) = (rig.kept(), (first_data().len() + SECOND_DATA.len()) as u64);
-    let taken_in = move || ["f0", "f1"].iter().filter_map(|n| fs::metadata(kept.join(n)).ok()).map(|m| m.len()).sum::<u64>();
-    fault::set_free(&rig.dir.join("scratch").join(WORK_DIR), move || disc - taken_in());
+    let mut failing = reader();
+    failing.script = vec![fails_before(SECOND, PassEnd::PassReaderFailed)];
+    let rig = Rig::new("held-back", failing).await;
+    fault::set_patience("one", Duration::from_secs(1));
     rig.core.busy_chunked_finishes(Some(0));
-    let answers_again = async {
-        tokio::time::timeout(LIMIT, start.reached.notified()).await.expect("the next reader started");
-        rig.core.busy_chunked_finishes(None);
-        start.open.notify_one();
-    };
-    let ((report, uploads), ()) = tokio::join!(rig.run("read", DAY), answers_again);
+    let (report, uploads) = rig.run("one", DAY).await;
+    rig.core.busy_chunked_finishes(None);
+    assert_eq!((report.end, uploads.len()), (PassEnd::PassReaderFailed, 0), "{}", report.detail);
+    assert_eq!(report.tried[0].cause.as_ref().unwrap().upload, Some(BUSY));
+    // What the reader finished goes up first in the next run.
+    let (report, uploads) = rig.run("two", DAY).await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(uploads, whole());
-    let first = &report.tried[0];
-    assert_eq!((first.reader, first.end), (ReaderKind::FreeMkv, PassEnd::PassReaderFailed));
-    assert_eq!(first.cause.as_ref().unwrap().upload, Some(BUSY));
-    assert_eq!(report.tried[1], ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassDone).having_read(disc, disc));
-    assert_eq!((rig.reads(), second_reads.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!(rig.reads(), 2);
     rig.keeps_nothing().await;
     rig.end().await;
 }
@@ -572,21 +579,196 @@ async fn a_busy_core_does_not_cost_the_read() {
     rig.end().await;
 }
 
-/// A reader that did not end done leaves nothing to take up.
+/// A reader failed on the second file: the first is kept and sent, and the
+/// next read of the disc confirms it, a restart of the worker between them or
+/// not. Nothing of it goes up again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_read_that_failed_is_not_kept() {
+async fn a_failed_read_keeps_the_files_it_finished_and_the_next_confirms_them() {
+    for restart in [false, true] {
+        let mut failing = reader();
+        failing.script = vec![fails_before(SECOND, PassEnd::PassReaderReadError)];
+        let mut rig = Rig::new(&format!("reader-failed-{restart}"), failing).await;
+        let (report, uploads) = rig.run("one", DAY).await;
+        assert_eq!(report.end, PassEnd::PassReaderReadError, "{}", report.detail);
+        assert_eq!(uploads, whole()[..1]);
+        // The reader never had its last word on the file that went up.
+        let open = AcceptedFile { provisional: true, ..good(0, &first_data()) };
+        assert_eq!(report.accepted, [open]);
+        assert_eq!(rig.said(2), [Some(open), None]);
+        assert!(!open.whole());
+        assert_eq!(fs::read(rig.kept().join("f0")).unwrap(), first_data());
+        rig.core.take_chunks_seen();
+        if restart {
+            rig.stop().await;
+            rig.start().await;
+        }
+        let (report, _) = rig.run("two", DAY).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        assert_eq!(sent(&rig.core.take_chunks_seen()), all_written()[4..], "only the second file's chunk goes up");
+        assert_eq!(report.kept, Some(KeptUse { files: 1, damaged: 0, chunks_sent: 1, chunks_held: 4 }));
+        assert_eq!(report.accepted, [good(0, &first_data()), good(1, SECOND_DATA)]);
+        assert_eq!(rig.said(2), [Some(good(0, &first_data())), Some(good(1, SECOND_DATA))]);
+        assert_eq!(rig.reads(), 2);
+        rig.keeps_nothing().await;
+        rig.end().await;
+    }
+}
+
+/// Each failed read adds the files it got to; the third completes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_failed_reads_finished_adds_up() {
     let mut failing = reader();
-    failing.faults.end_before = Some((SECOND.into(), PassEnd::PassReaderFailed));
-    let rig = Rig::new("reader-failed", failing).await;
-    let (report, uploads) = rig.run("read", DAY).await;
-    assert_eq!(report.end, PassEnd::PassReaderFailed);
-    assert_eq!(uploads, whole()[..1]);
-    // The reader never had its last word on the file that went up.
-    let open = AcceptedFile { provisional: true, ..good(0, &first_data()) };
-    assert_eq!(report.accepted, [open]);
+    failing.script = vec![fails_before(SECOND, PassEnd::PassReaderReadError), fails_before(THIRD, PassEnd::PassReaderFailed)];
+    let rig = Rig::three("adds-up", failing).await;
+    let open = |f| AcceptedFile { provisional: true, ..f };
+    let (report, _) = rig.run("one", DAY).await;
+    assert_eq!((report.end, report.accepted), (PassEnd::PassReaderReadError, vec![open(good(0, &first_data()))]));
+    let (report, _) = rig.run("two", DAY).await;
+    assert_eq!((report.end, report.accepted), (PassEnd::PassReaderFailed, vec![open(good(0, &first_data())), open(good(1, SECOND_DATA))]));
+    rig.core.take_chunks_seen();
+    let (report, _) = rig.run("three", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(report.accepted, [good(0, &first_data()), good(1, SECOND_DATA), good(2, THIRD_DATA)]);
+    assert_eq!(sent(&rig.core.take_chunks_seen()), [(2, 0, Some(Stored::Written))]);
+    assert_eq!(rig.reads(), 3);
     rig.keeps_nothing().await;
-    assert_eq!(rig.said(2), [Some(open), None]);
-    assert!(!open.whole());
+    rig.end().await;
+}
+
+/// The next read gives other bytes for a kept file: neither is trusted, the
+/// kept one is not replaced, and the other files are as good as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_reads_that_disagree_on_a_file_say_so_and_keep_the_others() {
+    let mut disagreeing = reader();
+    disagreeing.script = vec![fails_before(THIRD, PassEnd::PassReaderFailed), FakeFaults { altered: Some(SECOND.into()), ..FakeFaults::default() }];
+    let rig = Rig::three("disagree", disagreeing).await;
+    rig.run("one", DAY).await;
+    rig.core.take_chunks_seen();
+    let (report, _) = rig.run("two", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+    let doubted = AcceptedFile { reads_disagree: true, unreadable: Some(FileDamage { bytes: None }), ..good(1, SECOND_DATA) };
+    assert_eq!(report.accepted, [good(0, &first_data()), doubted, good(2, THIRD_DATA)]);
+    assert_eq!(report.unreadable, [Unreadable { index: 1, bytes: None }]);
+    let cause = report.tried[0].cause.unwrap();
+    assert_eq!((cause.kind, cause.file, cause.count, cause.of), (ReadCauseKind::ReadsDisagree, Some(1), Some(1), Some(3)));
+    assert_eq!(sent(&rig.core.take_chunks_seen()), [(2, 0, Some(Stored::Written))]);
+    assert_eq!(rig.said(3)[1], Some(doubted));
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// A new copy its reader had trouble with is no reason to doubt the kept one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worse_read_of_a_kept_file_leaves_it_as_good_as_it_was() {
+    let mut worse = reader();
+    worse.script = vec![fails_before(THIRD, PassEnd::PassReaderFailed)];
+    worse.faults.damaged.insert(SECOND.into(), 4);
+    let rig = Rig::three("worse", worse).await;
+    rig.run("one", DAY).await;
+    let (report, _) = rig.run("two", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(report.accepted, [good(0, &first_data()), good(1, SECOND_DATA), good(2, THIRD_DATA)]);
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// A file its reader could not read whole is sent, and not kept: the next
+/// read's copy takes its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_file_of_a_failed_read_is_read_anew() {
+    let mut failing = reader();
+    let mut damaged = fails_before(THIRD, PassEnd::PassReaderReadError);
+    damaged.damaged.insert(SECOND.into(), 4);
+    failing.script = vec![damaged];
+    let rig = Rig::three("damaged-then-whole", failing).await;
+    let (report, _) = rig.run("one", DAY).await;
+    assert_eq!(report.accepted[1], AcceptedFile { provisional: true, ..bad_second() });
+    let (report, _) = rig.run("two", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(rig.said(3), [good(0, &first_data()), good(1, SECOND_DATA), good(2, THIRD_DATA)].map(Some));
+    rig.end().await;
+}
+
+/// A reader that writes in place says nothing when a file is whole: only one
+/// it left for the next is kept, never the last it was writing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_a_reader_that_writes_in_place_the_last_file_is_never_kept() {
+    let mut in_place = FakeReader::new(ReaderKind::MakeMkv);
+    let same = FakeFaults { in_place: true, no_file_events: true, unknown_damage: true, ..FakeFaults::default() };
+    let second = gate(SECOND);
+    in_place.script = vec![FakeFaults { end_before: Some((THIRD.into(), PassEnd::PassReaderReadError)), gate: Some(second.clone()), ..same.clone() }];
+    in_place.faults = same;
+    let rig = Rig::three("in-place", in_place).await;
+    rig.push("one", DAY).await;
+    // The worker has looked at the reader's tree when it passes its progress on.
+    let looked = |e| matches!(e, Event::Notice(Notice::PassProgress { read_bytes: Some(1..), .. })).then_some(());
+    rig.core.wait_for(LIMIT, looked).await.expect("the reader got on");
+    second.open.notify_one();
+    let (report, uploads) = rig.report("one").await;
+    assert_eq!(report.end, PassEnd::PassReaderReadError, "{}", report.detail);
+    assert_eq!(uploads, whole()[..1]);
+    let by = |f| AcceptedFile { reader: ReaderKind::MakeMkv, ..f };
+    assert_eq!(report.accepted, [AcceptedFile { provisional: true, ..by(good(0, &first_data())) }]);
+    rig.core.take_chunks_seen();
+    let (report, _) = rig.run("two", DAY).await;
+    // This reader cannot say what it could not read.
+    let told = |f| AcceptedFile { unreadable: Some(FileDamage { bytes: None }), ..by(f) };
+    assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+    assert_eq!(report.accepted, [told(good(0, &first_data())), told(good(1, SECOND_DATA)), told(good(2, THIRD_DATA))]);
+    assert_eq!(sent(&rig.core.take_chunks_seen()), [(1, 0, Some(Stored::Written)), (2, 0, Some(Stored::Written))]);
+    rig.end().await;
+}
+
+/// A second reader does not follow one that left files, whose own failure is
+/// the pass's end; one that left none is followed as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_left_files_is_the_reads_only_one() {
+    for (fails_at, kept) in [(SECOND, true), ("BDMV/STREAM/00001.m2ts", false)] {
+        let (mut failing, next) = (reader(), FakeReader::new(ReaderKind::MakeMkv));
+        failing.faults = FakeFaults { no_file_events: true, ..fails_before(fails_at, PassEnd::PassReaderFailed) };
+        let next_reads = next.runs.clone();
+        let rig = Rig::with(&format!("only-{kept}"), vec![failing, next]).await;
+        let (report, _) = rig.run("read", DAY).await;
+        let expected = if kept { (PassEnd::PassReaderFailed, 0, Some(ReaderKind::FreeMkv)) } else { (PassEnd::PassDone, 1, Some(ReaderKind::MakeMkv)) };
+        assert_eq!((report.end, next_reads.load(Ordering::SeqCst), report.reader), expected, "{}", report.detail);
+        rig.end().await;
+    }
+}
+
+/// A read that is short of room for the disc beside what is kept says so,
+/// starts no reader, and what is kept stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disc_read_again_without_room_for_it_keeps_what_was_read() {
+    let mut failing = reader();
+    failing.script = vec![fails_before(SECOND, PassEnd::PassReaderReadError)];
+    let rig = Rig::new("reread-room", failing).await;
+    let (first, disc) = (first_data().len() as u64, (first_data().len() + SECOND_DATA.len()) as u64);
+    let (kept, short) = (rig.kept(), Arc::new(AtomicU64::new(1)));
+    let more = short.clone();
+    fault::set_free(&rig.dir.join("scratch").join(WORK_DIR), move || disc + fs::metadata(kept.join("f0")).map_or(first, |_| 0) - more.load(Ordering::SeqCst));
+    rig.run("one", DAY).await;
+    let (report, _) = rig.run("two", DAY).await;
+    assert_eq!(report.end, PassEnd::PassScratchLow, "{}", report.detail);
+    let cause = report.read_cause.unwrap();
+    assert_eq!((cause.kind, cause.expected_bytes, cause.actual_bytes), (ReadCauseKind::RereadRoom, Some(disc), Some(disc - 1)));
+    assert_eq!(rig.reads(), 1);
+    assert_eq!(fs::read(rig.kept().join("f0")).unwrap(), first_data());
+    short.store(0, Ordering::SeqCst);
+    let (report, _) = rig.run("three", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// The disc that failed its hash check may be wrong in any file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_that_failed_its_hash_check_keeps_nothing() {
+    let mut failing = reader();
+    failing.faults = fails_before(SECOND, PassEnd::PassReaderHashMismatch);
+    let rig = Rig::new("hash-mismatch", failing).await;
+    let (report, _) = rig.run("read", DAY).await;
+    assert_eq!(report.end, PassEnd::PassReaderHashMismatch);
+    rig.keeps_nothing().await;
     rig.end().await;
 }
 

@@ -235,7 +235,7 @@ impl Worker {
                 Some(event) = received.recv() => match event {
                     ReaderEvent::Preparing => { preparing.fetch_add(1, Ordering::Relaxed); }
                     // A scan copies nothing.
-                    ReaderEvent::Progress { .. } | ReaderEvent::FileDone { .. } => {}
+                    ReaderEvent::Progress { .. } | ReaderEvent::FileDone { .. } | ReaderEvent::Suspect(_) => {}
                 },
             }
         };
@@ -517,8 +517,8 @@ impl Worker {
                 progress.read = progress.read.max(read);
                 h.reader.read(read, progress.total);
             }
-            // A title read reports no files.
-            ReaderEvent::FileDone { .. } => {}
+            // A title read reports no files, and a title that fails is not kept.
+            ReaderEvent::FileDone { .. } | ReaderEvent::Suspect(_) => {}
         }
     }
 

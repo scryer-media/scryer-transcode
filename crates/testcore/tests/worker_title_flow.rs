@@ -483,6 +483,7 @@ async fn titles_need_room_for_one_at_a_time() {
             unreadable: Some(FileDamage { bytes: None }),
             hashes_unverified: false,
             provisional: false,
+            reads_disagree: false,
         };
         assert_eq!(report.accepted, (0..sent).map(held).collect::<Vec<_>>(), "{job}");
         assert_eq!(said, if refuse.is_some() { vec![None, None] } else { report.accepted.iter().copied().map(Some).collect() }, "{job}");
