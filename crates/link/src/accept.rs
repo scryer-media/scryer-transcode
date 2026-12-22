@@ -1160,7 +1160,9 @@ where
         }
     }
     conn.abrupt_shutdown(h2::Reason::NO_ERROR);
-    let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
+    // The goodbye waits behind whatever the worker has not read: one that
+    // stopped reading does not hold the connection open past this.
+    let _ = tokio::time::timeout(limits.ping_timeout, std::future::poll_fn(|cx| conn.poll_closed(cx))).await;
 }
 
 /// Tells the handler that a connection ended when it is dropped.
@@ -1646,5 +1648,58 @@ mod tests {
         });
         assert_eq!(r.unwrap_err().kind(), ErrorKind::LeaseUnknown);
         assert!(!ran);
+    }
+
+    struct OneWorker;
+
+    impl ServerPolicy for OneWorker {
+        fn lookup(&self, _: &str) -> crate::handshake::WorkerRecord {
+            crate::handshake::WorkerRecord::Unknown
+        }
+        fn enrol(&self, _: &str, _: &[u8], _: &str) -> Result<(), ErrorKind> {
+            Ok(())
+        }
+    }
+
+    /// Answers every request with more than the transport holds.
+    struct LargeAnswers;
+
+    impl Handler for LargeAnswers {
+        fn request(self: Arc<Self>, _: Arc<Accepted>, _: http::Request<h2::RecvStream>, mut respond: h2::server::SendResponse<Bytes>) -> BoxFuture {
+            Box::pin(async move {
+                let mut tx = respond.send_response(http::Response::new(()), false).unwrap();
+                let _ = crate::body::send_all(&mut tx, vec![1u8; 1 << 20].into(), true).await;
+            })
+        }
+    }
+
+    /// A worker that stops reading, its connection still open, is let go
+    /// once its ping goes unanswered, though the goodbye never leaves.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_stops_reading_does_not_hold_its_connection() {
+        use crate::handshake::{ClientHello, CorePin, client_handshake};
+        use crate::version::{Distribution, HelloFacts, Platform, Semver};
+        let (worker_io, core_io) = tokio::io::duplex(64 * 1024);
+        let (me, worker) = (Identity::generate(), Identity::generate());
+        let limits = ServeLimits::default();
+        let pin = CorePin::Key(me.public().to_vec());
+        let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: Distribution::Standalone };
+        let served = serve_one(core_io, "a worker", &me, &OneWorker, limits, Arc::new(LargeAnswers));
+        let dialled = async {
+            let hello = ClientHello { token: Some("t"), name: "w", facts: &facts };
+            let link = client_handshake(worker_io, &worker, &pin, hello, limits.handshake).await.unwrap();
+            let (mut send, mut conn) = h2_client_builder().handshake::<_, Bytes>(link.stream).await.unwrap();
+            let (answer, _) = send.send_request(http::Request::post("https://core/x").body(()).unwrap(), true).unwrap();
+            tokio::select! {
+                r = answer => assert_eq!(r.unwrap().status(), 200),
+                r = &mut conn => panic!("the connection ended: {r:?}"),
+            }
+            // Open, and never polled again.
+            (send, conn)
+        };
+        let both = async { tokio::join!(served, dialled) };
+        let bound = limits.ping_every + limits.ping_timeout * 3;
+        let (served, _open) = tokio::time::timeout(bound, both).await.expect("the connection is let go");
+        served.unwrap();
     }
 }
