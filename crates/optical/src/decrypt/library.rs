@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex};
 use super::{Decryptor, OpenCause, OpenFault, UNIT};
 
 /// `mmbd_output_proc_t`: a message of the library's: the pointer given to
-/// `create`, its number, its text and its arguments.
+/// `create`, its number with its priority in the high bits, its text and
+/// always null.
 type Output = extern "C" fn(*mut c_void, u32, *const c_char, *const c_void);
 
 /// The functions used, as `libmmbd.h` declares them.
 #[derive(Clone, Copy)]
 struct Functions {
-    create: unsafe extern "C" fn(*const c_char, Output, *mut c_void) -> *mut c_void,
+    /// The pointer every message is given, what receives the messages, and
+    /// further arguments for `makemkvcon`: null, or strings up to a null.
+    create: unsafe extern "C" fn(*mut c_void, Output, *const *const c_char) -> *mut c_void,
     open: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     decrypt: unsafe extern "C" fn(*mut c_void, u32, u64, *mut u8) -> c_int,
     destroy: unsafe extern "C" fn(*mut c_void),
@@ -28,6 +31,10 @@ struct Functions {
 #[derive(Default)]
 struct Heard(Mutex<Option<OpenCause>>);
 
+/// The bits of a message's number that say how grave it is
+/// (`MMBD_MESSAGE_FLAG_*`).
+const PRIORITY: u32 = 0x7000_0000;
+
 /// Keeps what a message's number says. Its text is for people and is not
 /// read.
 extern "C" fn hear(heard: *mut c_void, number: u32, _: *const c_char, _: *const c_void) {
@@ -35,7 +42,7 @@ extern "C" fn hear(heard: *mut c_void, number: u32, _: *const c_char, _: *const 
     // which is freed only after the context is destroyed, and which any
     // thread may use.
     let heard = unsafe { &*heard.cast_const().cast::<Heard>() };
-    if let Some(cause) = OpenCause::of_message(number) {
+    if let Some(cause) = OpenCause::of_message(number & !PRIORITY) {
         // Unwinding must not reach the library: a poisoned lock is used on.
         heard.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(cause);
     }
@@ -63,7 +70,7 @@ impl Functions {
             // pointer is as wide as a data pointer on every Unix.
             Some(unsafe {
                 Self {
-                    create: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*const c_char, Output, *mut c_void) -> *mut c_void>(create),
+                    create: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*mut c_void, Output, *const *const c_char) -> *mut c_void>(create),
                     open: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>(open),
                     decrypt: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*mut c_void, u32, u64, *mut u8) -> c_int>(decrypt),
                     destroy: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*mut c_void)>(destroy),
@@ -93,10 +100,10 @@ impl Mmbd {
     fn open_with(functions: Functions, device: &Path) -> Result<Self, OpenFault> {
         let device = CString::new(device.as_os_str().as_bytes()).map_err(|_| OpenFault::NotOpened(None))?;
         let heard = Arc::<Heard>::default();
-        // SAFETY: the header allows a null user agent; the callback's
-        // pointer is to a value on the heap that the `Mmbd` below keeps
-        // until after the context is destroyed, and is only shared.
-        let context = unsafe { (functions.create)(std::ptr::null(), hear, Arc::as_ptr(&heard).cast_mut().cast()) };
+        // SAFETY: the callback's pointer is to a value on the heap that the
+        // `Mmbd` below keeps until after the context is destroyed, and is
+        // only shared; the library takes null for no further arguments.
+        let context = unsafe { (functions.create)(Arc::as_ptr(&heard).cast_mut().cast(), hear, std::ptr::null()) };
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut, reason = "the watch is set on Linux"))]
         let mut disc = Self {
             functions,
@@ -162,16 +169,16 @@ mod tests {
 
     static LOG: Log = Log { destroyed: AtomicU32::new(0) };
 
-    unsafe extern "C" fn create(agent: *const c_char, output: Output, pass: *mut c_void) -> *mut c_void {
-        assert!(agent.is_null() && !pass.is_null());
+    unsafe extern "C" fn create(pass: *mut c_void, output: Output, arguments: *const *const c_char) -> *mut c_void {
+        assert!(arguments.is_null() && !pass.is_null());
         output(pass, 1005, c"opening".as_ptr(), std::ptr::null());
-        for number in [5042, 5010] {
+        for number in [0x2000_0000 | 5042, 5010] {
             output(pass, number, c"no".as_ptr(), std::ptr::null());
         }
         (&raw const LOG).cast_mut().cast()
     }
 
-    unsafe extern "C" fn no_context(_: *const c_char, _: Output, _: *mut c_void) -> *mut c_void {
+    unsafe extern "C" fn no_context(_: *mut c_void, _: Output, _: *const *const c_char) -> *mut c_void {
         std::ptr::null_mut()
     }
 
