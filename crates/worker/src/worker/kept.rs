@@ -15,12 +15,17 @@
 //! room: `read.json` still names it, with its hashes, and the next run asks
 //! the core for it without its data.
 //!
+//! `read.json` also holds what no report the core answered has said yet of the
+//! files it accepted ([`AcceptedFile`]), whether or not anything else is kept
+//! of them. A read with nothing but that stays, until a report is answered.
+//!
 //! A read goes only when it was delivered, when the core releases it, once
 //! `keep_secs` passed since its last pass, when its `read.json` was found
 //! missing or undecodable at start, when it is the longest unused of more than
 //! [`MAX_READS`], and when a read or an encode would otherwise fail for lack
 //! of room ([`KeptReads::make_room`]): then the longest unused first, no more
-//! than are needed, and none when all of them would not be enough. A file of
+//! than are needed, and none when all of them would not be enough. What the
+//! core was not told yet stays of a read that made room. A file of
 //! it goes when it does not fit the request it is kept for. A read a pass uses
 //! is never removed under it. Of a read's folder only the names this module
 //! gives go, then the folder when nothing else is in it. Nothing else in
@@ -46,7 +51,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use scryer_transcode_command::{MAX_DISC_FILES, ReaderKind};
-use scryer_transcode_link::chunks::{CHUNK, ChunkMap, ReadId, chunk_hash, chunk_span, max_map_bytes};
+use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, ChunkMap, FileDamage, ReadId, chunk_hash, chunk_span, max_map_bytes};
 use scryer_transcode_link::crc64;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -63,8 +68,9 @@ const MANIFEST: &str = "read.json";
 const MANIFEST_TMP: &str = "read.tmp";
 /// The most reads kept at once.
 pub(super) const MAX_READS: usize = 8;
-/// The most bytes read of a `read.json`: room for [`MAX_DISC_FILES`] entries.
-const MAX_MANIFEST: u64 = 32 << 20;
+/// The most bytes read of a `read.json`: room for [`MAX_DISC_FILES`] files and as
+/// many records of accepted ones.
+const MAX_MANIFEST: u64 = 64 << 20;
 /// How long until a read that could not be read or removed is tried again.
 const LOOK_AGAIN: Duration = Duration::from_secs(3600);
 /// Some file systems count the room of a removed file as free only a moment
@@ -112,6 +118,11 @@ impl Damage {
         }
     }
 
+    /// As the record of an accepted file has it.
+    fn told(self) -> Option<FileDamage> {
+        self.listed().map(|bytes| FileDamage { bytes })
+    }
+
     /// As the report lists it, when there is any.
     pub fn listed(self) -> Option<Option<u64>> {
         match self {
@@ -129,6 +140,9 @@ struct Facts {
     /// CRC64-NVMe of the whole file, for its finish.
     crc: u64,
     damage: Damage,
+    /// Its reader could not check it against the disc's hash table.
+    #[serde(default)]
+    hashes_unverified: bool,
     /// With a title: MakeMKV's index of it.
     #[serde(default)]
     title: Option<u32>,
@@ -139,13 +153,23 @@ struct Facts {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Manifest {
-    reader: ReaderKind,
-    hashes_unverified: bool,
+    /// The reader that made the files; `None` only without any.
+    reader: Option<ReaderKind>,
     /// When its last pass ended (or wrote this), by the wall clock: it must
     /// outlive the process.
     used_ms: u64,
     keep_secs: u32,
     files: BTreeMap<u32, Facts>,
+    /// What the core is still to be told of files it accepted, by index.
+    #[serde(default)]
+    owed: BTreeMap<u32, AcceptedFile>,
+}
+
+impl Manifest {
+    /// It is not worth keeping.
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.owed.is_empty()
+    }
 }
 
 /// A file kept, with the hashes of its chunks.
@@ -154,6 +178,7 @@ pub(super) struct KeptFile {
     pub size: u64,
     pub crc: u64,
     pub damage: Damage,
+    pub hashes_unverified: bool,
     pub title: Option<u32>,
     /// The core accepted it and its data is gone from here.
     pub sent: bool,
@@ -195,7 +220,7 @@ struct Entry {
     named: u64,
     /// Bytes taken in and not named yet.
     loose: u64,
-    /// `read.json` names no file.
+    /// `read.json` names no file and owes the core no word.
     empty: bool,
     /// `read.json` was read, or is known not to be there. Until then nothing
     /// above is known, and the read does not go for them.
@@ -221,11 +246,11 @@ impl Entry {
         let kept_ms = now_ms.saturating_sub(m.used_ms);
         Self {
             named: bytes_of(m),
-            empty: m.files.is_empty(),
+            empty: m.is_empty(),
             known: true,
             used_ms: m.used_ms,
             left: Duration::from_secs(m.keep_secs.into()).saturating_sub(Duration::from_millis(kept_ms)),
-            over: m.files.is_empty(),
+            over: m.is_empty(),
             ..Self::unknown()
         }
     }
@@ -380,6 +405,39 @@ impl KeptReads {
         gone
     }
 
+    /// Take the data of read `id` for its room, unless a pass uses it. The
+    /// whole read goes but for what the core was not told yet, with the hashes
+    /// of the files it accepted. `false` when nothing went.
+    fn give_up(&self, id: ReadId) -> bool {
+        if !self.hold(id) {
+            return false;
+        }
+        let left = self.strip(id);
+        if let Some(e) = self.reads.locked().get_mut(&id) {
+            match &left {
+                Some(m) => *e = Entry::of(Some(m), crate::logging::now_ms()),
+                None => e.in_use = false,
+            }
+        }
+        // Without a word owed, or when that cannot be kept alone.
+        let gone = left.is_some() || self.remove(id);
+        self.freed.notify_waiters();
+        gone
+    }
+
+    /// Leave of read `id` only what the core was not told yet; `None` when
+    /// there is no such thing or it failed.
+    fn strip(&self, id: ReadId) -> Option<Manifest> {
+        let dir = self.dir(id);
+        check_owned_dir(&self.root).and_then(|()| check_owned_dir(&dir)).ok()?;
+        let mut m = read_manifest(&dir).ok().flatten().filter(|m| !m.owed.is_empty())?;
+        m.files.retain(|_, f| f.sent);
+        write_private(&dir.join(MANIFEST), &serde_json::to_vec(&m).ok()?).ok()?;
+        let named: HashSet<String> = m.files.keys().map(|&i| map_name(i)).collect();
+        remove_ours(&dir, |name| named.contains(name)).ok()?;
+        Some(m)
+    }
+
     /// Remove the files of `id`, only when its folder and the reads' folder
     /// are real folders of this user, then the folder unless something else is
     /// in it. `read.json` goes first, so a removal cut short leaves a folder
@@ -431,7 +489,7 @@ impl KeptReads {
             if now >= need {
                 break;
             }
-            if self.remove(id) {
+            if self.give_up(id) {
                 now = settled(need.min(now.saturating_add(e.bytes())))?;
             }
         }
@@ -509,7 +567,12 @@ fn read_bounded(dir: &Path, name: &str, max: u64) -> io::Result<Vec<u8>> {
 /// The `read.json` of `dir`; `None` when there is none or it does not decode.
 fn read_manifest(dir: &Path) -> io::Result<Option<Manifest>> {
     let Some(json) = there(read_bounded(dir, MANIFEST, MAX_MANIFEST))? else { return Ok(None) };
-    let sound = |m: &Manifest| m.reader != ReaderKind::Unknown && m.files.keys().all(|&i| (i as usize) < MAX_DISC_FILES);
+    let sound = |m: &Manifest| {
+        let listed = |i: &u32| (*i as usize) < MAX_DISC_FILES;
+        m.reader.map_or(m.files.is_empty(), |r| r != ReaderKind::Unknown)
+            && m.files.keys().all(listed)
+            && m.owed.iter().all(|(i, said)| listed(i) && *i == said.index)
+    };
     Ok(serde_json::from_slice(&json).ok().filter(sound))
 }
 
@@ -542,9 +605,12 @@ pub(super) struct KeptCopy {
     dir: PathBuf,
     keep_secs: u32,
     reader: Option<ReaderKind>,
-    pub hashes_unverified: bool,
     /// Files that are whole, by index: `read.json` names exactly these.
     files: BTreeMap<u32, KeptFile>,
+    /// What the core is still to be told of files it accepted, by index.
+    owed: BTreeMap<u32, AcceptedFile>,
+    /// `owed` changed since `read.json` was written.
+    unsaved: bool,
     /// Files `read.json` named that are not there or not of their length.
     lost: u32,
 }
@@ -564,9 +630,9 @@ impl KeptCopy {
         private_dir(&claim.reads.root)?;
         private_dir(&dir)?;
         let manifest = read_manifest(&dir)?;
-        let (reader, hashes_unverified) = manifest.as_ref().map_or((None, false), |m| (Some(m.reader), m.hashes_unverified));
+        let (reader, named, owed) = manifest.map_or_else(Default::default, |m| (m.reader, m.files, m.owed));
         let (mut files, mut lost) = (BTreeMap::new(), 0);
-        for (index, f) in manifest.map(|m| m.files).unwrap_or_default() {
+        for (index, f) in named {
             let whole = f.sent || there(in_tree::open(&dir, &data_name(index)))?.is_some_and(|(_, length)| length == f.size);
             let map = match max_map_bytes(f.size) {
                 Some(max) => there(read_bounded(&dir, &map_name(index), max as u64))?.and_then(|b| ChunkMap::decode(&b)),
@@ -574,18 +640,19 @@ impl KeptCopy {
             };
             match map.filter(|m| whole && m.whole() && m.size() == f.size) {
                 Some(map) => {
-                    files.insert(index, KeptFile { size: f.size, crc: f.crc, damage: f.damage, title: f.title, sent: f.sent, map: Arc::new(map) });
+                    let (map, hashes_unverified) = (Arc::new(map), f.hashes_unverified);
+                    files.insert(index, KeptFile { size: f.size, crc: f.crc, damage: f.damage, hashes_unverified, title: f.title, sent: f.sent, map });
                 }
                 None => lost += 1,
             }
         }
-        let copy = Self { claim, dir, keep_secs, reader, hashes_unverified, files, lost };
+        let copy = Self { claim, dir, keep_secs, reader, files, owed, unsaved: false, lost };
         // Files of a pass that ended before `read.json` named them.
         copy.remove_unnamed()?;
         if lost > 0 {
-            copy.manifest().map_or(Ok(()), |m| copy.write(&m))?;
+            copy.write(&copy.manifest())?;
         }
-        let (named, empty) = (copy.bytes(), copy.files.is_empty());
+        let (named, empty) = (copy.bytes(), copy.is_empty());
         copy.claim.update(|e| (e.named, e.loose, e.empty, e.known, e.left) = (named, 0, empty, true, Duration::from_secs(keep_secs.into())));
         Ok(copy)
     }
@@ -634,15 +701,28 @@ impl KeptCopy {
         in_tree::open(dir, &data_name(index)).map(|(file, _)| file)
     }
 
-    fn manifest(&self) -> Option<Manifest> {
-        let files = self.files.iter().map(|(&i, f)| (i, Facts { size: f.size, crc: f.crc, damage: f.damage, title: f.title, sent: f.sent })).collect();
+    fn manifest(&self) -> Manifest {
+        let facts = |f: &KeptFile| Facts { size: f.size, crc: f.crc, damage: f.damage, hashes_unverified: f.hashes_unverified, title: f.title, sent: f.sent };
+        let files = self.files.iter().map(|(&i, f)| (i, facts(f))).collect();
         let used_ms = crate::logging::now_ms();
-        Some(Manifest { reader: self.reader?, hashes_unverified: self.hashes_unverified, used_ms, keep_secs: self.keep_secs, files })
+        Manifest { reader: self.reader, used_ms, keep_secs: self.keep_secs, files, owed: self.owed.clone() }
+    }
+
+    /// Nothing in it is worth keeping.
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.owed.is_empty()
+    }
+
+    /// Write `read.json` as this is now.
+    fn save(&mut self) -> io::Result<()> {
+        self.write(&self.manifest())?;
+        self.unsaved = false;
+        Ok(())
     }
 
     fn write(&self, m: &Manifest) -> io::Result<()> {
         write_private(&self.dir.join(MANIFEST), &serde_json::to_vec(m)?)?;
-        self.claim.update(|e| (e.named, e.empty, e.used_ms) = (bytes_of(m), m.files.is_empty(), m.used_ms));
+        self.claim.update(|e| (e.named, e.empty, e.used_ms) = (bytes_of(m), m.is_empty(), m.used_ms));
         Ok(())
     }
 
@@ -661,25 +741,75 @@ impl KeptCopy {
 
     /// Name these files as whole beside those kept, made by `reader`. Files
     /// of another reader are forgotten: two readers' files never mix. Blocks.
-    pub fn keep(&mut self, reader: ReaderKind, hashes_unverified: bool, files: BTreeMap<u32, KeptFile>) -> io::Result<()> {
+    pub fn keep(&mut self, reader: ReaderKind, files: BTreeMap<u32, KeptFile>) -> io::Result<()> {
         if self.reader != Some(reader) || self.files.is_empty() {
             let others: Vec<u32> = self.files.keys().copied().filter(|i| !files.contains_key(i)).collect();
             self.forget(&others)?;
-            (self.reader, self.hashes_unverified) = (Some(reader), false);
+            self.reader = Some(reader);
         }
-        self.hashes_unverified |= hashes_unverified;
         self.files.extend(files);
-        self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        self.save()?;
         self.claim.update(|e| e.loose = 0);
         Ok(())
     }
 
-    /// The core accepted file `index`: it stays named, and its data goes.
+    /// The core accepted `file`, made by `reader`, as file `index`: note how
+    /// well it was read. A file not named yet is one whose reader still runs,
+    /// so its damage is on the disk when this returns; that of a named one is
+    /// already. When its room is `done_with`, it stays named and its data goes.
     /// Blocks.
-    pub fn sent(&mut self, index: u32) -> io::Result<()> {
+    pub fn accepted(&mut self, index: u32, file: &KeptFile, reader: ReaderKind, done_with: bool) -> io::Result<()> {
+        let provisional = !self.files.contains_key(&index);
+        if let Some(blake3) = file.map.root() {
+            let (unreadable, hashes_unverified) = (file.damage.told(), file.hashes_unverified);
+            self.note(AcceptedFile { index, blake3, reader, unreadable, hashes_unverified, provisional });
+        }
+        if done_with {
+            self.sent(index)
+        } else if provisional && file.damage != Damage::None {
+            self.save()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn note(&mut self, said: AcceptedFile) {
+        let said = self.owed.get(&said.index).map_or(said, |earlier| said.after(earlier));
+        if self.owed.insert(said.index, said) != Some(said) {
+            self.unsaved = true;
+        }
+    }
+
+    /// What its reader said of accepted file `index` as it ended; `last` when
+    /// it ended done, so that this is its last word. In memory until the next
+    /// write.
+    pub fn settle(&mut self, index: u32, damage: Damage, hashes_unverified: bool, last: bool) {
+        if let Some(&earlier) = self.owed.get(&index) {
+            self.note(AcceptedFile { unreadable: damage.told(), hashes_unverified, provisional: !last, ..earlier });
+        }
+    }
+
+    /// What is known of the damage of accepted file `index`.
+    pub fn told(&self, index: u32) -> Option<Damage> {
+        self.owed.get(&index).map(|f| f.unreadable.map_or(Damage::None, |d| Damage::of(d.bytes)))
+    }
+
+    /// What the core is still to be told, in listing order. On the disk when
+    /// [`Self::save_owed`] returned.
+    pub fn owed(&self) -> Vec<AcceptedFile> {
+        self.owed.values().copied().collect()
+    }
+
+    /// Blocks.
+    pub fn save_owed(&mut self) -> io::Result<()> {
+        if self.unsaved { self.save() } else { Ok(()) }
+    }
+
+    /// File `index` stays named, and its data goes.
+    fn sent(&mut self, index: u32) -> io::Result<()> {
         let Some(file) = self.files.get_mut(&index) else { return Ok(()) };
-        if !std::mem::replace(&mut file.sent, true) {
-            self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        if !std::mem::replace(&mut file.sent, true) || self.unsaved {
+            self.save()?;
         }
         remove_named(&self.dir, &data_name(index))
     }
@@ -688,7 +818,7 @@ impl KeptCopy {
     /// reader that writes them all. Blocks.
     pub fn clear(&mut self) -> io::Result<()> {
         if !std::mem::take(&mut self.files).is_empty() {
-            self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+            self.save()?;
         }
         self.remove_unnamed()?;
         self.claim.update(|e| e.loose = 0);
@@ -702,18 +832,23 @@ impl KeptCopy {
         if self.files.len() == before {
             return Ok(());
         }
-        self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        self.save()?;
         indexes.iter().try_for_each(|&i| remove_named(&self.dir, &data_name(i)).and_then(|()| remove_named(&self.dir, &map_name(i))))
     }
 
-    /// The pass is over. A read whose files were all `delivered` goes; any
-    /// other is kept for `keep_secs` from now. Blocks.
-    pub fn close(self, delivered: bool) {
-        if delivered {
+    /// The pass is over; `heard` when its report, which said all of
+    /// [`Self::owed`], was answered. A read whose files were all `delivered`
+    /// goes once that was heard, and so does one with nothing left; any other
+    /// is kept for `keep_secs` from now. Blocks.
+    pub fn close(mut self, delivered: bool, heard: bool) {
+        if heard {
+            self.owed.clear();
+        }
+        if delivered && heard || self.is_empty() {
             self.claim.update(|e| e.over = true);
-        } else if let Some(m) = self.manifest().filter(|m| !m.files.is_empty()) {
+        } else {
             // Without it the time counts from the last write, after a restart.
-            let _ = self.write(&m);
+            let _ = self.save();
             // What stays behind is still counted, and goes when the read is
             // next taken up.
             if self.remove_unnamed().is_ok() {
@@ -754,7 +889,7 @@ pub(super) fn take_in(dir: &Path, index: u32, tree: &Path, path: &str, length: u
         .and_then(|()| hash(dir, &data, length, stop))
         .and_then(|(map, crc)| write_private(&dir.join(map_name(index)), &map.encode()).map(|()| (map, crc)));
     match taken {
-        Ok((map, crc)) => Ok(KeptFile { size: length, crc, damage: Damage::None, title: None, sent: false, map: Arc::new(map) }),
+        Ok((map, crc)) => Ok(KeptFile { size: length, crc, damage: Damage::None, hashes_unverified: false, title: None, sent: false, map: Arc::new(map) }),
         Err(_) if stop.is_cancelled() => Err(NotTaken::Stopped),
         Err(e) => Err(NotTaken::Scratch(e.kind())),
     }
@@ -816,8 +951,8 @@ mod tests {
     async fn keep(t: &Path, reads: &Arc<KeptReads>, n: u8, data: &[u8]) {
         let mut copy = open(reads, n).await;
         let file = take(t, &copy, 0, data);
-        copy.keep(ReaderKind::FreeMkv, false, BTreeMap::from([(0, file)])).unwrap();
-        copy.close(false);
+        copy.keep(ReaderKind::FreeMkv, BTreeMap::from([(0, file)])).unwrap();
+        copy.close(false, false);
     }
 
     #[tokio::test]
@@ -828,8 +963,8 @@ mod tests {
         let mut copy = open(&reads, 1).await;
         let mut file = take(&t, &copy, 3, &data);
         assert!(!t.join("tree/x").exists(), "moved, not copied");
-        file.damage = Damage::Unplaced;
-        copy.keep(ReaderKind::MakeMkv, true, BTreeMap::from([(3, file)])).unwrap();
+        (file.damage, file.hashes_unverified) = (Damage::Unplaced, true);
+        copy.keep(ReaderKind::MakeMkv, BTreeMap::from([(3, file)])).unwrap();
         // One taken in and never named, as a pass cut short leaves it.
         take(&t, &copy, 4, b"unnamed");
         drop(copy);
@@ -837,7 +972,7 @@ mod tests {
         let reads = Arc::new(KeptReads::load(&t));
         assert_eq!(reads.bytes(), data.len() as u64);
         let copy = open(&reads, 1).await;
-        assert_eq!((copy.reader(), copy.hashes_unverified, copy.lost()), (Some(ReaderKind::MakeMkv), true, 0));
+        assert_eq!((copy.reader(), copy.files()[&3].hashes_unverified, copy.lost()), (Some(ReaderKind::MakeMkv), true, 0));
         let kept = &copy.files()[&3];
         assert_eq!((kept.size, kept.crc, kept.damage), (data.len() as u64, crc64(&data), Damage::Unplaced));
         assert_eq!(kept.map.root(), Some(scryer_transcode_link::blake3_digest(&data)));
@@ -851,9 +986,9 @@ mod tests {
         let reads = Arc::new(KeptReads::load(&t));
         let mut copy = open(&reads, 1).await;
         let files = (0..3).map(|i| (i, take(&t, &copy, i, &[i as u8; 100]))).collect();
-        copy.keep(ReaderKind::FreeMkv, false, files).unwrap();
+        copy.keep(ReaderKind::FreeMkv, files).unwrap();
         let dir = copy.dir().to_path_buf();
-        copy.close(false);
+        copy.close(false, false);
         File::options().write(true).open(dir.join("f0")).unwrap().set_len(50).unwrap();
         std::fs::write(dir.join("f1.map"), b"torn").unwrap();
         let copy = open(&reads, 1).await;
@@ -904,7 +1039,7 @@ mod tests {
         reads.release(&[id(2), id(7)]);
         reads.sweep(start);
         assert!(root.join(id(2).to_string()).exists());
-        copy.close(false);
+        copy.close(false, false);
         assert!(!root.join(id(2).to_string()).exists());
 
         assert!(root.join(id(3).to_string()).exists());
@@ -963,9 +1098,9 @@ mod tests {
         stop.cancel();
         let stopped = reads.open(id(1), DAY, Duration::from_secs(60), &stop).await.err().unwrap();
         assert_eq!(stopped, KeptError::Stopped);
-        let (next, ()) = tokio::join!(open(&reads, 1), async { copy.close(false) });
+        let (next, ()) = tokio::join!(open(&reads, 1), async { copy.close(false, false) });
         assert!(next.files().is_empty());
-        next.close(false);
+        next.close(false, false);
         assert!(!t.join(ROOT).join(id(1).to_string()).exists());
         assert_eq!(reads.sweep(Instant::now()), None);
         std::fs::remove_dir_all(&t).unwrap();
@@ -978,7 +1113,7 @@ mod tests {
         keep(&t, &reads, 1, b"free").await;
         let mut copy = open(&reads, 1).await;
         let file = take(&t, &copy, 1, b"make");
-        copy.keep(ReaderKind::MakeMkv, false, BTreeMap::from([(1, file)])).unwrap();
+        copy.keep(ReaderKind::MakeMkv, BTreeMap::from([(1, file)])).unwrap();
         assert_eq!(copy.files().keys().copied().collect::<Vec<_>>(), [1]);
         assert!(!copy.dir().join("f0").exists());
         std::fs::remove_dir_all(&t).unwrap();
@@ -1053,7 +1188,7 @@ mod tests {
             assert_eq!(again.bytes(), 4, "{name}");
             let copy = open(&again, 1).await;
             assert_eq!((copy.files().len(), copy.lost()), (1, 0), "{name}");
-            copy.close(false);
+            copy.close(false, false);
         }
         std::fs::remove_dir_all(&t).unwrap();
     }
@@ -1082,20 +1217,76 @@ mod tests {
         let reads = Arc::new(KeptReads::load(&t));
         let mut copy = open(&reads, 1).await;
         let files = (0..2).map(|i| (i, take(&t, &copy, i, &[i as u8; 100]))).collect();
-        copy.keep(ReaderKind::MakeMkv, false, files).unwrap();
-        copy.sent(0).unwrap();
+        copy.keep(ReaderKind::MakeMkv, files).unwrap();
+        let file = copy.files()[&0].clone();
+        copy.accepted(0, &file, ReaderKind::MakeMkv, true).unwrap();
         assert!(!copy.dir().join("f0").exists() && copy.dir().join("f1").exists());
         assert_eq!((reads.bytes(), copy.bytes()), (100, 100));
-        copy.sent(1).unwrap();
+        let file = copy.files()[&1].clone();
+        copy.accepted(1, &file, ReaderKind::MakeMkv, true).unwrap();
         // As a pass cut short between the two steps leaves it.
         std::fs::write(copy.dir().join("f1"), [1; 100]).unwrap();
-        copy.close(false);
+        copy.close(false, false);
         let reads = Arc::new(KeptReads::load(&t));
         reads.sweep(Instant::now());
         let copy = open(&reads, 1).await;
         assert_eq!((copy.lost(), copy.files().values().map(|f| f.sent).collect::<Vec<_>>()), (0, vec![true, true]));
         assert!(!copy.dir().join("f1").exists());
         assert_eq!(reads.bytes(), 0);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// What the core was not told outlives the data, a restart and the room its
+    /// read made, and goes once it was heard.
+    #[tokio::test]
+    async fn what_the_core_was_not_told_stays_until_it_is_heard() {
+        let t = temp("owed");
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        // One goes up while its reader runs, damaged; its reader fails.
+        let mut early = take(&t, &copy, 0, b"early");
+        early.damage = Damage::Bytes(3);
+        copy.accepted(0, &early, ReaderKind::FreeMkv, false).unwrap();
+        let on_disk = |n| read_manifest(&reads.dir(id(n))).unwrap().unwrap().owed.into_values().collect::<Vec<_>>();
+        assert_eq!(on_disk(1), copy.owed(), "at once");
+        assert_eq!((copy.owed()[0].provisional, copy.told(0)), (true, Some(Damage::Bytes(3))));
+        copy.clear().unwrap();
+        copy.close(false, false);
+        assert!(!reads.dir(id(1)).join("f0").exists());
+
+        // Another read has a title accepted, and one that is not.
+        let mut copy = open(&reads, 2).await;
+        let files: BTreeMap<_, _> = (0..2).map(|i| (i, take(&t, &copy, i, &[i as u8; 100]))).collect();
+        copy.keep(ReaderKind::MakeMkv, files.clone()).unwrap();
+        copy.accepted(0, &files[&0], ReaderKind::MakeMkv, true).unwrap();
+        copy.close(false, false);
+
+        let reads = Arc::new(KeptReads::load(&t));
+        reads.sweep(Instant::now());
+        assert_eq!(reads.bytes(), 100);
+        let dir = reads.dir(id(2));
+        assert_eq!(reads.make_room(100, || Some(if dir.join("f1").exists() { 0 } else { 100 })), Some(100));
+        assert_eq!(reads.bytes(), 0);
+        assert!(dir.join("f0.map").exists() && !dir.join("f1.map").exists());
+        reads.sweep(Instant::now());
+        let copy = open(&reads, 2).await;
+        assert_eq!((copy.files().keys().copied().collect::<Vec<_>>(), copy.lost(), copy.owed().len()), (vec![0], 0, 1));
+        assert!(!copy.owed()[0].provisional);
+        copy.close(true, true);
+
+        // The next read of the first finds the same bytes, and more damage in
+        // them stays than its own last word names.
+        let mut copy = open(&reads, 1).await;
+        assert_eq!(copy.owed().len(), 1);
+        early.damage = Damage::None;
+        copy.accepted(0, &early, ReaderKind::FreeMkv, false).unwrap();
+        copy.settle(0, Damage::Bytes(1), true, true);
+        let said = copy.owed()[0];
+        assert_eq!((said.unreadable, said.hashes_unverified, said.provisional), (Some(FileDamage { bytes: Some(3) }), true, false));
+        copy.save_owed().unwrap();
+        assert_eq!(read_manifest(copy.dir()).unwrap().unwrap().owed[&0], said);
+        copy.close(false, true);
+        assert!(!reads.dir(id(1)).exists() && !dir.exists());
         std::fs::remove_dir_all(&t).unwrap();
     }
 
@@ -1106,13 +1297,13 @@ mod tests {
         let reads = Arc::new(KeptReads::load(&t));
         let (mut one, mut two) = (open(&reads, 1).await, open(&reads, 2).await);
         let (a, b) = (take(&t, &one, 0, b"one"), take(&t, &two, 0, b"other"));
-        one.keep(ReaderKind::FreeMkv, false, BTreeMap::from([(0, a)])).unwrap();
-        two.keep(ReaderKind::MakeMkv, false, BTreeMap::from([(0, b)])).unwrap();
+        one.keep(ReaderKind::FreeMkv, BTreeMap::from([(0, a)])).unwrap();
+        two.keep(ReaderKind::MakeMkv, BTreeMap::from([(0, b)])).unwrap();
         assert_eq!((reads.bytes(), reads.idle_bytes()), (8, 0));
         two.clear().unwrap();
         assert_eq!(std::fs::read(one.dir().join("f0")).unwrap(), b"one");
-        two.close(false);
-        one.close(true);
+        two.close(false, false);
+        one.close(true, true);
         assert!(!reads.dir(id(1)).exists() && !reads.dir(id(2)).exists());
         std::fs::remove_dir_all(&t).unwrap();
     }

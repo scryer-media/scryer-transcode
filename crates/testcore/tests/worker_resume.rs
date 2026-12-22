@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::Target;
+use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
-use scryer_transcode_link::chunks::{CHUNK, KeptUse, ReadId, Resume};
+use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
 use scryer_transcode_link::error::ErrorKind;
-use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt};
+use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
 use scryer_transcode_testcore::chunk_store::Stored;
 use scryer_transcode_testcore::fixture::temp;
@@ -29,6 +30,9 @@ use tokio_util::sync::CancellationToken;
 const LIMIT: Duration = Duration::from_secs(180);
 const SECOND: &str = "BDMV/STREAM/00002.m2ts";
 const SECOND_DATA: &[u8] = b"second stream";
+/// Only on the disc of [`Rig::three`].
+const THIRD: &str = "BDMV/STREAM/00003.m2ts";
+const THIRD_DATA: &[u8] = b"third stream";
 const DAY: Option<Resume> = Some(Resume { keep_secs: 24 * 3600 });
 
 /// The first stream: three chunks and a short one, no two alike.
@@ -77,12 +81,24 @@ impl Rig {
     /// A worker with `readers`, tried in this order; `reads` counts the
     /// first's.
     async fn with(tag: &str, readers: Vec<FakeReader>) -> Self {
+        Self::of(tag, readers, &[]).await
+    }
+
+    /// A disc with a third stream.
+    async fn three(tag: &str, reader: FakeReader) -> Self {
+        Self::of(tag, vec![reader], &[(THIRD, THIRD_DATA)]).await
+    }
+
+    async fn of(tag: &str, readers: Vec<FakeReader>, more: &[(&str, &[u8])]) -> Self {
         let dir = temp(&format!("resume-{tag}"));
         let slot = dir.join("slot");
         fs::create_dir_all(slot.join("BDMV/STREAM")).unwrap();
         fs::write(slot.join("BDMV/index.bdmv"), b"navigation").unwrap();
         fs::write(slot.join("BDMV/STREAM/00001.m2ts"), first_data()).unwrap();
         fs::write(slot.join(SECOND), SECOND_DATA).unwrap();
+        for (path, data) in more {
+            fs::write(slot.join(path), data).unwrap();
+        }
         let core = TestCore::start().await.unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         cfg.optical.enabled = true;
@@ -133,8 +149,8 @@ impl Rig {
         }
     }
 
-    /// One job with one pass to its report, then the job let go.
-    async fn run(&self, job: &str, resume: Option<Resume>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+    /// One job with one pass.
+    async fn push(&self, job: &str, resume: Option<Resume>) {
         let drive = Push::Job {
             job: job.into(),
             resource: Some(format!("drive:{}", self.source.drive)),
@@ -149,6 +165,11 @@ impl Rig {
         self.core.wait_taken(LIMIT, job).await.expect("the job is held");
         let pass = Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
         self.core.push(&pass, &[]).await.unwrap();
+    }
+
+    /// One job with one pass to its report, then the job let go.
+    async fn run(&self, job: &str, resume: Option<Resume>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
+        self.push(job, resume).await;
         let mut uploads = Vec::new();
         let report = self
             .core
@@ -185,6 +206,23 @@ impl Rig {
         assert_eq!(fs::metadata(self.kept().join("f0")).unwrap().len(), first_data().len() as u64);
     }
 
+    /// What the core stored of how well each of `files` was read.
+    fn said(&self, files: u32) -> Vec<Option<AcceptedFile>> {
+        (0..files).map(|index| self.core.said(self.id(), index).unwrap()).collect()
+    }
+
+    /// The reader is at the third file, and the worker noted the damage of the
+    /// second, as it does once it hears that was accepted.
+    async fn second_is_noted(&self, third: &FakeGate) {
+        let noted = async {
+            third.reached.notified().await;
+            while !fs::read_to_string(self.kept().join("read.json")).is_ok_and(|json| json.contains(r#""bytes":4"#)) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(LIMIT, noted).await.expect("the damage of the second file is noted");
+    }
+
     fn reads(&self) -> u64 {
         self.reads.load(Ordering::SeqCst)
     }
@@ -215,6 +253,19 @@ impl Rig {
         self.stop().await;
         fs::remove_dir_all(&self.dir).unwrap();
     }
+}
+
+/// What is said of file `index`, read whole by [`reader`] as `data`.
+fn good(index: u32, data: &[u8]) -> AcceptedFile {
+    AcceptedFile { index, blake3: blake3_digest(data), reader: ReaderKind::FreeMkv, unreadable: None, hashes_unverified: false, provisional: false }
+}
+
+/// The second stream as a reader that could not read its first four bytes
+/// writes it, and what is said of it.
+fn bad_second() -> AcceptedFile {
+    let mut data = SECOND_DATA.to_vec();
+    data[..4].fill(0);
+    AcceptedFile { unreadable: Some(FileDamage { bytes: Some(4) }), ..good(1, &data) }
 }
 
 fn whole() -> Vec<(Target, Vec<u8>)> {
@@ -483,7 +534,12 @@ async fn a_read_that_failed_is_not_kept() {
     let (report, uploads) = rig.run("read", DAY).await;
     assert_eq!(report.end, PassEnd::PassReaderFailed);
     assert_eq!(uploads, whole()[..1]);
+    // The reader never had its last word on the file that went up.
+    let open = AcceptedFile { provisional: true, ..good(0, &first_data()) };
+    assert_eq!(report.accepted, [open]);
     rig.keeps_nothing().await;
+    assert_eq!(rig.said(2), [Some(open), None]);
+    assert!(!open.whole());
     rig.end().await;
 }
 
@@ -494,12 +550,144 @@ async fn an_older_core_gets_the_files_as_before() {
     rig.core.corrupt_next_digest();
     let (report, uploads) = rig.run("one", None).await;
     assert_eq!((report.end, report.kept), (PassEnd::PassUploadFailed, None));
-    assert!(uploads.is_empty());
+    assert!(uploads.is_empty() && report.accepted.is_empty());
     assert!(!rig.kept().exists());
     let (report, uploads) = rig.run("two", None).await;
-    assert_eq!((report.end, report.kept), (PassEnd::PassDone, None));
+    assert_eq!((report.end, report.kept, report.accepted.len()), (PassEnd::PassDone, None, 0));
     assert_eq!(uploads, whole());
     assert_eq!(rig.reads(), 2);
     assert!(rig.core.take_chunks_seen().is_empty());
+    rig.end().await;
+}
+
+/// Two files accepted, one of them damaged, and then the pass failed and its
+/// report was not answered: the next run says it, a restart of the worker
+/// between them or not, and no reader starts for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damage_no_report_delivered_is_in_the_next_one() {
+    for restart in [false, true] {
+        let mut late = late_reader();
+        late.faults.damaged.insert(SECOND.into(), 4);
+        let mut rig = Rig::three(&format!("unheard-{restart}"), late).await;
+        rig.core.refuse_chunked_finishes(Some(2));
+        rig.core.refuse_reports(true);
+        let (report, uploads) = rig.run("one", DAY).await;
+        assert_eq!((report.end, uploads.len()), (PassEnd::PassUploadFailed, 2), "{}", report.detail);
+        let two = [good(0, &first_data()), bad_second()];
+        assert_eq!(report.accepted, two);
+        assert_eq!(rig.said(3), [None; 3], "a report that is not answered is not stored");
+        rig.core.refuse_reports(false);
+        if restart {
+            rig.stop().await;
+            rig.start().await;
+        }
+        // The first finish of this run fails: what it says is the last run's.
+        rig.core.refuse_chunked_finishes(Some(0));
+        let (report, uploads) = rig.run("two", DAY).await;
+        assert_eq!((report.end, uploads.len()), (PassEnd::PassUploadFailed, 0), "{}", report.detail);
+        assert_eq!(report.accepted, two);
+        assert_eq!(rig.said(3), [Some(two[0]), Some(two[1]), None]);
+        // Heard, so it is not said again but of files accepted again.
+        let (report, _) = rig.run("three", DAY).await;
+        assert_eq!((report.end, report.accepted.len()), (PassEnd::PassUploadFailed, 0));
+        rig.core.refuse_chunked_finishes(None);
+        let (report, _) = rig.run("four", DAY).await;
+        assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+        assert_eq!(report.unreadable, [Unreadable { index: 1, bytes: Some(4) }]);
+        assert_eq!(report.accepted, [two[0], two[1], good(2, THIRD_DATA)]);
+        assert_eq!(rig.said(3), report.accepted.iter().copied().map(Some).collect::<Vec<_>>());
+        assert_eq!(rig.reads(), 1);
+        rig.keeps_nothing().await;
+        rig.end().await;
+    }
+}
+
+/// The worker is stopped while its reader runs. None of the read is kept, but
+/// the damage of the file that had gone up is, and the next read of the disc
+/// has the last word on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damage_found_before_the_worker_stopped_is_said_after_it() {
+    let mut gated = reader();
+    gated.faults.damaged.insert(SECOND.into(), 4);
+    let third = gate(THIRD);
+    gated.faults.gate = Some(third.clone());
+    let mut rig = Rig::three("stopped", gated).await;
+    rig.core.refuse_reports(true);
+    rig.push("one", DAY).await;
+    rig.second_is_noted(&third).await;
+    rig.stop().await;
+    rig.core.refuse_reports(false);
+    assert!(!rig.kept().join("f1").exists());
+    rig.start().await;
+
+    // This run's reader is stopped for a refused finish; what the core
+    // accepted is the last run's.
+    rig.core.refuse_chunked_finishes(Some(0));
+    let (report, uploads) = rig.run("two", DAY).await;
+    assert_eq!((report.end, uploads.len()), (PassEnd::PassUploadFailed, 0), "{}", report.detail);
+    let open = AcceptedFile { provisional: true, ..bad_second() };
+    assert_eq!(report.accepted.iter().find(|f| f.index == 1), Some(&open));
+    assert_eq!(rig.said(2)[1], Some(open));
+
+    rig.core.refuse_chunked_finishes(None);
+    third.open.notify_one();
+    let (report, _) = rig.run("three", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+    assert_eq!(report.accepted, [good(0, &first_data()), bad_second(), good(2, THIRD_DATA)]);
+    assert_eq!(rig.said(3), report.accepted.iter().copied().map(Some).collect::<Vec<_>>());
+    assert_eq!(rig.reads(), 3);
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// The core cancels a pass, and with the job goes its report: the next job of
+/// the same read says what was accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_cancelled_pass_had_accepted_is_said_by_the_next_job() {
+    let mut gated = reader();
+    gated.faults.damaged.insert(SECOND.into(), 4);
+    let third = gate(THIRD);
+    gated.faults.gate = Some(third.clone());
+    let rig = Rig::three("cancelled", gated).await;
+    rig.push("one", DAY).await;
+    rig.second_is_noted(&third).await;
+    rig.core.push(&Push::Cancel { job: "one".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "one").await.expect("the job is let go");
+    assert_eq!(rig.said(3), [None; 3]);
+    rig.core.refuse_chunked_finishes(Some(0));
+    let (report, uploads) = rig.run("two", DAY).await;
+    assert_eq!((report.end, uploads.len()), (PassEnd::PassUploadFailed, 0), "{}", report.detail);
+    let open = |f| AcceptedFile { provisional: true, ..f };
+    assert_eq!(report.accepted, [open(good(0, &first_data())), open(bad_second())]);
+    assert_eq!(rig.said(3), [Some(report.accepted[0]), Some(report.accepted[1]), None]);
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// A file goes up before its reader has ended, which then calls it
+/// incomplete: the report has the reader's last word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_readers_last_word_on_a_file_sent_early_is_in_the_report() {
+    let mut retracting = reader();
+    retracting.faults.retract = Some(SECOND.into());
+    let gated = gate(THIRD);
+    retracting.faults.gate = Some(gated.clone());
+    let rig = Rig::three("last-word", retracting).await;
+    let early = async {
+        // The third is copied only once the second was accepted.
+        tokio::time::timeout(LIMIT, gated.reached.notified()).await.expect("the reader is at the third");
+        while !rig.core.has_accepted(rig.id(), 1) {
+            tokio::task::yield_now().await;
+        }
+        gated.open.notify_one();
+    };
+    let ((report, _), early) = tokio::join!(rig.run("read", DAY), tokio::time::timeout(LIMIT, early));
+    early.expect("the second file is accepted");
+    assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+    let second = AcceptedFile { unreadable: Some(FileDamage { bytes: None }), ..good(1, SECOND_DATA) };
+    assert_eq!(report.accepted, [good(0, &first_data()), second, good(2, THIRD_DATA)]);
+    assert_eq!(report.unreadable, [Unreadable { index: 1, bytes: None }]);
+    rig.keeps_nothing().await;
+    assert_eq!(rig.said(3)[1], Some(second));
     rig.end().await;
 }

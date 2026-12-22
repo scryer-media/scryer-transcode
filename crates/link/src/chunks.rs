@@ -137,6 +137,38 @@
 //! when some are missing or damaged there: a title is then read alone, but a
 //! whole-disc reader reads the whole disc, and only the chunks the core does
 //! not hold are sent of it.
+//!
+//! # How well an accepted file was read
+//!
+//! A finish says nothing of damage. The report of a resumed pass does, however
+//! the pass ended: [`PassReport::accepted`](crate::messages::PassReport::accepted)
+//! names every file the core has accepted, by the BLAKE3 it was accepted by,
+//! with its reader and what that reader could not read ([`AcceptedFile`]). A
+//! worker that ends without a report, or whose report is not answered, says it
+//! in the next report of the same read:
+//!
+//! - The worker keeps these records with the read, on its disk, and without
+//!   the files they are about when those are gone. It drops them when a report
+//!   that carried them was answered 2xx, and with a read that is released, has
+//!   lapsed or is one too many. A read given up for its room leaves them.
+//! - So the core stores what a report says of its files before it answers it.
+//!   When it cannot, it answers as it does for any other failure of its store,
+//!   and is told again.
+//! - The core keys a record by the file's index and BLAKE3, joins it to what it
+//!   has of the same bytes ([`AcceptedFile::after`]), and passes over one for a
+//!   file it does not hold accepted by that BLAKE3. Damage once told of some
+//!   bytes is never taken back.
+//! - A file accepted with no record is one nobody vouched for, not a good one.
+//!   An older worker sends none. One killed before it noted the record, or
+//!   whose finish was accepted and the answer lost, has none until it sends the
+//!   file again. The core asks for the read again.
+//!
+//! A file goes up as soon as its reader has written it, and its finish does not
+//! wait for the reader's end. Only then has the reader had its last word on it:
+//! it may name damage it had not, call the file incomplete, or say that it
+//! could not check hashes. A record from before that is
+//! [`provisional`](AcceptedFile::provisional). It stays so when the reader was
+//! stopped or failed; the next read of the disc then has the last word.
 
 use std::fmt;
 use std::str::FromStr;
@@ -146,7 +178,7 @@ use serde::de::Deserializer;
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
-use scryer_transcode_command::{PassKind, PassSpec, TitleSource};
+use scryer_transcode_command::{PassKind, PassSpec, ReaderKind, TitleSource};
 
 use crate::api::MAX_UPLOAD_BLOCK;
 use crate::error::{ErrorKind, LinkError};
@@ -566,10 +598,65 @@ pub struct KeptUse {
     pub chunks_held: u64,
 }
 
+/// What a file's reader could not read of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDamage {
+    /// How many bytes; `None` when the reader cannot tell.
+    #[serde(default)]
+    pub bytes: Option<u64>,
+}
+
+/// How well a file (or title) that the core accepted was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedFile {
+    /// Its place in the request's list.
+    pub index: u32,
+    /// The BLAKE3 it was accepted by, as its finish gave it.
+    pub blake3: Hash,
+    /// The reader that made it.
+    pub reader: ReaderKind,
+    /// `None`: its reader read all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<FileDamage>,
+    /// Its reader could not check it against the disc's hash table.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hashes_unverified: bool,
+    /// Its reader had not ended done when this was said: more damage may be
+    /// known later, and without any the file is not known to be good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+}
+
+impl AcceptedFile {
+    /// This, said after `earlier`. Of the same bytes both stand: damage and
+    /// unchecked hashes stay, and a last word is not made provisional again.
+    /// Of other bytes `earlier` says nothing.
+    pub fn after(self, earlier: &Self) -> Self {
+        if (self.index, self.blake3) != (earlier.index, earlier.blake3) {
+            return self;
+        }
+        let unreadable = match (self.unreadable, earlier.unreadable) {
+            (Some(a), Some(b)) => Some(FileDamage { bytes: a.bytes.max(b.bytes) }),
+            (a, b) => a.or(b),
+        };
+        Self {
+            unreadable,
+            hashes_unverified: self.hashes_unverified || earlier.hashes_unverified,
+            provisional: self.provisional && earlier.provisional,
+            ..self
+        }
+    }
+
+    /// Whether the file is known to hold all the disc has of it.
+    pub fn whole(&self) -> bool {
+        self.unreadable.is_none() && !self.provisional
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind, TitleRead, TitleRequest};
+    use scryer_transcode_command::{DiscFile, DiscRead, TitleRead, TitleRequest};
 
     /// Bytes no two KiB of which are alike.
     fn bytes(len: u64) -> Vec<u8> {
@@ -742,5 +829,24 @@ mod tests {
         let other = pass(PassKind::DiscTitleScan, None, None);
         assert!(!keep(1).valid_for(&other));
         assert_eq!(ReadId::of(&[0; 32], &other), None);
+    }
+
+    #[test]
+    fn damage_told_of_the_same_bytes_is_never_taken_back() {
+        let good = AcceptedFile { index: 1, blake3: [1; 32], reader: ReaderKind::FreeMkv, unreadable: None, hashes_unverified: false, provisional: false };
+        let bad = |bytes| AcceptedFile { unreadable: Some(FileDamage { bytes }), ..good };
+        assert!(good.whole() && !bad(None).whole() && !AcceptedFile { provisional: true, ..good }.whole());
+        assert_eq!(good.after(&bad(Some(5))), bad(Some(5)));
+        assert_eq!(bad(Some(5)).after(&good), bad(Some(5)));
+        assert_eq!(bad(Some(5)).after(&bad(Some(9))), bad(Some(9)));
+        assert_eq!(bad(None).after(&bad(Some(9))), bad(Some(9)));
+        // A last word stands against a later provisional one, and ends one.
+        let open = AcceptedFile { provisional: true, hashes_unverified: true, ..bad(Some(5)) };
+        assert_eq!(good.after(&open), AcceptedFile { provisional: false, ..open });
+        assert_eq!(open.after(&good), AcceptedFile { provisional: false, ..open });
+        assert_eq!(open.after(&open), open);
+        // Nothing is known of other bytes, nor of another file.
+        assert_eq!(good.after(&AcceptedFile { blake3: [2; 32], ..open }), good);
+        assert_eq!(good.after(&AcceptedFile { index: 2, ..open }), good);
     }
 }

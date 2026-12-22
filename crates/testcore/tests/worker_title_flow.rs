@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use scryer_transcode_command::{PassKind, PassSpec, ReaderKind, TitleRead, TitleRequest, TitleSource};
 use scryer_transcode_link::api::Target;
+use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
-use scryer_transcode_link::chunks::{ReadId, Resume};
+use scryer_transcode_link::chunks::{AcceptedFile, FileDamage, ReadId, Resume};
 use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
@@ -385,8 +386,10 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
         }
     }
 
-    released(&core).await;
-    assert!(!kept.exists());
+    // The read goes once its report was answered, which the job's end does
+    // not wait for.
+    let gone = |e| matches!(e, Event::CheckIn(_) | Event::Heartbeat(_)).then(|| kept.exists()).filter(|there| !there);
+    core.wait_for(LIMIT, gone).await.expect("the kept read is gone");
     stop.cancel();
     runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);
@@ -422,12 +425,26 @@ async fn titles_need_room_for_one_at_a_time() {
         released(&core).await;
         let _ = fs::remove_file(dir.join("runs"));
         core.refuse_chunked_finishes(refuse);
+        // The first run's report is not answered, so the core knows nothing of
+        // the title whose data is gone from the worker.
+        core.refuse_reports(refuse.is_some());
         core.push(&drive_job(job, source.clone()), &[]).await.unwrap();
         core.wait_taken(LIMIT, job).await.expect("the job is held");
         core.push(&resumed(job, spec.clone()), &[]).await.unwrap();
         let (report, uploads) = uploads_until_report(&core, job).await;
         assert_eq!(report.end, if refuse.is_some() { PassEnd::PassUploadFailed } else { PassEnd::PassDiscUnreadable }, "{job}: {}", report.detail);
         assert_eq!(uploads.len(), sent, "{job}");
+        let said: Vec<_> = (0..2).map(|index| core.said(id, index).unwrap()).collect();
+        let held = |index: usize| AcceptedFile {
+            index: index as u32,
+            blake3: blake3_digest(&uploads[index].1),
+            reader: ReaderKind::MakeMkv,
+            unreadable: Some(FileDamage { bytes: None }),
+            hashes_unverified: false,
+            provisional: false,
+        };
+        assert_eq!(report.accepted, (0..sent).map(held).collect::<Vec<_>>(), "{job}");
+        assert_eq!(said, if refuse.is_some() { vec![None, None] } else { report.accepted.iter().copied().map(Some).collect() }, "{job}");
         assert_eq!(fs::read_to_string(dir.join("runs")).unwrap_or_default(), reads, "{job}");
         if refuse.is_some() {
             let kept = scratch.join("kept").join(id.to_string());

@@ -13,7 +13,7 @@
 //! them are accepted; when one is missing the whole read is taken in anew, and
 //! only the chunks the core does not hold are sent of it.
 use super::*;
-use scryer_transcode_link::chunks::{KeptUse, ReadId, Resume};
+use scryer_transcode_link::chunks::{AcceptedFile, KeptUse, ReadId, Resume};
 
 use super::kept::{Damage, KeptCopy, KeptError, KeptFile, NotTaken, take_in};
 use super::why::{Fault, Why};
@@ -100,10 +100,21 @@ impl Reading {
         self.unverified
     }
 
-    /// The reader's last word on accepted file `index`.
-    pub fn settle(&mut self, index: u32, damage: Damage) {
-        if let Some(d) = self.accepted.get_mut(&index) {
-            *d = damage;
+    /// What the reader said of accepted file `index` as it ended, `last` when
+    /// it ended done.
+    pub fn settle(&mut self, index: u32, damage: Damage, hashes_unverified: bool, last: bool) {
+        if let Some(copy) = self.copy.as_mut() {
+            copy.settle(index, damage, hashes_unverified, last);
+        }
+        self.told(index);
+    }
+
+    /// Take over what is known of the damage of accepted file `index`: an
+    /// earlier pass may have found more in the same bytes.
+    fn told(&mut self, index: u32) {
+        let told = self.copy.as_ref().and_then(|c| c.told(index));
+        if let (Some(told), Some(damage)) = (told, self.accepted.get_mut(&index)) {
+            *damage = told;
         }
     }
 
@@ -117,8 +128,8 @@ impl Reading {
         KeptCopy::off(&mut self.copy, KeptCopy::clear).await.map_err(unusable)
     }
 
-    pub async fn keep(&mut self, reader: ReaderKind, hashes_unverified: bool, files: BTreeMap<u32, KeptFile>) -> Result<(), Ended> {
-        KeptCopy::off(&mut self.copy, move |c| c.keep(reader, hashes_unverified, files)).await.map_err(unusable)
+    pub async fn keep(&mut self, reader: ReaderKind, files: BTreeMap<u32, KeptFile>) -> Result<(), Ended> {
+        KeptCopy::off(&mut self.copy, move |c| c.keep(reader, files)).await.map_err(unusable)
     }
 
     /// Take file `path` of `tree` in as file `index`. It is kept only once
@@ -148,14 +159,11 @@ impl Reading {
         KeptUse { chunks_sent: self.tally.sent, chunks_held: self.tally.held, ..self.used }
     }
 
-    pub fn delivered(&self) -> bool {
-        self.read && self.complete()
-    }
-
-    /// Blocks.
-    pub fn close(self, delivered: bool) {
+    /// The report of the pass was `heard`, or not. Blocks.
+    pub fn close(self, heard: bool) {
+        let delivered = self.read && self.complete();
         if let Some(copy) = self.copy {
-            copy.close(delivered);
+            copy.close(delivered, heard);
         }
     }
 }
@@ -231,8 +239,27 @@ impl Worker {
         end
     }
 
-    /// Send one kept file, as `target`.
-    pub(super) async fn send_kept(&self, h: &HeldJob, target: Target, index: u32, file: &KeptFile, reading: &mut Reading) -> Result<(), Unsent> {
+    /// What the core is to be told of the files it accepted, noted on the disk
+    /// first: the report may never arrive, and this worker may not live to
+    /// send it again.
+    pub(super) async fn said_of_accepted(&self, h: &HeldJob, run: u32, reading: &mut Reading) -> Vec<AcceptedFile> {
+        if let Err((_, why)) = KeptCopy::off(&mut reading.copy, KeptCopy::save_owed).await.map_err(unusable) {
+            let why = why.map_or_else(|| "the task failed".to_string(), |why| why.to_string());
+            self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("how well the accepted files were read is not noted in the scratch folder: {why}"));
+        }
+        reading.copy.as_ref().map(KeptCopy::owed).unwrap_or_default()
+    }
+
+    /// Send one kept file, made by `by`, as `target`.
+    pub(super) async fn send_kept(
+        &self,
+        h: &HeldJob,
+        target: Target,
+        index: u32,
+        file: &KeptFile,
+        by: ReaderKind,
+        reading: &mut Reading,
+    ) -> Result<(), Unsent> {
         if h.cancel.is_cancelled() {
             return Err(Unsent::Cancelled);
         }
@@ -254,14 +281,15 @@ impl Worker {
         match sent {
             Ok(()) => {
                 reading.accepted.insert(index, file.damage);
-                if reading.one_by_one
-                    && let Err((_, why)) = KeptCopy::off(&mut reading.copy, move |c| c.sent(index)).await.map_err(unusable)
-                {
-                    // The core has it. Room short for the next one ends the
+                let (file, one_by_one) = (file.clone(), reading.one_by_one);
+                let noted = KeptCopy::off(&mut reading.copy, move |c| c.accepted(index, &file, by, one_by_one)).await;
+                if let Err((_, why)) = noted.map_err(unusable) {
+                    // The core has it. Room short for the next title ends the
                     // pass there.
                     let why = why.map_or_else(|| "the task failed".to_string(), |why| why.to_string());
-                    self.log.job(Level::Warn, LOG, &h.job, None, format!("title {index} was accepted and is still in the scratch folder: {why}"));
+                    self.log.job(Level::Warn, LOG, &h.job, None, format!("file {index} was accepted, which the scratch folder does not show: {why}"));
                 }
+                reading.told(index);
                 Ok(())
             }
             Err(_) if h.cancel.is_cancelled() => Err(Unsent::Cancelled),
@@ -281,10 +309,11 @@ impl Worker {
     ) -> Result<(), (PassEnd, Option<KeptUnsent>)> {
         let mut damaged = Vec::new();
         for (index, file) in reading.files() {
-            match self.send_kept(h, target(index), index, &file, reading).await {
+            let Some(by) = reading.reader() else { return Err((PassEnd::PassWorkerError, None)) };
+            match self.send_kept(h, target(index), index, &file, by, reading).await {
                 Ok(()) => {
-                    report.reader = reading.reader();
-                    reading.unverified = reading.copy.as_ref().is_some_and(|c| c.hashes_unverified);
+                    report.reader = Some(by);
+                    reading.unverified |= file.hashes_unverified;
                     report.hashes_unverified |= reading.unverified;
                 }
                 Err(e) if e.damaged() => damaged.push(index),

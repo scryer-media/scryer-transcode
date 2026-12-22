@@ -417,13 +417,13 @@ impl Worker {
                     return Err(end);
                 }
             };
-            (file.damage, file.title) = (Damage::Unplaced, Some(title));
+            (file.damage, file.hashes_unverified, file.title) = (Damage::Unplaced, copy.hashes_unverified, Some(title));
             report.peak_scratch_bytes = report.peak_scratch_bytes.max(bytes);
-            if let Err((end, failed)) = reading.keep(p.reader.kind(), copy.hashes_unverified, BTreeMap::from([(index, file.clone())])).await {
+            if let Err((end, failed)) = reading.keep(p.reader.kind(), BTreeMap::from([(index, file.clone())])).await {
                 *why = failed;
                 return Err(end);
             }
-            return match self.send_kept(h, Target::Title { run, index }, index, &file, reading).await {
+            return match self.send_kept(h, Target::Title { run, index }, index, &file, p.reader.kind(), reading).await {
                 Ok(()) => {
                     report.reader = Some(p.reader.kind());
                     Ok(Ok(bytes))
