@@ -23,6 +23,9 @@ use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
 use tokio_util::sync::CancellationToken;
 
+mod common;
+use common::scratch_let_go;
+
 const LIMIT: Duration = Duration::from_secs(180);
 
 struct Composed {
@@ -78,15 +81,7 @@ async fn new_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: Option
     cfg.nice = false;
     cfg.intervals.heartbeat = Duration::from_millis(200);
     let shutdown = CancellationToken::new();
-    // The previous process's scratch lock goes once its last task ends.
-    let until = tokio::time::Instant::now() + Duration::from_secs(60);
-    let w = loop {
-        match Worker::new(cfg.clone(), Logger::stderr(Level::Warn), shutdown.clone()).await {
-            Ok(w) => break w,
-            Err(e) if tokio::time::Instant::now() < until && format!("{e:#}").contains("in use") => tokio::task::yield_now().await,
-            Err(e) => panic!("worker: {e:#}"),
-        }
-    };
+    let w = Worker::new(cfg, Logger::stderr(Level::Warn), shutdown.clone()).await.expect("worker");
     (w, shutdown)
 }
 
@@ -404,11 +399,10 @@ async fn spill_outlives_the_link_and_the_process() {
     assert!(first.cache.peak_spill_bytes > 0, "the hold spilled: {:?}", first.cache);
 
     core.drop_link();
-    stop.cancel();
-    drop(w);
+    stop_worker(w, stop, &scratch).await;
     let (_w, stop) = start_worker(&core, &state, &scratch, false, 2).await;
-    // Only now, with the old process gone (the new one holds the scratch
-    // lock), may a report end the job: a report of the first run still being
+    // Only now, with the old worker gone (it let go of the scratch
+    // folder), may a report end the job: a report of the first run still being
     // sent would otherwise end it, and the core would forget the CRCs that
     // vouch for the spill.
     core.refuse_reports(false);
@@ -433,11 +427,12 @@ async fn next_connection(core: &TestCore) -> bool {
     core.wait_for(LIMIT, |e| if let Event::Connected(a) = e { Some(a.enrolled_now) } else { None }).await.expect("a connection")
 }
 
-/// Stops a worker. It does not redial once told to stop, and the next
-/// worker starts only when this one has let go of the scratch folder.
-fn stop_worker(w: Arc<Worker>, stop: CancellationToken) {
+/// Stops a worker and waits until it has let go of the scratch folder, so
+/// the next one can start. It does not redial once told to stop.
+async fn stop_worker(w: Arc<Worker>, stop: CancellationToken, scratch: &Path) {
     stop.cancel();
     drop(w);
+    scratch_let_go(scratch, LIMIT).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -448,7 +443,7 @@ async fn an_enrolled_worker_ignores_the_string_it_enrolled_with() {
     let core = TestCore::start().await.unwrap();
     let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
     assert!(next_connection(&core).await, "the first connection enrols");
-    stop_worker(w, stop);
+    stop_worker(w, stop, &scratch).await;
     let (_w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
     assert!(!next_connection(&core).await, "the same string again: connected with the saved key, not enrolled again");
     stop.cancel();
@@ -463,12 +458,12 @@ async fn a_new_enrolment_string_enrols_the_worker_again() {
     let first = TestCore::start().await.unwrap();
     let (w, stop) = start_worker(&first, &state, &scratch, true, 2).await;
     assert!(next_connection(&first).await);
-    stop_worker(w, stop);
+    stop_worker(w, stop, &scratch).await;
     // Another core's string: the worker enrols there and pins its key.
     let second = TestCore::start().await.unwrap();
     let (w, stop) = start_worker(&second, &state, &scratch, true, 2).await;
     assert!(next_connection(&second).await, "enrolled with the second core");
-    stop_worker(w, stop);
+    stop_worker(w, stop, &scratch).await;
     let (_w, stop) = start_worker(&second, &state, &scratch, true, 2).await;
     assert!(!next_connection(&second).await, "the second string is now the one it enrolled with");
     stop.cancel();
@@ -483,7 +478,7 @@ async fn a_refused_new_string_stops_the_worker() {
     let core = TestCore::start().await.unwrap();
     let (w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
     assert!(next_connection(&core).await);
-    stop_worker(w, stop);
+    stop_worker(w, stop, &scratch).await;
     let saved = std::fs::read(state.join("enrol.mac")).unwrap();
     // A different string for the same core, with a token it does not know.
     let mut other = Enrolment::parse(&core.enrolment()).unwrap();
@@ -493,6 +488,7 @@ async fn a_refused_new_string_stops_the_worker() {
     assert!(r.is_err(), "a refused enrolment string is an error, not a fall back to the saved enrolment");
     // Its background tasks let go of the scratch folder once told to stop.
     stop.cancel();
+    scratch_let_go(&scratch, LIMIT).await;
     // The saved enrolment is untouched: the string it was made with still connects.
     assert_eq!(std::fs::read(state.join("enrol.mac")).unwrap(), saved);
     let (_w, stop) = start_worker(&core, &state, &scratch, true, 2).await;
