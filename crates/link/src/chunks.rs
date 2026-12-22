@@ -2,7 +2,9 @@
 //! the chunks that were lost, from the worker's copy of the read. The disc is
 //! read again only when that copy is gone or damaged, or was never whole: the
 //! reader did not end done, or was stopped because the core refused a file for
-//! good while it ran.
+//! good while it ran. The files a failed reader was done with are kept and
+//! compared with the next read's; one whose bytes differ between the two is
+//! told as [`AcceptedFile::reads_disagree`].
 //!
 //! # Negotiation
 //!
@@ -626,6 +628,10 @@ pub struct AcceptedFile {
     /// known later, and without any the file is not known to be good.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisional: bool,
+    /// Another read of the same disc gave other bytes for it: neither is to
+    /// be trusted. Sent with `unreadable`, which an older core knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_disagree: bool,
 }
 
 impl AcceptedFile {
@@ -644,13 +650,14 @@ impl AcceptedFile {
             unreadable,
             hashes_unverified: self.hashes_unverified || earlier.hashes_unverified,
             provisional: self.provisional && earlier.provisional,
+            reads_disagree: self.reads_disagree || earlier.reads_disagree,
             ..self
         }
     }
 
     /// Whether the file is known to hold all the disc has of it.
     pub fn whole(&self) -> bool {
-        self.unreadable.is_none() && !self.provisional
+        self.unreadable.is_none() && !self.provisional && !self.reads_disagree
     }
 }
 
@@ -834,9 +841,20 @@ mod tests {
 
     #[test]
     fn damage_told_of_the_same_bytes_is_never_taken_back() {
-        let good = AcceptedFile { index: 1, blake3: [1; 32], reader: ReaderKind::FreeMkv, unreadable: None, hashes_unverified: false, provisional: false };
+        let good = AcceptedFile {
+            index: 1,
+            blake3: [1; 32],
+            reader: ReaderKind::FreeMkv,
+            unreadable: None,
+            hashes_unverified: false,
+            provisional: false,
+            reads_disagree: false,
+        };
         let bad = |bytes| AcceptedFile { unreadable: Some(FileDamage { bytes }), ..good };
         assert!(good.whole() && !bad(None).whole() && !AcceptedFile { provisional: true, ..good }.whole());
+        let doubted = AcceptedFile { reads_disagree: true, ..good };
+        assert!(!doubted.whole());
+        assert_eq!((good.after(&doubted), doubted.after(&good)), (doubted, doubted), "a read that agrees with one of two settles nothing");
         assert_eq!(good.after(&bad(Some(5))), bad(Some(5)));
         assert_eq!(bad(Some(5)).after(&good), bad(Some(5)));
         assert_eq!(bad(Some(5)).after(&bad(Some(9))), bad(Some(9)));

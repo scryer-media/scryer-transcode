@@ -1003,7 +1003,7 @@ pub const MAX_DETAIL: usize = 32 * 1024;
 /// Largest encoded [`PassReport`]: room for a detail and an argument list
 /// of quotes and backslashes, problems, and one damage record and one
 /// [`crate::chunks::AcceptedFile`] per file.
-pub const MAX_REPORT: usize = (1 << 20) + (48 + 288) * scryer_transcode_command::MAX_DISC_FILES;
+pub const MAX_REPORT: usize = (1 << 20) + (48 + 312) * scryer_transcode_command::MAX_DISC_FILES;
 
 impl PassReport {
     /// Make `detail` fit [`PassReport::validate`]: `\r\n` and lone `\r`
@@ -1892,7 +1892,15 @@ mod tests {
     #[test]
     fn a_report_of_accepted_files_is_additive() {
         use crate::chunks::{AcceptedFile, FileDamage};
-        let good = AcceptedFile { index: 0, blake3: [7; 32], reader: ReaderKind::FreeMkv, unreadable: None, hashes_unverified: false, provisional: false };
+        let good = AcceptedFile {
+            index: 0,
+            blake3: [7; 32],
+            reader: ReaderKind::FreeMkv,
+            unreadable: None,
+            hashes_unverified: false,
+            provisional: false,
+            reads_disagree: false,
+        };
         let bad = |index, bytes| AcceptedFile { index, unreadable: Some(FileDamage { bytes }), ..good };
         let mut r = report("");
         r.end = PassEnd::PassUploadFailed;
@@ -1924,7 +1932,13 @@ mod tests {
             assert!(r.encode().is_err());
         }
         // The largest fits.
-        let largest = AcceptedFile { blake3: [255; 32], hashes_unverified: true, provisional: true, ..bad(99_999, Some(crate::api::MAX_OUTPUT_BYTES)) };
+        let largest = AcceptedFile {
+            blake3: [255; 32],
+            hashes_unverified: true,
+            provisional: true,
+            reads_disagree: true,
+            ..bad(99_999, Some(crate::api::MAX_OUTPUT_BYTES))
+        };
         r.accepted = (0..scryer_transcode_command::MAX_DISC_FILES as u32).map(|index| AcceptedFile { index, ..largest }).collect();
         assert!(r.encode().unwrap().len() < MAX_REPORT - (1 << 20));
     }

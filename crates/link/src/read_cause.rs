@@ -38,6 +38,10 @@ pub enum ReadCauseKind {
     /// The scratch folder is short of room: `expected_bytes` needed,
     /// `actual_bytes` free (absent when that cannot be read).
     ScratchRoom,
+    /// The scratch folder is short of room to read the disc again beside the
+    /// files kept of an earlier read, which stay: `expected_bytes` needed,
+    /// `actual_bytes` free (absent when that cannot be read).
+    RereadRoom,
     /// The reader's scratch folder could not be cleared or made.
     ScratchFolder,
     /// The reader cannot be used for this disc and was not started; the
@@ -105,6 +109,10 @@ pub enum ReadCauseKind {
     /// Everything was sent, `count` files with damage; the report's
     /// `unreadable` lists them.
     Damaged,
+    /// Two reads of the disc gave other bytes for the same file: the first
+    /// such `file`, `count` of `of`. Neither read is to be trusted for it;
+    /// the report's `accepted` marks each.
+    ReadsDisagree,
     /// The disc is no longer the one the job reads, as the attempt's end
     /// says; the reader had ended `before`.
     DiscNotHeld,
@@ -134,6 +142,7 @@ impl ReadCauseKind {
         Self::DriveCheckFailed,
         Self::NavigationFailed,
         Self::ScratchRoom,
+        Self::RereadRoom,
         Self::ScratchFolder,
         Self::ReaderNotStarted,
         Self::ReaderOutputOverlong,
@@ -160,6 +169,7 @@ impl ReadCauseKind {
         Self::FileKept,
         Self::KeptInUse,
         Self::Damaged,
+        Self::ReadsDisagree,
         Self::DiscNotHeld,
         Self::TitleNotSent,
         Self::TitleNotMapped,
@@ -175,6 +185,7 @@ impl ReadCauseKind {
         match self {
             Self::DriveCheckFailed => "READ_DRIVE_CHECK_FAILED",
             Self::NavigationFailed => "READ_NAVIGATION_FAILED",
+            Self::RereadRoom => "READ_REREAD_ROOM",
             Self::ScratchRoom => "READ_SCRATCH_ROOM",
             Self::ScratchFolder => "READ_SCRATCH_FOLDER",
             Self::ReaderNotStarted => "READ_READER_NOT_STARTED",
@@ -202,6 +213,7 @@ impl ReadCauseKind {
             Self::FileKept => "READ_FILE_KEPT",
             Self::KeptInUse => "READ_KEPT_IN_USE",
             Self::Damaged => "READ_DAMAGED",
+            Self::ReadsDisagree => "READ_READS_DISAGREE",
             Self::DiscNotHeld => "READ_DISC_NOT_HELD",
             Self::TitleNotSent => "READ_TITLE_NOT_SENT",
             Self::TitleNotMapped => "READ_TITLE_NOT_MAPPED",
