@@ -41,6 +41,47 @@ pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DI
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
   scryer-transcode-worker --version";
 
+/// `--optical-fake-damage PATH=BYTES`: a disc path of the synthetic disc and
+/// how many of its leading bytes the fake reader cannot read.
+#[cfg(any(test, feature = "optical-fake"))]
+fn fake_damage_of(text: &str) -> Result<(String, u64), String> {
+    let wrong = || "--optical-fake-damage takes DISC_PATH=BYTES, bytes from 1".to_string();
+    let (path, bytes) = text.rsplit_once('=').ok_or_else(wrong)?;
+    match bytes.parse::<u64>() {
+        Ok(bytes) if bytes > 0 && !path.is_empty() => Ok((path.to_string(), bytes)),
+        _ => Err(wrong()),
+    }
+}
+
+/// The synthetic drive's readers for the manual test switches, or none for
+/// its default reader.
+///
+/// `--optical-fake-damage` alone: one FreeMKV reader that reports those
+/// bytes unreadable. `--optical-fake-makemkv`: a disc FreeMKV has no key
+/// for, read by a reader that behaves as MakeMKV does: file names in lower
+/// case, every file delivered when the copy ends, and no word on how much
+/// of a file it could not read, so the read ends unreadable.
+#[cfg(any(test, feature = "optical-fake"))]
+fn fake_readers(makemkv: bool, damage: Vec<(String, u64)>) -> Option<Vec<crate::config::FakeReader>> {
+    use crate::config::{FakeFaults, FakeReader};
+    use scryer_transcode_command::ReaderKind;
+    use scryer_transcode_link::messages::PassEnd;
+    if !makemkv && damage.is_empty() {
+        return None;
+    }
+    let damaged = damage.into_iter().collect();
+    let mut free = FakeReader::new(ReaderKind::FreeMkv);
+    if !makemkv {
+        free.faults.damaged = damaged;
+        return Some(vec![free]);
+    }
+    free.faults.refuse = Some(PassEnd::PassReaderKeysMissing);
+    let mut make = FakeReader::new(ReaderKind::MakeMkv);
+    make.dvd = false;
+    make.faults = FakeFaults { damaged, unknown_damage: true, no_file_events: true, lower_case: true, ..FakeFaults::default() };
+    Some(vec![free, make])
+}
+
 /// The state folder of a `--link-stdio` worker given no `--state`, inside
 /// its scratch folder.
 const STDIO_STATE_DIR: &str = "scryer-transcode-state";
@@ -80,6 +121,8 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
     let mut optical = OpticalConfig::default();
     let (mut stdio, mut core_fingerprint) = (false, None);
     let mut key_file: Option<String> = None;
+    #[cfg(any(test, feature = "optical-fake"))]
+    let (mut fake_makemkv, mut fake_damage) = (false, Vec::new());
     let mut rest: Vec<(String, Option<String>)> = Vec::new();
     while let Some(a) = it.next() {
         let a = a.into_string().map_err(|a| format!("unknown argument {a:?}"))?;
@@ -105,6 +148,10 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             "--makemkv-key-file" => key_file = Some(value(&mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
             "--optical-fake" => optical.fake = Some(path(&mut it)?),
+            #[cfg(any(test, feature = "optical-fake"))]
+            "--optical-fake-makemkv" => fake_makemkv = true,
+            #[cfg(any(test, feature = "optical-fake"))]
+            "--optical-fake-damage" => fake_damage.push(fake_damage_of(&value(&mut it)?)?),
             "--link-stdio" => stdio = true,
             "--core-fingerprint" => core_fingerprint = Some(value(&mut it)?),
             "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
@@ -114,6 +161,10 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             }
             _ => return Err(format!("unknown argument {a:?}")),
         }
+    }
+    #[cfg(any(test, feature = "optical-fake"))]
+    {
+        optical.fake_readers = fake_readers(fake_makemkv, fake_damage);
     }
     let mode = match (stdio, core_fingerprint) {
         (true, Some(core)) if !core.trim().is_empty() => {
@@ -323,6 +374,32 @@ mod tests {
         let (c, _, _) = parse_(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
         assert!(!c.optical.enabled);
         assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
+        assert!(c.optical.fake_readers.is_none());
+    }
+
+    #[test]
+    fn the_fake_drive_switches_choose_its_readers() {
+        use scryer_transcode_command::ReaderKind;
+        use scryer_transcode_link::messages::PassEnd;
+        let fake = "--state s --scratch t --optical-fake fixture";
+        let (c, _, _) = parse_(args(&format!("{fake} --optical-fake-damage BDMV/STREAM/00001.m2ts=4096"))).unwrap().unwrap();
+        let readers = c.optical.fake_readers.unwrap();
+        assert_eq!(readers.iter().map(|r| r.kind).collect::<Vec<_>>(), [ReaderKind::FreeMkv]);
+        assert_eq!(readers[0].faults.damaged.get("BDMV/STREAM/00001.m2ts"), Some(&4096));
+        assert!(!readers[0].faults.unknown_damage);
+
+        let (c, _, _) = parse_(args(&format!("{fake} --optical-fake-makemkv"))).unwrap().unwrap();
+        let readers = c.optical.fake_readers.unwrap();
+        assert_eq!(readers.iter().map(|r| r.kind).collect::<Vec<_>>(), [ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
+        assert_eq!(readers[0].faults.refuse, Some(PassEnd::PassReaderKeysMissing));
+        let make = &readers[1].faults;
+        assert!(make.unknown_damage && make.no_file_events && make.lower_case && make.refuse.is_none());
+        assert!(!readers[1].dvd);
+
+        for wrong in ["a", "a=", "=4", "a=0", "a=x"] {
+            assert!(parse_(args(&format!("{fake} --optical-fake-damage {wrong}"))).is_err(), "{wrong}");
+        }
+        assert!(parse_(args(&format!("{fake} --optical-fake-damage"))).is_err());
     }
 
     #[test]
