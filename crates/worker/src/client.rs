@@ -42,13 +42,26 @@ pub struct Block {
 /// of the worker's `request` timeout.
 pub const DEFAULT_REQUEST: Duration = Duration::from_secs(60);
 
+/// The slowest a core is taken to read an upload back, hash it and sync it
+/// before it answers the finish, in bytes a second. A core on a slow disk or
+/// without optimized hashes is well above it.
+const FINISH_RATE: u64 = 8 << 20;
+
+/// How much longer than any other request the finish of `size` bytes may
+/// take. A core that is gone is noticed by the connection's pings, long
+/// before this runs out.
+fn finish_allowance(size: u64) -> Duration {
+    Duration::from_secs(size.div_ceil(FINISH_RATE))
+}
+
 /// Every request is bounded by `request`. A request that carries no source
 /// or output data must finish within it. A `READ` or an upload block may
 /// take longer as a whole, but every step of it (a slot on the connection,
 /// room to send more, the answer's head, each piece of the answer's body)
 /// must make progress within `request`, so a slow link is not cut off and
 /// a stalled one is. A request that runs out of time fails with
-/// [`ErrorKind::Timeout`].
+/// [`ErrorKind::Timeout`]. An upload's finish gets longer, by its file's
+/// size.
 #[derive(Clone)]
 pub struct Link {
     send: h2::client::SendRequest<Bytes>,
@@ -232,6 +245,12 @@ impl Link {
 
     pub fn is_up(&self) -> bool {
         !self.down.is_cancelled()
+    }
+
+    /// This link with `more` time for each request.
+    fn allowing(mut self, more: Duration) -> Self {
+        self.request = self.request.saturating_add(more);
+        self
     }
 
     pub fn request_timeout(&self) -> Duration {
@@ -508,7 +527,9 @@ impl Links {
 
     /// Finish an upload of `size` bytes with CRC `crc`, sent again until the
     /// core answers. A finish the core already committed at this size (its
-    /// answer was lost) counts as accepted, without an `x-keep-from`.
+    /// answer was lost) counts as accepted, without an `x-keep-from`. The
+    /// core checks the whole file before it answers, so both one answer and
+    /// `limit` are given longer the larger the file is.
     pub async fn finish(&self, job: &str, target: Target, size: u64, crc: u64, stop: &CancellationToken, limit: Duration) -> Result<Option<u64>, UploadError> {
         self.finish_with(job, target, UploadFinish { size, crc, blake3: None }, stop, limit).await
     }
@@ -524,14 +545,15 @@ impl Links {
         let route = Route::UploadFinish { job: job.into(), target };
         let failed = |error| UploadError { sending: Sending::Finish(finish.size), error };
         let body = Bytes::from(serde_json::to_vec(&finish).map_err(|_| failed(SendError::Internal))?);
-        let mut patience = Patience::new(limit);
+        let allowance = finish_allowance(finish.size);
+        let mut patience = Patience::new(limit.saturating_add(allowance));
         Link::resend(
             self,
             stop,
             &mut patience,
             |link: Link| {
                 let (route, body) = (route.clone(), body.clone());
-                async move { link.call(&route, &[], body, SMALL_ANSWER).await }
+                async move { link.allowing(allowance).call(&route, &[], body, SMALL_ANSWER).await }
             },
             |a: &Answer| match a.status {
                 204 => Settled::Done(a.keep_from),
@@ -1038,6 +1060,29 @@ mod tests {
         assert_eq!(upload.await.unwrap().unwrap(), None, "committed before: no keep-from");
         assert!(matches!(seen.as_slice(), [Route::UploadBlock { .. }, Route::UploadFinish { .. }]), "{seen:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A core that takes minutes to read a large file back is given them:
+    /// one finish, sent once, however long past the request bound and the
+    /// patience of any other request its answer comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_waits_for_a_core_that_checks_a_large_file() {
+        let (link, mut rx) = pair(REQUEST).await;
+        let links = Links::default();
+        links.set(Some(link));
+        let size = 50u64 << 30;
+        let server = tokio::spawn(async move {
+            let (req, mut r) = rx.recv().await.unwrap();
+            let _ = body_of(req.into_body()).await;
+            tokio::time::sleep(finish_allowance(size)).await;
+            r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+            assert!(rx.try_recv().is_err(), "sent once");
+            rx
+        });
+        let start = tokio::time::Instant::now();
+        links.finish("job_1", Target::Disc { run: 1, index: 0 }, size, 0, &CancellationToken::new(), REQUEST).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(6400));
+        server.await.unwrap();
     }
 
     /// Each way a request fails is told with the request it was, and a core
