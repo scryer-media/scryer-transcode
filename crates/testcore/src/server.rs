@@ -22,7 +22,7 @@ use crate::chunk_store::{self, ChunkStore, Stored};
 use bytes::Bytes;
 use h2::server::SendResponse;
 use scryer_transcode_link::accept::{
-    Authorized, BoxFuture, Closer, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve, serve_one, take_worker_report,
+    Authorized, BoxFuture, Closer, Commit, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve, serve_one, take_worker_report,
 };
 use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
@@ -1017,7 +1017,7 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             }
             // The "rename": the file becomes the job's output only while the
             // lease stands.
-            if let Err(e) = s.leases.commit(sealed, || Ok(())) {
+            if let Err(e) = s.leases.commit(sealed, || Ok(())).and_then(Commit::standing) {
                 return refuse(&mut respond, &e);
             }
             let keep = s.keep_from.lock().unwrap().get(&upload.target()).copied();

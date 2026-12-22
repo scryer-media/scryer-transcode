@@ -11,9 +11,9 @@
 //!   overlapping another, within per-target, per-job and per-worker byte
 //!   caps. A block cut off before it was written gives its range back. A
 //!   finish is sealed only when every byte up to its size was written (no
-//!   hole is ever filled with zeros), and the final rename runs
-//!   under the lease lock after the lease is checked again
-//!   ([`Leases::commit`]).
+//!   hole is ever filled with zeros), and the final rename runs only once
+//!   the lease is checked again, off the lease lock; a lease that ended while
+//!   it ran is reported, so the file is taken back ([`Leases::commit`]).
 //! - Chunked disc files ([`crate::chunks`]): under a lease opened with
 //!   [`Leases::allow_resumed_read`], a chunk is admitted at its place in a
 //!   file of the size the pass allows ([`Leases::admit_chunk`]), one writer
@@ -144,7 +144,10 @@ pub struct JobGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Open,
+    /// A finish matched; the caller checks the bytes.
     Sealed,
+    /// The closure of a [`Leases::commit`] runs, off the lease lock.
+    Committing,
     Committed,
     Failed,
 }
@@ -860,7 +863,7 @@ impl Leases {
         let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
         match t.phase {
             Phase::Open => {}
-            Phase::Sealed => return Err(LinkError::new(ErrorKind::Busy, "the file's finish is being checked")),
+            Phase::Sealed | Phase::Committing => return Err(LinkError::new(ErrorKind::Busy, "the file's finish is being checked")),
             Phase::Committed => return Err(LinkError::new(ErrorKind::UploadCommitted, "the file was already accepted")),
             Phase::Failed => return Err(mismatch("the target is no longer open")),
         }
@@ -890,8 +893,14 @@ impl Leases {
     ///    a chunk is missing (no map, or one of another size, holds none),
     ///    `LINK_UPLOAD_MISMATCH` when the chunks do not give the finish's
     ///    BLAKE3;
-    /// 4. the lease is checked once more and [`HeldFile::accept`] runs under
-    ///    the lease lock.
+    /// 4. the lease is checked once more and [`HeldFile::accept`] runs, under
+    ///    the file's lock and off the lease lock. The target stays closed
+    ///    until it returns: chunks and finishes are `LINK_BUSY`.
+    ///
+    /// A lease that ended while the file was being accepted is
+    /// `LINK_LEASE_UNKNOWN`. The file stays accepted: its chunks gave the
+    /// finish's BLAKE3 and it is the read's, not the lease's. The finish the
+    /// next lease is sent accepts it again.
     ///
     /// A writer that was admitted under a lease that ended waits at the file's
     /// lock, and [`ChunkWrite::stands`] then refuses it. The target is open
@@ -902,13 +911,12 @@ impl Leases {
         let sealed = self.seal_chunks(up, fin)?;
         let file = lock()?;
         let held = file.map()?.or_else(|| ChunkMap::new(0)).filter(|h| h.size() == fin.size);
-        // Joining a large file's hashes is work not to do under the lease lock.
         match held.as_ref().and_then(ChunkMap::root) {
             None => return Err(LinkError::new(ErrorKind::UploadIncomplete, "chunks of the file are missing")),
             Some(root) if Some(root) != fin.blake3 => return Err(mismatch("the chunks do not give the finish's BLAKE3")),
             Some(_) => {}
         }
-        self.commit(sealed, || file.accept())
+        self.commit(sealed, || file.accept())?.standing()
     }
 
     /// Close a chunked target to chunks until the seal is committed or dropped.
@@ -922,7 +930,7 @@ impl Leases {
         let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
         match t.phase {
             Phase::Open => {}
-            Phase::Sealed => return Err(LinkError::new(ErrorKind::Busy, "the target's finish is still being checked")),
+            Phase::Sealed | Phase::Committing => return Err(LinkError::new(ErrorKind::Busy, "the target's finish is still being checked")),
             Phase::Committed => return Err(LinkError::new(ErrorKind::UploadCommitted, "the target was already committed")),
             Phase::Failed => return Err(mismatch("the target is no longer open")),
         }
@@ -942,8 +950,8 @@ impl Leases {
     /// fails the target.
     ///
     /// A finish sent again (its connection was lost) while the first one is
-    /// still being checked is refused as [`ErrorKind::Busy`]: sent again
-    /// later, it hears how the first one ended.
+    /// still being checked or committed is refused as [`ErrorKind::Busy`]:
+    /// sent again later, it hears how the first one ended.
     ///
     /// A target that was sent no block is refused without keeping any
     /// state, except for an empty side stream or a listed zero-length
@@ -970,7 +978,7 @@ impl Leases {
         if t.phase == Phase::Committed && t.received == fin.size {
             return Err(LinkError::new(ErrorKind::UploadCommitted, "the target was already committed at this size"));
         }
-        if t.phase == Phase::Sealed && t.received == fin.size {
+        if matches!(t.phase, Phase::Sealed | Phase::Committing) && t.received == fin.size {
             return Err(LinkError::new(ErrorKind::Busy, "the target's finish is still being checked"));
         }
         if t.phase != Phase::Open {
@@ -985,32 +993,71 @@ impl Leases {
         Ok(Sealed { state: self.state.clone(), up: up.clone(), size: fin.size, done: false })
     }
 
-    /// Check the lease once more and run `rename` under the same lock, so a
-    /// lease ended or replaced meanwhile can never have its output moved
-    /// into place. Keep `rename` short: it holds the lease lock.
-    pub fn commit<T>(&self, mut sealed: Sealed, rename: impl FnOnce() -> Result<T, LinkError>) -> Result<T, LinkError> {
-        let mut st = self.lock();
-        sealed.done = true;
-        let j = st
-            .workers
-            .get_mut(&sealed.up.key.worker)
-            .and_then(|w| w.jobs.get_mut(&sealed.up.key.job))
-            .filter(|j| j.generation == sealed.up.key.generation)
-            .ok_or_else(unknown)?;
-        let failed = if j.chunked(sealed.up.target) { Phase::Open } else { Phase::Failed };
-        let t = j.targets.get_mut(&sealed.up.target).ok_or_else(unknown)?;
-        if t.phase != Phase::Sealed {
+    /// Check the lease once more and run `rename`, which puts the upload in
+    /// its place. `rename` runs off the lease lock, so a slow volume holds up
+    /// this upload and no other request. It still blocks its thread: call
+    /// this off the async runtime.
+    ///
+    /// The target is closed while `rename` runs: blocks are refused, and the
+    /// finish sent again is `LINK_BUSY`. The same job granted again unchanged
+    /// (its worker reconnected) keeps the commit.
+    ///
+    /// - The lease ended or was replaced before: `LINK_LEASE_UNKNOWN`, and
+    ///   `rename` does not run.
+    /// - `rename` failed: its error. The target is failed or, sent in chunks,
+    ///   open again; so it is too when `rename` panics.
+    /// - `rename` succeeded: [`Commit::Stands`], or [`Commit::LeaseEnded`]
+    ///   when the lease ended or was replaced while it ran.
+    pub fn commit<T>(&self, mut sealed: Sealed, rename: impl FnOnce() -> Result<T, LinkError>) -> Result<Commit<T>, LinkError> {
+        if !self.step(&sealed.up, Phase::Sealed, Phase::Committing)? {
             return Err(mismatch("the target is not sealed"));
         }
-        match rename() {
-            Ok(v) => {
-                t.phase = Phase::Committed;
-                Ok(v)
-            }
-            Err(e) => {
-                t.phase = failed;
-                Err(e)
-            }
+        // After an error or a panic, dropping the seal gives the target up.
+        let placed = rename()?;
+        let stands = self.step(&sealed.up, Phase::Committing, Phase::Committed).unwrap_or(false);
+        sealed.done = true;
+        Ok(if stands { Commit::Stands(placed) } else { Commit::LeaseEnded(placed) })
+    }
+
+    /// Move `up`'s target from one phase to the next. False when it is not
+    /// in `from`, `LINK_LEASE_UNKNOWN` when its lease is gone.
+    fn step(&self, up: &UploadLease, from: Phase, to: Phase) -> Result<bool, LinkError> {
+        let mut st = self.lock();
+        let t = st
+            .workers
+            .get_mut(&up.key.worker)
+            .and_then(|w| w.jobs.get_mut(&up.key.job))
+            .filter(|j| j.generation == up.key.generation)
+            .and_then(|j| j.targets.get_mut(&up.target))
+            .ok_or_else(unknown)?;
+        let moves = t.phase == from;
+        if moves {
+            t.phase = to;
+        }
+        Ok(moves)
+    }
+}
+
+/// How a [`Leases::commit`] whose closure succeeded ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "what was placed for a lease that ended is to be taken back"]
+pub enum Commit<T> {
+    /// The upload is committed.
+    Stands(T),
+    /// The lease ended or was replaced while the closure ran, so nothing is
+    /// committed. The caller takes back what the closure placed, and only
+    /// that: a newer lease may use the same names by now. The worker is
+    /// answered `LINK_LEASE_UNKNOWN`.
+    LeaseEnded(T),
+}
+
+impl<T> Commit<T> {
+    /// What the closure gave, or `LINK_LEASE_UNKNOWN` when the lease ended:
+    /// for a closure that placed nothing to take back.
+    pub fn standing(self) -> Result<T, LinkError> {
+        match self {
+            Self::Stands(placed) => Ok(placed),
+            Self::LeaseEnded(_) => Err(unknown()),
         }
     }
 }
@@ -1062,8 +1109,8 @@ pub trait HeldFile {
     /// Its map, `None` when nothing of it is held. A map that cannot be read
     /// is an error and not `None`.
     fn map(&self) -> Result<Option<ChunkMap>, LinkError>;
-    /// Make it the accepted file. Runs under the lease lock, so it is short:
-    /// a rename. A file accepted before is accepted again.
+    /// Make it the accepted file: a rename, under the file's own lock and off
+    /// the lease lock. A file accepted before is accepted again.
     fn accept(self) -> Result<(), LinkError>;
 }
 
@@ -1160,7 +1207,7 @@ impl Sealed {
 impl Drop for Sealed {
     fn drop(&mut self) {
         if !self.done {
-            fail_target(&self.state, &self.up, &[Phase::Sealed]);
+            fail_target(&self.state, &self.up, &[Phase::Sealed, Phase::Committing]);
         }
     }
 }
@@ -1539,7 +1586,7 @@ mod tests {
         let mut finish = UploadFinish { size: 5, crc: 0, blake3: None };
         assert!(l.seal(&upload, &finish).is_err());
         finish.blake3 = Some([0; 32]);
-        l.commit(l.seal(&upload, &finish).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&upload, &finish).unwrap(), || Ok(())).unwrap().standing().unwrap();
         assert!(!l.allow_pass(W, "read", 1, &read, &c));
         l.end(W, "read");
         l.grant(W, grant);
@@ -1612,7 +1659,7 @@ mod tests {
         assert_eq!(l.admit(&upload, 0, 5).err().unwrap().kind(), ErrorKind::UploadQuota, "past the title's cap");
         l.admit(&upload, 0, 3).unwrap().written();
         assert!(l.seal(&upload, &UploadFinish { size: 3, crc: 0, blake3: None }).is_err(), "no digest");
-        l.commit(l.seal(&upload, &UploadFinish { size: 3, crc: 0, blake3: Some([0; 32]) }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&upload, &UploadFinish { size: 3, crc: 0, blake3: Some([0; 32]) }).unwrap(), || Ok(())).unwrap().standing().unwrap();
         let Authorized::UploadFinish { upload: empty } = l.authorize(W, title(0)).unwrap() else { panic!() };
         assert!(l.seal(&empty, &UploadFinish { size: 0, crc: 0, blake3: Some([0; 32]) }).is_err(), "an empty title is never sealed");
         // The same grant through the check-in resumes it.
@@ -1785,7 +1832,7 @@ mod tests {
         // Block 0 is still in flight: a finish now would leave a hole.
         let other = upload(&l, Target::Side { run: 0 });
         let sealed = l.seal(&other, &UploadFinish { size: 0, crc: 0, blake3: None }).unwrap();
-        l.commit(sealed, || Ok(())).unwrap();
+        l.commit(sealed, || Ok(())).unwrap().standing().unwrap();
         assert_eq!(l.received(&up), Some(0));
         b0.written();
         assert_eq!(l.received(&up), Some(2 * m), "a resending worker goes on from here");
@@ -1797,7 +1844,7 @@ mod tests {
         assert_eq!(l.admit(&up, 2 * m + 10, 1).err().unwrap().kind(), ErrorKind::UploadMismatch, "a sealed target takes no blocks");
         assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::Busy, "still being checked: ask again");
         assert_eq!(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch, "another size");
-        let renamed = l.commit(sealed, || Ok("renamed")).unwrap();
+        let renamed = l.commit(sealed, || Ok("renamed")).unwrap().standing().unwrap();
         assert_eq!(renamed, "renamed");
         assert_eq!(l.seal(&up, &fin).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once; a resent finish is told so");
         assert_eq!(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadMismatch);
@@ -1830,7 +1877,7 @@ mod tests {
         // The same range again, written this time.
         l.admit(&up, 10, 20).unwrap().written();
         held.written();
-        l.commit(l.seal(&up, &UploadFinish { size: 30, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&up, &UploadFinish { size: 30, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap().standing().unwrap();
 
         // Sent again shorter: the finish may not stop before the dropped
         // block's end, so none of its bytes can lie past the output.
@@ -1943,7 +1990,7 @@ mod tests {
         assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadQuota);
         assert_eq!(job_state(&l, |j| j.targets.len()), MAX_JOB_TARGETS);
         // Targets that already have state still finish.
-        l.commit(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&up, &UploadFinish { size: 1, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap().standing().unwrap();
     }
 
     /// A finish for a target that was sent nothing keeps no state and seals
@@ -1959,12 +2006,12 @@ mod tests {
         assert_eq!(job_state(&l, |j| j.targets.len()), 0, "refused finishes keep no state");
         // A refused finish did not fail the target: blocks still go in.
         l.admit(&up, 0, 10).unwrap().written();
-        l.commit(l.seal(&up, &UploadFinish { size: 10, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
-        l.commit(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap();
+        l.commit(l.seal(&up, &UploadFinish { size: 10, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap().standing().unwrap();
+        l.commit(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).unwrap(), || Ok(())).unwrap().standing().unwrap();
         assert_eq!(l.seal(&side, &UploadFinish { size: 0, crc: 0, blake3: None }).err().unwrap().kind(), ErrorKind::UploadCommitted, "committed once");
     }
 
-    /// The rename runs only while the lease stands, under the same lock.
+    /// The rename does not run once the lease is gone.
     #[test]
     fn a_commit_rechecks_the_lease() {
         let l = leases();
@@ -1979,6 +2026,226 @@ mod tests {
         });
         assert_eq!(r.unwrap_err().kind(), ErrorKind::LeaseUnknown);
         assert!(!ran);
+    }
+
+    /// Bounds a wait that a correct run never reaches.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// Run `work`, whose argument stands at a gate, and `meanwhile` while it
+    /// stands there. The gate gives up after [`BOUND`], so a `meanwhile` that
+    /// is held up by it fails the work instead of hanging the test.
+    fn at_the_gate<T: Send>(work: impl FnOnce(&dyn Fn() -> Result<(), LinkError>) -> T + Send, meanwhile: impl FnOnce()) -> T {
+        use std::sync::mpsc::channel;
+        let ((reached, at_gate), (open, opened)) = (channel(), channel::<()>());
+        std::thread::scope(move |s| {
+            // Dropped here when `meanwhile` panics, which opens the gate.
+            let open = open;
+            let work = s.spawn(move || {
+                work(&|| {
+                    reached.send(()).unwrap();
+                    opened.recv_timeout(BOUND).map_err(|_| LinkError::new(ErrorKind::Io, "the gate stayed shut"))
+                })
+            });
+            at_gate.recv_timeout(BOUND).expect("the gate is reached");
+            meanwhile();
+            open.send(()).expect("the work still stands at the gate");
+            work.join().unwrap()
+        })
+    }
+
+    fn refused<T>(r: Result<T, LinkError>) -> ErrorKind {
+        r.err().expect("refused").kind()
+    }
+
+    const FIN: UploadFinish = UploadFinish { size: 5, crc: 0, blake3: None };
+
+    /// The side stream of job-1's first run, five bytes of it received.
+    fn five_bytes(l: &Leases) -> UploadLease {
+        let up = upload(l, Target::Side { run: 0 });
+        l.admit(&up, 0, 5).unwrap().written();
+        up
+    }
+
+    /// A rename that takes long holds up neither another worker nor another
+    /// upload of its own, and its own finish and blocks are refused.
+    #[test]
+    fn a_slow_commit_holds_up_only_its_own_upload() {
+        let l = leases();
+        let up = five_bytes(&l);
+        let sealed = l.seal(&up, &FIN).unwrap();
+        let committed = at_the_gate(
+            |gate| l.commit(sealed, || gate().map(|()| "placed")),
+            || {
+                let b = "worker-b";
+                l.grant(b, JobGrant { job: "job-2".into(), handle: "src-2".into(), size: 10, output_budget: 100 });
+                assert!(l.allow_run(b, "job-2", 0));
+                l.authorize(b, Route::Read { handle: "src-2".into(), offset: 0, length: 10 }).unwrap();
+                let Authorized::Report { pass } = l.authorize(b, Route::Report { job: "job-2".into(), run: 0 }).unwrap() else { panic!() };
+                assert!(l.current(&pass));
+                let finish = Route::UploadFinish { job: "job-2".into(), target: up.target };
+                let Authorized::UploadFinish { upload: other } = l.authorize(b, finish).unwrap() else { panic!() };
+                l.admit(&other, 0, 5).unwrap().written();
+                l.commit(l.seal(&other, &FIN).unwrap(), || Ok(())).unwrap().standing().unwrap();
+
+                l.admit(&target_lease(&up, Target::Video { run: 0, index: 0 }), 0, 5).unwrap().written();
+                assert_eq!(refused(l.seal(&up, &FIN)), ErrorKind::Busy);
+                assert_eq!(refused(l.seal(&up, &UploadFinish { size: 6, ..FIN })), ErrorKind::UploadMismatch);
+                assert_eq!(refused(l.admit(&up, 5, 1)), ErrorKind::UploadMismatch);
+            },
+        );
+        assert_eq!(committed.unwrap(), Commit::Stands("placed"));
+        assert_eq!(refused(l.seal(&up, &FIN)), ErrorKind::UploadCommitted);
+    }
+
+    /// A lease that ends or is replaced while the rename runs commits
+    /// nothing, says so, and leaves the newer lease's upload alone.
+    #[test]
+    fn a_lease_that_ends_during_the_commit_is_reported() {
+        let again = |l: &Leases| {
+            l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 64 << 20 });
+            assert!(l.allow_run(W, "job-1", 0));
+        };
+        let end = |l: &Leases| l.end(W, "job-1");
+        let end_worker = |l: &Leases| l.end_worker(W);
+        let ended_and_granted = |l: &Leases| {
+            l.end(W, "job-1");
+            again(l);
+            // The new lease's upload of the same target is under way.
+            let up = upload(l, Target::Side { run: 0 });
+            l.admit(&up, 0, 3).unwrap().written();
+        };
+        let replaced = |l: &Leases| l.grant(W, JobGrant { job: "job-1".into(), handle: "src-2".into(), size: 1000, output_budget: 64 << 20 });
+        let cases: [(&str, &dyn Fn(&Leases), Option<u64>); 4] =
+            [("ended", &end, None), ("worker ended", &end_worker, None), ("granted anew", &ended_and_granted, Some(3)), ("replaced", &replaced, Some(0))];
+        for (name, meanwhile, bytes) in cases {
+            for fails in [false, true] {
+                let l = leases();
+                let sealed = l.seal(&five_bytes(&l), &FIN).unwrap();
+                let up = sealed.upload().clone();
+                let rename = |gate: &dyn Fn() -> Result<(), LinkError>| {
+                    gate()?;
+                    if fails { Err(LinkError::new(ErrorKind::StoreFull, "rename")) } else { Ok("placed") }
+                };
+                let committed = at_the_gate(|gate| l.commit(sealed, || rename(gate)), || meanwhile(&l));
+                match committed {
+                    Ok(c) => assert_eq!((c, fails), (Commit::LeaseEnded("placed"), false), "{name}"),
+                    Err(e) => assert_eq!((e.kind(), fails), (ErrorKind::StoreFull, true), "{name}"),
+                }
+                assert_eq!(refused(l.seal(&up, &FIN)), ErrorKind::LeaseUnknown, "{name}");
+                assert_eq!(l.upload_counts(W, "job-1").map(|c| c.bytes), bytes, "{name}");
+                if bytes == Some(3) {
+                    let up = upload(&l, up.target);
+                    l.admit(&up, 3, 2).unwrap().written();
+                    assert_eq!(l.commit(l.seal(&up, &FIN).unwrap(), || Ok(())).unwrap(), Commit::Stands(()), "{name}");
+                }
+            }
+        }
+        assert_eq!(refused(Commit::LeaseEnded(()).standing()), ErrorKind::LeaseUnknown);
+    }
+
+    /// A worker that reconnects is granted its job again unchanged, and one
+    /// that goes on is given another run: the commit stands.
+    #[test]
+    fn the_same_grant_during_a_commit_keeps_it() {
+        let l = leases();
+        let up = five_bytes(&l);
+        let sealed = l.seal(&up, &FIN).unwrap();
+        let committed = at_the_gate(
+            |gate| l.commit(sealed, gate),
+            || {
+                l.grant(W, JobGrant { job: "job-1".into(), handle: "src-1".into(), size: 1000, output_budget: 64 << 20 });
+                assert!(l.allow_run(W, "job-1", 0));
+                assert!(l.allow_run(W, "job-1", 1));
+                assert_eq!(refused(l.seal(&upload(&l, up.target), &FIN)), ErrorKind::Busy);
+            },
+        );
+        assert_eq!(committed.unwrap(), Commit::Stands(()));
+        assert_eq!(refused(l.seal(&upload(&l, up.target), &FIN)), ErrorKind::UploadCommitted);
+    }
+
+    fn panics<T>(f: impl FnOnce() -> T) {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err());
+    }
+
+    /// A rename that fails or panics fails its target, and the leases go on.
+    #[test]
+    fn a_commit_that_fails_or_panics_fails_the_target() {
+        for panicking in [false, true] {
+            let l = leases();
+            let up = five_bytes(&l);
+            let sealed = l.seal(&up, &FIN).unwrap();
+            if panicking {
+                panics(|| l.commit(sealed, || -> Result<(), _> { panic!("rename") }));
+            } else {
+                assert_eq!(refused(l.commit(sealed, || Err::<(), _>(LinkError::new(ErrorKind::StoreFull, "rename")))), ErrorKind::StoreFull);
+            }
+            assert!(!l.state.is_poisoned());
+            assert_eq!(job_state(&l, |j| j.targets[&up.target].phase), Phase::Failed);
+            assert_eq!(refused(l.seal(&up, &FIN)), ErrorKind::UploadMismatch);
+            l.admit(&target_lease(&up, Target::Video { run: 0, index: 0 }), 0, 5).unwrap().written();
+        }
+    }
+
+    /// The same for a file sent in chunks, whose chunks outlive a finish that
+    /// did not go through.
+    #[test]
+    fn a_chunked_file_is_closed_while_it_is_accepted() {
+        let data = [7u8; 5];
+        let mut optical = crate::checkin::tests::optical();
+        optical.resume_reads = true;
+        let read = optical_spec(r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[{"path":"BDMV/STREAM/00001.m2ts","length":5}]}}"#);
+        let target = Target::Disc { run: 0, index: 0 };
+        let l = Leases::default();
+        let lease = || {
+            l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: 5 });
+            assert!(l.allow_resumed_read(W, "read", 0, &read, &optical));
+            let Authorized::FinishChunks { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target }).unwrap() else { panic!() };
+            let Authorized::UploadChunk { file, .. } = l.authorize(W, Route::UploadChunk { job: "read".into(), target, size: 5, index: 0 }).unwrap() else {
+                panic!()
+            };
+            (upload, file)
+        };
+        let mut map = ChunkMap::new(5).unwrap();
+        map.set(0, crate::chunks::chunk_hash(5, 0, &data));
+        struct Held<F>(ChunkMap, F);
+        impl<F: FnOnce() -> Result<(), LinkError>> HeldFile for Held<F> {
+            fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+                Ok(Some(self.0.clone()))
+            }
+            fn accept(self) -> Result<(), LinkError> {
+                (self.1)()
+            }
+        }
+        let fin = UploadFinish { size: 5, crc: 0, blake3: Some(crate::blake3_digest(&data)) };
+        let accept = |up: &UploadLease, rename: &dyn Fn() -> Result<(), LinkError>| l.accept_chunks(up, &fin, || Ok(Held(map.clone(), rename)));
+
+        let (up, file) = lease();
+        let writer = l.admit_chunk(&file, 0, 5).unwrap();
+        drop(writer);
+        // The lease ends while the file is accepted: the finish is refused,
+        // and the next lease's accepts the file again.
+        let ended = at_the_gate(|gate| accept(&up, gate), || l.end(W, "read"));
+        assert_eq!(refused(ended), ErrorKind::LeaseUnknown);
+
+        let (up, file) = lease();
+        assert_eq!(refused(accept(&up, &|| Err(LinkError::new(ErrorKind::StoreFull, "rename")))), ErrorKind::StoreFull);
+        drop(l.admit_chunk(&file, 0, 5).unwrap());
+        panics(|| accept(&up, &|| panic!("rename")));
+        drop(l.admit_chunk(&file, 0, 5).unwrap());
+        let accepted = at_the_gate(
+            |gate| accept(&up, gate),
+            || {
+                assert_eq!(refused(l.admit_chunk(&file, 0, 5)), ErrorKind::Busy);
+                assert_eq!(refused(accept(&up, &|| panic!("accepted twice"))), ErrorKind::Busy);
+                // Granted again as it was, the read is as closed.
+                let (up, file) = lease();
+                assert_eq!(refused(l.admit_chunk(&file, 0, 5)), ErrorKind::Busy);
+                assert_eq!(refused(accept(&up, &|| panic!("accepted twice"))), ErrorKind::Busy);
+            },
+        );
+        accepted.unwrap();
+        assert_eq!(refused(accept(&up, &|| panic!("accepted twice"))), ErrorKind::UploadCommitted);
+        assert_eq!(refused(l.admit_chunk(&file, 0, 5)), ErrorKind::UploadCommitted);
     }
 
     struct OneWorker;
