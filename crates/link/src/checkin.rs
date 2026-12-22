@@ -834,6 +834,11 @@ pub struct CheckIn {
     /// Preview generation is independent of drive support.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub previews: bool,
+    /// The worker reads the text on a menu's buttons
+    /// (`PassKind::MenuText`), on the preview resource. Absent (an older
+    /// worker, or an ffmpeg without the `ocr` filter): it does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu_text: bool,
     /// The ids of the key files Scryer handed ([`crate::keys`]) that the
     /// worker holds and uses, as its last [`crate::messages::Notice::KeyFilesHeld`]
     /// said, so a core that reconnects knows them without waiting for one.
@@ -1435,6 +1440,7 @@ pub(crate) mod tests {
             optical: None,
             optical_off: false,
             previews: false,
+            menu_text: false,
             key_files_held: None,
             status: Status {
                 checkin_rev: 1,

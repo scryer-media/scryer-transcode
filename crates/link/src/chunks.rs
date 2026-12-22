@@ -237,6 +237,7 @@ pub fn resumable(spec: &PassSpec) -> bool {
         | PassKind::DiscNavigation
         | PassKind::Stills
         | PassKind::PreviewClip
+        | PassKind::MenuText
         | PassKind::DiscTitleScan
         | PassKind::Unknown => false,
     }

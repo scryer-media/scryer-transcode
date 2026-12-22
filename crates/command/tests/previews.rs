@@ -39,6 +39,7 @@ fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip
         title_read: None,
         stills,
         preview_clip,
+        menu_text: None,
         compare: None,
     }
 }

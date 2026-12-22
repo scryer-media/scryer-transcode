@@ -73,6 +73,7 @@ fn spec(kind: PassKind, disc_read: Option<DiscRead>) -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
     }
 }
 

@@ -690,6 +690,13 @@ impl Worker {
         f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.capabilities.makes_previews())
     }
 
+    /// Whether this worker reads menu text: its ffmpeg is Scryer's build
+    /// with the `ocr` filter, which holds the language data. The pass runs
+    /// on the preview resource; making previews is not needed for it.
+    fn reads_menu_text(&self, f: &Facts) -> bool {
+        f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.fork.is_some() && x.capabilities.reads_menu_text())
+    }
+
     pub async fn checkin(&self) -> CheckIn {
         let status = self.status().await;
         let f = self.facts.locked();
@@ -710,6 +717,7 @@ impl Worker {
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             trials: true,
             previews: self.makes_previews(&f),
+            menu_text: self.reads_menu_text(&f),
             optical: self.drive_status(f.optical.clone()),
             optical_off: self.inventory.is_none(),
             key_files_held: self.key_files_held(),
@@ -1236,6 +1244,7 @@ impl Worker {
             read_cause: None,
             unreadable: vec![],
             title_scan: None,
+            menu_text: None,
             titles: vec![],
             kept: None,
             accepted: vec![],
@@ -1355,7 +1364,10 @@ impl Worker {
                 let supported = match drive.as_ref() {
                     None => match resource.as_deref().unwrap_or(ENCODER) {
                         ENCODER => true,
-                        PREVIEW => self.makes_previews(&self.facts.locked()),
+                        PREVIEW => {
+                            let f = self.facts.locked();
+                            self.makes_previews(&f) || self.reads_menu_text(&f)
+                        }
                         _ => false,
                     },
                     Some(source) => {
@@ -1847,6 +1859,7 @@ impl Worker {
                 read_cause: None,
                 unreadable: vec![],
                 title_scan: None,
+                menu_text: None,
                 titles: vec![],
                 kept: None,
                 accepted: vec![],
@@ -1894,6 +1907,7 @@ impl Worker {
                 read_cause: None,
                 unreadable: vec![],
                 title_scan: None,
+                menu_text: None,
                 titles: vec![],
                 kept: None,
                 accepted: vec![],
@@ -2078,6 +2092,7 @@ impl Worker {
             read_cause: None,
             unreadable: vec![],
             title_scan: None,
+            menu_text: None,
             titles: vec![],
             kept: None,
             accepted: vec![],
@@ -2177,9 +2192,13 @@ impl Worker {
                             None => PassEnd::PassRefused,
                         },
                         // A drive job runs disc passes only.
-                        PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => {
-                            PassEnd::PassRefused
-                        }
+                        PassKind::Transcode
+                        | PassKind::Remux
+                        | PassKind::Compare
+                        | PassKind::Stills
+                        | PassKind::PreviewClip
+                        | PassKind::MenuText
+                        | PassKind::Unknown => PassEnd::PassRefused,
                     }
                 };
                 report.kept = reading.as_mut().map(|r| r.ended(report.end));
@@ -2316,6 +2335,48 @@ impl Worker {
             PassSource::Mapped(o) => Input::File(o.path()),
         };
         let ctx = PassContext { input, devices: &devices, filters, decoders, encoders, fork };
+        if let (PassKind::MenuText, Some(text)) = (spec.kind, spec.menu_text) {
+            let route = match &source {
+                PassSource::Link { route, .. } => Some(route),
+                PassSource::Mapped(_) => None,
+            };
+            let read = read_menu_text(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), route, &h.cancel, self.cfg.timeouts.menu_text);
+            let read = match h.source.cache() {
+                Some(cache) => cache.confirming_nothing(read).await,
+                None => read.await,
+            };
+            match read {
+                Ok(out) => {
+                    let mut texts = scryer_transcode_command::menu_text::read_menu_text(&out, text.pictures);
+                    for text in &mut texts {
+                        if let scryer_transcode_command::menu_text::PictureText::Read { text } = text {
+                            scryer_transcode_link::text::scrub(text);
+                        }
+                    }
+                    report.menu_text = Some(texts);
+                    report.end = PassEnd::PassDone;
+                }
+                Err(Measured::Refused(r)) => {
+                    report.end = PassEnd::PassRefused;
+                    report.guard = Some(r.code.into());
+                    report.guard_filter = r.filter;
+                    report.detail = r.detail;
+                }
+                Err(Measured::Cancelled) => {
+                    report.end = PassEnd::PassCancelled;
+                    report.detail = "cancelled\n".into();
+                }
+                Err(Measured::OutOfTime) => {
+                    report.end = PassEnd::PassMenuTextTimedOut;
+                    report.detail = format!("the menu's pictures were not read within {} s\n", self.cfg.timeouts.menu_text.as_secs());
+                }
+                Err(Measured::Failed(e)) => {
+                    report.end = PassEnd::PassWorkerError;
+                    report.detail = format!("reading the menu's text failed: {e:?}");
+                }
+            }
+            return;
+        }
         // A DVD title's remux copies only the streams its bytes hold: the
         // IFO declares streams a title need not carry.
         let present;
@@ -2420,6 +2481,7 @@ impl Worker {
             }
             PassKind::Transcode
             | PassKind::Remux
+            | PassKind::MenuText
             | PassKind::DiscNavigation
             | PassKind::DiscRead
             | PassKind::DiscTitleScan
@@ -3157,6 +3219,32 @@ enum Measured {
     Failed(scryer_transcode_link::checkin::ProbeFailure),
 }
 
+impl From<probe::FieldReadStop> for Measured {
+    fn from(stop: probe::FieldReadStop) -> Self {
+        match stop {
+            probe::FieldReadStop::Cancelled => Self::Cancelled,
+            probe::FieldReadStop::OutOfTime => Self::OutOfTime,
+            probe::FieldReadStop::Failed(e) => Self::Failed(e),
+        }
+    }
+}
+
+/// ffmpeg's print of what it read in a menu text pass's pictures, within
+/// `bound`. A cancel ends the ffmpeg at once ([`probe::field_read`]).
+async fn read_menu_text(
+    ffmpeg: &Path,
+    spec: &guard::PassSpec,
+    ctx: &PassContext<'_>,
+    muxers: Option<&[String]>,
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    bound: Duration,
+) -> Result<Vec<u8>, Measured> {
+    let c = scryer_transcode_command::translate_menu_text(spec, ctx, muxers).map_err(Measured::Refused)?;
+    let deadline = tokio::time::Instant::now() + bound;
+    probe::field_read(ffmpeg, &c.argv, scryer_transcode_command::menu_text::MAX_MENU_TEXT_OUTPUT, route, cancel, deadline).await.map_err(Measured::from)
+}
+
 /// The samples of a pass's video ([`scryer_transcode_command::field_scan`]):
 /// its first frame's time, then [`scryer_transcode_command::field_scan::FIRST_SPANS`],
 /// then [`scryer_transcode_command::field_scan::MORE_SPANS`] when the first
@@ -3181,11 +3269,7 @@ async fn measure_fields(
     let deadline = tokio::time::Instant::now() + bound;
     let run = |read: FieldRead| async move {
         let c = scryer_transcode_command::translate_field_scan(spec, ctx, muxers, read).map_err(Measured::Refused)?;
-        probe::field_read(ffmpeg, &c.argv, route, cancel, deadline).await.map_err(|stop| match stop {
-            probe::FieldReadStop::Cancelled => Measured::Cancelled,
-            probe::FieldReadStop::OutOfTime => Measured::OutOfTime,
-            probe::FieldReadStop::Failed(e) => Measured::Failed(e),
-        })
+        probe::field_read(ffmpeg, &c.argv, scryer_transcode_command::field_scan::MAX_SPAN_OUTPUT, route, cancel, deadline).await.map_err(Measured::from)
     };
     let first_frame_us = read_span(0, &run(FieldRead::FirstFrame).await?).first_frame_us;
     let mut spans = Vec::new();
@@ -3442,6 +3526,7 @@ mod tests {
                 title_read: None,
                 stills: None,
                 preview_clip: None,
+                menu_text: None,
             };
             let jobs = [(ENCODER, "encode", 3), ("preview", "still", 7)];
             for (resource, job, run) in jobs {
@@ -3522,6 +3607,7 @@ mod tests {
                 title_read: None,
                 stills: None,
                 preview_clip: None,
+                menu_text: None,
             };
             worker.take_job(ENCODER, "encode".into(), None, "first".into(), 1, &[], None, &Bytes::new()).await;
             let started = Arc::new(Notify::new());

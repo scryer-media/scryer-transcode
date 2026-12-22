@@ -298,6 +298,10 @@ pub struct PassSpec {
     pub stills: Option<Stills>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_clip: Option<PreviewClip>,
+    /// The pictures a [`PassKind::MenuText`] pass reads; set on that kind
+    /// only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_text: Option<crate::menu_text::MenuText>,
 }
 
 /// Maximum number of entries in one optical navigation listing.
@@ -557,6 +561,9 @@ pub enum PassKind {
     DiscRead,
     Stills,
     PreviewClip,
+    /// The text on a disc menu's button pictures ([`crate::menu_text`]),
+    /// told in the pass's report: no upload.
+    MenuText,
     /// MakeMKV's scan of the disc's titles, reported as typed facts; no
     /// upload, no data on the spec.
     DiscTitleScan,
@@ -578,7 +585,9 @@ impl PassKind {
     pub fn is_drive(self) -> bool {
         match self {
             PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead => true,
-            PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => false,
+            PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText | PassKind::Unknown => {
+                false
+            }
         }
     }
 }
@@ -1801,6 +1810,14 @@ impl PassSpec {
                 t.validate_source()?;
             }
         }
+        if let Some(text) = self.menu_text {
+            if !(1..=crate::menu_text::MAX_MENU_PICTURES).contains(&usize::from(text.pictures)) {
+                return no(codes::BOUNDS, "menu picture count out of bounds");
+            }
+            if self.source.is_none_or(|s| s.format != crate::menu_text::Reel::FORMAT) {
+                return no(codes::FORMAT, "a menu's pictures come as one reel");
+            }
+        }
         if let Some(clip) = self.preview_clip {
             if !(1..=MAX_PREVIEW_CLIP_US).contains(&clip.length) || clip.start > MAX_TIME_US - clip.length {
                 return no(codes::BOUNDS, "preview clip out of bounds");
@@ -1822,6 +1839,7 @@ impl PassSpec {
             || self.title_read.is_some() != (self.kind == PassKind::DiscTitleRead)
             || self.stills.is_some() != (self.kind == PassKind::Stills)
             || self.preview_clip.is_some() != (self.kind == PassKind::PreviewClip)
+            || self.menu_text.is_some() != (self.kind == PassKind::MenuText)
         {
             return no(codes::SPEC, "pass kind and optical data disagree");
         }
@@ -1853,7 +1871,7 @@ impl PassSpec {
             }
             PassKind::Remux => self.validate_remux(source)?,
             PassKind::Compare => self.validate_compare()?,
-            PassKind::Stills | PassKind::PreviewClip => {
+            PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText => {
                 if source.seek_cs != 0 || source.probe.is_some() || self.threads.is_some_and(|n| !(1..=MAX_THREADS).contains(&n)) {
                     return no(codes::SPEC, "invalid preview source or thread limit");
                 }

@@ -396,6 +396,7 @@ mod tests {
             title_read: None,
             stills: None,
             preview_clip: None,
+            menu_text: None,
             compare: None,
         };
         assert!(p.fields_used().is_empty());
@@ -462,6 +463,7 @@ mod tests {
             title_read: None,
             stills: None,
             preview_clip: None,
+            menu_text: None,
             compare: None,
         };
         assert!(pass(&video).fields_used().is_empty());
@@ -485,6 +487,7 @@ mod tests {
             title_read: None,
             stills: None,
             preview_clip: None,
+            menu_text: None,
             compare: None,
         };
         assert_eq!(p.fields_used(), vec![COVERS]);

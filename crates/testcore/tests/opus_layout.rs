@@ -100,6 +100,7 @@ fn opus_pass(channels: u8) -> PassSpec {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::Opus {
             stream: 0,

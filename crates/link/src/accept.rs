@@ -217,6 +217,8 @@ enum RunTargets {
     Titles(Vec<u64>),
     /// A disc title scan: no upload.
     TitleScan,
+    /// A menu text pass: no upload.
+    MenuText,
 }
 
 impl RunTargets {
@@ -525,7 +527,7 @@ impl Leases {
     /// fresh lease per run. Repeating the same grant resumes its uploads.
     pub fn allow_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, checkin: &crate::checkin::CheckIn) -> bool {
         let optical = checkin.optical.as_ref().filter(|o| !checkin.optical_off && o.contract == crate::checkin::OPTICAL_CONTRACT);
-        Self::pass_targets(spec, optical, checkin.previews).is_some_and(|t| self.allow_targets(worker, job, run, t))
+        Self::pass_targets(spec, optical, checkin.previews, checkin.menu_text).is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
     /// Authorize a validated disc read pass from the enabled optical
@@ -533,7 +535,7 @@ impl Leases {
     /// as [`allow_pass`](Self::allow_pass) would grant it.
     pub fn allow_disc_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
         spec.kind == PassKind::DiscRead
-            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false)
+            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false, false)
                 .is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
@@ -543,7 +545,7 @@ impl Leases {
     /// it: only a worker whose reader says it can read titles.
     pub fn allow_title_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
         matches!(spec.kind, PassKind::DiscTitleScan | PassKind::DiscTitleRead)
-            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false)
+            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false, false)
                 .is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
@@ -555,7 +557,7 @@ impl Leases {
     pub fn allow_resumed_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
         let Some(targets) = Some(optical)
             .filter(|o| o.resume_reads && o.contract == crate::checkin::OPTICAL_CONTRACT && crate::chunks::resumable(spec))
-            .and_then(|o| Self::pass_targets(spec, Some(o), false))
+            .and_then(|o| Self::pass_targets(spec, Some(o), false, false))
         else {
             return false;
         };
@@ -563,8 +565,8 @@ impl Leases {
     }
 
     /// The targets a validated pass opens, given whether the worker reads
-    /// discs and makes previews; `None` when it opens none.
-    fn pass_targets(spec: &PassSpec, optical: Option<&crate::checkin::Optical>, previews: bool) -> Option<RunTargets> {
+    /// discs, makes previews and reads menu text; `None` when it opens none.
+    fn pass_targets(spec: &PassSpec, optical: Option<&crate::checkin::Optical>, previews: bool, menu_text: bool) -> Option<RunTargets> {
         let titles = optical.is_some_and(|o| o.title_read());
         let optical = optical.is_some();
         spec.validate().ok()?;
@@ -573,6 +575,7 @@ impl Leases {
             PassKind::DiscRead if optical => RunTargets::Disc(spec.disc_read.as_ref()?.files.iter().map(|f| f.length).collect()),
             PassKind::Stills if previews => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
             PassKind::PreviewClip if previews => RunTargets::Clip,
+            PassKind::MenuText if menu_text => RunTargets::MenuText,
             PassKind::DiscTitleScan if titles => RunTargets::TitleScan,
             PassKind::DiscTitleRead if titles => RunTargets::Titles(spec.title_read.as_ref()?.titles.iter().map(|t| t.max_bytes).collect()),
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
@@ -580,6 +583,7 @@ impl Leases {
             | PassKind::DiscRead
             | PassKind::Stills
             | PassKind::PreviewClip
+            | PassKind::MenuText
             | PassKind::DiscTitleScan
             | PassKind::DiscTitleRead
             | PassKind::Unknown => return None,
@@ -607,6 +611,7 @@ impl Leases {
             RunTargets::Stills(_) | RunTargets::Clip => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
             RunTargets::Titles(caps) => drive && j.budget <= MAX_OUTPUT_BYTES && caps.iter().try_fold(0u64, |a, &c| a.checked_add(c)) == Some(j.budget),
             RunTargets::TitleScan => drive && j.budget == 0,
+            RunTargets::MenuText => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
         };
         if valid {
             j.runs.insert(run, targets);

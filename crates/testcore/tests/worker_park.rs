@@ -58,6 +58,7 @@ fn pass(job: &str, run: u32) -> Push {
         title_read: None,
         stills: None,
         preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![],
         attachments: false,
