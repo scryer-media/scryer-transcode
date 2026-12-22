@@ -48,7 +48,7 @@ use scryer_transcode_link::titles::TitleOutcome;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
+use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, MAX_READER_FILES, ReaderAdapter, ReaderEvent, Suspect};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
 /// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
@@ -84,6 +84,17 @@ pub const MESSAGE_ENDS: &[(u32, PassEnd)] = &[
 /// A file it skipped, named by the message's first parameter: a read error
 /// when the navigation lists that file, or when the file cannot be told.
 pub const SKIPPED: u32 = 5094;
+
+/// An error while reading a file at an offset.
+const READ_ERROR: u32 = 2003;
+/// A count of read errors of one kind.
+const READ_ERRORS: u32 = 2023;
+/// A file it failed to save, one message a file.
+const NOT_SAVED: u32 = 5003;
+/// The backup finished with files that failed the hash check, their count
+/// its first parameter.
+const HASH_FAILED: u32 = 5079;
+const HASH_FAILED_DONE: u32 = 5082;
 
 /// It could not load the disc's content hash table, so the files it copies
 /// are not checked against it.
@@ -225,6 +236,12 @@ impl ReaderAdapter for MakeMkv {
         false
     }
 
+    /// It writes each file in place under its own name, one after another,
+    /// and a file can have its full length before its bytes are right.
+    fn finished(&self) -> Finished {
+        Finished::NextStarted
+    }
+
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {
         self.copy_within(drive, into, events, cancel, LISTING_BOUND)
     }
@@ -266,6 +283,9 @@ impl MakeMkv {
                     events.send(progress);
                 } else {
                     said.hear(line, Some(&listed));
+                    if let Some(suspect) = said.suspects(line, &listed) {
+                        events.send(ReaderEvent::Suspect(suspect));
+                    }
                 }
             })
             .await;
@@ -664,9 +684,33 @@ struct Said {
     /// The code of the message that gave `end`.
     code: Option<u32>,
     hashes_unverified: bool,
+    /// Files it failed to save or skipped.
+    lost: u64,
 }
 
 impl Said {
+    /// What `line` says may not hold the disc's bytes, of the `listed`
+    /// files. A file it failed also fails its hash check, which names no
+    /// file: only a count past the files it already gave up says another
+    /// is wrong too.
+    fn suspects(&mut self, line: &str, listed: &[String]) -> Option<Suspect> {
+        let code = code(line)?;
+        self.lost += u64::from(code == NOT_SAVED || code == SKIPPED);
+        let parameters = || fields(line).unwrap_or_default().into_iter().skip(5);
+        match code {
+            READ_ERROR | READ_ERRORS | NOT_SAVED | SKIPPED => {
+                let named = parameters().find(|p| listed.iter().any(|path| path.eq_ignore_ascii_case(p.trim_start_matches('/'))));
+                Some(named.map_or(Suspect::Writing, |path| Suspect::File(path.trim_start_matches('/').to_owned())))
+            }
+            HASH_FAILED | HASH_FAILED_DONE => {
+                let failed = parameters().next().and_then(|count| count.parse::<u64>().ok());
+                failed.is_none_or(|failed| failed > self.lost).then_some(Suspect::Any)
+            }
+            // No other code is known to say a file is wrong.
+            _ => None,
+        }
+    }
+
     /// Takes in one output line; `listed` is the navigation's files. With
     /// none (a title read), any file it skipped is a read error.
     fn hear(&mut self, line: &str, listed: Option<&[String]>) {
@@ -1092,6 +1136,25 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
         assert_eq!(message("MSG:5079x,0,0"), None);
         let codes: Vec<u32> = MESSAGE_ENDS.iter().map(|(c, _)| *c).collect();
         assert_eq!(codes, [2003, 2023, 5003, 5079, 5082, 3306, 5069, 5080]);
+    }
+
+    #[test]
+    fn a_fault_is_laid_to_the_file_it_names_or_the_one_being_written() {
+        let listed = ["BDMV/STREAM/00001.m2ts".to_owned(), "BDMV/STREAM/00002.m2ts".to_owned()];
+        let mut said = Said::default();
+        let named = "MSG:2003,0,3,\"x\",\"%1 %2 %3\",\"MEDIUM ERROR\",\"/BDMV/STREAM/00002.M2TS\",\"4096\"";
+        assert_eq!(said.suspects(named, &listed), Some(Suspect::File("BDMV/STREAM/00002.M2TS".into())));
+        assert_eq!(said.suspects("MSG:2003,0,3,\"x\",\"%1 %2 %3\",\"MEDIUM ERROR\",\"DRIVE\",\"4096\"", &listed), Some(Suspect::Writing));
+        assert_eq!(said.suspects("PRGV:1,2,3", &listed), None);
+        assert_eq!(said.suspects("MSG:5072,0,1,\"x\",\"%1\",\"x\"", &listed), None);
+        // One file failed the hash check: which one is known only once one
+        // was given up.
+        let failed_check = "MSG:5079,128,1,\"x\",\"%1\",\"1\"";
+        assert_eq!(said.suspects(failed_check, &listed), Some(Suspect::Any));
+        assert_eq!(said.suspects("MSG:5003,0,2,\"x\",\"%1\",\"x\"", &listed), Some(Suspect::Writing));
+        assert_eq!(said.suspects(failed_check, &listed), None);
+        assert_eq!(said.suspects("MSG:5079,128,1,\"x\",\"%1\",\"2\"", &listed), Some(Suspect::Any));
+        assert_eq!(said.suspects("MSG:5079,128,1,\"x\",\"%1\",\"x\"", &listed), Some(Suspect::Any));
     }
 
     #[test]

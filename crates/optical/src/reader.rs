@@ -17,12 +17,14 @@ use tokio_util::sync::CancellationToken;
 
 mod child;
 mod events;
+mod finished;
 pub mod freemkv;
 pub mod leftover;
 pub mod makemkv;
 pub mod titles;
 
 pub use events::{EventReceiver, EventSender, MAX_READER_FILES, events};
+pub use finished::{Finished, Watched};
 
 /// The drive a reader reads. Paths stay on the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +66,21 @@ pub enum ReaderEvent {
         path: String,
         bytes_unreadable: Option<u64>,
     },
+    /// The reader said a file may not hold the disc's bytes. It decides
+    /// nothing about how the read ends; it says what of a read that fails is
+    /// not worth keeping.
+    Suspect(Suspect),
+}
+
+/// What a reader's word of a fault is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Suspect {
+    /// The file it names, by its path in the tree or on the disc.
+    File(String),
+    /// Whatever it was writing: it named no file.
+    Writing,
+    /// Any file it wrote, those it was done with included.
+    Any,
 }
 
 /// A reader's result for one file it wrote.
@@ -177,6 +194,9 @@ pub trait ReaderAdapter: Send + Sync {
     /// Whether it reports [`ReaderEvent::FileDone`]. Without that, its files
     /// are taken when it ends.
     fn per_file(&self) -> bool;
+
+    /// How the tree shows that it is done with a file while it still copies.
+    fn finished(&self) -> Finished;
 
     /// Write the disc's file tree under `into`, emitting events, until done
     /// or `cancel` is cancelled.

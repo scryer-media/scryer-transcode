@@ -4,15 +4,18 @@
 //! Progress and signs of work are coalesced: only the newest progress and
 //! whether a sign came wait to be taken. File events wait in order, at most
 //! [`MAX_READER_FILES`] of them: a reader names each file once, and one
-//! naming more files than a disc can have is past what is kept.
+//! naming more files than a disc can have is past what is kept. What it
+//! suspects is taken before all of them, each file once, so that whoever
+//! looks at the tree on its progress has heard of a fault that came first;
+//! past that many files, any file is suspect.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
-use super::ReaderEvent;
+use super::{ReaderEvent, Suspect};
 
 /// The most files a reader's events and results are taken for, the bound
 /// of a disc's listing.
@@ -23,6 +26,42 @@ struct Waiting {
     preparing: bool,
     progress: Option<ReaderEvent>,
     files: VecDeque<ReaderEvent>,
+    suspects: Suspects,
+}
+
+#[derive(Default)]
+struct Suspects {
+    any: bool,
+    writing: bool,
+    /// Those waiting to be taken, and all named so far.
+    files: VecDeque<String>,
+    named: BTreeSet<String>,
+}
+
+impl Suspects {
+    fn add(&mut self, suspect: Suspect) {
+        match suspect {
+            Suspect::Any => self.any = true,
+            Suspect::Writing => self.writing = true,
+            Suspect::File(path) if self.named.contains(&path) => {}
+            Suspect::File(_) if self.named.len() == MAX_READER_FILES => self.any = true,
+            Suspect::File(path) => {
+                self.named.insert(path.clone());
+                self.files.push_back(path);
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<ReaderEvent> {
+        let suspect = if std::mem::take(&mut self.any) {
+            Suspect::Any
+        } else if std::mem::take(&mut self.writing) {
+            Suspect::Writing
+        } else {
+            Suspect::File(self.files.pop_front()?)
+        };
+        Some(ReaderEvent::Suspect(suspect))
+    }
 }
 
 #[derive(Default)]
@@ -63,6 +102,7 @@ impl EventSender {
             progress @ ReaderEvent::Progress { .. } => w.progress = Some(progress),
             file @ ReaderEvent::FileDone { .. } if w.files.len() < MAX_READER_FILES => w.files.push_back(file),
             ReaderEvent::FileDone { .. } => {}
+            ReaderEvent::Suspect(suspect) => w.suspects.add(suspect),
         }
         drop(w);
         self.0.ready.notify_one();
@@ -92,10 +132,13 @@ impl EventReceiver {
         self.0.sent.lock().unwrap().clone()
     }
 
-    /// The next event waiting, if any: a sign of work, then the newest
-    /// progress, then the files in order.
+    /// The next event waiting, if any: what is suspect, a sign of work, then
+    /// the newest progress, then the files in order.
     pub fn try_recv(&mut self) -> Option<ReaderEvent> {
         let mut w = self.0.waiting();
+        if let Some(suspect) = w.suspects.take() {
+            return Some(suspect);
+        }
         if std::mem::take(&mut w.preparing) {
             return Some(ReaderEvent::Preparing);
         }
@@ -159,6 +202,25 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, MAX_READER_FILES);
+    }
+
+    #[tokio::test]
+    async fn what_is_suspect_comes_first_and_each_file_once() {
+        let (tx, mut rx) = events();
+        tx.send(ReaderEvent::Progress { bytes_done: 1, bytes_total: 2 });
+        for _ in 0..3 {
+            tx.send(ReaderEvent::Suspect(Suspect::File("a".into())));
+            tx.send(ReaderEvent::Suspect(Suspect::Writing));
+        }
+        let suspect = |s| Some(ReaderEvent::Suspect(s));
+        assert_eq!(rx.try_recv(), suspect(Suspect::Writing));
+        assert_eq!(rx.try_recv(), suspect(Suspect::File("a".into())));
+        assert_eq!(rx.try_recv(), Some(ReaderEvent::Progress { bytes_done: 1, bytes_total: 2 }));
+        assert_eq!(rx.try_recv(), None);
+        for n in 0..=MAX_READER_FILES {
+            tx.send(ReaderEvent::Suspect(Suspect::File(n.to_string())));
+        }
+        assert_eq!(rx.try_recv(), suspect(Suspect::Any));
     }
 
     #[tokio::test]

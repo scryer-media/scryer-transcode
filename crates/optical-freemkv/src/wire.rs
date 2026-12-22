@@ -13,6 +13,13 @@ pub enum Event {
     Phase { phase: Phase },
     /// Bytes copied (good and unreadable together) of the disc's total.
     Progress { done: u64, total: u64 },
+    /// The copy met bytes it could not read and wrote zeroes for them, in the
+    /// file at `path` within the tree; `None` when it cannot tell which.
+    /// Once a file, while it is copied.
+    Unreadable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
     /// One file's result, after the copy has ended. `path` is the file's
     /// path within the tree, `/`-separated. A file with unreadable bytes was
     /// written in full with those ranges zero-filled.
@@ -76,6 +83,8 @@ mod tests {
             Event::Phase { phase: Phase::Opening },
             Event::Phase { phase: Phase::Keys },
             Event::Progress { done: 6_144, total: 1 << 40 },
+            Event::Unreadable { path: Some("BDMV/STREAM/00001.m2ts".into()) },
+            Event::Unreadable { path: None },
             Event::File { path: "BDMV/STREAM/00001.m2ts".into(), bytes_unreadable: 2_048, complete: true },
             Event::File { path: "BDMV/STREAM/00002.m2ts".into(), bytes_unreadable: 0, complete: false },
             Event::End { end: End::Done, code: None },

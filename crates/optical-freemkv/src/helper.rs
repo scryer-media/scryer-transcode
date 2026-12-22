@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::wire::{End, Event, Phase};
@@ -125,9 +125,49 @@ impl Report {
         }
     }
 
+    /// Bytes so far that could not be read, called while the file that holds
+    /// the last of them is copied into `tree`. A file is named once.
+    pub fn unreadable(&self, total: u64, tree: &Path) {
+        let mut w = self.lock();
+        if total <= w.unreadable {
+            return;
+        }
+        w.unreadable = total;
+        let still = |path: &String| tree.join(format!("{path}{PARTIAL}")).is_file();
+        if w.holed.as_ref().is_some_and(still) {
+            return;
+        }
+        let path = being_copied(tree);
+        w.holed.clone_from(&path);
+        w.write(&Event::Unreadable { path });
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// What the library adds to the name of the file it is copying.
+const PARTIAL: &str = ".partial";
+
+/// The one file of `tree` being copied, by its own name, `/`-separated.
+fn being_copied(tree: &Path) -> Option<String> {
+    let (mut folders, mut found) = (vec![(tree.to_path_buf(), String::new())], None);
+    while let Some((folder, prefix)) = folders.pop() {
+        for entry in std::fs::read_dir(folder).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if entry.file_type().ok()?.is_dir() {
+                folders.push((entry.path(), path));
+            } else if let Some(own) = path.strip_suffix(PARTIAL)
+                && found.replace(own.to_owned()).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    found
 }
 
 /// What the helper needs of libfreemkv: copy the disc in `args.device` to a
@@ -140,7 +180,7 @@ pub trait Library {
 /// Run one copy, writing its events to `out` and what the library said of
 /// an error that stopped it to `err`. Returns the end it wrote.
 pub fn run(library: &dyn Library, args: &Args, out: impl Write + Send + 'static, mut err: impl Write) -> io::Result<End> {
-    let report = Report(Arc::new(Mutex::new(Writer { out: Box::new(out), error: None, written: 0 })));
+    let report = Report(Arc::new(Mutex::new(Writer { out: Box::new(out), error: None, written: 0, unreadable: 0, holed: None })));
     let (files, stopped) = match library.extract(args, &report) {
         Ok(files) => (files, Stopped::at(End::Done)),
         Err(stopped) => (Vec::new(), stopped),
@@ -170,6 +210,9 @@ struct Writer {
     out: Box<dyn Write + Send>,
     error: Option<io::Error>,
     written: u64,
+    /// Bytes that could not be read, and the last file named for them.
+    unreadable: u64,
+    holed: Option<String>,
 }
 
 impl Writer {
@@ -190,7 +233,6 @@ impl Writer {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
 
     /// A shared buffer the run writes into.
     #[derive(Clone, Default)]
@@ -276,6 +318,29 @@ mod tests {
             ]
         );
         assert!(err.0.lock().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_unreadable_bytes_is_named_once_while_it_is_copied() {
+        let dir = std::env::temp_dir().join(format!("scryer-optical-freemkv-{}-named", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("BDMV/STREAM")).unwrap();
+        let out = Out::default();
+        let report = Report(Arc::new(Mutex::new(Writer { out: Box::new(out.clone()), error: None, written: 0, unreadable: 0, holed: None })));
+        let partial = |name: &str| dir.join(format!("BDMV/STREAM/{name}.partial"));
+        fs::write(partial("00001.m2ts"), b"a").unwrap();
+        for total in [0, 2_048, 2_048, 4_096] {
+            report.unreadable(total, &dir);
+        }
+        fs::rename(partial("00001.m2ts"), dir.join("BDMV/STREAM/00001.m2ts")).unwrap();
+        fs::write(partial("00002.m2ts"), b"b").unwrap();
+        report.unreadable(4_096, &dir);
+        report.unreadable(6_144, &dir);
+        fs::remove_file(partial("00002.m2ts")).unwrap();
+        report.unreadable(8_192, &dir);
+        let named = |path: Option<&str>| Event::Unreadable { path: path.map(str::to_owned) };
+        assert_eq!(out.events(), [named(Some("BDMV/STREAM/00001.m2ts")), named(Some("BDMV/STREAM/00002.m2ts")), named(None)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

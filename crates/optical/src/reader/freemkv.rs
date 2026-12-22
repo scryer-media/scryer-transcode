@@ -16,7 +16,7 @@ use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
+use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, MAX_READER_FILES, ReaderAdapter, ReaderEvent, Suspect};
 
 /// The helper's file name, beside the worker's own executable.
 pub const HELPER: &str = if cfg!(windows) { "scryer-optical-freemkv.exe" } else { "scryer-optical-freemkv" };
@@ -87,6 +87,11 @@ impl ReaderAdapter for FreeMkv {
         false
     }
 
+    /// The library writes `<name>.partial` and renames it once whole.
+    fn finished(&self) -> Finished {
+        Finished::Renamed
+    }
+
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {
         // Linux names the drive by its generic SCSI node.
         let device = drive.generic.clone().unwrap_or_else(|| drive.device.clone());
@@ -141,6 +146,7 @@ impl Lines {
                 self.copying |= done > 0;
                 events.send(ReaderEvent::Progress { bytes_done: done, bytes_total: total });
             }
+            Some(Event::Unreadable { path }) => events.send(ReaderEvent::Suspect(path.map_or(Suspect::Writing, Suspect::File))),
             Some(Event::File { .. }) if self.files.len() == MAX_READER_FILES => self.garbled = true,
             Some(Event::File { path, bytes_unreadable, complete }) => {
                 self.files.push(FileResult { path, complete, bytes_unreadable: Some(bytes_unreadable) });

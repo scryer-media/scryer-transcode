@@ -39,9 +39,10 @@ pub struct FreeMkv;
 impl Library for FreeMkv {
     fn extract(&self, args: &Args, report: &Report) -> Result<Vec<LibFile>, Stopped> {
         let halt = Halt::new();
-        let progress = report.clone();
+        let (progress, tree) = (report.clone(), args.into.clone());
         let events = move |e: &Event<'_>| {
             if let Event::Pass(p) = e {
+                progress.unreadable(p.bytes_unreadable_total, &tree);
                 progress.progress(p.work_done, p.work_total);
             }
         };

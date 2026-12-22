@@ -16,7 +16,7 @@ use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Inval
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::reader::{Copied, Copy, DriveTarget, FileResult, ReaderAdapter, ReaderEvent};
+use crate::reader::{Copied, Copy, DriveTarget, FileResult, Finished, ReaderAdapter, ReaderEvent, Suspect};
 use crate::volume::Tree;
 use crate::{DiscFolder, DriveBackend};
 
@@ -211,6 +211,19 @@ pub struct FakeFaults {
     pub retract: Option<String>,
     /// Leave this file one byte short of its length, calling it complete.
     pub short: Option<String>,
+    /// Copy these files first, in this order, then the rest in path order.
+    pub order: Vec<String>,
+    /// Write each file in place under its own name, as MakeMKV does, not
+    /// into a `.partial` renamed when whole.
+    pub in_place: bool,
+    /// Written in place, each of these files has its full length in zeroes
+    /// before its gate is reached and its own bytes only after that opens.
+    pub filled_late: Vec<FakeGate>,
+    /// Written in place with its first byte wrong, which is put right only
+    /// as the copy ends.
+    pub rewritten: Option<String>,
+    /// Write this file with its first byte wrong and say nothing of it.
+    pub altered: Option<String>,
     /// Write every file name in lower case, as MakeMKV does, its folders
     /// as they are, and name the files so in its events and results.
     pub lower_case: bool,
@@ -235,13 +248,15 @@ pub struct FakeReader {
     /// Whether it is used for DVDs (MakeMKV is not).
     pub dvd: bool,
     pub faults: FakeFaults,
+    /// What the first copies do wrong instead, one entry a copy.
+    pub script: Vec<FakeFaults>,
     /// How many copies were started.
     pub runs: Arc<AtomicU64>,
 }
 
 impl FakeReader {
     pub fn new(kind: ReaderKind) -> Self {
-        Self { kind, ready: true, missing: ReaderMissing::None, dvd: true, faults: FakeFaults::default(), runs: Arc::default() }
+        Self { kind, ready: true, missing: ReaderMissing::None, dvd: true, faults: FakeFaults::default(), script: Vec::new(), runs: Arc::default() }
     }
 }
 
@@ -262,9 +277,14 @@ impl ReaderAdapter for FakeReader {
         !self.faults.no_file_events
     }
 
+    fn finished(&self) -> Finished {
+        if self.faults.in_place { Finished::NextStarted } else { Finished::Renamed }
+    }
+
     fn copy(&self, drive: &DriveTarget, into: &Path, events: crate::reader::EventSender, cancel: CancellationToken) -> Copy {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        let (root, into, faults) = (drive.device.clone(), into.to_owned(), self.faults.clone());
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        let faults = usize::try_from(run).ok().and_then(|run| self.script.get(run)).unwrap_or(&self.faults).clone();
+        let (root, into) = (drive.device.clone(), into.to_owned());
         Box::pin(async move { copy_tree(root, into, faults, events, cancel).await.unwrap_or_else(Copied::ended) })
     }
 }
@@ -274,10 +294,12 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         return Ok(Copied::ended(end));
     }
     let tree = root.clone();
-    let files = tokio::task::spawn_blocking(move || walk(&tree)).await.map_err(|_| PassEnd::PassWorkerError)??;
+    let mut files = tokio::task::spawn_blocking(move || walk(&tree)).await.map_err(|_| PassEnd::PassWorkerError)??;
+    files.sort_by_key(|(path, _)| faults.order.iter().position(|first| first == path).unwrap_or(faults.order.len()));
     let total = files.iter().map(|(_, length)| length).sum::<u64>();
     let mut done = 0;
     let mut results = Vec::new();
+    let mut rewrite = None;
     for (path, length) in files {
         if faults.end_before.as_ref().is_some_and(|(p, _)| *p == path) {
             return Ok(Copied { end: faults.end_before.unwrap().1, files: results, hashes_unverified: false, said: String::new(), cause: None });
@@ -300,10 +322,37 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         let (source, target, stop, sink) = (root.join(&path), into.join(&written), cancel.clone(), events.clone());
         let base = done;
         let short = faults.short.as_deref() == Some(path.as_str());
+        if let Some(gate) = faults.filled_late.iter().find(|g| g.path == path) {
+            let (target, sink) = (target.clone(), events.clone());
+            let zeroes = tokio::task::spawn_blocking(move || {
+                fs::create_dir_all(target.parent()?).ok()?;
+                fs::File::create_new(&target).ok()?.set_len(length).ok()?;
+                sink.send(ReaderEvent::Progress { bytes_done: base + length, bytes_total: total });
+                Some(())
+            });
+            zeroes.await.ok().flatten().ok_or(PassEnd::PassReaderFailed)?;
+            gate.reached.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(PassEnd::PassCancelled),
+                _ = gate.open.notified() => {}
+            }
+        }
+        let altered = faults.altered.as_deref() == Some(path.as_str());
+        if damaged > 0 {
+            events.send(ReaderEvent::Suspect(Suspect::File(written.clone())));
+        }
+        let (in_place, wrong) = (faults.in_place, faults.rewritten.as_deref() == Some(path.as_str()));
+        if wrong {
+            rewrite = Some((source.clone(), target.clone()));
+        }
         let copied = tokio::task::spawn_blocking(move || {
-            copy_file(&source, &target, length, damaged, &stop, |n| {
+            let write = if in_place { copy_in_place } else { copy_file };
+            write(&source, &target, length, damaged, &stop, &|n| {
                 sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
             })?;
+            if wrong || altered {
+                first_byte(&source, &target, |b| !b).map_err(|_| PassEnd::PassReaderFailed)?;
+            }
             if short {
                 let file = std::fs::OpenOptions::new().write(true).open(&target).map_err(|_| PassEnd::PassReaderFailed)?;
                 file.set_len(length.saturating_sub(1)).map_err(|_| PassEnd::PassReaderFailed)?;
@@ -322,6 +371,9 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         }
         let complete = faults.retract.as_deref() != Some(path.as_str());
         results.push(FileResult { path: written, complete, bytes_unreadable });
+    }
+    if let Some((source, target)) = rewrite {
+        first_byte(&source, &target, |b| b).map_err(|_| PassEnd::PassReaderFailed)?;
     }
     Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false, said: String::new(), cause: None })
 }
@@ -348,15 +400,35 @@ fn walk(root: &Path) -> Result<Vec<(String, u64)>, PassEnd> {
     Ok(files)
 }
 
-/// Copy as a reader does: into `<name>.partial`, renamed when complete.
-fn copy_file(source: &Path, target: &Path, length: u64, damaged: u64, stop: &CancellationToken, progress: impl Fn(u64)) -> Result<(), PassEnd> {
+/// Give `target` the first byte `source` has, changed by `change`.
+fn first_byte(source: &Path, target: &Path, change: impl Fn(u8) -> u8) -> std::io::Result<()> {
+    let mut byte = [0];
+    fs::File::open(source)?.read_exact(&mut byte)?;
+    fs::OpenOptions::new().write(true).open(target)?.write_all(&[change(byte[0])])
+}
+
+/// Copy as FreeMKV does: into `<name>.partial`, renamed when complete.
+fn copy_file(source: &Path, target: &Path, length: u64, damaged: u64, stop: &CancellationToken, progress: &dyn Fn(u64)) -> Result<(), PassEnd> {
     let failed = |_| PassEnd::PassReaderFailed;
     fs::create_dir_all(target.parent().ok_or(PassEnd::PassReaderFailed)?).map_err(failed)?;
     let mut partial = target.as_os_str().to_owned();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
+    write_file(source, fs::File::create_new(&partial).map_err(failed)?, length, damaged, stop, progress)?;
+    fs::rename(partial, target).map_err(failed)
+}
+
+/// Copy as MakeMKV does: into the file itself.
+fn copy_in_place(source: &Path, target: &Path, length: u64, damaged: u64, stop: &CancellationToken, progress: &dyn Fn(u64)) -> Result<(), PassEnd> {
+    let failed = |_| PassEnd::PassReaderFailed;
+    fs::create_dir_all(target.parent().ok_or(PassEnd::PassReaderFailed)?).map_err(failed)?;
+    let output = fs::OpenOptions::new().write(true).create(true).truncate(false).open(target).map_err(failed)?;
+    write_file(source, output, length, damaged, stop, progress)
+}
+
+fn write_file(source: &Path, mut output: fs::File, length: u64, damaged: u64, stop: &CancellationToken, progress: &dyn Fn(u64)) -> Result<(), PassEnd> {
+    let failed = |_| PassEnd::PassReaderFailed;
     let mut input = fs::File::open(source).map_err(failed)?;
-    let mut output = fs::File::create_new(&partial).map_err(failed)?;
     let mut written = 0;
     let mut buffer = vec![0; 128 * 1024];
     while written < length {
@@ -370,6 +442,5 @@ fn copy_file(source: &Path, target: &Path, length: u64, damaged: u64, stop: &Can
         written += n as u64;
         progress(written);
     }
-    drop(output);
-    fs::rename(partial, target).map_err(failed)
+    Ok(())
 }
