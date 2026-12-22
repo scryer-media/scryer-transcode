@@ -72,7 +72,7 @@ fn describe(id: String, media: Option<Media>) -> Drive {
 
 // All file handles share a single seekable device on the blocking thread.
 // Only the navigation pass may open files. Streams are listing-only.
-struct Folder<R>(Rc<RefCell<DiscReader<R>>>);
+pub(crate) struct Folder<R>(pub(crate) Rc<RefCell<DiscReader<R>>>);
 
 struct Entry<R> {
     disc: Rc<RefCell<DiscReader<R>>>,

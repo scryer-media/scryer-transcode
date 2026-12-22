@@ -563,6 +563,10 @@ pub enum PassKind {
     /// The titles [`PassSpec::title_read`] names, each read by MakeMKV as
     /// one MKV remux.
     DiscTitleRead,
+    /// The clips a Blu-ray's menu is drawn from, decrypted ahead of any read
+    /// of the disc and sent as a source for its menu alone, never as files
+    /// of a read; no data on the spec.
+    DiscMenuClips,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -577,7 +581,7 @@ impl PassKind {
     /// file source.
     pub fn is_drive(self) -> bool {
         match self {
-            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead => true,
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => true,
             PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::Unknown => false,
         }
     }
@@ -1859,7 +1863,7 @@ impl PassSpec {
                 }
                 return self.validate_optical();
             }
-            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead => {
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => {
                 return no(codes::SPEC, "unexpected drive pass");
             }
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),

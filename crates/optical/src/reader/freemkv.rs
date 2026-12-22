@@ -16,7 +16,7 @@ use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
+use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, MAX_READER_FILES, ReaderAdapter, ReaderEvent};
 
 /// The helper's file name, beside the worker's own executable.
 pub const HELPER: &str = if cfg!(windows) { "scryer-optical-freemkv.exe" } else { "scryer-optical-freemkv" };
@@ -85,6 +85,11 @@ impl ReaderAdapter for FreeMkv {
 
     fn per_file(&self) -> bool {
         false
+    }
+
+    /// The library writes `<name>.partial` and renames it once whole.
+    fn finished(&self) -> Finished {
+        Finished::Renamed
     }
 
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {

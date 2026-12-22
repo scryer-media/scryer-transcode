@@ -101,13 +101,16 @@ impl Default for Intervals {
     }
 }
 
+/// A synthetic disc with a menu, for tests that read one.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::menu_fixture;
 /// The reader of chosen titles, run against a stand-in, for tests that
 /// configure it.
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 /// The synthetic drive's readers, for tests that configure them.
 #[cfg(any(test, feature = "optical-fake"))]
-pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeReader};
+pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeMenuClips, FakeReader};
 
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {
@@ -146,6 +149,10 @@ pub struct OpticalConfig {
     /// whose executable is a stand-in. Test controls, never link arguments.
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake_title_reader: Option<scryer_transcode_optical::reader::makemkv::MakeMkv>,
+    /// What fetches the synthetic drive's menu clips; without it the worker
+    /// says it cannot. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_menu_clips: Option<FakeMenuClips>,
     /// Test control: whether MakeMKV takes a key from a settings file here,
     /// in place of the platform's answer ([`OpticalConfig::makemkv_takes_key`]).
     #[cfg(test)]

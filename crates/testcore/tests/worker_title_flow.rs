@@ -113,7 +113,7 @@ fn pass(job: &str, spec: PassSpec) -> Push {
 }
 
 fn resumed(job: &str, spec: PassSpec) -> Push {
-    Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume: Some(Resume { keep_secs: 3600 }), spec: Box::new(spec) }
+    Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume: Some(Resume { keep_secs: 3600, menu_first: false }), spec: Box::new(spec) }
 }
 
 async fn uploads_until_report(core: &TestCore, job: &str) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {

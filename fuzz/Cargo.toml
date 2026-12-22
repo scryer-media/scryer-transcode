@@ -45,6 +45,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "menu_clips"
+path = "fuzz_targets/menu_clips.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "record_open"
 path = "fuzz_targets/record_open.rs"
 test = false
