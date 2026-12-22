@@ -236,6 +236,21 @@ fn filter(name: &str, opts: &[(&str, String)]) -> String {
     s
 }
 
+/// The most terms [`sum`] writes in a row.
+const SUM_TERMS: usize = 8;
+
+/// The sum of `terms` as an ffmpeg expression whose depth grows with the
+/// logarithm of their number. ffmpeg nests `a+b+c` a level per term and
+/// refuses an expression a hundred levels deep (`MAX_DEPTH` in its
+/// `eval.c`), so more than [`SUM_TERMS`] are summed in halves.
+fn sum(terms: &[String]) -> String {
+    if terms.len() <= SUM_TERMS {
+        return terms.join("+");
+    }
+    let (first, second) = terms.split_at(terms.len() / 2);
+    format!("({})+({})", sum(first), sum(second))
+}
+
 /// Leaves out a copied track's packets below `t`. A packet the demuxer
 /// gives no pts (a Matroska lace after the first, for one) is judged by its
 /// dts: `pts` then reads as NOPTS, the most negative number, and
@@ -1032,7 +1047,7 @@ fn preview_steps(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: 
                 let first = micros(times[0] - from);
                 chain.push(filter("setpts", &[("expr", format!("PTS+gt(STARTT,{first})*{}/TB", micros(STILL_RUN_LATE_US)))]));
             }
-            chain.push(filter("select", &[("expr", picks.join("+"))]));
+            chain.push(filter("select", &[("expr", sum(&picks))]));
             chain.extend(s.tonemap.as_ref().map(tonemap_chain).unwrap_or_default());
             // Square pixels at the picture's shape, in full range, which the
             // AVIF records.

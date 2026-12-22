@@ -304,6 +304,58 @@ fn a_scrub_strip_is_sheets_of_at_most_sixty_frames() {
     assert!(after(&c.argv, "-vf").ends_with(",tile=layout=10x6"));
 }
 
+/// Up to eight times are a plain sum in the run's `select`. More are summed
+/// in halves, to the most a pass takes, so the sum nests a few levels deep:
+/// ffmpeg refuses an expression whose operations nest a hundred deep, and a
+/// plain sum nests a level per term. The wide retry sums its times the same
+/// way.
+#[test]
+fn a_run_of_many_times_sums_them_in_halves() {
+    let half = |i: usize| i as u64 * S / 2;
+    let pick = |t: u64| format!("gte(t\\,{0:.6})*not(gte(prev_t\\,{0:.6}))", t as f64 / S as f64);
+    let select = |c: &Command| {
+        let vf = after(&c.argv, "-vf");
+        vf.split_once("select=expr=").unwrap().1.split_once(",scale=").unwrap().0.to_string()
+    };
+    // The sizes of the plain sums, in order; each pass over them joins
+    // neighbours in pairs until one is left.
+    let grouped = |sizes: &[usize], at: &dyn Fn(usize) -> u64| {
+        let mut next = 0;
+        let mut sums: Vec<String> = sizes
+            .iter()
+            .map(|n| {
+                next += n;
+                (next - n..next).map(|i| pick(at(i))).collect::<Vec<_>>().join("+")
+            })
+            .collect();
+        while sums.len() > 1 {
+            sums = sums.chunks(2).map(|pair| format!("({})+({})", pair[0], pair[1])).collect();
+        }
+        sums.remove(0)
+    };
+    let run = |n: usize| linux(&stills((0..n).map(half).collect(), Some(10), Some(320))).unwrap();
+    assert_eq!(select(&run(8)), grouped(&[8], &half));
+    assert_eq!(select(&run(9)), grouped(&[4, 5], &half));
+    let most = [5, 6, 5, 6, 5, 6, 6, 6].repeat(4);
+    assert_eq!(most.iter().sum::<usize>(), MAX_STILL_FRAMES);
+    assert_eq!(select(&run(MAX_STILL_FRAMES)), grouped(&most, &half));
+
+    let late = stills((0..MAX_STILL_FRAMES).map(|i| 60 * S + half(i)).collect(), Some(10), Some(320));
+    let d = HashMap::new();
+    let ctx = PassContext {
+        input: Input::Link(URL),
+        devices: &d,
+        filters: Filters::Listed(&names(FILTERS)),
+        decoders: Codecs::Unknown,
+        encoders: Codecs::Listed(&names(ENCODERS)),
+        fork: None,
+    };
+    let retries = translate_preview_retries(&late, &Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap(), &ctx, Some(&names(MUXERS))).unwrap();
+    let [Some(wide)] = &retries[..] else { panic!("one retried run: {retries:?}") };
+    let first: u64 = after(&wide.argv, "-ss").split_once('.').unwrap().0.parse().unwrap();
+    assert_eq!(select(wide), grouped(&most, &|i| (60 - first) * S + half(i)));
+}
+
 /// H.264 480 pixels high with stereo AAC from the first audio stream, if
 /// any, in an MP4 with its index at the front; no subtitles.
 #[test]
