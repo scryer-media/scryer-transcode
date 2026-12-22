@@ -82,8 +82,9 @@
 //!
 //! A core whose disk is full answers `LINK_STORE_FULL`, and one that cannot
 //! read or write there for another reason `LINK_STORE_FAILED`, both with a 4xx
-//! status other than 408 and 429: the worker stops, reports the code and keeps
-//! what it has. `LINK_BUSY`, 408, 429 and every 5xx status mean "send it
+//! status other than 408 and 429: the worker sends no more until its reader has
+//! ended, and when the core still answers so then, reports the code and keeps
+//! the read for the next run. `LINK_BUSY`, 408, 429 and every 5xx status mean "send it
 //! again", which a full disk is not.
 //!
 //! # Who may change a file

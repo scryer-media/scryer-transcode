@@ -89,11 +89,12 @@ pub mod codes {
     /// A finish for a file sent in chunks some of which the core does not
     /// hold: the worker asks which and sends them.
     pub const UPLOAD_INCOMPLETE: &str = "LINK_UPLOAD_INCOMPLETE";
-    /// The disk a core keeps a disc's files on is full. The worker stops with
-    /// this cause and keeps what it has for the next run.
+    /// The disk a core keeps a disc's files on is full. The worker keeps
+    /// the read, tries once more when its reader has ended, and otherwise ends
+    /// with this cause and leaves the rest to the next run.
     pub const STORE_FULL: &str = "LINK_STORE_FULL";
     /// The core could not read or write a disc's files on its own disk, for
-    /// another reason than room. The worker stops as for a full one.
+    /// another reason than room. The worker does as for a full one.
     pub const STORE_FAILED: &str = "LINK_STORE_FAILED";
 
     pub const ALL: &[&str] = &[
