@@ -25,7 +25,7 @@
 //!   tasks under a semaphore, a cap on open connections, keep-alive pings
 //!   and an idle timeout.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -209,6 +209,8 @@ impl TargetState {
 enum RunTargets {
     Encoder,
     Navigation,
+    /// The clips a disc's menu is drawn from.
+    MenuClips,
     Disc(Vec<u64>),
     /// A stills pass of this many sheets (or, untiled, one frame).
     Stills(u32),
@@ -224,12 +226,20 @@ impl RunTargets {
         match target {
             Target::Video { .. } | Target::Side { .. } | Target::CompareSource { .. } | Target::CompareEncode { .. } => matches!(self, Self::Encoder),
             Target::Navigation { .. } => matches!(self, Self::Navigation),
+            Target::MenuClips { .. } => matches!(self, Self::MenuClips),
             Target::Disc { index, .. } => matches!(self, Self::Disc(sizes) if (index as usize) < sizes.len()),
             Target::Still { index, .. } => matches!(self, Self::Stills(sheets) if index < *sheets),
             Target::Clip { .. } => matches!(self, Self::Clip),
             Target::Title { index, .. } => matches!(self, Self::Titles(caps) if (index as usize) < caps.len()),
         }
     }
+}
+
+/// Whether a chunk opens a file its own lease already accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reopen {
+    No,
+    Yes,
 }
 
 /// What a disc upload's finish must say about its size.
@@ -263,8 +273,9 @@ struct JobLease {
     size: u64,
     budget: u64,
     runs: HashMap<u32, RunTargets>,
-    /// Runs whose files go up in chunks.
-    chunked: HashSet<u32>,
+    /// Runs whose files go up in chunks, and whether a chunk opens a file
+    /// the same lease already accepted.
+    chunked: HashMap<u32, Reopen>,
     bytes: u64,
     targets: HashMap<Target, TargetState>,
     /// Blocks held in `ranges` across all targets.
@@ -277,7 +288,7 @@ impl JobLease {
     }
 
     fn chunked(&self, target: Target) -> bool {
-        self.chunked.contains(&target.run())
+        self.chunked.contains_key(&target.run())
     }
 
     /// What a disc target's finish must say: a listed file's exact
@@ -501,7 +512,7 @@ impl Leases {
                 size: g.size,
                 budget: g.output_budget,
                 runs: HashMap::new(),
-                chunked: HashSet::new(),
+                chunked: HashMap::new(),
                 bytes: 0,
                 targets: HashMap::new(),
                 pending: 0,
@@ -553,23 +564,45 @@ impl Leases {
     /// [`allow_title_pass`](Self::allow_title_pass) would grant it, and only
     /// for a worker that announced it.
     pub fn allow_resumed_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
-        let Some(targets) = Some(optical)
-            .filter(|o| o.resume_reads && o.contract == crate::checkin::OPTICAL_CONTRACT && crate::chunks::resumable(spec))
-            .and_then(|o| Self::pass_targets(spec, Some(o), false))
-        else {
-            return false;
-        };
-        self.allow(worker, job, run, targets, true)
+        let Some(targets) = Self::chunked_targets(spec, optical) else { return false };
+        self.allow(worker, job, run, targets, Some(Reopen::No))
+    }
+
+    /// [`allow_resumed_read`](Self::allow_resumed_read) for a pass pushed
+    /// with [`Resume::menu_first`](crate::chunks::Resume::menu_first): a chunk
+    /// of a file this lease accepted opens the file again, and it takes
+    /// another finish.
+    pub fn allow_menu_first_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
+        Self::chunked_targets(spec, optical).is_some_and(|targets| self.allow(worker, job, run, targets, Some(Reopen::Yes)))
+    }
+
+    /// The targets of a read whose files go up in chunks, for a worker that
+    /// announced it.
+    fn chunked_targets(spec: &PassSpec, optical: &crate::checkin::Optical) -> Option<RunTargets> {
+        (optical.resume_reads && optical.contract == crate::checkin::OPTICAL_CONTRACT && crate::chunks::resumable(spec))
+            .then(|| Self::pass_targets(spec, Some(optical), false))
+            .flatten()
+    }
+
+    /// Authorize the fetch of a disc's menu clips from the enabled optical
+    /// inventory when the caller retains only this section of the check-in:
+    /// only for a worker that announced it.
+    pub fn allow_menu_clips(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
+        spec.kind == PassKind::DiscMenuClips
+            && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), false)
+                .is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
     /// The targets a validated pass opens, given whether the worker reads
     /// discs and makes previews; `None` when it opens none.
     fn pass_targets(spec: &PassSpec, optical: Option<&crate::checkin::Optical>, previews: bool) -> Option<RunTargets> {
         let titles = optical.is_some_and(|o| o.title_read());
+        let menu_clips = optical.is_some_and(|o| o.menu_clips);
         let optical = optical.is_some();
         spec.validate().ok()?;
         Some(match spec.kind {
             PassKind::DiscNavigation if optical => RunTargets::Navigation,
+            PassKind::DiscMenuClips if menu_clips => RunTargets::MenuClips,
             PassKind::DiscRead if optical => RunTargets::Disc(spec.disc_read.as_ref()?.files.iter().map(|f| f.length).collect()),
             PassKind::Stills if previews => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
             PassKind::PreviewClip if previews => RunTargets::Clip,
@@ -577,6 +610,7 @@ impl Leases {
             PassKind::DiscTitleRead if titles => RunTargets::Titles(spec.title_read.as_ref()?.titles.iter().map(|t| t.max_bytes).collect()),
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
             PassKind::DiscNavigation
+            | PassKind::DiscMenuClips
             | PassKind::DiscRead
             | PassKind::Stills
             | PassKind::PreviewClip
@@ -587,22 +621,23 @@ impl Leases {
     }
 
     fn allow_targets(&self, worker: &str, job: &str, run: u32, targets: RunTargets) -> bool {
-        self.allow(worker, job, run, targets, false)
+        self.allow(worker, job, run, targets, None)
     }
 
-    fn allow(&self, worker: &str, job: &str, run: u32, targets: RunTargets, chunked: bool) -> bool {
+    fn allow(&self, worker: &str, job: &str, run: u32, targets: RunTargets, chunked: Option<Reopen>) -> bool {
         if run >= crate::api::MAX_RUNS {
             return false;
         }
         let mut st = self.lock();
         let Some(j) = st.workers.get_mut(worker).and_then(|w| w.jobs.get_mut(job)) else { return false };
         if let Some(existing) = j.runs.get(&run) {
-            return existing == &targets && j.chunked.contains(&run) == chunked;
+            return existing == &targets && j.chunked.get(&run).copied() == chunked;
         }
         let drive = j.handle.is_empty() && j.size == 0 && j.runs.is_empty();
         let valid = match &targets {
             RunTargets::Encoder => !j.handle.is_empty(),
             RunTargets::Navigation => drive && j.budget <= crate::api::MAX_NAVIGATION_BYTES,
+            RunTargets::MenuClips => drive && j.budget <= crate::menu_clips::MAX_MENU_CLIPS_BYTES,
             RunTargets::Disc(sizes) => drive && j.budget <= MAX_OUTPUT_BYTES && sizes.iter().sum::<u64>() == j.budget,
             RunTargets::Stills(_) | RunTargets::Clip => !j.handle.is_empty() && j.budget <= crate::api::MAX_PREVIEW_BYTES,
             RunTargets::Titles(caps) => drive && j.budget <= MAX_OUTPUT_BYTES && caps.iter().try_fold(0u64, |a, &c| a.checked_add(c)) == Some(j.budget),
@@ -610,8 +645,8 @@ impl Leases {
         };
         if valid {
             j.runs.insert(run, targets);
-            if chunked {
-                j.chunked.insert(run);
+            if let Some(reopen) = chunked {
+                j.chunked.insert(run, reopen);
             }
         }
         valid
@@ -844,7 +879,9 @@ impl Leases {
     /// Admit chunk `index` of `file`, sent with a body of `len` bytes, for
     /// writing. Refused as `LINK_BUSY` while the same chunk, or
     /// [`MAX_CHUNKS_IN_FLIGHT`] of the file, are being written or its finish
-    /// is being checked, as `LINK_UPLOAD_COMMITTED` once it was accepted, and
+    /// is being checked, as `LINK_UPLOAD_COMMITTED` once it was accepted
+    /// (unless the lease opens it again,
+    /// [`allow_menu_first_read`](Self::allow_menu_first_read)), and
     /// as `LINK_UPLOAD_OFFSET` when `len` is not the chunk's length. The chunk
     /// is free again when the value is dropped, so drop it only once nothing
     /// more is written for it and the map says what became of it. Being
@@ -859,12 +896,16 @@ impl Leases {
         let mut st = self.lock();
         let WorkerLeases { jobs, bytes: worker_bytes } = st.workers.get_mut(&up.key.worker).ok_or_else(unknown)?;
         let j = jobs.get_mut(&up.key.job).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
+        let reopen = j.chunked.get(&up.target.run()).copied().unwrap_or(Reopen::No);
         // As many targets as the pass has files, so their count is bounded.
         let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
         match t.phase {
             Phase::Open => {}
             Phase::Sealed | Phase::Committing => return Err(LinkError::new(ErrorKind::Busy, "the file's finish is being checked")),
-            Phase::Committed => return Err(LinkError::new(ErrorKind::UploadCommitted, "the file was already accepted")),
+            Phase::Committed => match reopen {
+                Reopen::No => return Err(LinkError::new(ErrorKind::UploadCommitted, "the file was already accepted")),
+                Reopen::Yes => {}
+            },
             Phase::Failed => return Err(mismatch("the target is no longer open")),
         }
         if t.writing.contains(&index) || t.writing.len() >= MAX_CHUNKS_IN_FLIGHT || (t.bytes != file.size && !t.writing.is_empty()) {
@@ -878,6 +919,8 @@ impl Leases {
         *worker_bytes = others + file.size;
         j.bytes = j.bytes - t.bytes + file.size;
         t.bytes = file.size;
+        // Once nothing refuses the chunk any more.
+        t.phase = Phase::Open;
         t.writing.insert(index);
         Ok(ChunkWrite { state: self.state.clone(), up: up.clone(), index })
     }
@@ -2246,6 +2289,68 @@ mod tests {
         accepted.unwrap();
         assert_eq!(refused(accept(&up, &|| panic!("accepted twice"))), ErrorKind::UploadCommitted);
         assert_eq!(refused(l.admit_chunk(&file, 0, 5)), ErrorKind::UploadCommitted);
+    }
+
+    /// A lease that allows it takes a chunk of a file it accepted, which
+    /// opens the file again and takes another finish; a plain one does not.
+    #[test]
+    fn a_menu_first_read_opens_its_own_accepted_file_again() {
+        let mut optical = crate::checkin::tests::optical();
+        optical.resume_reads = true;
+        let read = optical_spec(r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[{"path":"BDMV/STREAM/00001.m2ts","length":5}]}}"#);
+        let target = Target::Disc { run: 0, index: 0 };
+        let l = Leases::default();
+        l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: 5 });
+        assert!(l.allow_menu_first_read(W, "read", 0, &read, &optical));
+        assert!(l.allow_menu_first_read(W, "read", 0, &read, &optical), "the same grant again");
+        assert!(!l.allow_resumed_read(W, "read", 0, &read, &optical), "another grant of the run");
+        let Authorized::FinishChunks { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target }).unwrap() else { panic!() };
+        let Authorized::UploadChunk { file, .. } = l.authorize(W, Route::UploadChunk { job: "read".into(), target, size: 5, index: 0 }).unwrap() else {
+            panic!()
+        };
+        struct Held(ChunkMap);
+        impl HeldFile for Held {
+            fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+                Ok(Some(self.0.clone()))
+            }
+            fn accept(self) -> Result<(), LinkError> {
+                Ok(())
+            }
+        }
+        let accept = |held: &[u8], finish: &[u8]| {
+            let mut map = ChunkMap::new(5).unwrap();
+            map.set(0, crate::chunks::chunk_hash(5, 0, held));
+            let fin = UploadFinish { size: 5, crc: 0, blake3: Some(crate::blake3_digest(finish)) };
+            l.accept_chunks(&upload, &fin, || Ok(Held(map)))
+        };
+        drop(l.admit_chunk(&file, 0, 5).unwrap());
+        accept(b"early", b"early").unwrap();
+        let again = l.admit_chunk(&file, 0, 5).unwrap();
+        again.stands().unwrap();
+        assert_eq!(refused(accept(b"final", b"final")), ErrorKind::Busy, "while the chunk is written");
+        drop(again);
+        assert_eq!(refused(accept(b"final", b"early")), ErrorKind::UploadMismatch, "the finish of what was there before");
+        accept(b"final", b"final").unwrap();
+    }
+
+    /// The menu clips have a target of their own: no read's pass opens it,
+    /// and theirs opens no file of a read. Only a worker that announced the
+    /// fetch is granted it.
+    #[test]
+    fn menu_clips_are_granted_apart_from_a_read() {
+        let mut optical = crate::checkin::tests::optical();
+        let fetch = optical_spec(r#"{"kind":"disc_menu_clips"}"#);
+        let l = Leases::default();
+        l.grant(W, JobGrant { job: "menu".into(), handle: String::new(), size: 0, output_budget: crate::menu_clips::MAX_MENU_CLIPS_BYTES });
+        assert!(!l.allow_menu_clips(W, "menu", 0, &fetch, &optical));
+        optical.menu_clips = true;
+        assert!(!l.allow_menu_clips(W, "menu", 0, &optical_spec(r#"{"kind":"disc_navigation"}"#), &optical));
+        assert!(l.allow_menu_clips(W, "menu", 0, &fetch, &optical));
+        let block = |target| l.authorize(W, Route::UploadBlock { job: "menu".into(), target, offset: 0 });
+        assert!(block(Target::MenuClips { run: 0 }).is_ok());
+        for target in [Target::Disc { run: 0, index: 0 }, Target::Navigation { run: 0 }, Target::MenuClips { run: 1 }] {
+            assert_eq!(refused(block(target)), ErrorKind::LeaseUnknown);
+        }
     }
 
     struct OneWorker;

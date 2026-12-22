@@ -114,8 +114,26 @@
 //!
 //! A file accepted in an earlier run is held like any other: its map answers
 //! the question. It is in progress again only when a chunk with another hash
-//! is written under a later lease that has not finished it, which is the one
-//! way back from accepted.
+//! is written under a later lease that has not finished it, or under its own
+//! lease when that allows it (next section). There is no other way back from
+//! accepted.
+//!
+//! # Files sent ahead of their reader's end
+//!
+//! A disc's menu can be shown long before its episodes are copied, so with
+//! [`Resume::menu_first`] the worker sends the few files the menu is drawn
+//! from as soon as its reader is done with them, and finishes them. They are
+//! the read's own files, sent like any other, and what was said of them is
+//! [`provisional`](AcceptedFile::provisional).
+//!
+//! When the reader has ended the worker hashes them again. If one is not what
+//! was sent it sends the chunks that differ and finishes it again, under the
+//! same lease. A core that asked for this grants the read by
+//! [`Leases::allow_menu_first_read`](crate::accept::Leases::allow_menu_first_read):
+//! a chunk of an accepted file then opens the file again. The core takes back
+//! what it recorded of a file that a chunk with another hash reopened, so
+//! nothing is made of a mix of the two: it is accepted once more only when
+//! its whole map gives the new finish's BLAKE3.
 //!
 //! # What each end keeps, and until when
 //!
@@ -216,12 +234,20 @@ pub struct Resume {
     /// How long the worker keeps the read's files after a pass that did not
     /// deliver them all, in seconds: 1 to [`MAX_KEEP_SECS`].
     pub keep_secs: u32,
+    /// The files a disc's menu is drawn from may be sent and finished while
+    /// the reader still runs, ahead of every other file, and sent again
+    /// under the same lease if its last word on them differs ("Files sent
+    /// ahead of their reader's end"). Absent, so false, from a core built
+    /// before it: the worker then sends nothing ahead. A worker built before
+    /// it passes over it and sends every file as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu_first: bool,
 }
 
 impl Resume {
     /// Whether a pass of `spec` may carry this.
     pub fn valid_for(&self, spec: &PassSpec) -> bool {
-        (1..=MAX_KEEP_SECS).contains(&self.keep_secs) && resumable(spec)
+        (1..=MAX_KEEP_SECS).contains(&self.keep_secs) && resumable(spec) && (!self.menu_first || spec.kind == PassKind::DiscRead)
     }
 }
 
@@ -239,6 +265,7 @@ pub fn resumable(spec: &PassSpec) -> bool {
         | PassKind::Stills
         | PassKind::PreviewClip
         | PassKind::DiscTitleScan
+        | PassKind::DiscMenuClips
         | PassKind::Unknown => false,
     }
 }
@@ -821,7 +848,7 @@ mod tests {
 
     #[test]
     fn only_a_disc_read_within_its_bounds_is_resumed() {
-        let keep = |keep_secs| Resume { keep_secs };
+        let keep = |keep_secs| Resume { keep_secs, menu_first: false };
         let read = files(vec![ReaderKind::MakeMkv], 10);
         assert!(keep(1).valid_for(&read) && keep(MAX_KEEP_SECS).valid_for(&read));
         assert!(!keep(0).valid_for(&read) && !keep(MAX_KEEP_SECS + 1).valid_for(&read));

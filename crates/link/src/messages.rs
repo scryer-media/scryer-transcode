@@ -861,6 +861,11 @@ pub struct PassReport {
     /// file accepted and not named here or before is not known to be good.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<crate::chunks::AcceptedFile>,
+    /// With a `disc_menu_clips` pass that brought no clips: why. `None` for
+    /// other passes, for one that ended done, and when the end says all there
+    /// is (cancelled, the disc changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_clips: Option<crate::menu_clips::MenuClipsReason>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -1075,6 +1080,9 @@ impl PassReport {
             {
                 return bad("successful pass without a successful upload reader".into());
             }
+        }
+        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || self.end == PassEnd::PassDone) {
+            return bad("menu clips reason".into());
         }
         if let Some(carried) = &self.carried {
             let mut seen = std::collections::HashSet::new();
@@ -1829,7 +1837,50 @@ mod tests {
             titles: vec![],
             kept: None,
             accepted: vec![],
+            menu_clips: None,
         }
+    }
+
+    /// Why a disc's menu clips did not come travels as its code; a report
+    /// without it is what it was, and an unknown code is kept.
+    #[test]
+    fn the_reason_menu_clips_did_not_come_travels_as_its_code() {
+        use crate::menu_clips::{MenuClipsFault, MenuClipsReason};
+        let mut r = report("");
+        assert!(serde_json::to_value(&r).unwrap().get("menu_clips").is_none());
+        for &fault in MenuClipsFault::ALL {
+            (r.end, r.menu_clips) = (fault.end(), Some(MenuClipsReason::Known(fault)));
+            let body = r.encode().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["menu_clips"], fault.code());
+            assert_eq!(PassReport::decode(&body).unwrap(), r);
+        }
+        r.menu_clips = Some(MenuClipsReason::Unknown("MENU_CLIPS_NEWER".into()));
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        r.menu_clips = Some(MenuClipsReason::Unknown("not a code".into()));
+        assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
+        (r.end, r.menu_clips) = (PassEnd::PassDone, Some(MenuClipsReason::Known(MenuClipsFault::TimedOut)));
+        assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
+    }
+
+    /// Sending the menu's files first is asked for in `resume`: absent it is
+    /// false, and a worker from before it still reads the rest.
+    #[test]
+    fn sending_the_menu_first_travels_and_older_peers_pass_it_by() {
+        use crate::chunks::Resume;
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct OlderResume {
+            keep_secs: u32,
+        }
+        let asked = Resume { keep_secs: 60, menu_first: true };
+        let json = serde_json::to_value(asked).unwrap();
+        assert_eq!(json, serde_json::json!({"keep_secs": 60, "menu_first": true}));
+        assert_eq!(serde_json::from_value::<OlderResume>(json.clone()).unwrap(), OlderResume { keep_secs: 60 });
+        assert_eq!(serde_json::from_value::<Resume>(json).unwrap(), asked);
+        assert!(!serde_json::from_value::<Resume>(serde_json::json!({"keep_secs": 60})).unwrap().menu_first);
+        let spec = |v| serde_json::from_value::<PassSpec>(v).unwrap();
+        let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
+        assert!(asked.valid_for(&spec(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read}))));
+        assert!(!asked.valid_for(&spec(serde_json::json!({"kind": "disc_menu_clips", "tracks": []}))));
     }
 
     /// `resume` and `release_reads` travel, a pass without them is byte for
@@ -1853,12 +1904,12 @@ mod tests {
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));
-        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60 }))).unwrap();
+        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60, menu_first: false }))).unwrap();
         assert_eq!(resumed["resume"], serde_json::json!({"keep_secs": 60}));
-        assert_eq!(serde_json::from_value::<Push>(resumed.clone()).unwrap(), pass(Some(Resume { keep_secs: 60 })));
+        assert_eq!(serde_json::from_value::<Push>(resumed.clone()).unwrap(), pass(Some(Resume { keep_secs: 60, menu_first: false })));
         assert_eq!(serde_json::from_value::<OlderPush>(resumed).unwrap(), OlderPush::Pass { run: 2 });
         for keep_secs in [0, MAX_KEEP_SECS + 1] {
-            assert_eq!(encode_push(&pass(Some(Resume { keep_secs })), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+            assert_eq!(encode_push(&pass(Some(Resume { keep_secs, menu_first: false })), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
         }
 
         let id = ReadId::of(&[1; 32], &spec).unwrap();
