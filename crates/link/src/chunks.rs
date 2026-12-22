@@ -60,20 +60,56 @@
 //!    and checks it again, and answers `LINK_CHUNK_MISMATCH` when either check
 //!    fails; the worker then sends that chunk alone again;
 //! 2. notes the chunk in the file's [`ChunkMap`] and keeps the map
-//!    ([`ChunkMap::encode`]) with a temporary file, a sync and a rename. It may
-//!    write the map once for several chunks: chunks not yet noted are sent
-//!    again after a crash. The map never names bytes that are not on the disk.
+//!    ([`ChunkMap::encode`]): a temporary file, a sync of it, a rename, and a
+//!    sync of the folder, without which a crash may bring back the map before
+//!    it. It may write the map once for several chunks: chunks not yet noted
+//!    are sent again after a crash. The map never names bytes that are not on
+//!    the disk.
 //!
 //! Before it overwrites a chunk the map names, the core takes it off the map
-//! and keeps that first. A chunk held with the same hash is answered at once
-//! and not written. A `size` other than the map's starts the file anew. A file
-//! accepted in an earlier run is held like any other: its map answers the
-//! question, and a chunk with another hash makes it a file in progress again.
+//! and keeps that map, the folder's sync included, first. A chunk held with
+//! the same hash is answered at once and not written.
+//!
+//! Nothing is held of a file when it has no map, when its map does not decode,
+//! and when the map is of another `size`; the next chunk then starts it anew.
+//! A map that cannot be read for any other reason says nothing about the file:
+//! the request is refused, and nothing of the file is removed or replaced.
+//!
+//! A core whose disk is full answers `LINK_STORE_FULL`, and one that cannot
+//! read or write there for another reason `LINK_STORE_FAILED`, both with a 4xx
+//! status other than 408 and 429: the worker stops, reports the code and keeps
+//! what it has. `LINK_BUSY`, 408, 429 and every 5xx status mean "send it
+//! again", which a full disk is not.
+//!
+//! # Who may change a file
+//!
+//! Files outlive leases, so a lease alone does not order the writers of one: a
+//! writer admitted under a lease that has since ended may still be at work, or
+//! only begin, when the next run's lease is in use. The core keeps one lock
+//! for each file (or one for all), and orders them by it:
+//!
+//! - A writer takes the lock, asks
+//!   [`ChunkWrite::stands`](crate::accept::ChunkWrite::stands), and changes
+//!   nothing when its lease has ended. It holds the lock until the chunk is in
+//!   the map.
+//! - A finish goes through
+//!   [`Leases::accept_chunks`](crate::accept::Leases::accept_chunks), which
+//!   first closes the file to its own lease's chunks, then has the core take
+//!   the lock, and holds it while the map is read, checked and the file
+//!   accepted. A map read before that may miss a later change.
+//! - The file's lock is taken before the lease lock and never while holding
+//!   it.
+//! - One lease at a time is granted for one read.
 //!
 //! The finish is accepted when the map is whole and its root is the finish's
 //! `blake3`; the file is not read back again. `LINK_UPLOAD_INCOMPLETE` says
 //! chunks are missing: the worker asks again which, and sends them. The
-//! finish of a file the core has already accepted is accepted again.
+//! finish of a file accepted in an earlier run is accepted again.
+//!
+//! A file accepted in an earlier run is held like any other: its map answers
+//! the question. It is in progress again only when a chunk with another hash
+//! is written under a later lease that has not finished it, which is the one
+//! way back from accepted.
 //!
 //! # What each end keeps, and until when
 //!

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::chunk_store::{ChunkStore, Stored};
+use crate::chunk_store::{self, ChunkStore, Stored};
 use bytes::Bytes;
 use h2::server::SendResponse;
 use scryer_transcode_link::accept::{
@@ -249,7 +249,9 @@ struct Shared {
     key_files: Mutex<HashMap<String, Bytes>>,
     corrupt_key_files: AtomicBool,
     /// Disc files received in chunks. No run or job ends them.
-    chunks: Arc<ChunkStore>,
+    chunks: Mutex<Arc<ChunkStore>>,
+    /// Every chunk fails to be stored with this.
+    store_fault: Mutex<Option<std::io::ErrorKind>>,
     /// The disc of each drive job, and the read each run of one is for.
     discs: Mutex<HashMap<String, [u8; 32]>>,
     disc_reads: Mutex<HashMap<(String, u32), ReadId>>,
@@ -271,7 +273,7 @@ pub struct TestCore {
 impl Drop for TestCore {
     fn drop(&mut self) {
         // The folder this core made for itself at its start.
-        let _ = std::fs::remove_dir_all(self.shared.chunks.root());
+        let _ = std::fs::remove_dir_all(self.shared.chunks().root());
     }
 }
 
@@ -307,7 +309,8 @@ impl TestCore {
             hold_finishes: tokio::sync::watch::channel(false).0,
             key_files: Default::default(),
             corrupt_key_files: Default::default(),
-            chunks: Arc::new(ChunkStore::open(crate::fixture::temp("core-chunks"))?),
+            chunks: Mutex::new(Arc::new(ChunkStore::open(crate::fixture::temp("core-chunks"))?)),
+            store_fault: Mutex::default(),
             discs: Default::default(),
             disc_reads: Default::default(),
             chunks_seen: Default::default(),
@@ -399,7 +402,20 @@ impl TestCore {
 
     /// Lose everything held of `read`, as a core without its store.
     pub fn forget_read(&self, read: ReadId) -> std::io::Result<()> {
-        self.shared.chunks.forget(read)
+        self.shared.chunks().forget(read)
+    }
+
+    /// Open the store of received chunks anew from its folder, as a core
+    /// started again does.
+    pub fn reopen_store(&self) -> std::io::Result<()> {
+        let root = self.shared.chunks().root().to_path_buf();
+        *self.shared.chunks.lock().unwrap() = Arc::new(ChunkStore::open(root)?);
+        Ok(())
+    }
+
+    /// Fail to store every chunk with `kind` from now on, or none.
+    pub fn fail_store(&self, kind: Option<std::io::ErrorKind>) {
+        *self.shared.store_fault.lock().unwrap() = kind;
     }
 
     /// The import `read` was for is over: drop it here and on the worker.
@@ -602,6 +618,10 @@ fn lists_job(e: &Event, job: &str) -> Option<bool> {
 }
 
 impl Shared {
+    fn chunks(&self) -> Arc<ChunkStore> {
+        self.chunks.lock().unwrap().clone()
+    }
+
     /// The job is over: its lease, its partial uploads, and the CRCs of a
     /// source no other lease names.
     fn end_job(&self, worker: &str, job: &str) {
@@ -718,7 +738,13 @@ fn refuse(respond: &mut SendResponse<Bytes>, e: &scryer_transcode_link::LinkErro
     let code = match e.kind() {
         ErrorKind::LeaseUnknown => 404,
         ErrorKind::BodyTooLarge | ErrorKind::UploadQuota | ErrorKind::LogQuota => 413,
-        ErrorKind::UploadOffset | ErrorKind::UploadMismatch | ErrorKind::UploadCommitted | ErrorKind::ChunkMismatch | ErrorKind::UploadIncomplete => 409,
+        ErrorKind::UploadOffset
+        | ErrorKind::UploadMismatch
+        | ErrorKind::UploadCommitted
+        | ErrorKind::ChunkMismatch
+        | ErrorKind::UploadIncomplete
+        | ErrorKind::StoreFull
+        | ErrorKind::StoreFailed => 409,
         ErrorKind::LogRate | ErrorKind::Busy => 429,
         _ => 400,
     };
@@ -964,14 +990,15 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
         }
         Authorized::HeldChunks { file, from, count } => {
             let Some((read, index)) = s.read_of(file.upload().job(), file.upload().target()) else { return status(&mut respond, 404, None) };
-            let (store, size) = (s.chunks.clone(), file.size());
+            let (store, size) = (s.chunks(), file.size());
             let window = tokio::task::spawn_blocking(move || {
                 // Nothing held, or a file of another size: no chunk is.
-                store.held(read, index, size).or_else(|| scryer_transcode_link::chunks::ChunkMap::new(size))?.window(from, count)
+                Ok(store.held(read, index, size)?.or_else(|| scryer_transcode_link::chunks::ChunkMap::new(size)).and_then(|m| m.window(from, count)))
             });
             match window.await? {
-                Some(window) => with_body(&mut respond, &[], Bytes::from(window)).await,
-                None => status(&mut respond, 400, Some("TESTCORE_MALFORMED")),
+                Ok(Some(window)) => with_body(&mut respond, &[], Bytes::from(window)).await,
+                Ok(None) => status(&mut respond, 400, Some("TESTCORE_MALFORMED")),
+                Err(e) => refuse(&mut respond, &e),
             }
         }
         Authorized::UploadChunk { file, index: chunk } => {
@@ -990,12 +1017,12 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             if s.corrupt_chunk.lock().unwrap().take_if(|c| *c == chunk).is_some() {
                 data[0] ^= 1;
             }
-            let (store, size, bytes) = (s.chunks.clone(), file.size(), data.len() as u64);
+            let (store, size, bytes) = (s.chunks(), file.size(), data.len() as u64);
+            let full = *s.store_fault.lock().unwrap();
             // The chunk stays admitted until the store is done with it.
-            let stored = tokio::task::spawn_blocking(move || {
-                let stored = store.store(read, index, size, chunk, hash, &data);
-                drop(admitted);
-                stored
+            let stored = tokio::task::spawn_blocking(move || match full {
+                Some(kind) => Err(chunk_store::failed(kind.into())),
+                None => store.store(&admitted, read, index, size, chunk, hash, &data),
             })
             .await?;
             s.chunks_seen.lock().unwrap().push(ChunkSeen { target: file.upload().target(), index: chunk, bytes, stored: stored.as_ref().ok().copied() });
@@ -1024,11 +1051,9 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             }
             let (shared, target, job) = (s.clone(), upload.target(), upload.job().to_string());
             let accepted = tokio::task::spawn_blocking(move || {
-                let held = shared.chunks.held(read, index, f.size);
-                let sealed = shared.leases.seal_chunks(&upload, &f, held.as_ref())?;
-                let refused = |e: std::io::Error| scryer_transcode_link::LinkError::new(ErrorKind::Busy, format!("the chunk store: {}", e.kind()));
-                shared.leases.commit(sealed, || shared.chunks.accept(read, index, f.size).map_err(refused))?;
-                shared.chunks.accepted(read, index).map_err(refused)
+                let store = shared.chunks();
+                shared.leases.accept_chunks(&upload, &f, || Ok(store.lock(read, index, f.size)))?;
+                store.accepted(read, index).map_err(chunk_store::failed)
             });
             match accepted.await? {
                 Ok(data) => {

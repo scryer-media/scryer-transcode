@@ -10,8 +10,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
+use scryer_transcode_link::accept::{ChunkWrite, HeldFile};
 use scryer_transcode_link::chunks::{ChunkMap, Hash, ReadId, chunk_hash, chunk_span};
 use scryer_transcode_link::{ErrorKind, LinkError};
 
@@ -26,14 +27,30 @@ pub enum Stored {
 
 pub struct ChunkStore {
     root: PathBuf,
-    /// One change at a time. A lease admits one writer per chunk, but the
-    /// writer of a lease that ended may still be at work when the next run's
-    /// begins, so the store orders them itself.
+    /// One change at a time, and the whole of a finish. A lease admits one
+    /// writer per chunk, but the writer of a lease that ended may still be at
+    /// work when the next run's begins: it waits here and is then refused.
     turn: Mutex<()>,
 }
 
-fn failed(e: io::Error) -> LinkError {
-    LinkError::new(ErrorKind::Busy, format!("the chunk store: {}", e.kind()))
+/// A file with the store's lock held: nothing of it changes until this is
+/// dropped.
+pub struct Locked<'a> {
+    store: &'a ChunkStore,
+    read: ReadId,
+    index: u32,
+    size: u64,
+    _turn: MutexGuard<'a, ()>,
+}
+
+/// The store's own trouble, as the worker hears it: it stops, and keeps what
+/// it has.
+pub(crate) fn failed(e: io::Error) -> LinkError {
+    let kind = match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ErrorKind::StoreFull,
+        _ => ErrorKind::StoreFailed,
+    };
+    LinkError::new(kind, format!("the chunk store: {}", e.kind()))
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -41,6 +58,18 @@ fn remove(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Make the names in `dir` as they are now survive a crash.
+#[cfg(unix)]
+fn sync_names(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Windows has no such sync: NTFS journals its names in order.
+#[cfg(not(unix))]
+fn sync_names(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 impl ChunkStore {
@@ -53,32 +82,57 @@ impl ChunkStore {
         &self.root
     }
 
+    fn folder(&self, read: ReadId) -> PathBuf {
+        self.root.join(read.to_string())
+    }
+
     fn file(&self, read: ReadId, index: u32, kind: &str) -> PathBuf {
-        self.root.join(read.to_string()).join(format!("{index}.{kind}"))
+        self.folder(read).join(format!("{index}.{kind}"))
     }
 
     /// The chunks of file `index` that are held, when it is of this size.
-    pub fn held(&self, read: ReadId, index: u32, size: u64) -> Option<ChunkMap> {
-        ChunkMap::decode(&fs::read(self.file(read, index, "map")).ok()?).filter(|m| m.size() == size)
+    /// Only a map that is not there, is no map or is of another size says
+    /// that none are; one that cannot be read is an error.
+    pub fn held(&self, read: ReadId, index: u32, size: u64) -> Result<Option<ChunkMap>, LinkError> {
+        match fs::read(self.file(read, index, "map")) {
+            Ok(bytes) => Ok(ChunkMap::decode(&bytes).filter(|m| m.size() == size)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(failed(e)),
+        }
     }
 
+    /// Keep `map`: once this returns, a crash leaves this map and not the one
+    /// before it, so the bytes it no longer names may be overwritten.
     fn keep(&self, read: ReadId, index: u32, map: &ChunkMap) -> io::Result<()> {
         let tmp = self.file(read, index, "tmp");
         let mut f = File::create(&tmp)?;
         f.write_all(&map.encode())?;
         f.sync_all()?;
-        fs::rename(tmp, self.file(read, index, "map"))
+        fs::rename(tmp, self.file(read, index, "map"))?;
+        sync_names(&self.folder(read))
+    }
+
+    /// An accepted file whose bytes the run that now holds the read is about
+    /// to replace is in progress again. The one way back from accepted.
+    fn reopen(&self, read: ReadId, index: u32) -> io::Result<()> {
+        match fs::rename(self.file(read, index, "done"), self.file(read, index, "part")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Verify `data`, write it, verify it again as the disk has it, and note
-    /// it in the map.
-    pub fn store(&self, read: ReadId, index: u32, size: u64, chunk: u32, hash: Hash, data: &[u8]) -> Result<Stored, LinkError> {
+    /// it in the map. `admitted` is the chunk's leave to be written, which
+    /// counts only if it still stands once the store's lock is held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store(&self, admitted: &ChunkWrite, read: ReadId, index: u32, size: u64, chunk: u32, hash: Hash, data: &[u8]) -> Result<Stored, LinkError> {
         let changed = || LinkError::new(ErrorKind::ChunkMismatch, format!("chunk {chunk} is not what its hash says"));
         if chunk_hash(size, chunk, data) != Some(hash) {
             return Err(changed());
         }
         let _turn = self.turn.lock().unwrap();
-        let mut map = match self.held(read, index, size) {
+        admitted.stands()?;
+        let mut map = match self.held(read, index, size)? {
             Some(map) => map,
             None => {
                 // New, or of another size: the map goes before its bytes do.
@@ -92,19 +146,17 @@ impl ChunkStore {
             return Ok(Stored::Held);
         }
         let mut write = || -> io::Result<bool> {
-            let part = self.file(read, index, "part");
-            fs::create_dir_all(self.root.join(read.to_string()))?;
-            // An accepted file given other bytes is in progress again.
-            match fs::rename(self.file(read, index, "done"), &part) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+            if !self.folder(read).is_dir() {
+                fs::create_dir_all(self.folder(read))?;
+                sync_names(&self.root)?;
             }
+            self.reopen(read, index)?;
             if map.get(chunk).is_some() {
                 map.set(chunk, None);
                 self.keep(read, index, &map)?;
             }
             let (offset, _) = chunk_span(size, chunk).ok_or(io::ErrorKind::InvalidInput)?;
-            let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(part)?;
+            let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.file(read, index, "part"))?;
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(data)?;
             f.sync_data()?;
@@ -124,19 +176,9 @@ impl ChunkStore {
         }
     }
 
-    /// The file's finish was sealed: it is whole, and keeps its map.
-    pub fn accept(&self, read: ReadId, index: u32, size: u64) -> io::Result<()> {
-        let _turn = self.turn.lock().unwrap();
-        let done = self.file(read, index, "done");
-        if size == 0 {
-            // An empty file has no chunk that would have made it.
-            fs::create_dir_all(self.root.join(read.to_string()))?;
-            return File::create(done).map(drop);
-        }
-        match fs::rename(self.file(read, index, "part"), &done) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && done.exists() => Ok(()),
-            r => r,
-        }
+    /// File `index` for its finish, locked against every writer.
+    pub fn lock(&self, read: ReadId, index: u32, size: u64) -> Locked<'_> {
+        Locked { store: self, read, index, size, _turn: self.turn.lock().unwrap() }
     }
 
     /// An accepted file.
@@ -154,47 +196,210 @@ impl ChunkStore {
     }
 }
 
+impl HeldFile for Locked<'_> {
+    fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+        self.store.held(self.read, self.index, self.size)
+    }
+
+    /// Its name says so, and it keeps its map. A crash that undoes the rename
+    /// leaves a whole file in progress, whose next finish is accepted.
+    fn accept(self) -> Result<(), LinkError> {
+        let done = self.store.file(self.read, self.index, "done");
+        if self.size == 0 {
+            // An empty file has no chunk that would have made it.
+            fs::create_dir_all(self.store.folder(self.read)).map_err(failed)?;
+            return File::create(done).map(drop).map_err(failed);
+        }
+        match fs::rename(self.store.file(self.read, self.index, "part"), &done) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && done.exists() => Ok(()),
+            r => r.map_err(failed),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scryer_transcode_link::accept::{Authorized, JobGrant, Leases, UploadLimits};
+    use scryer_transcode_link::api::{Route, Target};
     use scryer_transcode_link::blake3_digest;
     use scryer_transcode_link::chunks::CHUNK;
+    use scryer_transcode_link::messages::UploadFinish;
+
+    const W: &str = "worker-a";
+
+    /// A store and the leases that admit its writers, for one file.
+    struct Core {
+        dir: PathBuf,
+        store: ChunkStore,
+        leases: Leases,
+        read: ReadId,
+        size: u64,
+    }
+
+    impl Core {
+        fn new(tag: &str, size: u64) -> Self {
+            let dir = crate::fixture::temp(tag);
+            let read = "00000000000000000000000000000001".parse().unwrap();
+            let core = Self { store: ChunkStore::open(dir.clone()).unwrap(), dir, leases: Leases::new(UploadLimits::default()), read, size };
+            core.run();
+            core
+        }
+
+        /// The next run's lease: the one before it ends.
+        fn run(&self) {
+            self.leases.end(W, "job");
+            self.leases.grant(W, JobGrant { job: "job".into(), handle: String::new(), size: 0, output_budget: self.size });
+            let files = serde_json::json!({"kind": "disc_read", "disc_read": {"readers": ["free_mkv"], "files": [{"path": "BDMV/STREAM/00001.m2ts", "length": self.size}]}});
+            let spec = serde_json::from_value(files).unwrap();
+            let optical = scryer_transcode_link::checkin::Optical {
+                resume_reads: true,
+                contract: scryer_transcode_link::checkin::OPTICAL_CONTRACT,
+                readers: vec![],
+                drives: vec![],
+            };
+            assert!(self.leases.allow_resumed_read(W, "job", 0, &spec, &optical));
+        }
+
+        fn target(&self) -> Target {
+            Target::Disc { run: 0, index: 0 }
+        }
+
+        fn admit(&self, chunk: u32) -> ChunkWrite {
+            let route = Route::UploadChunk { job: "job".into(), target: self.target(), size: self.size, index: chunk };
+            let Authorized::UploadChunk { file, .. } = self.leases.authorize(W, route).unwrap() else { panic!() };
+            self.leases.admit_chunk(&file, chunk, chunk_span(self.size, chunk).unwrap().1).unwrap()
+        }
+
+        fn write(&self, admitted: &ChunkWrite, file: &[u8], chunk: u32) -> Result<Stored, LinkError> {
+            let (offset, len) = chunk_span(self.size, chunk).unwrap();
+            let data = &file[offset as usize..(offset + len) as usize];
+            self.store.store(admitted, self.read, 0, self.size, chunk, chunk_hash(self.size, chunk, data).unwrap(), data)
+        }
+
+        fn send(&self, file: &[u8], chunk: u32) -> Result<Stored, LinkError> {
+            self.write(&self.admit(chunk), file, chunk)
+        }
+
+        fn finish<'a, F: HeldFile>(&'a self, file: &[u8], lock: impl FnOnce(Locked<'a>) -> F) -> Result<(), LinkError> {
+            let Authorized::FinishChunks { upload } = self.leases.authorize(W, Route::UploadFinish { job: "job".into(), target: self.target() }).unwrap()
+            else {
+                panic!()
+            };
+            let fin = UploadFinish { size: self.size, crc: 0, blake3: Some(blake3_digest(file)) };
+            self.leases.accept_chunks(&upload, &fin, || Ok(lock(self.store.lock(self.read, 0, self.size))))
+        }
+
+        fn held(&self) -> Option<ChunkMap> {
+            self.store.held(self.read, 0, self.size).unwrap()
+        }
+
+        fn end(self) {
+            fs::remove_dir_all(self.dir).unwrap();
+        }
+    }
 
     #[test]
     fn a_store_opened_again_goes_on_where_it_was() {
-        let dir = crate::fixture::temp("chunk-store");
-        let read: ReadId = "00000000000000000000000000000001".parse().unwrap();
         let (old, new) = (vec![1; CHUNK as usize + 5], vec![2; CHUNK as usize + 5]);
-        let size = old.len() as u64;
-        let send = |s: &ChunkStore, file: &[u8], chunk: u32| {
-            let (offset, len) = chunk_span(size, chunk).unwrap();
-            let data = &file[offset as usize..(offset + len) as usize];
-            s.store(read, 0, size, chunk, chunk_hash(size, chunk, data).unwrap(), data)
-        };
-        let s = ChunkStore::open(dir.clone()).unwrap();
-        assert_eq!(send(&s, &old, 1).unwrap(), Stored::Written);
-        assert_eq!(s.store(read, 0, size, 0, [0; 32], &old[..CHUNK as usize]).unwrap_err().kind(), ErrorKind::ChunkMismatch);
+        let mut c = Core::new("chunk-store", old.len() as u64);
+        assert_eq!(c.send(&old, 1).unwrap(), Stored::Written);
+        let bad = c.store.store(&c.admit(0), c.read, 0, c.size, 0, [0; 32], &old[..CHUNK as usize]);
+        assert_eq!(bad.unwrap_err().kind(), ErrorKind::ChunkMismatch);
 
-        let s = ChunkStore::open(dir.clone()).unwrap();
-        assert_eq!(s.held(read, 0, size).unwrap().held(), 1);
-        assert_eq!(send(&s, &old, 1).unwrap(), Stored::Held);
-        assert_eq!(send(&s, &old, 0).unwrap(), Stored::Written);
-        assert_eq!(s.held(read, 0, size).unwrap().root(), Some(blake3_digest(&old)));
-        s.accept(read, 0, size).unwrap();
-        s.accept(read, 0, size).unwrap();
-        assert_eq!(s.accepted(read, 0).unwrap(), old);
+        c.store = ChunkStore::open(c.dir.clone()).unwrap();
+        assert_eq!(c.held().unwrap().held(), 1);
+        assert_eq!(c.send(&old, 1).unwrap(), Stored::Held);
+        assert_eq!(c.send(&old, 0).unwrap(), Stored::Written);
+        c.finish(&old, |f| f).unwrap();
+        assert_eq!(c.store.accepted(c.read, 0).unwrap(), old);
 
-        // Other bytes reopen it, and the chunk not yet replaced still stands.
-        assert_eq!(send(&s, &new, 1).unwrap(), Stored::Written);
-        assert!(s.accepted(read, 0).is_err());
-        assert_eq!(s.held(read, 0, size).unwrap().held(), 2);
-        assert_ne!(s.held(read, 0, size).unwrap().root(), Some(blake3_digest(&new)));
-        assert_eq!(send(&s, &new, 0).unwrap(), Stored::Written);
-        assert_eq!(s.held(read, 0, size).unwrap().root(), Some(blake3_digest(&new)));
-        assert!(s.held(read, 0, size + 1).is_none());
+        // The next run finishes it again, and other bytes of its own reopen
+        // it; the chunk not yet replaced still stands.
+        c.run();
+        c.finish(&old, |f| f).unwrap();
+        c.run();
+        assert_eq!(c.send(&new, 1).unwrap(), Stored::Written);
+        assert!(c.store.accepted(c.read, 0).is_err());
+        assert_eq!(c.held().unwrap().held(), 2);
+        assert_eq!(c.finish(&new, |f| f).unwrap_err().kind(), ErrorKind::UploadMismatch);
+        assert_eq!(c.send(&new, 0).unwrap(), Stored::Written);
+        c.finish(&new, |f| f).unwrap();
+        assert!(c.store.held(c.read, 0, c.size + 1).unwrap().is_none());
 
-        s.forget(read).unwrap();
-        assert!(s.held(read, 0, size).is_none());
-        fs::remove_dir_all(dir).unwrap();
+        c.store.forget(c.read).unwrap();
+        assert!(c.held().is_none());
+        c.end();
+    }
+
+    /// A writer admitted under a lease that has ended changes nothing,
+    /// whether it comes to the file while the next run's finish is between
+    /// its map and its acceptance or after it.
+    #[test]
+    fn a_writer_of_an_ended_lease_cannot_change_an_accepted_file() {
+        /// Lets the late writer go once the map was read.
+        struct Between<'a>(Locked<'a>, std::sync::mpsc::Sender<()>);
+        impl HeldFile for Between<'_> {
+            fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+                let map = self.0.map();
+                self.1.send(()).unwrap();
+                map
+            }
+            fn accept(self) -> Result<(), LinkError> {
+                self.0.accept()
+            }
+        }
+        let (file, other) = (vec![1; CHUNK as usize + 5], vec![2; CHUNK as usize + 5]);
+        let c = &Core::new("late-writer", file.len() as u64);
+        c.send(&file, 0).unwrap();
+        c.send(&file, 1).unwrap();
+        let (during, after) = (c.admit(0), c.admit(1));
+        c.run();
+        let (going, gate) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                gate.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+                assert_eq!(c.write(&during, &other, 0).unwrap_err().kind(), ErrorKind::LeaseUnknown);
+                assert_eq!(c.write(&after, &other, 1).unwrap_err().kind(), ErrorKind::LeaseUnknown);
+            });
+            c.finish(&file, |f| Between(f, going)).unwrap();
+        });
+        assert_eq!(c.store.accepted(c.read, 0).unwrap(), file);
+        assert_eq!(c.held().unwrap().root(), Some(blake3_digest(&file)));
+        fs::remove_dir_all(&c.dir).unwrap();
+    }
+
+    /// A map that cannot be read is not a map that is not there.
+    #[test]
+    fn a_map_that_cannot_be_read_loses_nothing() {
+        let file = vec![1; 9];
+        let c = Core::new("unreadable-map", file.len() as u64);
+        c.send(&file, 0).unwrap();
+        c.finish(&file, |f| f).unwrap();
+        c.run();
+        // A folder where the map is: every read of it fails.
+        let map = c.store.file(c.read, 0, "map");
+        fs::rename(&map, c.dir.join("aside")).unwrap();
+        fs::create_dir(&map).unwrap();
+        assert_eq!(c.store.held(c.read, 0, c.size).unwrap_err().kind(), ErrorKind::StoreFailed);
+        assert_eq!(c.send(&file, 0).unwrap_err().kind(), ErrorKind::StoreFailed);
+        assert_eq!(c.finish(&file, |f| f).unwrap_err().kind(), ErrorKind::StoreFailed);
+        assert_eq!(c.store.accepted(c.read, 0).unwrap(), file);
+        fs::remove_dir(&map).unwrap();
+        fs::rename(c.dir.join("aside"), &map).unwrap();
+        c.finish(&file, |f| f).unwrap();
+        c.end();
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_a_broken_one() {
+        for (io, kind) in [
+            (io::ErrorKind::StorageFull, ErrorKind::StoreFull),
+            (io::ErrorKind::QuotaExceeded, ErrorKind::StoreFull),
+            (io::ErrorKind::PermissionDenied, ErrorKind::StoreFailed),
+            (io::ErrorKind::Other, ErrorKind::StoreFailed),
+        ] {
+            assert_eq!(failed(io.into()).kind(), kind);
+        }
     }
 }

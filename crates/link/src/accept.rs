@@ -17,10 +17,10 @@
 //! - Chunked disc files ([`crate::chunks`]): under a lease opened with
 //!   [`Leases::allow_resumed_read`], a chunk is admitted at its place in a
 //!   file of the size the pass allows ([`Leases::admit_chunk`]), one writer
-//!   per chunk, and the finish is sealed only when the core's own map of
-//!   verified chunks is whole and gives the finish's BLAKE3
-//!   ([`Leases::seal_chunks`]). What is held is the caller's to keep: it
-//!   outlives the lease.
+//!   per chunk, and the finish is accepted only when the core's own map of
+//!   verified chunks, read once no chunk can be written any more, is whole
+//!   and gives the finish's BLAKE3 ([`Leases::accept_chunks`]). What is held
+//!   is the caller's to keep: it outlives the lease.
 //! - [`h2_server_builder`] and [`serve`]: h2 limits, handshakes in their own
 //!   tasks under a semaphore, a cap on open connections, keep-alive pings
 //!   and an idle timeout.
@@ -431,7 +431,7 @@ pub enum Authorized {
         file: ChunkLease,
         index: u32,
     },
-    /// The finish of a file sent in chunks; see [`Leases::seal_chunks`].
+    /// The finish of a file sent in chunks; see [`Leases::accept_chunks`].
     FinishChunks {
         upload: UploadLease,
     },
@@ -844,7 +844,9 @@ impl Leases {
     /// is being checked, as `LINK_UPLOAD_COMMITTED` once it was accepted, and
     /// as `LINK_UPLOAD_OFFSET` when `len` is not the chunk's length. The chunk
     /// is free again when the value is dropped, so drop it only once nothing
-    /// more is written for it and the map says what became of it.
+    /// more is written for it and the map says what became of it. Being
+    /// admitted is no leave to write later: the caller takes the file's lock
+    /// and asks [`ChunkWrite::stands`] before it touches the file.
     pub fn admit_chunk(&self, file: &ChunkLease, index: u32, len: u64) -> Result<ChunkWrite, LinkError> {
         let per_worker = self.limits.per_worker;
         let up = &file.upload;
@@ -877,20 +879,40 @@ impl Leases {
         Ok(ChunkWrite { state: self.state.clone(), up: up.clone(), index })
     }
 
-    /// Check the finish of a file sent in chunks against `held`, the core's
-    /// own map of it: `LINK_UPLOAD_INCOMPLETE` while a chunk is missing (no
-    /// map, or one of another size, holds none), `LINK_BUSY` while one is
-    /// being written, `LINK_UPLOAD_MISMATCH` when the chunks do not give the
-    /// finish's BLAKE3. The caller then [`commit`](Self::commit)s, reading
-    /// nothing back. The target stays open after a refusal, and after a
-    /// [`Sealed`] dropped or a commit that failed: the chunks still stand.
+    /// Accept the finish of a file sent in chunks, in the one order that
+    /// cannot accept bytes nobody verified:
     ///
-    /// The finish's CRC64 is not checked: each chunk's hash was.
-    pub fn seal_chunks(&self, up: &UploadLease, fin: &UploadFinish, held: Option<&ChunkMap>) -> Result<Sealed, LinkError> {
-        // Joining a large file's hashes is work not to do under the lock.
-        let empty = ChunkMap::new(0);
-        let held = held.or(empty.as_ref()).filter(|h| h.size() == fin.size);
-        let root = held.map(ChunkMap::root);
+    /// 1. the target is sealed, so this lease admits no chunk of it any more
+    ///    (`LINK_BUSY` while one is still being written);
+    /// 2. `lock` takes the core's own lock on the file, the one its writers
+    ///    hold, and keeps it until the end;
+    /// 3. the map is read under it and checked: `LINK_UPLOAD_INCOMPLETE` while
+    ///    a chunk is missing (no map, or one of another size, holds none),
+    ///    `LINK_UPLOAD_MISMATCH` when the chunks do not give the finish's
+    ///    BLAKE3;
+    /// 4. the lease is checked once more and [`HeldFile::accept`] runs under
+    ///    the lease lock.
+    ///
+    /// A writer that was admitted under a lease that ended waits at the file's
+    /// lock, and [`ChunkWrite::stands`] then refuses it. The target is open
+    /// again after a refusal: the chunks still stand. The finish's CRC64 is
+    /// not checked: each chunk's hash was. Blocks on the file's lock, so call
+    /// it off the async runtime, and never while holding that lock.
+    pub fn accept_chunks<F: HeldFile>(&self, up: &UploadLease, fin: &UploadFinish, lock: impl FnOnce() -> Result<F, LinkError>) -> Result<(), LinkError> {
+        let sealed = self.seal_chunks(up, fin)?;
+        let file = lock()?;
+        let held = file.map()?.or_else(|| ChunkMap::new(0)).filter(|h| h.size() == fin.size);
+        // Joining a large file's hashes is work not to do under the lease lock.
+        match held.as_ref().and_then(ChunkMap::root) {
+            None => return Err(LinkError::new(ErrorKind::UploadIncomplete, "chunks of the file are missing")),
+            Some(root) if Some(root) != fin.blake3 => return Err(mismatch("the chunks do not give the finish's BLAKE3")),
+            Some(_) => {}
+        }
+        self.commit(sealed, || file.accept())
+    }
+
+    /// Close a chunked target to chunks until the seal is committed or dropped.
+    fn seal_chunks(&self, up: &UploadLease, fin: &UploadFinish) -> Result<Sealed, LinkError> {
         let mut st = self.lock();
         let j =
             st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
@@ -906,11 +928,6 @@ impl Leases {
         }
         if !t.writing.is_empty() {
             return Err(LinkError::new(ErrorKind::Busy, "a chunk is still being written"));
-        }
-        match root.flatten() {
-            None => return Err(LinkError::new(ErrorKind::UploadIncomplete, "chunks of the file are missing")),
-            Some(root) if Some(root) != fin.blake3 => return Err(mismatch("the chunks do not give the finish's BLAKE3")),
-            Some(_) => {}
         }
         t.received = fin.size;
         t.phase = Phase::Sealed;
@@ -1018,6 +1035,36 @@ pub struct ChunkWrite {
     state: Arc<Mutex<State>>,
     up: UploadLease,
     index: u32,
+}
+
+impl ChunkWrite {
+    /// Whether the chunk may still be written: its lease stands and its
+    /// target is open, `LINK_LEASE_UNKNOWN` otherwise. Ask it while holding the
+    /// file's lock, before anything of the file is changed, and keep the lock
+    /// until the chunk is in the map: a lease that ends after that cannot have
+    /// its successor accept the file in between.
+    pub fn stands(&self) -> Result<(), LinkError> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.workers
+            .get(&self.up.key.worker)
+            .and_then(|w| w.jobs.get(&self.up.key.job))
+            .filter(|j| j.generation == self.up.key.generation)
+            .and_then(|j| j.targets.get(&self.up.target))
+            .filter(|t| t.phase == Phase::Open && t.writing.contains(&self.index))
+            .map(drop)
+            .ok_or_else(unknown)
+    }
+}
+
+/// A file sent in chunks as the core holds it, with the lock its writers take
+/// held for as long as the value lives; see [`Leases::accept_chunks`].
+pub trait HeldFile {
+    /// Its map, `None` when nothing of it is held. A map that cannot be read
+    /// is an error and not `None`.
+    fn map(&self) -> Result<Option<ChunkMap>, LinkError>;
+    /// Make it the accepted file. Runs under the lease lock, so it is short:
+    /// a rename. A file accepted before is accepted again.
+    fn accept(self) -> Result<(), LinkError>;
 }
 
 impl Drop for ChunkWrite {
@@ -1612,27 +1659,42 @@ mod tests {
         for i in 0..2 {
             held.set(i, chunk_hash(size, i, &data[(u64::from(i) * CHUNK) as usize..][..CHUNK as usize]));
         }
+        /// A core's file whose rename goes as told.
+        struct Mapped(Option<ChunkMap>, Result<(), LinkError>);
+        impl HeldFile for Mapped {
+            fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+                Ok(self.0.clone())
+            }
+            fn accept(self) -> Result<(), LinkError> {
+                self.1
+            }
+        }
+        let finish = |up: &UploadLease, fin: &UploadFinish, held: Option<&ChunkMap>| l.accept_chunks(up, fin, || Ok(Mapped(held.cloned(), Ok(()))));
         let mut fin = UploadFinish { size, crc: 0, blake3: Some([0; 32]) };
         assert_eq!(kind(l.admit_chunk(&file, 2, 4).map(drop)), ErrorKind::UploadOffset);
         let writing = l.admit_chunk(&file, 2, 3).unwrap();
+        writing.stands().unwrap();
         assert_eq!(kind(l.admit_chunk(&file, 2, 3).map(drop)), ErrorKind::Busy, "one writer per chunk");
         assert_eq!(l.upload_counts(W, "read").unwrap().bytes, size);
-        assert_eq!(kind(l.seal_chunks(&upload, &fin, Some(&held)).map(drop)), ErrorKind::Busy);
+        assert_eq!(kind(l.accept_chunks(&upload, &fin, || -> Result<Mapped, _> { panic!("a file being written is not locked") })), ErrorKind::Busy);
         drop(writing);
-        assert_eq!(kind(l.seal_chunks(&upload, &fin, Some(&held)).map(drop)), ErrorKind::UploadIncomplete);
-        assert_eq!(kind(l.seal_chunks(&upload, &fin, None).map(drop)), ErrorKind::UploadIncomplete);
+        assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::UploadIncomplete);
+        assert_eq!(kind(finish(&upload, &fin, None)), ErrorKind::UploadIncomplete);
         held.set(2, chunk_hash(size, 2, &[5; 3]));
-        assert_eq!(kind(l.seal_chunks(&upload, &fin, Some(&held)).map(drop)), ErrorKind::UploadMismatch);
+        assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::UploadMismatch);
         fin.blake3 = Some(crate::blake3_digest(&data));
-        // A seal dropped, or a commit that fails, leaves the chunks standing.
-        let sealed = l.seal_chunks(&upload, &fin, Some(&held)).unwrap();
-        assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::Busy);
-        assert_eq!(kind(l.seal_chunks(&upload, &fin, Some(&held)).map(drop)), ErrorKind::Busy);
-        drop(sealed);
-        let sealed = l.seal_chunks(&upload, &fin, Some(&held)).unwrap();
-        assert_eq!(kind(l.commit(sealed, || Err(LinkError::new(ErrorKind::Io, "rename")))), ErrorKind::Io);
-        l.commit(l.seal_chunks(&upload, &fin, Some(&held)).unwrap(), || Ok(())).unwrap();
-        assert_eq!(kind(l.seal_chunks(&upload, &fin, Some(&held)).map(drop)), ErrorKind::UploadCommitted);
+        // The file is closed to chunks before its map is read. A lock, a map
+        // or a rename that fails leaves the chunks standing.
+        let refused = l.accept_chunks(&upload, &fin, || -> Result<Mapped, _> {
+            assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::Busy);
+            assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::Busy);
+            Err(LinkError::new(ErrorKind::StoreFailed, "lock"))
+        });
+        assert_eq!(kind(refused), ErrorKind::StoreFailed);
+        let refused = l.accept_chunks(&upload, &fin, || Ok(Mapped(Some(held.clone()), Err(LinkError::new(ErrorKind::StoreFull, "rename")))));
+        assert_eq!(kind(refused), ErrorKind::StoreFull);
+        finish(&upload, &fin, Some(&held)).unwrap();
+        assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::UploadCommitted);
         assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::UploadCommitted);
 
         // An empty file has no chunk to hold, and needs no map.
@@ -1640,7 +1702,7 @@ mod tests {
             panic!()
         };
         let fin = UploadFinish { size: 0, crc: 0, blake3: Some(crate::blake3_digest(b"")) };
-        l.commit(l.seal_chunks(&empty, &fin, None).unwrap(), || Ok(())).unwrap();
+        finish(&empty, &fin, None).unwrap();
         l.end(W, "read");
         assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::LeaseUnknown);
     }
