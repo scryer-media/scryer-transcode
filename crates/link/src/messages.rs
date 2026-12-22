@@ -799,7 +799,10 @@ pub struct PassReport {
     pub titles: Vec<crate::titles::TitleResult>,
     /// With a pass that asked for it (`resume` in [`Push::Pass`]): what it
     /// did with the files it had kept. `reader` is then the reader that made
-    /// the files, and `tried` is empty when the kept files were enough.
+    /// the files, and `tried` is empty when the kept files were enough. A
+    /// core from before `resume` refuses a report with a `reader` and no
+    /// `tried`; it can only get one when it took the place of a newer core
+    /// while the pass ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<crate::chunks::KeptUse>,
 }

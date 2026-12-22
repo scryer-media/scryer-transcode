@@ -1,5 +1,8 @@
-//! Disc files sent chunk by chunk, so an upload that fails costs only the
-//! chunks that were lost, and never another read of the disc.
+//! Disc files sent chunk by chunk, so an upload that failed is made good with
+//! the chunks that were lost, from the worker's copy of the read. The disc is
+//! read again only when that copy is gone or damaged, or was never whole: the
+//! reader did not end done, or was stopped because the core refused a file for
+//! good while it ran.
 //!
 //! # Negotiation
 //!
@@ -58,7 +61,9 @@
 //!
 //! 1. checks the body against `x-blake3`, writes it, syncs it, reads it back
 //!    and checks it again, and answers `LINK_CHUNK_MISMATCH` when either check
-//!    fails; the worker then sends that chunk alone again;
+//!    fails; the worker then sends that chunk alone again. The read back finds
+//!    faults on the way to the disk. It may be answered from the system's
+//!    memory, so it does not vouch for the medium;
 //! 2. notes the chunk in the file's [`ChunkMap`] and keeps the map
 //!    ([`ChunkMap::encode`]): a temporary file, a sync of it, a rename, and a
 //!    sync of the folder, without which a crash may bring back the map before
@@ -118,11 +123,17 @@
 //! for is finished, cancelled or expired, and then pushes
 //! [`Push::ReleaseReads`](crate::messages::Push::ReleaseReads).
 //!
-//! The worker keeps a read's files until all of them were accepted and the
-//! pass's report was taken, until the read is released, or until `keep_secs`
-//! passed since its last pass ended. It also gives up the reads it is not
-//! using, the longest unused first, when a pass needs their room. A new run
-//! with the same [`ReadId`] sends from the kept files, and starts a reader only
+//! So a file accepted for one run must stay until then: the worker drops an
+//! accepted title at once, to have room for the next one, and a later run asks
+//! the core for it. If the core lost it, that title is read again.
+//!
+//! The worker keeps a read's other files until all were accepted and the pass
+//! ended, until the read is released, or until `keep_secs` passed since its
+//! last pass ended. It also gives up reads no pass uses, the longest unused
+//! first: as few as are needed when a read or an encode would otherwise fail
+//! for lack of room, and one when it holds more reads than it may. A read
+//! whose record is missing or does not decode when the worker starts goes too,
+//! and so does a file that does not fit the request. A new run with the same [`ReadId`] sends from the kept files, and starts a reader only
 //! when some are missing or damaged there: a title is then read alone, but a
 //! whole-disc reader reads the whole disc, and only the chunks the core does
 //! not hold are sent of it.
@@ -537,8 +548,10 @@ fn subtree(chunks: &[Hash], len: u64) -> Hash {
 /// What a resumed pass did with the files kept, in its report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptUse {
-    /// Files (or titles) the worker already had when the pass began, checked
-    /// as they were sent.
+    /// Files (or titles) the worker already had when the pass began, those
+    /// the core had accepted of a title read included. Each chunk sent of them
+    /// was checked against its hash first; one the core already held was not
+    /// looked at.
     #[serde(default)]
     pub files: u32,
     /// Files it had that were found damaged or missing, and so were read
