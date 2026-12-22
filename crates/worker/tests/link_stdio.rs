@@ -161,7 +161,7 @@ async fn push_job(core: &TestCore, data: &Bytes) {
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
 }
 
 /// The scratch folder's lock can be taken: no worker process holds it.
@@ -194,7 +194,7 @@ async fn a_started_worker_runs_a_pass_over_its_standard_streams() {
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let report: Box<PassReport> = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "job-1" => Some(report),
@@ -533,7 +533,7 @@ async fn a_worker_says_hello_before_its_probes_end_and_takes_no_pass_until_they_
     assert!(ready.status.health.iter().all(|p| p.code != ProblemCode::Probing));
     assert!(ready.status.probes_age_s.is_some());
 
-    core.push(&Push::Pass { job: "job-1".into(), run: 1, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-1".into(), run: 1, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let report: Box<PassReport> = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "job-1" => Some(report),

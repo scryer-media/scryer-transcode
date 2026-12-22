@@ -138,6 +138,7 @@ impl Inventory {
     pub fn checkin(&self) -> Optical {
         Optical {
             contract: OPTICAL_CONTRACT,
+            resume_reads: true,
             drives: self
                 .backend
                 .as_ref()

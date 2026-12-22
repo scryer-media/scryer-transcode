@@ -16,6 +16,10 @@
 //! title sent is listed unreadable in an unknown range, as a MakeMKV
 //! backup's files are: Scryer holds it until someone looks.
 //!
+//! With a pass whose read is kept ([`super::reading`]), the titles kept go up
+//! first; nothing is scanned when that was all of them, and only the others
+//! are read. A title is kept from the moment its MKV is whole.
+//!
 //! A pass that ends other than done leaves one line in the log and in the
 //! report's detail saying why, and the same as typed causes on the attempt
 //! and on each title not sent ([`super::why`]).
@@ -27,6 +31,8 @@ use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
 use super::in_tree;
+use super::kept::{Damage, KeptFile};
+use super::reading::{NotRead, Reading, Unsent as NotSent};
 use super::why::{Fault, Read, Unsent, Why, reader_line};
 
 /// The scan's folder within the run folder.
@@ -83,18 +89,55 @@ impl Worker {
 
     /// A `disc_title_read` pass: the scan, then each requested title that
     /// maps to one of MakeMKV's, in request order.
-    pub(super) async fn read_titles(self: &Arc<Self>, h: &HeldJob, run: u32, read: &TitleRead, dir: &Path, report: &mut PassReport) -> PassEnd {
+    pub(super) async fn read_titles(
+        self: &Arc<Self>,
+        h: &HeldJob,
+        run: u32,
+        read: &TitleRead,
+        dir: &Path,
+        reading: &mut Option<Reading>,
+        report: &mut PassReport,
+    ) -> PassEnd {
+        let mut kept = BTreeMap::new();
+        if let Some(reading) = reading.as_mut() {
+            let sent = self.send_kept_first(h, |index| Target::Title { run, index }, reading, report).await;
+            kept.extend(reading.files().into_iter().filter(|(index, _)| reading.accepted().contains_key(index)));
+            let end = match sent {
+                Err((end, failed)) => {
+                    if let Some((_, error)) = failed {
+                        self.ended_without_reader(h, run, LOG, end, Why::MkvUpload(error), report);
+                    }
+                    Some(end)
+                }
+                Ok(()) if reading.complete() => {
+                    let why = Why::Damage { known: 0, bytes: 0, unknown: kept.len() };
+                    self.ended_without_reader(h, run, LOG, PassEnd::PassDiscUnreadable, why, report);
+                    Some(PassEnd::PassDiscUnreadable)
+                }
+                Ok(()) => None,
+            };
+            if let Some(end) = end {
+                list_kept(read, &kept, report);
+                return end;
+            }
+        }
         let p = match self.prepare_titles(h, run, report).await {
             Ok(p) => p,
-            Err(end) => return end,
+            Err(end) => {
+                list_kept(read, &kept, report);
+                return end;
+            }
         };
         let kind = p.reader.kind();
         let mut why = None;
         let mut progress = Progress { total: read.titles.iter().map(|t| t.max_bytes).fold(0, u64::saturating_add), ..Progress::default() };
         let mut unsent = None;
         let end = match self.scan(h, run, &p, dir, &mut why).await {
-            Ok(scan) => self.read_mapped(h, run, read, &p, &scan, dir, &mut progress, &mut unsent, report).await,
-            Err(end) => end,
+            Ok(scan) => self.read_mapped(h, run, read, &p, &scan, dir, &kept, reading, &mut progress, &mut unsent, report).await,
+            Err(end) => {
+                list_kept(read, &kept, report);
+                end
+            }
         };
         let end = self.disc_explains(&p, end, &mut why).await;
         let mut cause = None;
@@ -201,6 +244,8 @@ impl Worker {
         p: &Prepared,
         scan: &Scan,
         dir: &Path,
+        kept: &BTreeMap<u32, KeptFile>,
+        reading: &mut Option<Reading>,
         progress: &mut Progress,
         unsent: &mut Option<Unsent>,
         report: &mut PassReport,
@@ -210,6 +255,11 @@ impl Worker {
         let mut stopped: Option<PassEnd> = None;
         for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {
             let index = index as u32;
+            if let Some(file) = kept.get(&index) {
+                progress.before = progress.before.saturating_add(request.max_bytes);
+                report.titles.push(kept_title(index, file));
+                continue;
+            }
             let mut result = TitleResult { index, outcome: TitleOutcome::Skipped, unmapped: None, bytes: None, makemkv_title: None, cause: None };
             let mut told = None;
             if stopped.is_none() {
@@ -225,7 +275,7 @@ impl Worker {
                             result.outcome = TitleOutcome::TooLarge;
                             told = Some(Why::TooLarge { bytes, max: request.max_bytes, estimate: true });
                         } else {
-                            match self.read_one(h, run, p, scan, title, index, request.max_bytes, dir, progress, &mut told, report).await {
+                            match self.read_one(h, run, p, scan, title, index, request.max_bytes, dir, reading, progress, &mut told, report).await {
                                 Ok(Ok(bytes)) => {
                                     result.outcome = TitleOutcome::Done;
                                     result.bytes = Some(bytes);
@@ -245,7 +295,7 @@ impl Worker {
             report.titles.push(result);
         }
         // Every title sent is held, however the pass ended.
-        report.unreadable = report.titles.iter().filter(|t| t.outcome == TitleOutcome::Done).map(|t| Unreadable { index: t.index, bytes: None }).collect();
+        list_unreadable(report);
         stopped.unwrap_or_else(|| title_pass_end(&report.titles))
     }
 
@@ -262,6 +312,7 @@ impl Worker {
         index: u32,
         max_bytes: u64,
         dir: &Path,
+        reading: &mut Option<Reading>,
         progress: &mut Progress,
         why: &mut Option<Why>,
         report: &mut PassReport,
@@ -270,18 +321,12 @@ impl Worker {
             return Err(PassEnd::PassCancelled);
         }
         // Room for the largest MKV this title may be, above the floor.
-        let need = max_bytes.saturating_add(self.cfg.scratch_floor_bytes);
-        let scratch = self.cfg.scratch.clone();
-        match tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await {
-            Ok(Some((_, free))) if free >= need => {}
-            Ok(space) => {
-                *why = Some(Why::Room { need, free: space.map(|(_, free)| free) });
-                return Err(PassEnd::PassScratchLow);
-            }
-            Err(_) => return Err(PassEnd::PassWorkerError),
+        if let Err((end, short)) = self.room(max_bytes.saturating_add(self.cfg.scratch_floor_bytes)).await {
+            *why = short;
+            return Err(end);
         }
         let into = fresh(dir.join(format!("t{index}")), why).await?;
-        let sent = self.read_into(h, run, p, scan, title, index, max_bytes, &into, progress, why, report).await;
+        let sent = self.read_into(h, run, p, scan, title, index, max_bytes, &into, reading.as_mut(), progress, why, report).await;
         // What MakeMKV wrote beside the MKV, and the MKV once sent or
         // refused, go with the title's folder.
         let gone = into.clone();
@@ -308,6 +353,7 @@ impl Worker {
         index: u32,
         max_bytes: u64,
         into: &Path,
+        reading: Option<&mut Reading>,
         progress: &mut Progress,
         why: &mut Option<Why>,
         report: &mut PassReport,
@@ -353,6 +399,37 @@ impl Worker {
             *why = Some(Why::Mkv(Fault::Unnamed));
             return Ok(Err(TitleOutcome::Failed));
         };
+        if let Some(reading) = reading {
+            let taken = reading.take_in(index, into, name, bytes, &h.cancel).await;
+            let mut file = match taken {
+                Ok(file) => file,
+                Err(NotRead::File(fault)) => {
+                    *why = Some(Why::Mkv(fault));
+                    return Ok(Err(TitleOutcome::Failed));
+                }
+                Err(NotRead::Pass(end, short)) => {
+                    *why = short;
+                    return Err(end);
+                }
+            };
+            (file.damage, file.title) = (Damage::Unplaced, Some(title));
+            report.peak_scratch_bytes = report.peak_scratch_bytes.max(bytes);
+            if let Err(failed) = reading.keep(p.reader.kind(), copy.hashes_unverified, BTreeMap::from([(index, file.clone())])).await {
+                *why = Some(failed);
+                return Err(PassEnd::PassScratchLow);
+            }
+            return match self.send_kept(h, Target::Title { run, index }, index, &file, reading).await {
+                Ok(()) => {
+                    report.reader = Some(p.reader.kind());
+                    Ok(Ok(bytes))
+                }
+                Err(NotSent::Cancelled) => Err(PassEnd::PassCancelled),
+                Err(NotSent::Failed(error)) => {
+                    *why = Some(Why::MkvUpload(error));
+                    Err(PassEnd::PassUploadFailed)
+                }
+            };
+        }
         let folder = into.to_path_buf();
         let opened = tokio::task::spawn_blocking(move || in_tree::open(&folder, &name)).await.map_err(|_| PassEnd::PassWorkerError)?;
         let (opened, length) = match opened {
@@ -414,6 +491,27 @@ impl Worker {
             self.log.job(level, LOG, &h.job, Some(run), line);
         }
     }
+}
+
+/// The result of a title sent from what was kept.
+fn kept_title(index: u32, file: &KeptFile) -> TitleResult {
+    TitleResult { index, outcome: TitleOutcome::Done, unmapped: None, bytes: Some(file.size), makemkv_title: file.title, cause: None }
+}
+
+/// The results of a pass that ended before it read a title: those sent from
+/// what was kept, and every other skipped. None when none was sent.
+fn list_kept(read: &TitleRead, kept: &BTreeMap<u32, KeptFile>, report: &mut PassReport) {
+    if kept.is_empty() {
+        return;
+    }
+    let skipped = |index| TitleResult { index, outcome: TitleOutcome::Skipped, unmapped: None, bytes: None, makemkv_title: None, cause: None };
+    report.titles = (0..read.titles.len() as u32).map(|index| kept.get(&index).map_or_else(|| skipped(index), |file| kept_title(index, file))).collect();
+    list_unreadable(report);
+}
+
+/// MakeMKV places no damage: every title sent is listed.
+fn list_unreadable(report: &mut PassReport) {
+    report.unreadable = report.titles.iter().filter(|t| t.outcome == TitleOutcome::Done).map(|t| Unreadable { index: t.index, bytes: None }).collect();
 }
 
 /// A fresh private folder: an earlier one of the same name is removed.
