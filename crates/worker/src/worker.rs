@@ -3320,7 +3320,8 @@ mod tests {
         let (watched, read) = tokio::time::timeout(LIMIT, async { tokio::join!(watch_segments(&site, how, &watch, &abort), read) }).await.unwrap();
         watched.unwrap();
         read.unwrap();
-        cache.close(true);
+        // The cache's writers and its own removal of its folder have ended.
+        tokio::time::timeout(LIMIT, cache.close(true).unwrap()).await.unwrap().unwrap();
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
