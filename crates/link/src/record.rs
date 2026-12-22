@@ -73,6 +73,64 @@ struct Tx {
     pos: usize,
 }
 
+// Sealing and opening are on `Rx` and `Tx`, not on `SecureStream<S>`: code
+// that is not generic is compiled in this crate, with this crate's
+// optimization level. Of a generic method the crate that names `S` makes its
+// own copy, cipher included, and an application built without optimization
+// then moves a few megabytes a second whatever this crate is built with.
+
+impl Rx {
+    /// Open the whole record in `body` where it lies: the plaintext is its
+    /// first `len - TAG` bytes, served from there until the next record.
+    fn open(&mut self) -> io::Result<()> {
+        if self.ctr == u64::MAX {
+            self.broken = true;
+            return Err(bad("record counter exhausted"));
+        }
+        let len = self.body.len();
+        let (msg, tag) = self.body.split_at_mut(len - TAG);
+        let tag = Tag::try_from(&*tag).expect("the body ends in a whole tag");
+        let opened = self.cipher.decrypt_inout_detached(&nonce(self.ctr).into(), &aad(len as u32, self.ctr, self.dir), msg.into(), &tag);
+        if opened.is_err() {
+            self.broken = true;
+            return Err(bad("record failed authentication (tampered, replayed or reordered)"));
+        }
+        self.plain_len = len - TAG;
+        self.pos = 0;
+        self.ctr += 1;
+        self.hdr_got = 0;
+        self.body_got = 0;
+        Ok(())
+    }
+}
+
+impl Tx {
+    /// Append one record for `plain` to the send buffer: the length, the
+    /// plaintext copied in and encrypted where it lies, then the tag. The
+    /// buffer keeps its capacity between records.
+    fn seal(&mut self, plain: &[u8]) -> io::Result<()> {
+        if self.ctr == u64::MAX {
+            return Err(io::Error::other("record counter exhausted"));
+        }
+        let len = (plain.len() + TAG) as u32;
+        let start = self.out.len();
+        self.out.extend_from_slice(&len.to_be_bytes());
+        self.out.extend_from_slice(plain);
+        let sealed = self.cipher.encrypt_inout_detached(&nonce(self.ctr).into(), &aad(len, self.ctr, self.dir), (&mut self.out[start + 4..]).into());
+        let tag = match sealed {
+            Ok(tag) => tag,
+            Err(_) => {
+                self.out.truncate(start);
+                return Err(io::Error::other("seal failed"));
+            }
+        };
+        self.out.extend_from_slice(&tag);
+        debug_assert_eq!(self.out.len() - start, 4 + len as usize);
+        self.ctr += 1;
+        Ok(())
+    }
+}
+
 /// Sealed bytes taken from the transport before the reader asked for them.
 /// Empty, and without a buffer, unless a write had to wait.
 #[derive(Default)]
@@ -193,32 +251,6 @@ impl<S> SecureStream<S> {
     pub fn into_inner(self) -> S {
         self.io
     }
-
-    /// Append one record for `plain` to the send buffer: the length, the
-    /// plaintext copied in and encrypted where it lies, then the tag. The
-    /// buffer keeps its capacity between records.
-    fn seal(&mut self, plain: &[u8]) -> io::Result<()> {
-        let tx = &mut self.tx;
-        if tx.ctr == u64::MAX {
-            return Err(io::Error::other("record counter exhausted"));
-        }
-        let len = (plain.len() + TAG) as u32;
-        let start = tx.out.len();
-        tx.out.extend_from_slice(&len.to_be_bytes());
-        tx.out.extend_from_slice(plain);
-        let sealed = tx.cipher.encrypt_inout_detached(&nonce(tx.ctr).into(), &aad(len, tx.ctr, tx.dir), (&mut tx.out[start + 4..]).into());
-        let tag = match sealed {
-            Ok(tag) => tag,
-            Err(_) => {
-                tx.out.truncate(start);
-                return Err(io::Error::other("seal failed"));
-            }
-        };
-        tx.out.extend_from_slice(&tag);
-        debug_assert_eq!(tx.out.len() - start, 4 + len as usize);
-        tx.ctr += 1;
-        Ok(())
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
@@ -270,28 +302,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
                 }
                 rx.body_got += n;
             }
-            if rx.ctr == u64::MAX {
-                rx.broken = true;
-                return Poll::Ready(Err(bad("record counter exhausted")));
-            }
-            // Opened where it lies: the plaintext is the body's first
-            // `len - TAG` bytes, served from there until the next record.
-            let (msg, tag) = rx.body.split_at_mut(len - TAG);
-            let tag = Tag::try_from(&*tag).expect("the body ends in a whole tag");
-            let opened = rx.cipher.decrypt_inout_detached(&nonce(rx.ctr).into(), &aad(len as u32, rx.ctr, rx.dir), msg.into(), &tag);
-            match opened {
-                Ok(()) => {
-                    rx.plain_len = len - TAG;
-                    rx.pos = 0;
-                    rx.ctr += 1;
-                    rx.hdr_got = 0;
-                    rx.body_got = 0;
-                }
-                Err(_) => {
-                    rx.broken = true;
-                    return Poll::Ready(Err(bad("record failed authentication (tampered, replayed or reordered)")));
-                }
-            }
+            rx.open()?;
         }
     }
 }
@@ -328,7 +339,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SecureStream<S> {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(MAX_RECORD);
-        me.seal(&buf[..n])?;
+        me.tx.seal(&buf[..n])?;
         // Push what the socket takes now; the rest goes on the next write or flush.
         if let Poll::Ready(Err(e)) = me.poll_drain(cx) {
             return Poll::Ready(Err(e));
@@ -397,6 +408,14 @@ mod tests {
     use super::*;
     use crate::crypto::random;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Neither names a stream type, so both are compiled in this crate and
+    /// not again, unoptimized, in an application's development build.
+    #[test]
+    fn sealing_and_opening_do_not_depend_on_the_stream() {
+        let _: fn(&mut Tx, &[u8]) -> io::Result<()> = Tx::seal;
+        let _: fn(&mut Rx) -> io::Result<()> = Rx::open;
+    }
 
     async fn write_records(w2c: [u8; 32], c2w: [u8; 32], msgs: &[&[u8]]) -> Vec<Vec<u8>> {
         let mut s = SecureStream::new(tokio::io::join(tokio::io::empty(), Vec::<u8>::new()), w2c, Direction::WorkerToCore, c2w);
