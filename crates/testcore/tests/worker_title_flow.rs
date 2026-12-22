@@ -261,7 +261,9 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     // MakeMKV names no damaged range: what was sent is held.
     assert_eq!(report.unreadable, [Unreadable { index: 0, bytes: None }]);
     assert_eq!(report.reader, Some(ReaderKind::MakeMkv));
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassTitleTooLarge, cause: unsent(1, 3, 4) }]);
+    // It read all of request 1, the last it was asked for, of the most the
+    // four may take.
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassTitleTooLarge).because(unsent(1, 3, 4)).having_read(1008, 1010)]);
     let why = "3 of 4 titles not sent, first request 1: it is too large: ";
     assert!(report.detail.starts_with("MakeMKV ended PASS_TITLE_TOO_LARGE") && report.detail.contains(why), "{}", report.detail);
     // A refusal of the drive ends the pass: no title after it is read.
@@ -296,7 +298,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     assert_eq!(uploads, [(Target::Title { run: 1, index: 0 }, TITLE_ZERO.to_vec())]);
     let sent = result(0, TitleOutcome::Done, None, Some(TITLE_ZERO.len() as u64), Some(0), None);
     assert_eq!(report.titles, [sent, result(1, TitleOutcome::Failed, None, None, Some(2), Some(exited))]);
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderFailed, cause: unsent(1, 1, 2) }]);
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassReaderFailed).because(unsent(1, 1, 2)).having_read(1000, 2000)]);
 
     // Its scan exits with a failure: the reader's own cause.
     core.push(&Push::Cancel { job: "failed".into() }, &[]).await.unwrap();
@@ -306,7 +308,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     core.wait_taken(LIMIT, "scan-failed").await.expect("the job is held");
     core.push(&pass("scan-failed", spec(PassKind::DiscTitleScan, None)), &[]).await.unwrap();
     let (report, _) = uploads_until_report(&core, "scan-failed").await;
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderFailed, cause: Some(exited) }]);
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassReaderFailed).because(Some(exited))]);
     assert_eq!(report.read_cause, None);
     assert!(report.detail.contains("it exited with status 7"), "{}", report.detail);
 

@@ -400,7 +400,8 @@ async fn a_kept_file_that_changed_on_the_worker_is_read_again() {
     assert_eq!(uploads, whole());
     let kept = report.kept.unwrap();
     assert_eq!((kept.files, kept.damaged), (2, 1));
-    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone)]);
+    let disc = (first_data().len() + SECOND_DATA.len()) as u64;
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone).having_read(disc, disc)]);
     assert_eq!(rig.reads(), 2);
     rig.end().await;
 }
@@ -504,7 +505,7 @@ async fn an_upload_held_back_is_in_the_cause_of_the_reader_that_then_failed() {
     let first = &report.tried[0];
     assert_eq!((first.reader, first.end), (ReaderKind::FreeMkv, PassEnd::PassReaderFailed));
     assert_eq!(first.cause.as_ref().unwrap().upload, Some(BUSY));
-    assert_eq!(report.tried[1], ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassDone));
+    assert_eq!(report.tried[1], ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassDone).having_read(disc, disc));
     assert_eq!((rig.reads(), second_reads.load(Ordering::SeqCst)), (1, 1));
     rig.keeps_nothing().await;
     rig.end().await;

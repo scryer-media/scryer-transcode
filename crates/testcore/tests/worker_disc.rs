@@ -160,6 +160,20 @@ impl Case {
         }
     }
 
+    /// How far the first reader said it had read, of streams of `first` and
+    /// 13 bytes; `None` when it was not started.
+    fn first_reader_read(self, first: u64) -> Option<u64> {
+        match self {
+            Case::NoReader => None,
+            // Refused, or the disc taken out, before a byte.
+            Case::FallBack | Case::Unregistered | Case::Damaged | Case::KeysMissing | Case::ReadError | Case::LowerCase | Case::Removed => Some(0),
+            Case::Failure | Case::FailAfterAccepted => Some(first),
+            // It went past the file it skipped, to the navigation's 10 bytes.
+            Case::Incomplete => Some(first + 10),
+            _ => Some(first + 13),
+        }
+    }
+
     /// Whether the first stream goes up before the test lets uploads run.
     fn uploads_first(self) -> bool {
         !matches!(
@@ -367,6 +381,19 @@ async fn run(case: Case, gate: Arc<Barrier>) {
         let first_cause = tried.first_mut().map_or(report.read_cause, |attempt| attempt.cause.take());
         assert_eq!(first_cause, case.cause(), "{case:?}");
         assert!(report.tried.is_empty() || report.read_cause.is_none(), "{case:?}");
+        // So does how far each reader got: the next one read it all, or was
+        // not started.
+        let total = (first.len() + second.len()) as u64;
+        for (nth, attempt) in tried.iter_mut().enumerate() {
+            let read = match nth {
+                // The refused upload stops the reader where it is: past the
+                // first file, and maybe through the second.
+                0 if case == Case::DigestMismatch => attempt.read_bytes.filter(|read| (first.len() as u64..=total).contains(read)).or(Some(total)),
+                0 => case.first_reader_read(first.len() as u64),
+                _ => (attempt.end == PassEnd::PassDone).then_some(total),
+            };
+            assert_eq!((attempt.read_bytes.take(), attempt.total_bytes.take()), (read, read.map(|_| total)), "{case:?}, reader {nth}");
+        }
         match case {
             Case::Resume | Case::LowerCaseEach => {
                 assert_eq!(resumed, case == Case::Resume);
@@ -430,8 +457,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
                     Case::NoReader | Case::ShortOnly => Some(PassEnd::PassReaderUnavailable),
                     _ => None,
                 };
-                let unstarted =
-                    lacks.map(|end| ReaderAttempt { reader: ReaderKind::MakeMkv, end, cause: Some(ReadCause::new(ReadCauseKind::ReaderNotStarted)) });
+                let unstarted = lacks.map(|end| ReaderAttempt::new(ReaderKind::MakeMkv, end).because(Some(ReadCause::new(ReadCauseKind::ReaderNotStarted))));
                 assert_eq!(tried, [ReaderAttempt::new(ReaderKind::FreeMkv, end)].into_iter().chain(unstarted).collect::<Vec<_>>());
                 assert!(uploaded.is_empty());
             }
@@ -677,7 +703,7 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
     let report = bench.failed("scan", source, pass_of("scan", PassKind::DiscTitleScan, None)).await;
     let end = PassEnd::PassReaderUnavailable;
     assert_eq!(report.end, end);
-    assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end, cause: Some(of(ReadCauseKind::ReaderNotStarted)) }]);
+    assert_eq!(report.tried, [ReaderAttempt::new(ReaderKind::MakeMkv, end).because(Some(of(ReadCauseKind::ReaderNotStarted)))]);
     assert_eq!(report.read_cause, None);
     assert_eq!(report.detail, "MakeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started");
     bench.finish().await;

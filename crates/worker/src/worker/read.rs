@@ -66,6 +66,8 @@ struct Copying<'a> {
     taken: BTreeMap<u32, KeptFile>,
     /// An upload failed while the reader ran; the rest wait for its end.
     held_back: Option<HeldBack>,
+    /// The reader's copy was started.
+    started: bool,
 }
 
 /// An upload that failed while the reader ran.
@@ -182,7 +184,7 @@ impl Worker {
                 Ok(adapter) => adapter,
                 Err(e) => {
                     self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
-                    report.tried.push(ReaderAttempt { reader: kind, end: e, cause: Some(Why::NotStarted.cause()) });
+                    report.tried.push(ReaderAttempt::new(kind, e).because(Some(Why::NotStarted.cause())));
                     // The first reader's own end; a later one that cannot be
                     // used is never started and leaves the end as it was.
                     if end.is_some() {
@@ -192,9 +194,9 @@ impl Worker {
                     continue;
                 }
             };
-            let (e, cause) = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, reading.as_mut(), report).await;
-            report.tried.push(ReaderAttempt { reader: kind, end: e, cause });
-            end = Some(e);
+            let attempt = self.with_reader(h, run, read, &inv, source, &target, adapter, dir, reading.as_mut(), report).await;
+            report.tried.push(attempt);
+            end = Some(attempt.end);
         }
         end.unwrap_or(PassEnd::PassReaderUnavailable)
     }
@@ -242,7 +244,8 @@ impl Worker {
         report.read_cause = Some(why.cause());
     }
 
-    /// One reader from an empty tree to its end, and why it is not done.
+    /// One reader from an empty tree to its end: how it ended, why it is not
+    /// done, and how far it said it got.
     #[allow(clippy::too_many_arguments)]
     async fn with_reader(
         &self,
@@ -256,7 +259,7 @@ impl Worker {
         dir: &Path,
         reading: Option<&mut Reading>,
         report: &mut PassReport,
-    ) -> (PassEnd, Option<ReadCause>) {
+    ) -> ReaderAttempt {
         let mut c = Copying {
             files: &read.files,
             tree: dir.join(TREE),
@@ -270,12 +273,17 @@ impl Worker {
             reading,
             taken: BTreeMap::new(),
             held_back: None,
+            started: false,
         };
         let end = self.read_with(h, run, inv, source, target, adapter, &mut c, report).await;
-        if end == PassEnd::PassDone {
-            return (end, None);
-        }
         let bytes = Read { done: c.done.load(Ordering::Relaxed), of: target.listed_bytes };
+        let mut attempt = ReaderAttempt::new(c.kind, end);
+        if c.started {
+            attempt = attempt.having_read(bytes.done, bytes.of);
+        }
+        if end == PassEnd::PassDone {
+            return attempt;
+        }
         let mut line = reader_line(c.kind, end, c.why.as_ref(), Some(bytes));
         let mut cause = c.why.as_ref().map(Why::cause);
         // Not when the pass ended for an upload, which is then the cause.
@@ -288,7 +296,7 @@ impl Worker {
             cause.upload = Some(error.fault());
         }
         self.log_why(h, run, "worker::optical::read", line, report);
-        (end, cause)
+        attempt.because(cause)
     }
 
     /// Tell people why a reader's end is not done: one line in the log, and
@@ -378,6 +386,7 @@ impl Worker {
         let (events, mut received) = events();
         let (target, tree) = (target.clone(), c.tree.clone());
         h.reader.begin(run, target.listed_bytes);
+        c.started = true;
         let work = Work::task(|stop| {
             let (copy, reader) = (adapter.copy(&target, &tree, events, stop), h.reader.clone());
             async move {

@@ -81,7 +81,7 @@ impl Worker {
         };
         let end = self.disc_explains(&p, end, &mut why).await;
         let cause = why.as_ref().filter(|_| end != PassEnd::PassDone).map(Why::cause);
-        report.tried.push(ReaderAttempt { reader: kind, end, cause });
+        report.tried.push(ReaderAttempt::new(kind, end).because(cause));
         if end != PassEnd::PassDone {
             self.log_why(h, run, LOG, reader_line(kind, end, why.as_ref(), None), report);
             report.reader = None;
@@ -162,7 +162,12 @@ impl Worker {
             }
             self.log_why(h, run, LOG, line, report);
         }
-        report.tried.push(ReaderAttempt { reader: kind, end, cause });
+        let mut attempt = ReaderAttempt::new(kind, end).because(cause);
+        // With a title it was asked to read; else it only scanned the disc.
+        if progress.last.is_some() {
+            attempt = attempt.having_read(progress.read, progress.total);
+        }
+        report.tried.push(attempt);
         end
     }
 
@@ -191,7 +196,7 @@ impl Worker {
             // reader instead.
             let (kind, end, why) = (ReaderKind::MakeMkv, PassEnd::PassReaderUnavailable, Why::NotStarted);
             self.log_why(h, run, LOG, reader_line(kind, end, Some(&why), None), report);
-            report.tried.push(ReaderAttempt { reader: kind, end, cause: Some(why.cause()) });
+            report.tried.push(ReaderAttempt::new(kind, end).because(Some(why.cause())));
             return Err(end);
         };
         Ok(Prepared { inv, source: source.clone(), target, reader })
