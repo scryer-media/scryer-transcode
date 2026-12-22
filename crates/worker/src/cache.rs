@@ -1628,4 +1628,29 @@ mod tests {
         assert!(cache.spill_dir().is_dir(), "not deleted");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A deleting close removes the spill folder only after the writer that
+    /// was at work has ended, so what that one still wrote goes too, and
+    /// nothing writes a unit after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_deleting_close_leaves_nothing_a_writer_still_wrote() {
+        let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
+        let (d, cache) = scripted_cache("cache-close-writer", src);
+        private_dir(cache.spill_dir()).unwrap();
+        cache.inner.locked().writers += 1;
+        let writer = WriterGuard(&cache);
+        let mut gone = cache.close(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut gone).await.is_err(), "a writer is still at work");
+        private_dir(cache.spill_dir()).unwrap();
+        write_unit(cache.spill_dir(), 3, b"unit").unwrap();
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(60), gone).await.expect("removed").unwrap();
+        assert!(!cache.spill_dir().exists());
+        cache.inner.locked().units.insert(4, Unit { data: Bytes::from_static(b"unit"), spilling: false });
+        cache.inner.locked().pinned.insert(4);
+        cache.persist_pinned();
+        cache.rebalance();
+        assert_eq!(cache.inner.locked().writers, 0, "no writer starts on a closed cache");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

@@ -708,12 +708,34 @@ pub struct ReaderAttempt {
     /// [`PassEnd::PassDone`] and from a worker that does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<ReadCause>,
+    /// How far the reader said it had read, of [`Self::total_bytes`] and
+    /// never more. `None` when it did not start to read (it was not started,
+    /// or ended before its copy; a title scan reads nothing) and from a
+    /// worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes: Option<u64>,
+    /// What there was for it to read, set with [`Self::read_bytes`]: the
+    /// bytes of the listed files, or of a title read the most the requested
+    /// titles may take, which one that ends done does not reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
 }
 
 impl ReaderAttempt {
-    /// `reader` ended `end`, and nothing more is known of why.
+    /// `reader` ended `end`, and nothing more is known of why or how far it
+    /// got.
     pub const fn new(reader: ReaderKind, end: PassEnd) -> Self {
-        Self { reader, end, cause: None }
+        Self { reader, end, cause: None, read_bytes: None, total_bytes: None }
+    }
+
+    /// Why it is not done.
+    pub const fn because(self, cause: Option<ReadCause>) -> Self {
+        Self { cause, ..self }
+    }
+
+    /// It started, and said it had read `read` of `total` bytes.
+    pub fn having_read(self, read: u64, total: u64) -> Self {
+        Self { read_bytes: Some(read.min(total)), total_bytes: Some(total), ..self }
     }
 }
 
@@ -1423,7 +1445,7 @@ mod tests {
         let unstarted = Some(ReadCause::new(ReadCauseKind::ReaderNotStarted));
         r.tried = vec![
             ReaderAttempt::new(ReaderKind::FreeMkv, r.end),
-            ReaderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderRegistrationRequired, cause: unstarted },
+            ReaderAttempt::new(ReaderKind::MakeMkv, PassEnd::PassReaderRegistrationRequired).because(unstarted),
         ];
         let bytes = r.encode().unwrap();
         assert_eq!(PassReport::decode(&bytes).unwrap(), r);
@@ -1434,6 +1456,18 @@ mod tests {
         );
         let older: Vec<OlderAttempt> = serde_json::from_value(json["tried"].clone()).unwrap();
         assert_eq!(older[1], OlderAttempt { reader: ReaderKind::MakeMkv, end: PassEnd::PassReaderRegistrationRequired });
+        // How far a reader got travels beside its end, within its total. A
+        // core from before the counts reads the attempt as it did, and the
+        // attempt of a worker from before them has none.
+        r.tried[0] = r.tried[0].having_read(12, 10);
+        let bytes = r.encode().unwrap();
+        assert_eq!(PassReport::decode(&bytes).unwrap(), r);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["tried"][0], serde_json::json!({"reader": "free_mkv", "end": "PASS_READER_CANNOT_OPEN", "read_bytes": 10, "total_bytes": 10}));
+        let older: Vec<OlderAttempt> = serde_json::from_value(json["tried"].clone()).unwrap();
+        assert_eq!(older[0], OlderAttempt { reader: ReaderKind::FreeMkv, end: PassEnd::PassReaderCannotOpen });
+        let from_older: ReaderAttempt = serde_json::from_str(r#"{"reader":"free_mkv","end":"PASS_READER_CANNOT_OPEN"}"#).unwrap();
+        assert_eq!((from_older.read_bytes, from_older.total_bytes), (None, None));
     }
 
     #[test]
