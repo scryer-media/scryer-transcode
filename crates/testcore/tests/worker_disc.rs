@@ -8,7 +8,7 @@ use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::error::ErrorKind;
 use scryer_transcode_link::log::Record;
-use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, PassReport, Push, ReaderAttempt, ReaderPhase, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
@@ -680,6 +680,54 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
     assert_eq!(report.tried, [ReaderAttempt { reader: ReaderKind::MakeMkv, end, cause: Some(of(ReadCauseKind::ReaderNotStarted)) }]);
     assert_eq!(report.read_cause, None);
     assert_eq!(report.detail, "MakeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started");
+    bench.finish().await;
+}
+
+/// FreeMKV ends short of the disc's bytes and MakeMKV reads it after it:
+/// each is told as finished when it ended, the last while its first file
+/// still goes up, and MakeMKV as reading again between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_is_told_as_finished_when_it_ends_however_far_it_read() {
+    let mut free = FakeReader::new(ReaderKind::FreeMkv);
+    free.faults.no_file_events = true;
+    free.faults.skip = Some(SECOND.into());
+    let files: [(&str, &[u8]); 3] = [("BDMV/index.bdmv", b"navigation"), (FIRST, b"first stream"), (SECOND, b"second stream")];
+    let bench = Bench::start("reader-finished", &files, |cfg| cfg.optical.fake_readers = Some(vec![free, FakeReader::new(ReaderKind::MakeMkv)])).await;
+    let core = &bench.core;
+    let source = bench.fingerprinted().await;
+    core.hold_job("read");
+    core.push(&job("read", source), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the job is held");
+    let files = [(FIRST, 12), (SECOND, 13)].map(|(path, length)| DiscFile { path: path.into(), length }).to_vec();
+    core.push(&pass("read", Some(DiscRead { readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv], files })), &[]).await.unwrap();
+
+    let mut said = Vec::new();
+    core.wait_for(LIMIT, |e| {
+        match e {
+            Event::Notice(Notice::PassProgress { job, run: 1, read_bytes, total_bytes, reader_phase, .. }) if job == "read" => {
+                said.push((read_bytes.unwrap(), total_bytes.unwrap(), reader_phase.expect("a disc read names its reader's phase")));
+            }
+            Event::Uploaded { job, .. } | Event::Report { job, .. } if job == "read" => panic!("the first file's upload is held"),
+            _ => {}
+        }
+        (said.iter().filter(|(.., phase)| *phase == ReaderPhase::Finished).count() == 2).then_some(())
+    })
+    .await
+    .expect("both readers told as finished");
+    let first = said.iter().position(|(.., phase)| *phase == ReaderPhase::Finished).unwrap();
+    let (read, total, _) = said[first];
+    assert!(read < total, "FreeMKV ended short: {said:?}");
+    assert_eq!(said[first + 1].2, ReaderPhase::Reading, "{said:?}");
+
+    core.hold_blocks(false);
+    let end = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Report { job, run: 1, report } if job == "read" => Some(report.end),
+            _ => None,
+        })
+        .await
+        .expect("the read's report");
+    assert_eq!(end, PassEnd::PassDone);
     bench.finish().await;
 }
 

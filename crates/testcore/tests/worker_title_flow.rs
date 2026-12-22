@@ -15,7 +15,7 @@ use scryer_transcode_link::api::Target;
 use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, FileDamage, ReadId, Resume};
-use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
+use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, Push, ReaderAttempt, ReaderPhase, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
 use scryer_transcode_testcore::fixture::temp;
@@ -325,6 +325,45 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join("BDMV/STREAM/00001.m2ts")).unwrap(), b"first stream");
 
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// MakeMKV runs once a title: it is told as finished when the last title it
+/// reads was read, not after one before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reader_is_told_as_finished_after_its_last_title() {
+    let dir = temp("title-finished");
+    let Rig { core, source, stop, runner, .. } = rig(&dir).await;
+    // The third maps to no title, so the second is the last that is read.
+    let titles = TitleRead {
+        titles: vec![
+            request(TitleSource::Playlist { number: 1 }, &[1, 2], 1000),
+            request(TitleSource::Clip { number: 2 }, &[2], 1000),
+            request(TitleSource::Playlist { number: 3 }, &[3], 1000),
+        ],
+    };
+    released(&core).await;
+    core.push(&drive_job("read", source), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the job is held");
+    core.push(&pass("read", spec(PassKind::DiscTitleRead, Some(titles))), &[]).await.unwrap();
+    let mut first_sent = false;
+    let (read, total) = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job, target: Target::Title { index: 0, .. }, .. } if job == "read" => {
+                first_sent = true;
+                None
+            }
+            Event::Notice(Notice::PassProgress { job, read_bytes, total_bytes, reader_phase: Some(ReaderPhase::Finished), .. }) if job == "read" => {
+                assert!(first_sent, "MakeMKV has a title left to read");
+                Some((read_bytes.unwrap(), total_bytes.unwrap()))
+            }
+            _ => None,
+        })
+        .await
+        .expect("the reader told as finished");
+    assert!(read < total, "a title that maps to none is not read: {read} of {total}");
     stop.cancel();
     runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);
