@@ -50,6 +50,7 @@ use scryer_transcode_link::checkin::{
     self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure,
     WriteTest,
 };
+use scryer_transcode_link::chunks::Resume;
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
@@ -126,6 +127,7 @@ use crate::panicguard::{self, Outcome, PanicInfo};
 use crate::probe::{self, Probed};
 use crate::state::{self, JobLedger};
 use crate::sysinfo;
+use reading::Reading;
 
 /// Most bytes of ffmpeg's standard error kept for a failed pass's report.
 pub const STDERR_KEEP: usize = scryer_transcode_run::stderr::STDERR_KEEP;
@@ -154,10 +156,12 @@ const NOTICE_QUEUE: usize = 16;
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
 mod in_tree;
+mod kept;
 mod keys;
 mod makemkv_key;
 mod optical;
 mod read;
+mod reading;
 mod titles;
 mod why;
 
@@ -317,6 +321,8 @@ pub struct Worker {
     notices: Mutex<Option<mpsc::Sender<Bytes>>>,
     /// The link that is up, for everything that outlives a connection.
     links: Arc<Links>,
+    /// Disc reads kept until the core has them.
+    kept: Arc<kept::KeptReads>,
     /// Passes under way and the jobs parked; saved in the state folder.
     ledger: Mutex<JobLedger>,
     /// Job, pass, cancel, retain and release pushes, in order, for the job
@@ -501,6 +507,8 @@ impl Worker {
         let jobs = cfg.scratch.join("jobs");
         let sweep_log = log.clone();
         let left_readers = tokio::task::spawn_blocking(move || remove_run_folders(&jobs, &sweep_log)).await?;
+        let scratch = cfg.scratch.clone();
+        let kept = tokio::task::spawn_blocking(move || Arc::new(kept::KeptReads::load(&scratch))).await?;
         let loopback = Loopback::start(shutdown.clone(), log.clone()).await?;
         // A pass the ledger still marks as under way stopped with the
         // previous process: one failure of its job. A ledger that cannot be
@@ -559,6 +567,7 @@ impl Worker {
             facts_changed: Notify::new(),
             notices: Mutex::new(None),
             links: Arc::new(Links::default()),
+            kept,
             ledger: Mutex::new(ledger),
             queue,
             queue_rx: Mutex::new(Some(queue_rx)),
@@ -640,7 +649,10 @@ impl Worker {
             m::scratch_used_bytes().set(total.saturating_sub(free).min(i64::MAX as u64) as i64);
             m::scratch_free_bytes().set(free.min(i64::MAX as u64) as i64);
         }
-        let health = checkin::assess(&self.health_inputs(free));
+        // Reads kept for later make way before a pass is refused or stopped
+        // for lack of room, so their bytes are not missing.
+        let usable = free.map(|f| f.saturating_add(self.kept.idle_bytes()));
+        let health = checkin::assess(&self.health_inputs(usable));
         let f = self.facts.locked();
         let write_test = Some(WriteTest { age_s: f.write_at.elapsed().as_secs(), failure: f.write_failure });
         let probes_age_s = f.probed_at.map(|at| at.elapsed().as_secs());
@@ -658,8 +670,9 @@ impl Worker {
             scratch: ScratchStatus {
                 total_bytes: space.map(|s| s.0),
                 free_bytes: free,
-                below_floor: free.is_some_and(|f| f < self.cfg.scratch_floor_bytes),
+                below_floor: usable.is_some_and(|f| f < self.cfg.scratch_floor_bytes),
                 spill_bytes,
+                kept_bytes: self.kept.bytes(),
                 write_test,
             },
             probes_age_s,
@@ -843,7 +856,7 @@ impl Worker {
         }
     }
 
-    /// The rechecks and the job queue, started once.
+    /// The rechecks, the job queue and the lapse of kept reads, started once.
     fn start_loops(self: &Arc<Self>) {
         let rechecks = self.clone();
         tokio::spawn(async move { rechecks.recheck_loop().await });
@@ -851,6 +864,8 @@ impl Worker {
             let worker = self.clone();
             tokio::spawn(async move { worker.watch_drives(inv).await });
         }
+        let (kept, stop) = (self.kept.clone(), self.shutdown.clone());
+        tokio::spawn(async move { kept.watch(stop).await });
         if let Some(rx) = self.queue_rx.locked().take() {
             let jobs = self.clone();
             tokio::spawn(async move { jobs.job_queue(rx).await });
@@ -1222,6 +1237,7 @@ impl Worker {
             unreadable: vec![],
             title_scan: None,
             titles: vec![],
+            kept: None,
         };
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
@@ -1327,6 +1343,7 @@ impl Worker {
                 | Push::Recheck
                 | Push::LogLevel { .. }
                 | Push::ReleaseParked { .. }
+                | Push::ReleaseReads { .. }
                 | Push::Trial { .. }
                 | Push::CancelTrial { .. }
                 | Push::Unknown => {}
@@ -1357,7 +1374,7 @@ impl Worker {
                 let result = self.eject(drive, generation).await;
                 self.notify(Notice::ejected(request, result));
             }
-            Push::Pass { job, run, spec, keep_from, mapped } => {
+            Push::Pass { job, run, spec, keep_from, mapped, resume } => {
                 let held = self.held.locked().job(&job);
                 let Some(h) = held.filter(|h| !h.cancel.is_cancelled()) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -1373,7 +1390,7 @@ impl Worker {
                 }
                 self.passes.send_modify(|n| *n += 1);
                 let me = self.clone();
-                tokio::spawn(async move { me.pass(h, run, *spec, mapped).await });
+                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume).await });
             }
             Push::Cancel { job } => {
                 self.drop_job(&job).await;
@@ -1390,6 +1407,7 @@ impl Worker {
                 Ok(false) => self.log.job(Level::Debug, "worker::job", &job, None, "a release for a job this worker has not parked"),
                 Err(e) => self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
             },
+            Push::ReleaseReads { reads } => self.kept.release(&reads),
             Push::Trial { trial, spec } => {
                 // A trial is refused as busy until the first probes end:
                 // what it would run on is not known yet.
@@ -1793,7 +1811,7 @@ impl Worker {
     /// the job on this worker. The pass runs as its own task: a panic in it
     /// is reported, counted against the job, and drops the job (see
     /// [`Self::panicked`]). Called with the pass counted in `passes`.
-    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec, mapped: Option<MappedSource>) {
+    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec, mapped: Option<MappedSource>, resume: Option<Resume>) {
         if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
             self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
         }
@@ -1801,6 +1819,9 @@ impl Worker {
         let dir = jd.join(format!("run-{run}"));
         let started = Instant::now();
         let (me, hh, d) = (self.clone(), h.clone(), dir.clone());
+        // What the pass read, kept past its report when not all was delivered.
+        let reading: Arc<Mutex<Option<Reading>>> = Arc::default();
+        let left = reading.clone();
         let outcome = panicguard::run(async move {
             let mut report = PassReport {
                 end: PassEnd::PassWorkerError,
@@ -1826,6 +1847,7 @@ impl Worker {
                 unreadable: vec![],
                 title_scan: None,
                 titles: vec![],
+                kept: None,
             };
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(started) = me.injected_fault(&hh.job) {
@@ -1834,7 +1856,7 @@ impl Worker {
                 report.end = PassEnd::PassCancelled;
                 return report;
             }
-            me.run_pass(&hh, run, &spec, mapped, &d, &mut report).await;
+            me.run_pass(&hh, run, &spec, (mapped, resume), &d, &mut report, &left).await;
             report
         })
         .await;
@@ -1871,6 +1893,7 @@ impl Worker {
                 unreadable: vec![],
                 title_scan: None,
                 titles: vec![],
+                kept: None,
             },
         };
         let stuck = h.stuck.locked().take();
@@ -1936,6 +1959,11 @@ impl Worker {
                 false
             }
         };
+        let read = reading.locked().take();
+        if let Some(read) = read {
+            let delivered = accepted && read.delivered();
+            let _ = tokio::task::spawn_blocking(move || read.close(delivered)).await;
+        }
         if done && accepted {
             self.forget(&h);
             let _ = tokio::fs::remove_dir_all(&jd).await;
@@ -2048,6 +2076,7 @@ impl Worker {
             unreadable: vec![],
             title_scan: None,
             titles: vec![],
+            kept: None,
         }
     }
 
@@ -2113,21 +2142,34 @@ impl Worker {
         !matches!(tokio::time::timeout(bound, tokio::task::spawn_blocking(move || o.still_whole())).await, Ok(Ok(Ok(()))))
     }
 
-    async fn run_pass(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, mapped: Option<MappedSource>, dir: &Path, report: &mut PassReport) {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_pass(
+        self: &Arc<Self>,
+        h: &Arc<HeldJob>,
+        run: u32,
+        spec: &PassSpec,
+        (mapped, resume): (Option<MappedSource>, Option<Resume>),
+        dir: &Path,
+        report: &mut PassReport,
+        left: &Mutex<Option<Reading>>,
+    ) {
         let cache = match &h.source {
             JobSource::Drive(source) => {
+                let mut reading = None;
                 report.end = if mapped.is_some() || spec.validate().is_err() {
                     PassEnd::PassRefused
+                } else if let Err(end) = self.take_up(h, run, source, spec, resume, &mut reading, report).await {
+                    end
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run, report).await,
                         PassKind::DiscRead => match &spec.disc_read {
-                            Some(read) => self.read_disc(h, run, read, dir, report).await,
+                            Some(read) => self.read_disc(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
                         },
                         PassKind::DiscTitleScan => self.scan_titles(h, run, dir, report).await,
                         PassKind::DiscTitleRead => match &spec.title_read {
-                            Some(read) => self.read_titles(h, run, read, dir, report).await,
+                            Some(read) => self.read_titles(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
                         },
                         // A drive job runs disc passes only.
@@ -2136,6 +2178,8 @@ impl Worker {
                         }
                     }
                 };
+                report.kept = reading.as_mut().map(|r| r.ended(report.end));
+                *left.locked() = reading;
                 return;
             }
             JobSource::File(cache) => cache,
@@ -2159,6 +2203,15 @@ impl Worker {
             report.end = PassEnd::PassRefused;
             report.detail = format!("health: {}", problems.iter().map(|p| p.code.code().to_string()).collect::<Vec<_>>().join(", "));
             report.problems = problems;
+            return;
+        }
+        // The floor above counts reads kept for later as free. When it is not
+        // reached without them, they make way now.
+        if self.kept.idle_bytes() > 0
+            && let Err((end, why)) = self.room(self.cfg.scratch_floor_bytes).await
+        {
+            report.end = end;
+            report.detail = why.map(|why| why.to_string()).unwrap_or_default();
             return;
         }
         let (devices, release, fork, listed, decoders, encoders, identity, conversions, muxers, bitstream_filters) = {
@@ -2637,7 +2690,7 @@ impl Worker {
             r
         };
         let segments = async {
-            let site = UploadSegments { links: &self.links, job, run, dir, stop: &quit, limit: stall, cache, scratch: &self.cfg.scratch };
+            let site = UploadSegments { links: &self.links, job, run, dir, stop: &quit, limit: stall, cache, scratch: &self.cfg.scratch, kept: &self.kept };
             let how = SegmentWatch { list, poll: SEGMENT_POLL, floor_bytes: self.cfg.scratch_floor_bytes };
             let r = watch_segments(&site, how, &watch, &abort).await;
             if r.is_err() {
@@ -2796,6 +2849,7 @@ fn push_kind(p: &Push) -> &'static str {
         Push::Recheck => "recheck",
         Push::LogLevel { .. } => "log_level",
         Push::ReleaseParked { .. } => "release_parked",
+        Push::ReleaseReads { .. } => "release_reads",
         Push::Trial { .. } => "trial",
         Push::CancelTrial { .. } => "cancel_trial",
         Push::Eject { .. } => "eject",
@@ -3003,6 +3057,7 @@ struct UploadSegments<'a> {
     limit: Duration,
     cache: &'a Arc<JobCache>,
     scratch: &'a Path,
+    kept: &'a Arc<kept::KeptReads>,
 }
 
 impl SegmentSite for UploadSegments<'_> {
@@ -3030,6 +3085,12 @@ impl SegmentSite for UploadSegments<'_> {
     async fn measure(&self, free: bool) -> (u64, Option<u64>) {
         let (d, scratch) = (self.dir.to_path_buf(), self.scratch.to_path_buf());
         tokio::task::spawn_blocking(move || (dir_bytes(&d), if free { sysinfo::disk_space(&scratch).map(|s| s.1) } else { None })).await.unwrap_or((0, None))
+    }
+
+    /// Disc reads kept for later make way before the encode is stopped.
+    async fn make_room(&self, need: u64) -> Option<u64> {
+        let (kept, scratch) = (self.kept.clone(), self.scratch.to_path_buf());
+        tokio::task::spawn_blocking(move || kept.make_room(need, || sysinfo::disk_space(&scratch).map(|s| s.1))).await.ok().flatten()
     }
 }
 
@@ -3131,6 +3192,74 @@ async fn measure_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoSource;
+    impl SourceRead for NoSource {
+        fn read<'a>(&'a self, _: &'a str, _: u64, _: u64) -> crate::cache::BoxFuture<'a, anyhow::Result<Bytes>> {
+            Box::pin(async { bail!("not asked for") })
+        }
+    }
+
+    /// An encode beside reads kept for later: a scratch that has room keeps
+    /// them all, one that falls below its floor gives up the longest unused
+    /// and no more, and the encode goes on. When all of them would not be
+    /// enough none goes, and it is stopped.
+    #[tokio::test]
+    async fn an_encode_short_of_room_takes_it_from_the_reads_kept_for_later() {
+        const FLOOR: u64 = 10;
+        // Free beside the reads, and whether the older read, the newer one and
+        // the encode are still there.
+        for (case, free, left) in [("fits", 10, (true, true, true)), ("short", 9, (false, true, true)), ("hopeless", 1, (true, true, false))] {
+            let scratch = std::env::temp_dir().join(format!("scryer-worker-room-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            let read = |n: u64| scratch.join("kept").join(format!("{n:032x}"));
+            let now = crate::logging::now_ms();
+            for n in [1, 2] {
+                std::fs::create_dir_all(read(n)).unwrap();
+                std::fs::write(read(n).join("f0"), [0; 3]).unwrap();
+                let json = format!(
+                    r#"{{"hashes_unverified":false,"used_ms":{},"keep_secs":86400,"reader":{},"files":{{"0":{{"size":3,"crc":0,"damage":"none"}}}}}}"#,
+                    now - 10_000 + n,
+                    serde_json::to_string(&scryer_transcode_command::ReaderKind::FreeMkv).unwrap()
+                );
+                std::fs::write(read(n).join("read.json"), json).unwrap();
+            }
+            private_dir(&scratch.join("kept")).unwrap();
+            for n in [1, 2] {
+                private_dir(&read(n)).unwrap();
+            }
+            let run = scratch.join("run");
+            std::fs::create_dir(&run).unwrap();
+            let kept = Arc::new(kept::KeptReads::load(&scratch));
+            assert_eq!(kept.idle_bytes(), 6, "{case}");
+            let gone = [read(1), read(2)];
+            crate::fault::set_free(&scratch, move || free + 3 * gone.iter().filter(|r| !r.exists()).count() as u64);
+
+            let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+            let cache = JobCache::new("job-1", "h", UNIT, bounds, scratch.join("s"), Arc::new(NoSource), Logger::quiet());
+            let (links, stop, abort, watch) = (Arc::new(Links::default()), CancellationToken::new(), CancellationToken::new(), PassWatch::default());
+            let site =
+                UploadSegments { links: &links, job: "job-1", run: 1, dir: &run, stop: &stop, limit: LIMIT, cache: &cache, scratch: &scratch, kept: &kept };
+            let how = SegmentWatch { list: None, poll: LIMIT, floor_bytes: FLOOR };
+            // The first look is at an encode that runs.
+            let looks = async {
+                while watch.peak_scratch.load(Ordering::Relaxed) == 0 && !abort.is_cancelled() {
+                    tokio::task::yield_now().await;
+                }
+                watch.exited.store(true, Ordering::SeqCst);
+                watch.exit.notify_one();
+            };
+            std::fs::write(run.join("v0000.mkv"), b"x").unwrap();
+            let (r, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(watch_segments(&site, how, &watch, &abort), looks) }).await.unwrap();
+            r.unwrap();
+            assert_eq!((read(1).exists(), read(2).exists(), !abort.is_cancelled()), left, "{case}");
+            assert_eq!(watch.scratch_low.load(Ordering::SeqCst), !left.2, "{case}");
+            assert!(run.join("v0000.mkv").exists());
+            std::fs::remove_dir_all(&scratch).unwrap();
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(60);
 
     #[test]
     fn a_trial_end_is_made_fit_for_its_notice() {
@@ -3266,7 +3395,7 @@ mod tests {
                 worker.take_job(resource, job.into(), None, job.into(), 1, &[], None, &Bytes::new()).await;
                 let started = Arc::new(Notify::new());
                 crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-                let pass = Push::Pass { job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None };
+                let pass = Push::Pass { job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
                 worker.on_job_push(pass, Bytes::new()).await;
                 started.notified().await;
                 let run_dir = worker.job_dir(job).join(format!("run-{run}"));
@@ -3342,7 +3471,7 @@ mod tests {
             worker.take_job(ENCODER, "encode".into(), None, "first".into(), 1, &[], None, &Bytes::new()).await;
             let started = Arc::new(Notify::new());
             crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-            let pass = Push::Pass { job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None };
+            let pass = Push::Pass { job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
             worker.on_job_push(pass, Bytes::new()).await;
             started.notified().await;
             let first = worker.held.locked().job("encode").unwrap();

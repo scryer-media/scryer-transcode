@@ -111,6 +111,12 @@ pub(super) fn remove(tree: &Path, path: &str) -> io::Result<()> {
     imp::remove(tree, &names(path)?)
 }
 
+/// Move file `path` of `tree`, reached without a link, to `to` on the same
+/// volume; a link itself is not moved. Whoever opens `to` checks what it is.
+pub(super) fn move_to(tree: &Path, path: &str, to: &Path) -> io::Result<()> {
+    imp::move_to(tree, &names(path)?, to)
+}
+
 #[cfg(unix)]
 mod imp {
     use std::ffi::{CStr, CString};
@@ -219,12 +225,14 @@ mod imp {
         Ok((file, meta.len()))
     }
 
-    pub(super) fn remove(tree: &Path, names: &[&str]) -> io::Result<()> {
+    /// The folder and last name of a regular file of the tree; a link is
+    /// none.
+    fn regular(tree: &Path, names: &[&str]) -> io::Result<(OwnedFd, CString)> {
         let (last, folders) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
         let at = parent(tree, folders)?;
         let name = c(last.as_bytes())?;
-        // SAFETY: a NUL-terminated name and a descriptor this process holds.
-        // `unlinkat` never follows the last name: a link is what it removes.
+        // SAFETY: a NUL-terminated name, a descriptor this process holds and
+        // a record to fill, for which all zeroes is a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstatat(at.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
             return Err(io::Error::last_os_error());
@@ -232,7 +240,25 @@ mod imp {
         if st.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
+        Ok((at, name))
+    }
+
+    pub(super) fn remove(tree: &Path, names: &[&str]) -> io::Result<()> {
+        let (at, name) = regular(tree, names)?;
+        // SAFETY: a NUL-terminated name and a descriptor this process holds.
+        // `unlinkat` never follows the last name: a link is what it removes.
         if unsafe { libc::unlinkat(at.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn move_to(tree: &Path, names: &[&str], to: &Path) -> io::Result<()> {
+        let (at, name) = regular(tree, names)?;
+        let to = c(to.as_os_str().as_bytes())?;
+        // SAFETY: NUL-terminated names and a descriptor this process holds.
+        // `renameat` never follows the last name: a link is what it moves.
+        if unsafe { libc::renameat(at.as_raw_fd(), name.as_ptr(), libc::AT_FDCWD, to.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -377,6 +403,13 @@ mod imp {
         }
         Ok(())
     }
+
+    pub(super) fn move_to(tree: &Path, names: &[&str], to: &Path) -> io::Result<()> {
+        // The checked file is held open, shared for its move, while its name
+        // changes.
+        let _held = within(tree, names, OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES))?;
+        std::fs::rename(place(tree, names)?.0, to)
+    }
 }
 
 #[cfg(test)]
@@ -474,7 +507,11 @@ mod tests {
         for bad in ["", "BDMV//STREAM", "BDMV/../BDMV/STREAM/00002.m2ts", "./BDMV/STREAM/00002.m2ts", "BDMV/STREAM"] {
             assert!(open(&t, bad).is_err(), "{bad}");
             assert!(remove(&t, bad).is_err(), "{bad}");
+            assert!(move_to(&t, bad, &dir.join("moved")).is_err(), "{bad}");
         }
+        move_to(&t, "BDMV/STREAM/00002.m2ts", &dir.join("moved")).unwrap();
+        assert!(!t.join("BDMV/STREAM/00002.m2ts").exists());
+        assert_eq!(std::fs::read(dir.join("moved")).unwrap(), b"neighbour");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -510,6 +547,7 @@ mod tests {
             assert!(open(&t, path).is_err(), "{path}");
             assert_eq!(length(&t, path), None, "{path}");
             assert!(remove(&t, path).is_err(), "{path}");
+            assert!(move_to(&t, path, &dir.join("moved")).is_err(), "{path}");
         }
         assert_eq!(std::fs::read(dir.join("outside/STREAM/00001.m2ts")).unwrap(), b"outside");
         assert_eq!(std::fs::read(dir.join("outside/index.bdmv")).unwrap(), b"outside");

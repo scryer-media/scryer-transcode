@@ -397,6 +397,10 @@ pub struct WriteTest {
     pub failure: Option<WriteFailure>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScratchStatus {
     #[serde(default)]
@@ -408,6 +412,11 @@ pub struct ScratchStatus {
     /// Bytes of source spilled to scratch by the cache.
     #[serde(default)]
     pub spill_bytes: u64,
+    /// Bytes of disc reads kept on scratch to be sent again
+    /// ([`crate::chunks`]). They are already missing from `free_bytes`.
+    /// Absent when there are none, and from workers that keep none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kept_bytes: u64,
     #[serde(default)]
     pub write_test: Option<WriteTest>,
 }
@@ -678,6 +687,12 @@ pub struct Optical {
     pub contract: u32,
     pub readers: Vec<Reader>,
     pub drives: Vec<Drive>,
+    /// The worker sends a disc read's files in chunks and keeps them until
+    /// they were delivered, when the pass asks for it ([`crate::chunks`]).
+    /// Absent, so false, from workers built before it; a core ignores it if
+    /// built before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_reads: bool,
 }
 
 impl Optical {
@@ -1101,7 +1116,29 @@ pub(crate) mod tests {
                 formats: vec![DiscFormat::BluRay, DiscFormat::Uhd, DiscFormat::Dvd],
                 label: Some("Synthetic".into()),
             }],
+            resume_reads: false,
         }
+    }
+
+    #[test]
+    fn resumed_reads_are_announced_and_older_peers_pass_them_by() {
+        let mut o = optical();
+        let old = serde_json::to_value(&o).unwrap();
+        assert!(old.get("resume_reads").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().resume_reads);
+        o.resume_reads = true;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["resume_reads"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            contract: u32,
+        }
+        assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
+        let mut s = ScratchStatus::default();
+        assert!(serde_json::to_value(&s).unwrap().get("kept_bytes").is_none());
+        s.kept_bytes = 7;
+        assert_eq!(serde_json::from_value::<ScratchStatus>(serde_json::to_value(&s).unwrap()).unwrap(), s);
     }
 
     #[test]
@@ -1408,6 +1445,7 @@ pub(crate) mod tests {
                     free_bytes: Some(1 << 39),
                     below_floor: false,
                     spill_bytes: 0,
+                    kept_bytes: 0,
                     write_test: Some(WriteTest { age_s: 3, failure: None }),
                 },
                 probes_age_s: Some(3),

@@ -97,7 +97,7 @@ async fn run_job(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (B
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let mut side = None;
     let report = core
         .wait_for(LIMIT, |e| match e {

@@ -71,6 +71,11 @@ pub enum Push {
     /// reads over the link and its report says why
     /// ([`PassReport::source`]). A worker that does not know the field
     /// ignores it.
+    ///
+    /// `resume`: the files of a disc read go up in chunks and are kept by
+    /// both ends until they were delivered ([`crate::chunks`]). Sent only to
+    /// a worker whose check-in sets `optical.resume_reads`, with a job whose
+    /// drive source names a fingerprint.
     Pass {
         job: String,
         run: u32,
@@ -80,6 +85,8 @@ pub enum Push {
         keep_from: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mapped: Option<crate::mapped::MappedSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<crate::chunks::Resume>,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -123,6 +130,12 @@ pub enum Push {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<crate::keys::MakeMkvKey>,
     },
+    /// The imports these disc reads were for are finished, cancelled or
+    /// expired: the worker removes what it kept of them ([`crate::chunks`]),
+    /// at the end of the pass when one is using it. Ids it does not know are
+    /// passed by, so the core may send them again at every connect. Sent only
+    /// to a worker whose check-in sets `optical.resume_reads`.
+    ReleaseReads { reads: Vec<crate::chunks::ReadId> },
     /// A push a newer core sends that this build does not know. Ignored.
     #[serde(other)]
     Unknown,
@@ -784,6 +797,14 @@ pub struct PassReport {
     /// other passes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub titles: Vec<crate::titles::TitleResult>,
+    /// With a pass that asked for it (`resume` in [`Push::Pass`]): what it
+    /// did with the files it had kept. `reader` is then the reader that made
+    /// the files, and `tried` is empty when the kept files were enough. A
+    /// core from before `resume` refuses a report with a `reader` and no
+    /// `tried`; it can only get one when it took the place of a newer core
+    /// while the pass ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<crate::chunks::KeptUse>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -980,8 +1001,10 @@ impl PassReport {
             cause.validate()?;
         }
         // Once a file is accepted its producer owns the run. A later
-        // attempt cannot be credited with another reader's uploads.
+        // attempt cannot be credited with another reader's uploads. Kept
+        // files were made by a reader of an earlier pass.
         if let Some(reader) = self.reader
+            && !(self.kept.is_some() && self.tried.is_empty())
             && self.tried.last().map(|attempt| attempt.reader) != Some(reader)
         {
             return bad("inconsistent upload reader".into());
@@ -1081,6 +1104,10 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
         }
+        Push::Pass { spec, resume: Some(resume), .. } if !resume.valid_for(spec) => Err(LinkError::new(ErrorKind::PushMalformed, "the pass cannot be resumed")),
+        Push::ReleaseReads { reads } if reads.is_empty() || reads.len() > crate::chunks::MAX_RELEASED_READS || !attachment.is_empty() => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid read release"))
+        }
         Push::Eject { drive, request, .. } if !crate::api::valid_id(drive) || !crate::api::valid_id(request) || !attachment.is_empty() => {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid eject request"))
         }
@@ -1100,6 +1127,7 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         | Push::Recheck
         | Push::LogLevel { .. }
         | Push::ReleaseParked { .. }
+        | Push::ReleaseReads { .. }
         | Push::Trial { .. }
         | Push::CancelTrial { .. }
         | Push::Unknown => Ok(()),
@@ -1209,7 +1237,7 @@ mod tests {
             length_us: None,
             compare: None,
         };
-        let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None };
+        let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -1448,7 +1476,7 @@ mod tests {
             serde_json::from_str(r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"playlist","number":1},"clips":[1],"max_bytes":1}]}}"#)
                 .unwrap();
         assert!(spec.validate().is_ok());
-        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None };
+        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None };
         assert!(validate_push(&pass(None), &[]).is_ok());
         assert!(validate_push(&pass(Some(1)), &[]).is_err());
         assert!(validate_push(&pass(None), &[1]).is_err());
@@ -1692,7 +1720,63 @@ mod tests {
             fields: None,
             title_scan: None,
             titles: vec![],
+            kept: None,
         }
+    }
+
+    /// `resume` and `release_reads` travel, a pass without them is byte for
+    /// byte what it was, and a worker from before them reads the pass and
+    /// passes the release by.
+    #[test]
+    fn resumed_reads_travel_and_older_workers_pass_them_by() {
+        use crate::chunks::{MAX_KEEP_SECS, ReadId, Resume};
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum OlderPush {
+            Pass {
+                run: u32,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
+        let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read})).unwrap();
+        let pass = |resume| Push::Pass { job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume };
+        let plain = serde_json::to_value(pass(None)).unwrap();
+        assert!(plain.get("resume").is_none());
+        assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));
+        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60 }))).unwrap();
+        assert_eq!(resumed["resume"], serde_json::json!({"keep_secs": 60}));
+        assert_eq!(serde_json::from_value::<Push>(resumed.clone()).unwrap(), pass(Some(Resume { keep_secs: 60 })));
+        assert_eq!(serde_json::from_value::<OlderPush>(resumed).unwrap(), OlderPush::Pass { run: 2 });
+        for keep_secs in [0, MAX_KEEP_SECS + 1] {
+            assert_eq!(encode_push(&pass(Some(Resume { keep_secs })), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+        }
+
+        let id = ReadId::of(&[1; 32], &spec).unwrap();
+        let release = Push::ReleaseReads { reads: vec![id] };
+        let json = serde_json::to_value(&release).unwrap();
+        assert_eq!(json, serde_json::json!({"push": "release_reads", "reads": [id.to_string()]}));
+        assert_eq!(serde_json::from_value::<OlderPush>(json.clone()).unwrap(), OlderPush::Unknown);
+        assert_eq!(serde_json::from_value::<Push>(json).unwrap(), release);
+        for count in [0, crate::chunks::MAX_RELEASED_READS + 1] {
+            assert!(encode_push(&Push::ReleaseReads { reads: vec![id; count] }, &[]).is_err());
+        }
+    }
+
+    /// A pass served from kept files names their reader with no attempt; a
+    /// report without `kept` still may not.
+    #[test]
+    fn a_report_of_kept_files_names_their_reader() {
+        let mut r = report("");
+        r.end = PassEnd::PassDone;
+        r.reader = Some(ReaderKind::MakeMkv);
+        assert!(r.validate().is_err());
+        r.kept = Some(crate::chunks::KeptUse { files: 2, damaged: 0, chunks_sent: 1, chunks_held: 5 });
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        r.tried = vec![ReaderAttempt::new(ReaderKind::FreeMkv, PassEnd::PassDone)];
+        assert!(r.validate().is_err(), "a reader that ran is the one named");
+        assert!(serde_json::to_value(report("")).unwrap().get("kept").is_none());
     }
 
     fn scryer_ffmpeg() -> crate::checkin::Ffmpeg {

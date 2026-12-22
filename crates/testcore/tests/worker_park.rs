@@ -67,7 +67,7 @@ fn pass(job: &str, run: u32) -> Push {
         length_us: None,
         compare: None,
     };
-    Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None }
+    Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }
 }
 
 /// The park reports the core saw while waiting for other events.

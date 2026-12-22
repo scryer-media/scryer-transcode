@@ -2,6 +2,7 @@
 //! and (for tests) an accepting side that drives a real worker.
 
 pub mod caps;
+pub mod chunk_store;
 pub mod compose;
 pub mod facts;
 pub mod fixture;

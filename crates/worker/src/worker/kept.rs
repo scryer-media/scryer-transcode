@@ -1,0 +1,1129 @@
+//! What disc reads produced, kept until Scryer has it: an upload that failed
+//! is taken up again from here and not from the disc.
+//!
+//! A read is one folder, `kept/<read id>` in the worker's scratch folder
+//! ([`ReadId`]): `read.json` says which reader made the files, how long they
+//! are kept and which files are whole; `f<index>` is the data of a listed file
+//! or title and `f<index>.map` its chunks' hashes, taken when the reader wrote
+//! it. `read.json` names a file only once its data and hashes are on the disk,
+//! and stops naming it before they go, so a file it names is one a crash did
+//! not tear. A folder without a `read.json`, or with one that does not decode,
+//! holds nothing. One that cannot be read for any other reason says nothing
+//! about the read, which then stays and is looked at again.
+//!
+//! A title the core has accepted leaves at once, so that the next one has its
+//! room: `read.json` still names it, with its hashes, and the next run asks
+//! the core for it without its data.
+//!
+//! A read goes only when it was delivered, when the core releases it, once
+//! `keep_secs` passed since its last pass, when its `read.json` was found
+//! missing or undecodable at start, when it is the longest unused of more than
+//! [`MAX_READS`], and when a read or an encode would otherwise fail for lack
+//! of room ([`KeptReads::make_room`]): then the longest unused first, no more
+//! than are needed, and none when all of them would not be enough. A file of
+//! it goes when it does not fit the request it is kept for. A read a pass uses
+//! is never removed under it. Of a read's folder only the names this module
+//! gives go, then the folder when nothing else is in it. Nothing else in
+//! `kept` is touched.
+//!
+//! While the worker runs, the time a read has been kept is measured by the
+//! monotonic clock, so setting the wall clock removes nothing. The wall clock
+//! counts only for the time the worker was not running: it is compared once,
+//! at start, with the time in `read.json`, and a clock that is ahead at that
+//! moment shortens the time left by as much. No read stays longer than
+//! `keep_secs` from a start for being dated in the future. Time the machine
+//! sleeps may not count.
+//!
+//! Every function here that touches the disk blocks; the worker calls them off
+//! the async runtime. An idle worker writes nothing: the reads it keeps are
+//! known in memory, and it wakes when the next one lapses.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use scryer_transcode_command::{MAX_DISC_FILES, ReaderKind};
+use scryer_transcode_link::chunks::{CHUNK, ChunkMap, ReadId, chunk_hash, chunk_span, max_map_bytes};
+use scryer_transcode_link::crc64;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use super::in_tree;
+use crate::LockExt;
+use crate::fsx::{check_owned_dir, private_dir, read_exact_at, sync_parent, write_private};
+
+/// The folder under scratch that holds the reads.
+const ROOT: &str = "kept";
+const MANIFEST: &str = "read.json";
+/// What [`write_private`] writes it under.
+const MANIFEST_TMP: &str = "read.tmp";
+/// The most reads kept at once.
+pub(super) const MAX_READS: usize = 8;
+/// The most bytes read of a `read.json`: room for [`MAX_DISC_FILES`] entries.
+const MAX_MANIFEST: u64 = 32 << 20;
+/// How long until a read that could not be read or removed is tried again.
+const LOOK_AGAIN: Duration = Duration::from_secs(3600);
+/// Some file systems count the room of a removed file as free only a moment
+/// later: how often, and how long apart, free space that is short is asked
+/// again before anything more is removed for it.
+const SETTLES: u32 = 5;
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// Why a kept read could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeptError {
+    /// Another pass used it for as long as this one waited.
+    InUse,
+    Stopped,
+    /// The scratch folder failed.
+    Scratch(io::ErrorKind),
+    /// The task working on it ended without a result.
+    TaskFailed,
+}
+
+impl From<io::Error> for KeptError {
+    fn from(e: io::Error) -> Self {
+        Self::Scratch(e.kind())
+    }
+}
+
+/// What a file's reader could not read of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Damage {
+    None,
+    /// This many bytes.
+    Bytes(u64),
+    /// The reader cannot tell.
+    Unplaced,
+}
+
+impl Damage {
+    /// From the count a reader gave; `None`: it cannot tell.
+    pub fn of(bytes: Option<u64>) -> Self {
+        match bytes {
+            Some(0) => Self::None,
+            Some(n) => Self::Bytes(n),
+            None => Self::Unplaced,
+        }
+    }
+
+    /// As the report lists it, when there is any.
+    pub fn listed(self) -> Option<Option<u64>> {
+        match self {
+            Self::None => None,
+            Self::Bytes(n) => Some(Some(n)),
+            Self::Unplaced => Some(None),
+        }
+    }
+}
+
+/// A kept file in `read.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Facts {
+    size: u64,
+    /// CRC64-NVMe of the whole file, for its finish.
+    crc: u64,
+    damage: Damage,
+    /// With a title: MakeMKV's index of it.
+    #[serde(default)]
+    title: Option<u32>,
+    /// The core accepted it and its data is gone from here.
+    #[serde(default)]
+    sent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Manifest {
+    reader: ReaderKind,
+    hashes_unverified: bool,
+    /// When its last pass ended (or wrote this), by the wall clock: it must
+    /// outlive the process.
+    used_ms: u64,
+    keep_secs: u32,
+    files: BTreeMap<u32, Facts>,
+}
+
+/// A file kept, with the hashes of its chunks.
+#[derive(Debug, Clone)]
+pub(super) struct KeptFile {
+    pub size: u64,
+    pub crc: u64,
+    pub damage: Damage,
+    pub title: Option<u32>,
+    /// The core accepted it and its data is gone from here.
+    pub sent: bool,
+    pub map: Arc<ChunkMap>,
+}
+
+fn data_name(index: u32) -> String {
+    format!("f{index}")
+}
+
+fn map_name(index: u32) -> String {
+    format!("f{index}.map")
+}
+
+/// Whether `name` is one this module gives a file of a read.
+fn is_ours(name: &str) -> bool {
+    let index = name.strip_prefix('f').map(|n| n.strip_suffix(".map").or_else(|| n.strip_suffix(".tmp")).unwrap_or(n));
+    index.is_some_and(|n| n.parse::<u32>().is_ok_and(|i| i.to_string() == n))
+}
+
+/// Remove the regular files of `dir` that this module names, but for those to
+/// `keep`.
+fn remove_ours(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let Some(name) = name.to_str().filter(|n| is_ours(n) && !keep(n)) else { continue };
+        if e.file_type()?.is_file() {
+            remove_named(dir, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// A read in the folder, as known in memory.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    /// Bytes of data `read.json` names.
+    named: u64,
+    /// Bytes taken in and not named yet.
+    loose: u64,
+    /// `read.json` names no file.
+    empty: bool,
+    /// `read.json` was read, or is known not to be there. Until then nothing
+    /// above is known, and the read does not go for them.
+    known: bool,
+    /// When its last pass ended, by the wall clock.
+    used_ms: u64,
+    /// It lapses this long after `rested`.
+    left: Duration,
+    rested: Instant,
+    in_use: bool,
+    /// To be removed as soon as no pass uses it.
+    over: bool,
+}
+
+impl Entry {
+    fn unknown() -> Self {
+        Self { named: 0, loose: 0, empty: true, known: false, used_ms: 0, left: Duration::ZERO, rested: Instant::now(), in_use: false, over: false }
+    }
+
+    /// What `manifest` says at `now_ms`; without one the read holds nothing.
+    fn of(manifest: Option<&Manifest>, now_ms: u64) -> Self {
+        let Some(m) = manifest else { return Self { known: true, over: true, ..Self::unknown() } };
+        let kept_ms = now_ms.saturating_sub(m.used_ms);
+        Self {
+            named: bytes_of(m),
+            empty: m.files.is_empty(),
+            known: true,
+            used_ms: m.used_ms,
+            left: Duration::from_secs(m.keep_secs.into()).saturating_sub(Duration::from_millis(kept_ms)),
+            over: m.files.is_empty(),
+            ..Self::unknown()
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.named.saturating_add(self.loose)
+    }
+
+    /// How long until it lapses.
+    fn lapses_in(&self, now: Instant) -> Duration {
+        self.left.saturating_sub(now.saturating_duration_since(self.rested))
+    }
+}
+
+/// The reads this worker keeps.
+pub(super) struct KeptReads {
+    root: PathBuf,
+    reads: Mutex<HashMap<ReadId, Entry>>,
+    /// Held while room is made, so two that need it do not both remove reads
+    /// for the same shortage.
+    making: Mutex<()>,
+    /// A read stopped being used, or is to go: look again at what lapses.
+    changed: Notify,
+    /// A read may be taken up again.
+    freed: Notify,
+}
+
+impl KeptReads {
+    /// The reads a previous process left under `scratch`. Run once, holding
+    /// the scratch lock, before any pass. A folder that holds nothing is
+    /// removed at the first [`Self::sweep`].
+    pub fn load(scratch: &Path) -> Self {
+        let root = scratch.join(ROOT);
+        let now_ms = crate::logging::now_ms();
+        let mut reads = HashMap::new();
+        let entries = check_owned_dir(&root).and_then(|()| std::fs::read_dir(&root)).into_iter().flatten().flatten();
+        for e in entries {
+            let Some(id) = e.file_name().to_str().and_then(|n| n.parse::<ReadId>().ok()) else { continue };
+            if check_owned_dir(&e.path()).is_err() {
+                continue;
+            }
+            reads.insert(id, read_manifest(&e.path()).map_or(Entry::unknown(), |m| Entry::of(m.as_ref(), now_ms)));
+        }
+        Self { root, reads: Mutex::new(reads), making: Mutex::default(), changed: Notify::new(), freed: Notify::new() }
+    }
+
+    /// Bytes of scratch the reads take.
+    pub fn bytes(&self) -> u64 {
+        self.reads.locked().values().map(Entry::bytes).sum()
+    }
+
+    /// Bytes of the reads no pass uses, which make way before a pass fails
+    /// for lack of room.
+    pub fn idle_bytes(&self) -> u64 {
+        self.reads.locked().values().filter(|e| !e.in_use).map(Entry::bytes).sum()
+    }
+
+    fn dir(&self, id: ReadId) -> PathBuf {
+        self.root.join(id.to_string())
+    }
+
+    /// The core needs these no longer. One a pass uses goes when it ends.
+    pub fn release(&self, ids: &[ReadId]) {
+        let mut reads = self.reads.locked();
+        for id in ids {
+            if let Some(e) = reads.get_mut(id) {
+                e.over = true;
+            }
+        }
+        drop(reads);
+        self.changed.notify_waiters();
+    }
+
+    /// Remove the reads that are over or have lapsed at `now`, and look again
+    /// at those that could not be read. Blocks. The time until the next one is
+    /// due, if any is kept.
+    pub fn sweep(&self, now: Instant) -> Option<Duration> {
+        let idle =
+            |due: &dyn Fn(&Entry) -> bool| -> Vec<ReadId> { self.reads.locked().iter().filter(|(_, e)| !e.in_use && due(e)).map(|(id, _)| *id).collect() };
+        for id in idle(&|e| !e.known && !e.over) {
+            self.look_again(id);
+        }
+        for id in idle(&|e| e.over || e.known && e.lapses_in(now).is_zero()) {
+            self.remove(id);
+        }
+        let reads = self.reads.locked();
+        reads.values().filter(|e| !e.in_use).map(|e| if e.over || !e.known { LOOK_AGAIN } else { e.lapses_in(now) }).min()
+    }
+
+    /// Sweep whenever a read lapses or is released, until `stop`.
+    pub async fn watch(self: Arc<Self>, stop: CancellationToken) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let me = self.clone();
+            let next = tokio::task::spawn_blocking(move || me.sweep(Instant::now())).await.unwrap_or(Some(LOOK_AGAIN));
+            let lapse = async {
+                match next {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = lapse => {}
+                _ = changed => {}
+                _ = stop.cancelled() => return,
+            }
+        }
+    }
+
+    /// Mark read `id` used, so no pass takes it up meanwhile. `false` when a
+    /// pass uses it or it is gone.
+    fn hold(&self, id: ReadId) -> bool {
+        match self.reads.locked().get_mut(&id) {
+            Some(e) if !e.in_use => {
+                e.in_use = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Read the `read.json` of `id` that could not be read before.
+    fn look_again(&self, id: ReadId) {
+        if !self.hold(id) {
+            return;
+        }
+        let found = read_manifest(&self.dir(id));
+        if let Some(e) = self.reads.locked().get_mut(&id) {
+            let over = e.over;
+            *e = found.map_or(Entry::unknown(), |m| Entry::of(m.as_ref(), crate::logging::now_ms()));
+            e.over |= over;
+        }
+        self.freed.notify_waiters();
+    }
+
+    /// Remove read `id` unless a pass uses it. `true` when it is gone.
+    fn remove(&self, id: ReadId) -> bool {
+        if !self.hold(id) {
+            return false;
+        }
+        let gone = self.remove_folder(id).is_ok();
+        let mut reads = self.reads.locked();
+        if gone {
+            reads.remove(&id);
+        } else if let Some(e) = reads.get_mut(&id) {
+            (e.in_use, e.over) = (false, true);
+        }
+        drop(reads);
+        self.freed.notify_waiters();
+        gone
+    }
+
+    /// Remove the files of `id`, only when its folder and the reads' folder
+    /// are real folders of this user, then the folder unless something else is
+    /// in it. `read.json` goes first, so a removal cut short leaves a folder
+    /// that holds nothing.
+    fn remove_folder(&self, id: ReadId) -> io::Result<()> {
+        let dir = self.dir(id);
+        check_owned_dir(&self.root)?;
+        match check_owned_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            r => r?,
+        }
+        remove_named(&dir, MANIFEST)?;
+        remove_named(&dir, MANIFEST_TMP)?;
+        remove_ours(&dir, |_| false)?;
+        match std::fs::remove_dir(&dir) {
+            Err(e) if !matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Call only when a read or an encode fails unless `need` bytes are free.
+    /// While `free` says fewer are, remove the reads no pass uses, the longest
+    /// unused first, and ask it again after each. Removes none when there is
+    /// room, and none when all of them would not be enough. Returns the bytes
+    /// free in the end, when they can be told. Blocks.
+    pub fn make_room(&self, need: u64, free: impl Fn() -> Option<u64>) -> Option<u64> {
+        let _one = self.making.locked();
+        let settled = |enough: u64| {
+            let mut now = free()?;
+            for _ in 0..SETTLES {
+                if now >= enough {
+                    break;
+                }
+                std::thread::sleep(SETTLE);
+                now = free()?;
+            }
+            Some(now)
+        };
+        let mut now = settled(need)?;
+        if now >= need {
+            return Some(now);
+        }
+        let mut idle: Vec<(ReadId, Entry)> = self.reads.locked().iter().filter(|(_, e)| !e.in_use && e.bytes() > 0).map(|(id, e)| (*id, *e)).collect();
+        idle.sort_by_key(|(_, e)| e.used_ms);
+        if idle.iter().fold(now, |n, (_, e)| n.saturating_add(e.bytes())) < need {
+            return Some(now);
+        }
+        for (id, e) in idle {
+            if now >= need {
+                break;
+            }
+            if self.remove(id) {
+                now = settled(need.min(now.saturating_add(e.bytes())))?;
+            }
+        }
+        Some(now)
+    }
+
+    /// Take read `id` up for one pass, once no other pass uses it: at most
+    /// for `wait`, or until `stop`.
+    pub async fn open(self: &Arc<Self>, id: ReadId, keep_secs: u32, wait: Duration, stop: &CancellationToken) -> Result<KeptCopy, KeptError> {
+        let taken = async {
+            loop {
+                let freed = self.freed.notified();
+                tokio::pin!(freed);
+                freed.as_mut().enable();
+                if let Some(claim) = self.claim(id) {
+                    return claim;
+                }
+                freed.await;
+            }
+        };
+        let claim = tokio::select! {
+            c = tokio::time::timeout(wait, taken) => c.map_err(|_| KeptError::InUse)?,
+            _ = stop.cancelled() => return Err(KeptError::Stopped),
+        };
+        Ok(tokio::task::spawn_blocking(move || KeptCopy::load(claim, keep_secs)).await.map_err(|_| KeptError::TaskFailed)??)
+    }
+
+    fn claim(self: &Arc<Self>, id: ReadId) -> Option<Claim> {
+        let mut reads = self.reads.locked();
+        let e = reads.entry(id).or_insert_with(Entry::unknown);
+        if e.in_use {
+            return None;
+        }
+        (e.in_use, e.over) = (true, false);
+        Some(Claim { reads: self.clone(), id })
+    }
+}
+
+/// The use of a read by one pass; it ends when this is dropped.
+struct Claim {
+    reads: Arc<KeptReads>,
+    id: ReadId,
+}
+
+impl Claim {
+    fn update(&self, f: impl FnOnce(&mut Entry)) {
+        if let Some(e) = self.reads.reads.locked().get_mut(&self.id) {
+            f(e);
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // A read with no whole file is not worth keeping.
+        self.update(|e| {
+            (e.in_use, e.rested) = (false, Instant::now());
+            e.over |= e.known && e.empty;
+        });
+        self.reads.freed.notify_waiters();
+        self.reads.changed.notify_waiters();
+    }
+}
+
+fn read_bounded(dir: &Path, name: &str, max: u64) -> io::Result<Vec<u8>> {
+    let (file, length) = in_tree::open(dir, name)?;
+    if length > max {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut out = Vec::new();
+    file.take(max).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// The `read.json` of `dir`; `None` when there is none or it does not decode.
+fn read_manifest(dir: &Path) -> io::Result<Option<Manifest>> {
+    let Some(json) = there(read_bounded(dir, MANIFEST, MAX_MANIFEST))? else { return Ok(None) };
+    let sound = |m: &Manifest| m.reader != ReaderKind::Unknown && m.files.keys().all(|&i| (i as usize) < MAX_DISC_FILES);
+    Ok(serde_json::from_slice(&json).ok().filter(sound))
+}
+
+/// `None` for what is not there or longer than it may be; any other error says
+/// nothing about it and is returned.
+fn there<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The bytes of data `m` names.
+fn bytes_of(m: &Manifest) -> u64 {
+    m.files.values().filter(|f| !f.sent).fold(0, |n, f| n.saturating_add(f.size))
+}
+
+/// Remove `name` from `dir`, when it is there.
+fn remove_named(dir: &Path, name: &str) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(name)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// One read, taken up by one pass.
+pub(super) struct KeptCopy {
+    claim: Claim,
+    dir: PathBuf,
+    keep_secs: u32,
+    reader: Option<ReaderKind>,
+    pub hashes_unverified: bool,
+    /// Files that are whole, by index: `read.json` names exactly these.
+    files: BTreeMap<u32, KeptFile>,
+    /// Files `read.json` named that are not there or not of their length.
+    lost: u32,
+}
+
+impl KeptCopy {
+    fn load(claim: Claim, keep_secs: u32) -> io::Result<Self> {
+        let over_limit = {
+            let reads = claim.reads.reads.locked();
+            // The one taken up just now is in use and stays.
+            let oldest = || reads.iter().filter(|(_, e)| !e.in_use && e.known).min_by_key(|(_, e)| e.used_ms).map(|(id, _)| *id);
+            if reads.len() > MAX_READS { oldest() } else { None }
+        };
+        if let Some(id) = over_limit {
+            claim.reads.remove(id);
+        }
+        let dir = claim.reads.dir(claim.id);
+        private_dir(&claim.reads.root)?;
+        private_dir(&dir)?;
+        let manifest = read_manifest(&dir)?;
+        let (reader, hashes_unverified) = manifest.as_ref().map_or((None, false), |m| (Some(m.reader), m.hashes_unverified));
+        let (mut files, mut lost) = (BTreeMap::new(), 0);
+        for (index, f) in manifest.map(|m| m.files).unwrap_or_default() {
+            let whole = f.sent || there(in_tree::open(&dir, &data_name(index)))?.is_some_and(|(_, length)| length == f.size);
+            let map = match max_map_bytes(f.size) {
+                Some(max) => there(read_bounded(&dir, &map_name(index), max as u64))?.and_then(|b| ChunkMap::decode(&b)),
+                None => None,
+            };
+            match map.filter(|m| whole && m.whole() && m.size() == f.size) {
+                Some(map) => {
+                    files.insert(index, KeptFile { size: f.size, crc: f.crc, damage: f.damage, title: f.title, sent: f.sent, map: Arc::new(map) });
+                }
+                None => lost += 1,
+            }
+        }
+        let copy = Self { claim, dir, keep_secs, reader, hashes_unverified, files, lost };
+        // Files of a pass that ended before `read.json` named them.
+        copy.remove_unnamed()?;
+        if lost > 0 {
+            copy.manifest().map_or(Ok(()), |m| copy.write(&m))?;
+        }
+        let (named, empty) = (copy.bytes(), copy.files.is_empty());
+        copy.claim.update(|e| (e.named, e.loose, e.empty, e.known, e.left) = (named, 0, empty, true, Duration::from_secs(keep_secs.into())));
+        Ok(copy)
+    }
+
+    /// Remove the files of this read that it does not name.
+    fn remove_unnamed(&self) -> io::Result<()> {
+        let named: HashSet<String> = self.files.iter().flat_map(|(&i, f)| [Some(map_name(i)), (!f.sent).then(|| data_name(i))]).flatten().collect();
+        remove_ours(&self.dir, |name| named.contains(name))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The reader that made the files kept.
+    pub fn reader(&self) -> Option<ReaderKind> {
+        self.reader
+    }
+
+    pub fn files(&self) -> &BTreeMap<u32, KeptFile> {
+        &self.files
+    }
+
+    /// Files found missing or cut short when the read was taken up.
+    pub fn lost(&self) -> u32 {
+        self.lost
+    }
+
+    /// The bytes of data named.
+    pub fn bytes(&self) -> u64 {
+        self.files.values().filter(|f| !f.sent).fold(0, |n, f| n.saturating_add(f.size))
+    }
+
+    /// Count `length` bytes being taken in, until they are named or cleared.
+    pub fn count(&self, length: u64) {
+        self.claim.update(|e| e.loose = e.loose.saturating_add(length));
+    }
+
+    /// They were not taken in after all.
+    pub fn uncount(&self, length: u64) {
+        self.claim.update(|e| e.loose = e.loose.saturating_sub(length));
+    }
+
+    /// Open a kept file for its upload.
+    pub fn data(dir: &Path, index: u32) -> io::Result<File> {
+        in_tree::open(dir, &data_name(index)).map(|(file, _)| file)
+    }
+
+    fn manifest(&self) -> Option<Manifest> {
+        let files = self.files.iter().map(|(&i, f)| (i, Facts { size: f.size, crc: f.crc, damage: f.damage, title: f.title, sent: f.sent })).collect();
+        let used_ms = crate::logging::now_ms();
+        Some(Manifest { reader: self.reader?, hashes_unverified: self.hashes_unverified, used_ms, keep_secs: self.keep_secs, files })
+    }
+
+    fn write(&self, m: &Manifest) -> io::Result<()> {
+        write_private(&self.dir.join(MANIFEST), &serde_json::to_vec(m)?)?;
+        self.claim.update(|e| (e.named, e.empty, e.used_ms) = (bytes_of(m), m.files.is_empty(), m.used_ms));
+        Ok(())
+    }
+
+    /// Run `f` on this read off the async runtime.
+    pub async fn off<T: Send + 'static>(copy: &mut Option<Self>, f: impl FnOnce(&mut Self) -> io::Result<T> + Send + 'static) -> Result<T, KeptError> {
+        let mut own = copy.take().ok_or(KeptError::TaskFailed)?;
+        let (own, r) = tokio::task::spawn_blocking(move || {
+            let r = f(&mut own);
+            (own, r)
+        })
+        .await
+        .map_err(|_| KeptError::TaskFailed)?;
+        *copy = Some(own);
+        Ok(r?)
+    }
+
+    /// Name these files as whole beside those kept, made by `reader`. Files
+    /// of another reader are forgotten: two readers' files never mix. Blocks.
+    pub fn keep(&mut self, reader: ReaderKind, hashes_unverified: bool, files: BTreeMap<u32, KeptFile>) -> io::Result<()> {
+        if self.reader != Some(reader) || self.files.is_empty() {
+            let others: Vec<u32> = self.files.keys().copied().filter(|i| !files.contains_key(i)).collect();
+            self.forget(&others)?;
+            (self.reader, self.hashes_unverified) = (Some(reader), false);
+        }
+        self.hashes_unverified |= hashes_unverified;
+        self.files.extend(files);
+        self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        self.claim.update(|e| e.loose = 0);
+        Ok(())
+    }
+
+    /// The core accepted file `index`: it stays named, and its data goes.
+    /// Blocks.
+    pub fn sent(&mut self, index: u32) -> io::Result<()> {
+        let Some(file) = self.files.get_mut(&index) else { return Ok(()) };
+        if !std::mem::replace(&mut file.sent, true) {
+            self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        }
+        remove_named(&self.dir, &data_name(index))
+    }
+
+    /// Forget every file, and remove those taken in and never named, for a
+    /// reader that writes them all. Blocks.
+    pub fn clear(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.files).is_empty() {
+            self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        }
+        self.remove_unnamed()?;
+        self.claim.update(|e| e.loose = 0);
+        Ok(())
+    }
+
+    /// Stop naming these files, then remove them. Blocks.
+    pub fn forget(&mut self, indexes: &[u32]) -> io::Result<()> {
+        let before = self.files.len();
+        self.files.retain(|i, _| !indexes.contains(i));
+        if self.files.len() == before {
+            return Ok(());
+        }
+        self.manifest().map_or(Ok(()), |m| self.write(&m))?;
+        indexes.iter().try_for_each(|&i| remove_named(&self.dir, &data_name(i)).and_then(|()| remove_named(&self.dir, &map_name(i))))
+    }
+
+    /// The pass is over. A read whose files were all `delivered` goes; any
+    /// other is kept for `keep_secs` from now. Blocks.
+    pub fn close(self, delivered: bool) {
+        if delivered {
+            self.claim.update(|e| e.over = true);
+        } else if let Some(m) = self.manifest().filter(|m| !m.files.is_empty()) {
+            // Without it the time counts from the last write, after a restart.
+            let _ = self.write(&m);
+            // What stays behind is still counted, and goes when the read is
+            // next taken up.
+            if self.remove_unnamed().is_ok() {
+                self.claim.update(|e| e.loose = 0);
+            }
+        }
+        let reads = self.claim.reads.clone();
+        drop(self);
+        reads.sweep(Instant::now());
+    }
+}
+
+/// Why [`take_in`] took nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotTaken {
+    /// The file is this long instead.
+    Length(u64),
+    /// It cannot be opened as a regular file.
+    Unopened(io::ErrorKind),
+    Stopped,
+    /// The scratch folder failed.
+    Scratch(io::ErrorKind),
+}
+
+/// Move file `path` of `tree` into `dir` as file `index`, `length` bytes
+/// long, with its chunks' hashes, all of it on the disk when this returns.
+/// `read.json` must not name it yet. Blocks for as long as the file takes to read.
+pub(super) fn take_in(dir: &Path, index: u32, tree: &Path, path: &str, length: u64, stop: &CancellationToken) -> Result<KeptFile, NotTaken> {
+    let (file, found) = in_tree::open(tree, path).map_err(|e| NotTaken::Unopened(e.kind()))?;
+    // Windows moves no file this process holds open.
+    drop(file);
+    if found != length {
+        return Err(NotTaken::Length(found));
+    }
+    let data = data_name(index);
+    let taken = remove_named(dir, &data)
+        .and_then(|()| in_tree::move_to(tree, path, &dir.join(&data)))
+        .and_then(|()| hash(dir, &data, length, stop))
+        .and_then(|(map, crc)| write_private(&dir.join(map_name(index)), &map.encode()).map(|()| (map, crc)));
+    match taken {
+        Ok((map, crc)) => Ok(KeptFile { size: length, crc, damage: Damage::None, title: None, sent: false, map: Arc::new(map) }),
+        Err(_) if stop.is_cancelled() => Err(NotTaken::Stopped),
+        Err(e) => Err(NotTaken::Scratch(e.kind())),
+    }
+}
+
+/// The chunk hashes and CRC64-NVMe of file `name` of `dir`, which is then
+/// synced with its folder.
+fn hash(dir: &Path, name: &str, length: u64, stop: &CancellationToken) -> io::Result<(ChunkMap, u64)> {
+    let (file, found) = in_tree::open(dir, name)?;
+    let mut map = ChunkMap::new(length).filter(|_| found == length).ok_or(io::ErrorKind::InvalidData)?;
+    let mut buf = Vec::new();
+    let mut crc = crc64(&[]);
+    for index in 0..map.chunks() {
+        if stop.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let (offset, len) = chunk_span(length, index).ok_or(io::ErrorKind::InvalidData)?;
+        buf.resize(len.min(CHUNK) as usize, 0);
+        read_exact_at(&file, &mut buf, offset)?;
+        crc = crc_turbo::checksum_combine(crc_turbo::CrcAlgorithm::Crc64Nvme, crc, crc64(&buf), len);
+        map.set(index, chunk_hash(length, index, &buf));
+    }
+    drop(file);
+    // Windows syncs only a file opened for writing.
+    let path = dir.join(name);
+    File::options().write(true).open(&path)?.sync_all()?;
+    sync_parent(&path)?;
+    Ok((map, crc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: u32 = 24 * 3600;
+    const WHOLE_DAY: Duration = Duration::from_secs(DAY as u64);
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("scryer-worker-kept-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tree")).unwrap();
+        dir
+    }
+
+    fn id(n: u8) -> ReadId {
+        format!("{n:032x}").parse().unwrap()
+    }
+
+    async fn open(reads: &Arc<KeptReads>, n: u8) -> KeptCopy {
+        reads.open(id(n), DAY, Duration::from_secs(60), &CancellationToken::new()).await.unwrap()
+    }
+
+    /// Put `data` in the tree and take it in as file `index`.
+    fn take(t: &Path, copy: &KeptCopy, index: u32, data: &[u8]) -> KeptFile {
+        std::fs::write(t.join("tree/x"), data).unwrap();
+        take_in(copy.dir(), index, &t.join("tree"), "x", data.len() as u64, &CancellationToken::new()).unwrap()
+    }
+
+    async fn keep(t: &Path, reads: &Arc<KeptReads>, n: u8, data: &[u8]) {
+        let mut copy = open(reads, n).await;
+        let file = take(t, &copy, 0, data);
+        copy.keep(ReaderKind::FreeMkv, false, BTreeMap::from([(0, file)])).unwrap();
+        copy.close(false);
+    }
+
+    #[tokio::test]
+    async fn a_read_is_found_again_with_its_hashes_after_a_restart() {
+        let t = temp("restart");
+        let reads = Arc::new(KeptReads::load(&t));
+        let data = vec![7; CHUNK as usize + 9];
+        let mut copy = open(&reads, 1).await;
+        let mut file = take(&t, &copy, 3, &data);
+        assert!(!t.join("tree/x").exists(), "moved, not copied");
+        file.damage = Damage::Unplaced;
+        copy.keep(ReaderKind::MakeMkv, true, BTreeMap::from([(3, file)])).unwrap();
+        // One taken in and never named, as a pass cut short leaves it.
+        take(&t, &copy, 4, b"unnamed");
+        drop(copy);
+
+        let reads = Arc::new(KeptReads::load(&t));
+        assert_eq!(reads.bytes(), data.len() as u64);
+        let copy = open(&reads, 1).await;
+        assert_eq!((copy.reader(), copy.hashes_unverified, copy.lost()), (Some(ReaderKind::MakeMkv), true, 0));
+        let kept = &copy.files()[&3];
+        assert_eq!((kept.size, kept.crc, kept.damage), (data.len() as u64, crc64(&data), Damage::Unplaced));
+        assert_eq!(kept.map.root(), Some(scryer_transcode_link::blake3_digest(&data)));
+        assert!(!copy.dir().join("f4").exists() && !copy.dir().join("f4.map").exists());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_cut_short_or_without_its_hashes_is_lost_alone() {
+        let t = temp("lost");
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        let files = (0..3).map(|i| (i, take(&t, &copy, i, &[i as u8; 100]))).collect();
+        copy.keep(ReaderKind::FreeMkv, false, files).unwrap();
+        let dir = copy.dir().to_path_buf();
+        copy.close(false);
+        File::options().write(true).open(dir.join("f0")).unwrap().set_len(50).unwrap();
+        std::fs::write(dir.join("f1.map"), b"torn").unwrap();
+        let copy = open(&reads, 1).await;
+        assert_eq!((copy.files().keys().copied().collect::<Vec<_>>(), copy.lost()), (vec![2], 2));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_or_released_read_goes_alone() {
+        let t = temp("lapse");
+        let reads = Arc::new(KeptReads::load(&t));
+        for n in 1..=3 {
+            keep(&t, &reads, n, &[n; 10]).await;
+        }
+        // Neighbours the worker did not name.
+        let root = t.join(ROOT);
+        std::fs::create_dir(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a"), b"a").unwrap();
+        std::fs::write(root.join(id(9).to_string()), b"a file named like a read").unwrap();
+        std::fs::write(t.join("beside"), b"b").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(t.join("elsewhere")).unwrap();
+            std::fs::write(t.join("elsewhere/a"), b"a").unwrap();
+            std::os::unix::fs::symlink(t.join("elsewhere"), root.join(id(8).to_string())).unwrap();
+        }
+
+        let start = Instant::now();
+        for (n, later) in [(1, 0), (2, 5), (3, 9)] {
+            let mut entries = reads.reads.locked();
+            let e = entries.get_mut(&id(n)).unwrap();
+            assert_eq!(e.left, WHOLE_DAY);
+            (e.rested, e.left) = (start, WHOLE_DAY + Duration::from_secs(later));
+        }
+        let lapse = start + WHOLE_DAY;
+        assert_eq!(reads.sweep(lapse - Duration::from_millis(1)), Some(Duration::from_millis(1)));
+        assert!(root.join(id(1).to_string()).exists(), "not lapsed yet");
+        assert_eq!(reads.sweep(lapse), Some(Duration::from_millis(5000)));
+        assert!(!root.join(id(1).to_string()).exists());
+        assert!(root.join(id(2).to_string()).exists() && root.join(id(3).to_string()).exists());
+
+        // One in use outlives its lapse and its release until the pass is
+        // over.
+        let copy = open(&reads, 2).await;
+        reads.reads.locked().get_mut(&id(3)).unwrap().left = 9 * WHOLE_DAY;
+        reads.sweep(start + 8 * WHOLE_DAY);
+        assert!(root.join(id(2).to_string()).join("f0").exists());
+        reads.release(&[id(2), id(7)]);
+        reads.sweep(start);
+        assert!(root.join(id(2).to_string()).exists());
+        copy.close(false);
+        assert!(!root.join(id(2).to_string()).exists());
+
+        assert!(root.join(id(3).to_string()).exists());
+        let again = KeptReads::load(&t);
+        again.sweep(Instant::now() + 2 * WHOLE_DAY);
+        assert!(!root.join(id(3).to_string()).exists());
+        assert_eq!(std::fs::read(root.join("notes/a")).unwrap(), b"a");
+        assert!(root.join(id(9).to_string()).is_file());
+        assert_eq!(std::fs::read(t.join("beside")).unwrap(), b"b");
+        #[cfg(unix)]
+        assert_eq!(std::fs::read(t.join("elsewhere/a")).unwrap(), b"a");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn room_is_made_from_the_longest_unused_and_only_when_it_is_enough() {
+        let t = temp("room");
+        let reads = Arc::new(KeptReads::load(&t));
+        let now = crate::logging::now_ms();
+        for n in 1..=3u8 {
+            keep(&t, &reads, n, &[n; 100]).await;
+            reads.reads.locked().get_mut(&id(n)).unwrap().used_ms = now - 1000 * u64::from(n);
+        }
+        let kept = |n: u8| t.join(ROOT).join(id(n).to_string()).exists();
+        let used = open(&reads, 3).await;
+        // The volume: 10 bytes free, and what the reads that went gave back.
+        let free = || Some(10 + [1, 2].into_iter().filter(|&n| !kept(n)).map(|n| u64::from(n) * 50).sum::<u64>());
+        assert_eq!(reads.make_room(10, free), Some(10), "there is room without");
+        assert_eq!(reads.make_room(211, free), Some(10), "the one in use does not count");
+        assert!(kept(1) && kept(2), "none is removed without need, or in vain");
+        assert_eq!(reads.make_room(110, free), Some(110));
+        assert!(kept(1) && !kept(2) && kept(3));
+        // The next one gives back half of what it was taken to hold.
+        assert_eq!(reads.make_room(200, free), Some(160));
+        assert!(!kept(1) && kept(3));
+        keep(&t, &reads, 1, b"x").await;
+        drop(used);
+        // One too many: the longest unused makes way.
+        for n in 10..10 + MAX_READS as u8 - 2 {
+            keep(&t, &reads, n, b"x").await;
+        }
+        assert!(kept(1) && kept(3));
+        keep(&t, &reads, 99, b"x").await;
+        assert!(kept(1) && !kept(3) && kept(99));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_pass_at_a_time_and_an_empty_read_leaves_nothing() {
+        let t = temp("one");
+        let reads = Arc::new(KeptReads::load(&t));
+        let copy = open(&reads, 1).await;
+        let stop = CancellationToken::new();
+        let busy = reads.open(id(1), DAY, Duration::from_millis(1), &stop).await.err().unwrap();
+        assert_eq!(busy, KeptError::InUse);
+        stop.cancel();
+        let stopped = reads.open(id(1), DAY, Duration::from_secs(60), &stop).await.err().unwrap();
+        assert_eq!(stopped, KeptError::Stopped);
+        let (next, ()) = tokio::join!(open(&reads, 1), async { copy.close(false) });
+        assert!(next.files().is_empty());
+        next.close(false);
+        assert!(!t.join(ROOT).join(id(1).to_string()).exists());
+        assert_eq!(reads.sweep(Instant::now()), None);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_readers_files_are_forgotten() {
+        let t = temp("readers");
+        let reads = Arc::new(KeptReads::load(&t));
+        keep(&t, &reads, 1, b"free").await;
+        let mut copy = open(&reads, 1).await;
+        let file = take(&t, &copy, 1, b"make");
+        copy.keep(ReaderKind::MakeMkv, false, BTreeMap::from([(1, file)])).unwrap();
+        assert_eq!(copy.files().keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(!copy.dir().join("f0").exists());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// Only names this module gives go; the folder stays for the others.
+    #[tokio::test]
+    async fn what_someone_else_put_in_a_reads_folder_stays() {
+        let t = temp("foreign");
+        let reads = Arc::new(KeptReads::load(&t));
+        keep(&t, &reads, 1, b"mine").await;
+        keep(&t, &reads, 2, b"mine").await;
+        let (dir, other) = (reads.dir(id(1)), reads.dir(id(2)));
+        std::fs::write(dir.join("f0.txt"), b"theirs").unwrap();
+        std::fs::create_dir(dir.join("f7")).unwrap();
+        std::fs::write(dir.join("f7/a"), b"theirs").unwrap();
+        std::fs::write(dir.join(MANIFEST_TMP), b"cut short").unwrap();
+        reads.release(&[id(1)]);
+        reads.sweep(Instant::now());
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["f0.txt", "f7"]);
+        assert_eq!(std::fs::read(dir.join("f0.txt")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(dir.join("f7/a")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(other.join("f0")).unwrap(), b"mine");
+        assert_eq!(reads.bytes(), 4);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// The wall clock counts once, at start, for the time since the last use.
+    #[tokio::test]
+    async fn a_wall_clock_that_was_set_removes_no_read() {
+        let t = temp("clock");
+        let reads = Arc::new(KeptReads::load(&t));
+        keep(&t, &reads, 1, b"kept").await;
+        let m = read_manifest(&reads.dir(id(1))).unwrap().unwrap();
+        let left = |now_ms| Entry::of(Some(&m), now_ms).left;
+        assert_eq!(left(m.used_ms + 5000), WHOLE_DAY - Duration::from_secs(5));
+        assert_eq!(left(0), WHOLE_DAY, "no longer than asked, dated in the future");
+        assert_eq!(left(u64::MAX), Duration::ZERO);
+        // While it runs only the time that passed counts, whatever the date
+        // of its last use now reads as.
+        reads.reads.locked().get_mut(&id(1)).unwrap().used_ms = 0;
+        assert!(reads.sweep(Instant::now()).is_some_and(|d| d > WHOLE_DAY / 2));
+        assert!(reads.dir(id(1)).join("f0").exists());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// Files that cannot be read just now are not files that are not there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_that_cannot_be_read_just_now_is_not_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = temp("transient");
+        let reads = Arc::new(KeptReads::load(&t));
+        keep(&t, &reads, 1, b"kept").await;
+        let dir = reads.dir(id(1));
+        let allow = |name: &str, mode| std::fs::set_permissions(dir.join(name), PermissionsExt::from_mode(mode)).unwrap();
+        for name in [MANIFEST, "f0.map", "f0"] {
+            allow(name, 0);
+            if File::open(dir.join(name)).is_ok() {
+                // This user reads everything: nothing to see here.
+                break;
+            }
+            let again = Arc::new(KeptReads::load(&t));
+            assert_eq!(again.sweep(Instant::now()) == Some(LOOK_AGAIN), name == MANIFEST, "{name}");
+            let failed = again.open(id(1), DAY, Duration::from_secs(60), &CancellationToken::new()).await.err();
+            assert_eq!(failed, Some(KeptError::Scratch(io::ErrorKind::PermissionDenied)), "{name}");
+            again.sweep(Instant::now());
+            allow(name, 0o600);
+            again.sweep(Instant::now());
+            assert_eq!(again.bytes(), 4, "{name}");
+            let copy = open(&again, 1).await;
+            assert_eq!((copy.files().len(), copy.lost()), (1, 0), "{name}");
+            copy.close(false);
+        }
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn files_taken_in_and_not_named_count_and_go_before_the_next_reader() {
+        let t = temp("unnamed");
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        for index in 0..2 {
+            copy.count(10);
+            take(&t, &copy, index, &[7; 10]);
+        }
+        std::fs::write(copy.dir().join("notes"), b"theirs").unwrap();
+        assert_eq!((reads.bytes(), copy.files().len()), (20, 0));
+        copy.clear().unwrap();
+        assert_eq!(reads.bytes(), 0);
+        assert!(["f0", "f0.map", "f1", "f1.map"].iter().all(|n| !copy.dir().join(n).exists()));
+        assert_eq!(std::fs::read(copy.dir().join("notes")).unwrap(), b"theirs");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_accepted_title_gives_its_room_back_and_is_still_known() {
+        let t = temp("sent");
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        let files = (0..2).map(|i| (i, take(&t, &copy, i, &[i as u8; 100]))).collect();
+        copy.keep(ReaderKind::MakeMkv, false, files).unwrap();
+        copy.sent(0).unwrap();
+        assert!(!copy.dir().join("f0").exists() && copy.dir().join("f1").exists());
+        assert_eq!((reads.bytes(), copy.bytes()), (100, 100));
+        copy.sent(1).unwrap();
+        // As a pass cut short between the two steps leaves it.
+        std::fs::write(copy.dir().join("f1"), [1; 100]).unwrap();
+        copy.close(false);
+        let reads = Arc::new(KeptReads::load(&t));
+        reads.sweep(Instant::now());
+        let copy = open(&reads, 1).await;
+        assert_eq!((copy.lost(), copy.files().values().map(|f| f.sent).collect::<Vec<_>>()), (0, vec![true, true]));
+        assert!(!copy.dir().join("f1").exists());
+        assert_eq!(reads.bytes(), 0);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// Two discs read at once: each pass has its own read.
+    #[tokio::test]
+    async fn two_reads_at_once_do_not_touch_each_other() {
+        let t = temp("two");
+        let reads = Arc::new(KeptReads::load(&t));
+        let (mut one, mut two) = (open(&reads, 1).await, open(&reads, 2).await);
+        let (a, b) = (take(&t, &one, 0, b"one"), take(&t, &two, 0, b"other"));
+        one.keep(ReaderKind::FreeMkv, false, BTreeMap::from([(0, a)])).unwrap();
+        two.keep(ReaderKind::MakeMkv, false, BTreeMap::from([(0, b)])).unwrap();
+        assert_eq!((reads.bytes(), reads.idle_bytes()), (8, 0));
+        two.clear().unwrap();
+        assert_eq!(std::fs::read(one.dir().join("f0")).unwrap(), b"one");
+        two.close(false);
+        one.close(true);
+        assert!(!reads.dir(id(1)).exists() && !reads.dir(id(2)).exists());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn only_names_this_module_gives_are_its_own() {
+        for ours in ["f0", "f12", "f12.map", "f3.tmp"] {
+            assert!(is_ours(ours), "{ours}");
+        }
+        for other in ["f", "f01", "f+1", "f1.mapx", "g1", "read.json", "f1.map.map", "F1"] {
+            assert!(!is_ours(other), "{other}");
+        }
+    }
+}

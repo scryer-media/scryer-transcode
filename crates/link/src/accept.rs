@@ -14,11 +14,18 @@
 //!   hole is ever filled with zeros), and the final rename runs
 //!   under the lease lock after the lease is checked again
 //!   ([`Leases::commit`]).
+//! - Chunked disc files ([`crate::chunks`]): under a lease opened with
+//!   [`Leases::allow_resumed_read`], a chunk is admitted at its place in a
+//!   file of the size the pass allows ([`Leases::admit_chunk`]), one writer
+//!   per chunk, and the finish is accepted only when the core's own map of
+//!   verified chunks, read once no chunk can be written any more, is whole
+//!   and gives the finish's BLAKE3 ([`Leases::accept_chunks`]). What is held
+//!   is the caller's to keep: it outlives the lease.
 //! - [`h2_server_builder`] and [`serve`]: h2 limits, handshakes in their own
 //!   tasks under a semaphore, a cap on open connections, keep-alive pings
 //!   and an idle timeout.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -29,6 +36,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
+use crate::chunks::ChunkMap;
 use crate::crypto::Identity;
 use crate::error::{ErrorKind, LinkError};
 use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, server_handshake};
@@ -85,6 +93,10 @@ pub const MAX_JOB_PENDING_BLOCKS: usize = 4096;
 /// Most upload targets one job lease keeps state for: every segment of
 /// every run of the job, and its side streams.
 pub const MAX_JOB_TARGETS: usize = 1 << 18;
+
+/// Most chunks of one file being written at once. The worker sends four at
+/// a time.
+pub const MAX_CHUNKS_IN_FLIGHT: usize = 16;
 
 /// Byte bounds on what a worker uploads.
 #[derive(Debug, Clone, Copy)]
@@ -149,11 +161,13 @@ struct TargetState {
     reached: u64,
     bytes: u64,
     phase: Phase,
+    /// With a file sent in chunks: the chunks being written.
+    writing: BTreeSet<u32>,
 }
 
 impl TargetState {
     fn new() -> Self {
-        Self { received: 0, ranges: BTreeMap::new(), reached: 0, bytes: 0, phase: Phase::Open }
+        Self { received: 0, ranges: BTreeMap::new(), reached: 0, bytes: 0, phase: Phase::Open, writing: BTreeSet::new() }
     }
 
     /// Move `received` over the written blocks that now follow it in
@@ -246,6 +260,8 @@ struct JobLease {
     size: u64,
     budget: u64,
     runs: HashMap<u32, RunTargets>,
+    /// Runs whose files go up in chunks.
+    chunked: HashSet<u32>,
     bytes: u64,
     targets: HashMap<Target, TargetState>,
     /// Blocks held in `ranges` across all targets.
@@ -255,6 +271,10 @@ struct JobLease {
 impl JobLease {
     fn allows(&self, target: Target) -> bool {
         self.runs.get(&target.run()).is_some_and(|targets| targets.allows(target))
+    }
+
+    fn chunked(&self, target: Target) -> bool {
+        self.chunked.contains(&target.run())
     }
 
     /// What a disc target's finish must say: a listed file's exact
@@ -341,6 +361,25 @@ impl UploadLease {
     }
 }
 
+/// A chunk of a disc file of a run whose files go up in chunks, or the
+/// question which of them are held. The size is one the pass allows and the
+/// chunks are the file's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkLease {
+    upload: UploadLease,
+    size: u64,
+}
+
+impl ChunkLease {
+    pub fn upload(&self) -> &UploadLease {
+        &self.upload
+    }
+    /// The size of the whole file.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
 /// A run this worker was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassLease {
@@ -378,6 +417,22 @@ pub enum Authorized {
         offset: u64,
     },
     UploadFinish {
+        upload: UploadLease,
+    },
+    /// Which of `count` chunks from `from` the core holds; it answers with
+    /// [`ChunkMap::window`].
+    HeldChunks {
+        file: ChunkLease,
+        from: u32,
+        count: u32,
+    },
+    /// A chunk; see [`Leases::admit_chunk`].
+    UploadChunk {
+        file: ChunkLease,
+        index: u32,
+    },
+    /// The finish of a file sent in chunks; see [`Leases::accept_chunks`].
+    FinishChunks {
         upload: UploadLease,
     },
     Report {
@@ -443,6 +498,7 @@ impl Leases {
                 size: g.size,
                 budget: g.output_budget,
                 runs: HashMap::new(),
+                chunked: HashSet::new(),
                 bytes: 0,
                 targets: HashMap::new(),
                 pending: 0,
@@ -488,6 +544,21 @@ impl Leases {
                 .is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
+    /// Authorize a validated disc read or title read whose files go up in
+    /// chunks ([`crate::chunks`]), for a pass pushed with `resume`. As
+    /// [`allow_disc_read`](Self::allow_disc_read) and
+    /// [`allow_title_pass`](Self::allow_title_pass) would grant it, and only
+    /// for a worker that announced it.
+    pub fn allow_resumed_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical) -> bool {
+        let Some(targets) = Some(optical)
+            .filter(|o| o.resume_reads && o.contract == crate::checkin::OPTICAL_CONTRACT && crate::chunks::resumable(spec))
+            .and_then(|o| Self::pass_targets(spec, Some(o), false))
+        else {
+            return false;
+        };
+        self.allow(worker, job, run, targets, true)
+    }
+
     /// The targets a validated pass opens, given whether the worker reads
     /// discs and makes previews; `None` when it opens none.
     fn pass_targets(spec: &PassSpec, optical: Option<&crate::checkin::Optical>, previews: bool) -> Option<RunTargets> {
@@ -513,13 +584,17 @@ impl Leases {
     }
 
     fn allow_targets(&self, worker: &str, job: &str, run: u32, targets: RunTargets) -> bool {
+        self.allow(worker, job, run, targets, false)
+    }
+
+    fn allow(&self, worker: &str, job: &str, run: u32, targets: RunTargets, chunked: bool) -> bool {
         if run >= crate::api::MAX_RUNS {
             return false;
         }
         let mut st = self.lock();
         let Some(j) = st.workers.get_mut(worker).and_then(|w| w.jobs.get_mut(job)) else { return false };
         if let Some(existing) = j.runs.get(&run) {
-            return existing == &targets;
+            return existing == &targets && j.chunked.contains(&run) == chunked;
         }
         let drive = j.handle.is_empty() && j.size == 0 && j.runs.is_empty();
         let valid = match &targets {
@@ -532,6 +607,9 @@ impl Leases {
         };
         if valid {
             j.runs.insert(run, targets);
+            if chunked {
+                j.chunked.insert(run);
+            }
         }
         valid
     }
@@ -596,6 +674,16 @@ impl Leases {
                 .map(|(j, l)| SourceLease { key: key(j, l), handle: l.handle.clone(), size: l.size })
                 .ok_or_else(unknown)
         };
+        let file = |j: &str, target: Target, size: u64| {
+            let (j, l) = job(j)?;
+            if !l.allows(target) || !l.chunked(target) {
+                return Err(unknown());
+            }
+            if !l.file_length(target).is_some_and(|length| length.fits(size)) {
+                return Err(LinkError::new(ErrorKind::UploadQuota, "not the listed disc file length, or past the title cap"));
+            }
+            Ok(ChunkLease { upload: UploadLease { key: key(j, l), target }, size })
+        };
         Ok(match route {
             Route::CheckIn => Authorized::CheckIn,
             Route::Heartbeat => Authorized::Heartbeat,
@@ -611,7 +699,7 @@ impl Leases {
             Route::Crcs { handle } => Authorized::Crcs { source: source(&handle)? },
             Route::UploadBlock { job: j, target, offset } => {
                 let (j, l) = job(&j)?;
-                if !l.allows(target) {
+                if !l.allows(target) || l.chunked(target) {
                     return Err(unknown());
                 }
                 Authorized::UploadBlock { upload: UploadLease { key: key(j, l), target }, offset }
@@ -621,8 +709,11 @@ impl Leases {
                 if !l.allows(target) {
                     return Err(unknown());
                 }
-                Authorized::UploadFinish { upload: UploadLease { key: key(j, l), target } }
+                let upload = UploadLease { key: key(j, l), target };
+                if l.chunked(target) { Authorized::FinishChunks { upload } } else { Authorized::UploadFinish { upload } }
             }
+            Route::HeldChunks { job, target, size, from, count } => Authorized::HeldChunks { file: file(&job, target, size)?, from, count },
+            Route::UploadChunk { job, target, size, index } => Authorized::UploadChunk { file: file(&job, target, size)?, index },
             Route::Report { job: j, run } => {
                 let (j, l) = job(&j)?;
                 if !l.runs.contains_key(&run) {
@@ -747,6 +838,102 @@ impl Leases {
         Ok(Block { state: self.state.clone(), up: up.clone(), offset, done: false })
     }
 
+    /// Admit chunk `index` of `file`, sent with a body of `len` bytes, for
+    /// writing. Refused as `LINK_BUSY` while the same chunk, or
+    /// [`MAX_CHUNKS_IN_FLIGHT`] of the file, are being written or its finish
+    /// is being checked, as `LINK_UPLOAD_COMMITTED` once it was accepted, and
+    /// as `LINK_UPLOAD_OFFSET` when `len` is not the chunk's length. The chunk
+    /// is free again when the value is dropped, so drop it only once nothing
+    /// more is written for it and the map says what became of it. Being
+    /// admitted is no leave to write later: the caller takes the file's lock
+    /// and asks [`ChunkWrite::stands`] before it touches the file.
+    pub fn admit_chunk(&self, file: &ChunkLease, index: u32, len: u64) -> Result<ChunkWrite, LinkError> {
+        let per_worker = self.limits.per_worker;
+        let up = &file.upload;
+        if crate::chunks::chunk_span(file.size, index).is_none_or(|(_, n)| n != len) {
+            return Err(LinkError::new(ErrorKind::UploadOffset, format!("chunk {index} of {len} bytes")));
+        }
+        let mut st = self.lock();
+        let WorkerLeases { jobs, bytes: worker_bytes } = st.workers.get_mut(&up.key.worker).ok_or_else(unknown)?;
+        let j = jobs.get_mut(&up.key.job).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
+        // As many targets as the pass has files, so their count is bounded.
+        let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
+        match t.phase {
+            Phase::Open => {}
+            Phase::Sealed => return Err(LinkError::new(ErrorKind::Busy, "the file's finish is being checked")),
+            Phase::Committed => return Err(LinkError::new(ErrorKind::UploadCommitted, "the file was already accepted")),
+            Phase::Failed => return Err(mismatch("the target is no longer open")),
+        }
+        if t.writing.contains(&index) || t.writing.len() >= MAX_CHUNKS_IN_FLIGHT || (t.bytes != file.size && !t.writing.is_empty()) {
+            return Err(LinkError::new(ErrorKind::Busy, "the chunk, or as many as are taken at once, are being written"));
+        }
+        // The file counts whole from its first chunk on.
+        let others = *worker_bytes - t.bytes;
+        if others.checked_add(file.size).is_none_or(|n| n > per_worker) {
+            return Err(LinkError::new(ErrorKind::UploadQuota, "the worker's upload budget"));
+        }
+        *worker_bytes = others + file.size;
+        j.bytes = j.bytes - t.bytes + file.size;
+        t.bytes = file.size;
+        t.writing.insert(index);
+        Ok(ChunkWrite { state: self.state.clone(), up: up.clone(), index })
+    }
+
+    /// Accept the finish of a file sent in chunks, in the one order that
+    /// cannot accept bytes nobody verified:
+    ///
+    /// 1. the target is sealed, so this lease admits no chunk of it any more
+    ///    (`LINK_BUSY` while one is still being written);
+    /// 2. `lock` takes the core's own lock on the file, the one its writers
+    ///    hold, and keeps it until the end;
+    /// 3. the map is read under it and checked: `LINK_UPLOAD_INCOMPLETE` while
+    ///    a chunk is missing (no map, or one of another size, holds none),
+    ///    `LINK_UPLOAD_MISMATCH` when the chunks do not give the finish's
+    ///    BLAKE3;
+    /// 4. the lease is checked once more and [`HeldFile::accept`] runs under
+    ///    the lease lock.
+    ///
+    /// A writer that was admitted under a lease that ended waits at the file's
+    /// lock, and [`ChunkWrite::stands`] then refuses it. The target is open
+    /// again after a refusal: the chunks still stand. The finish's CRC64 is
+    /// not checked: each chunk's hash was. Blocks on the file's lock, so call
+    /// it off the async runtime, and never while holding that lock.
+    pub fn accept_chunks<F: HeldFile>(&self, up: &UploadLease, fin: &UploadFinish, lock: impl FnOnce() -> Result<F, LinkError>) -> Result<(), LinkError> {
+        let sealed = self.seal_chunks(up, fin)?;
+        let file = lock()?;
+        let held = file.map()?.or_else(|| ChunkMap::new(0)).filter(|h| h.size() == fin.size);
+        // Joining a large file's hashes is work not to do under the lease lock.
+        match held.as_ref().and_then(ChunkMap::root) {
+            None => return Err(LinkError::new(ErrorKind::UploadIncomplete, "chunks of the file are missing")),
+            Some(root) if Some(root) != fin.blake3 => return Err(mismatch("the chunks do not give the finish's BLAKE3")),
+            Some(_) => {}
+        }
+        self.commit(sealed, || file.accept())
+    }
+
+    /// Close a chunked target to chunks until the seal is committed or dropped.
+    fn seal_chunks(&self, up: &UploadLease, fin: &UploadFinish) -> Result<Sealed, LinkError> {
+        let mut st = self.lock();
+        let j =
+            st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
+        if !j.chunked(up.target) || !j.file_length(up.target).is_some_and(|l| l.fits(fin.size)) || fin.blake3.is_none() {
+            return Err(mismatch("disc finish needs the listed length or a size within the title cap, and a digest"));
+        }
+        let t = j.targets.entry(up.target).or_insert_with(TargetState::new);
+        match t.phase {
+            Phase::Open => {}
+            Phase::Sealed => return Err(LinkError::new(ErrorKind::Busy, "the target's finish is still being checked")),
+            Phase::Committed => return Err(LinkError::new(ErrorKind::UploadCommitted, "the target was already committed")),
+            Phase::Failed => return Err(mismatch("the target is no longer open")),
+        }
+        if !t.writing.is_empty() {
+            return Err(LinkError::new(ErrorKind::Busy, "a chunk is still being written"));
+        }
+        t.received = fin.size;
+        t.phase = Phase::Sealed;
+        Ok(Sealed { state: self.state.clone(), up: up.clone(), size: fin.size, done: false })
+    }
+
     /// Check a finish against what the target received: every byte below
     /// `size` written, no block ever admitted past it, no block in flight.
     /// The target
@@ -804,13 +991,14 @@ impl Leases {
     pub fn commit<T>(&self, mut sealed: Sealed, rename: impl FnOnce() -> Result<T, LinkError>) -> Result<T, LinkError> {
         let mut st = self.lock();
         sealed.done = true;
-        let t = st
+        let j = st
             .workers
             .get_mut(&sealed.up.key.worker)
             .and_then(|w| w.jobs.get_mut(&sealed.up.key.job))
             .filter(|j| j.generation == sealed.up.key.generation)
-            .and_then(|j| j.targets.get_mut(&sealed.up.target))
             .ok_or_else(unknown)?;
+        let failed = if j.chunked(sealed.up.target) { Phase::Open } else { Phase::Failed };
+        let t = j.targets.get_mut(&sealed.up.target).ok_or_else(unknown)?;
         if t.phase != Phase::Sealed {
             return Err(mismatch("the target is not sealed"));
         }
@@ -820,7 +1008,7 @@ impl Leases {
                 Ok(v)
             }
             Err(e) => {
-                t.phase = Phase::Failed;
+                t.phase = failed;
                 Err(e)
             }
         }
@@ -830,9 +1018,67 @@ impl Leases {
 fn fail_target(state: &Mutex<State>, up: &UploadLease, phase_from: &[Phase]) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(j) = st.workers.get_mut(&up.key.worker).and_then(|w| w.jobs.get_mut(&up.key.job)).filter(|j| j.generation == up.key.generation)
-        && j.targets.get(&up.target).is_some_and(|t| phase_from.contains(&t.phase))
+        && let chunked = j.chunked(up.target)
+        && let Some(t) = j.targets.get_mut(&up.target).filter(|t| phase_from.contains(&t.phase))
     {
-        j.fail_target(&up.target);
+        if chunked {
+            t.phase = Phase::Open;
+        } else {
+            j.fail_target(&up.target);
+        }
+    }
+}
+
+/// An admitted chunk being written; see [`Leases::admit_chunk`].
+#[must_use = "the chunk is free again once this is dropped"]
+pub struct ChunkWrite {
+    state: Arc<Mutex<State>>,
+    up: UploadLease,
+    index: u32,
+}
+
+impl ChunkWrite {
+    /// Whether the chunk may still be written: its lease stands and its
+    /// target is open, `LINK_LEASE_UNKNOWN` otherwise. Ask it while holding the
+    /// file's lock, before anything of the file is changed, and keep the lock
+    /// until the chunk is in the map: a lease that ends after that cannot have
+    /// its successor accept the file in between.
+    pub fn stands(&self) -> Result<(), LinkError> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.workers
+            .get(&self.up.key.worker)
+            .and_then(|w| w.jobs.get(&self.up.key.job))
+            .filter(|j| j.generation == self.up.key.generation)
+            .and_then(|j| j.targets.get(&self.up.target))
+            .filter(|t| t.phase == Phase::Open && t.writing.contains(&self.index))
+            .map(drop)
+            .ok_or_else(unknown)
+    }
+}
+
+/// A file sent in chunks as the core holds it, with the lock its writers take
+/// held for as long as the value lives; see [`Leases::accept_chunks`].
+pub trait HeldFile {
+    /// Its map, `None` when nothing of it is held. A map that cannot be read
+    /// is an error and not `None`.
+    fn map(&self) -> Result<Option<ChunkMap>, LinkError>;
+    /// Make it the accepted file. Runs under the lease lock, so it is short:
+    /// a rename. A file accepted before is accepted again.
+    fn accept(self) -> Result<(), LinkError>;
+}
+
+impl Drop for ChunkWrite {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = st
+            .workers
+            .get_mut(&self.up.key.worker)
+            .and_then(|w| w.jobs.get_mut(&self.up.key.job))
+            .filter(|j| j.generation == self.up.key.generation)
+            .and_then(|j| j.targets.get_mut(&self.up.target))
+        {
+            t.writing.remove(&self.index);
+        }
     }
 }
 
@@ -1032,6 +1278,9 @@ pub async fn take_worker_report<H: Handler + ?Sized>(
         | Authorized::UploadBlock { .. }
         | Authorized::UploadFinish { .. }
         | Authorized::Report { .. }
+        | Authorized::HeldChunks { .. }
+        | Authorized::UploadChunk { .. }
+        | Authorized::FinishChunks { .. }
         | Authorized::KeyFile { .. } => return None,
     })
 }
@@ -1201,7 +1450,7 @@ mod tests {
         use crate::messages::{Push, PushReader, encode_push};
         let spec: PassSpec = serde_json::from_str(json).unwrap();
         spec.validate().unwrap();
-        let push = Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec.clone()), keep_from: None, mapped: None };
+        let push = Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
         let mut r = PushReader::default();
         r.feed(&encode_push(&push, &[]).unwrap());
         assert_eq!(r.next_push().unwrap(), Some((push, Bytes::new())));
@@ -1376,6 +1625,88 @@ mod tests {
         assert!(l.allow_title_pass(W, "scan", 0, &scan, &optical));
         assert!(l.authorize(W, Route::UploadFinish { job: "scan".into(), target: Target::Title { run: 0, index: 0 } }).is_err());
         assert!(!l.allow_title_pass(W, "scan", 1, &read, &optical), "one drive run per lease");
+    }
+
+    /// A resumed read opens only the chunk routes, and only for a worker that
+    /// announced it; each chunk has one writer, and a file is sealed when the
+    /// core's own map of it gives the finish's BLAKE3.
+    #[test]
+    fn a_resumed_read_takes_chunks_and_nothing_else() {
+        use crate::chunks::{CHUNK, chunk_hash};
+        let size = 2 * CHUNK + 3;
+        let mut optical = crate::checkin::tests::optical();
+        let read = optical_spec(&format!(
+            r#"{{"kind":"disc_read","disc_read":{{"readers":["free_mkv"],"files":[{{"path":"BDMV/STREAM/00001.m2ts","length":{size}}},{{"path":"BDMV/STREAM/00002.m2ts","length":0}}]}}}}"#
+        ));
+        let l = leases();
+        l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: size });
+        assert!(!l.allow_resumed_read(W, "read", 0, &read, &optical), "the worker did not announce it");
+        optical.resume_reads = true;
+        assert!(!l.allow_resumed_read(W, "read", 0, &optical_spec(r#"{"kind":"disc_navigation"}"#), &optical));
+        assert!(l.allow_resumed_read(W, "read", 0, &read, &optical));
+        assert!(l.allow_resumed_read(W, "read", 0, &read, &optical), "the same grant again");
+        assert!(!l.allow_disc_read(W, "read", 0, &read, &optical), "a run is of one form");
+
+        let kind = |r: Result<(), LinkError>| r.unwrap_err().kind();
+        let target = |index| Target::Disc { run: 0, index };
+        let chunk = |size, index| Route::UploadChunk { job: "read".into(), target: target(0), size, index };
+        assert_eq!(kind(l.authorize(W, Route::UploadBlock { job: "read".into(), target: target(0), offset: 0 }).map(drop)), ErrorKind::LeaseUnknown);
+        assert_eq!(kind(l.authorize(W, chunk(size + 1, 0)).map(drop)), ErrorKind::UploadQuota, "not the listed length");
+        assert_eq!(kind(l.authorize("worker-b", chunk(size, 0)).map(drop)), ErrorKind::LeaseUnknown);
+        let Authorized::UploadChunk { file, index: 1 } = l.authorize(W, chunk(size, 1)).unwrap() else { panic!() };
+        let Authorized::FinishChunks { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target: target(0) }).unwrap() else { panic!() };
+
+        let data = vec![5; size as usize];
+        let mut held = ChunkMap::new(size).unwrap();
+        for i in 0..2 {
+            held.set(i, chunk_hash(size, i, &data[(u64::from(i) * CHUNK) as usize..][..CHUNK as usize]));
+        }
+        /// A core's file whose rename goes as told.
+        struct Mapped(Option<ChunkMap>, Result<(), LinkError>);
+        impl HeldFile for Mapped {
+            fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+                Ok(self.0.clone())
+            }
+            fn accept(self) -> Result<(), LinkError> {
+                self.1
+            }
+        }
+        let finish = |up: &UploadLease, fin: &UploadFinish, held: Option<&ChunkMap>| l.accept_chunks(up, fin, || Ok(Mapped(held.cloned(), Ok(()))));
+        let mut fin = UploadFinish { size, crc: 0, blake3: Some([0; 32]) };
+        assert_eq!(kind(l.admit_chunk(&file, 2, 4).map(drop)), ErrorKind::UploadOffset);
+        let writing = l.admit_chunk(&file, 2, 3).unwrap();
+        writing.stands().unwrap();
+        assert_eq!(kind(l.admit_chunk(&file, 2, 3).map(drop)), ErrorKind::Busy, "one writer per chunk");
+        assert_eq!(l.upload_counts(W, "read").unwrap().bytes, size);
+        assert_eq!(kind(l.accept_chunks(&upload, &fin, || -> Result<Mapped, _> { panic!("a file being written is not locked") })), ErrorKind::Busy);
+        drop(writing);
+        assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::UploadIncomplete);
+        assert_eq!(kind(finish(&upload, &fin, None)), ErrorKind::UploadIncomplete);
+        held.set(2, chunk_hash(size, 2, &[5; 3]));
+        assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::UploadMismatch);
+        fin.blake3 = Some(crate::blake3_digest(&data));
+        // The file is closed to chunks before its map is read. A lock, a map
+        // or a rename that fails leaves the chunks standing.
+        let refused = l.accept_chunks(&upload, &fin, || -> Result<Mapped, _> {
+            assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::Busy);
+            assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::Busy);
+            Err(LinkError::new(ErrorKind::StoreFailed, "lock"))
+        });
+        assert_eq!(kind(refused), ErrorKind::StoreFailed);
+        let refused = l.accept_chunks(&upload, &fin, || Ok(Mapped(Some(held.clone()), Err(LinkError::new(ErrorKind::StoreFull, "rename")))));
+        assert_eq!(kind(refused), ErrorKind::StoreFull);
+        finish(&upload, &fin, Some(&held)).unwrap();
+        assert_eq!(kind(finish(&upload, &fin, Some(&held))), ErrorKind::UploadCommitted);
+        assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::UploadCommitted);
+
+        // An empty file has no chunk to hold, and needs no map.
+        let Authorized::FinishChunks { upload: empty } = l.authorize(W, Route::UploadFinish { job: "read".into(), target: target(1) }).unwrap() else {
+            panic!()
+        };
+        let fin = UploadFinish { size: 0, crc: 0, blake3: Some(crate::blake3_digest(b"")) };
+        finish(&empty, &fin, None).unwrap();
+        l.end(W, "read");
+        assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::LeaseUnknown);
     }
 
     /// A key file is fetched only by the worker it was announced to, only

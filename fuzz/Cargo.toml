@@ -136,6 +136,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "chunk_maps"
+path = "fuzz_targets/chunk_maps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "menu_render"
 path = "fuzz_targets/menu_render.rs"
 test = false

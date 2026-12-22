@@ -110,7 +110,7 @@ fn job_push(handle: &str, data: &Bytes) -> (Push, Vec<u8>) {
 
 /// Runs `run` and collects its uploads and report.
 async fn run_pass(core: &TestCore, c: &Composed, run: u32, keep_from: Option<u64>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
-    let pass = Push::Pass { job: "job-1".into(), run, spec: Box::new(c.spec.clone()), keep_from, mapped: None };
+    let pass = Push::Pass { job: "job-1".into(), run, spec: Box::new(c.spec.clone()), keep_from, mapped: None, resume: None };
     core.push(&pass, &[]).await.unwrap();
     let mut files = vec![];
     let report = core
@@ -191,7 +191,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
         core.hold_job("job-1");
         let (job, att) = job_push("src-1", &data);
         core.push(&job, &att).await.unwrap();
-        core.push(&Push::Pass { job: "job-1".into(), run: 1, spec: Box::new(c.spec), keep_from: None, mapped: None }, &[]).await.unwrap();
+        core.push(&Push::Pass { job: "job-1".into(), run: 1, spec: Box::new(c.spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
         core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { job, .. } if job == "job-1").then_some(())).await.expect("encode uploading");
 
         let payload = vec![0x2a; scryer_transcode_link::api::UPLOAD_BLOCK + 1];
@@ -235,6 +235,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
             run,
             keep_from: None,
             mapped: None,
+            resume: None,
             spec: Box::new(PassSpec {
                 kind: PassKind::DiscNavigation,
                 source: None,
@@ -348,7 +349,7 @@ async fn a_composed_pass_runs_end_to_end() {
     let other =
         Push::Job { resource: None, drive: None, job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
     core.push(&other, &[]).await.unwrap();
-    core.push(&Push::Pass { job: "job-2".into(), run: 7, spec: Box::new(c.spec.clone()), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { job: "job-2".into(), run: 7, spec: Box::new(c.spec.clone()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     // The refusal and the report travel on different streams; either may come first.
     let (mut refusal, mut stray) = (None, None);
     core.wait_for(LIMIT, |e| {

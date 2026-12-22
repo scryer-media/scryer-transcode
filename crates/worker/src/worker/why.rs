@@ -110,6 +110,8 @@ pub(super) enum Why {
     Room { need: u64, free: Option<u64> },
     /// The run's folder for the reader could not be made empty.
     Folder(io::ErrorKind),
+    /// Another pass used the kept read for as long as this one waited.
+    KeptInUse,
     /// The upload of a listed file did not complete.
     Upload { index: u32, error: UploadError },
     /// A sent file could not be removed from the reader's folder.
@@ -141,6 +143,7 @@ impl fmt::Display for Why {
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
             Self::Room { need, free: None } => write!(f, "the scratch folder's free space cannot be read and the read needs {need} bytes"),
             Self::Folder(kind) => write!(f, "the reader's folder could not be cleared ({kind})"),
+            Self::KeptInUse => f.write_str("another pass still uses what was kept of this read"),
             Self::Upload { index, error } => write!(f, "listed file {index} could not be sent: {error}"),
             Self::Kept { path, kind, .. } => write!(f, "{path} was sent but could not be removed from scratch ({kind})"),
             Self::Damage { known, bytes, unknown } => {
@@ -193,6 +196,7 @@ impl Why {
             }
             Self::Room { need, free } => ReadCause { expected_bytes: Some(*need), actual_bytes: *free, ..of(ReadCauseKind::ScratchRoom) },
             Self::Folder(_) => of(ReadCauseKind::ScratchFolder),
+            Self::KeptInUse => of(ReadCauseKind::KeptInUse),
             Self::Upload { index, error } => ReadCause { file: Some(*index), upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
             Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
@@ -350,6 +354,7 @@ mod tests {
             (Why::Room { need: 9, free: Some(3) }, ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::ScratchRoom) }),
             (Why::Room { need: 9, free: None }, ReadCause { expected_bytes: Some(9), ..of(ReadCauseKind::ScratchRoom) }),
             (Why::Folder(io::ErrorKind::PermissionDenied), of(ReadCauseKind::ScratchFolder)),
+            (Why::KeptInUse, of(ReadCauseKind::KeptInUse)),
             (Why::Upload { index: 2, error: refused }, ReadCause { file: Some(2), upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),
             (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),

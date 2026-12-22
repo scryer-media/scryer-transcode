@@ -57,6 +57,7 @@ async fn navigate() -> Result<()> {
         run: 1,
         keep_from: None,
         mapped: None,
+        resume: None,
         spec: Box::new(PassSpec {
             kind: PassKind::DiscNavigation,
             source: None,

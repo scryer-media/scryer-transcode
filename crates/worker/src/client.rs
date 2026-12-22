@@ -4,6 +4,7 @@ use crate::LockExt;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::bail;
@@ -12,6 +13,7 @@ use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_READ, REASON_HEADER, RECEIVED_HEADER, Route, Target, UPLOAD_BLOCK, crc_header_value, parse_crc_header,
     parse_keep_from_header, parse_reason_header, parse_received_header,
 };
+use scryer_transcode_link::chunks::{CHUNK, CHUNK_HASH_HEADER, ChunkMap, Hash, MAX_WINDOW, MAX_WINDOW_BYTES, chunk_hash, chunk_span, hash_header_value};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::messages::UploadFinish;
@@ -29,6 +31,20 @@ use tokio_util::sync::CancellationToken;
 pub const UPLOADS_IN_FLIGHT: usize = 4;
 /// Largest answer to a request that carries no data back.
 const SMALL_ANSWER: usize = 4096;
+
+/// How often a file's upload asks what the core holds before it gives up.
+const ASKS: u32 = 4;
+/// How often a chunk is sent that the core finds changed each time.
+const SPOILT_SENDS: u32 = 5;
+
+/// What chunked uploads sent and did not have to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Chunks sent, each time one was.
+    pub sent: u64,
+    /// Chunks the core already held.
+    pub held: u64,
+}
 
 /// One upload block: where it starts in its target, its bytes and their
 /// CRC64-NVMe.
@@ -136,12 +152,23 @@ pub enum SendError {
     Connection(ErrorKind),
     /// What was to be sent could not be read.
     Source(std::io::ErrorKind),
+    /// What was to be sent is not what was kept.
+    Damaged,
     Stopped,
     /// A fault of the worker's own.
     Internal,
 }
 
 impl SendError {
+    /// Whether the same send may go through later: the connection was lost,
+    /// or the core gave no answer or a busy one.
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Busy(_) | Self::TimedOut | Self::Connection(_) => true,
+            Self::Refused(_) | Self::Source(_) | Self::Damaged | Self::Stopped | Self::Internal => false,
+        }
+    }
+
     /// How one send failed: the link's kind of it.
     fn of(e: &anyhow::Error) -> Self {
         match e.downcast_ref::<LinkError>().map(LinkError::kind) {
@@ -160,6 +187,7 @@ impl std::fmt::Display for SendError {
             Self::TimedOut => f.write_str("the core did not answer in time"),
             Self::Connection(kind) => write!(f, "the connection failed ({})", kind.code()),
             Self::Source(kind) => write!(f, "it could not be read ({kind})"),
+            Self::Damaged => f.write_str("the kept copy is damaged"),
             Self::Stopped => f.write_str("the worker stopped sending"),
             Self::Internal => f.write_str("the worker failed while sending it"),
         }
@@ -171,8 +199,10 @@ impl std::error::Error for SendError {}
 /// The request of an upload that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sending {
-    /// The block at this offset.
+    /// The block or chunk at this offset.
     Block(u64),
+    /// The question which chunks from this one on the core holds.
+    Ask(u32),
     /// The finish, of this many bytes.
     Finish(u64),
 }
@@ -193,6 +223,7 @@ impl UploadError {
     pub fn fault(&self) -> UploadFault {
         let stage = match self.sending {
             Sending::Block(_) => UploadStage::Block,
+            Sending::Ask(_) => UploadStage::Ask,
             Sending::Finish(_) => UploadStage::Finish,
         };
         let of = |kind| UploadFault { stage, kind, status: None, reason: None };
@@ -203,6 +234,7 @@ impl UploadError {
             SendError::TimedOut => of(UploadFaultKind::TimedOut),
             SendError::Connection(kind) => UploadFault { reason: Some(kind), ..of(UploadFaultKind::ConnectionFailed) },
             SendError::Source(_) => of(UploadFaultKind::SourceUnreadable),
+            SendError::Damaged => of(UploadFaultKind::SourceDamaged),
             SendError::Stopped => of(UploadFaultKind::Stopped),
             SendError::Internal => of(UploadFaultKind::WorkerFailed),
         }
@@ -213,6 +245,7 @@ impl std::fmt::Display for UploadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.sending {
             Sending::Block(offset) => write!(f, "the block at byte {offset}: {}", self.error),
+            Sending::Ask(chunk) => write!(f, "asking what the core holds from chunk {chunk}: {}", self.error),
             Sending::Finish(size) => write!(f, "the finish of {size} bytes: {}", self.error),
         }
     }
@@ -271,7 +304,7 @@ impl Link {
     pub async fn call(&self, route: &Route, headers: &[(&str, String)], body: Bytes, max: usize) -> anyhow::Result<Answer> {
         // Source and output data are bounded by progress only; everything
         // else by the request bound as a whole too.
-        if matches!(route, Route::Read { .. } | Route::UploadBlock { .. }) {
+        if matches!(route, Route::Read { .. } | Route::UploadBlock { .. } | Route::UploadChunk { .. }) {
             return Ok(self.exchange(route.method(), &route.path(), headers, body, max).await?);
         }
         self.bounded(route.method(), &route.path(), route_name(route), headers, body, max).await
@@ -677,6 +710,195 @@ impl Links {
         self.finish_with(job, target, UploadFinish { size, crc, blake3 }, stop, limit).await
     }
 
+    /// Send the chunks of a kept file that the core does not hold verified
+    /// with the same hash, several in flight, then its finish. What the core
+    /// holds is asked first, and again when it says at the finish that chunks
+    /// are missing (a core that restarted may have forgotten its latest).
+    /// Each chunk is checked against its hash in `kept` before it leaves: one
+    /// that is not what was read from the disc ends the upload
+    /// [`SendError::Damaged`]. So does a chunk to send without `file`, which is
+    /// `None` when the core accepted the file earlier and its data is gone
+    /// from here. `tally` counts as it goes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_chunks(
+        self: &Arc<Self>,
+        job: &str,
+        target: Target,
+        file: Option<Arc<std::fs::File>>,
+        kept: Arc<ChunkMap>,
+        crc: u64,
+        tally: &mut Tally,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<(), UploadError> {
+        let r = self.send_kept(job, target, file, kept, crc, tally, stop, limit).await;
+        if r.is_err() {
+            metrics::m::upload_failures().inc();
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_kept(
+        self: &Arc<Self>,
+        job: &str,
+        target: Target,
+        file: Option<Arc<std::fs::File>>,
+        kept: Arc<ChunkMap>,
+        crc: u64,
+        tally: &mut Tally,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<(), UploadError> {
+        let size = kept.size();
+        let failed = |error| UploadError { sending: Sending::Finish(size), error };
+        let blake3 = Some(kept.root().ok_or(failed(SendError::Damaged))?);
+        for round in 0..ASKS {
+            let missing = kept.missing_from(&self.held_chunks(job, target, size, stop, limit).await?);
+            if round == 0 {
+                tally.held += u64::from(kept.chunks()) - missing.len() as u64;
+            }
+            let none_missing = missing.is_empty();
+            if file.is_none() && !none_missing {
+                return Err(failed(SendError::Damaged));
+            }
+            let mut missing = missing.into_iter();
+            let mut puts = JoinSet::new();
+            loop {
+                while puts.len() < UPLOADS_IN_FLIGHT
+                    && let Some(index) = missing.next()
+                {
+                    let Some(file) = file.clone() else { break };
+                    let (me, job, stop, kept) = (self.clone(), job.to_string(), stop.clone(), kept.clone());
+                    puts.spawn(async move { me.send_chunk(&job, target, file, &kept, index, &stop, limit).await });
+                }
+                match puts.join_next().await {
+                    None => break,
+                    Some(sent) => tally.sent += sent.map_err(|_| failed(SendError::Internal))??,
+                }
+            }
+            match self.finish_with(job, target, UploadFinish { size, crc, blake3 }, stop, limit).await {
+                Ok(_) => return Ok(()),
+                // Chunks went missing, or others took their place.
+                Err(UploadError { error: SendError::Refused(a), .. })
+                    if matches!(a.reason, Some(ErrorKind::UploadIncomplete | ErrorKind::UploadMismatch)) && !(none_missing && round > 0) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(failed(SendError::Refused(Refusal { status: 409, reason: Some(ErrorKind::UploadIncomplete) })))
+    }
+
+    /// Which chunks of `target` the core holds verified, and their hashes.
+    async fn held_chunks(&self, job: &str, target: Target, size: u64, stop: &CancellationToken, limit: Duration) -> Result<ChunkMap, UploadError> {
+        let mut held = ChunkMap::new(size).ok_or(UploadError { sending: Sending::Ask(0), error: SendError::Internal })?;
+        let mut from = 0;
+        while from < held.chunks() {
+            let count = MAX_WINDOW.min(held.chunks() - from);
+            let route = Route::HeldChunks { job: job.into(), target, size, from, count };
+            let failed = |error| UploadError { sending: Sending::Ask(from), error };
+            let body = Link::resend(
+                self,
+                stop,
+                &mut Patience::new(limit),
+                |link: Link| {
+                    let route = route.clone();
+                    async move { link.call(&route, &[], Bytes::new(), MAX_WINDOW_BYTES).await }
+                },
+                |a: &Answer| match a.status {
+                    200 => Settled::Done(a.body.clone()),
+                    _ if a.busy() => Settled::Again,
+                    _ => Settled::Refused,
+                },
+            )
+            .await
+            .map_err(failed)?;
+            held.take_window(from, count, &body).map_err(|e| failed(SendError::Connection(e.kind())))?;
+            from += count;
+        }
+        Ok(held)
+    }
+
+    /// Read, check and send one chunk until the core holds it. Returns how
+    /// many times it was sent.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_chunk(
+        &self,
+        job: &str,
+        target: Target,
+        file: Arc<std::fs::File>,
+        kept: &ChunkMap,
+        index: u32,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<u64, UploadError> {
+        let size = kept.size();
+        let failed = |error| UploadError::block(u64::from(index) * CHUNK, error);
+        let ((offset, len), hash) = chunk_span(size, index).zip(kept.get(index)).ok_or(failed(SendError::Internal))?;
+        let data = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0; len as usize];
+            read_exact_at(&file, &mut buf, offset)?;
+            std::io::Result::Ok((chunk_hash(size, index, &buf) == Some(hash)).then_some(buf))
+        })
+        .await
+        .map_err(|_| failed(SendError::Internal))?
+        .map_err(|e| failed(SendError::Source(e.kind())))?
+        .ok_or(failed(SendError::Damaged))?;
+        self.put_chunk(Route::UploadChunk { job: job.into(), target, size, index }, hash, Bytes::from(data), stop, limit).await.map_err(failed)
+    }
+
+    /// Send one chunk until the core holds it. A send that got no answer, or
+    /// a busy one, may have been taken: before the chunk goes again the core
+    /// is asked whether it holds it.
+    async fn put_chunk(&self, route: Route, hash: Hash, data: Bytes, stop: &CancellationToken, limit: Duration) -> Result<u64, SendError> {
+        let Route::UploadChunk { job, target, size, index } = &route else { return Err(SendError::Internal) };
+        let ask = Route::HeldChunks { job: job.clone(), target: *target, size: *size, from: *index, count: 1 };
+        // What a window of this one chunk is when the core holds it.
+        let held: Bytes = [&[1][..], &hash[..]].concat().into();
+        let (sent, perhaps_taken) = (AtomicU64::new(0), AtomicBool::new(false));
+        let mut spoilt = 0;
+        let len = data.len() as u64;
+        Link::resend(
+            self,
+            stop,
+            &mut Patience::new(limit),
+            |link: Link| {
+                let (route, ask, data, held) = (route.clone(), ask.clone(), data.clone(), held.clone());
+                let (sent, perhaps_taken) = (&sent, &perhaps_taken);
+                async move {
+                    if perhaps_taken.load(Ordering::Relaxed) {
+                        let a = link.call(&ask, &[], Bytes::new(), SMALL_ANSWER).await?;
+                        if !a.ok() {
+                            return Ok(a);
+                        }
+                        if a.body == held {
+                            return Ok(Answer { status: 204, body: Bytes::new(), ..a });
+                        }
+                    }
+                    perhaps_taken.store(true, Ordering::Relaxed);
+                    sent.fetch_add(1, Ordering::Relaxed);
+                    link.call(&route, &[(CHUNK_HASH_HEADER, hash_header_value(&hash))], data, SMALL_ANSWER).await
+                }
+            },
+            |a: &Answer| {
+                if a.status == 204 {
+                    return Settled::Done(());
+                }
+                // Changed on its way or on the core's disk: this chunk alone
+                // again, a few times.
+                if a.reason_is(ErrorKind::ChunkMismatch) {
+                    perhaps_taken.store(false, Ordering::Relaxed);
+                    spoilt += 1;
+                    return if spoilt < SPOILT_SENDS { Settled::Again } else { Settled::Refused };
+                }
+                if a.busy() { Settled::Again } else { Settled::Refused }
+            },
+        )
+        .await?;
+        metrics::m::upload_blocks().inc();
+        metrics::m::upload_bytes().add(len);
+        Ok(sent.into_inner())
+    }
+
     /// Post a pass report, sent again until the core answers it, or `stop`.
     /// Returns whether the core accepted it.
     pub async fn report(&self, job: &str, run: u32, body: Bytes, stop: &CancellationToken) -> anyhow::Result<bool> {
@@ -768,6 +990,8 @@ fn route_name(route: &Route) -> &'static str {
         Route::Control => "control",
         Route::Read { .. } => "read",
         Route::UploadBlock { .. } => "upload block",
+        Route::HeldChunks { .. } => "held chunks",
+        Route::UploadChunk { .. } => "upload chunk",
         Route::UploadFinish { .. } => "upload finish",
         Route::Crcs { .. } => "crcs",
         Route::Report { .. } => "report",
