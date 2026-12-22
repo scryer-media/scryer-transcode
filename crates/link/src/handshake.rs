@@ -378,7 +378,9 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
                 | ErrorKind::CheckinMismatch
                 | ErrorKind::NoticeInvalid
                 | ErrorKind::ChunkMismatch
-                | ErrorKind::UploadIncomplete => LinkError::new(kind, detail),
+                | ErrorKind::UploadIncomplete
+                | ErrorKind::StoreFull
+                | ErrorKind::StoreFailed => LinkError::new(kind, detail),
             });
         }
         return Err(proto_err("a hello refusal that the pinned core did not sign"));

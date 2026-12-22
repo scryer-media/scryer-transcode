@@ -89,6 +89,12 @@ pub mod codes {
     /// A finish for a file sent in chunks some of which the core does not
     /// hold: the worker asks which and sends them.
     pub const UPLOAD_INCOMPLETE: &str = "LINK_UPLOAD_INCOMPLETE";
+    /// The disk a core keeps a disc's files on is full. The worker stops with
+    /// this cause and keeps what it has for the next run.
+    pub const STORE_FULL: &str = "LINK_STORE_FULL";
+    /// The core could not read or write a disc's files on its own disk, for
+    /// another reason than room. The worker stops as for a full one.
+    pub const STORE_FAILED: &str = "LINK_STORE_FAILED";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -126,6 +132,8 @@ pub mod codes {
         NOTICE_INVALID,
         CHUNK_MISMATCH,
         UPLOAD_INCOMPLETE,
+        STORE_FULL,
+        STORE_FAILED,
     ];
 }
 
@@ -167,6 +175,8 @@ pub enum ErrorKind {
     NoticeInvalid,
     ChunkMismatch,
     UploadIncomplete,
+    StoreFull,
+    StoreFailed,
 }
 
 impl ErrorKind {
@@ -206,6 +216,8 @@ impl ErrorKind {
         Self::NoticeInvalid,
         Self::ChunkMismatch,
         Self::UploadIncomplete,
+        Self::StoreFull,
+        Self::StoreFailed,
     ];
 
     pub fn code(self) -> &'static str {
@@ -246,6 +258,8 @@ impl ErrorKind {
             Self::NoticeInvalid => NOTICE_INVALID,
             Self::ChunkMismatch => CHUNK_MISMATCH,
             Self::UploadIncomplete => UPLOAD_INCOMPLETE,
+            Self::StoreFull => STORE_FULL,
+            Self::StoreFailed => STORE_FAILED,
         }
     }
 
