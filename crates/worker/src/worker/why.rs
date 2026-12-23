@@ -10,8 +10,8 @@ use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleUnmapped};
-use scryer_transcode_optical::reader::Cause;
 use scryer_transcode_optical::reader::titles::ScanRefused;
+use scryer_transcode_optical::reader::{Cause, ImageFault};
 
 use super::in_tree::Unresolved;
 use crate::client::UploadError;
@@ -197,6 +197,8 @@ impl Why {
                 Cause::Exited(None) => of(ReadCauseKind::ReaderKilled),
                 Cause::NoEnd => of(ReadCauseKind::ReaderNoEnd),
                 Cause::NoTree => of(ReadCauseKind::ReaderNoTree),
+                Cause::Image(ImageFault::NotADisc | ImageFault::OtherLength | ImageFault::Incomplete) => of(ReadCauseKind::ImageUnreadable),
+                Cause::Image(ImageFault::Scratch(_)) => of(ReadCauseKind::ImageNotUnpacked),
                 Cause::TimedOut => of(ReadCauseKind::ScanTimedOut),
                 Cause::Scan(ScanRefused::TooLong) => of(ReadCauseKind::ScanTooLong),
                 Cause::Scan(ScanRefused::TooMany) => of(ReadCauseKind::ScanTooMany),
@@ -363,6 +365,8 @@ mod tests {
             (Why::Reader(Cause::Exited(None)), of(ReadCauseKind::ReaderKilled)),
             (Why::Reader(Cause::NoEnd), of(ReadCauseKind::ReaderNoEnd)),
             (Why::Reader(Cause::NoTree), of(ReadCauseKind::ReaderNoTree)),
+            (Why::Reader(Cause::Image(ImageFault::Incomplete)), of(ReadCauseKind::ImageUnreadable)),
+            (Why::Reader(Cause::Image(ImageFault::Scratch(std::io::ErrorKind::StorageFull))), of(ReadCauseKind::ImageNotUnpacked)),
             (Why::Reader(Cause::TimedOut), of(ReadCauseKind::ScanTimedOut)),
             (Why::Reader(Cause::Scan(ScanRefused::TooLong)), of(ReadCauseKind::ScanTooLong)),
             (Why::Reader(Cause::Scan(ScanRefused::TooMany)), of(ReadCauseKind::ScanTooMany)),

@@ -546,7 +546,9 @@ impl Leases {
     /// fresh lease per run. Repeating the same grant resumes its uploads.
     pub fn allow_pass(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, checkin: &crate::checkin::CheckIn) -> bool {
         let optical = checkin.optical.as_ref().filter(|o| !checkin.optical_off && o.contract == crate::checkin::OPTICAL_CONTRACT);
-        Self::pass_targets(spec, optical, checkin.previews, checkin.menu_text).is_some_and(|t| self.allow_targets(worker, job, run, t))
+        // A worker that cannot read page frames would leave them out unsaid.
+        let menu_text = checkin.menu_text && (checkin.menu_frames || spec.menu_text.as_ref().is_none_or(|t| t.frames.is_empty()));
+        Self::pass_targets(spec, optical, checkin.previews, menu_text).is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
     /// Authorize a validated disc read pass from the enabled optical

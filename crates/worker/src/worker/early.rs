@@ -175,7 +175,7 @@ impl Worker {
             menu = read;
             match found {
                 MenuFiles::Needs(paths) => wanted = paths,
-                MenuFiles::Found { clips, backgrounds } => break (menu.unsent(clips), menu.unsent(backgrounds)),
+                MenuFiles::Found { clips, backgrounds, .. } => break (menu.unsent(clips), menu.unsent(backgrounds)),
                 // Said to the core by the navigation it has, or drawn from
                 // the whole disc when it is there.
                 MenuFiles::NoMenu | MenuFiles::Unreadable => return None,

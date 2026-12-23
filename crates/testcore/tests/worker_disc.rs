@@ -81,7 +81,6 @@ impl Case {
     fn readers(self, gate: &FakeGate) -> Option<Vec<FakeReader>> {
         let mut free = FakeReader::new(ReaderKind::FreeMkv);
         let mut make = FakeReader::new(ReaderKind::MakeMkv);
-        make.dvd = false;
         match self {
             Case::Damage => {
                 free.faults.no_file_events = true;
@@ -683,7 +682,7 @@ impl Bench {
 /// its reader does not take each say why, typed and in one line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_without_a_reader_says_why_it_ended() {
-    let bench = Bench::start("no-reader-why", &[("VIDEO_TS/VIDEO_TS.IFO", b"navigation"), ("VIDEO_TS/VTS_01_1.VOB", b"first stream")], |_| {}).await;
+    let bench = Bench::start("no-reader-why", &[("VIDEO_TS/VIDEO_TS.IFO", b"navigation")], |_| {}).await;
     let of = ReadCause::new;
 
     let stale = DriveSource { generation: bench.source.generation + 1, ..bench.source.clone() };
@@ -702,7 +701,7 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
     assert!(report.detail.starts_with(why) && report.detail.ends_with("409 without a reason this worker knows"), "{}", report.detail);
     bench.release("unsent").await;
 
-    // The disc is a DVD, whose titles MakeMKV is not asked for.
+    // No stream file says what the disc is, so MakeMKV is not asked.
     let source = bench.fingerprinted().await;
     let report = bench.failed("scan", source, pass_of("scan", PassKind::DiscTitleScan, None)).await;
     let end = PassEnd::PassReaderUnavailable;
@@ -711,6 +710,56 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
     assert_eq!(report.read_cause, None);
     assert_eq!(report.detail, "MakeMKV ended PASS_READER_UNAVAILABLE: it cannot be used for this disc and was not started");
     bench.finish().await;
+}
+
+/// A DVD FreeMKV has no keys for is read by MakeMKV in the same pass, with
+/// nobody asked. Where MakeMKV is not registered, the pass ends with
+/// FreeMKV's word, and the attempt says what MakeMKV lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_falls_back_to_makemkv() {
+    const DVD: [(&str, &[u8]); 3] =
+        [("VIDEO_TS/VIDEO_TS.IFO", b"navigation"), ("VIDEO_TS/VTS_01_0.VOB", b"the menu"), ("VIDEO_TS/VTS_01_1.VOB", b"first stream")];
+    let read = DiscRead {
+        readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv],
+        files: DVD[1..].iter().map(|(path, bytes)| DiscFile { path: (*path).into(), length: bytes.len() as u64 }).collect(),
+    };
+    for registered in [true, false] {
+        let mut free = FakeReader::new(ReaderKind::FreeMkv);
+        free.faults.refuse = Some(PassEnd::PassReaderKeysMissing);
+        let mut make = FakeReader::new(ReaderKind::MakeMkv);
+        (make.ready, make.missing) = if registered { (true, ReaderMissing::None) } else { (false, ReaderMissing::Registration) };
+        make.faults.no_file_events = true;
+        let name = format!("dvd-falls-back-{registered}");
+        let bench = Bench::start(&name, &DVD, |cfg| cfg.optical.fake_readers = Some(vec![free, make])).await;
+        let core = &bench.core;
+        core.push(&job("read", bench.fingerprinted().await), &[]).await.unwrap();
+        core.wait_taken(LIMIT, "read").await.expect("the job is held");
+        core.push(&pass("read", Some(read.clone())), &[]).await.unwrap();
+        let mut sent = Vec::new();
+        let report = core
+            .wait_for(LIMIT, |e| match e {
+                Event::Uploaded { job, target: Target::Disc { index, .. }, data } if job == "read" => {
+                    sent.push((index, data.to_vec()));
+                    None
+                }
+                Event::Report { job, run: 1, report } if job == "read" => Some(report),
+                _ => None,
+            })
+            .await
+            .expect("the read's report");
+        let ends: Vec<_> = report.tried.iter().map(|t| (t.reader, t.end)).collect();
+        sent.sort();
+        if registered {
+            assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::MakeMkv)));
+            assert_eq!(sent, [(0, b"the menu".to_vec()), (1, b"first stream".to_vec())]);
+            assert_eq!(ends, [(ReaderKind::FreeMkv, PassEnd::PassReaderKeysMissing), (ReaderKind::MakeMkv, PassEnd::PassDone)]);
+        } else {
+            assert_eq!(report.end, PassEnd::PassReaderKeysMissing);
+            assert!(sent.is_empty());
+            assert_eq!(ends, [(ReaderKind::FreeMkv, PassEnd::PassReaderKeysMissing), (ReaderKind::MakeMkv, PassEnd::PassReaderRegistrationRequired)]);
+        }
+        bench.finish().await;
+    }
 }
 
 /// FreeMKV ends short of the disc's bytes and MakeMKV reads it after it:

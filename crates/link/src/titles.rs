@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use scryer_transcode_command::{MAX_DISC_NUMBER, MAX_READ_TITLES, MAX_TITLE_CLIPS, TitleRequest, TitleSource};
+use scryer_transcode_command::{MAX_DISC_NUMBER, MAX_DVD_TITLE, MAX_READ_TITLES, MAX_TITLE_CLIPS, TitleRequest, TitleSource};
 
 use crate::error::{ErrorKind, LinkError};
 use crate::read_cause::ReadCause;
@@ -26,7 +26,8 @@ pub const MAX_MAKEMKV_TITLE: u32 = 99_999;
 /// Largest `(n)` part number MakeMKV may put after a playlist's name.
 pub const MAX_SOURCE_PART: u32 = 999;
 
-/// Where MakeMKV says one of its titles comes from (its source file name).
+/// Where MakeMKV says one of its titles comes from: a Blu-ray title's source
+/// file name, a DVD title's number on the disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScannedSource {
@@ -40,6 +41,8 @@ pub enum ScannedSource {
     },
     /// `NNNNN.m2ts`: a clip MakeMKV offers as a title of its own.
     Clip { number: u32 },
+    /// A DVD title, by its number in the disc's title table.
+    Title { number: u32 },
     /// A source name this build cannot read, or one a newer peer names.
     #[serde(other)]
     Unknown,
@@ -49,10 +52,13 @@ impl ScannedSource {
     /// Whether this is the source a request names.
     fn is(self, source: TitleSource) -> bool {
         match (self, source) {
-            (Self::Playlist { number, .. }, TitleSource::Playlist { number: n }) | (Self::Clip { number }, TitleSource::Clip { number: n }) => number == n,
-            (Self::Playlist { .. } | Self::Clip { .. } | Self::Unknown, TitleSource::Playlist { .. } | TitleSource::Clip { .. } | TitleSource::Unknown) => {
-                false
-            }
+            (Self::Playlist { number, .. }, TitleSource::Playlist { number: n })
+            | (Self::Clip { number }, TitleSource::Clip { number: n })
+            | (Self::Title { number }, TitleSource::Title { number: n }) => number == n,
+            (
+                Self::Playlist { .. } | Self::Clip { .. } | Self::Title { .. } | Self::Unknown,
+                TitleSource::Playlist { .. } | TitleSource::Clip { .. } | TitleSource::Title { .. } | TitleSource::Unknown,
+            ) => false,
         }
     }
 
@@ -60,6 +66,7 @@ impl ScannedSource {
         match self {
             Self::Playlist { number, part } => number <= MAX_DISC_NUMBER && part.is_none_or(|p| p <= MAX_SOURCE_PART),
             Self::Clip { number } => number <= MAX_DISC_NUMBER,
+            Self::Title { number } => (1..=MAX_DVD_TITLE).contains(&number),
             Self::Unknown => true,
         }
     }
@@ -72,7 +79,8 @@ pub struct ScannedTitle {
     /// from one MakeMKV run to another.
     pub index: u32,
     pub source: ScannedSource,
-    /// The clip numbers the title plays, in order; `None` when MakeMKV gave
+    /// The clip numbers the title plays, in order (for a DVD, its cells by
+    /// their place in the title, from 1); `None` when MakeMKV gave
     /// no segment map this build can read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clips: Option<Vec<u32>>,
@@ -126,7 +134,7 @@ impl TitleScan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TitleUnmapped {
-    /// MakeMKV lists no title from that playlist: filtered out, merged into
+    /// MakeMKV lists no title from that playlist, or not that DVD title: filtered out, merged into
     /// another or dropped as a duplicate of one.
     NotListed,
     /// MakeMKV offers no title of that clip alone (a play item of a
@@ -234,7 +242,7 @@ fn map_one(request: &TitleRequest, scan: &[ScannedTitle]) -> Result<u32, TitleUn
     if from_source.peek().is_none() {
         return Err(match request.source {
             TitleSource::Clip { .. } => TitleUnmapped::ClipNotOffered,
-            TitleSource::Playlist { .. } | TitleSource::Unknown => TitleUnmapped::NotListed,
+            TitleSource::Playlist { .. } | TitleSource::Title { .. } | TitleSource::Unknown => TitleUnmapped::NotListed,
         });
     }
     let mut found: Option<&ScannedTitle> = None;
@@ -342,6 +350,27 @@ mod tests {
         // Where MakeMKV does offer a play item's clip as its own title.
         let s = vec![scanned(0, pl(1, None), Some(&[13, 14])), scanned(1, ScannedSource::Clip { number: 14 }, Some(&[14]))];
         assert_eq!(map(&[clip(14), clip(13), playlist(1, &[13, 14])], &s), [Ok(1), Err(TitleUnmapped::ClipNotOffered), Ok(0)]);
+    }
+
+    /// A DVD's titles go by the disc's own numbers, whatever place MakeMKV
+    /// lists them in, and never by a playlist's or clip's of that number.
+    #[test]
+    fn a_dvd_title_maps_by_its_number_and_cells() {
+        let dvd = |number, cells: &[u32]| TitleRequest { source: TitleSource::Title { number }, clips: cells.to_vec(), max_bytes: 1 << 30 };
+        let s = vec![
+            scanned(0, ScannedSource::Title { number: 1 }, Some(&[1, 2, 3])),
+            scanned(1, ScannedSource::Title { number: 4 }, Some(&[1])),
+            scanned(2, pl(2, None), Some(&[1])),
+        ];
+        assert_eq!(
+            map(&[dvd(4, &[1]), dvd(1, &[1, 2, 3]), dvd(1, &[1, 2]), dvd(2, &[1])], &s),
+            [Ok(1), Ok(0), Err(TitleUnmapped::ClipsDiffer), Err(TitleUnmapped::NotListed)]
+        );
+        for (number, within) in [(0, false), (1, true), (99, true), (100, false)] {
+            let scan = TitleScan { count: 1, titles: vec![scanned(0, ScannedSource::Title { number }, None)] };
+            assert_eq!(scan.validate().is_ok(), within, "{number}");
+        }
+        assert_eq!(serde_json::to_value(ScannedSource::Title { number: 4 }).unwrap(), serde_json::json!({"kind": "title", "number": 4}));
     }
 
     #[test]

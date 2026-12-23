@@ -298,7 +298,7 @@ pub struct PassSpec {
     pub stills: Option<Stills>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_clip: Option<PreviewClip>,
-    /// The pictures a [`PassKind::MenuText`] pass reads; set on that kind
+    /// The pictures and page areas a [`PassKind::MenuText`] pass reads; set on that kind
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_text: Option<crate::menu_text::MenuText>,
@@ -379,10 +379,13 @@ pub const MAX_READ_TITLES: usize = 256;
 pub const MAX_TITLE_CLIPS: usize = 999;
 /// The largest playlist or clip number: five decimal digits.
 pub const MAX_DISC_NUMBER: u32 = 99_999;
+/// The largest title number of a DVD, whose title table counts from 1.
+pub const MAX_DVD_TITLE: u32 = 99;
 
-/// Where a disc title comes from, in the disc's own terms: a playlist
-/// (`BDMV/PLAYLIST/<number>.mpls`) or one clip
-/// (`BDMV/STREAM/<number>.m2ts`), by its file number.
+/// Where a disc title comes from, in the disc's own terms: on a Blu-ray a
+/// playlist (`BDMV/PLAYLIST/<number>.mpls`) or one clip
+/// (`BDMV/STREAM/<number>.m2ts`), by its file number; on a DVD a title, by
+/// its number in the disc's title table (`VIDEO_TS/VIDEO_TS.IFO`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TitleSource {
@@ -390,6 +393,9 @@ pub enum TitleSource {
         number: u32,
     },
     Clip {
+        number: u32,
+    },
+    Title {
         number: u32,
     },
     /// A source a newer peer names that this build does not know.
@@ -407,7 +413,8 @@ pub struct TitleRequest {
     /// The clip numbers the title plays, in play-item order, repeats
     /// allowed: 1 to [`MAX_TITLE_CLIPS`]. For a [`TitleSource::Clip`],
     /// exactly that clip. The core names a clip source only for a play
-    /// item that plays its whole clip.
+    /// item that plays its whole clip. For a [`TitleSource::Title`], the
+    /// cells it plays, by their place in the title from 1.
     pub clips: Vec<u32>,
     /// The most bytes the title's MKV may hold; its upload target's cap.
     pub max_bytes: u64,
@@ -424,7 +431,7 @@ pub struct TitleRead {
 impl TitleRead {
     /// Whether the read is within its bounds: 1 to [`MAX_READ_TITLES`]
     /// titles, each a known source of a number within
-    /// [`MAX_DISC_NUMBER`] with 1 to [`MAX_TITLE_CLIPS`] clips within it,
+    /// [`MAX_DISC_NUMBER`] (a DVD title's from 1 to [`MAX_DVD_TITLE`]) with 1 to [`MAX_TITLE_CLIPS`] clips within it,
     /// a clip source playing only itself, a cap of 1 byte to [`MAX_TITLE_READ_BYTES`]
     /// and all caps together within it, and no title asked twice.
     pub fn within(&self) -> bool {
@@ -439,6 +446,7 @@ impl TitleRead {
             let source_ok = match t.source {
                 TitleSource::Playlist { number } => number_ok(number),
                 TitleSource::Clip { number } => number_ok(number) && t.clips == [number],
+                TitleSource::Title { number } => (1..=MAX_DVD_TITLE).contains(&number),
                 TitleSource::Unknown => false,
             };
             if !source_ok || t.clips.is_empty() || t.clips.len() > MAX_TITLE_CLIPS || !t.clips.iter().all(|&c| number_ok(c)) {
@@ -624,6 +632,20 @@ pub struct Source {
     /// leave out; a DVD's IFO says which codec it is. Program streams only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<InputVideoCodec>,
+}
+
+impl Source {
+    /// A format and a codec this worker knows, which go together.
+    fn validate(&self) -> Result<(), Refusal> {
+        if self.format.demuxer().is_none() {
+            return no(codes::FORMAT, "a source format this worker does not know");
+        }
+        match self.video_codec {
+            Some(_) if self.format != SourceFormat::Mpeg => no(codes::FORMAT, "only an MPEG program stream source names its video codec"),
+            Some(InputVideoCodec::Unknown) => no(codes::FORMAT, "a source video codec this worker does not know"),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The video codecs a program stream source can be read as.
@@ -1844,9 +1866,15 @@ impl PassSpec {
                 t.validate_source()?;
             }
         }
-        if let Some(text) = self.menu_text {
-            if !(1..=crate::menu_text::MAX_MENU_PICTURES).contains(&usize::from(text.pictures)) {
-                return no(codes::BOUNDS, "menu picture count out of bounds");
+        if let Some(text) = &self.menu_text {
+            if !text.within() {
+                return no(codes::BOUNDS, "menu pictures or areas out of bounds");
+            }
+            for frame in &text.frames {
+                if frame.source.seek_cs != 0 || frame.source.probe.is_some() {
+                    return no(codes::SPEC, "a menu's clip is read from its start");
+                }
+                frame.source.validate()?;
             }
             if self.source.is_none_or(|s| s.format != crate::menu_text::Reel::FORMAT) {
                 return no(codes::FORMAT, "a menu's pictures come as one reel");
@@ -1889,16 +1917,7 @@ impl PassSpec {
         let Some(source) = self.source else {
             return no(codes::SPEC, "missing pass source");
         };
-        if source.format.demuxer().is_none() {
-            return no(codes::FORMAT, "a source format this worker does not know");
-        }
-        match source.video_codec {
-            Some(_) if source.format != SourceFormat::Mpeg => {
-                return no(codes::FORMAT, "only an MPEG program stream source names its video codec");
-            }
-            Some(InputVideoCodec::Unknown) => return no(codes::FORMAT, "a source video codec this worker does not know"),
-            _ => {}
-        }
+        source.validate()?;
         match self.kind {
             PassKind::Transcode => {
                 if let Some(t) = self.tracks.iter().find(|t| matches!(t, SideTrack::Lpcm { .. } | SideTrack::Truehd { .. })) {

@@ -19,12 +19,22 @@ pub(crate) mod child;
 mod events;
 mod finished;
 pub mod freemkv;
+pub(crate) mod image;
 pub mod leftover;
 pub mod makemkv;
 pub mod titles;
 
 pub use events::{Activity, EventReceiver, EventSender, MAX_READER_FILES, events};
 pub use finished::{Finished, Watched};
+pub use image::ImageFault;
+
+/// A file the disc's navigation lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    /// Its path on the disc.
+    pub path: String,
+    pub length: u64,
+}
 
 /// The drive a reader reads. Paths stay on the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +48,9 @@ pub struct DriveTarget {
     /// The listed stream files' bytes, for a reader that counts its
     /// progress in its own units.
     pub listed_bytes: u64,
-    /// Every file the disc's navigation lists, by its disc path, for a
-    /// reader that names a file it failed.
-    pub listed: Vec<String>,
+    /// Every file the disc's navigation lists, for a reader that names a
+    /// file it failed, or whose output is taken apart into them.
+    pub listed: Vec<ListedFile>,
 }
 
 /// How long a reader may go without a sign of work before its copy starts:
@@ -131,6 +141,8 @@ pub enum Cause {
     /// It exited well, and its tree is empty, past the bounds or cannot be
     /// listed.
     NoTree,
+    /// The disc image it wrote could not be taken apart into files.
+    Image(ImageFault),
     /// The scan ran past its time bound.
     TimedOut,
     /// The scan's output cannot be taken.
@@ -153,6 +165,7 @@ impl std::fmt::Display for Cause {
             Self::Exited(None) => f.write_str("a signal ended it"),
             Self::NoEnd => f.write_str("it exited without saying how it ended"),
             Self::NoTree => f.write_str("it exited well but its folder is empty or cannot be listed"),
+            Self::Image(fault) => fault.fmt(f),
             Self::TimedOut => f.write_str("it ran past its time bound"),
             Self::Scan(titles::ScanRefused::TooLong) => f.write_str("its title scan has too many lines"),
             Self::Scan(titles::ScanRefused::TooMany) => f.write_str("its title scan has too many titles or clips, or no title count"),
@@ -246,7 +259,7 @@ pub(crate) mod test_support {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    use super::DriveTarget;
+    use super::{DriveTarget, ListedFile};
 
     /// A stand-in reader executable, `<dir>/<name>.sh`, running `body`.
     pub(crate) fn stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
@@ -266,7 +279,7 @@ pub(crate) mod test_support {
             device: "/dev/sr-synthetic-fixture".into(),
             generic: Some("/dev/sg-synthetic-fixture".into()),
             listed_bytes: 8_192,
-            listed: vec!["BDMV/index.bdmv".into(), "BDMV/STREAM/00001.m2ts".into()],
+            listed: vec![ListedFile { path: "BDMV/index.bdmv".into(), length: 10 }, ListedFile { path: "BDMV/STREAM/00001.m2ts".into(), length: 8_192 }],
         }
     }
 }

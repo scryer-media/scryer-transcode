@@ -245,8 +245,6 @@ pub struct FakeReader {
     pub kind: ReaderKind,
     pub ready: bool,
     pub missing: ReaderMissing,
-    /// Whether it is used for DVDs (MakeMKV is not).
-    pub dvd: bool,
     pub faults: FakeFaults,
     /// What the first copies do wrong instead, one entry a copy.
     pub script: Vec<FakeFaults>,
@@ -256,7 +254,7 @@ pub struct FakeReader {
 
 impl FakeReader {
     pub fn new(kind: ReaderKind) -> Self {
-        Self { kind, ready: true, missing: ReaderMissing::None, dvd: true, faults: FakeFaults::default(), script: Vec::new(), runs: Arc::default() }
+        Self { kind, ready: true, missing: ReaderMissing::None, faults: FakeFaults::default(), script: Vec::new(), runs: Arc::default() }
     }
 }
 
@@ -270,7 +268,10 @@ impl ReaderAdapter for FakeReader {
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
-        format != DiscFormat::Dvd || self.dvd
+        match format {
+            DiscFormat::BluRay | DiscFormat::Uhd | DiscFormat::Dvd => true,
+            DiscFormat::Unknown => false,
+        }
     }
 
     fn per_file(&self) -> bool {

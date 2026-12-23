@@ -85,6 +85,9 @@ fn a_title_read_names_bounded_distinct_titles_by_source_and_clips() {
     bounds(&|r| r.titles[0].clips[0] = MAX_DISC_NUMBER + 1);
     bounds(&|r| r.titles[0].source = TitleSource::Playlist { number: MAX_DISC_NUMBER + 1 });
     bounds(&|r| r.titles[0].source = TitleSource::Unknown);
+    // A DVD's titles are counted from 1 to 99.
+    bounds(&|r| r.titles[0].source = TitleSource::Title { number: 0 });
+    bounds(&|r| r.titles[0].source = TitleSource::Title { number: 100 });
     bounds(&|r| r.titles[1].clips = vec![23, 24]);
     bounds(&|r| r.titles[1].source = TitleSource::Clip { number: 24 });
     bounds(&|r| r.titles[0].max_bytes = 0);

@@ -4,7 +4,7 @@
 //!
 //! The scan is MakeMKV's `info` in robot mode. Of its lines only `TCOUNT:`
 //! and these `TINFO:<title>,<attribute>,<code>,"<value>"` attributes are
-//! read, as captured from MakeMKV 2.1.0 (attribute numbers from its
+//! read, and of `CINFO:` the disc's type, as captured from MakeMKV 2.1.0 (attribute numbers from its
 //! `apdefs.h`):
 //!
 //! - 8 chapters, absent for a title with none;
@@ -12,9 +12,11 @@
 //! - 11 size in bytes, MakeMKV's estimate of the MKV;
 //! - 16 source file name: `NNNNN.mpls`, `NNNNN.mpls(n)` for a playlist
 //!   MakeMKV cut into several titles, or `NNNNN.m2ts` for a clip offered as
-//!   a title of its own;
-//! - 26 segment map: the clip numbers the title plays, comma-separated (a
-//!   range `a-b` is read too, though no capture showed one);
+//!   a title of its own; absent for a DVD;
+//! - 24 original title number: on a DVD ([`DVD_TYPE`]), the title's number
+//!   in the disc's own title table, which is its source;
+//! - 26 segment map: the clip numbers the title plays, comma-separated,
+//!   `a-b` a range; on a DVD, the title's cells by their place from 1;
 //! - 27 output file name, `<name>_tNN.mkv`.
 //!
 //! Everything is bounded: the lines read ([`MAX_SCAN_LINES`]), each line
@@ -27,7 +29,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use scryer_transcode_command::{MAX_DISC_NUMBER, MAX_TITLE_CLIPS, ReaderKind};
+use scryer_transcode_command::{MAX_DISC_NUMBER, MAX_DVD_TITLE, MAX_TITLE_CLIPS, ReaderKind};
 use scryer_transcode_link::checkin::DiscFormat;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::titles::{
@@ -45,6 +47,11 @@ pub const MAX_SCAN_LINES: usize = 1 << 20;
 pub const MAX_ATTRIBUTE: usize = 8 * 1024;
 /// Longest output file name taken.
 pub const MAX_OUTPUT_NAME: usize = 255;
+
+/// The disc's type, `CINFO:<attribute>,<code>,"<text>"`, and its code for a
+/// DVD.
+const DISC_TYPE: &str = "1";
+const DVD_TYPE: &str = "6206";
 
 /// A finished scan: its report, the file each title is written to (by
 /// MakeMKV title number, never sent), and the drive as MakeMKV names it.
@@ -131,6 +138,8 @@ struct Heard {
     duration_ms: Option<u64>,
     bytes: Option<u64>,
     source: Option<ScannedSource>,
+    /// The number of the title it came from, read for a DVD only.
+    original: Option<u32>,
     clips: Option<Vec<u32>>,
     name: Option<String>,
 }
@@ -140,6 +149,7 @@ struct Heard {
 pub struct ScanParse {
     lines: usize,
     count: Option<u32>,
+    dvd: bool,
     titles: BTreeMap<u32, Heard>,
     refused: Option<ScanRefused>,
 }
@@ -161,6 +171,11 @@ impl ScanParse {
                 Ok(n) if n as usize <= MAX_SCANNED_TITLES => self.count = Some(n),
                 _ => self.refused = Some(ScanRefused::TooMany),
             }
+        } else if line.starts_with("CINFO:") {
+            let fields = super::makemkv::robot_fields(line, "CINFO:");
+            if let Some([DISC_TYPE, code, _text]) = fields.as_ref().map(|f| f.iter().map(String::as_str).collect::<Vec<_>>()).as_deref() {
+                self.dvd = *code == DVD_TYPE;
+            }
         } else if line.starts_with("TINFO:") {
             self.attribute(line);
         }
@@ -176,7 +191,7 @@ impl ScanParse {
             return;
         }
         let Ok(id) = id.parse::<u32>() else { return };
-        if !matches!(id, 8 | 9 | 11 | 16 | 26 | 27) {
+        if !matches!(id, 8 | 9 | 11 | 16 | 24 | 26 | 27) {
             return;
         }
         if !self.titles.contains_key(&title) && self.titles.len() >= MAX_SCANNED_TITLES {
@@ -191,6 +206,7 @@ impl ScanParse {
             9 => heard.duration_ms = value.and_then(duration_ms),
             11 => heard.bytes = value.and_then(|v| v.parse().ok()).filter(|&b| b <= scryer_transcode_link::api::MAX_OUTPUT_BYTES),
             16 => heard.source = Some(value.map_or(ScannedSource::Unknown, source)),
+            24 => heard.original = value.and_then(title_number),
             26 => heard.clips = value.and_then(clips),
             27 => heard.name = value.filter(|v| output_name(v)).map(str::to_owned),
             _ => {}
@@ -209,6 +225,7 @@ impl ScanParse {
             return Err(why);
         }
         let Some(count) = self.count else { return Err(ScanRefused::TooMany) };
+        let dvd = self.dvd;
         let mut names = BTreeMap::new();
         let mut titles = Vec::with_capacity(self.titles.len());
         let mut total = 0usize;
@@ -221,9 +238,10 @@ impl ScanParse {
             if let Some(name) = h.name {
                 names.insert(index, name);
             }
+            let numbered = || h.original.filter(|_| dvd).map(|number| ScannedSource::Title { number });
             titles.push(ScannedTitle {
                 index,
-                source: h.source.unwrap_or(ScannedSource::Unknown),
+                source: h.source.or_else(numbered).unwrap_or(ScannedSource::Unknown),
                 clips: h.clips,
                 duration_ms: h.duration_ms,
                 chapters: h.chapters,
@@ -247,6 +265,12 @@ fn duration_ms(v: &str) -> Option<u64> {
     let digits = |p: &str| (!p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u64>().ok()).flatten();
     let (h, m, s) = (digits(h)?, digits(m)?, digits(s)?);
     (m < 60 && s < 60).then_some(((h * 60 + m) * 60 + s) * 1000)
+}
+
+/// A DVD title's number, as MakeMKV writes it (`01`).
+fn title_number(v: &str) -> Option<u32> {
+    let digits = !v.is_empty() && v.len() <= 2 && v.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| v.parse().ok()).flatten().filter(|n| (1..=MAX_DVD_TITLE).contains(n))
 }
 
 /// A five-digit disc file number.
@@ -385,6 +409,46 @@ MSG:5011,0,0,"Operation successfully completed","Operation successfully complete
         assert_eq!(t[4].source, ScannedSource::Clip { number: 4 });
         assert_eq!(scan.names.get(&5).map(String::as_str), Some("SYNTH_t05.mkv"));
         assert!(!scan.names.contains_key(&2));
+    }
+
+    /// The shape of a captured `info` run over a DVD: no source file, the
+    /// disc's own title number instead, titles left out, cells as ranges.
+    pub(crate) const CAPTURED_DVD: &str = r#"MSG:1005,0,1,"MakeMKV started","%1 started","MakeMKV"
+MSG:3028,0,3,"Title #1 was added (6 cell(s), 0:24:00)","Title #%1 was added (%2 cell(s), %3)","1","6","0:24:00"
+TCOUNT:3
+CINFO:1,6206,"DVD disc"
+CINFO:2,0,"SYNTHETIC_DISC"
+TINFO:0,8,0,"6"
+TINFO:0,9,0,"0:24:00"
+TINFO:0,11,0,"1073741824"
+TINFO:0,24,0,"01"
+TINFO:0,25,0,"3"
+TINFO:0,26,0,"1-3,4,5-6"
+TINFO:0,27,0,"B1_t00.mkv"
+TINFO:0,49,0,"B1"
+TINFO:1,24,0,"04"
+TINFO:1,26,0,"1"
+TINFO:1,27,0,"C1_t01.mkv"
+TINFO:2,24,0,"1 or 2"
+TINFO:2,26,0,"1"
+TINFO:2,27,0,"C2_t02.mkv"
+"#;
+
+    #[test]
+    fn a_dvds_titles_go_by_the_discs_own_numbers() {
+        let scan = parsed(CAPTURED_DVD).unwrap();
+        let t = &scan.report.titles;
+        assert_eq!((t[0].source, t[0].clips.as_deref()), (ScannedSource::Title { number: 1 }, Some(&[1, 2, 3, 4, 5, 6][..])));
+        assert_eq!((t[1].source, t[1].clips.as_deref()), (ScannedSource::Title { number: 4 }, Some(&[1][..])), "not its place in the list");
+        assert_eq!(t[2].source, ScannedSource::Unknown, "a number that cannot be read is no number");
+        // On no other disc is that number a source, and a named file is one.
+        let other = parsed(&CAPTURED_DVD.replace("6206", "6209")).unwrap();
+        assert!(other.report.titles.iter().all(|t| t.source == ScannedSource::Unknown));
+        let named = parsed(&format!("{CAPTURED_DVD}TINFO:0,16,0,\"00001.mpls\"\n")).unwrap();
+        assert_eq!(named.report.titles[0].source, ScannedSource::Playlist { number: 1, part: None });
+        for bad in ["", "0", "00", "100", "1a", "+1"] {
+            assert_eq!(title_number(bad), None, "{bad}");
+        }
     }
 
     #[test]

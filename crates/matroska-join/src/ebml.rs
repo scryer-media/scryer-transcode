@@ -50,6 +50,8 @@ pub(crate) mod id {
     pub const CONTENT_COMP_ALGO: u32 = 0x4254;
     pub const CONTENT_COMP_SETTINGS: u32 = 0x4255;
     pub const VIDEO: u32 = 0xE0;
+    pub const FLAG_INTERLACED: u32 = 0x9A;
+    pub const FIELD_ORDER: u32 = 0x9D;
     pub const PIXEL_WIDTH: u32 = 0xB0;
     pub const PIXEL_HEIGHT: u32 = 0xBA;
     pub const PROJECTION: u32 = 0x7670;

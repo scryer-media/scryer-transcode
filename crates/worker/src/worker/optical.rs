@@ -88,7 +88,8 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
     let makemkv = config.makemkv.clone().unwrap_or_else(crate::discover::makemkv);
     let worker = std::env::current_exe().ok();
     let (readers, makemkv) = readers(config, worker.as_deref(), handed, keyed, makemkv);
-    // MakeMKV's library runs in this executable, started again.
+    // The menu's files are read, through MakeMKV's library where they have
+    // to be, in this executable, started again.
     let menu_clips = worker.map(|worker| Arc::new(LibraryFetcher { makemkv: makemkv.clone(), worker }) as Arc<dyn MenuClipFetcher>);
     Some(native.with_readers(readers).with_title_reader(Some(makemkv)).with_menu_clips(menu_clips))
 }
@@ -201,8 +202,8 @@ impl Worker {
         self.send_frame(h, run, LOG, Target::Navigation { run }, data, Why::NavigationUpload, report).await
     }
 
-    /// Fetch the disc's menu clips through MakeMKV's library, ahead of any
-    /// read, and send them as a file of their own.
+    /// Fetch the files the disc's menu is drawn from, ahead of any read,
+    /// and send them as a file of their own.
     pub(super) async fn fetch_menu_clips(&self, h: &HeldJob, source: &DriveSource, run: u32, dir: &std::path::Path, report: &mut PassReport) -> PassEnd {
         const LOG: &str = "worker::optical::menu";
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };

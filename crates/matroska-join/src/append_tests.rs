@@ -407,6 +407,22 @@ fn a_layout_mismatch_is_refused_naming_the_item_and_track() {
     let pieces = [plain_piece(C0, 0), piece_with(t, gop_video(C1), frame_audio(C1), None)];
     run(two(Connection::Seamless5), &pieces).unwrap();
 
+    // Whether the first pictures are interlaced is each piece's own.
+    let scanned = |uid: u64, scan: &[u8]| {
+        let mut t = tracks(uid);
+        t[0].video_extra = Some(scan.to_vec());
+        t
+    };
+    for (first, second) in
+        [(&[0x9A, 0x81, 2][..], &[0x9A, 0x81, 1, 0x9D, 0x81, 1][..]), (&[0x9A, 0x81, 1, 0x9D, 0x81, 1], &[0x9A, 0x81, 2]), (&[], &[0x9A, 0x81, 1])]
+    {
+        let pieces =
+            [piece_with(scanned(0, first), gop_video(C0), frame_audio(C0), None), piece_with(scanned(0x100, second), gop_video(C1), frame_audio(C1), None)];
+        run(two(Connection::Seamless5), &pieces).unwrap();
+    }
+    // Any other video setting still differs.
+    check(scanned(0x100, &[0x54, 0xB2, 0x81, 3]), TrackMismatch::Format, 1);
+
     // A different timestamp scale.
     let mut p = SynthFile { scale: 100_000, tracks: tracks(0x100), ..SynthFile::default() };
     p.title = None;
@@ -415,6 +431,92 @@ fn a_layout_mismatch_is_refused_naming_the_item_and_track() {
         run(two(Connection::Seamless5), &pieces).unwrap_err(),
         JoinError::TimestampScaleMismatch { input: InputRef::PlayItem(1), scale: 100_000, expected: SCALE }
     );
+}
+
+#[test]
+fn an_mpeg2_item_may_change_what_its_own_sequence_header_says() {
+    let piece = |uid: u64, c: Clip, header: &[u8], own: bool| {
+        let mut t = tracks(uid);
+        t[0].codec_id = "V_MPEG2".into();
+        t[0].codec_private = Some(header.to_vec());
+        let mut video = gop_video(c);
+        for p in video.iter_mut().filter(|p| p.key && own) {
+            p.data = [header, &p.data].concat();
+        }
+        piece_with(t, video, frame_audio(c), None)
+    };
+    let episode = synth::mpeg2_sequence(720, 480, 4, 0x17);
+    let black = synth::mpeg2_sequence(720, 480, 4, 0x13);
+    let (bytes, _) = run(two(Connection::Cut), &[piece(0, C0, &episode, true), piece(0x100, C1, &black, true)]).unwrap();
+    // The later item's pictures bring its header along.
+    assert!(packets(&bytes, 1).iter().any(|p| p.data.starts_with(&black)));
+
+    let refused = |second: Vec<u8>| {
+        assert_eq!(
+            run(two(Connection::Cut), &[piece(0, C0, &episode, true), second]).unwrap_err(),
+            JoinError::AppendTrackMismatch { item: 1, track: 1, what: TrackMismatch::CodecPrivate }
+        );
+    };
+    // Its pictures would be decoded with the title's own header.
+    refused(piece(0x100, C1, &black, false));
+    // Another size or frame rate is another picture.
+    refused(piece(0x100, C1, &synth::mpeg2_sequence(704, 480, 4, 0x17), true));
+    refused(piece(0x100, C1, &synth::mpeg2_sequence(720, 480, 3, 0x17), true));
+}
+
+/// An MPEG-2 piece whose last item is one still: a picture that closes its
+/// sequence, then nothing up to the out-time.
+fn still_pieces(end: &[u8]) -> [Vec<u8>; 2] {
+    let header = synth::mpeg2_sequence(720, 480, 4, 0x17);
+    let mpeg2 = |uid: u64| {
+        let mut t = tracks(uid);
+        t[0].codec_id = "V_MPEG2".into();
+        t[0].codec_private = Some(header.clone());
+        t
+    };
+    let still = SynthPacket::simple(1, C1.in_ms, true, [&header[..], &[1, 2, 3], end].concat());
+    [piece_with(mpeg2(0), gop_video(C0), frame_audio(C0), None), piece_with(mpeg2(0x100), vec![still], vec![], None)]
+}
+
+#[test]
+fn a_still_is_shown_to_the_items_end() {
+    // The still ends the title, and with one more item after it.
+    let mut p = two(Connection::Cut);
+    p.items[1].tracks = vec![Some(1), None, None];
+    let pieces = still_pieces(&[0, 0, 1, 0xB7]);
+    let (bytes, report) = run(p.clone(), &pieces).unwrap();
+    assert_eq!(ts(&bytes, 1).last(), Some(&2000));
+    assert_eq!(report.duration_ns, 3_000_000_000);
+    assert_eq!(report.tracks[0].end_ns, Some(3_000_000_000));
+
+    p.items.push(PlayItem { tracks: vec![Some(1), None, None], ..item(C1, Connection::Cut) });
+    let [first, second] = pieces;
+    let (bytes, report) = run(p, &[first, second.clone(), second]).unwrap();
+    assert_eq!(ts(&bytes, 1)[50..], [2000, 3000]);
+    assert_eq!(report.seams.last(), Some(&SeamGap { seam: 2, track: 1, gap_ns: 0 }));
+    assert_eq!(report.tracks[0].end_ns, Some(4_000_000_000));
+
+    // A picture that does not close its sequence has lost the ones after it.
+    let mut p = two(Connection::Cut);
+    p.items[1].tracks = vec![Some(1), None, None];
+    assert!(matches!(run(p, &still_pieces(&[])), Err(JoinError::AppendDurationMismatch { track: 1, found_ns: 2_040_000_000, .. })));
+}
+
+#[test]
+fn an_mpeg2_frame_is_never_shorter_than_its_stream_says() {
+    let duration = |stated: u64| {
+        let mut t = tracks(0);
+        t[0].codec_id = "V_MPEG2".into();
+        t[0].codec_private = Some(synth::mpeg2_sequence(720, 480, 4, 0x17));
+        t[0].default_duration_ns = Some(stated);
+        let (bytes, _) = run(plan(vec![item(C0, Connection::Cut)]), &[piece_with(t, gop_video(C0), frame_audio(C0), None)]).unwrap();
+        let mut r = crate::join::open(&bytes[..], InputRef::PlayItem(0), &JoinLimits::default()).unwrap();
+        std::mem::take(&mut r.header).tracks[0].default_duration_ns
+    };
+    // An estimate from the first few timestamps.
+    assert_eq!(duration(32_926_922), Some(33_366_666));
+    // Pulldown shows frames for longer.
+    assert_eq!(duration(41_708_333), Some(41_708_333));
 }
 
 #[test]

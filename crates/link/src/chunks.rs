@@ -331,6 +331,7 @@ impl ReadId {
                 let (kind, n) = match t.source {
                     TitleSource::Playlist { number } => (b"playlist", number),
                     TitleSource::Clip { number } => (b"clipfile", number),
+                    TitleSource::Title { number } => (b"dvdtitle", number),
                     TitleSource::Unknown => return None,
                 };
                 h.update(kind);

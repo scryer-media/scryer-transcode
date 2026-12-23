@@ -887,7 +887,8 @@ impl JobCache {
         if over == 0 {
             return;
         }
-        let ahead = inner.pos.saturating_add(RUN_UNITS * (AHEAD_RUNS + 1));
+        // What is read ahead starts at the unit after the reader's.
+        let ahead = inner.pos.saturating_add(1 + RUN_UNITS * (AHEAD_RUNS + 1));
         let passed = inner.units.range(..inner.pos).map(|(k, _)| *k);
         let beyond = inner.units.range(ahead..).rev().map(|(k, _)| *k);
         let drop: Vec<u64> = passed.chain(beyond).filter(|k| !inner.pinned.contains(k) && !inner.waiting.contains_key(k)).take(over).collect();
@@ -1331,6 +1332,27 @@ mod tests {
         if let Some(closed) = cache.close(true) {
             closed.await.unwrap();
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A reader at the last unit of a run has three whole runs read ahead of
+    /// it. All of them may land before it moves on, and all of them stay.
+    #[tokio::test]
+    async fn what_a_local_source_reads_ahead_is_never_dropped() {
+        let d = temp("cache-local-ahead");
+        let size = 300 * UNIT;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let cache = JobCache::new("sample-job", "h", size, CacheBounds { local: true, ..bounds(16) }, d.join("spill"), src, Logger::quiet());
+        let at = 2 * RUN_UNITS - 1;
+        let last = at + RUN_UNITS * (AHEAD_RUNS + 1);
+        let mut inner = cache.inner.locked();
+        inner.pos = at;
+        for u in at - 3..=last + 1 {
+            inner.units.insert(u, Unit { data: Bytes::new(), spilling: false });
+        }
+        cache.drop_over_cap(&mut inner);
+        assert_eq!(inner.units.keys().copied().collect::<Vec<_>>(), (at..=last).collect::<Vec<_>>());
+        drop(inner);
         let _ = std::fs::remove_dir_all(&d);
     }
 
