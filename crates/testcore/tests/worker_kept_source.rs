@@ -1,7 +1,8 @@
 //! A disc read that stays with its worker, and the jobs made of it there,
 //! against the reference core: the read sends no file, a remux reads the
 //! worker's own copy, and a copy that is gone or damaged ends the job's pass
-//! with that reason and touches nothing beside it.
+//! with that reason and touches nothing beside it. A title the worker makes of
+//! it stays there too, and its encodes read it there.
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, FileDamage, ReadId, Resume};
 use scryer_transcode_link::kept::{KeptExtent, KeptSource, KeptSourceFile};
+use scryer_transcode_link::kept_title::{KeptTitle, PhaseCheck, PhaseFound, TitleChapter, TitleFacts, TitleFile, TitleItem, TitleTrack, TitleUse};
 use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, SourceMode};
 use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, require, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
@@ -149,12 +151,13 @@ impl Rig {
         self.core.set_retain(vec![job.clone()]);
         self.core.push(&push, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, &job).await.expect("the job is held");
-        self.core.push(&Push::Pass { job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[]).await.unwrap();
+        self.core.push(&Push::Pass { title: None, job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[]).await.unwrap();
     }
 
     /// A drive job with the rig's drive pass, to its report.
     async fn read(&self, job: &str, resume: Option<Resume>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
         let push = Push::Job {
+            title: None,
             kept: None,
             job: job.into(),
             resource: Some(format!("drive:{}", self.source.drive)),
@@ -172,6 +175,7 @@ impl Rig {
     /// source of its handle, so a read of it from there would fail the pass.
     async fn push_title(&self, job: &str, source: &KeptSource) {
         let push = Push::Job {
+            title: None,
             kept: Some(source.clone()),
             job: job.into(),
             resource: None,
@@ -378,6 +382,273 @@ async fn a_copy_that_is_damaged_or_gone_ends_the_title_with_that_reason() {
     let (report, uploads) = rig.title("gone", &source).await;
     assert_eq!((report.end, uploads.len()), (PassEnd::PassKeptGone, 0), "{}", report.detail);
     assert!(!rig.kept().exists());
+    assert_eq!(fs::read(beside.join("a")).unwrap(), b"a");
+    rig.end().await;
+}
+
+/// When the first stream's video starts and ends on its own clock: the muxer
+/// starts the audio at 1.4 s, the video after the audio's 256 samples of
+/// priming, and it is 20 s long.
+const IN: u32 = 63_240;
+const OUT: u32 = IN + 20 * 45_000;
+
+/// The first stream twice, as a title of two play items.
+fn two_items(rig: &Rig) -> (KeptSource, KeptTitle) {
+    let one = rig.title_source();
+    let source = KeptSource { extents: vec![one.extents[0]; 2], ..one };
+    let item = TitleItem {
+        bytes: rig.first.len() as u64,
+        copy: remux(),
+        codecs: vec!["V_MPEG4/ISO/AVC".into(), "A_AC3".into()],
+        tracks: vec![1, 2],
+        in_45k: IN,
+        out_45k: OUT,
+        connection: 1,
+    };
+    let track = |language: &str| TitleTrack { language: language.into() };
+    let title = KeptTitle {
+        items: vec![item.clone(), item],
+        tracks: vec![track("und"), track("eng")],
+        chapters: vec![TitleChapter { at_45k: 0, name: Some("One".into()) }],
+        forced_subtitle: None,
+        dolby_vision: None,
+    };
+    (source, title)
+}
+
+/// An encode's pass of the title's file: here both its tracks, copied.
+fn encode() -> PassSpec {
+    let copy = |stream| SideTrack::Copy { stream, stream_id: None, drop_before: None, subtitle: None, title: Title::Keep, default: DefaultFlag::Keep };
+    PassSpec {
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
+        tracks: vec![copy(0), copy(1)],
+        ..spec(PassKind::Transcode)
+    }
+}
+
+type Answer = (Box<PassReport>, Vec<(Target, Vec<u8>)>);
+
+impl Rig {
+    async fn hold_title(&self, job: &str, source: &KeptSource, title: &KeptTitle) {
+        let push = Push::Job {
+            title: Some(Box::new(title.clone())),
+            kept: Some(source.clone()),
+            job: job.into(),
+            resource: None,
+            drive: None,
+            handle: format!("kept-{job}"),
+            size: source.size().unwrap(),
+            prefetch: vec![],
+            slice_units: None,
+        };
+        self.core.set_retain(vec![job.into()]);
+        self.core.push(&push, &[]).await.unwrap();
+        self.core.wait_taken(LIMIT, job).await.expect("the job is held");
+    }
+
+    /// One pass of a job that stays held.
+    async fn run(&self, job: &str, run: u32, spec: PassSpec, title: Option<TitleUse>) -> Answer {
+        self.core.push(&Push::Pass { title, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }, &[]).await.unwrap();
+        let mut uploads = Vec::new();
+        let report = self
+            .core
+            .wait_for(LIMIT, |e| match e {
+                Event::Uploaded { job: j, target, data } if j == job => {
+                    uploads.push((target, data));
+                    None
+                }
+                Event::Report { job: j, run: r, report } if (j.as_str(), r) == (job, run) => Some(report),
+                _ => None,
+            })
+            .await
+            .expect("a report");
+        (report, uploads)
+    }
+
+    async fn build(&self, job: &str, run: u32) -> TitleFacts {
+        let (report, uploads) = self.run(job, run, PassSpec::title_build(), None).await;
+        assert_eq!((report.end, uploads.len()), (PassEnd::PassDone, 0), "{}", report.detail);
+        report.title.expect("the title's facts")
+    }
+
+    async fn let_go(&self, job: &str) {
+        self.core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
+        self.ended(job).await;
+    }
+
+    /// The worker holds `job` no longer, so it takes the next one.
+    async fn ended(&self, job: &str) {
+        self.core.wait_released(LIMIT, job).await.expect("the job is let go");
+    }
+
+    /// The title's file of the one job that has one.
+    fn title_file(&self) -> PathBuf {
+        let jobs = self.dir.join("scratch").join(WORK_DIR).join("jobs");
+        let mut found = fs::read_dir(jobs).unwrap().map(|e| e.unwrap().path().join("title.mkv")).filter(|p| p.exists());
+        let file = found.next().expect("a title's file");
+        assert!(found.next().is_none());
+        file
+    }
+}
+
+fn of(file: TitleFile) -> Option<TitleUse> {
+    Some(TitleUse { file, phases: vec![] })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(fixture_has = "libx264", fixture_has = "ac3", under_test_found, under_test_floor)),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders and an ffmpeg under test at the worker's floor"
+)]
+async fn a_title_is_made_and_encoded_where_its_disc_was_read() {
+    require(&["libx264", "ac3"], &[]);
+    let mut rig = Rig::new("built", None, FakeFaults::default()).await;
+    let (report, _) = rig.read("read", HELD).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    let (source, title) = two_items(&rig);
+    rig.hold_title("t", &source, &title).await;
+    let facts = rig.build("t", 1).await;
+    assert_eq!(facts.file.size, fs::metadata(rig.title_file()).unwrap().len());
+    assert_eq!(facts.file.blake3, blake3_digest(&fs::read(rig.title_file()).unwrap()));
+    assert_eq!(facts.edges.iter().map(|e| e.track).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(facts.edges[0].first_key_ns, Some(0));
+    assert_eq!(facts.edges[0].last_ns, Some(39_960_000_000), "the last of 40 s at 25 fps");
+    assert_eq!(facts.grids.iter().map(|g| g.stream).collect::<Vec<_>>(), [1]);
+    assert_eq!(facts.analysis["duration_seconds"], 40.0);
+    assert_eq!(facts.analysis["streams"].as_array().map(Vec::len), Some(2));
+    // Asked again, it says the same of the same file.
+    let again = rig.build("t", 2).await;
+    assert_eq!((again.file, &again.edges, &again.grids), (facts.file, &facts.edges, &facts.grids));
+    assert_eq!(again.analysis["streams"], facts.analysis["streams"]);
+
+    // Only what the encode puts out is sent.
+    let (report, uploads) = rig.run("t", 3, encode(), of(facts.file)).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(report.source.as_ref().map(|s| s.mode), Some(SourceMode::Kept));
+    let (video, audio) = blocks(&rig.dir, &uploads);
+    assert_eq!(video, 1000, "both items");
+    assert!(audio > 1200, "{audio}");
+    // Neither the read nor its neighbour in the title changed.
+    assert_eq!(fs::read(rig.kept().join("f0")).unwrap(), rig.first);
+    assert_eq!(fs::read(rig.kept().join("f1")).unwrap(), SECOND_DATA);
+    assert_eq!(rig.reads(), 1);
+
+    // Not where the title's audio starts.
+    let grid = facts.grids[0].grid;
+    let check = PhaseCheck { stream: 1, seek_ms: 10_000, seam_ms: 12_000, grid, key_offset: grid.key_offset + 1 };
+
+    rig.ended("t").await;
+    // After a restart the file left behind is read if it still is the one the
+    // core named, and made again, byte for byte, if it is not.
+    rig.hold_title("again", &source, &title).await;
+    assert_eq!(rig.build("again", 1).await.file, facts.file);
+    let whole = fs::read(rig.title_file()).unwrap();
+    for (run, spoilt) in [(2, false), (3, true)] {
+        rig.stop().await;
+        let mut left = whole.clone();
+        if spoilt {
+            let middle = left.len() / 2;
+            left[middle] ^= 1;
+        }
+        fs::write(rig.title_file(), left).unwrap();
+        rig.start().await;
+        rig.hold_title("again", &source, &title).await;
+        // A pass that starts nothing, so the job goes on.
+        let (report, uploads) = rig.run("again", run, encode(), Some(TitleUse { file: facts.file, phases: vec![check] })).await;
+        assert_eq!((report.end, uploads.len()), (PassEnd::PassAudioPhase, 0), "{}", report.detail);
+        assert_eq!(report.cache.served_bytes > 0, spoilt, "it reads the kept clips only to make the file again");
+        assert_eq!(fs::read(rig.title_file()).unwrap(), whole);
+    }
+    let (report, uploads) = rig.run("again", 4, encode(), of(facts.file)).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(blocks(&rig.dir, &uploads).0, 1000);
+    rig.ended("again").await;
+
+    // It is damaged while the worker has it: the encode that meets that fails,
+    // and the next one makes it again.
+    rig.hold_title("spoilt", &source, &title).await;
+    rig.build("spoilt", 1).await;
+    let mut file = fs::OpenOptions::new().write(true).open(rig.title_file()).unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(whole.len() as u64 / 2)).unwrap();
+    std::io::Write::write_all(&mut file, &[0; 64]).unwrap();
+    let (report, _) = rig.run("spoilt", 2, encode(), of(facts.file)).await;
+    assert_eq!(report.end, PassEnd::PassSourceFailed, "{}", report.detail);
+    let (report, _) = rig.run("spoilt", 3, encode(), of(facts.file)).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+
+    rig.ended("spoilt").await;
+    // The core names another file: nothing is encoded, and the job's later
+    // passes may still read this one.
+    rig.hold_title("other", &source, &title).await;
+    let mut other = facts.file;
+    other.blake3[0] ^= 1;
+    let (report, uploads) = rig.run("other", 1, encode(), of(other)).await;
+    assert_eq!((report.end, uploads.len()), (PassEnd::PassTitleChanged, 0), "{}", report.detail);
+    // The audio does not start where the core took it to.
+    let (report, uploads) = rig.run("other", 2, encode(), Some(TitleUse { file: facts.file, phases: vec![check] })).await;
+    assert_eq!((report.end, uploads.len()), (PassEnd::PassAudioPhase, 0), "{}", report.detail);
+    let [PhaseFound::At { key_offset }] = report.phases[..] else { panic!("{:?}", report.phases) };
+    let right = TitleUse { file: facts.file, phases: vec![PhaseCheck { key_offset, ..check }] };
+    let (report, _) = rig.run("other", 3, encode(), Some(right)).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    rig.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(fixture_has = "libx264", fixture_has = "ac3", under_test_found, under_test_floor)),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders and an ffmpeg under test at the worker's floor"
+)]
+async fn a_title_that_cannot_be_made_says_why_and_leaves_what_is_kept() {
+    require(&["libx264", "ac3"], &[]);
+    let mut rig = Rig::new("unbuilt", None, FakeFaults::default()).await;
+    let beside = rig.kept().with_file_name("beside");
+    fs::create_dir_all(&beside).unwrap();
+    fs::write(beside.join("a"), b"a").unwrap();
+    let (report, _) = rig.read("read", HELD).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    let (source, title) = two_items(&rig);
+
+    // Other tracks than the core planned for.
+    let mut tracks = title.clone();
+    tracks.items[1].codecs[1] = "A_DTS".into();
+    rig.hold_title("tracks", &source, &tracks).await;
+    let (report, _) = rig.run("tracks", 1, PassSpec::title_build(), None).await;
+    assert_eq!((report.end, report.fault.as_deref()), (PassEnd::PassTitleJoinFailed, Some("TRANSCODE_JOIN_APPEND_TRACK_MISMATCH")), "{}", report.detail);
+    rig.let_go("tracks").await;
+    // Items that do not meet.
+    let mut gap = title.clone();
+    gap.items[0].out_45k += 45_000;
+    rig.hold_title("gap", &source, &gap).await;
+    let (report, _) = rig.run("gap", 1, PassSpec::title_build(), None).await;
+    assert_eq!(report.end, PassEnd::PassTitleJoinFailed, "{}", report.detail);
+    assert!(report.fault.is_some_and(|f| f.starts_with("TRANSCODE_JOIN_")));
+    // A pass that is neither of a title's.
+    let (report, _) = rig.run("gap", 2, remux(), None).await;
+    assert_eq!(report.end, PassEnd::PassRefused);
+    rig.let_go("gap").await;
+
+    // The kept bytes changed since: the disc is to be read again.
+    let path = rig.kept().join("f0");
+    let mut changed = rig.first.clone();
+    let middle = changed.len() / 2;
+    changed[middle] ^= 1;
+    fs::write(&path, &changed).unwrap();
+    rig.hold_title("damaged", &source, &title).await;
+    let (report, _) = rig.run("damaged", 1, PassSpec::title_build(), None).await;
+    assert_eq!(report.end, PassEnd::PassKeptDamaged, "{}", report.detail);
+    rig.let_go("damaged").await;
+    // No room for a second file as large as the title.
+    rig.stop().await;
+    rig.cfg.scratch_floor_bytes = 1 << 60;
+    rig.start().await;
+    rig.hold_title("room", &source, &title).await;
+    let (report, _) = rig.run("room", 1, PassSpec::title_build(), None).await;
+    assert_eq!(report.end, PassEnd::PassTitleNoRoom, "{}", report.detail);
+    rig.let_go("room").await;
+    // Letting the jobs go took their own folders and nothing else.
+    assert_eq!(fs::read(&path).unwrap(), changed);
+    assert_eq!(fs::read(rig.kept().join("f1")).unwrap(), SECOND_DATA);
     assert_eq!(fs::read(beside.join("a")).unwrap(), b"a");
     rig.end().await;
 }

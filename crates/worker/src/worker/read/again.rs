@@ -170,6 +170,10 @@ fn leaves_files(end: PassEnd) -> bool {
         | PassEnd::PassSourceFailed
         | PassEnd::PassKeptGone
         | PassEnd::PassKeptDamaged
+        | PassEnd::PassTitleChanged
+        | PassEnd::PassTitleNoRoom
+        | PassEnd::PassTitleJoinFailed
+        | PassEnd::PassAudioPhase
         | PassEnd::PassDiscTooLarge
         | PassEnd::PassFieldScanTimedOut
         | PassEnd::PassMenuTextTimedOut

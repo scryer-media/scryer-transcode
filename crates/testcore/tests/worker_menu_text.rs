@@ -80,6 +80,7 @@ async fn read(core: &TestCore, job: &str, reel: &Reel, language: MenuLanguage) -
     core.add_source(&format!("src-{job}"), data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let push = Push::Job {
+        title: None,
         kept: None,
         resource: Some("preview".into()),
         drive: None,
@@ -91,7 +92,9 @@ async fn read(core: &TestCore, job: &str, reel: &Reel, language: MenuLanguage) -
     };
     core.push(&push, &head).await.unwrap();
     core.wait_taken(LIMIT, job).await.expect("the job is held");
-    core.push(&Push::Pass { job: job.into(), run: 0, spec: Box::new(spec(reel, language)), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: job.into(), run: 0, spec: Box::new(spec(reel, language)), keep_from: None, mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
     let report = core
         .wait_for(LIMIT, |e| match e {
             Event::Uploaded { target, .. } => panic!("a menu text pass sends no file: {target:?}"),

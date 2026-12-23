@@ -45,6 +45,7 @@ fn job_push(job: &str, data: &Bytes) -> (Push, Vec<u8>) {
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     (
         Push::Job {
+            title: None,
             kept: None,
             resource: None,
             drive: None,
@@ -77,7 +78,7 @@ fn pass(job: &str, run: u32) -> Push {
         length_us: None,
         compare: None,
     };
-    Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }
+    Push::Pass { title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }
 }
 
 /// The park reports the core saw while waiting for other events.

@@ -33,8 +33,8 @@ const LOG: &str = "worker::kept_source";
 const CHUNKS: usize = 3;
 
 /// The files of the source, while a pass has the read.
-struct OpenFiles {
-    files: Vec<(Arc<File>, Arc<ChunkMap>)>,
+pub(super) struct OpenFiles {
+    pub files: Vec<(Arc<File>, Arc<ChunkMap>)>,
 }
 
 /// A chunk: which of the source's files, and which of its chunks.
@@ -73,10 +73,17 @@ impl KeptRead {
         &self.source
     }
 
-    fn take_open(&self, files: Option<OpenFiles>) {
-        *self.open.locked() = files.map(Arc::new);
+    pub fn take_open(&self, files: Option<Arc<OpenFiles>>) {
+        *self.open.locked() = files;
         self.chunks.locked().clear();
         *self.damaged.locked() = None;
+    }
+
+    /// The file, by its place in the source, and the chunk that are damaged
+    /// when that can have brought about `end`.
+    pub fn damage(&self, end: PassEnd) -> Option<ChunkOf> {
+        let brought = matches!(end, PassEnd::PassSourceFailed | PassEnd::PassFfmpegFailed | PassEnd::PassWorkerError | PassEnd::PassStalled);
+        self.damaged.locked().filter(|_| brought)
     }
 
     fn found(&self, of: ChunkOf) -> Option<Bytes> {
@@ -184,13 +191,27 @@ impl Worker {
     /// up, run the pass as any other, and leave the read for the next one, its
     /// time renewed.
     pub(super) async fn run_kept_pass(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, read: &KeptRead, dir: &Path, report: &mut PassReport) {
+        let Some((copy, files)) = self.take_kept(h, run, read, report).await else { return };
+        read.take_open(Some(files));
+        self.run_file_pass(h, run, spec, None, dir, report).await;
+        if let Some((file, chunk)) = read.damage(report.end) {
+            let index = read.source.files.get(file).map_or(0, |f| f.index);
+            let _: Option<()> = self.no_kept_source(h, run, PassEnd::PassKeptDamaged, format!("kept file {index} is damaged at chunk {chunk}"), report);
+        }
+        read.take_open(None);
+        let _ = tokio::task::spawn_blocking(move || copy.close(false, false)).await;
+    }
+
+    /// Take up the kept read and open the files of `read`'s source in it.
+    /// `None`: the pass has ended. Whoever has the copy closes it.
+    pub(super) async fn take_kept(&self, h: &HeldJob, run: u32, read: &KeptRead, report: &mut PassReport) -> Option<(KeptCopy, Arc<OpenFiles>)> {
         let copy = match self.kept.open_kept(read.source.read, self.cfg.timeouts.pass_stall, &h.cancel).await {
             Ok(Some(copy)) => copy,
-            Ok(None) => return self.no_kept_source(h, run, PassEnd::PassKeptGone, "the read is not kept here any more".into(), report),
             Err(KeptError::Stopped) => {
                 report.end = PassEnd::PassCancelled;
-                return;
+                return None;
             }
+            Ok(None) => return self.no_kept_source(h, run, PassEnd::PassKeptGone, "the read is not kept here any more".into(), report),
             Err(KeptError::InUse) => {
                 return self.no_kept_source(h, run, PassEnd::PassStalled, "the disc was read for as long as this pass waited".into(), report);
             }
@@ -202,33 +223,24 @@ impl Worker {
         let source = read.source.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let opened = open_files(&copy, &source);
-            (copy, opened)
+            if opened.is_err() {
+                copy.close(false, false);
+                return (None, opened);
+            }
+            (Some(copy), opened)
         });
-        let Ok((copy, opened)) = opened.await else {
-            return self.no_kept_source(h, run, PassEnd::PassWorkerError, "the read could not be opened".into(), report);
-        };
-        match opened {
-            Ok(files) => {
-                read.take_open(Some(files));
-                self.run_file_pass(h, run, spec, None, dir, report).await;
-                // An end that a failed read can bring about is that failure's.
-                let brought = matches!(report.end, PassEnd::PassSourceFailed | PassEnd::PassFfmpegFailed | PassEnd::PassWorkerError | PassEnd::PassStalled);
-                let damaged = *read.damaged.locked();
-                if let Some((file, chunk)) = damaged.filter(|_| brought) {
-                    let index = read.source.files.get(file).map_or(0, |f| f.index);
-                    self.no_kept_source(h, run, PassEnd::PassKeptDamaged, format!("kept file {index} is damaged at chunk {chunk}"), report);
-                }
-                read.take_open(None);
+        match opened.await {
+            Ok((Some(copy), Ok(files))) => Some((copy, Arc::new(files))),
+            Ok((_, Err((index, Unfit::Gone)))) => self.no_kept_source(h, run, PassEnd::PassKeptGone, format!("kept file {index} is not here any more"), report),
+            Ok((_, Err((index, Unfit::Damaged)))) => {
+                self.no_kept_source(h, run, PassEnd::PassKeptDamaged, format!("kept file {index} is not the one the job names"), report)
             }
-            Err((index, Unfit::Gone)) => self.no_kept_source(h, run, PassEnd::PassKeptGone, format!("kept file {index} is not here any more"), report),
-            Err((index, Unfit::Damaged)) => {
-                self.no_kept_source(h, run, PassEnd::PassKeptDamaged, format!("kept file {index} is not the one the job names"), report);
-            }
+            Ok((None, Ok(_))) | Err(_) => self.no_kept_source(h, run, PassEnd::PassWorkerError, "the read could not be opened".into(), report),
         }
-        let _ = tokio::task::spawn_blocking(move || copy.close(false, false)).await;
     }
 
-    fn no_kept_source(&self, h: &HeldJob, run: u32, end: PassEnd, why: String, report: &mut PassReport) {
+    /// End the pass for `why`. `None`, for a caller that has nothing then.
+    pub(super) fn no_kept_source<T>(&self, h: &HeldJob, run: u32, end: PassEnd, why: String, report: &mut PassReport) -> Option<T> {
         self.log.job(Level::Warn, LOG, &h.job, Some(run), &*why);
         report.end = end;
         if !report.detail.is_empty() && !report.detail.ends_with('\n') {
@@ -236,6 +248,7 @@ impl Worker {
         }
         report.detail.push_str(&why);
         report.detail.push('\n');
+        None
     }
 }
 
@@ -267,7 +280,7 @@ mod tests {
         let source = KeptSource { read: format!("{:032x}", 1).parse().unwrap(), files: named, extents };
         assert!(source.size().is_some());
         let read = KeptRead::new(source);
-        read.take_open(Some(OpenFiles { files: open }));
+        read.take_open(Some(Arc::new(OpenFiles { files: open })));
         (read, dir)
     }
 

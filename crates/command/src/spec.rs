@@ -574,6 +574,10 @@ pub enum PassKind {
     /// of the disc and sent as a source for its menu alone, never as files
     /// of a read; no data on the spec.
     DiscMenuClips,
+    /// The one Matroska file of a disc title, made from the job's own source
+    /// and kept by the worker for the encodes that follow; no data on the
+    /// spec, no upload.
+    TitleBuild,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -589,9 +593,14 @@ impl PassKind {
     pub fn is_drive(self) -> bool {
         match self {
             PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => true,
-            PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText | PassKind::Unknown => {
-                false
-            }
+            PassKind::Transcode
+            | PassKind::Remux
+            | PassKind::Compare
+            | PassKind::Stills
+            | PassKind::PreviewClip
+            | PassKind::MenuText
+            | PassKind::TitleBuild
+            | PassKind::Unknown => false,
         }
     }
 }
@@ -1747,6 +1756,27 @@ pub(crate) fn track_outputs(tracks: &[SideTrack]) -> impl Iterator<Item = std::o
 }
 
 impl PassSpec {
+    /// The one [`PassKind::TitleBuild`] pass there is.
+    pub fn title_build() -> Self {
+        Self {
+            source: None,
+            video: None,
+            tracks: Vec::new(),
+            attachments: false,
+            covers: false,
+            threads: None,
+            kind: PassKind::TitleBuild,
+            audio_arguments: Vec::new(),
+            length_us: None,
+            compare: None,
+            disc_read: None,
+            title_read: None,
+            stills: None,
+            preview_clip: None,
+            menu_text: None,
+        }
+    }
+
     /// The side stream's layout: for each of [`Self::tracks`], in order,
     /// the indexes of the output streams it gives. Every track gives one,
     /// except [`SideTrack::Truehd`], which gives two: the TrueHD, then the
@@ -1853,6 +1883,9 @@ impl PassSpec {
             }
             return self.validate_optical();
         }
+        if self.kind == PassKind::TitleBuild {
+            return if *self == Self::title_build() { Ok(()) } else { no(codes::SPEC, "a title build carries nothing of a pass") };
+        }
         let Some(source) = self.source else {
             return no(codes::SPEC, "missing pass source");
         };
@@ -1884,6 +1917,7 @@ impl PassSpec {
             PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => {
                 return no(codes::SPEC, "unexpected drive pass");
             }
+            PassKind::TitleBuild => return no(codes::SPEC, "unexpected title build"),
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
         }
         if self.compare.is_some() && self.kind != PassKind::Compare {

@@ -713,7 +713,7 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
-    if spec.kind.is_drive() || matches!(spec.kind, PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText) {
+    if spec.kind.is_drive() || matches!(spec.kind, PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText | PassKind::TitleBuild) {
         return no(codes::SPEC, "this pass needs a dedicated runner");
     }
     if spec.kind == PassKind::Compare {

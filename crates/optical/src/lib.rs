@@ -157,6 +157,7 @@ impl Inventory {
             contract: OPTICAL_CONTRACT,
             resume_reads: true,
             hold_reads: true,
+            title_builds: Some(scryer_transcode_link::checkin::TitleBuilds { analysis: mediaprobe::ANALYSIS_REVISION }),
             menu_clips: self.menu_clips.is_some(),
             drives: self
                 .backend

@@ -166,6 +166,7 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        title: None,
         kept: None,
         resource: None,
         drive: None,
@@ -207,7 +208,7 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
         length_us: None,
         compare: None,
     };
-    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let report = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "job-1" => Some(report),

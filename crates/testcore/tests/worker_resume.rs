@@ -167,6 +167,7 @@ impl Rig {
     /// One job with one pass.
     async fn push(&self, job: &str, resume: Option<Resume>) {
         let drive = Push::Job {
+            title: None,
             kept: None,
             job: job.into(),
             resource: Some(format!("drive:{}", self.source.drive)),
@@ -179,7 +180,7 @@ impl Rig {
         self.core.set_retain(vec![job.into()]);
         self.core.push(&drive, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, job).await.expect("the job is held");
-        let pass = Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
+        let pass = Push::Pass { title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
         self.core.push(&pass, &[]).await.unwrap();
     }
 

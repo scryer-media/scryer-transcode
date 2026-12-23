@@ -705,6 +705,18 @@ pub struct Optical {
     /// from workers built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_reads: bool,
+    /// The worker makes a disc title's own file from what it kept of a read,
+    /// and encodes from it ([`crate::kept_title`]). Absent from workers built
+    /// before it; a core ignores it if built before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_builds: Option<TitleBuilds>,
+}
+
+/// What a worker that makes titles says of the facts it reports of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleBuilds {
+    /// The revision of [`TitleFacts::analysis`](crate::kept_title::TitleFacts::analysis).
+    pub analysis: u32,
 }
 
 impl Optical {
@@ -1136,6 +1148,7 @@ pub(crate) mod tests {
             resume_reads: false,
             menu_clips: false,
             hold_reads: false,
+            title_builds: None,
         }
     }
 

@@ -46,6 +46,7 @@ async fn job(core: &TestCore, job: &str, source: &str, resource: Option<&str>, d
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        title: None,
         kept: None,
         resource: resource.map(String::from),
         drive: None,
@@ -67,7 +68,7 @@ async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSp
     let job = job.as_str();
     self::job(core, job, source, Some("preview"), data).await;
     core.wait_taken(LIMIT, job).await.expect("the preview job is held");
-    core.push(&Push::Pass { job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let mut uploads = Vec::new();
     let report = core
         .wait_for(LIMIT, |e| match e {
@@ -155,7 +156,15 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     fault::inject("encode", Fault::HoldUntilCancelled(started.clone()), 1);
     job(&core, "encode", "encode", None, &data).await;
     core.push(
-        &Push::Pass { job: "encode".into(), run: 0, spec: Box::new(spec(PassKind::Transcode, None, None)), keep_from: None, mapped: None, resume: None },
+        &Push::Pass {
+            title: None,
+            job: "encode".into(),
+            run: 0,
+            spec: Box::new(spec(PassKind::Transcode, None, None)),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await

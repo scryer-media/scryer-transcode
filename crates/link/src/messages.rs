@@ -61,6 +61,11 @@ pub enum Push {
         drive: Option<DriveSource>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept: Option<crate::kept::KeptSource>,
+        /// The kept source is a disc title the worker puts together itself
+        /// ([`crate::kept_title`]). Sent only to a worker whose check-in has
+        /// `optical.title_builds`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<Box<crate::kept_title::KeptTitle>>,
     },
     /// Run one pass of the job: one ffmpeg that reads the source once from
     /// the spec's seek on. The worker translates the spec into its own
@@ -94,6 +99,9 @@ pub enum Push {
         mapped: Option<crate::mapped::MappedSource>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<crate::chunks::Resume>,
+        /// With an encode of a job that has a `title`: the file it reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<crate::kept_title::TitleUse>,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -604,6 +612,18 @@ pub enum PassEnd {
     /// A file of the job's kept source is not the bytes the core named, or
     /// failed its hashes as the pass read it. The disc has to be read again.
     PassKeptDamaged,
+    /// The title the worker made again is not the file the core named
+    /// ([`crate::kept_title::TitleUse::file`]). Nothing was encoded.
+    PassTitleChanged,
+    /// The scratch has no room for a title's own file beside what is kept of
+    /// its disc. Nothing was made.
+    PassTitleNoRoom,
+    /// The title's play items could not be put together; `fault` is the code
+    /// of what refused them.
+    PassTitleJoinFailed,
+    /// A track's audio does not start where the pass took it to
+    /// ([`PassReport::phases`]). Nothing was encoded.
+    PassAudioPhase,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -643,6 +663,10 @@ impl PassEnd {
         PassEnd::PassTitleTooLarge,
         PassEnd::PassKeptGone,
         PassEnd::PassKeptDamaged,
+        PassEnd::PassTitleChanged,
+        PassEnd::PassTitleNoRoom,
+        PassEnd::PassTitleJoinFailed,
+        PassEnd::PassAudioPhase,
         PassEnd::Unknown,
     ];
 
@@ -680,6 +704,10 @@ impl PassEnd {
             PassEnd::PassTitleTooLarge => "PASS_TITLE_TOO_LARGE",
             PassEnd::PassKeptGone => "PASS_KEPT_GONE",
             PassEnd::PassKeptDamaged => "PASS_KEPT_DAMAGED",
+            PassEnd::PassTitleChanged => "PASS_TITLE_CHANGED",
+            PassEnd::PassTitleNoRoom => "PASS_TITLE_NO_ROOM",
+            PassEnd::PassTitleJoinFailed => "PASS_TITLE_JOIN_FAILED",
+            PassEnd::PassAudioPhase => "PASS_AUDIO_PHASE",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -835,6 +863,7 @@ pub struct PassReport {
     /// With [`PassEnd::PassFfmpegFailed`]: the
     /// [`scryer_transcode_command::faults`] code ffmpeg's log named, when it
     /// named one (a newer worker may send one this build does not know).
+    /// With [`PassEnd::PassTitleJoinFailed`]: the join's reason code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
     /// With a disc read: the reader said it could not check the files it
@@ -896,6 +925,14 @@ pub struct PassReport {
     /// is (cancelled, the disc changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_clips: Option<crate::menu_clips::MenuClipsReason>,
+    /// With a `title_build` pass that is done: the title. `None` for other
+    /// passes and ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<crate::kept_title::TitleFacts>,
+    /// With [`PassEnd::PassAudioPhase`]: what was found for each of the pass's
+    /// checks ([`crate::kept_title::TitleUse::phases`]), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<crate::kept_title::PhaseFound>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -1174,6 +1211,12 @@ impl PassReport {
         if let Some(scan) = &self.title_scan {
             scan.validate()?;
         }
+        if let Some(title) = &self.title {
+            title.validate()?;
+        }
+        if self.phases.len() > crate::kept_title::MAX_TITLE_TRACKS {
+            return bad("too many audio phases".into());
+        }
         crate::titles::validate_results(&self.titles)?;
         if self.end == PassEnd::PassDone && self.titles.iter().any(|t| t.outcome != crate::titles::TitleOutcome::Done) {
             return bad("successful pass with a title not done".into());
@@ -1222,6 +1265,15 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
             if drive.is_some() || handle.is_empty() || !prefetch.is_empty() || !attachment.is_empty() || kept.size() != Some(*size) =>
         {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid kept source"))
+        }
+        Push::Job { title: Some(title), kept, size, .. } if kept.is_none() || !title.valid_for(*size) => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid title"))
+        }
+        Push::Pass { spec, title, mapped, resume, .. }
+            if (spec.kind == scryer_transcode_command::PassKind::TitleBuild && (title.is_some() || mapped.is_some() || resume.is_some()))
+                || title.as_ref().is_some_and(|t| mapped.is_some() || !t.valid_for(spec)) =>
+        {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid title pass"))
         }
         Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
@@ -1360,7 +1412,7 @@ mod tests {
             length_us: None,
             compare: None,
         };
-        let p = Push::Pass { job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None };
+        let p = Push::Pass { title: None, job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -1399,6 +1451,7 @@ mod tests {
             extents: vec![KeptExtent { file: 0, offset: 2, length: 7 }],
         };
         let job = |kept: Option<KeptSource>, size: u64| Push::Job {
+            title: None,
             job: "j".into(),
             handle: "h".into(),
             size,
@@ -1445,6 +1498,7 @@ mod tests {
         let old = r#"{"push":"job","job":"j","handle":"src","size":5,"prefetch":[],"slice_units":null}"#;
         assert_eq!(serde_json::to_string(&serde_json::from_str::<Push>(old).unwrap()).unwrap(), old);
         let job = Push::Job {
+            title: None,
             job: "j".into(),
             handle: String::new(),
             size: 0,
@@ -1658,7 +1712,7 @@ mod tests {
             serde_json::from_str(r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"playlist","number":1},"clips":[1],"max_bytes":1}]}}"#)
                 .unwrap();
         assert!(spec.validate().is_ok());
-        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None };
+        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None, title: None };
         assert!(validate_push(&pass(None), &[]).is_ok());
         assert!(validate_push(&pass(Some(1)), &[]).is_err());
         assert!(validate_push(&pass(None), &[1]).is_err());
@@ -1931,6 +1985,8 @@ mod tests {
             kept: None,
             accepted: vec![],
             menu_clips: None,
+            title: None,
+            phases: vec![],
         }
     }
 
@@ -1998,7 +2054,7 @@ mod tests {
         }
         let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
         let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read})).unwrap();
-        let pass = |resume| Push::Pass { job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume };
+        let pass = |resume| Push::Pass { title: None, job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume };
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));

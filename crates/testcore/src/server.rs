@@ -574,8 +574,11 @@ impl TestCore {
                 let c = self.shared.checkin.lock().unwrap();
                 anyhow::ensure!(c.as_ref().is_some_and(|c| self.shared.leases.allow_pass(&worker, job, *run, spec, c)), "preview pass was not granted");
             }
-            Push::Pass { job, run, .. } => {
-                self.shared.leases.allow_run(&worker, job, *run);
+            Push::Pass { job, run, spec, .. } => {
+                match spec.kind {
+                    scryer_transcode_command::PassKind::TitleBuild => self.shared.leases.allow_title_build(&worker, job, *run),
+                    _ => self.shared.leases.allow_run(&worker, job, *run),
+                };
             }
             Push::Cancel { job } => self.shared.end_job(&worker, job),
             _ => {}
@@ -1137,7 +1140,8 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
         Authorized::Park { .. } | Authorized::Metrics => unreachable!("taken above"),
         Authorized::Report { pass } => match PassReport::decode(&read_body(&mut body, MAX_REPORT).await?) {
             Ok(r) => {
-                let end = r.end;
+                // The encodes of a title the worker made come after.
+                let ends = matches!(r.end, PassEnd::PassDone | PassEnd::PassNotHeld) && r.title.is_none();
                 // Decided before the event goes out: a test that turns
                 // refusals off once it sees the event does not change this
                 // answer, nor end the job behind its back.
@@ -1156,7 +1160,7 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
                 }
                 // A done pass ends the job here (this core runs one pass per
                 // job); a job the worker did not take ends too.
-                if matches!(end, PassEnd::PassDone | PassEnd::PassNotHeld) {
+                if ends {
                     s.end_job(&who.worker_id, pass.job());
                 }
                 status(&mut respond, 204, None)

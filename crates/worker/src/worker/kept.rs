@@ -1113,11 +1113,16 @@ fn hash(dir: &Path, name: &str, length: u64, stop: &CancellationToken) -> io::Re
 
 /// The chunk hashes and CRC64-NVMe of the first `length` bytes of `file`.
 pub(super) fn hash_open(file: &File, length: u64, stop: &CancellationToken) -> io::Result<(ChunkMap, u64)> {
+    hash_file(file, length, || stop.is_cancelled())
+}
+
+/// [`hash_open`], which asks `stopped` before each chunk.
+pub(super) fn hash_file(file: &File, length: u64, mut stopped: impl FnMut() -> bool) -> io::Result<(ChunkMap, u64)> {
     let mut map = ChunkMap::new(length).ok_or(io::ErrorKind::InvalidData)?;
     let mut buf = Vec::new();
     let mut crc = crc64(&[]);
     for index in 0..map.chunks() {
-        if stop.is_cancelled() {
+        if stopped() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let (offset, len) = chunk_span(length, index).ok_or(io::ErrorKind::InvalidData)?;
