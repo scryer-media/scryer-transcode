@@ -295,7 +295,7 @@ pub mod m {
         global().counter("scryer_worker_passes_total", "Passes run, by how they ended.", &[("end", end)])
     }
 
-    /// `mode`: `link` or `mapped`, where the pass's ffmpeg read its source.
+    /// `mode`: `link`, `mapped` or `kept`, where the pass's ffmpeg read its source.
     pub fn pass_sources(mode: &'static str) -> Counter {
         global().counter("scryer_worker_pass_sources_total", "Passes run, by where ffmpeg read the source.", &[("mode", mode)])
     }

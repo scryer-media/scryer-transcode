@@ -153,6 +153,7 @@ async fn push_job(core: &TestCore, data: &Bytes) {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: None,
         drive: None,
         job: "job-1".into(),
@@ -186,6 +187,7 @@ async fn a_started_worker_runs_a_pass_over_its_standard_streams() {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: None,
         drive: None,
         job: "job-1".into(),

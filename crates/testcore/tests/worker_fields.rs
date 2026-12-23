@@ -109,7 +109,8 @@ async fn push_pass(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) {
     core.add_source(&handle, data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { resource: None, drive: None, job: job.into(), handle, size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push =
+        Push::Job { kept: None, resource: None, drive: None, job: job.into(), handle, size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
     core.push(&push, &head).await.unwrap();
     core.push(&Push::Pass { job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
 }

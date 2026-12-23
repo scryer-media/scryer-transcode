@@ -106,6 +106,7 @@ async fn a_pass_report_names_the_command_and_the_ffmpeg_that_ran_it() {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: None,
         drive: None,
         job: "job-1".into(),

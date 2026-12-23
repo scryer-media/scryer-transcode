@@ -185,6 +185,7 @@ impl Case {
 
 fn job(id: &str, source: DriveSource) -> Push {
     Push::Job {
+        kept: None,
         job: id.into(),
         resource: Some(format!("drive:{}", source.drive)),
         drive: Some(source),

@@ -89,6 +89,7 @@ async fn run_job(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (B
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: None,
         drive: None,
         job: job.into(),

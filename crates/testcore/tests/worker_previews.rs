@@ -46,6 +46,7 @@ async fn job(core: &TestCore, job: &str, source: &str, resource: Option<&str>, d
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: resource.map(String::from),
         drive: None,
         job: job.into(),

@@ -26,7 +26,9 @@
 //! of room ([`KeptReads::make_room`]): then the longest unused first, no more
 //! than are needed, and none when all of them would not be enough. What the
 //! core was not told yet stays of a read that made room. A file of
-//! it goes when it does not fit the request it is kept for. A read a pass uses
+//! it goes when it does not fit the request it is kept for. A read whose files
+//! stay with this worker ([`super::reading`]) is delivered never, and lives by
+//! the rest of these rules; a job made of it renews its time. A read a pass uses
 //! is never removed under it. Of a read's folder only the names this module
 //! gives go, then the folder when nothing else is in it. Nothing else in
 //! `kept` is touched.
@@ -516,22 +518,41 @@ impl KeptReads {
     /// Take read `id` up for one pass, once no other pass uses it: at most
     /// for `wait`, or until `stop`.
     pub async fn open(self: &Arc<Self>, id: ReadId, keep_secs: u32, wait: Duration, stop: &CancellationToken) -> Result<KeptCopy, KeptError> {
+        let claim = self.once_free(wait, stop, || self.claim(id)).await?;
+        Ok(tokio::task::spawn_blocking(move || KeptCopy::load(claim, Some(keep_secs))).await.map_err(|_| KeptError::TaskFailed)??)
+    }
+
+    /// Take read `id` up as [`Self::open`] does, but only when it is kept: no
+    /// read is begun and none makes way for it. It is kept on for as long as
+    /// its reader's pass asked. `None`: it is not kept, or was released.
+    pub async fn open_kept(self: &Arc<Self>, id: ReadId, wait: Duration, stop: &CancellationToken) -> Result<Option<KeptCopy>, KeptError> {
+        let kept = || match self.reads.locked().get(&id) {
+            Some(e) => !e.over,
+            None => false,
+        };
+        let claim = self.once_free(wait, stop, || if kept() { self.claim(id).map(Some) } else { Some(None) }).await?;
+        let Some(claim) = claim else { return Ok(None) };
+        Ok(Some(tokio::task::spawn_blocking(move || KeptCopy::load(claim, None)).await.map_err(|_| KeptError::TaskFailed)??))
+    }
+
+    /// What `take` gives, asked again whenever a read may be taken up: at most
+    /// for `wait`, or until `stop`.
+    async fn once_free<T>(&self, wait: Duration, stop: &CancellationToken, take: impl Fn() -> Option<T>) -> Result<T, KeptError> {
         let taken = async {
             loop {
                 let freed = self.freed.notified();
                 tokio::pin!(freed);
                 freed.as_mut().enable();
-                if let Some(claim) = self.claim(id) {
-                    return claim;
+                if let Some(taken) = take() {
+                    return taken;
                 }
                 freed.await;
             }
         };
-        let claim = tokio::select! {
-            c = tokio::time::timeout(wait, taken) => c.map_err(|_| KeptError::InUse)?,
-            _ = stop.cancelled() => return Err(KeptError::Stopped),
-        };
-        Ok(tokio::task::spawn_blocking(move || KeptCopy::load(claim, keep_secs)).await.map_err(|_| KeptError::TaskFailed)??)
+        tokio::select! {
+            t = tokio::time::timeout(wait, taken) => t.map_err(|_| KeptError::InUse),
+            _ = stop.cancelled() => Err(KeptError::Stopped),
+        }
     }
 
     fn claim(self: &Arc<Self>, id: ReadId) -> Option<Claim> {
@@ -633,12 +654,14 @@ pub(super) struct KeptCopy {
 }
 
 impl KeptCopy {
-    fn load(claim: Claim, keep_secs: u32) -> io::Result<Self> {
+    /// `keep_secs`: how long it is kept from now on; `None` for a read that is
+    /// kept already, as long as before.
+    fn load(claim: Claim, keep_secs: Option<u32>) -> io::Result<Self> {
         let over_limit = {
             let reads = claim.reads.reads.locked();
             // The one taken up just now is in use and stays.
             let oldest = || reads.iter().filter(|(_, e)| !e.in_use && e.known).min_by_key(|(_, e)| e.used_ms).map(|(id, _)| *id);
-            if reads.len() > MAX_READS { oldest() } else { None }
+            if keep_secs.is_some() && reads.len() > MAX_READS { oldest() } else { None }
         };
         if let Some(id) = over_limit {
             claim.reads.remove(id);
@@ -647,6 +670,7 @@ impl KeptCopy {
         private_dir(&claim.reads.root)?;
         private_dir(&dir)?;
         let manifest = read_manifest(&dir)?;
+        let keep_secs = keep_secs.or(manifest.as_ref().map(|m| m.keep_secs)).unwrap_or(0);
         let (reader, named, owed) = manifest.map_or_else(Default::default, |m| (m.reader, m.files, m.owed));
         let (mut files, mut lost) = (BTreeMap::new(), 0);
         for (index, f) in named {
@@ -714,6 +738,32 @@ impl KeptCopy {
     /// They were not taken in after all.
     pub fn uncount(&self, length: u64) {
         self.claim.update(|e| e.loose = e.loose.saturating_sub(length));
+    }
+
+    /// Every file held whole, as a report names it, in listing order. One whose
+    /// data went is not held.
+    pub fn held(&self) -> Vec<AcceptedFile> {
+        let Some(reader) = self.reader else { return Vec::new() };
+        let held = |(&index, f): (&u32, &KeptFile)| {
+            Some(AcceptedFile {
+                index,
+                blake3: f.map.root().filter(|_| !f.sent)?,
+                reader,
+                unreadable: f.damage.told(),
+                hashes_unverified: f.hashes_unverified,
+                provisional: f.standing == Standing::Unconfirmed,
+                reads_disagree: f.standing == Standing::Disagrees,
+            })
+        };
+        self.files.iter().filter_map(held).collect()
+    }
+
+    /// Whether kept file `index` still holds the bytes of `map`, chunk by
+    /// chunk; `false` too when `stop` cut the look short. Blocks for as long
+    /// as the file takes to read.
+    pub fn still_whole(dir: &Path, index: u32, map: &ChunkMap, stop: &CancellationToken) -> bool {
+        let Ok((file, length)) = in_tree::open(dir, &data_name(index)) else { return false };
+        length == map.size() && hash_open(&file, length, stop).is_ok_and(|(found, _)| found == *map)
     }
 
     /// Open a kept file for its upload.

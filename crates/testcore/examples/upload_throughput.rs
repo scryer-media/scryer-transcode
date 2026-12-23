@@ -572,7 +572,7 @@ impl Handler for Core {
             self.options.files.iter().enumerate().map(|(i, n)| serde_json::json!({"path": format!("BDMV/STREAM/{i:05}.m2ts"), "length": n})).collect();
         let spec = serde_json::json!({"kind": "disc_read", "disc_read": {"readers": ["free_mkv"], "files": listed}});
         let spec: PassSpec = serde_json::from_value(spec).expect("a disc read");
-        let optical = Optical { resume_reads: true, contract: OPTICAL_CONTRACT, readers: vec![], drives: vec![], menu_clips: false };
+        let optical = Optical { resume_reads: true, contract: OPTICAL_CONTRACT, readers: vec![], drives: vec![], menu_clips: false, hold_reads: false };
         self.leases.grant(&who.worker_id, JobGrant { job: SOURCE.into(), handle: SOURCE.into(), size: SOURCE_BYTES, output_budget: 0 });
         for (way, job) in self.options.jobs() {
             self.leases.grant(&who.worker_id, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: self.options.files.iter().sum() });

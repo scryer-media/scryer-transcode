@@ -44,6 +44,7 @@ async fn navigate() -> Result<()> {
     ensure!(drive.state == DriveState::Ready, "drive state {:?}", drive.state);
     let source = DriveSource { drive: drive.id, generation: drive.generation, fingerprint: None };
     let job = Push::Job {
+        kept: None,
         job: "nav".into(),
         resource: Some(format!("drive:{}", source.drive)),
         drive: Some(source),

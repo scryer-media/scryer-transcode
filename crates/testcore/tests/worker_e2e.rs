@@ -91,6 +91,7 @@ fn job_push(handle: &str, data: &Bytes) -> (Push, Vec<u8>) {
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     (
         Push::Job {
+            kept: None,
             resource: None,
             drive: None,
             job: "job-1".into(),
@@ -217,6 +218,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
             first.get_or_insert(generation);
         }
         let drive_job = |job: &str, generation| Push::Job {
+            kept: None,
             job: job.into(),
             handle: String::new(),
             size: 0,
@@ -342,8 +344,16 @@ async fn a_composed_pass_runs_end_to_end() {
     // A second job while one is held is refused up the control stream,
     // naming both jobs; its pass is answered at once as not held, and
     // nothing of it runs. The held job is not affected.
-    let other =
-        Push::Job { resource: None, drive: None, job: "job-2".into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![], slice_units: None };
+    let other = Push::Job {
+        kept: None,
+        resource: None,
+        drive: None,
+        job: "job-2".into(),
+        handle: "src-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![],
+        slice_units: None,
+    };
     core.push(&other, &[]).await.unwrap();
     core.push(&Push::Pass { job: "job-2".into(), run: 7, spec: Box::new(c.spec.clone()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     // The refusal and the report travel on different streams; either may come first.

@@ -80,6 +80,7 @@ async fn read(core: &TestCore, job: &str, reel: &Reel, language: MenuLanguage) -
     core.add_source(&format!("src-{job}"), data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let push = Push::Job {
+        kept: None,
         resource: Some("preview".into()),
         drive: None,
         job: job.into(),

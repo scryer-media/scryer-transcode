@@ -55,6 +55,7 @@ use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
+use scryer_transcode_link::kept::KeptSource;
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedFault, MappedSource};
 use scryer_transcode_link::messages::{
@@ -127,6 +128,7 @@ use crate::panicguard::{self, Outcome, PanicInfo};
 use crate::probe::{self, Probed};
 use crate::state::{self, JobLedger};
 use crate::sysinfo;
+use kept_source::KeptRead;
 use reading::Reading;
 
 /// Most bytes of ffmpeg's standard error kept for a failed pass's report.
@@ -158,6 +160,7 @@ const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 mod early;
 mod in_tree;
 mod kept;
+mod kept_source;
 mod keys;
 mod makemkv_key;
 mod optical;
@@ -184,13 +187,18 @@ const PREVIEW: &str = "preview";
 
 enum JobSource {
     File(Arc<JobCache>),
+    /// Files kept of a disc read, through a cache like any other's.
+    Kept {
+        cache: Arc<JobCache>,
+        read: Arc<KeptRead>,
+    },
     Drive(DriveSource),
 }
 
 impl JobSource {
     fn cache(&self) -> Option<&Arc<JobCache>> {
         match self {
-            Self::File(cache) => Some(cache),
+            Self::File(cache) | Self::Kept { cache, .. } => Some(cache),
             Self::Drive(_) => None,
         }
     }
@@ -1371,7 +1379,7 @@ impl Worker {
             };
         }
         match push {
-            Push::Job { job, handle, size, prefetch, slice_units, resource, drive } => {
+            Push::Job { job, handle, size, prefetch, slice_units, resource, drive, kept } => {
                 let supported = match drive.as_ref() {
                     None => match resource.as_deref().unwrap_or(ENCODER) {
                         ENCODER => true,
@@ -1392,7 +1400,8 @@ impl Worker {
                 if !supported || !scryer_transcode_link::messages::valid_job_resource(resource.as_deref(), drive.as_ref()) {
                     return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
                 }
-                self.take_job(resource.as_deref().unwrap_or(ENCODER), job, drive, handle, size, &prefetch, slice_units, &att).await;
+                let resource = resource.as_deref().unwrap_or(ENCODER);
+                self.take_job(resource, job, drive, kept, handle, size, &prefetch, slice_units, &att).await;
             }
             Push::Eject { request, drive, generation } => {
                 let result = self.eject(drive, generation).await;
@@ -1578,6 +1587,7 @@ impl Worker {
         resource: &str,
         job: String,
         drive: Option<DriveSource>,
+        kept: Option<KeptSource>,
         handle: String,
         size: u64,
         prefetch: &[PrefetchUnit],
@@ -1605,9 +1615,9 @@ impl Worker {
             // worker: a changed source replaces it (see `hold`), and so does
             // a push after a cancel. A drive job names its disc and keeps it.
             let refused = match (&h.source, &drive) {
-                (JobSource::File(_), None) => false,
+                (JobSource::File(_) | JobSource::Kept { .. }, None) => false,
                 (JobSource::Drive(current), Some(requested)) => h.cancel.is_cancelled() || current != requested,
-                (JobSource::File(_), Some(_)) | (JobSource::Drive(_), None) => true,
+                (JobSource::File(_) | JobSource::Kept { .. }, Some(_)) | (JobSource::Drive(_), None) => true,
             };
             if refused {
                 return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
@@ -1631,7 +1641,27 @@ impl Worker {
             cap_units: self.cfg.cache_units,
             slice_units: slice_units.map_or(DEFAULT_SLICE_UNITS, u64::from).max(1),
             data_wait: self.cfg.timeouts.data_wait,
+            local: kept.is_some(),
         };
+        if let Some(kept) = kept {
+            // The job again on a new connection goes on; anything else of it
+            // starts anew, and a cache of it is not of these files.
+            if let Some(h) = now.as_ref().filter(|h| !h.cancel.is_cancelled())
+                && let JobSource::Kept { cache, read } = &h.source
+                && *read.source() == kept
+                && cache.handle() == handle
+                && !cache.is_closed()
+            {
+                return;
+            }
+            let read = Arc::new(KeptRead::new(kept));
+            let cache = JobCache::new(&job, &handle, size, bounds, self.spill_dir(&job), read.clone(), self.log.clone());
+            if let Some(old) = self.caches.locked().insert(job.clone(), cache.clone()) {
+                old.close(false);
+            }
+            self.log.job(Level::Info, "worker::job", &job, None, format!("{size} bytes of a disc read kept here"));
+            return self.hold(resource, job, JobSource::Kept { cache, read });
+        }
         let source: Arc<dyn SourceRead> = self.links.clone();
         let live = self.caches.locked().get(&job).cloned();
         let cache = match live {
@@ -2187,7 +2217,7 @@ impl Worker {
         report: &mut PassReport,
         left: &Mutex<Option<Reading>>,
     ) {
-        let cache = match &h.source {
+        match &h.source {
             JobSource::Drive(source) => {
                 let mut reading = None;
                 report.end = if mapped.is_some() || spec.validate().is_err() {
@@ -2222,14 +2252,20 @@ impl Worker {
                     report.accepted = self.said_of_accepted(h, run, reading).await;
                 }
                 *left.locked() = reading;
-                return;
             }
-            JobSource::File(cache) => cache,
-        };
-        if spec.kind.is_drive() {
+            JobSource::File(_) | JobSource::Kept { .. } if spec.kind.is_drive() => report.end = PassEnd::PassRefused,
+            JobSource::Kept { .. } if mapped.is_some() => report.end = PassEnd::PassRefused,
+            JobSource::Kept { read, .. } => self.run_kept_pass(h, run, spec, read, dir, report).await,
+            JobSource::File(_) => self.run_file_pass(h, run, spec, mapped, dir, report).await,
+        }
+    }
+
+    /// A pass that reads bytes through the job's cache, or a mapped file.
+    async fn run_file_pass(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, spec: &PassSpec, mapped: Option<MappedSource>, dir: &Path, report: &mut PassReport) {
+        let Some(cache) = h.source.cache() else {
             report.end = PassEnd::PassRefused;
             return;
-        }
+        };
         let problems = self.blocking_problems().await;
         if !problems.is_empty() {
             if let Some(p) = problems.iter().find(|p| p.code == ProblemCode::FfmpegTooOld) {
@@ -2337,11 +2373,12 @@ impl Worker {
                 PassSource::Link { route, url }
             }
         };
-        let mode = match &source {
-            PassSource::Link { .. } => SourceMode::Link,
-            PassSource::Mapped(_) => SourceMode::Mapped,
+        let (mode, counted) = match (&source, &h.source) {
+            (PassSource::Mapped(_), _) => (SourceMode::Mapped, "mapped"),
+            (PassSource::Link { .. }, JobSource::Kept { .. }) => (SourceMode::Kept, "kept"),
+            (PassSource::Link { .. }, JobSource::File(_) | JobSource::Drive(_)) => (SourceMode::Link, "link"),
         };
-        m::pass_sources(if mode == SourceMode::Mapped { "mapped" } else { "link" }).inc();
+        m::pass_sources(counted).inc();
         if let Some(fault) = fallback {
             m::mapped_fallbacks(fault).inc();
         }
@@ -3348,7 +3385,7 @@ mod tests {
             let gone = [read(1), read(2)];
             crate::fault::set_free(&scratch, move || free + 3 * gone.iter().filter(|r| !r.exists()).count() as u64);
 
-            let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+            let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
             let cache = JobCache::new("job-1", "h", UNIT, bounds, scratch.join("s"), Arc::new(NoSource), Logger::quiet());
             let (links, stop, abort, watch) = (Arc::new(Links::default()), CancellationToken::new(), CancellationToken::new(), PassWatch::default());
             let site =
@@ -3388,7 +3425,7 @@ mod tests {
         let scratch = crate::testutil::temp("hold-without-segments");
         let run = scratch.join("run");
         std::fs::create_dir_all(&run).unwrap();
-        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
         let units = 2 * crate::cache::hold_cap(bounds.cap_units, bounds.slice_units) as u64;
         let cache = JobCache::new("job-1", "h", units * UNIT, bounds, scratch.join("s"), Arc::new(Zeros), Logger::quiet());
         cache.set_hold_byte(Some(0));
@@ -3446,6 +3483,7 @@ mod tests {
             *worker.notices.locked() = Some(tx);
             let mut notices = NoticeReader::default();
             let job = |name: &str, resource: Option<&str>, drive: Option<DriveSource>| Push::Job {
+                kept: None,
                 job: name.into(),
                 resource: resource.map(String::from),
                 handle: if drive.is_some() { String::new() } else { name.into() },
@@ -3550,7 +3588,7 @@ mod tests {
             for (resource, job, run) in jobs {
                 // Exercise the scheduler with a synthetic second resource
                 // without advertising preview support to a real peer.
-                worker.take_job(resource, job.into(), None, job.into(), 1, &[], None, &Bytes::new()).await;
+                worker.take_job(resource, job.into(), None, None, job.into(), 1, &[], None, &Bytes::new()).await;
                 let started = Arc::new(Notify::new());
                 crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
                 let pass = Push::Pass { job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
@@ -3561,7 +3599,7 @@ mod tests {
                 std::fs::write(run_dir.join("output.part"), job).unwrap();
             }
             assert!(*worker.busy.borrow());
-            worker.take_job("preview", "other".into(), None, "other".into(), 1, &[], None, &Bytes::new()).await;
+            worker.take_job("preview", "other".into(), None, None, "other".into(), 1, &[], None, &Bytes::new()).await;
             notices.feed(&rx.recv().await.unwrap());
             assert_eq!(
                 notices.next_notice().unwrap(),
@@ -3569,7 +3607,7 @@ mod tests {
             );
             worker.retain(vec!["encode".into(), "still".into()]).await;
             for (resource, job, run) in jobs {
-                worker.take_job(resource, job.into(), None, job.into(), 1, &[], None, &Bytes::new()).await;
+                worker.take_job(resource, job.into(), None, None, job.into(), 1, &[], None, &Bytes::new()).await;
                 let part = worker.job_dir(job).join(format!("run-{run}/output.part"));
                 assert_eq!(std::fs::read_to_string(part).unwrap(), job);
                 assert_eq!(worker.ledger.locked().attempts.get(job), Some(&run));
@@ -3627,7 +3665,7 @@ mod tests {
                 preview_clip: None,
                 menu_text: None,
             };
-            worker.take_job(ENCODER, "encode".into(), None, "first".into(), 1, &[], None, &Bytes::new()).await;
+            worker.take_job(ENCODER, "encode".into(), None, None, "first".into(), 1, &[], None, &Bytes::new()).await;
             let started = Arc::new(Notify::new());
             crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
             let pass = Push::Pass { job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
@@ -3636,7 +3674,7 @@ mod tests {
             let first = worker.held.locked().job("encode").unwrap();
             // The same job with another source while its pass runs replaces
             // it, as on a single-job worker; nothing is refused.
-            worker.take_job(ENCODER, "encode".into(), None, "second".into(), 1, &[], None, &Bytes::new()).await;
+            worker.take_job(ENCODER, "encode".into(), None, None, "second".into(), 1, &[], None, &Bytes::new()).await;
             assert!(rx.try_recv().is_err(), "the job was taken again");
             let second = worker.held.locked().job("encode").unwrap();
             assert!(!Arc::ptr_eq(&first, &second));

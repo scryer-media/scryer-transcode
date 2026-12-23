@@ -12,6 +12,12 @@
 //! reader reads every file whatever is missing, so its files stay until all of
 //! them are accepted. When some are missing it reads the whole disc again, and
 //! the files kept are compared with what it then reads ([`super::read`]).
+//!
+//! A read that stays with this worker ([`Resume::hold`]) goes the same way but
+//! that nothing is sent: a file counts as accepted once it is kept, every
+//! chunk of one kept earlier is checked here first, the report says which files
+//! are held, and the read is never delivered. Jobs made of it are in
+//! [`super::kept_source`].
 use super::*;
 use scryer_transcode_link::chunks::{AcceptedFile, KeptUse, ReadId, Resume};
 
@@ -72,6 +78,8 @@ pub(super) struct Reading {
     /// An accepted file's data goes at once: the files are read one by one.
     one_by_one: bool,
     menu_first: bool,
+    /// The read stays here: nothing of it is sent.
+    hold: bool,
 }
 
 impl Reading {
@@ -148,7 +156,10 @@ impl Reading {
     /// Take over what is known of the damage of accepted file `index`: an
     /// earlier pass may have found more in the same bytes.
     fn told(&mut self, index: u32) {
-        let told = self.copy.as_ref().and_then(|c| c.told(index));
+        let told = match self.hold {
+            true => self.copy.as_ref().and_then(|c| c.files().get(&index)).map(|f| f.damage),
+            false => self.copy.as_ref().and_then(|c| c.told(index)),
+        };
         if let (Some(told), Some(damage)) = (told, self.accepted.get_mut(&index)) {
             *damage = told;
         }
@@ -165,7 +176,13 @@ impl Reading {
     }
 
     pub async fn keep(&mut self, reader: ReaderKind, files: BTreeMap<u32, KeptFile>) -> Result<(), Ended> {
-        KeptCopy::off(&mut self.copy, move |c| c.keep(reader, files)).await.map_err(unusable)
+        KeptCopy::off(&mut self.copy, move |c| c.keep(reader, files)).await.map_err(unusable)?;
+        if self.hold {
+            for index in self.accepted.keys().copied().collect::<Vec<_>>() {
+                self.told(index);
+            }
+        }
+        Ok(())
     }
 
     /// Take file `path` of `tree` in as file `index`. It is kept only once
@@ -197,9 +214,11 @@ impl Reading {
 
     /// The report of the pass was `heard`, or not. Blocks.
     pub fn close(self, heard: bool) {
-        let delivered = self.read && self.complete();
+        // One that stays here is never delivered, and its report said nothing
+        // of files the core accepted of the same read earlier.
+        let delivered = !self.hold && self.read && self.complete();
         if let Some(copy) = self.copy {
-            copy.close(delivered, heard);
+            copy.close(delivered, heard && !self.hold);
         }
     }
 }
@@ -263,6 +282,7 @@ impl Worker {
             read: false,
             one_by_one: spec.title_read.is_some(),
             menu_first: resume.menu_first,
+            hold: resume.hold,
         });
         Ok(())
     }
@@ -279,7 +299,12 @@ impl Worker {
     /// What the core is to be told of the files it accepted, noted on the disk
     /// first: the report may never arrive, and this worker may not live to
     /// send it again.
+    ///
+    /// Of a read that stays here: every file held now.
     pub(super) async fn said_of_accepted(&self, h: &HeldJob, run: u32, reading: &mut Reading) -> Vec<AcceptedFile> {
+        if reading.hold {
+            return reading.copy.as_ref().map(KeptCopy::held).unwrap_or_default();
+        }
         if let Err((_, why)) = KeptCopy::off(&mut reading.copy, KeptCopy::save_owed).await.map_err(unusable) {
             let why = why.map_or_else(|| "the task failed".to_string(), |why| why.to_string());
             self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("how well the accepted files were read is not noted in the scratch folder: {why}"));
@@ -299,6 +324,10 @@ impl Worker {
     ) -> Result<(), Unsent> {
         if h.cancel.is_cancelled() {
             return Err(Unsent::Cancelled);
+        }
+        if reading.hold {
+            reading.accepted.insert(index, file.damage);
+            return Ok(());
         }
         let failed = |error| Unsent::Failed(UploadError { sending: Sending::Block(0), error });
         let data = if file.sent {
@@ -347,6 +376,19 @@ impl Worker {
         let mut damaged = Vec::new();
         for (index, file) in reading.files() {
             let Some(by) = reading.reader() else { return Err((PassEnd::PassWorkerError, None)) };
+            if reading.hold {
+                let (dir, map, stop) = (reading.dir.clone(), file.map.clone(), h.cancel.clone());
+                let whole = tokio::task::spawn_blocking(move || KeptCopy::still_whole(&dir, index, &map, &stop)).await;
+                match whole {
+                    _ if h.cancel.is_cancelled() => return Err((PassEnd::PassCancelled, None)),
+                    Ok(true) => {}
+                    Ok(false) => {
+                        damaged.push(index);
+                        continue;
+                    }
+                    Err(_) => return Err((PassEnd::PassWorkerError, None)),
+                }
+            }
             match self.send_kept(h, target(index), index, &file, by, reading).await {
                 Ok(()) => {
                     report.reader = Some(by);

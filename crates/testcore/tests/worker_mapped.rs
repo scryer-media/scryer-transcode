@@ -109,7 +109,16 @@ fn job_push(job: &str, data: &Bytes) -> (Push, Vec<u8>) {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     (
-        Push::Job { resource: None, drive: None, job: job.into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) },
+        Push::Job {
+            kept: None,
+            resource: None,
+            drive: None,
+            job: job.into(),
+            handle: "src-1".into(),
+            size: data.len() as u64,
+            prefetch: vec![unit],
+            slice_units: Some(4),
+        },
         head.to_vec(),
     )
 }

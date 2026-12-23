@@ -139,7 +139,16 @@ async fn the_worker_lists_a_linked_title_s_streams() {
 
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let prefetch = vec![PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) }];
-    let job = Push::Job { resource: None, drive: None, job: "dvd".into(), handle: "src-dvd".into(), size: data.len() as u64, prefetch, slice_units: Some(4) };
+    let job = Push::Job {
+        kept: None,
+        resource: None,
+        drive: None,
+        job: "dvd".into(),
+        handle: "src-dvd".into(),
+        size: data.len() as u64,
+        prefetch,
+        slice_units: Some(4),
+    };
     core.push(&job, &head).await.unwrap();
     core.push(&Push::Pass { job: "dvd".into(), run: 0, spec: Box::new(remux()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let report = core

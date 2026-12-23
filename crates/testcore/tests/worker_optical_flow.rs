@@ -71,6 +71,7 @@ fn spec(kind: PassKind) -> PassSpec {
 
 fn drive_job(id: &str, source: DriveSource) -> Push {
     Push::Job {
+        kept: None,
         job: id.into(),
         resource: Some(format!("drive:{}", source.drive)),
         drive: Some(source),
@@ -123,6 +124,7 @@ async fn preview(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> Ve
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: Some("preview".into()),
         drive: None,
         job: job.into(),

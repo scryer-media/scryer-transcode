@@ -549,7 +549,8 @@ impl TestCore {
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
                 let c = self.shared.checkin.lock().unwrap();
-                if let Some(resume) = resume {
+                // A read that stays with the worker sends nothing but its report.
+                if let Some(resume) = resume.filter(|r| !r.hold) {
                     let fingerprint = self.shared.discs.lock().unwrap().get(job).copied();
                     let read = fingerprint.and_then(|f| ReadId::of(&f, spec)).ok_or_else(|| anyhow::anyhow!("no disc to resume"))?;
                     let optical = c.as_ref().and_then(|c| c.optical.as_ref());

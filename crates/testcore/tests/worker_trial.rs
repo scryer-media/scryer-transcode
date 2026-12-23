@@ -166,6 +166,7 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        kept: None,
         resource: None,
         drive: None,
         job: "job-1".into(),

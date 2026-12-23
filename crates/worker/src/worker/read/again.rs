@@ -168,6 +168,8 @@ fn leaves_files(end: PassEnd) -> bool {
         // No whole-disc read ends so.
         PassEnd::PassFfmpegFailed
         | PassEnd::PassSourceFailed
+        | PassEnd::PassKeptGone
+        | PassEnd::PassKeptDamaged
         | PassEnd::PassDiscTooLarge
         | PassEnd::PassFieldScanTimedOut
         | PassEnd::PassMenuTextTimedOut
