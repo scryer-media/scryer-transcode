@@ -28,7 +28,7 @@ use std::rc::Rc;
 use mediaprobe::DiscReader;
 
 pub(crate) mod library;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test))]
 pub(crate) mod started;
 
 /// What a Blu-ray encrypts at once: 32 source packets.
@@ -182,9 +182,12 @@ impl<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>> Decryptin
 
     /// The bytes at `at` of the file at `path` as the disc has them.
     pub(crate) fn read(&self, path: &str, at: u64, piece: &mut [u8]) -> Result<(), RangeFault> {
+        // The disc's reader lists every name in upper case; the navigation
+        // may have them as the mounted volume does.
+        let path = path.to_ascii_uppercase();
         let mut filled = 0;
         while filled < piece.len() {
-            match self.disc.borrow_mut().read_at(path, at + filled as u64, &mut piece[filled..]) {
+            match self.disc.borrow_mut().read_at(&path, at + filled as u64, &mut piece[filled..]) {
                 Ok(0) => return Err(RangeFault::DiscUnreadable),
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

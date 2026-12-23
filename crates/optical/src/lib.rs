@@ -20,8 +20,10 @@ mod fake;
 pub use fake::{FakeFaults, FakeGate, FakeReader};
 #[cfg(any(test, feature = "optical-fake"))]
 pub use menu_clips::FakeMenuClips;
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(test, unix)))]
 mod decrypt;
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(test, unix)))]
+mod device_folder;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]

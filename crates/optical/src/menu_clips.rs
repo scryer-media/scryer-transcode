@@ -40,7 +40,12 @@ use crate::reader::DriveTarget;
 use crate::reader::child::{Ran, Recording, reader_command, run_asked_to_end};
 use crate::reader::makemkv::MakeMkv;
 
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test))]
+mod device;
 pub mod helper;
+
+/// Whether the helper runs on this system.
+const SUPPORTED: bool = cfg!(any(target_os = "linux", all(windows, target_pointer_width = "64")));
 
 /// How long a fetch may take. Nearly all of it is the library opening the
 /// disc, which took under half a minute where it was measured.
@@ -107,7 +112,7 @@ pub struct LibraryFetcher {
 
 impl MenuClipFetcher for LibraryFetcher {
     fn fetch(&self, drive: &DriveTarget, fingerprint: [u8; 32], dir: &Path, cancel: CancellationToken) -> Fetch {
-        self.fetch_on(cfg!(target_os = "linux"), FETCH_BOUND, drive, fingerprint, dir, cancel)
+        self.fetch_on(SUPPORTED, FETCH_BOUND, drive, fingerprint, dir, cancel)
     }
 }
 
@@ -126,11 +131,11 @@ impl LibraryFetcher {
         // Without a registration the library is not offered, and is missed
         // only where a clip has to be decrypted.
         if registered {
-            args.push(folder.join("../lib").join(helper::LIBRARY).into());
-            args.push(helper::LIBRARY.into());
+            args.extend(libraries(&folder).into_iter().map(OsString::from));
         }
         // The library starts `makemkvcon` by name, beside the one a read runs.
-        let path = std::env::join_paths([folder.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap_or_default();
+        let system: &[&str] = if cfg!(windows) { &[] } else { &["/usr/bin", "/bin"] };
+        let path = std::env::join_paths(std::iter::once(folder.as_path()).chain(system.iter().map(Path::new))).unwrap_or_default();
         let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).collect();
         let (makemkv, worker, drive) = (self.makemkv.clone(), self.worker.clone(), drive.clone());
         Box::pin(async move {
@@ -163,6 +168,12 @@ impl LibraryFetcher {
             Fetched { result, said }
         })
     }
+}
+
+/// Where MakeMKV's library may be, its `makemkvcon` being in `folder`. On
+/// Windows both lie together, and the library is loaded from nowhere else.
+fn libraries(folder: &Path) -> Vec<PathBuf> {
+    if cfg!(windows) { vec![folder.join(helper::LIBRARY)] } else { vec![folder.join("../lib").join(helper::LIBRARY), helper::LIBRARY.into()] }
 }
 
 /// Why one run of the helper brought no clips.

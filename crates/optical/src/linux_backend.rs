@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
@@ -15,14 +15,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mediaprobe::DiscReader;
-use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
 use scryer_transcode_link::messages::{EjectRefusal, PassEnd};
 use tokio::sync::watch;
 
+use crate::device_folder::Folder;
 use crate::linux::{self, Access, DriveOps, Media, Tray};
 use crate::reader::DriveTarget;
-use crate::{DiscFolder, DriveBackend, Inventory, navigation::contents_required};
+use crate::{DiscFolder, DriveBackend, Inventory};
 
 struct Linux {
     allowed: HashSet<PathBuf>,
@@ -103,50 +103,6 @@ fn describe(id: String, media: Option<Media>) -> Drive {
         };
     }
     drive
-}
-
-// All file handles share a single seekable device on the blocking thread.
-// Only the navigation pass may open files. Streams are listing-only.
-pub(crate) struct Folder<R>(pub(crate) Rc<RefCell<DiscReader<R>>>);
-
-struct Entry<R> {
-    disc: Rc<RefCell<DiscReader<R>>>,
-    path: String,
-    offset: u64,
-}
-
-impl<R: Read + Seek> Read for Entry<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.disc.borrow_mut().read_at(&self.path, self.offset, buf)?;
-        self.offset = self.offset.checked_add(n as u64).ok_or(io::ErrorKind::InvalidData)?;
-        Ok(n)
-    }
-}
-
-impl<R: Read + Seek + 'static> DiscFolder for Folder<R> {
-    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, PassEnd> {
-        let mut files = Vec::new();
-        for (path, length) in self.0.borrow().files() {
-            if cancelled() {
-                return Err(PassEnd::PassCancelled);
-            }
-            if contents_required(path).is_none() {
-                continue;
-            }
-            if files.len() == MAX_DISC_FILES {
-                return Err(PassEnd::PassDiscTooLarge);
-            }
-            files.push(DiscFile { path: path.to_owned(), length });
-        }
-        Ok(files)
-    }
-
-    fn read(&self, path: &str) -> Result<Box<dyn Read>, PassEnd> {
-        if contents_required(path) != Some(true) {
-            return Err(PassEnd::PassRefused);
-        }
-        Ok(Box::new(Entry { disc: self.0.clone(), path: path.to_owned(), offset: 0 }))
-    }
 }
 
 fn read_error(error: io::Error) -> PassEnd {

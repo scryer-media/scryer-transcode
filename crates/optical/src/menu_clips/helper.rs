@@ -23,8 +23,8 @@ use scryer_transcode_link::menu_clips::MenuClipsFault;
 /// The worker's hidden first argument that starts the helper.
 pub const SUBCOMMAND: &str = "menu-clips-helper";
 
-/// MakeMKV's library, by the name its Linux build installs.
-pub const LIBRARY: &str = "libmmbd.so.0";
+/// MakeMKV's library, by the name its build for this system installs.
+pub const LIBRARY: &str = if cfg!(windows) { "libmmbd64.dll" } else { "libmmbd.so.0" };
 
 const DONE: &str = "MENU_CLIPS_DONE";
 /// Before a number of bytes.
@@ -58,7 +58,10 @@ pub(super) fn said(line: &str) -> Option<End> {
 }
 
 /// The line [`said`] reads `end` from.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code, reason = "the helper runs on Linux only"))]
+#[cfg_attr(
+    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
+    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
+)]
 fn line(end: End) -> String {
     match end {
         End::Done => DONE.to_owned(),
@@ -71,7 +74,10 @@ pub(super) fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code, reason = "the helper runs on Linux only"))]
+#[cfg_attr(
+    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
+    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
+)]
 fn from_hex(text: &str) -> Option<[u8; 32]> {
     let mut bytes = [0; 32];
     if text.len() != 64 || !text.is_ascii() {
@@ -85,10 +91,10 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 
 /// Run the helper with the arguments after [`SUBCOMMAND`].
 pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
     {
         use crate::decrypt::started;
-        let (end, disc, code) = match if started::own() { linux::fetch_to_file(args) } else { Err(MenuClipsFault::HelperFailed.into()) } {
+        let (end, disc, code) = match if started::own() { fetch_to_file(args) } else { Err(MenuClipsFault::HelperFailed.into()) } {
             Ok(disc) => (End::Done, disc, ExitCode::SUCCESS),
             Err(end) => (end, None, ExitCode::FAILURE),
         };
@@ -98,7 +104,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
         started::end();
         code
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
     {
         drop(args);
         say(MenuClipsFault::NotSupported.code());
@@ -113,47 +119,43 @@ fn say(line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::fs::OpenOptions;
+/// Fetch to the named file, giving back what must still be closed.
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
+fn fetch_to_file(mut args: impl Iterator<Item = OsString>) -> Result<Option<crate::decrypt::library::Mmbd>, End> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
 
     use mediaprobe::DiscReader;
 
-    use super::*;
+    use super::device;
     use crate::decrypt::library::Mmbd;
     use crate::reader::image::Tracked;
 
-    /// Fetch to the named file, giving back what must still be closed.
-    pub(super) fn fetch_to_file(mut args: impl Iterator<Item = OsString>) -> Result<Option<Mmbd>, End> {
-        let mut next = || args.next().ok_or(MenuClipsFault::HelperFailed);
-        let device = PathBuf::from(next()?);
-        let fingerprint = next()?.to_str().and_then(from_hex).ok_or(MenuClipsFault::HelperFailed)?;
-        let into = PathBuf::from(next()?);
-        let image = std::fs::File::open(next()?).ok();
-        let libraries: Vec<PathBuf> = args.map(PathBuf::from).collect();
-        let imaged = image.is_some();
-        let opened = std::fs::File::open(&device).and_then(|file| Tracked::new(Overlaid::new(file, image)?));
-        let (disc, span) = opened.map_err(|_| MenuClipsFault::DiscUnreadable)?;
-        let disc = DiscReader::open(disc, 0).map_err(|_| MenuClipsFault::DiscUnreadable)?;
-        let open = || Mmbd::open(&libraries, &device).inspect_err(|fault| eprintln!("the library did not open the disc: {fault:?}"));
-        let (frame, library) = fetch(disc, &span, fingerprint, open).map_err(|end| match end {
-            // What the image holds is decrypted, and there is no other way.
-            End::NeedsImage(_) if imaged => End::Fault(MenuClipsFault::Scrambled),
-            end => end,
-        })?;
-        let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&into).and_then(|mut file| file.write_all(&frame));
-        written.map_err(|_| MenuClipsFault::HelperFailed)?;
-        Ok(library)
-    }
+    let mut next = || args.next().ok_or(MenuClipsFault::HelperFailed);
+    let drive = PathBuf::from(next()?);
+    let fingerprint = next()?.to_str().and_then(from_hex).ok_or(MenuClipsFault::HelperFailed)?;
+    let into = PathBuf::from(next()?);
+    let image = std::fs::File::open(next()?).ok();
+    let libraries: Vec<PathBuf> = args.map(PathBuf::from).collect();
+    let imaged = image.is_some();
+    let opened = device::open(&drive).and_then(|disc| Tracked::new(Overlaid::new(disc, image)?));
+    let (disc, span) = opened.map_err(|_| MenuClipsFault::DiscUnreadable)?;
+    let disc = DiscReader::open(disc, 0).map_err(|_| MenuClipsFault::DiscUnreadable)?;
+    let open = || Mmbd::open(&libraries, &drive).inspect_err(|fault| eprintln!("the library did not open the disc: {fault:?}"));
+    let (frame, library) = fetch(disc, &span, fingerprint, |disc| device::navigation(&drive, disc), open).map_err(|end| match end {
+        // What the image holds is decrypted, and there is no other way.
+        End::NeedsImage(_) if imaged => End::Fault(MenuClipsFault::Scrambled),
+        end => end,
+    })?;
+    let written = device::create(&into).and_then(|mut file| file.write_all(&frame));
+    written.map_err(|_| MenuClipsFault::HelperFailed)?;
+    Ok(library)
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(test, unix)))]
 pub(super) use fetching::*;
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(test, unix)))]
 mod fetching {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
@@ -166,8 +168,9 @@ mod fetching {
     use scryer_transcode_link::messages::PassEnd;
 
     use super::End;
+    use crate::DiscFolder;
     use crate::decrypt::{Decrypting, Decryptor, OpenFault, RangeFault, UNIT};
-    use crate::linux_backend::Folder;
+    use crate::device_folder::Folder;
     use crate::menu::{MenuFiles, Streams, menu_files};
     use crate::navigation;
     use crate::reader::format_of;
@@ -249,15 +252,18 @@ mod fetching {
     /// `fingerprint`, and the opened decryptor, for the caller to close.
     /// `open` is called at most once, for the first clip of a Blu-ray: a
     /// DVD's menu is read as the disc has it. `span` is where `disc` was
-    /// read.
-    pub(crate) fn fetch<R: Read + Seek + 'static, D: Decryptor>(
+    /// read. `navigation_of` is the folder the disc's navigation is taken
+    /// from, over `disc`: as the worker took it, for the fingerprint to be
+    /// the same.
+    pub(crate) fn fetch<R: Read + Seek + 'static, F: DiscFolder, D: Decryptor>(
         disc: DiscReader<R>,
         span: &Cell<Option<Span>>,
         fingerprint: [u8; 32],
+        navigation_of: impl FnOnce(Folder<R>) -> F,
         open: impl FnMut() -> Result<D, OpenFault>,
     ) -> Result<(Vec<u8>, Option<D>), End> {
         let disc = Rc::new(RefCell::new(disc));
-        let frame = navigation::encode(&Folder(disc.clone()), Some(fingerprint), &|| false).map_err(|end| match end {
+        let frame = navigation::encode(&navigation_of(Folder(disc.clone())), Some(fingerprint), &|| false).map_err(|end| match end {
             PassEnd::PassDiscTooLarge => MenuClipsFault::TooLarge,
             _ => MenuClipsFault::DiscUnreadable,
         })?;
@@ -418,8 +424,8 @@ mod fetching {
 mod tests {
     use super::*;
     use crate::decrypt::{Decryptor, OpenFault, UNIT};
+    use crate::device_folder::{Folder, Mounted};
     use crate::iso_fixture::iso;
-    use crate::linux_backend::Folder;
     use crate::menu_fixture::{DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu, dvd_menu_disc, java_files, menu_clip, menu_disc};
     use crate::reader::image::Tracked;
     use mediaprobe::DiscReader;
@@ -479,10 +485,16 @@ mod tests {
         let image = image(files);
         let opened = Cell::new(0);
         let print = fingerprint(&image);
-        let got = fetch(open(image), &Cell::new(None), print, || {
-            opened.set(opened.get() + 1);
-            stand()
-        });
+        let got = fetch(
+            open(image),
+            &Cell::new(None),
+            print,
+            |disc| disc,
+            || {
+                opened.set(opened.get() + 1);
+                stand()
+            },
+        );
         let clips = got.map(|(frame, _)| decode(&frame).unwrap().iter().map(|(e, b)| (e.path.clone(), b.to_vec())).collect());
         (clips, opened.get())
     }
@@ -499,6 +511,34 @@ mod tests {
         // The disc reader lists every name in upper case.
         assert_eq!(clips.unwrap(), [(MENU_CLIP.to_ascii_uppercase(), menu_clip(300))]);
         assert_eq!(opened, 1);
+    }
+
+    /// The navigation was taken from the mounted volume, whose names keep
+    /// their letter case.
+    #[test]
+    fn a_mounted_discs_clip_is_fetched_under_the_volumes_name() {
+        let files = menu_disc(300, 3);
+        let root = std::env::temp_dir().join(format!("scryer-txc-menu-mounted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, bytes) in &files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let volume = || crate::volume::Tree { root: root.clone() };
+        let navigation = crate::navigation::encode(&volume(), None, &|| false).unwrap();
+        let print = crate::navigation::decode(&navigation).unwrap().fingerprint;
+        let fetched = |files: &[(&'static str, Vec<u8>)]| -> Result<Vec<(String, Vec<u8>)>, End> {
+            let mounted = |disc| Mounted { volume: volume(), disc };
+            let (frame, _) = fetch(open(image(files)), &Cell::new(None), print, mounted, good)?;
+            Ok(decode(&frame).unwrap().iter().map(|(e, b)| (e.path.clone(), b.to_vec())).collect())
+        };
+        assert_eq!(fetched(&files), Ok(vec![(MENU_CLIP.to_owned(), menu_clip(300))]));
+        // The contents are the device's: another disc is seen.
+        let mut other = files.clone();
+        *other[1].1.last_mut().unwrap() ^= 1;
+        assert_eq!(fetched(&other), Err(MenuClipsFault::DiscUnreadable.into()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -518,7 +558,7 @@ mod tests {
         cut[1].1.truncate(12);
         assert_eq!(fetched(&cut, good), (Err(MenuClipsFault::ClipNotFound.into()), 0));
         // Another disc than the one asked for.
-        let other = fetch(open(image(&disc)), &Cell::new(None), [0; 32], good);
+        let other = fetch(open(image(&disc)), &Cell::new(None), [0; 32], |disc| disc, good);
         assert_eq!(other.err(), Some(MenuClipsFault::DiscUnreadable.into()));
     }
 
@@ -545,7 +585,7 @@ mod tests {
         let source = Overlaid::new(Cursor::new(disc.to_vec()), held.map(|held| Cursor::new(held.to_vec()))).unwrap();
         let (source, span) = Tracked::new(source).unwrap();
         let never = || -> Result<Stand, OpenFault> { panic!("the library is for Blu-rays") };
-        let (frame, _) = fetch(DiscReader::open(source, 0).unwrap(), &span, print, never)?;
+        let (frame, _) = fetch(DiscReader::open(source, 0).unwrap(), &span, print, |disc| disc, never)?;
         Ok(decode(&frame).unwrap().iter().map(|(e, b)| (e.path.clone(), b.to_vec())).collect())
     }
 
@@ -588,7 +628,7 @@ mod tests {
         for keep in (0..whole.len()).step_by(2048) {
             if let Ok(disc) = DiscReader::open(Cursor::new(whole[..keep].to_vec()), 0) {
                 // What it can still give is the menu's clip, whole.
-                if let Ok((frame, _)) = fetch(disc, &Cell::new(None), print, good) {
+                if let Ok((frame, _)) = fetch(disc, &Cell::new(None), print, |disc| disc, good) {
                     assert_eq!(decode(&frame).unwrap().iter().next().unwrap().1, menu_clip(300));
                 }
             }
@@ -598,7 +638,7 @@ mod tests {
             let mut bad = whole.clone();
             bad[at] = 0xff;
             if let Ok(disc) = DiscReader::open(Cursor::new(bad), 0) {
-                let _ = fetch(disc, &Cell::new(None), print, good);
+                let _ = fetch(disc, &Cell::new(None), print, |disc| disc, good);
             }
         }
     }
