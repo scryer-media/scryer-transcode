@@ -379,10 +379,13 @@ pub const MAX_READ_TITLES: usize = 256;
 pub const MAX_TITLE_CLIPS: usize = 999;
 /// The largest playlist or clip number: five decimal digits.
 pub const MAX_DISC_NUMBER: u32 = 99_999;
+/// The largest title number of a DVD, whose title table counts from 1.
+pub const MAX_DVD_TITLE: u32 = 99;
 
-/// Where a disc title comes from, in the disc's own terms: a playlist
-/// (`BDMV/PLAYLIST/<number>.mpls`) or one clip
-/// (`BDMV/STREAM/<number>.m2ts`), by its file number.
+/// Where a disc title comes from, in the disc's own terms: on a Blu-ray a
+/// playlist (`BDMV/PLAYLIST/<number>.mpls`) or one clip
+/// (`BDMV/STREAM/<number>.m2ts`), by its file number; on a DVD a title, by
+/// its number in the disc's title table (`VIDEO_TS/VIDEO_TS.IFO`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TitleSource {
@@ -390,6 +393,9 @@ pub enum TitleSource {
         number: u32,
     },
     Clip {
+        number: u32,
+    },
+    Title {
         number: u32,
     },
     /// A source a newer peer names that this build does not know.
@@ -407,7 +413,8 @@ pub struct TitleRequest {
     /// The clip numbers the title plays, in play-item order, repeats
     /// allowed: 1 to [`MAX_TITLE_CLIPS`]. For a [`TitleSource::Clip`],
     /// exactly that clip. The core names a clip source only for a play
-    /// item that plays its whole clip.
+    /// item that plays its whole clip. For a [`TitleSource::Title`], the
+    /// cells it plays, by their place in the title from 1.
     pub clips: Vec<u32>,
     /// The most bytes the title's MKV may hold; its upload target's cap.
     pub max_bytes: u64,
@@ -424,7 +431,7 @@ pub struct TitleRead {
 impl TitleRead {
     /// Whether the read is within its bounds: 1 to [`MAX_READ_TITLES`]
     /// titles, each a known source of a number within
-    /// [`MAX_DISC_NUMBER`] with 1 to [`MAX_TITLE_CLIPS`] clips within it,
+    /// [`MAX_DISC_NUMBER`] (a DVD title's from 1 to [`MAX_DVD_TITLE`]) with 1 to [`MAX_TITLE_CLIPS`] clips within it,
     /// a clip source playing only itself, a cap of 1 byte to [`MAX_TITLE_READ_BYTES`]
     /// and all caps together within it, and no title asked twice.
     pub fn within(&self) -> bool {
@@ -439,6 +446,7 @@ impl TitleRead {
             let source_ok = match t.source {
                 TitleSource::Playlist { number } => number_ok(number),
                 TitleSource::Clip { number } => number_ok(number) && t.clips == [number],
+                TitleSource::Title { number } => (1..=MAX_DVD_TITLE).contains(&number),
                 TitleSource::Unknown => false,
             };
             if !source_ok || t.clips.is_empty() || t.clips.len() > MAX_TITLE_CLIPS || !t.clips.iter().all(|&c| number_ok(c)) {

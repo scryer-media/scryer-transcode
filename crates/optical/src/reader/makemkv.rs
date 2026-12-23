@@ -1,4 +1,4 @@
-//! MakeMKV: the vendor's `makemkvcon`, unmodified, for Blu-ray and UHD.
+//! MakeMKV: the vendor's `makemkvcon`, unmodified, for Blu-ray, UHD and DVD.
 //!
 //! `makemkvcon backup --decrypt --noscan -r --progress=-same disc:<index> <into>`
 //! with `HOME` set to the folder whose `.MakeMKV/settings.conf` was read for
@@ -26,6 +26,11 @@
 //! ends the read [`PassEnd::PassReaderDriveUnresolved`]: never a guess, never
 //! another drive.
 //!
+//! It writes a Blu-ray as the disc's file tree in the folder it is given. A
+//! DVD it writes as one image of the disc, the file system included, at the
+//! path it is given: that image is unpacked into the same tree
+//! ([`super::image`]) before the read is done.
+//!
 //! It reports nothing per file and documents no message or exit codes. It
 //! can exit 0 after it failed to save a file, or after it skipped every
 //! file, so its exit alone decides nothing: a message code recorded in
@@ -42,14 +47,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use scryer_transcode_command::ReaderKind;
+use scryer_transcode_command::{ReaderKind, disc_stream_file};
 use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing, Registration};
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::titles::TitleOutcome;
 use tokio_util::sync::CancellationToken;
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, MAX_READER_FILES, ReaderAdapter, ReaderEvent, Suspect};
+use super::image::{self, ImageFault, Stopped};
+use super::{
+    Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, ListedFile, MAX_READER_FILES, ReaderAdapter, ReaderEvent, Suspect, format_of,
+};
 
 /// Message codes (`MSG:<code>,...`) with a known meaning, and the end each
 /// gives the read, from captured runs of MakeMKV 2.1. Where a run gives
@@ -124,6 +132,14 @@ const DRV_FIELDS: usize = 7;
 /// The arguments of the drive listing. `disc:9999` names no drive, so
 /// MakeMKV lists the drives and opens none.
 const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
+
+/// The image of a DVD, in the folder its files are unpacked into. No file of
+/// a disc's own has this name there: those lie under `VIDEO_TS`.
+const IMAGE: &str = "disc.image";
+
+/// Of a DVD's read, the share its unpacking is counted as: one part in this
+/// many, so that work shows as progress too.
+const UNPACK_SHARE: u64 = 64;
 
 #[derive(Debug, Clone)]
 pub struct MakeMkv {
@@ -220,6 +236,23 @@ fn has_app_key(settings: &str) -> bool {
     settings.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "app_Key" && !v.trim().trim_matches('"').trim().is_empty())
 }
 
+/// Every video disc, whole or title by title.
+fn reads(format: DiscFormat) -> bool {
+    match format {
+        DiscFormat::BluRay | DiscFormat::Uhd | DiscFormat::Dvd => true,
+        DiscFormat::Unknown => false,
+    }
+}
+
+/// The arguments that back up the disc in MakeMKV's drive `index` to `to`.
+fn backup_args(index: u32, to: &Path) -> Vec<OsString> {
+    ["backup", "--decrypt", "--noscan", "-r", "--progress=-same"]
+        .into_iter()
+        .map(OsString::from)
+        .chain([OsString::from(format!("disc:{index}")), to.as_os_str().to_owned()])
+        .collect()
+}
+
 impl ReaderAdapter for MakeMkv {
     fn kind(&self) -> ReaderKind {
         ReaderKind::MakeMkv
@@ -230,7 +263,7 @@ impl ReaderAdapter for MakeMkv {
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
-        format == DiscFormat::BluRay
+        reads(format)
     }
 
     fn per_file(&self) -> bool {
@@ -266,11 +299,14 @@ impl MakeMkv {
                 Ok(index) => index,
                 Err(ended) => return ended,
             };
-            let args: Vec<OsString> = ["backup", "--decrypt", "--noscan", "-r", "--progress=-same"]
-                .into_iter()
-                .map(OsString::from)
-                .chain([OsString::from(format!("disc:{index}")), into.clone().into_os_string()])
-                .collect();
+            // A DVD is written as one image, at a path that must be free.
+            let dvd = format_of(listed.iter().map(|f| f.path.as_str()).filter(|path| disc_stream_file(path))) == DiscFormat::Dvd;
+            let to = if dvd { into.join(IMAGE) } else { into.clone() };
+            if dvd && let Err(e) = tokio::fs::create_dir_all(&into).await {
+                return Copied::because(PassEnd::PassReaderFailed, Cause::Image(ImageFault::Scratch(e.kind())));
+            }
+            let unpacking = if dvd { listed_bytes / UNPACK_SHARE } else { 0 };
+            let args = backup_args(index, &to);
             let cmd = reader_command(&executable, &args, &env, false);
             let recording = Recording::of(&into, &drive_id);
             let (mut said, mut copying) = (Said::default(), false);
@@ -279,7 +315,7 @@ impl MakeMkv {
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
                 }
-                if let Some(progress) = progress(line, listed_bytes) {
+                if let Some(progress) = progress(line, listed_bytes, unpacking) {
                     copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
                     events.send(progress);
                 } else {
@@ -295,11 +331,15 @@ impl MakeMkv {
                 Ran::NotStarted => Copied::ended(PassEnd::PassReaderUnavailable),
                 Ran::Overlong => Copied::because(PassEnd::PassReaderFailed, Cause::Overlong),
                 Ran::Exited(_) if said.end.is_some() => Copied { cause: said.cause(), ..Copied::ended(said.end.unwrap_or(PassEnd::PassReaderFailed)) },
-                Ran::Exited(Some(status)) if status.success() => match tokio::task::spawn_blocking(move || tree(&into)).await {
-                    // An empty tree is no copy, whatever the exit status says.
-                    Ok(Some(files)) if !files.is_empty() => Copied { hashes_unverified: said.hashes_unverified, ..Copied::done(files) },
-                    _ => Copied::because(PassEnd::PassReaderFailed, Cause::NoTree),
-                },
+                Ran::Exited(Some(status)) if status.success() => {
+                    let stop = cancel.clone();
+                    let left = tokio::task::spawn_blocking(move || match dvd {
+                        true => unpacked(&to, &into, &listed, listed_bytes, unpacking, &events, &stop),
+                        false => taken(tree(&into)),
+                    });
+                    let left = left.await.unwrap_or_else(|_| taken(None));
+                    Copied { hashes_unverified: said.hashes_unverified && left.end == PassEnd::PassDone, ..left }
+                }
                 Ran::Exited(status) => Copied::because(PassEnd::PassReaderFailed, exited(status)),
             };
             Copied { said: stderr, ..copied }
@@ -321,13 +361,8 @@ impl super::titles::TitleReader for MakeMkv {
         ReaderKind::MakeMkv
     }
 
-    /// Blu-ray and UHD (one format by their listing). Not DVD: nothing
-    /// shows how MakeMKV names a DVD's titles in terms a request can name.
     fn reads(&self, format: DiscFormat) -> bool {
-        match format {
-            DiscFormat::BluRay | DiscFormat::Uhd => true,
-            DiscFormat::Dvd | DiscFormat::Unknown => false,
-        }
+        reads(format)
     }
 
     fn scan(&self, drive: &DriveTarget, work: &Path, events: EventSender, cancel: CancellationToken) -> super::titles::ScanFuture {
@@ -369,7 +404,7 @@ impl super::titles::TitleReader for MakeMkv {
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
                 }
-                if let Some(progress) = progress(line, expected_bytes) {
+                if let Some(progress) = progress(line, expected_bytes, 0) {
                     copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
                     events.send(progress);
                 } else {
@@ -669,14 +704,15 @@ fn drive_line(line: &str) -> Option<(u32, String)> {
 }
 
 /// `PRGV:<current>,<total>,<max>`: `total` of `max` for the whole job,
-/// scaled to the listed bytes.
-fn progress(line: &str, listed_bytes: u64) -> Option<ReaderEvent> {
+/// scaled to the listed bytes less `after`, the share of what is left to do
+/// once MakeMKV has ended.
+fn progress(line: &str, listed_bytes: u64, after: u64) -> Option<ReaderEvent> {
     let mut values = line.trim_end().strip_prefix("PRGV:")?.split(',').map(|v| v.parse::<u64>().ok());
     let (_current, total, max) = (values.next()??, values.next()??, values.next()??);
     if values.next().is_some() || max == 0 || total > max {
         return None;
     }
-    let done = (u128::from(listed_bytes) * u128::from(total) / u128::from(max)) as u64;
+    let done = (u128::from(listed_bytes.saturating_sub(after)) * u128::from(total) / u128::from(max)) as u64;
     Some(ReaderEvent::Progress { bytes_done: done, bytes_total: listed_bytes })
 }
 
@@ -701,13 +737,13 @@ impl Said {
     /// files. A file it failed also fails its hash check, which names no
     /// file: only a count past the files it already gave up says another
     /// is wrong too.
-    fn suspects(&mut self, line: &str, listed: &[String]) -> Option<Suspect> {
+    fn suspects(&mut self, line: &str, listed: &[ListedFile]) -> Option<Suspect> {
         let code = code(line)?;
         self.lost += u64::from(code == NOT_SAVED || code == SKIPPED);
         let parameters = || fields(line).unwrap_or_default().into_iter().skip(5);
         match code {
             READ_ERROR | READ_ERRORS | NOT_SAVED | SKIPPED => {
-                let named = parameters().find(|p| listed.iter().any(|path| path.eq_ignore_ascii_case(p.trim_start_matches('/'))));
+                let named = parameters().find(|p| listed.iter().any(|f| f.path.eq_ignore_ascii_case(p.trim_start_matches('/'))));
                 Some(named.map_or(Suspect::Writing, |path| Suspect::File(path.trim_start_matches('/').to_owned())))
             }
             HASH_FAILED | HASH_FAILED_DONE => {
@@ -721,7 +757,7 @@ impl Said {
 
     /// Takes in one output line; `listed` is the navigation's files. With
     /// none (a title read), any file it skipped is a read error.
-    fn hear(&mut self, line: &str, listed: Option<&[String]>) {
+    fn hear(&mut self, line: &str, listed: Option<&[ListedFile]>) {
         let Some(code) = code(line) else { return };
         let end = match code {
             UNVERIFIED => {
@@ -732,7 +768,7 @@ impl Said {
                 let named = fields(line).and_then(|mut fields| (fields.len() > 5).then(|| fields.swap_remove(5)));
                 let listed_file = |name: &str| {
                     let name = name.trim_start_matches('/');
-                    listed.is_none_or(|listed| listed.iter().any(|path| path.eq_ignore_ascii_case(name)))
+                    listed.is_none_or(|listed| listed.iter().any(|f| f.path.eq_ignore_ascii_case(name)))
                 };
                 named.is_none_or(|name| listed_file(&name)).then_some(PassEnd::PassReaderReadError)
             }
@@ -852,6 +888,33 @@ pub(crate) fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
             Some('"') => return None,
             Some(c) => field.push(c),
         }
+    }
+}
+
+/// The read that left `files`: none, or none at all, is no copy, whatever
+/// the exit status says.
+fn taken(files: Option<Vec<FileResult>>) -> Copied {
+    match files {
+        Some(files) if !files.is_empty() => Copied::done(files),
+        Some(_) | None => Copied::because(PassEnd::PassReaderFailed, Cause::NoTree),
+    }
+}
+
+/// The read that left a DVD's image at `image`, its files taken out into
+/// `into`. `share` of the `listed_bytes` is what the taking out counts as.
+fn unpacked(image: &Path, into: &Path, listed: &[ListedFile], listed_bytes: u64, share: u64, events: &EventSender, cancel: &CancellationToken) -> Copied {
+    if !std::fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
+        return taken(None);
+    }
+    let copied = listed_bytes.saturating_sub(share);
+    let moved = |out: u64, of: u64| {
+        let part = (u128::from(share) * u128::from(out) / u128::from(of.max(1))) as u64;
+        events.send(ReaderEvent::Progress { bytes_done: copied.saturating_add(part), bytes_total: listed_bytes });
+    };
+    match image::unpack(image, into, listed, moved, || cancel.is_cancelled()) {
+        Ok(files) => taken(Some(files)),
+        Err(Stopped::Cancelled) => Copied::ended(PassEnd::PassCancelled),
+        Err(Stopped::Fault(fault)) => Copied::because(PassEnd::PassReaderFailed, Cause::Image(fault)),
     }
 }
 
@@ -975,6 +1038,77 @@ TCOUNT:0
         }
     }
 
+    /// A DVD's image, as a stand-in `makemkvcon` leaves it at its last
+    /// argument, and the drive holding that disc. The menu file is not a
+    /// stream the read asks for alone; it comes out like the rest.
+    fn dvd(name: &str, image: &[u8], body: &str) -> (PathBuf, MakeMkv, DriveTarget) {
+        let script = format!(
+            "{}printf '%s\\n' \"$@\" > \"$0.args\"\nfor into; do :; done\n[ -e \"$into\" ] && exit 9\necho 'PRGV:0,65536,65536'\n{body}",
+            listing_branch(LISTING, 0)
+        );
+        let (dir, executable) = stand_in(name, &script);
+        std::fs::write(dir.join("disc"), image).unwrap();
+        let home = registered_home(&dir);
+        let file = |path: &str, length| ListedFile { path: path.into(), length };
+        let target = DriveTarget {
+            listed_bytes: 6_400,
+            listed: vec![file("VIDEO_TS/VIDEO_TS.IFO", 10), file("VIDEO_TS/VTS_01_0.VOB", 1_400), file("VIDEO_TS/VTS_01_1.VOB", 5_000)],
+            ..target()
+        };
+        (dir, MakeMkv { executable, home: Some(home), stated_registered: true, keyed: KeyHome::default() }, target)
+    }
+
+    fn dvd_image() -> Vec<u8> {
+        crate::iso_fixture::iso(&[
+            ("VIDEO_TS/VIDEO_TS.IFO", b"navigation".to_vec()),
+            ("VIDEO_TS/VTS_01_0.VOB", vec![1; 1_400]),
+            ("VIDEO_TS/VTS_01_1.VOB", vec![2; 5_000]),
+        ])
+    }
+
+    const LEAVES_IMAGE: &str = "cp \"$(dirname \"$0\")/disc\" \"$into\"\nexit 0\n";
+
+    #[tokio::test]
+    async fn a_dvds_image_becomes_the_same_tree_a_blu_ray_is_written_as() {
+        let (dir, adapter, target) = dvd("makemkv-dvd", &dvd_image(), LEAVES_IMAGE);
+        let into = dir.join("tree");
+        let (tx, rx) = crate::reader::events();
+        let copied = adapter.copy(&target, &into, tx, CancellationToken::new()).await;
+        let done = |path: &str| FileResult { path: path.into(), complete: true, bytes_unreadable: None };
+        assert_eq!(copied, Copied::done(vec![done("VIDEO_TS/VIDEO_TS.IFO"), done("VIDEO_TS/VTS_01_0.VOB"), done("VIDEO_TS/VTS_01_1.VOB")]));
+        assert_eq!(std::fs::read(into.join("VIDEO_TS/VTS_01_1.VOB")).unwrap(), vec![2; 5_000]);
+        assert_eq!(tree(&into).unwrap().len(), 3, "the image is gone");
+        let args = std::fs::read_to_string(adapter.executable.with_extension("sh.args")).unwrap();
+        assert_eq!(args.lines().last(), into.join(IMAGE).to_str());
+        // The copy is not told as whole until the files are out, and each
+        // chunk of that shows as progress.
+        let progress: Vec<u64> =
+            rx.sent().iter().filter_map(|e| if let ReaderEvent::Progress { bytes_done, .. } = e { Some(*bytes_done) } else { None }).collect();
+        assert_eq!(progress.first(), Some(&6_300));
+        assert!(progress.windows(2).all(|w| w[0] < w[1]) && progress.last() == Some(&6_400), "{progress:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dvd_without_its_whole_image_is_no_copy() {
+        let image = dvd_image();
+        let short = image[..image.len() - 2 * 2048].to_vec();
+        let failed = |cause| Copied::because(PassEnd::PassReaderFailed, cause);
+        let long = crate::iso_fixture::iso(&[("VIDEO_TS/VTS_01_1.VOB", vec![2; 5_001])]);
+        let other = crate::iso_fixture::iso(&[("VIDEO_TS/VTS_07_1.VOB", vec![2; 5_000])]);
+        for (name, image, body, expected) in [
+            ("makemkv-dvd-short", short, LEAVES_IMAGE, failed(Cause::Image(ImageFault::NotADisc))),
+            ("makemkv-dvd-long", long, LEAVES_IMAGE, failed(Cause::Image(ImageFault::OtherLength))),
+            ("makemkv-dvd-other", other, LEAVES_IMAGE, failed(Cause::NoTree)),
+            ("makemkv-dvd-none", Vec::new(), "exit 0\n", failed(Cause::NoTree)),
+            ("makemkv-dvd-folder", Vec::new(), "mkdir \"$into\"\nexit 0\n", failed(Cause::NoTree)),
+            ("makemkv-dvd-exit", image.clone(), "cp \"$(dirname \"$0\")/disc\" \"$into\"\nexit 4\n", failed(Cause::Exited(Some(4)))),
+        ] {
+            let (dir, adapter, target) = dvd(name, &image, body);
+            let (tx, _rx) = crate::reader::events();
+            assert_eq!(adapter.copy(&target, &dir.join("tree"), tx, CancellationToken::new()).await, expected, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_exit_or_a_cancel_is_typed_and_no_registration_never_starts_it() {
         let (dir, exe) = stand_in_makemkv("makemkv-failed", 3);
@@ -1003,7 +1137,9 @@ TCOUNT:0
         let home = registered_home(&dir);
         let adapter = MakeMkv { executable: exe.clone(), home: Some(home), stated_registered: true, keyed: KeyHome::default() };
         assert_eq!((adapter.check().ready, adapter.check().missing), (true, ReaderMissing::None));
-        assert!(!ReaderAdapter::reads(&adapter, DiscFormat::Dvd) && ReaderAdapter::reads(&adapter, DiscFormat::BluRay));
+        for (format, read) in [(DiscFormat::Dvd, true), (DiscFormat::BluRay, true), (DiscFormat::Uhd, true), (DiscFormat::Unknown, false)] {
+            assert_eq!((ReaderAdapter::reads(&adapter, format), crate::reader::titles::TitleReader::reads(&adapter, format)), (read, read), "{format:?}");
+        }
         let missing = MakeMkv { executable: dir.join("absent"), home: None, stated_registered: true, keyed: KeyHome::default() };
         assert_eq!(missing.check().missing, ReaderMissing::Executable);
         assert!(!exe.with_extension("sh.args").exists() && !exe.with_extension("sh.listing").exists(), "a check ran MakeMKV");
@@ -1155,7 +1291,7 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
 
     #[test]
     fn a_fault_is_laid_to_the_file_it_names_or_the_one_being_written() {
-        let listed = ["BDMV/STREAM/00001.m2ts".to_owned(), "BDMV/STREAM/00002.m2ts".to_owned()];
+        let listed = ["BDMV/STREAM/00001.m2ts", "BDMV/STREAM/00002.m2ts"].map(|path| ListedFile { path: path.into(), length: 1 });
         let mut said = Said::default();
         let named = "MSG:2003,0,3,\"x\",\"%1 %2 %3\",\"MEDIUM ERROR\",\"/BDMV/STREAM/00002.M2TS\",\"4096\"";
         assert_eq!(said.suspects(named, &listed), Some(Suspect::File("BDMV/STREAM/00002.M2TS".into())));
@@ -1174,9 +1310,9 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
 
     #[test]
     fn robot_lines_are_parsed_strictly() {
-        assert_eq!(progress("PRGV:5,16384,65536\n", 1 << 30), Some(ReaderEvent::Progress { bytes_done: 1 << 28, bytes_total: 1 << 30 }));
+        assert_eq!(progress("PRGV:5,16384,65536\n", 1 << 30, 0), Some(ReaderEvent::Progress { bytes_done: 1 << 28, bytes_total: 1 << 30 }));
         for line in ["PRGV:1,2", "PRGV:1,3,2", "PRGV:1,2,0", "PRGV:a,b,c", "PRGV:1,2,3,4", "PRGC:1,2,3"] {
-            assert_eq!(progress(line, 100), None, "{line}");
+            assert_eq!(progress(line, 100, 0), None, "{line}");
         }
         assert!(is_robot("MSG:5010,0,0") && is_robot("PRGV:1,2,3") && !is_robot("libmkv: note") && !is_robot("no colon"));
         assert_eq!(message("MSG:5010,0,0,\"Failed to open disc\",\"\""), None);
@@ -1633,7 +1769,7 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         let adapter = MakeMkv { executable: PathBuf::new(), home: None, stated_registered: true, keyed: KeyHome::default() };
         assert!(TitleReader::reads(&adapter, DiscFormat::BluRay));
         assert!(TitleReader::reads(&adapter, DiscFormat::Uhd));
-        assert!(!TitleReader::reads(&adapter, DiscFormat::Dvd));
+        assert!(TitleReader::reads(&adapter, DiscFormat::Dvd));
         assert!(!TitleReader::reads(&adapter, DiscFormat::Unknown));
     }
 }

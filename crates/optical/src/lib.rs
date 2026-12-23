@@ -196,7 +196,7 @@ impl Inventory {
         }
         let mut target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
         target.listed_bytes = files.iter().map(|f| f.length).sum();
-        target.listed = nav.entries.iter().map(|e| e.path.clone()).collect();
+        target.listed = nav.entries.iter().map(|e| reader::ListedFile { path: e.path.clone(), length: e.length }).collect();
         drop(nav);
         Ok((target, frame))
     }

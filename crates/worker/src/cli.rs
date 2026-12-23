@@ -78,7 +78,6 @@ fn fake_readers(makemkv: bool, damage: Vec<(String, u64)>) -> Option<Vec<crate::
     }
     free.faults.refuse = Some(PassEnd::PassReaderKeysMissing);
     let mut make = FakeReader::new(ReaderKind::MakeMkv);
-    make.dvd = false;
     make.faults = FakeFaults { damaged, unknown_damage: true, no_file_events: true, lower_case: true, ..FakeFaults::default() };
     Some(vec![free, make])
 }
@@ -402,7 +401,6 @@ mod tests {
         assert_eq!(readers[0].faults.refuse, Some(PassEnd::PassReaderKeysMissing));
         let make = &readers[1].faults;
         assert!(make.unknown_damage && make.no_file_events && make.lower_case && make.refuse.is_none());
-        assert!(!readers[1].dvd);
 
         for wrong in ["a", "a=", "=4", "a=0", "a=x"] {
             assert!(parse_(args(&format!("{fake} --optical-fake-damage {wrong}"))).is_err(), "{wrong}");

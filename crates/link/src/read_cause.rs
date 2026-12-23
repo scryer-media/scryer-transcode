@@ -65,6 +65,13 @@ pub enum ReadCauseKind {
     /// The reader exited well, and its folder is empty, past the bounds or
     /// cannot be listed.
     ReaderNoTree,
+    /// The disc image the reader left cannot be read as the disc: no file
+    /// system it can be told by, a file of another length than the disc
+    /// lists, or bytes that are not there.
+    ImageUnreadable,
+    /// The files of the disc image the reader left could not be written to
+    /// the worker's scratch.
+    ImageNotUnpacked,
     /// The title scan ran past its time bound.
     ScanTimedOut,
     /// The title scan has too many lines.
@@ -153,6 +160,8 @@ impl ReadCauseKind {
         Self::ReaderKilled,
         Self::ReaderNoEnd,
         Self::ReaderNoTree,
+        Self::ImageUnreadable,
+        Self::ImageNotUnpacked,
         Self::ScanTimedOut,
         Self::ScanTooLong,
         Self::ScanTooMany,
@@ -197,6 +206,8 @@ impl ReadCauseKind {
             Self::ReaderKilled => "READ_READER_KILLED",
             Self::ReaderNoEnd => "READ_READER_NO_END",
             Self::ReaderNoTree => "READ_READER_NO_TREE",
+            Self::ImageUnreadable => "READ_IMAGE_UNREADABLE",
+            Self::ImageNotUnpacked => "READ_IMAGE_NOT_UNPACKED",
             Self::ScanTimedOut => "READ_SCAN_TIMED_OUT",
             Self::ScanTooLong => "READ_SCAN_TOO_LONG",
             Self::ScanTooMany => "READ_SCAN_TOO_MANY",
