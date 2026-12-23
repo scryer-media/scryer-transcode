@@ -28,7 +28,9 @@
 //! core was not told yet stays of a read that made room. A file of
 //! it goes when it does not fit the request it is kept for. A read whose files
 //! stay with this worker ([`super::reading`]) is delivered never, and lives by
-//! the rest of these rules; a job made of it renews its time. A read a pass uses
+//! the rest of these rules; a job made of it renews its time. Passes that only
+//! read the files share a read, and nothing of it is written or removed while
+//! more than one does; the last of them renews its time. A read a pass uses
 //! is never removed under it. Of a read's folder only the names this module
 //! gives go, then the folder when nothing else is in it. Nothing else in
 //! `kept` is touched.
@@ -232,6 +234,16 @@ fn remove_ours(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Who uses a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Free,
+    /// One pass, or this module, which may change what is in its folder.
+    Alone,
+    /// This many passes, one at least, that only read its files.
+    Shared(u32),
+}
+
 /// A read in the folder, as known in memory.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -249,14 +261,14 @@ struct Entry {
     /// It lapses this long after `rested`.
     left: Duration,
     rested: Instant,
-    in_use: bool,
+    using: Use,
     /// To be removed as soon as no pass uses it.
     over: bool,
 }
 
 impl Entry {
     fn unknown() -> Self {
-        Self { named: 0, loose: 0, empty: true, known: false, used_ms: 0, left: Duration::ZERO, rested: Instant::now(), in_use: false, over: false }
+        Self { named: 0, loose: 0, empty: true, known: false, used_ms: 0, left: Duration::ZERO, rested: Instant::now(), using: Use::Free, over: false }
     }
 
     /// What `manifest` says at `now_ms`; without one the read holds nothing.
@@ -276,6 +288,10 @@ impl Entry {
 
     fn bytes(&self) -> u64 {
         self.named.saturating_add(self.loose)
+    }
+
+    fn idle(&self) -> bool {
+        self.using == Use::Free
     }
 
     /// How long until it lapses.
@@ -324,7 +340,7 @@ impl KeptReads {
     /// Bytes of the reads no pass uses, which make way before a pass fails
     /// for lack of room.
     pub fn idle_bytes(&self) -> u64 {
-        self.reads.locked().values().filter(|e| !e.in_use).map(Entry::bytes).sum()
+        self.reads.locked().values().filter(|e| e.idle()).map(Entry::bytes).sum()
     }
 
     fn dir(&self, id: ReadId) -> PathBuf {
@@ -348,7 +364,7 @@ impl KeptReads {
     /// due, if any is kept.
     pub fn sweep(&self, now: Instant) -> Option<Duration> {
         let idle =
-            |due: &dyn Fn(&Entry) -> bool| -> Vec<ReadId> { self.reads.locked().iter().filter(|(_, e)| !e.in_use && due(e)).map(|(id, _)| *id).collect() };
+            |due: &dyn Fn(&Entry) -> bool| -> Vec<ReadId> { self.reads.locked().iter().filter(|(_, e)| e.idle() && due(e)).map(|(id, _)| *id).collect() };
         for id in idle(&|e| !e.known && !e.over) {
             self.look_again(id);
         }
@@ -356,7 +372,7 @@ impl KeptReads {
             self.remove(id);
         }
         let reads = self.reads.locked();
-        reads.values().filter(|e| !e.in_use).map(|e| if e.over || !e.known { LOOK_AGAIN } else { e.lapses_in(now) }).min()
+        reads.values().filter(|e| e.idle()).map(|e| if e.over || !e.known { LOOK_AGAIN } else { e.lapses_in(now) }).min()
     }
 
     /// Sweep whenever a read lapses or is released, until `stop`.
@@ -385,8 +401,8 @@ impl KeptReads {
     /// pass uses it or it is gone.
     fn hold(&self, id: ReadId) -> bool {
         match self.reads.locked().get_mut(&id) {
-            Some(e) if !e.in_use => {
-                e.in_use = true;
+            Some(e) if e.idle() => {
+                e.using = Use::Alone;
                 true
             }
             _ => false,
@@ -417,7 +433,7 @@ impl KeptReads {
         if gone {
             reads.remove(&id);
         } else if let Some(e) = reads.get_mut(&id) {
-            (e.in_use, e.over) = (false, true);
+            (e.using, e.over) = (Use::Free, true);
         }
         drop(reads);
         self.freed.notify_waiters();
@@ -435,7 +451,7 @@ impl KeptReads {
         if let Some(e) = self.reads.locked().get_mut(&id) {
             match &left {
                 Some(m) => *e = Entry::of(Some(m), crate::logging::now_ms()),
-                None => e.in_use = false,
+                None => e.using = Use::Free,
             }
         }
         // Without a word owed, or when that cannot be kept alone.
@@ -499,7 +515,7 @@ impl KeptReads {
         if now >= need {
             return Some(now);
         }
-        let mut idle: Vec<(ReadId, Entry)> = self.reads.locked().iter().filter(|(_, e)| !e.in_use && e.bytes() > 0).map(|(id, e)| (*id, *e)).collect();
+        let mut idle: Vec<(ReadId, Entry)> = self.reads.locked().iter().filter(|(_, e)| e.idle() && e.bytes() > 0).map(|(id, e)| (*id, *e)).collect();
         idle.sort_by_key(|(_, e)| e.used_ms);
         if idle.iter().fold(now, |n, (_, e)| n.saturating_add(e.bytes())) < need {
             return Some(now);
@@ -522,17 +538,23 @@ impl KeptReads {
         Ok(tokio::task::spawn_blocking(move || KeptCopy::load(claim, Some(keep_secs))).await.map_err(|_| KeptError::TaskFailed)??)
     }
 
-    /// Take read `id` up as [`Self::open`] does, but only when it is kept: no
-    /// read is begun and none makes way for it. It is kept on for as long as
-    /// its reader's pass asked. `None`: it is not kept, or was released.
+    /// Take read `id` up to read its files, beside any other pass that does,
+    /// but only when it is kept: no read is begun and none makes way for it. It
+    /// is kept on for as long as its reader's pass asked. `None`: it is not
+    /// kept, or was released.
+    ///
+    /// The first of the passes puts the folder in order alone, as
+    /// [`Self::open`] does, and only then shares it. How many share a read is
+    /// bounded by the jobs the worker holds, one per resource. [`Self::open`]
+    /// waits for all of them.
     pub async fn open_kept(self: &Arc<Self>, id: ReadId, wait: Duration, stop: &CancellationToken) -> Result<Option<KeptCopy>, KeptError> {
-        let kept = || match self.reads.locked().get(&id) {
-            Some(e) => !e.over,
-            None => false,
+        let Some(claim) = self.once_free(wait, stop, || self.claim_kept(id)).await? else { return Ok(None) };
+        let load = move || {
+            let mut copy = KeptCopy::load(claim, None)?;
+            copy.claim.share();
+            Ok::<_, io::Error>(copy)
         };
-        let claim = self.once_free(wait, stop, || if kept() { self.claim(id).map(Some) } else { Some(None) }).await?;
-        let Some(claim) = claim else { return Ok(None) };
-        Ok(Some(tokio::task::spawn_blocking(move || KeptCopy::load(claim, None)).await.map_err(|_| KeptError::TaskFailed)??))
+        Ok(Some(tokio::task::spawn_blocking(load).await.map_err(|_| KeptError::TaskFailed)??))
     }
 
     /// What `take` gives, asked again whenever a read may be taken up: at most
@@ -558,11 +580,30 @@ impl KeptReads {
     fn claim(self: &Arc<Self>, id: ReadId) -> Option<Claim> {
         let mut reads = self.reads.locked();
         let e = reads.entry(id).or_insert_with(Entry::unknown);
-        if e.in_use {
+        if !e.idle() {
             return None;
         }
-        (e.in_use, e.over) = (true, false);
-        Some(Claim { reads: self.clone(), id })
+        (e.using, e.over) = (Use::Alone, false);
+        Some(Claim { reads: self.clone(), id, shared: false })
+    }
+
+    /// Read `id` for a pass that only reads its files: alone when it is the
+    /// first, else shared. `Some(None)`: it is not kept, or was released.
+    fn claim_kept(self: &Arc<Self>, id: ReadId) -> Option<Option<Claim>> {
+        let mut reads = self.reads.locked();
+        let Some(e) = reads.get_mut(&id).filter(|e| !e.over) else { return Some(None) };
+        let shared = match e.using {
+            Use::Free => {
+                e.using = Use::Alone;
+                false
+            }
+            Use::Alone => return None,
+            Use::Shared(n) => {
+                e.using = Use::Shared(n.checked_add(1)?);
+                true
+            }
+        };
+        Some(Some(Claim { reads: self.clone(), id, shared }))
     }
 }
 
@@ -570,6 +611,8 @@ impl KeptReads {
 struct Claim {
     reads: Arc<KeptReads>,
     id: ReadId,
+    /// Others may use it too, so nothing in its folder is changed.
+    shared: bool,
 }
 
 impl Claim {
@@ -578,15 +621,44 @@ impl Claim {
             f(e);
         }
     }
+
+    /// Let others that only read its files use it from now on.
+    fn share(&mut self) {
+        if !std::mem::replace(&mut self.shared, true) {
+            self.update(|e| e.using = Use::Shared(1));
+            self.reads.freed.notify_waiters();
+        }
+    }
+
+    /// Use it alone again. `false` while another pass shares it.
+    fn unshare(&mut self) -> bool {
+        if self.shared {
+            let mut alone = false;
+            self.update(|e| {
+                if e.using == Use::Shared(1) {
+                    (e.using, alone) = (Use::Alone, true);
+                }
+            });
+            self.shared = !alone;
+        }
+        !self.shared
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        // A read with no whole file is not worth keeping.
-        self.update(|e| {
-            (e.in_use, e.rested) = (false, Instant::now());
-            e.over |= e.known && e.empty;
+        let mut left = false;
+        self.update(|e| match e.using {
+            Use::Shared(n) if n > 1 => (e.using, left) = (Use::Shared(n - 1), true),
+            _ => {
+                (e.using, e.rested) = (Use::Free, Instant::now());
+                // A read with no whole file is not worth keeping.
+                e.over |= e.known && e.empty;
+            }
         });
+        if left {
+            return;
+        }
         self.reads.freed.notify_waiters();
         self.reads.changed.notify_waiters();
     }
@@ -660,7 +732,7 @@ impl KeptCopy {
         let over_limit = {
             let reads = claim.reads.reads.locked();
             // The one taken up just now is in use and stays.
-            let oldest = || reads.iter().filter(|(_, e)| !e.in_use && e.known).min_by_key(|(_, e)| e.used_ms).map(|(id, _)| *id);
+            let oldest = || reads.iter().filter(|(_, e)| e.idle() && e.known).min_by_key(|(_, e)| e.used_ms).map(|(id, _)| *id);
             if keep_secs.is_some() && reads.len() > MAX_READS { oldest() } else { None }
         };
         if let Some(id) = over_limit {
@@ -691,6 +763,10 @@ impl KeptCopy {
             }
         }
         let copy = Self { claim, dir, keep_secs, reader, files, owed, unsaved: false, lost };
+        if copy.claim.shared {
+            // The first of those that share it put the folder in order.
+            return Ok(copy);
+        }
         // Files of a pass that ended before `read.json` named them.
         copy.remove_unnamed()?;
         if lost > 0 {
@@ -939,8 +1015,12 @@ impl KeptCopy {
     /// The pass is over; `heard` when its report, which said all of
     /// [`Self::owed`], was answered. A read whose files were all `delivered`
     /// goes once that was heard, and so does one with nothing left; any other
-    /// is kept for `keep_secs` from now. Blocks.
+    /// is kept for `keep_secs` from now. While another pass shares it, this one
+    /// only leaves. Blocks.
     pub fn close(mut self, delivered: bool, heard: bool) {
+        if !self.claim.unshare() {
+            return;
+        }
         if heard {
             self.owed.clear();
         }
@@ -1232,6 +1312,74 @@ mod tests {
         next.close(false, false);
         assert!(!t.join(ROOT).join(id(1).to_string()).exists());
         assert_eq!(reads.sweep(Instant::now()), None);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn passes_that_only_read_share_a_read_and_nothing_goes_under_them() {
+        let t = temp("shared");
+        let reads = Arc::new(KeptReads::load(&t));
+        keep(&t, &reads, 1, b"one").await;
+        keep(&t, &reads, 2, b"another").await;
+        let stop = CancellationToken::new();
+        let share = || reads.open_kept(id(1), Duration::from_secs(60), &stop);
+        let (first, second) = tokio::join!(share(), share());
+        let (first, second) = (first.unwrap().unwrap(), second.unwrap().unwrap());
+        assert_eq!((first.files().len(), second.files().len()), (1, 1));
+        let folder = first.dir().to_path_buf();
+        // What a pass that writes would clear away.
+        std::fs::write(folder.join("f9"), b"unnamed").unwrap();
+        let third = share().await.unwrap().unwrap();
+        let written = std::fs::read(folder.join(MANIFEST)).unwrap();
+
+        // No pass that writes takes it, and no room is made of it.
+        assert_eq!(reads.open(id(1), DAY, Duration::from_millis(1), &stop).await.err(), Some(KeptError::InUse));
+        assert_eq!(reads.idle_bytes(), 7);
+        assert_eq!(reads.make_room(u64::MAX, || Some(0)), Some(0));
+
+        first.close(false, false);
+        // Dropped, as by a task that ends early.
+        drop(second);
+        assert_eq!(std::fs::read(folder.join(MANIFEST)).unwrap(), written, "only the last writes");
+        assert!(folder.join("f9").exists());
+
+        // Let go meanwhile: no pass joins, and it goes with the last one.
+        reads.release(&[id(1)]);
+        reads.sweep(Instant::now());
+        assert!(share().await.unwrap().is_none());
+        assert_eq!(std::fs::read(folder.join("f0")).unwrap(), b"one");
+        third.close(false, false);
+        assert!(!folder.exists());
+        assert_eq!(std::fs::read(t.join(ROOT).join(id(2).to_string()).join("f0")).unwrap(), b"another");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_last_pass_to_leave_a_shared_read_renews_it() {
+        let t = temp("renewed");
+        let reads = Arc::new(KeptReads::load(&t));
+        keep(&t, &reads, 1, b"one").await;
+        let path = t.join(ROOT).join(id(1).to_string()).join(MANIFEST);
+        let dated = |used_ms: Option<u64>| {
+            let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if let Some(used_ms) = used_ms {
+                m.used_ms = used_ms;
+                std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+            }
+            m.used_ms
+        };
+        let stop = CancellationToken::new();
+        let first = reads.open_kept(id(1), Duration::from_secs(60), &stop).await.unwrap().unwrap();
+        let second = reads.open_kept(id(1), Duration::from_secs(60), &stop).await.unwrap().unwrap();
+        dated(Some(1));
+        first.close(false, false);
+        // It does not lapse while one has it, however long that takes.
+        reads.sweep(Instant::now() + Duration::from_secs(30 * 24 * 3600));
+        assert_eq!(dated(None), 1);
+        second.close(false, false);
+        assert!(dated(None) > 1);
+        // A pass that writes may have it again.
+        open(&reads, 1).await.close(false, false);
         std::fs::remove_dir_all(&t).unwrap();
     }
 

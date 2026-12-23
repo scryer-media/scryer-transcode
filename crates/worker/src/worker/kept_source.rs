@@ -3,9 +3,9 @@
 //! asks [`KeptRead`] where another's asks the core, and ffmpeg reads the same
 //! loopback route.
 //!
-//! The read is taken up for one pass at a time, before the pass makes any
-//! room, so nothing the pass or its neighbours need is made by removing it. A
-//! pass finds each file by its place in the read and takes it only with the
+//! The read is taken up before the pass makes any room, so nothing the pass or
+//! its neighbours need is made by removing it. Passes of several jobs share
+//! it; a read of its disc waits until none has it. A pass finds each file by its place in the read and takes it only with the
 //! BLAKE3 the core named. Then every chunk is checked against its hash as it
 //! is read, so no byte ffmpeg gets is one the disc's reader did not write. What
 //! fails that ends the pass [`PassEnd::PassKeptDamaged`] and stays as it is: the
@@ -192,7 +192,7 @@ impl Worker {
                 return;
             }
             Err(KeptError::InUse) => {
-                return self.no_kept_source(h, run, PassEnd::PassStalled, "another pass used the read for as long as this one waited".into(), report);
+                return self.no_kept_source(h, run, PassEnd::PassStalled, "the disc was read for as long as this pass waited".into(), report);
             }
             Err(KeptError::Scratch(kind)) => {
                 return self.no_kept_source(h, run, PassEnd::PassWorkerError, format!("the read's folder failed ({kind})"), report);
