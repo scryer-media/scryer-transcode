@@ -10,22 +10,34 @@ use scryer_transcode_command::{
 };
 use scryer_transcode_testcore::fixture::{decoders, ffmpeg_under_test, require, run_fixture, temp};
 
+/// How far the title's passes may read to find its streams.
+const PROBE_BYTES: u64 = 16 << 20;
+
 /// A DVD video object: MPEG-2 video at 0x1e0 and AC-3 at 0x80, which the
-/// DVD muxer numbers so; no subpicture stream.
-fn title(dir: &std::path::Path) -> std::path::PathBuf {
+/// DVD muxer numbers so; no subpicture stream. `seconds` of it, at the
+/// constant 8 Mbit/s of video that sets its size.
+fn title(dir: &std::path::Path, seconds: u32) -> std::path::PathBuf {
     let src = dir.join("title.vob");
     let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     run_fixture(&s(&[
         "-f",
         "lavfi",
         "-i",
-        "testsrc=size=720x480:rate=30000/1001:duration=2",
+        &format!("testsrc=size=720x480:rate=30000/1001:duration={seconds}"),
         "-f",
         "lavfi",
         "-i",
-        "sine=f=440:d=2",
+        &format!("sine=f=440:d={seconds}"),
         "-c:v",
         "mpeg2video",
+        "-b:v",
+        "8M",
+        "-minrate",
+        "8M",
+        "-maxrate",
+        "8M",
+        "-bufsize",
+        "1835k",
         "-c:a",
         "ac3",
         "-f",
@@ -42,7 +54,7 @@ fn remux() -> PassSpec {
         source: Some(Source {
             format: SourceFormat::Mpeg,
             seek_cs: 0,
-            probe: Some(Probe { duration_us: 60_000_000, bytes: 16 << 20 }),
+            probe: Some(Probe { duration_us: 60_000_000, bytes: PROBE_BYTES }),
             video_codec: Some(InputVideoCodec::Mpeg2video),
         }),
         video: None,
@@ -73,7 +85,7 @@ fn copy(id: u32) -> SideTrack {
 async fn a_declared_stream_the_program_stream_lacks_is_not_carried() {
     require(&["mpeg2video", "ac3"], &[]);
     let dir = temp("presence");
-    let src = title(&dir);
+    let src = title(&dir, 2);
     let spec = remux();
     let ffmpeg = ffmpeg_under_test().unwrap();
     let listed = decoders(&ffmpeg);
@@ -99,6 +111,8 @@ async fn a_declared_stream_the_program_stream_lacks_is_not_carried() {
 /// The real worker runs a DVD title's remux from the core over its loopback
 /// link: the listing's ffmpeg is served the source like the pass's own, so
 /// the declared stream the bytes lack is left out and the remux is done.
+/// The listing may read further into the title than a pass's hold, which
+/// only finished segments move, lets the cache keep on scratch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(all(fixture_has = "mpeg2video", fixture_has = "ac3", under_test_found, under_test_floor)),
@@ -118,10 +132,11 @@ async fn the_worker_lists_a_linked_title_s_streams() {
     use scryer_transcode_worker::logging::Logger;
     use scryer_transcode_worker::worker::Worker;
 
-    const LIMIT: Duration = Duration::from_secs(120);
+    const LIMIT: Duration = Duration::from_secs(300);
+    const SLICE_UNITS: u32 = 4;
     require(&["mpeg2video", "ac3"], &[]);
     let dir = temp("presence-link");
-    let data = Bytes::from(std::fs::read(title(&dir)).unwrap());
+    let data = Bytes::from(std::fs::read(title(&dir, 15)).unwrap());
     let core = TestCore::start().await.unwrap();
     core.add_source("src-dvd", data.clone());
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().expect("an ffmpeg under test"));
@@ -129,6 +144,8 @@ async fn the_worker_lists_a_linked_title_s_streams() {
     cfg.core = Some(core.addr.to_string());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
+    let kept = scryer_transcode_worker::cache::hold_cap(cfg.cache_units, SLICE_UNITS.into()) as u64 * UNIT;
+    assert!(data.len() as u64 > kept && kept < PROBE_BYTES, "a title of {} bytes, a hold of {kept}", data.len());
     cfg.nice = false;
     cfg.intervals.heartbeat = Duration::from_millis(200);
     let stop = tokio_util::sync::CancellationToken::new();
@@ -148,10 +165,12 @@ async fn the_worker_lists_a_linked_title_s_streams() {
         handle: "src-dvd".into(),
         size: data.len() as u64,
         prefetch,
-        slice_units: Some(4),
+        slice_units: Some(SLICE_UNITS),
     };
     core.push(&job, &head).await.unwrap();
-    core.push(&Push::Pass { title: None, job: "dvd".into(), run: 0, spec: Box::new(remux()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: "dvd".into(), run: 0, spec: Box::new(remux()), keep_from: Some(0), mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
     let report = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "dvd" => Some(report),
