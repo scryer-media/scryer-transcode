@@ -260,6 +260,7 @@ mod grid;
 mod image_track;
 mod job;
 mod join;
+mod mpeg2;
 mod pgs;
 mod phase;
 mod pose;

@@ -250,6 +250,37 @@ impl SynthTrack {
     }
 }
 
+/// An MPEG-2 sequence header and its extension, for a picture of `width` by
+/// `height` at 16:9: `rate` is the frame rate code, `bits` the first byte of
+/// the bit rate.
+pub fn mpeg2_sequence(width: u16, height: u16, rate: u8, bits: u8) -> Vec<u8> {
+    let (w, h) = (width.to_be_bytes(), height.to_be_bytes());
+    vec![
+        0,
+        0,
+        1,
+        0xB3, // the sequence header
+        w[0] << 4 | w[1] >> 4,
+        w[1] << 4 | h[0],
+        h[1],
+        3 << 4 | rate,
+        bits,
+        0xED,
+        0x23,
+        0x80,
+        0,
+        0,
+        1,
+        0xB5, // the sequence extension
+        0x14,
+        0x82,
+        0,
+        1,
+        0,
+        0,
+    ]
+}
+
 /// One packet of a synthetic file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SynthPacket {

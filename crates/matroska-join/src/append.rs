@@ -46,6 +46,15 @@
 //!   `T_{k+1}`.
 //! - **Other tracks:** a packet is kept when it starts in `[IN, OUT)`.
 //!
+//! # What the pieces share
+//!
+//! A track must have the same codec and the same settings in every piece
+//! that carries it. Two things a copy pass writes in a piece's header are no
+//! settings of the title: whether the pictures are interlaced, which it
+//! takes from the piece's first ones, and an MPEG-2 sequence header's bit
+//! rate, buffer size and quantiser matrices. Every picture says the first
+//! itself, and a later MPEG-2 item must start with its own sequence header.
+//!
 //! # Seam check
 //!
 //! At each seam, the start of the title included, every video and audio
@@ -78,6 +87,10 @@
 //!
 //! Video must also run to the item's end: from its last frame to the end
 //! is at most the same step.
+//!
+//! An MPEG-2 picture that closes its sequence is a still, as a disc's black
+//! or menu pictures are: it is shown until the next picture or the item's
+//! end, however far that is, and nothing after it is missing.
 //!
 //! [`Appender::finish`] then checks that every video track ends within one
 //! frame of the title's duration, and that no audio track stops further
@@ -116,6 +129,7 @@ use crate::ebml::{self, id};
 use crate::error::{DvLayerMalformation, DvLayerMismatch, InputRef, JoinError, Malformation, PlanFault, RecordFault, TrackMismatch};
 use crate::job::{AppendPlan, ChapterMark, DolbyVisionLayers, InputSource, JoinLimits, PlayItem, SeamTolerance, WorkingFile};
 use crate::join::{self, CLUSTER_MAX_NS, Clusters, Cue, OUT_BUFFER, Out, SEEKHEAD_RESERVE, TRACK_TYPE_SUBTITLE, WRITING_APP};
+use crate::mpeg2;
 use crate::pgs::{self, Composition, PgsForcedScan};
 use crate::reader::{Block, Header, TrackEntry};
 use crate::tags::{self, TagSource};
@@ -350,6 +364,11 @@ struct ItemTrack {
     started: bool,
     key_pts: i64,
     ended: bool,
+    /// The item's first picture must start with its own sequence header.
+    needs_header: bool,
+    /// The last kept picture closed its sequence: what is shown stays up
+    /// until the next picture, or to the item's end.
+    still: bool,
     /// Held blocks, each with its enhancement layer block on the Dolby
     /// Vision track.
     held: Vec<(Block, Option<Block>)>,
@@ -421,6 +440,14 @@ impl ItemTrack {
                 None => self.shown = Some(next),
             }
         }
+    }
+
+    /// Every picture before a sequence's end is shown before any after it,
+    /// and the last one stays up however long the next takes.
+    fn end_sequence(&mut self) {
+        self.step_shown(0);
+        self.shown = None;
+        self.still = true;
     }
 
     /// The first missing-frame fault of the item, in output ticks:
@@ -735,7 +762,8 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         let k = self.next;
         let input = InputRef::PlayItem(k);
         let mut reader = join::open(piece, input, &self.plan.limits)?;
-        let header = std::mem::take(&mut reader.header);
+        let mut header = std::mem::take(&mut reader.header);
+        header.tracks.iter_mut().for_each(state_frame_length);
         let first_item = self.live.is_none();
         if first_item {
             self.start(&header, input, later)?;
@@ -746,6 +774,17 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
             Some(l) => Some(dv_item(l, &self.plan.items[k], k, &header)?.0),
             None => None,
         };
+        let mpeg2: Vec<bool> = self.plan.items[k]
+            .tracks
+            .iter()
+            .map(|n| {
+                !first_item
+                    && header
+                        .tracks
+                        .iter()
+                        .any(|t| Some(t.number) == *n && trim_nul(&t.codec_id) == mpeg2::CODEC && codec_private(t).and_then(mpeg2::shape).is_some())
+            })
+            .collect();
         drop(header);
 
         let Self { plan, starts, out, live, states, seams, record, fingerprint, .. } = self;
@@ -768,7 +807,7 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         let cues_before = live.clusters.cues.len();
         let mut sink = Sink { w: out, clusters: &mut live.clusters, scale: to_i64(s)?, input };
         let shift = |ts: i64| ts.checked_add(delta).ok_or(JoinError::TimestampOutOfRange { input, timestamp: ts });
-        let mut its: Vec<ItemTrack> = (0..tracks.len()).map(|_| ItemTrack::default()).collect();
+        let mut its: Vec<ItemTrack> = mpeg2.into_iter().map(|needs_header| ItemTrack { needs_header, ..ItemTrack::default() }).collect();
         let window = Window { scale, in45, out45, delta, input, item: k, dv: dv.as_ref() };
         let mut pairer = dv.as_ref().map(|d| Pairer::new(d, k));
         let mut units = vec![];
@@ -962,7 +1001,8 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
                         st.frame_ns = Some((m - s2).saturating_mul(scale_ns));
                     }
                     let frame = frame_ns(t, st).unwrap_or(0);
-                    (it.first.map(|f| f.saturating_mul(scale_ns)), it.max_pts.map(|m| m.saturating_mul(scale_ns).saturating_add(frame)))
+                    let shown_to = it.max_pts.map(|m| m.saturating_mul(scale_ns).saturating_add(frame));
+                    (it.first.map(|f| f.saturating_mul(scale_ns)), if it.still { shown_to.max(Some(tk1_ns)) } else { shown_to })
                 }
                 Class::Audio => {
                     if t.default_duration_ns.is_none() && it.step_ns.is_some() {
@@ -996,6 +1036,7 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
             // Video runs to the item's end: a lost last frame leaves more
             // than one step to it, which a cut's seam tolerance would hide.
             if t.class == Class::Video
+                && !it.still
                 && let (Some(min), Some(last)) = (it.min_step, it.max_pts)
             {
                 let allowed = it.video_step_allowed(min);
@@ -1057,8 +1098,8 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
                 kind: e.kind,
                 class: Class::of(e),
                 codec_id: e.codec_id.clone(),
-                private: child_hash(e, &[id::CODEC_PRIVATE]),
-                format: child_hash(e, &[id::VIDEO, id::AUDIO]),
+                private: private_hash(e),
+                format: format_hash(e),
                 default_duration_ns: e.default_duration_ns,
                 source_uid: e.uid,
             });
@@ -1074,7 +1115,7 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
             Some(l) => {
                 let (d, base, el) = dv_item(l, &plan.items[0], 0, h)?;
                 let level = dv_level(base)?;
-                let setup = DvSetup { level, el_private: child_hash(el, &[id::CODEC_PRIVATE]), el_format: child_hash(el, &[id::VIDEO, id::AUDIO]) };
+                let setup = DvSetup { level, el_private: private_hash(el), el_format: format_hash(el) };
                 let mappings = dv_mappings(level, codec_private(el).unwrap_or_default());
                 Some((d.track, mappings, setup))
             }
@@ -1180,8 +1221,8 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
                 None => Some(TrackMismatch::Missing),
                 Some(e) if e.kind != t.kind => Some(TrackMismatch::Kind),
                 Some(e) if e.codec_id != t.codec_id => Some(TrackMismatch::CodecId),
-                Some(e) if child_hash(e, &[id::CODEC_PRIVATE]) != t.private => Some(TrackMismatch::CodecPrivate),
-                Some(e) if child_hash(e, &[id::VIDEO, id::AUDIO]) != t.format => Some(TrackMismatch::Format),
+                Some(e) if private_hash(e) != t.private => Some(TrackMismatch::CodecPrivate),
+                Some(e) if format_hash(e) != t.format => Some(TrackMismatch::Format),
                 Some(_) => None,
             };
             if let Some(what) = what {
@@ -1190,9 +1231,9 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         }
         if let (Some(l), Some(dv)) = (&self.layers, &live.setup.dv) {
             let (_, _, el) = dv_item(l, &self.plan.items[k], k, h)?;
-            let what = if child_hash(el, &[id::CODEC_PRIVATE]) != dv.el_private {
+            let what = if private_hash(el) != dv.el_private {
                 Some(TrackMismatch::CodecPrivate)
-            } else if child_hash(el, &[id::VIDEO, id::AUDIO]) != dv.el_format {
+            } else if format_hash(el) != dv.el_format {
                 Some(TrackMismatch::Format)
             } else {
                 None
@@ -1377,6 +1418,9 @@ fn video_unit<O: Write + Seek>(
         it.started = true;
         it.key_pts = b.ts;
     }
+    if std::mem::take(&mut it.needs_header) && !mpeg2::starts_sequence(b.data()) {
+        return Err(JoinError::AppendTrackMismatch { item: w.item, track: j as u64 + 1, what: TrackMismatch::CodecPrivate });
+    }
     if b.ts < it.key_pts {
         return Ok(());
     }
@@ -1397,11 +1441,16 @@ fn video_unit<O: Write + Seek>(
         let ts = h.ts.checked_add(w.delta).ok_or(JoinError::TimestampOutOfRange { input: w.input, timestamp: h.ts })?;
         let d = block_dur_ns(&h, t.default_duration_ns, w.scale);
         let h_ts = h.ts;
+        let ends_sequence = t.codec_id == mpeg2::CODEC && mpeg2::ends_sequence(h.data());
         sink.emit(st, j, h, ts, d.unwrap_or(0))?;
         // A frame presented at or after the out-time is the next item's
         // (kept only as a reference): the seam check judges it.
         if !at_or_after(h_ts, w.scale, w.out45) {
             it.present(ts);
+        }
+        it.still = false;
+        if ends_sequence {
+            it.end_sequence();
         }
         it.first = Some(it.first.map_or(ts, |f| f.min(ts)));
         match it.max_pts {
@@ -1716,11 +1765,58 @@ fn clusters_for(setup: &Setup, limits: &JoinLimits, count: u64, cues: Vec<Cue>) 
     }
 }
 
-fn child_hash(e: &TrackEntry, ids: &[u32]) -> [u8; 32] {
+/// The copy pass takes an MPEG-2 track's DefaultDuration from the piece's
+/// first few timestamps. It is made at least the frame its sequence headers
+/// state; pulldown, which shows frames for longer, stays as found.
+fn state_frame_length(e: &mut TrackEntry) {
+    let stated = codec_private(e).filter(|_| trim_nul(&e.codec_id) == mpeg2::CODEC).and_then(mpeg2::frame_ns);
+    let (Some(found), Some(stated)) = (e.default_duration_ns, stated) else {
+        return;
+    };
+    if found >= stated {
+        return;
+    }
+    e.default_duration_ns = Some(stated);
+    for (_, payload) in e.children.iter_mut().filter(|(c, _)| *c == id::DEFAULT_DURATION) {
+        *payload = stated.to_be_bytes().to_vec();
+    }
+}
+
+/// The hash of the CodecPrivate as every piece must share it: for MPEG-2
+/// what fixes the picture ([`mpeg2::shape`]), else all of it.
+fn private_hash(e: &TrackEntry) -> [u8; 32] {
+    let private = codec_private(e);
+    match private.filter(|_| trim_nul(&e.codec_id) == mpeg2::CODEC).and_then(mpeg2::shape) {
+        Some(shape) => hash_parts([Some(&shape[..])]),
+        None => hash_parts([private]),
+    }
+}
+
+/// The hash of the Video and Audio settings every piece must share. How a
+/// piece's header says its pictures are scanned is no part of it: the copy
+/// pass takes that from the piece's first pictures, and every picture
+/// carries its own.
+fn format_hash(e: &TrackEntry) -> [u8; 32] {
+    let find = |want: u32| e.children.iter().find(|(c, _)| *c == want).map(|(_, p)| p.as_slice());
+    let video = find(id::VIDEO).map(|video| {
+        let mut shared = vec![];
+        for child in ebml::children(video) {
+            match child {
+                Ok((id::FLAG_INTERLACED | id::FIELD_ORDER, _)) => {}
+                Ok((eid, payload)) => ebml::put_elem(&mut shared, eid, payload),
+                Err(()) => return video.to_vec(),
+            }
+        }
+        shared
+    });
+    hash_parts([video.as_deref(), find(id::AUDIO)])
+}
+
+fn hash_parts<const N: usize>(parts: [Option<&[u8]>; N]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    for want in ids {
-        match e.children.iter().find(|(c, _)| c == want) {
-            Some((_, p)) => {
+    for part in parts {
+        match part {
+            Some(p) => {
                 h.update(&[1]);
                 h.update(&(p.len() as u64).to_le_bytes());
                 h.update(p);
