@@ -54,6 +54,46 @@ scryer-transcode-worker = { path = "crates/worker" }
 freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", rev = "4ad0f41a2ef3823875609458ac8b8fb3340b42ba" }
 libfreemkv = { git = "https://github.com/freemkv/libfreemkv", rev = "6ee5b5f08b1840db16027378fe93565fa55940ab" }
 
+# Every byte a worker sends or takes is sealed, hashed and checksummed.
+# Unoptimized, that path moves a few megabytes a second, so a debug worker
+# is of no use for a real copy. These crates are optimized in debug builds
+# too: the link's sealed stream, its cipher, and the two hashes.
+[profile.dev.package.scryer-transcode-link]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aead]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.inout]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.crc-turbo]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
