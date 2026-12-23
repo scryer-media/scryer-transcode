@@ -318,7 +318,7 @@ fn with_no_side_piece_the_metadata_input_gives_chapters_and_attachments() {
     job.side.clear();
     // The source: tracks and packets the join must not copy.
     let source = side_file().to_bytes(&side_packets(0..20, 0, 0..0, 0..0));
-    job.metadata = Some(MetadataInput { source: source.clone(), attachments: true });
+    job.metadata = Some(MetadataInput::File { source: source.clone(), attachments: true });
     let (out, report) = run(&job).unwrap();
     assert_eq!(report.tracks.len(), 1);
     assert_eq!(report.tracks[0].packets, 96);
@@ -335,12 +335,34 @@ fn with_no_side_piece_the_metadata_input_gives_chapters_and_attachments() {
     // Attachments expected and none before the first cluster: refused.
     let mut bare = side_file();
     bare.attachments.clear();
-    job.metadata = Some(MetadataInput { source: bare.to_bytes(&[]), attachments: true });
+    job.metadata = Some(MetadataInput::File { source: bare.to_bytes(&[]), attachments: true });
     assert_eq!(run(&job).unwrap_err(), JoinError::MetadataAttachmentsMissing);
     // Not expected: the chapters alone are carried.
-    job.metadata.as_mut().unwrap().attachments = false;
+    job.metadata = Some(MetadataInput::File { source: bare.to_bytes(&[]), attachments: false });
     let (_, report) = run(&job).unwrap();
     assert!(report.chapters && !report.attachments);
+}
+
+/// The chapters of a source the caller has no file of are written as given,
+/// and refused out of order.
+#[test]
+fn with_no_side_piece_given_chapters_are_written() {
+    let (mut job, video, _) = plain_job();
+    job.side.clear();
+    let mark = |at, name: Option<&str>| crate::ChapterMark { at: crate::Ticks45k(at), name: name.map(str::to_string) };
+    job.metadata = Some(MetadataInput::Chapters(vec![mark(0, None), mark(90_000, Some("Ring"))]));
+    let (out, report) = run(&job).unwrap();
+    assert!(report.chapters && !report.attachments);
+    let got = by_track(&synth::read_packets(&out).unwrap());
+    assert_eq!(got[&1], expect(video));
+    let chapters = crate::reader::read_all(&out).unwrap().0.chapters.unwrap();
+    assert!(chapters.windows(10).any(|w| w == b"Chapter 01"));
+    assert!(chapters.windows(4).any(|w| w == b"Ring"));
+
+    job.metadata = Some(MetadataInput::Chapters(vec![mark(5, None), mark(5, None)]));
+    assert!(matches!(run(&job), Err(JoinError::AppendPlanInvalid { .. })));
+    job.metadata = Some(MetadataInput::Chapters(Vec::new()));
+    assert!(!run(&job).unwrap().1.chapters);
 }
 
 /// A side piece carries its own chapters and attachments; the metadata
@@ -348,7 +370,7 @@ fn with_no_side_piece_the_metadata_input_gives_chapters_and_attachments() {
 #[test]
 fn a_side_piece_wins_over_the_metadata_input() {
     let (mut job, _, _) = plain_job();
-    job.metadata = Some(MetadataInput { source: b"not matroska".to_vec(), attachments: true });
+    job.metadata = Some(MetadataInput::File { source: b"not matroska".to_vec(), attachments: true });
     let (_, report) = run(&job).unwrap();
     assert!(report.chapters && report.attachments);
 }

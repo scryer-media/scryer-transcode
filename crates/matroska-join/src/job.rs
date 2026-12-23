@@ -142,16 +142,22 @@ impl Default for JoinLimits {
     }
 }
 
-/// A Matroska file whose header the join reads for the chapters and
-/// attachments a job with no side piece would otherwise lose: the source of
-/// a pass that encodes the video and nothing else. Only its header is read
-/// (up to its first cluster), and its attachments are copied from there.
+/// Where the chapters and attachments come from that a job with no side
+/// piece would otherwise lose: one whose pass encodes the video and nothing
+/// else.
 #[derive(Debug, Clone)]
-pub struct MetadataInput<S> {
-    pub source: S,
-    /// The job expects attachments: an input with none before its first
-    /// cluster refuses the join instead of joining without them.
-    pub attachments: bool,
+pub enum MetadataInput<S> {
+    /// The pass's source, a Matroska file. Only its header is read (up to
+    /// its first cluster), and its attachments are copied from there.
+    File {
+        source: S,
+        /// The job expects attachments: an input with none before its first
+        /// cluster refuses the join instead of joining without them.
+        attachments: bool,
+    },
+    /// The chapters themselves, at strictly increasing times, for a source
+    /// the caller has no file of. No attachment.
+    Chapters(Vec<ChapterMark>),
 }
 
 /// A file the appender writes and, on a resume, reads back, shortens and

@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use crate::digest::{Digests, TrackDigest, frames};
 use crate::ebml::{self, id};
 use crate::error::{InputRef, JoinError, Malformation};
-use crate::job::{InputSource, JoinJob, JoinLimits};
+use crate::job::{InputSource, JoinJob, JoinLimits, MetadataInput};
 use crate::pose;
 use crate::reader::{Block, Header, MkvReader, RawErr, TrackEntry};
 use crate::tags::{self, TagSource};
@@ -278,16 +278,24 @@ fn join_keeping<S: InputSource, W: Write + Seek, K: Kept>(
     // chapters and attachments. Its timestamp scale is not checked: nothing
     // timed is copied from it (chapter times are in nanoseconds).
     let mut meta0: Option<Header> = None;
-    if let (Some(m), true) = (&job.metadata, job.side.is_empty()) {
-        let h = open(&m.source, InputRef::Metadata, limits)?.header;
-        if m.attachments && h.attachments.is_none() {
-            return Err(JoinError::MetadataAttachmentsMissing);
+    let mut marks: Option<Vec<u8>> = None;
+    match job.metadata.as_ref().filter(|_| job.side.is_empty()) {
+        Some(MetadataInput::File { source, attachments }) => {
+            let h = open(source, InputRef::Metadata, limits)?.header;
+            if *attachments && h.attachments.is_none() {
+                return Err(JoinError::MetadataAttachmentsMissing);
+            }
+            if h.chapters.is_some() || h.attachments.is_some() {
+                doc_version = doc_version.max(h.doc_type_version);
+                doc_read_version = doc_read_version.max(h.doc_type_read_version);
+                meta0 = Some(h);
+            }
         }
-        if h.chapters.is_some() || h.attachments.is_some() {
-            doc_version = doc_version.max(h.doc_type_version);
-            doc_read_version = doc_read_version.max(h.doc_type_read_version);
-            meta0 = Some(h);
+        Some(MetadataInput::Chapters(chapters)) => {
+            crate::append::check_chapters(chapters)?;
+            marks = (!chapters.is_empty()).then(|| crate::append::chapters_payload(chapters));
         }
+        None => {}
     }
     let scale = scale.unwrap_or(1_000_000);
 
@@ -347,7 +355,8 @@ fn join_keeping<S: InputSource, W: Write + Seek, K: Kept>(
         .as_ref()
         .and_then(|h| h.chapters.as_ref())
         .or_else(|| seg0.as_ref().and_then(|h| h.chapters.as_ref()))
-        .or_else(|| meta0.as_ref().and_then(|h| h.chapters.as_ref()));
+        .or_else(|| meta0.as_ref().and_then(|h| h.chapters.as_ref()))
+        .or(marks.as_ref());
     let from = |h: &Option<Header>, input| h.as_ref().and_then(|h| h.attachments).map(|a| (a, input));
     let attachments = from(&side0, InputRef::SidePiece(0)).or_else(|| from(&seg0, InputRef::Segment(0))).or_else(|| from(&meta0, InputRef::Metadata));
 
@@ -418,7 +427,7 @@ fn join_keeping<S: InputSource, W: Write + Seek, K: Kept>(
         seeks.push((id::ATTACHMENTS, w.pos - seg0_at));
         let src: &S = match (input, &job.metadata) {
             (InputRef::SidePiece(_), _) => &job.side[0].source,
-            (InputRef::Metadata, Some(m)) => &m.source,
+            (InputRef::Metadata, Some(MetadataInput::File { source, .. })) => source,
             _ => &job.segments[0],
         };
         copy_attachments(src, input, offset, size, &mut w)?;

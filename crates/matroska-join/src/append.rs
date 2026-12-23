@@ -114,7 +114,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use crate::dovi;
 use crate::ebml::{self, id};
 use crate::error::{DvLayerMalformation, DvLayerMismatch, InputRef, JoinError, Malformation, PlanFault, RecordFault, TrackMismatch};
-use crate::job::{AppendPlan, DolbyVisionLayers, InputSource, JoinLimits, PlayItem, SeamTolerance, WorkingFile};
+use crate::job::{AppendPlan, ChapterMark, DolbyVisionLayers, InputSource, JoinLimits, PlayItem, SeamTolerance, WorkingFile};
 use crate::join::{self, CLUSTER_MAX_NS, Clusters, Cue, OUT_BUFFER, Out, SEEKHEAD_RESERVE, TRACK_TYPE_SUBTITLE, WRITING_APP};
 use crate::pgs::{self, Composition, PgsForcedScan};
 use crate::reader::{Block, Header, TrackEntry};
@@ -153,6 +153,9 @@ const CARRY_MAX_BLOCKS: usize = 32;
 const CARRY_MAX_BYTES: usize = 32 << 20;
 const MAX_CHAPTERS: usize = 65_535;
 const MAX_CHAPTER_NAME: usize = 1024;
+/// The latest chapter time, centuries off: a time in nanoseconds stays
+/// inside the 63 bits the file's own times have.
+const MAX_CHAPTER_AT: u64 = (i64::MAX / 25_000) as u64;
 const MAX_LANGUAGE: usize = 16;
 /// The longest CodecPrivate a plan may give a track.
 const MAX_CODEC_PRIVATE: usize = 64 * 1024;
@@ -1151,7 +1154,7 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         if !plan.chapters.is_empty() {
             seeks.push((id::CHAPTERS, w.pos - seg0_at));
             let mut buf = vec![];
-            ebml::put_master_crc(&mut buf, id::CHAPTERS, &chapters_payload(plan));
+            ebml::put_master_crc(&mut buf, id::CHAPTERS, &chapters_payload(&plan.chapters));
             w.put(&buf)?;
         }
 
@@ -1683,9 +1686,9 @@ fn track_flags(kinds: impl Iterator<Item = u64>, plan: &AppendPlan) -> Vec<(bool
         .collect()
 }
 
-fn chapters_payload(plan: &AppendPlan) -> Vec<u8> {
+pub(crate) fn chapters_payload(chapters: &[ChapterMark]) -> Vec<u8> {
     let mut edition = vec![];
-    for (i, m) in plan.chapters.iter().enumerate() {
+    for (i, m) in chapters.iter().enumerate() {
         let mut atom = vec![];
         ebml::put_uint(&mut atom, id::CHAPTER_UID, i as u64 + 1);
         ebml::put_uint(&mut atom, id::CHAPTER_TIME_START, div_round(x9(m.at.0), 9) as u64);
@@ -1777,17 +1780,27 @@ fn validate(plan: &AppendPlan) -> Result<Vec<u64>, JoinError> {
     if plan.forced_subtitle.is_some_and(|f| f >= plan.tracks.len()) {
         return Err(plan_fault(PlanFault::ForcedTrack));
     }
-    if plan.chapters.len() > MAX_CHAPTERS {
+    check_chapters(&plan.chapters)?;
+    if let Some(index) = plan.chapters.iter().position(|c| c.at.0 >= t) {
+        return Err(plan_fault(PlanFault::Chapter { index }));
+    }
+    Ok(starts)
+}
+
+/// The chapters are within bounds and at strictly increasing times.
+pub(crate) fn check_chapters(chapters: &[ChapterMark]) -> Result<(), JoinError> {
+    if chapters.len() > MAX_CHAPTERS {
         return Err(plan_fault(PlanFault::Chapter { index: MAX_CHAPTERS }));
     }
     let mut prev: Option<u64> = None;
-    for (i, c) in plan.chapters.iter().enumerate() {
-        if c.at.0 >= t || prev.is_some_and(|p| c.at.0 <= p) || c.name.as_ref().is_some_and(|n| n.len() > MAX_CHAPTER_NAME) {
+    for (i, c) in chapters.iter().enumerate() {
+        let late = c.at.0 > MAX_CHAPTER_AT;
+        if late || prev.is_some_and(|p| c.at.0 <= p) || c.name.as_ref().is_some_and(|n| n.len() > MAX_CHAPTER_NAME) {
             return Err(plan_fault(PlanFault::Chapter { index: i }));
         }
         prev = Some(c.at.0);
     }
-    Ok(starts)
+    Ok(())
 }
 
 pub(crate) fn fingerprint(plan: &AppendPlan, layers: Option<&DolbyVisionLayers>) -> [u8; 32] {
