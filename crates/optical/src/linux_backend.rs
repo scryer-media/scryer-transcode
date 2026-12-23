@@ -5,14 +5,14 @@
 //! inventory poll, which runs on a blocking thread, still finds insertions
 //! and removals.
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mediaprobe::DiscReader;
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
@@ -28,6 +28,7 @@ struct Linux {
     allowed: HashSet<PathBuf>,
     ops: DriveOps,
     changes: watch::Sender<u64>,
+    labels: Labels,
     #[cfg(target_os = "linux")]
     listening: std::sync::Once,
 }
@@ -41,9 +42,43 @@ impl Inventory {
             ops,
             allowed: devices.iter().cloned().collect(),
             changes: watch::Sender::default(),
+            labels: Labels::default(),
             #[cfg(target_os = "linux")]
             listening: std::sync::Once::new(),
         }))
+    }
+}
+
+/// The labels read off the discs themselves where udev gave none, as in a
+/// container without its database: each drive's, with the disc it is of.
+/// One entry a drive, at most [`MAX_DEVICES`].
+#[derive(Default)]
+struct Labels(Mutex<HashMap<String, (u64, Option<String>)>>);
+
+impl Labels {
+    /// Give `drive`'s disc the label it was read with, if it was.
+    fn known(&self, drive: &mut Drive) -> bool {
+        if drive.state != DriveState::Ready || drive.label.is_some() {
+            return true;
+        }
+        let labels = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, label)) = labels.get(&drive.id).filter(|(generation, _)| *generation == drive.generation) else { return false };
+        drive.label = label.clone();
+        true
+    }
+
+    /// [`Labels::known`], after one `read` of a disc not read yet. A disc
+    /// that would not say its label is not asked again.
+    fn learn(&self, drive: &mut Drive, read: impl FnOnce() -> Option<String>) {
+        if self.known(drive) {
+            return;
+        }
+        drive.label = read().filter(|label| label.len() <= 256);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(drive.id.clone(), (drive.generation, drive.label.clone()));
+    }
+
+    fn keep(&self, drives: &[Drive]) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|id, _| drives.iter().any(|d| d.id == *id));
     }
 }
 
@@ -139,12 +174,25 @@ impl Linux {
 
 impl DriveBackend for Linux {
     fn list(&self) -> Vec<Drive> {
-        self.devices().map(|d| describe(d.id.clone(), self.media(&d).ok())).collect()
+        let mut drives = Vec::new();
+        for d in self.devices() {
+            let mut drive = describe(d.id.clone(), self.media(&d).ok());
+            self.labels.learn(&mut drive, || {
+                let disc = DiscReader::open(File::open(&d.device).ok()?, 0).ok()?;
+                disc.volume_label().map(str::to_owned)
+            });
+            drives.push(drive);
+        }
+        self.labels.keep(&drives);
+        drives
     }
 
     fn state(&self, drive: &str) -> Option<Drive> {
         let d = self.devices().find(|d| d.id == drive)?;
-        Some(describe(d.id.clone(), self.media(&d).ok()))
+        let mut drive = describe(d.id.clone(), self.media(&d).ok());
+        // Asked for while a read has the drive, so nothing is read here.
+        self.labels.known(&mut drive);
+        Some(drive)
     }
 
     fn watch(&self) -> watch::Receiver<u64> {
@@ -363,6 +411,36 @@ mod tests {
         assert_eq!(drive.label.as_deref(), Some("FIXTURE"));
         assert_eq!(drive.formats, [DiscFormat::BluRay]);
         assert_eq!(drive.state, DriveState::PermissionDenied);
+    }
+
+    #[test]
+    fn a_label_udev_did_not_give_is_read_once_from_each_disc() {
+        let drive = |state, generation, label: Option<&str>| Drive { id: "drive".into(), state, generation, formats: vec![], label: label.map(Into::into) };
+        let (labels, reads) = (Labels::default(), Cell::new(0));
+        let learn = |mut drive: Drive, label: Option<&str>| {
+            labels.learn(&mut drive, || {
+                reads.set(reads.get() + 1);
+                label.map(Into::into)
+            });
+            drive.label
+        };
+        // Nothing is read of a drive with no disc ready, or a known label.
+        assert_eq!(learn(drive(DriveState::Loading, 1, None), Some("SYNTHETIC")), None);
+        assert_eq!(learn(drive(DriveState::Ready, 1, Some("UDEV")), Some("SYNTHETIC")).as_deref(), Some("UDEV"));
+        assert_eq!(reads.get(), 0);
+        for (generation, label, expected, read) in
+            [(1, Some("ONE"), Some("ONE"), 1), (1, Some("OTHER"), Some("ONE"), 1), (2, None, None, 2), (2, Some("TWO"), None, 2)]
+        {
+            assert_eq!(learn(drive(DriveState::Ready, generation, None), label).as_deref(), expected);
+            assert_eq!(reads.get(), read);
+        }
+        assert_eq!(learn(drive(DriveState::Ready, 3, None), Some(&"x".repeat(257))), None);
+        assert_eq!(learn(drive(DriveState::Ready, 4, None), Some("FOUR")).as_deref(), Some("FOUR"));
+        let (mut same, mut next) = (drive(DriveState::Ready, 4, None), drive(DriveState::Ready, 5, None));
+        assert!(labels.known(&mut same) && !labels.known(&mut next));
+        assert_eq!((same.label.as_deref(), next.label), (Some("FOUR"), None));
+        labels.keep(&[]);
+        assert!(!labels.known(&mut drive(DriveState::Ready, 4, None)));
     }
 
     #[test]
