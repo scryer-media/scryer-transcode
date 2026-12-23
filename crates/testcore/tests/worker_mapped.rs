@@ -30,6 +30,9 @@ use scryer_transcode_worker::worker::Worker;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod common;
+use common::scratch_let_go;
+
 const LIMIT: Duration = Duration::from_secs(180);
 
 /// A raw-video Matroska file of about 4 MiB: bigger than two sample
@@ -52,7 +55,12 @@ fn make_source(dir: &Path, name: &str) -> PathBuf {
 fn spec(seek_cs: u32) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs, probe: None, video_codec: None }),
+        disc_read: None,
+        title_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::Copy { stream: 0, stream_id: None, drop_before: None, subtitle: None, title: Default::default(), default: Default::default() }],
         attachments: false,
@@ -68,15 +76,17 @@ struct Running {
     w: Arc<Worker>,
     stop: CancellationToken,
     task: JoinHandle<anyhow::Result<()>>,
+    scratch: PathBuf,
 }
 
 impl Running {
     /// Stop the worker and wait until it has: its pass tasks have ended,
-    /// their folders removed.
+    /// their folders removed, and the scratch folder is let go.
     async fn stop(self) {
         self.stop.cancel();
         let _ = tokio::time::timeout(LIMIT, self.task).await.expect("the worker stops");
         drop(self.w);
+        scratch_let_go(&self.scratch, LIMIT).await;
     }
 }
 
@@ -89,24 +99,29 @@ async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool
     cfg.nice = false;
     cfg.intervals.heartbeat = Duration::from_millis(200);
     let stop = CancellationToken::new();
-    // The previous process's scratch lock goes once its last task ends.
-    let until = tokio::time::Instant::now() + Duration::from_secs(60);
-    let w = loop {
-        match Worker::new(cfg.clone(), Logger::stderr(Level::Warn), stop.clone()).await {
-            Ok(w) => break w,
-            Err(e) if tokio::time::Instant::now() < until && format!("{e:#}").contains("in use") => tokio::task::yield_now().await,
-            Err(e) => panic!("worker: {e:#}"),
-        }
-    };
+    let w = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.expect("worker");
     let r = w.clone();
     let task = tokio::spawn(async move { r.run().await });
-    Running { w, stop, task }
+    Running { w, stop, task, scratch: scratch.into() }
 }
 
 fn job_push(job: &str, data: &Bytes) -> (Push, Vec<u8>) {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    (Push::Job { job: job.into(), handle: "src-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) }, head.to_vec())
+    (
+        Push::Job {
+            title: None,
+            kept: None,
+            resource: None,
+            drive: None,
+            job: job.into(),
+            handle: "src-1".into(),
+            size: data.len() as u64,
+            prefetch: vec![unit],
+            slice_units: Some(4),
+        },
+        head.to_vec(),
+    )
 }
 
 async fn take_job(core: &TestCore, job: &str, data: &Bytes) {
@@ -116,7 +131,7 @@ async fn take_job(core: &TestCore, job: &str, data: &Bytes) {
 
 /// Push a pass and collect its uploads and report.
 async fn run_pass(core: &TestCore, job: &str, run: u32, seek_cs: u32, mapped: Option<MappedSource>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
-    core.push(&Push::Pass { job: job.into(), run, spec: Box::new(spec(seek_cs)), keep_from: None, mapped }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: job.into(), run, spec: Box::new(spec(seek_cs)), keep_from: None, mapped, resume: None }, &[]).await.unwrap();
     let mut files = vec![];
     let report = core
         .wait_for(LIMIT, |e| match e {
@@ -357,7 +372,9 @@ async fn a_mapped_file_lost_mid_pass_sends_the_job_over_the_link() {
         take_job(&core, &job, &data).await;
         // ffmpeg waits on its output while the core holds the first block.
         core.hold_blocks(true);
-        core.push(&Push::Pass { job: job.clone(), run: 0, spec: Box::new(spec(0)), keep_from: None, mapped: Some(m.clone()) }, &[]).await.unwrap();
+        core.push(&Push::Pass { title: None, job: job.clone(), run: 0, spec: Box::new(spec(0)), keep_from: None, mapped: Some(m.clone()), resume: None }, &[])
+            .await
+            .unwrap();
         core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { .. }).then_some(())).await.expect("a held block");
         match lose {
             "removed" => std::fs::remove_file(&copy).unwrap(),
@@ -503,7 +520,9 @@ async fn clean_ups_never_touch_the_mapped_file() {
     // A pass cancelled while ffmpeg runs: the job is dropped.
     take_job(&core, "job-2", &data).await;
     core.hold_blocks(true);
-    core.push(&Push::Pass { job: "job-2".into(), run: 0, spec: Box::new(spec(0)), keep_from: None, mapped: Some(m.clone()) }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: "job-2".into(), run: 0, spec: Box::new(spec(0)), keep_from: None, mapped: Some(m.clone()), resume: None }, &[])
+        .await
+        .unwrap();
     core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { .. }).then_some(())).await.expect("a held block");
     core.push(&Push::Cancel { job: "job-2".into() }, &[]).await.unwrap();
     core.hold_blocks(false);

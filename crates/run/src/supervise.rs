@@ -36,6 +36,75 @@ impl PassProcess for tokio::process::Child {
     }
 }
 
+/// Work of a pass that is not a child process: a read on a blocking thread
+/// (a drive's navigation files) or a task (a disc reader that runs its own
+/// child), supervised like a child. Its stop cancels the token the work
+/// was given and waits for it to end; work blocked in the kernel does not
+/// see that, so a stop that times out leaves it [`Supervised::lingering`],
+/// and the caller holds it ([`Work::into_ended`]) until it ends.
+pub struct Work<T> {
+    task: tokio::task::JoinHandle<T>,
+    stop: CancellationToken,
+    output: Option<Result<T, tokio::task::JoinError>>,
+}
+
+impl<T: Send + 'static> Work<T> {
+    /// Run `work` on a blocking thread. It looks at the token between steps.
+    pub fn blocking(work: impl FnOnce(&CancellationToken) -> T + Send + 'static) -> Self {
+        let stop = CancellationToken::new();
+        let token = stop.clone();
+        Self { task: tokio::task::spawn_blocking(move || work(&token)), stop, output: None }
+    }
+
+    /// Run `work` as a task. It ends soon after the token is cancelled.
+    pub fn task<F: Future<Output = T> + Send + 'static>(work: impl FnOnce(CancellationToken) -> F) -> Self {
+        let stop = CancellationToken::new();
+        Self { task: tokio::spawn(work(stop.clone())), stop, output: None }
+    }
+
+    /// What the work returned, once a wait has seen it end. None before
+    /// that, or when it panicked.
+    pub fn output(&mut self) -> Option<T> {
+        match self.output.take()? {
+            Ok(t) => Some(t),
+            Err(e) => {
+                self.output = Some(Err(e));
+                None
+            }
+        }
+    }
+
+    /// The end of work that did not stop in time, for the caller to hold
+    /// its resource until then.
+    pub fn into_ended(self) -> impl Future<Output = ()> + Send + 'static {
+        let Self { task, output, .. } = self;
+        async move {
+            if output.is_none() {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+impl<T: Send + 'static> PassProcess for Work<T> {
+    /// Ends like a child that exited 0 when the work returned, whatever it
+    /// returned ([`Work::output`]), and as a failed wait when it panicked.
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
+        if self.output.is_none() {
+            self.output = Some((&mut self.task).await);
+        }
+        match &self.output {
+            Some(Ok(_)) => Ok(ExitStatus::default()),
+            _ => Err(io::Error::other("the work panicked")),
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.stop.cancel();
+        let _ = self.wait().await;
+    }
+}
+
 /// How a supervised pass ended, and whether its ffmpeg is still there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Supervised {
@@ -60,6 +129,9 @@ pub struct Supervision<'a> {
     /// No [`Activity`] change for this long stops the pass as
     /// [`Ended::Stalled`].
     pub stall: Duration,
+    /// The bound in place of `stall` until the first counter first rises
+    /// ([`Stall::warming_up`]).
+    pub warmup: Option<Duration>,
 }
 
 /// [`supervise_within`] with the [`STOP_WAIT`] bound, for a caller whose
@@ -90,7 +162,7 @@ where
     F: Future<Output = ()>,
 {
     let mut tick = tokio::time::interval(TICK);
-    let mut stalls = Stall::new(activity(), now(), s.stall);
+    let mut stalls = Stall::new(activity(), now(), s.stall).warming_up(s.warmup);
     let (ended, stopped) = loop {
         tokio::select! {
             r = process.wait() => break (Ended::from_wait(&r), true),
@@ -186,8 +258,47 @@ mod tests {
             Self { cancel: CancellationToken::new(), abort: CancellationToken::new(), quit: CancellationToken::new(), watch: PassWatch::default() }
         }
         fn supervision(&self, stall: Duration) -> Supervision<'_> {
-            Supervision { cancel: &self.cancel, abort: &self.abort, quit: &self.quit, watch: &self.watch, stall }
+            Supervision { cancel: &self.cancel, abort: &self.abort, quit: &self.quit, watch: &self.watch, stall, warmup: None }
         }
+    }
+
+    /// Work that returns ends like an exit, with its output; work that does
+    /// not look at its stop lingers and is held until it ends.
+    #[tokio::test]
+    async fn work_is_supervised_like_a_child() {
+        let t = Tokens::new();
+        let mut done = Work::blocking(|_| 7);
+        let end = supervise(&mut done, t.supervision(Duration::from_secs(60)), || t.watch.activity(0), || async {}).await;
+        assert_eq!(end, Ended::Exited { success: true, code: Some(0) });
+        assert_eq!(done.output(), Some(7));
+
+        let t = Tokens::new();
+        let mut stops = Work::task(|stop| async move {
+            stop.cancelled().await;
+            "stopped"
+        });
+        t.cancel.cancel();
+        let s = supervise_within(&mut stops, t.supervision(Duration::from_secs(60)), Duration::from_secs(60), || t.watch.activity(0), || async {}).await;
+        assert_eq!(s, Supervised { ended: Ended::Cancelled, lingering: false });
+        assert_eq!(stops.output(), Some("stopped"));
+
+        let t = Tokens::new();
+        let (release, held) = oneshot::channel::<()>();
+        let mut stuck = Work::task(|_| async move {
+            let _ = held.await;
+        });
+        t.cancel.cancel();
+        let s = supervise_within(&mut stuck, t.supervision(Duration::from_secs(60)), Duration::ZERO, || t.watch.activity(0), || async {}).await;
+        assert!(s.lingering);
+        let ended = stuck.into_ended();
+        release.send(()).unwrap();
+        ended.await;
+
+        let t = Tokens::new();
+        let mut panics = Work::blocking(|_| -> u8 { panic!("work") });
+        let end = supervise(&mut panics, t.supervision(Duration::from_secs(60)), || t.watch.activity(0), || async {}).await;
+        assert_eq!(end, Ended::WaitFailed(io::ErrorKind::Other));
+        assert_eq!(panics.output(), None);
     }
 
     /// ffmpeg's own exit ends the pass; `quit` stays, the watch is marked.

@@ -214,6 +214,31 @@ pub struct FfmpegCapabilities {
 }
 
 impl FfmpegCapabilities {
+    /// Whether this build makes previews: it lists the filters, the
+    /// encoders and the muxers every stills pass needs. A listing that was
+    /// not read lists nothing. A clip needs more, which its pass checks.
+    pub fn makes_previews(&self) -> bool {
+        use scryer_transcode_command::{STILL_ENCODER, STILL_FILTERS, STILL_MUXERS, STILL_PART_ENCODER};
+        STILL_FILTERS.iter().all(|f| self.filters.iter().any(|n| n == f))
+            && [STILL_ENCODER, STILL_PART_ENCODER].iter().all(|c| self.encoders.iter().any(|e| e.name == *c))
+            && STILL_MUXERS.iter().all(|m| self.muxers.iter().any(|n| n == m))
+    }
+
+    /// Whether this build reads a menu's text: it lists the filters and the
+    /// muxer that pass needs. The caller also asks whether it is Scryer's
+    /// own build, whose `ocr` filter has the language data and the option
+    /// the pass sets.
+    pub fn reads_menu_text(&self) -> bool {
+        scryer_transcode_command::MENU_TEXT_FILTERS.iter().all(|f| self.filters.iter().any(|n| n == f))
+            && self.muxers.iter().any(|n| n == scryer_transcode_command::FIELD_SCAN_MUXER)
+    }
+
+    /// Whether it also reads words painted into a page's video
+    /// (`MenuText::frames`): it lists the filters that takes as well.
+    pub fn reads_menu_frames(&self) -> bool {
+        self.reads_menu_text() && scryer_transcode_command::MENU_FRAME_FILTERS.iter().all(|f| self.filters.iter().any(|n| n == f))
+    }
+
     /// Make the free text fit for display: what ffmpeg prints is not ours
     /// to refuse, so it is cleaned before it is sent.
     pub fn scrub(&mut self) {

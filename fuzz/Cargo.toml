@@ -8,9 +8,15 @@ license = "GPL-3.0-or-later"
 [package.metadata]
 cargo-fuzz = true
 
+# Its own workspace, so it builds wherever the checkout sits.
+[workspace]
+members = ["."]
+
 [dependencies]
 libfuzzer-sys = "0.4.10"
+scryer-matroska-join = { path = "../crates/matroska-join", features = ["test-support"] }
 scryer-transcode-link = { path = "../crates/link" }
+scryer-transcode-menu = { path = "../crates/menu" }
 scryer-transcode-worker = { path = "../crates/worker" }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "rt", "time", "test-util"] }
@@ -35,6 +41,13 @@ bench = false
 [[bin]]
 name = "handshake_client"
 path = "fuzz_targets/handshake_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "menu_clips"
+path = "fuzz_targets/menu_clips.rs"
 test = false
 doc = false
 bench = false
@@ -126,6 +139,27 @@ bench = false
 [[bin]]
 name = "upload_leases"
 path = "fuzz_targets/upload_leases.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_maps"
+path = "fuzz_targets/chunk_maps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "menu_render"
+path = "fuzz_targets/menu_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_input"
+path = "fuzz_targets/join_input.rs"
 test = false
 doc = false
 bench = false

@@ -5,6 +5,11 @@
 //! length, the counter and the direction. A tampered record fails its tag; a
 //! replayed, dropped or reordered one is opened with the wrong counter and
 //! fails too. After a failure the stream stays failed.
+//!
+//! A write that has to wait for the peer takes in what the peer sent
+//! meanwhile ([`MAX_AHEAD`]). h2 stops reading while a ping, or the answer
+//! to one, waits behind a frame the transport has no room for; with both
+//! ends there at once, each would wait for the other to read.
 
 use std::io;
 use std::pin::Pin;
@@ -13,13 +18,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Tag};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use bytes::{Buf, BufMut, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
 
 /// Largest plaintext in one record.
 pub const MAX_RECORD: usize = 64 * 1024;
 /// AES-GCM tag length.
 pub const TAG: usize = 16;
+
+/// Most bytes taken in ahead of the reader while a write waits. A peer that
+/// keeps to its h2 flow control has no more than the connection's window of
+/// data under way; the rest is room for headers and record overhead.
+pub const MAX_AHEAD: usize = crate::api::H2_WINDOW as usize + (1 << 20);
+/// How much is asked of the transport at a time when reading ahead.
+const AHEAD_STEP: usize = MAX_RECORD;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Direction {
@@ -60,6 +73,114 @@ struct Tx {
     pos: usize,
 }
 
+// Sealing and opening are on `Rx` and `Tx`, not on `SecureStream<S>`: code
+// that is not generic is compiled in this crate, with this crate's
+// optimization level. Of a generic method the crate that names `S` makes its
+// own copy, cipher included, and an application built without optimization
+// then moves a few megabytes a second whatever this crate is built with.
+
+impl Rx {
+    /// Open the whole record in `body` where it lies: the plaintext is its
+    /// first `len - TAG` bytes, served from there until the next record.
+    fn open(&mut self) -> io::Result<()> {
+        if self.ctr == u64::MAX {
+            self.broken = true;
+            return Err(bad("record counter exhausted"));
+        }
+        let len = self.body.len();
+        let (msg, tag) = self.body.split_at_mut(len - TAG);
+        let tag = Tag::try_from(&*tag).expect("the body ends in a whole tag");
+        let opened = self.cipher.decrypt_inout_detached(&nonce(self.ctr).into(), &aad(len as u32, self.ctr, self.dir), msg.into(), &tag);
+        if opened.is_err() {
+            self.broken = true;
+            return Err(bad("record failed authentication (tampered, replayed or reordered)"));
+        }
+        self.plain_len = len - TAG;
+        self.pos = 0;
+        self.ctr += 1;
+        self.hdr_got = 0;
+        self.body_got = 0;
+        Ok(())
+    }
+}
+
+impl Tx {
+    /// Append one record for `plain` to the send buffer: the length, the
+    /// plaintext copied in and encrypted where it lies, then the tag. The
+    /// buffer keeps its capacity between records.
+    fn seal(&mut self, plain: &[u8]) -> io::Result<()> {
+        if self.ctr == u64::MAX {
+            return Err(io::Error::other("record counter exhausted"));
+        }
+        let len = (plain.len() + TAG) as u32;
+        let start = self.out.len();
+        self.out.extend_from_slice(&len.to_be_bytes());
+        self.out.extend_from_slice(plain);
+        let sealed = self.cipher.encrypt_inout_detached(&nonce(self.ctr).into(), &aad(len, self.ctr, self.dir), (&mut self.out[start + 4..]).into());
+        let tag = match sealed {
+            Ok(tag) => tag,
+            Err(_) => {
+                self.out.truncate(start);
+                return Err(io::Error::other("seal failed"));
+            }
+        };
+        self.out.extend_from_slice(&tag);
+        debug_assert_eq!(self.out.len() - start, 4 + len as usize);
+        self.ctr += 1;
+        Ok(())
+    }
+}
+
+/// Sealed bytes taken from the transport before the reader asked for them.
+/// Empty, and without a buffer, unless a write had to wait.
+#[derive(Default)]
+struct Ahead {
+    buf: BytesMut,
+    /// The transport failed while reading ahead: the reader hears of it
+    /// after the bytes that came before.
+    failed: Option<io::Error>,
+}
+
+impl Ahead {
+    /// Take in what the transport has, up to [`MAX_AHEAD`]. Unless that
+    /// much is held or the transport ended, the task is woken when more
+    /// arrives.
+    fn fill<S: AsyncRead + Unpin>(&mut self, io: &mut S, cx: &mut Context<'_>) {
+        while self.failed.is_none() && self.buf.len() < MAX_AHEAD {
+            self.buf.reserve(AHEAD_STEP);
+            // `read_buf` keeps nothing between polls: dropped while it
+            // waits, it has taken nothing.
+            let left = MAX_AHEAD - self.buf.len();
+            let mut room = (&mut self.buf).limit(left);
+            match std::pin::pin!(io.read_buf(&mut room)).poll(cx) {
+                Poll::Ready(Ok(0)) | Poll::Pending => break,
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => self.failed = Some(e),
+            }
+        }
+        if self.buf.is_empty() {
+            self.buf = BytesMut::new();
+        }
+    }
+
+    /// Read what was taken in, then from the transport itself.
+    fn poll_read<S: AsyncRead + Unpin>(&mut self, io: &mut S, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if !self.buf.is_empty() {
+            let n = out.remaining().min(self.buf.len());
+            out.put_slice(&self.buf[..n]);
+            self.buf.advance(n);
+            if self.buf.is_empty() {
+                self.buf = BytesMut::new();
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(e) = self.failed.take() {
+            return Poll::Ready(Err(e));
+        }
+        Pin::new(io).poll_read(cx, out)
+    }
+}
+
 fn nonce(ctr: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[4..].copy_from_slice(&ctr.to_be_bytes());
@@ -91,6 +212,7 @@ pub fn check_record_len(header: [u8; 4]) -> Result<usize, io::Error> {
 /// AES-256-GCM records over a byte stream, as `AsyncRead + AsyncWrite`.
 pub struct SecureStream<S> {
     io: S,
+    ahead: Ahead,
     rx: Rx,
     tx: Tx,
 }
@@ -103,6 +225,7 @@ impl<S> SecureStream<S> {
         let recv_key = Zeroizing::new(recv_key);
         Self {
             io,
+            ahead: Ahead::default(),
             rx: Rx {
                 cipher: Aes256Gcm::new_from_slice(&recv_key[..]).expect("32-byte key"),
                 dir: send_dir.other(),
@@ -128,32 +251,6 @@ impl<S> SecureStream<S> {
     pub fn into_inner(self) -> S {
         self.io
     }
-
-    /// Append one record for `plain` to the send buffer: the length, the
-    /// plaintext copied in and encrypted where it lies, then the tag. The
-    /// buffer keeps its capacity between records.
-    fn seal(&mut self, plain: &[u8]) -> io::Result<()> {
-        let tx = &mut self.tx;
-        if tx.ctr == u64::MAX {
-            return Err(io::Error::other("record counter exhausted"));
-        }
-        let len = (plain.len() + TAG) as u32;
-        let start = tx.out.len();
-        tx.out.extend_from_slice(&len.to_be_bytes());
-        tx.out.extend_from_slice(plain);
-        let sealed = tx.cipher.encrypt_inout_detached(&nonce(tx.ctr).into(), &aad(len, tx.ctr, tx.dir), (&mut tx.out[start + 4..]).into());
-        let tag = match sealed {
-            Ok(tag) => tag,
-            Err(_) => {
-                tx.out.truncate(start);
-                return Err(io::Error::other("seal failed"));
-            }
-        };
-        tx.out.extend_from_slice(&tag);
-        debug_assert_eq!(tx.out.len() - start, 4 + len as usize);
-        tx.ctr += 1;
-        Ok(())
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
@@ -175,7 +272,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
             }
             while rx.hdr_got < 4 {
                 let mut rb = ReadBuf::new(&mut rx.hdr[rx.hdr_got..]);
-                ready!(Pin::new(&mut me.io).poll_read(cx, &mut rb))?;
+                ready!(me.ahead.poll_read(&mut me.io, cx, &mut rb))?;
                 let n = rb.filled().len();
                 if n == 0 {
                     if rx.hdr_got == 0 {
@@ -198,43 +295,31 @@ impl<S: AsyncRead + Unpin> AsyncRead for SecureStream<S> {
             }
             while rx.body_got < len {
                 let mut rb = ReadBuf::new(&mut rx.body[rx.body_got..]);
-                ready!(Pin::new(&mut me.io).poll_read(cx, &mut rb))?;
+                ready!(me.ahead.poll_read(&mut me.io, cx, &mut rb))?;
                 let n = rb.filled().len();
                 if n == 0 {
                     return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                 }
                 rx.body_got += n;
             }
-            if rx.ctr == u64::MAX {
-                rx.broken = true;
-                return Poll::Ready(Err(bad("record counter exhausted")));
-            }
-            // Opened where it lies: the plaintext is the body's first
-            // `len - TAG` bytes, served from there until the next record.
-            let (msg, tag) = rx.body.split_at_mut(len - TAG);
-            let tag = Tag::try_from(&*tag).expect("the body ends in a whole tag");
-            let opened = rx.cipher.decrypt_inout_detached(&nonce(rx.ctr).into(), &aad(len as u32, rx.ctr, rx.dir), msg.into(), &tag);
-            match opened {
-                Ok(()) => {
-                    rx.plain_len = len - TAG;
-                    rx.pos = 0;
-                    rx.ctr += 1;
-                    rx.hdr_got = 0;
-                    rx.body_got = 0;
-                }
-                Err(_) => {
-                    rx.broken = true;
-                    return Poll::Ready(Err(bad("record failed authentication (tampered, replayed or reordered)")));
-                }
-            }
+            rx.open()?;
         }
     }
 }
 
-impl<S: AsyncWrite + Unpin> SecureStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> SecureStream<S> {
+    /// `wait` of a write or a flush, reading ahead when it has to wait.
+    fn or_read_ahead<T>(&mut self, cx: &mut Context<'_>, wait: Poll<T>) -> Poll<T> {
+        if wait.is_pending() {
+            self.ahead.fill(&mut self.io, cx);
+        }
+        wait
+    }
+
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tx.pos < self.tx.out.len() {
-            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.tx.out[self.tx.pos..]))?;
+            let wrote = Pin::new(&mut self.io).poll_write(cx, &self.tx.out[self.tx.pos..]);
+            let n = ready!(self.or_read_ahead(cx, wrote))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -246,7 +331,7 @@ impl<S: AsyncWrite + Unpin> SecureStream<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for SecureStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SecureStream<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         ready!(me.poll_drain(cx))?;
@@ -254,7 +339,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SecureStream<S> {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(MAX_RECORD);
-        me.seal(&buf[..n])?;
+        me.tx.seal(&buf[..n])?;
         // Push what the socket takes now; the rest goes on the next write or flush.
         if let Poll::Ready(Err(e)) = me.poll_drain(cx) {
             return Poll::Ready(Err(e));
@@ -264,7 +349,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SecureStream<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         ready!(me.poll_drain(cx))?;
-        Pin::new(&mut me.io).poll_flush(cx)
+        let flushed = Pin::new(&mut me.io).poll_flush(cx);
+        me.or_read_ahead(cx, flushed)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let me = self.get_mut();
@@ -323,13 +409,21 @@ mod tests {
     use crate::crypto::random;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Neither names a stream type, so both are compiled in this crate and
+    /// not again, unoptimized, in an application's development build.
+    #[test]
+    fn sealing_and_opening_do_not_depend_on_the_stream() {
+        let _: fn(&mut Tx, &[u8]) -> io::Result<()> = Tx::seal;
+        let _: fn(&mut Rx) -> io::Result<()> = Rx::open;
+    }
+
     async fn write_records(w2c: [u8; 32], c2w: [u8; 32], msgs: &[&[u8]]) -> Vec<Vec<u8>> {
-        let mut s = SecureStream::new(Vec::<u8>::new(), w2c, Direction::WorkerToCore, c2w);
+        let mut s = SecureStream::new(tokio::io::join(tokio::io::empty(), Vec::<u8>::new()), w2c, Direction::WorkerToCore, c2w);
         for m in msgs {
             s.write_all(m).await.unwrap();
             s.flush().await.unwrap();
         }
-        let wire = s.into_inner();
+        let wire = s.into_inner().into_inner().1;
         let mut out = Vec::new();
         let mut at = 0;
         while at < wire.len() {
@@ -461,5 +555,149 @@ mod tests {
         assert!(check_record_len(((MAX_RECORD + TAG + 1) as u32).to_be_bytes()).is_err());
         assert!(check_record_len(u32::MAX.to_be_bytes()).is_err());
         assert_eq!(check_record_len((TAG as u32).to_be_bytes()).unwrap(), TAG);
+    }
+
+    /// Never takes a write; gives `left` bytes counting up from zero, then
+    /// fails once and ends.
+    struct Unwritable {
+        left: usize,
+        given: usize,
+        failed: bool,
+    }
+
+    impl AsyncRead for Unwritable {
+        fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            if self.left == 0 {
+                return Poll::Ready(if std::mem::replace(&mut self.failed, true) { Ok(()) } else { Err(io::ErrorKind::ConnectionReset.into()) });
+            }
+            let n = out.remaining().min(self.left);
+            let from = self.given;
+            out.put_slice(&(from..from + n).map(|i| i as u8).collect::<Vec<_>>());
+            (self.left, self.given) = (self.left - n, from + n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Unwritable {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// What a waiting write takes in is bounded, comes back in order before
+    /// anything newer, and gives its buffer back once read; a failure met
+    /// on the way is heard after the bytes before it.
+    #[test]
+    fn reading_ahead_is_bounded_and_keeps_the_order() {
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        let total = MAX_AHEAD + 1000;
+        let mut s = SecureStream::new(Unwritable { left: total, given: 0, failed: false }, [1; 32], Direction::WorkerToCore, [2; 32]);
+        assert!(Pin::new(&mut s).poll_flush(cx).is_pending());
+        for _ in 0..3 {
+            assert!(Pin::new(&mut s).poll_flush(cx).is_pending());
+            assert_eq!(s.ahead.buf.len(), MAX_AHEAD);
+        }
+        let mut at = 0;
+        let mut chunk = vec![0u8; 100_000];
+        let failure = loop {
+            let mut rb = ReadBuf::new(&mut chunk);
+            match s.ahead.poll_read(&mut s.io, cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    assert!(rb.filled().iter().enumerate().all(|(i, b)| *b == (at + i) as u8), "in order from byte {at}");
+                    at += rb.filled().len();
+                }
+                Poll::Ready(Err(e)) => break e,
+                Poll::Pending => panic!("the transport always answers"),
+            }
+            // Half way, another wait takes in the rest and meets the failure.
+            if at > total / 2 {
+                assert!(Pin::new(&mut s).poll_flush(cx).is_pending());
+            }
+        };
+        assert_eq!((at, failure.kind()), (total, io::ErrorKind::ConnectionReset));
+        assert_eq!(s.ahead.buf.capacity(), 0);
+    }
+
+    /// Polls `f` once, outside any wake-up.
+    fn poll_once<T>(f: impl Future<Output = T>) -> Poll<T> {
+        std::pin::pin!(f).poll(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    async fn whole(mut body: h2::RecvStream) -> usize {
+        let mut n = 0;
+        while let Some(chunk) = body.data().await {
+            let len = chunk.unwrap().len();
+            body.flow_control().release_capacity(len).unwrap();
+            n += len;
+        }
+        n
+    }
+
+    /// Both ends are in the middle of a large body the transport has no room
+    /// for when their pings fall due. h2 writes a ping (or the answer to
+    /// one) before it reads on, so neither end takes what the other is
+    /// stuck writing unless this layer does.
+    #[tokio::test(start_paused = true)]
+    async fn pings_due_while_both_ends_write_large_bodies_do_not_stop_the_link() {
+        const BODY: usize = 1 << 20;
+        let (a, b) = (random(), random());
+        let (worker_io, core_io) = tokio::io::duplex(64 * 1024);
+        let worker_io = SecureStream::new(worker_io, a, Direction::WorkerToCore, b);
+        let core_io = SecureStream::new(core_io, b, Direction::CoreToWorker, a);
+        let (worker, core) = tokio::join!(
+            crate::accept::h2_client_builder().handshake::<_, bytes::Bytes>(worker_io),
+            crate::accept::h2_server_builder().handshake::<_, bytes::Bytes>(core_io)
+        );
+        let ((mut send, mut worker), mut core) = (worker.unwrap(), core.unwrap());
+        let (mut worker_pings, mut core_pings) = (worker.ping_pong().unwrap(), core.ping_pong().unwrap());
+        let request = || http::Request::post("https://core/x").body(()).unwrap();
+
+        let (read, _) = send.send_request(request(), true).unwrap();
+        let mut respond = tokio::select! {
+            r = core.accept() => r.unwrap().unwrap().1,
+            r = &mut worker => panic!("the connection ended: {r:?}"),
+        };
+        // The answer to a ping comes after the settings of both ends.
+        tokio::select! {
+            r = worker_pings.ping(h2::Ping::opaque()) => { r.unwrap(); }
+            _ = core.accept() => panic!("no other request was sent"),
+            r = &mut worker => panic!("the connection ended: {r:?}"),
+        }
+
+        // A source read's answer goes down while an upload block goes up.
+        let mut down = respond.send_response(http::Response::new(()), false).unwrap();
+        down.send_data(vec![1u8; BODY].into(), true).unwrap();
+        let (_put, mut up) = send.send_request(request(), false).unwrap();
+        up.send_data(vec![2u8; BODY].into(), true).unwrap();
+        assert!(poll_once(&mut worker).is_pending());
+        let Poll::Ready(Some(Ok((put, _respond)))) = poll_once(core.accept()) else { panic!("the upload's head arrived") };
+        worker_pings.send_ping(h2::Ping::opaque()).unwrap();
+        core_pings.send_ping(h2::Ping::opaque()).unwrap();
+
+        let done = async {
+            let (down, up, ..) = tokio::join!(
+                async { whole(read.await.unwrap().into_body()).await },
+                whole(put.into_body()),
+                async { std::future::poll_fn(|cx| worker_pings.poll_pong(cx)).await.unwrap() },
+                async { std::future::poll_fn(|cx| core_pings.poll_pong(cx)).await.unwrap() },
+            );
+            assert_eq!((down, up), (BODY, BODY));
+        };
+        // The clock only moves once nothing can: a stopped link fails here.
+        tokio::time::timeout(crate::accept::ServeLimits::default().ping_timeout, async {
+            tokio::select! {
+                () = done => {}
+                r = &mut worker => panic!("the connection ended: {r:?}"),
+                _ = core.accept() => panic!("no other request was sent"),
+            }
+        })
+        .await
+        .expect("the bodies and the pings go through");
     }
 }

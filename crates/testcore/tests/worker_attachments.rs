@@ -45,7 +45,12 @@ fn make_source(dir: &Path, name: &str, attach: bool) -> PathBuf {
 fn spec(attachments: bool) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
+        disc_read: None,
+        title_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::Copy { stream: 0, stream_id: None, drop_before: None, subtitle: None, title: Default::default(), default: Default::default() }],
         attachments,
@@ -83,9 +88,19 @@ async fn start_worker(core: &TestCore, state: &Path, scratch: &Path) -> Running 
 async fn run_job(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (Box<PassReport>, Vec<u8>) {
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: job.into(), handle: format!("src-{job}"), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        title: None,
+        kept: None,
+        resource: None,
+        drive: None,
+        job: job.into(),
+        handle: format!("src-{job}"),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let mut side = None;
     let report = core
         .wait_for(LIMIT, |e| match e {

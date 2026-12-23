@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use crate::codes::{self, Refusal, no};
 use crate::dialect::Dialect;
+use crate::menu_text::{AREAS_PER_RUN, MenuTextRun};
 use crate::release::ForkLevel;
 use crate::spec::*;
 use crate::trial::TrialSpec;
@@ -136,6 +137,7 @@ pub enum Written {
     Within(std::ops::Range<usize>),
 }
 
+#[derive(Default)]
 struct Out {
     argv: Vec<String>,
     shown: Vec<String>,
@@ -233,6 +235,21 @@ fn filter(name: &str, opts: &[(&str, String)]) -> String {
         s.push_str(&v.replace(',', "\\,"));
     }
     s
+}
+
+/// The most terms [`sum`] writes in a row.
+const SUM_TERMS: usize = 8;
+
+/// The sum of `terms` as an ffmpeg expression whose depth grows with the
+/// logarithm of their number. ffmpeg nests `a+b+c` a level per term and
+/// refuses an expression a hundred levels deep (`MAX_DEPTH` in its
+/// `eval.c`), so more than [`SUM_TERMS`] are summed in halves.
+fn sum(terms: &[String]) -> String {
+    if terms.len() <= SUM_TERMS {
+        return terms.join("+");
+    }
+    let (first, second) = terms.split_at(terms.len() / 2);
+    format!("({})+({})", sum(first), sum(second))
 }
 
 /// Leaves out a copied track's packets below `t`. A packet the demuxer
@@ -689,6 +706,7 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
         tonemap: None,
         dolby_vision: false,
         dolby_vision_dual_layer: false,
+        fields: None,
         expert: Some(args.to_vec()),
     }
 }
@@ -696,6 +714,9 @@ fn trial_video(encoder: VideoEncoder, args: &[String]) -> VideoEncode {
 /// The pass as one ffmpeg command line in `dialect`'s spelling.
 pub fn translate(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext) -> Result<Command, Refusal> {
     spec.validate()?;
+    if spec.kind.is_drive() || matches!(spec.kind, PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText | PassKind::TitleBuild) {
+        return no(codes::SPEC, "this pass needs a dedicated runner");
+    }
     if spec.kind == PassKind::Compare {
         return no(codes::SPEC, "a comparison is two commands; see translate_compare");
     }
@@ -739,21 +760,23 @@ pub fn translate_compare(
         return no(codes::SPEC, "not a comparison");
     }
     let v = spec.video.as_ref().expect("validated");
+    let source = spec.source.expect("validated comparison");
     let codec = spec.compare.expect("validated").source_codec;
     let length = spec.length_us.expect("validated");
     let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
     out.all(["-nostdin", "-n"]);
     dialect.log_level().iter().for_each(|a| out.push(*a));
     out.all(crate::progress::PROGRESS_ARGS);
-    if spec.source.seek_cs > 0 {
+    if source.seek_cs > 0 {
         // On the input, with a copy: from the key frame at or before it.
-        out.opt("-ss", centis(spec.source.seek_cs));
+        out.opt("-ss", centis(source.seek_cs));
     }
-    if let Some(p) = spec.source.probe {
+    if let Some(p) = source.probe {
         out.opt("-analyzeduration", p.duration_us.to_string());
         out.opt("-probesize", p.bytes.to_string());
     }
-    out.opt("-f", spec.source.format.demuxer().expect("validated"));
+    out.opt("-f", source.format.demuxer().expect("validated"));
+    source_video(&mut out, source, ctx)?;
     source_input(&mut out, ctx.input);
     out.opt("-map", video_map(v));
     out.all(["-an", "-sn", "-dn", "-c:v", "copy"]);
@@ -778,10 +801,17 @@ pub fn translate_compare(
     out.push(crate::compare::COMPARE_SOURCE_FILE);
     let copy = Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written };
     // The encode reads the copy from its first frame: the same frames the
-    // copy shows, with the pass's own video settings.
+    // copy shows, with the pass's own video settings. The copy's timeline
+    // starts again at zero, so an inverse telecine counts its film frames
+    // from there.
+    let fields = match v.fields {
+        Some(Fields::InverseTelecine { .. }) => Some(Fields::InverseTelecine { first_frame_us: 0 }),
+        Some(Fields::Measure { .. }) => return no(codes::SPEC, "a comparison's fields are measured before it is translated"),
+        other => other,
+    };
     let from_copy = PassSpec {
-        source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
-        video: Some(VideoEncode { stream: None, stream_id: None, ..v.clone() }),
+        source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
+        video: Some(VideoEncode { stream: None, stream_id: None, fields, ..v.clone() }),
         tracks: vec![],
         attachments: false,
         covers: false,
@@ -789,6 +819,11 @@ pub fn translate_compare(
         kind: PassKind::Transcode,
         audio_arguments: vec![],
         length_us: spec.length_us,
+        disc_read: None,
+        title_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
         compare: None,
     };
     from_copy.validate()?;
@@ -797,6 +832,618 @@ pub fn translate_compare(
 }
 
 /// `-i` and its protocol whitelist for `input`.
+/// The names a [`PassKind::Stills`] pass writes its sheets under, in the
+/// run's folder: sheet `i` is `s<i>.avif` (see [`still_file`]).
+pub const STILL_PATTERN: &str = "s%d.avif";
+/// The file a [`PassKind::PreviewClip`] pass writes in the run's folder.
+pub const PREVIEW_CLIP_FILE: &str = "clip.mp4";
+
+/// Sheet `index` of a [`PassKind::Stills`] pass, as [`STILL_PATTERN`]
+/// names it.
+pub fn still_file(index: u32) -> String {
+    format!("s{index}.avif")
+}
+
+/// The filters, encoder and muxers every [`PassKind::Stills`] pass needs:
+/// a build that lists them all makes previews. Each still or sheet is an
+/// AVIF file: libaom-av1 encodes it as a still picture, and `image2` writes
+/// a `.avif` name through the `avif` muxer. A pass of several runs (see
+/// [`still_runs`]) keeps each run's frames as uncompressed video in
+/// Matroska ([`still_part_file`]) and joins them with `concat`.
+pub const STILL_FILTERS: [&str; 4] = ["setpts", "select", "tile", "concat"];
+pub const STILL_ENCODER: &str = "libaom-av1";
+pub const STILL_MUXERS: [&str; 3] = ["image2", "avif", STILL_PART_MUXER];
+/// How a run of a stills pass of several keeps its frames for the last
+/// run, which lays them out.
+pub const STILL_PART_ENCODER: &str = "rawvideo";
+pub const STILL_PART_MUXER: &str = "matroska";
+/// The longest gap between two still times that one run decodes through.
+/// A longer gap ends the run, and the next one seeks again: a run decodes
+/// at most this much between two of its stills, plus its pre-roll
+/// ([`STILL_RUN_PREROLL_US`]) and its tail. Stills close together (a
+/// chapter's frames a second apart) share a run and its one seek.
+pub const STILL_RUN_GAP_US: u64 = 10_000_000;
+/// What a run decodes past its last time, so that frame is decoded.
+const STILL_RUN_TAIL_US: u64 = 1_000_000;
+/// How far before its first time a run of a stills pass seeks. The MPEG-TS
+/// demuxer (M2TS too) lands on the first key frame at or after the time it
+/// is asked for, up to a key frame interval late; the frames between are
+/// never decoded. Seeking this much earlier keeps the first frame at or
+/// after each time whenever a key frame lies within it: Blu-ray and
+/// broadcast streams put one at least every second or two.
+pub const STILL_RUN_PREROLL_US: u64 = 3_000_000;
+/// The pre-roll of a stills run's one retry, after its seek landed past its
+/// first time: a key frame interval this long or longer is rare (x264's
+/// default longest interval is about 10 s).
+pub const STILL_RUN_WIDE_PREROLL_US: u64 = 30_000_000;
+/// What a stills run that seeks adds to every frame's time when its first
+/// decoded frame lies past its first time ([`STILL_RUN_PREROLL_US`]): the
+/// run then keeps that one frame, at or past this time, and its progress
+/// says so (`out_time_us`). Far past any time a run reaches otherwise.
+pub const STILL_RUN_LATE_US: u64 = 1_000_000_000_000;
+
+/// Whether a stills run whose progress last read `out_time_us` landed past
+/// its first time ([`STILL_RUN_LATE_US`]).
+pub fn still_run_landed_late(out_time_us: Option<i64>) -> bool {
+    out_time_us.and_then(|t| u64::try_from(t).ok()).is_some_and(|t| t >= STILL_RUN_LATE_US)
+}
+
+/// The runs a [`PassKind::Stills`] pass of `frames` (rising times) takes:
+/// ranges of `frames`, in order, a new one wherever a time lies more than
+/// [`STILL_RUN_GAP_US`] after the time before it. At most one per frame.
+pub fn still_runs(frames: &[u64]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut first = 0;
+    for i in 1..frames.len() {
+        if frames[i].saturating_sub(frames[i - 1]) > STILL_RUN_GAP_US {
+            runs.push(first..i);
+            first = i;
+        }
+    }
+    if !frames.is_empty() {
+        runs.push(first..frames.len());
+    }
+    runs
+}
+
+/// The frames run `index` of a stills pass of several runs keeps, in the
+/// run's folder, for the run that lays them out.
+pub fn still_part_file(index: usize) -> String {
+    format!("p{index}.mkv")
+}
+
+/// What a [`PassKind::PreviewClip`] pass encodes and writes with.
+pub const CLIP_VIDEO_ENCODER: &str = "libx264";
+pub const CLIP_AUDIO_ENCODER: &str = "aac";
+pub const CLIP_MUXER: &str = "mp4";
+
+/// A [`PassKind::Stills`] or [`PassKind::PreviewClip`] pass as the ffmpeg
+/// command lines that make it, in `dialect`'s spelling, run one after the
+/// other in the run's folder: the last writes [`STILL_PATTERN`] or
+/// [`PREVIEW_CLIP_FILE`]. `ctx.input` is the source. Refused with
+/// [`codes::FILTER`], [`codes::ENCODER`] or [`codes::MUXER`] when a
+/// listing the caller read lacks what the pass needs; an unread listing
+/// refuses nothing.
+///
+/// Each run that reads the source seeks it once on the input (`-ss`) and
+/// decodes from where the seek lands; a stills run seeks
+/// [`STILL_RUN_PREROLL_US`] before its first time, and one whose seek lands
+/// past that time says so in its progress ([`still_run_landed_late`]) and
+/// has a retry ([`translate_preview_retries`]). A clip is one run. A
+/// stills pass of a source a seek cannot place
+/// ([`SourceFormat::seeks_by_playback_time`]) is one run from the start.
+/// Otherwise it reads the source in [`still_runs`]: one run whose times lie
+/// close together writes the stills itself; otherwise each run keeps its
+/// frames ([`still_part_file`]) and a last run, which reads only those,
+/// lays them out and encodes them. So a pass decodes about
+/// [`STILL_RUN_GAP_US`] per still at most, whatever the source's length,
+/// and runs at most one more time than it has stills
+/// ([`crate::spec::MAX_STILL_FRAMES`]). Within a run, the frame each time
+/// takes is the first at or after it, as the source's timestamps say.
+pub fn translate_preview(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Vec<Command>, Refusal> {
+    Ok(preview_steps(spec, dialect, ctx, muxers, Attempt::First)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// Each step of [`translate_preview`] again, for its one retry: a stills
+/// run that seeks, with [`STILL_RUN_WIDE_PREROLL_US`] and overwriting what
+/// the first try wrote; None for a step that is not retried (a run that
+/// does not seek, the layout, a clip). The caller retries a run whose
+/// progress says it landed late ([`still_run_landed_late`]); one that lands
+/// late again ends the pass with [`crate::faults::INPUT_SEEK_LANDED_LATE`].
+pub fn translate_preview_retries(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Vec<Option<Command>>, Refusal> {
+    Ok(preview_steps(spec, dialect, ctx, muxers, Attempt::Wide)?.into_iter().map(|(c, retried)| retried.then_some(c)).collect())
+}
+
+/// Which try of a preview's runs [`preview_steps`] writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    First,
+    Wide,
+}
+
+impl Attempt {
+    fn preroll(self) -> u64 {
+        match self {
+            Self::First => STILL_RUN_PREROLL_US,
+            Self::Wide => STILL_RUN_WIDE_PREROLL_US,
+        }
+    }
+}
+
+/// A preview's steps for `attempt`, each with whether it is a stills run
+/// that seeks on its first try (the runs [`translate_preview_retries`]
+/// retries).
+fn preview_steps(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>, attempt: Attempt) -> Result<Vec<(Command, bool)>, Refusal> {
+    spec.validate()?;
+    let source = spec.source.expect("validated preview");
+    let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
+    let (encoders, needed_muxers): (&[&str], &[&str]) = match spec.kind {
+        PassKind::Stills => (&[STILL_ENCODER, STILL_PART_ENCODER], &STILL_MUXERS),
+        PassKind::PreviewClip => (&[CLIP_VIDEO_ENCODER, CLIP_AUDIO_ENCODER], &[CLIP_MUXER]),
+        _ => return no(codes::SPEC, "not a preview"),
+    };
+    if let Codecs::Listed(_) = ctx.encoders
+        && let Some(missing) = encoders.iter().find(|e| !ctx.encoders.lists(e))
+    {
+        return no(codes::ENCODER, format!("the preview needs the {missing} encoder, which this ffmpeg does not list"));
+    }
+    if let Some(listed) = muxers
+        && let Some(missing) = needed_muxers.iter().find(|m| !listed.iter().any(|n| n == *m))
+    {
+        return no(codes::MUXER, format!("this ffmpeg has no {missing} muxer, which the preview writes"));
+    }
+    let head = |out: &mut Out| {
+        // A retry writes over its first try's files, in the run's folder.
+        out.all(["-nostdin", if attempt == Attempt::Wide { "-y" } else { "-n" }]);
+        dialect.log_level().iter().for_each(|a| out.push(*a));
+        out.all(crate::progress::PROGRESS_ARGS);
+        if let Some(n) = spec.threads {
+            out.opt("-filter_threads", n.to_string());
+        }
+    };
+    // The source from `start` for `length`, seeked on the input and
+    // decoded: the run's time 0 is the first frame at or after `start`.
+    let read = |out: &mut Out, start: u64, length: u64| -> Result<(), Refusal> {
+        if start > 0 {
+            out.opt("-ss", micros(start));
+        }
+        out.opt("-t", micros(length));
+        out.opt("-f", demuxer);
+        if let Some(n) = spec.threads {
+            out.opt("-threads", n.to_string());
+        }
+        source_video(out, source, ctx)?;
+        source_input(out, ctx.input);
+        // `V`: an attached picture is a video stream too.
+        out.opt("-map", "0:V:0");
+        Ok(())
+    };
+    let mut steps = Vec::new();
+    if let Some(s) = &spec.stills {
+        // A source a seek cannot place is read in one run from its start.
+        let seeks = source.format.seeks_by_playback_time();
+        let runs = if seeks { still_runs(&s.frames) } else { vec![0..s.frames.len()] };
+        let one = runs.len() == 1;
+        for (i, run) in runs.iter().enumerate() {
+            let times = &s.frames[run.clone()];
+            let mut out = Out::default();
+            head(&mut out);
+            let retried = seeks && times[0] > STILL_RUN_PREROLL_US;
+            let from = if seeks { times[0].saturating_sub(attempt.preroll()) } else { 0 };
+            read(&mut out, from, times[times.len() - 1] - from + STILL_RUN_TAIL_US)?;
+            out.all(["-an", "-sn", "-dn"]);
+            // The first frame at or after each time, once, as the run's
+            // times count from where it seeks.
+            let picks: Vec<String> = times
+                .iter()
+                .map(|t| {
+                    let at = micros(t - from);
+                    format!("gte(t,{at})*not(gte(prev_t,{at}))")
+                })
+                .collect();
+            let mut chain = Vec::new();
+            if from > 0 {
+                // A seek that landed past the first time moves every frame
+                // to STILL_RUN_LATE_US on: the first then takes every time,
+                // the run keeps it alone, and its progress shows the move.
+                let first = micros(times[0] - from);
+                chain.push(filter("setpts", &[("expr", format!("PTS+gt(STARTT,{first})*{}/TB", micros(STILL_RUN_LATE_US)))]));
+            }
+            chain.push(filter("select", &[("expr", sum(&picks))]));
+            chain.extend(s.tonemap.as_ref().map(tonemap_chain).unwrap_or_default());
+            // Square pixels at the picture's shape, in full range, which the
+            // AVIF records.
+            let (w, h) = match s.width {
+                Some(w) => (w.to_string(), format!("trunc({w}/dar/2)*2")),
+                None => ("trunc(ih*dar/2)*2".to_string(), "ih".to_string()),
+            };
+            chain.push(filter("scale", &[("w", w), ("h", h), ("out_range", "full".into())]));
+            chain.push(formats(&["yuv420p"]));
+            if one {
+                if s.tile.is_some() {
+                    chain.push(tile(s));
+                }
+                out.chain("-vf", &chain);
+                out.all(["-fps_mode", "passthrough"]);
+                sheets(&mut out, s);
+            } else {
+                out.chain("-vf", &chain);
+                out.all(["-fps_mode", "passthrough"]);
+                out.opt("-frames:v", times.len().to_string());
+                out.opt("-c:v", STILL_PART_ENCODER);
+                out.opt("-f", STILL_PART_MUXER);
+                out.push(still_part_file(i));
+            }
+            steps.push((out, retried));
+        }
+        if !one {
+            steps.push((layout_out(spec.threads, dialect, s, &(0..runs.len()).collect::<Vec<_>>()), false));
+        }
+    } else {
+        let c = spec.preview_clip.expect("validated preview");
+        let mut out = Out::default();
+        head(&mut out);
+        read(&mut out, c.start, c.length)?;
+        out.opt("-map", "0:a:0?");
+        out.all(["-sn", "-dn"]);
+        let mut chain = c.tonemap.as_ref().map(tonemap_chain).unwrap_or_default();
+        let height = crate::spec::PREVIEW_CLIP_HEIGHT;
+        chain.push(filter("scale", &[("w", format!("trunc({height}*dar/2)*2")), ("h", height.to_string())]));
+        chain.push(formats(&["yuv420p"]));
+        out.chain("-vf", &chain);
+        out.opt("-c:v", CLIP_VIDEO_ENCODER);
+        out.all(["-preset", "veryfast", "-crf", "23"]);
+        out.opt("-c:a", CLIP_AUDIO_ENCODER);
+        out.all(["-ac", "2", "-b:a", "128k"]);
+        out.opt("-movflags", "+faststart");
+        out.opt("-f", CLIP_MUXER);
+        out.push(PREVIEW_CLIP_FILE);
+        steps.push((out, false));
+    }
+    steps
+        .into_iter()
+        .map(|(out, retried)| {
+            if let Some(missing) = out.used.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+                return Err(
+                    Refusal::new(codes::FILTER, format!("the preview needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing)
+                );
+            }
+            Ok((Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written }, retried))
+        })
+        .collect()
+}
+
+/// The last run of a stills pass read in several runs
+/// ([`translate_preview`]), for the runs whose parts hold frames: the
+/// parts' frames in run order, laid out in sheets and encoded. A run whose
+/// times all lie past the source's end keeps no frame, and its part is not
+/// a file ffmpeg can open, so the caller leaves it out. `parts` is not
+/// empty: a pass whose runs kept nothing found no frame.
+pub fn still_layout(spec: &PassSpec, dialect: &Dialect, parts: &[usize]) -> Result<Command, Refusal> {
+    let Some(s) = spec.stills.as_ref().filter(|_| spec.kind == PassKind::Stills) else {
+        return no(codes::SPEC, "not a stills pass");
+    };
+    if parts.is_empty() || parts.windows(2).any(|w| w[0] >= w[1]) || parts.iter().any(|p| *p >= still_runs(&s.frames).len()) {
+        return no(codes::BOUNDS, "the parts of a stills pass are its runs, rising");
+    }
+    let out = layout_out(spec.threads, dialect, s, parts);
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+fn layout_out(threads: Option<u16>, dialect: &Dialect, s: &crate::spec::Stills, parts: &[usize]) -> Out {
+    // Each part is a plain name in the run's own folder; nothing else is
+    // read.
+    let mut out = Out::default();
+    out.all(["-nostdin", "-n"]);
+    dialect.log_level().iter().for_each(|a| out.push(*a));
+    out.all(crate::progress::PROGRESS_ARGS);
+    if let Some(n) = threads {
+        out.opt("-filter_threads", n.to_string());
+    }
+    let mut labels = String::new();
+    for (input, part) in parts.iter().enumerate() {
+        out.opt("-f", STILL_PART_MUXER);
+        out.opt("-protocol_whitelist", "file");
+        out.opt("-i", still_part_file(*part));
+        labels.push_str(&format!("[{input}:v]"));
+    }
+    let graph = format!("{labels}{},{}[s]", filter("concat", &[("n", parts.len().to_string()), ("v", "1".into()), ("a", "0".into())]), tile(s));
+    out.used.extend(["concat".to_string(), "tile".to_string()]);
+    out.opt("-filter_complex", graph);
+    out.opt("-map", "[s]");
+    out.all(["-fps_mode", "passthrough"]);
+    sheets(&mut out, s);
+    out
+}
+
+/// A stills pass's sheet layout.
+fn tile(s: &crate::spec::Stills) -> String {
+    let (columns, rows) = s.layout();
+    filter("tile", &[("layout", format!("{columns}x{rows}"))])
+}
+
+/// The sheets of a stills pass, each one intra frame in its own AVIF file,
+/// at a quality near a JPEG's at 3.
+///
+/// The `avif` muxer writes the file's codec configuration (`av1C`), which a
+/// browser needs, from the encoder's global header. ffmpeg asks an encoder
+/// for one only when the muxer it opened wants it, and that is `image2`,
+/// which does not say so for the `avif` muxer it opens per file: so the
+/// command asks. Without it `av1C` is empty and only lenient readers show
+/// the picture.
+fn sheets(out: &mut Out, s: &crate::spec::Stills) {
+    out.opt("-frames:v", s.sheets().to_string());
+    out.opt("-c:v", STILL_ENCODER);
+    out.all(["-still-picture", "1", "-cpu-used", "6", "-crf", "20"]);
+    out.opt("-flags:v", "+global_header");
+    out.opt("-f", STILL_MUXERS[0]);
+    out.opt("-start_number", "0");
+    out.push(STILL_PATTERN);
+}
+
+/// Whether a pass first learns which of its streams the source carries
+/// ([`translate_presence`]): a remux of an MPEG program stream. A DVD's IFO
+/// declares streams the title's bytes need not hold, and ffmpeg's program
+/// stream demuxer makes a stream only for what it reads.
+pub fn needs_presence(spec: &PassSpec) -> bool {
+    spec.kind == PassKind::Remux && spec.source.is_some_and(|s| s.format == SourceFormat::Mpeg)
+}
+
+/// The most bytes of ffmpeg's log [`present_streams`] reads.
+pub const MAX_PRESENCE_LOG: usize = 256 * 1024;
+
+/// The command that lists the streams ffmpeg finds in a pass's source, read
+/// with the pass's own probe limits, demuxer and video codec: ffmpeg opens
+/// the input, logs its streams at the `info` level and stops, as it has no
+/// output. Read with [`present_streams`]. Only for a pass
+/// [`needs_presence`] names.
+pub fn translate_presence(spec: &PassSpec, ctx: &PassContext) -> Result<Command, Refusal> {
+    spec.validate()?;
+    if !needs_presence(spec) {
+        return no(codes::SPEC, "only a program stream's remux lists its streams first");
+    }
+    let source = spec.source.expect("validated");
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-hide_banner", "-loglevel", "info"]);
+    if let Some(p) = source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    out.opt("-f", source.format.demuxer().expect("validated"));
+    source_video(&mut out, source, ctx)?;
+    source_input(&mut out, ctx.input);
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// The filters a field scan ([`translate_field_scan`]) runs.
+pub const FIELD_SCAN_FILTERS: [&str; 2] = ["idet", "metadata"];
+/// The filters a menu text pass ([`translate_menu_text`]) runs.
+pub const MENU_TEXT_FILTERS: [&str; 4] = ["scale", "setpts", "ocr", "metadata"];
+/// The filters it also runs to read the areas of a page's frame
+/// ([`crate::menu_text::MenuFrame`]).
+pub const MENU_FRAME_FILTERS: [&str; 4] = ["bwdif", "trim", "crop", "eq"];
+/// The muxer a field scan writes its frames to: nothing is kept.
+pub const FIELD_SCAN_MUXER: &str = "null";
+/// The encoder a field scan gives the null muxer its frames through:
+/// `rawvideo` is in every build and copies the frame, which costs less
+/// than the decode.
+pub const FIELD_SCAN_ENCODER: &str = "rawvideo";
+/// The filters each field treatment runs ([`crate::Fields`]).
+pub const DEINTERLACE_FILTERS: [&str; 1] = ["bwdif"];
+/// See [`DEINTERLACE_FILTERS`].
+pub const INVERSE_TELECINE_FILTERS: [&str; 6] = ["fieldmatch", "yadif", "decimate", "settb", "setpts", "trim"];
+
+/// What one read of [`translate_field_scan`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldRead {
+    /// The source's first frame, unseeked, as a pass from the start reads
+    /// it: its time is the one an inverse telecine counts from.
+    FirstFrame,
+    /// [`crate::field_scan::SPAN_FRAMES`] frames from `start_us`.
+    Span { start_us: u64 },
+}
+
+/// The command that reads a pass's video for its fields
+/// ([`crate::field_scan`]), as `read` says: frames decoded in software through `idet`, whose verdicts `metadata`
+/// prints to standard output; the frames go to the null muxer. Input
+/// options and timestamps are the pass's own (`-copyts`), so the first
+/// frame's time is the one the pass sees. Read with
+/// [`crate::field_scan::read_span`]. Only for a pass that asks to measure.
+pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>, read: FieldRead) -> Result<Command, Refusal> {
+    spec.validate()?;
+    let Some(v) = spec.video.as_ref().filter(|v| matches!(v.fields, Some(Fields::Measure { .. }))) else {
+        return no(codes::SPEC, "only a pass that measures its fields reads them first");
+    };
+    let source = spec.source.expect("validated");
+    let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
+    if let Some(missing) = FIELD_SCAN_FILTERS.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(Refusal::new(codes::FILTER, format!("reading the source's fields needs the {missing} filter, which this ffmpeg does not list"))
+            .with_filter(missing));
+    }
+    if muxers.is_some_and(|m| !m.iter().any(|n| n == FIELD_SCAN_MUXER)) {
+        return no(codes::MUXER, format!("this ffmpeg has no {FIELD_SCAN_MUXER} muxer, which reading the source's fields writes to"));
+    }
+    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+    out.all(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    if let Some(p) = source.probe {
+        out.opt("-analyzeduration", p.duration_us.to_string());
+        out.opt("-probesize", p.bytes.to_string());
+    }
+    out.push("-copyts");
+    if let FieldRead::Span { start_us } = read {
+        out.opt("-ss", micros(start_us));
+    }
+    out.opt("-f", demuxer);
+    source_video(&mut out, source, ctx)?;
+    source_input(&mut out, ctx.input);
+    out.opt("-map", video_map(v));
+    out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+    let frames = match read {
+        FieldRead::FirstFrame => 1,
+        FieldRead::Span { .. } => crate::field_scan::SPAN_FRAMES,
+    };
+    out.opt("-frames:v", frames.to_string());
+    // `pipe\:1`: the colon escaped once for the option and once for the
+    // filter list.
+    out.chain("-vf", &["idet".to_string(), "metadata=mode=print:file=pipe\\\\:1".to_string()]);
+    // The null muxer takes any encoder's packets.
+    out.opt("-c:v", FIELD_SCAN_ENCODER);
+    out.opt("-f", FIELD_SCAN_MUXER);
+    out.push("-");
+    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+}
+
+/// The commands that read a [`PassKind::MenuText`] pass's pictures and
+/// areas: the reel's frames in one run, then each page frame's areas, at
+/// most [`crate::menu_text::AREAS_PER_RUN`] to a run. Each picture is
+/// doubled and read as one block of text, printed for
+/// [`crate::menu_text::MenuTextRun::read`] under a timestamp that is its
+/// place among the pass's texts. A block and not a single line: told it
+/// holds a line, Tesseract invents letters for an empty picture. The
+/// character whitelist is emptied, since the filter's own allows ASCII
+/// alone.
+///
+/// An area is cut from the page's frame, brought to square pixels at about
+/// three times a DVD's lines (a disc's lettering is often only 20 lines
+/// tall) with its contrast raised, since the words lie on artwork. A frame
+/// flagged interlaced is deinterlaced first. The areas of a run are
+/// outputs of their own over one decoded frame, so the clip is read once.
+///
+/// Refused with [`codes::FILTER`], naming the filter, when this ffmpeg
+/// lacks one.
+pub fn translate_menu_text(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Vec<MenuTextRun>, Refusal> {
+    spec.validate()?;
+    let Some(text) = &spec.menu_text else {
+        return no(codes::SPEC, "not a menu text pass");
+    };
+    let frames: &[&str] = if text.frames.is_empty() { &[] } else { &MENU_FRAME_FILTERS };
+    if let Some(missing) = MENU_TEXT_FILTERS.iter().chain(frames).find(|f| ctx.filters.has(f) == Some(false)) {
+        return Err(
+            Refusal::new(codes::FILTER, format!("reading a menu's text needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing)
+        );
+    }
+    if muxers.is_some_and(|m| !m.iter().any(|n| n == FIELD_SCAN_MUXER)) {
+        return no(codes::MUXER, format!("this ffmpeg has no {FIELD_SCAN_MUXER} muxer, which reading a menu's text writes to"));
+    }
+    let start = |source: Source, at: u64| {
+        let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+        out.all(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        if at > 0 {
+            out.opt("-skip_initial_bytes", at.to_string());
+        }
+        out.opt("-f", source.format.demuxer().expect("validated"));
+        source_video(&mut out, source, ctx)?;
+        source_input(&mut out, ctx.input);
+        Ok::<_, Refusal>(out)
+    };
+    let output = |out: &mut Out, frames: u16, mut chain: Vec<String>| {
+        out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+        out.opt("-frames:v", frames.to_string());
+        // The colons of `pipe:1` are escaped as in `translate_field_scan`.
+        chain.extend([
+            format!("ocr=language={}:whitelist=:psm=6", text.language.tesseract()),
+            "metadata=mode=print:key=lavfi.ocr.text:file=pipe\\\\:1".to_string(),
+        ]);
+        out.chain("-vf", &chain);
+        out.opt("-c:v", FIELD_SCAN_ENCODER);
+        out.opt("-f", FIELD_SCAN_MUXER);
+        out.push("-");
+    };
+    let run = |out: Out, first, count, frame| MenuTextRun {
+        command: Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written },
+        first,
+        count,
+        frame,
+    };
+    let mut runs = Vec::new();
+    if text.pictures > 0 {
+        let mut out = start(spec.source.expect("validated"), text.reel_at)?;
+        output(&mut out, text.pictures, vec!["scale=w=iw*2:h=ih*2:flags=lanczos".into(), "setpts=N".into()]);
+        runs.push(run(out, 0, usize::from(text.pictures), false));
+    }
+    let mut first = usize::from(text.pictures);
+    for frame in &text.frames {
+        let (width, height) = (frame.width, frame.height);
+        let larger = if height <= 576 { 3 } else { 2 };
+        for areas in frame.areas.chunks(AREAS_PER_RUN) {
+            let mut out = start(frame.source, frame.at)?;
+            for (n, a) in areas.iter().enumerate() {
+                output(
+                    &mut out,
+                    1,
+                    vec![
+                        "bwdif=mode=send_frame:deint=interlaced".into(),
+                        format!("trim=start={}.{:03}", frame.time_ms / 1000, frame.time_ms % 1000),
+                        "trim=end_frame=1".into(),
+                        format!("crop=w=iw*{}/{width}:h=ih*{}/{height}:x=iw*{}/{width}:y=ih*{}/{height}:exact=1", a.width, a.height, a.x, a.y),
+                        format!("scale=w=iw*sar*{larger}:h=ih*{larger}:flags=lanczos"),
+                        "eq=contrast=1.6".into(),
+                        format!("setpts={}", first + n),
+                    ],
+                );
+            }
+            runs.push(run(out, first, areas.len(), true));
+            first += areas.len();
+        }
+    }
+    Ok(runs)
+}
+
+/// The stream ids of input 0 in the log of [`translate_presence`]'s
+/// command, in the order ffmpeg lists them: the `[0x1e0]` of each
+/// `Stream #0:N[0x1e0]: ...` line. Only the first [`MAX_PRESENCE_LOG`]
+/// bytes are read; a line that does not parse names nothing.
+pub fn present_streams(log: &[u8]) -> Vec<u32> {
+    let log = &log[..log.len().min(MAX_PRESENCE_LOG)];
+    let mut ids = Vec::new();
+    for line in log.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(rest) = line.trim_start().strip_prefix("Stream #0:") else {
+            continue;
+        };
+        let Some((_, rest)) = rest.split_once("[0x") else {
+            continue;
+        };
+        let Some((hex, _)) = rest.split_once(']') else {
+            continue;
+        };
+        if let Ok(id) = u32::from_str_radix(hex, 16)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// `spec` with the tracks named by an id that `present` does not hold left
+/// out, and the ids of the tracks kept, in spec order: what the pass
+/// carries.
+pub fn keep_present(spec: &PassSpec, present: &[u32]) -> (PassSpec, Vec<u32>) {
+    let mut kept = spec.clone();
+    kept.tracks.retain(|t| t.stream_id().is_none_or(|id| present.contains(&id)));
+    let carried = kept.tracks.iter().filter_map(SideTrack::stream_id).collect();
+    (kept, carried)
+}
+
+/// `-c:v` of a program stream source that names its video codec, which
+/// must be among the listed decoders: forcing it is what lets ffmpeg read
+/// the video without probing it.
+fn source_video(out: &mut Out, source: Source, ctx: &PassContext) -> Result<(), Refusal> {
+    let Some(codec) = source.video_codec else {
+        return Ok(());
+    };
+    let name = codec.decoder().expect("validated");
+    if !ctx.decoders.lists(name) {
+        let known = if ctx.decoders == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
+        return no(codes::VIDEO_DECODER, format!("reading the program stream's video needs the {name} decoder, {known}"));
+    }
+    out.opt("-c:v", name);
+    Ok(())
+}
+
 fn source_input(out: &mut Out, input: Input) {
     match input {
         Input::Link(url) => {
@@ -824,6 +1471,11 @@ fn video_map(v: &VideoEncode) -> String {
 
 /// [`translate`] of a validated pass, its video going to `to`.
 fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: VideoOut) -> Result<Command, Refusal> {
+    let source = spec.source.expect("validated file pass");
+    if spec.video.as_ref().is_some_and(|v| matches!(v.fields, Some(Fields::Measure { .. }))) {
+        // The worker reads the samples and names the treatment first.
+        return no(codes::SPEC, "a pass that measures its fields is translated with the treatment they show");
+    }
     if spec.covers && !ForkLevel::COVER_ATTACHMENTS.reached_by(ctx.fork) {
         // A stock ffmpeg writes a copied cover as a one-frame video track.
         return no(codes::FFMPEG_BUILD, format!("carrying cover pictures needs Scryer's ffmpeg at fix level {}", ForkLevel::COVER_ATTACHMENTS));
@@ -850,8 +1502,8 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         out.opt("-filter_threads", n.to_string());
     }
     out.all(["-copyts", "-noaccurate_seek"]);
-    if spec.source.seek_cs > 0 {
-        out.opt("-ss", centis(spec.source.seek_cs));
+    if source.seek_cs > 0 {
+        out.opt("-ss", centis(source.seek_cs));
     }
     let encoder = match &spec.video {
         Some(v) => Some(dialect.encoder_name(v.encoder).ok_or_else(|| Refusal::new(codes::ENCODER, "an encoder this worker's ffmpeg has no name for"))?),
@@ -927,7 +1579,7 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         // decode path of the pass that made them.
         out.push("-noautorotate");
     }
-    if let Some(p) = spec.source.probe {
+    if let Some(p) = source.probe {
         out.opt("-analyzeduration", p.duration_us.to_string());
         out.opt("-probesize", p.bytes.to_string());
     }
@@ -947,13 +1599,21 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
         // decodes): a rate of 0 fails the pass at the first one, where
         // ffmpeg otherwise drops the frame and exits 0. `-xerror` is not
         // used: it also stops on the corrupt edge packets and on the
-        // muxer's timestamp warnings.
-        out.opt("-fflags", "+discardcorrupt");
+        // muxer's timestamp warnings. A program stream (a DVD's video
+        // objects) stamps a PES only where a picture starts in it, and its
+        // B-pictures carry no PTS at all; the Matroska muxer refuses a
+        // packet without one, so the demuxer fills them in from the DTS.
+        if source.format == SourceFormat::Mpeg {
+            out.opt("-fflags", "+discardcorrupt+genpts");
+        } else {
+            out.opt("-fflags", "+discardcorrupt");
+        }
         out.opt("-max_error_rate", "0");
     }
     // Pin the demuxer: ffmpeg must not probe the source into another one.
-    let demuxer = spec.source.format.demuxer().expect("validated");
+    let demuxer = source.format.demuxer().expect("validated");
     out.opt("-f", demuxer);
+    source_video(&mut out, source, ctx)?;
     source_input(&mut out, ctx.input);
     let mut segment_list = None;
     if let (Some(v), Some(name), Some(f)) = (&spec.video, encoder, &frames) {
@@ -974,7 +1634,7 @@ fn translate_to(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, to: Video
             }
         }
         if let SideTrack::Lpcm { stream_id, .. } = t {
-            for (listing, name, what) in [(ctx.decoders, LPCM_DECODER, "decoder"), (ctx.encoders, FLAC_ENCODER, "encoder")] {
+            for (listing, name, what) in [(ctx.decoders, lpcm_decoder(source.format), "decoder"), (ctx.encoders, FLAC_ENCODER, "encoder")] {
                 if !listing.lists(name) {
                     let known = if listing == Codecs::Unknown { "whose listing was not read" } else { "which this ffmpeg does not list" };
                     return Err(Refusal::new(codes::AUDIO_CODEC, format!("converting LPCM to FLAC needs the {name} {what}, {known}")).with_stream(*stream_id));
@@ -1108,7 +1768,7 @@ fn video(out: &mut Out, v: &VideoEncode, name: &str, steps: &[String], dialect: 
         video_output(out, v, dialect, to);
         return;
     }
-    let mut chain: Vec<String> = v.trim_us.map(|t| filter("trim", &[("start", micros(t))])).into_iter().collect();
+    let mut chain = field_chain(v);
     if v.crop_even {
         // Before the format conversion, on the decoded picture: the last
         // row or column goes, nothing is resampled and the pixel aspect
@@ -1245,6 +1905,64 @@ fn video_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect, to: VideoOut)
             out.opt("-movflags", "+faststart");
             out.opt("-f", "mp4");
             out.push(name);
+        }
+    }
+}
+
+/// The output time base of an inverse telecine: a film frame (1001/24000
+/// s) is [`FILM_FRAME_TICKS`] of it, so every output time is exact.
+const FILM_TIME_BASE: &str = "1/240000";
+const FILM_FRAME_TICKS: u64 = 10_010;
+
+/// The start of the chain: the field treatment, then the pass's trim.
+///
+/// - Without one, the trim alone.
+/// - Deinterlace: `bwdif` makes a frame of each field (`send_field`) of
+///   every frame (`deint=all`; a frame's interlaced flag is not trusted),
+///   the field order from each frame (`parity=auto`). The trim comes after
+///   it, so the first frame kept had its real neighbours (`bwdif` makes the
+///   first frame it sees from that frame alone, and a pass seeks before its
+///   trim); `bwdif` keeps the
+///   source's timeline (a second field at the mean of its frame's time and
+///   the next one's), so the trim's time is the pass's.
+/// - Inverse telecine: `fieldmatch` (every frame checked for combing,
+///   `combmatch=full`) weaves fields into film frames and flags any it
+///   cannot; `yadif` deinterlaces only those (`deint=interlaced`); and
+///   `decimate` drops the repeated frame of each five: the chain
+///   `doc/filters.texi` gives for `fieldmatch`. Not `bwdif`: it deinterlaces
+///   the first flagged frame it meets from that field alone and every later
+///   one from its neighbours (`vf_bwdif.c`, `filter_slice`, the
+///   `YADIF_FIELD_END` state), and flagged frames are rare here, so a run
+///   that starts part way would make a frame the run from the start makes
+///   otherwise. `yadif` keeps no such state. The decimator's own output times
+///   are counted from the first frame it sees, so they are replaced: output
+///   frame `n` is at the source's first frame plus `n` film frames
+///   ([`crate::Fields::InverseTelecine`]). A run that starts part way first
+///   keeps frames from the cycle before the trim's ([`telecine_resume`]),
+///   counts its output frames on from that cycle's first, and trims at the
+///   end.
+fn field_chain(v: &VideoEncode) -> Vec<String> {
+    let trim = |t: u64| filter("trim", &[("start", micros(t))]);
+    match v.fields {
+        None | Some(Fields::Measure { .. } | Fields::Unknown) => v.trim_us.map(trim).into_iter().collect(),
+        Some(Fields::Deinterlace) => {
+            let mut chain = vec![filter("bwdif", &[("mode", "send_field".into()), ("parity", "auto".into()), ("deint", "all".into())])];
+            chain.extend(v.trim_us.map(trim));
+            chain
+        }
+        Some(Fields::InverseTelecine { first_frame_us }) => {
+            let resume = v.trim_us.and_then(|t| telecine_resume(first_frame_us, t));
+            let mut chain: Vec<String> = resume.map(|r| trim(r.read_from_us)).into_iter().collect();
+            chain.push(filter("fieldmatch", &[("order", "auto".into()), ("combmatch", "full".into())]));
+            chain.push(filter("yadif", &[("mode", "send_frame".into()), ("parity", "auto".into()), ("deint", "interlaced".into())]));
+            chain.push("decimate".to_string());
+            chain.push(filter("settb", &[("expr", FILM_TIME_BASE.into())]));
+            // The first frame's time in the film time base, rounded.
+            let first = (first_frame_us as u128 * 6 + 12) / 25;
+            let from = resume.map_or(0, |r| r.output_frame);
+            chain.push(filter("setpts", &[("expr", format!("{first}+(N+{from})*{FILM_FRAME_TICKS}"))]));
+            chain.extend(v.trim_us.map(trim));
+            chain
         }
     }
 }

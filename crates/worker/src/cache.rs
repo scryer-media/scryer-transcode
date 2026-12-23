@@ -73,6 +73,10 @@ pub struct CacheBounds {
     pub slice_units: u64,
     /// Bound on any single wait for data from the core.
     pub data_wait: Duration,
+    /// The source is on this worker's own disk: a unit that leaves RAM is read
+    /// there again, so none is written to scratch and nothing is held for a
+    /// restart.
+    pub local: bool,
 }
 
 /// Kept source-cache spill lives in `<scratch>/.scry-tx/<key>/` (0700), key
@@ -308,6 +312,7 @@ pub struct JobCache {
     /// is issued while a hold is set: the scratch bound.
     hold_cap: usize,
     data_wait: Duration,
+    local: bool,
     pub peak_held: AtomicU64,
     pub hold_released: AtomicU64,
     spill: PathBuf,
@@ -356,6 +361,7 @@ impl JobCache {
             behind: 2 * slice,
             hold_cap: hold_cap(cap, slice),
             data_wait: bounds.data_wait,
+            local: bounds.local,
             peak_held: AtomicU64::new(0),
             hold_released: AtomicU64::new(0),
             spill,
@@ -447,6 +453,7 @@ impl JobCache {
     /// The core says a restart would now read from source byte `byte`
     /// (None: no hold). One unit of margin below it.
     pub fn set_hold_byte(self: &Arc<Self>, byte: Option<u64>) {
+        let byte = byte.filter(|_| !self.local);
         let u = byte.map(|b| (b / UNIT).saturating_sub(1));
         {
             let mut inner = self.inner.locked();
@@ -477,6 +484,23 @@ impl JobCache {
         self.trace("release", 0, 0);
         self.rebalance();
         self.changed.notify_waiters();
+    }
+
+    /// Run `work`, which reads the source and finishes no segment: a hold its
+    /// reads wait on is let go ([`Self::release_if_stuck`]).
+    pub async fn confirming_nothing<T>(self: &Arc<Self>, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        loop {
+            // Listening before the look, so a stop between the two is seen.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            self.release_if_stuck(0);
+            tokio::select! {
+                done = &mut work => return done,
+                _ = changed => {}
+            }
+        }
     }
 
     /// Write the pinned pre-fetch units to scratch once, so a restarted
@@ -854,6 +878,27 @@ impl JobCache {
         // `_inflight` clears the units and wakes the readers.
     }
 
+    /// Bring a local source's units back to `cap` by dropping them: those the
+    /// reader has passed, oldest first, then those furthest beyond what is
+    /// read ahead for it. What it asks for next stays, so none of it is read
+    /// twice.
+    fn drop_over_cap(&self, inner: &mut CacheInner) {
+        let over = inner.loose().saturating_sub(self.cap);
+        if over == 0 {
+            return;
+        }
+        // What is read ahead starts at the unit after the reader's.
+        let ahead = inner.pos.saturating_add(1 + RUN_UNITS * (AHEAD_RUNS + 1));
+        let passed = inner.units.range(..inner.pos).map(|(k, _)| *k);
+        let beyond = inner.units.range(ahead..).rev().map(|(k, _)| *k);
+        let drop: Vec<u64> = passed.chain(beyond).filter(|k| !inner.pinned.contains(k) && !inner.waiting.contains_key(k)).take(over).collect();
+        for k in drop {
+            self.trace("dropram-local", k, k + 1);
+            inner.units.remove(&k);
+            metrics::m::cache_evictions().inc();
+        }
+    }
+
     /// Move the window to the reader and keep RAM within `cap`: drop what
     /// the window left behind or lies too far ahead (RAM and spill folder),
     /// and write the oldest RAM units beyond the cap to the spill folder.
@@ -911,7 +956,11 @@ impl JobCache {
                 inner.kept.remove(k);
             }
             metrics::m::cache_evictions().add(gone.len() as u64);
-            let mut over = inner.loose().saturating_sub(inner.spilling + self.cap);
+            if self.local {
+                self.drop_over_cap(inner);
+            }
+            let over = inner.loose().saturating_sub(inner.spilling + self.cap);
+            let mut over = if self.local { 0 } else { over };
             // Served units a restart would need go to scratch now, so a
             // killed worker does not lose them with its RAM.
             let durable = inner.hold.map(|h| h..inner.pos);
@@ -1149,6 +1198,11 @@ impl JobCache {
                 metrics::m::cache_lookups("miss").inc();
             }
             waiting.set(u);
+            // Nothing else makes room for a reader that jumped: a local
+            // source's units stay in RAM until the window leaves them.
+            if self.local {
+                self.rebalance();
+            }
             self.schedule(u, ahead);
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 bail!("source unit {u} did not arrive within {:?}", self.data_wait);
@@ -1173,7 +1227,7 @@ mod tests {
     }
 
     fn bounds(slice_units: u64) -> CacheBounds {
-        CacheBounds { cap_units: MIN_CACHE_UNITS, slice_units, data_wait: Duration::from_secs(120) }
+        CacheBounds { cap_units: MIN_CACHE_UNITS, slice_units, data_wait: Duration::from_secs(120), local: false }
     }
 
     // ------------------------------------------------------------ job cache
@@ -1252,6 +1306,53 @@ mod tests {
         assert!(src.read.load(Ordering::Relaxed) > before, "the damaged unit came over the source again");
         cache.close(true).unwrap().await.unwrap();
         assert!(!spill.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A source on this disk is read through RAM alone: units over the cap go
+    /// and are read again, one read ahead is not lost to that, and nothing is
+    /// written, whatever hold the core asks for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_source_leaves_nothing_in_scratch() {
+        let d = temp("cache-local");
+        let size = 300 * UNIT + 100;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let spill = d.join(SPILL_ROOT).join(spill_key("sample-job"));
+        let cache = JobCache::new("sample-job", "h", size, CacheBounds { local: true, ..bounds(16) }, spill.clone(), src.clone(), Logger::quiet());
+        cache.set_hold_byte(Some(0));
+        for u in 0..=300 {
+            assert_eq!(cache.get(u).await.unwrap().as_ref(), expect_unit(size, u, 0).as_slice(), "unit {u}");
+        }
+        assert_eq!(src.read.load(Ordering::Relaxed), size, "each unit was read once");
+        wait_for(&cache, settled).await;
+        assert!(cache.peak_loose.load(Ordering::Relaxed) as usize <= cache.loose_bound());
+        assert_eq!(cache.get(3).await.unwrap().as_ref(), expect_unit(size, 3, 0).as_slice(), "a unit that went is read again");
+        assert!(src.read.load(Ordering::Relaxed) > size);
+        assert!(!spill.exists());
+        if let Some(closed) = cache.close(true) {
+            closed.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A reader at the last unit of a run has three whole runs read ahead of
+    /// it. All of them may land before it moves on, and all of them stay.
+    #[tokio::test]
+    async fn what_a_local_source_reads_ahead_is_never_dropped() {
+        let d = temp("cache-local-ahead");
+        let size = 300 * UNIT;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let cache = JobCache::new("sample-job", "h", size, CacheBounds { local: true, ..bounds(16) }, d.join("spill"), src, Logger::quiet());
+        let at = 2 * RUN_UNITS - 1;
+        let last = at + RUN_UNITS * (AHEAD_RUNS + 1);
+        let mut inner = cache.inner.locked();
+        inner.pos = at;
+        for u in at - 3..=last + 1 {
+            inner.units.insert(u, Unit { data: Bytes::new(), spilling: false });
+        }
+        cache.drop_over_cap(&mut inner);
+        assert_eq!(inner.units.keys().copied().collect::<Vec<_>>(), (at..=last).collect::<Vec<_>>());
+        drop(inner);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1403,6 +1504,25 @@ mod tests {
         cache.release_if_stuck(0);
         tokio::time::timeout(Duration::from_secs(30), reader).await.expect("reader finished").unwrap();
         assert!(cache.peak_held.load(Ordering::Relaxed) as usize <= cache.hold_cap);
+        cache.close(true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Reads that finish no segment go past the bound of a hold.
+    #[tokio::test]
+    async fn work_that_confirms_nothing_reads_past_the_hold() {
+        let d = temp("hold-nothing");
+        let size = 400 * UNIT;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let cache = JobCache::new("sample-job", "h", size, bounds(8), d.join(SPILL_ROOT).join(spill_key("sample-job")), src, Logger::quiet());
+        cache.set_hold_byte(Some(0));
+        let read = cache.confirming_nothing(async {
+            for u in 0..400 {
+                assert_eq!(cache.get(u).await.unwrap().len() as u64, UNIT, "unit {u}");
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), read).await.expect("the reads finish");
+        assert_eq!(cache.hold_released.load(Ordering::Relaxed), 1);
         cache.close(true);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1590,6 +1710,31 @@ mod tests {
         drop(writer);
         tokio::time::timeout(Duration::from_secs(60), done).await.expect("settled").unwrap();
         assert!(cache.spill_dir().is_dir(), "not deleted");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A deleting close removes the spill folder only after the writer that
+    /// was at work has ended, so what that one still wrote goes too, and
+    /// nothing writes a unit after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_deleting_close_leaves_nothing_a_writer_still_wrote() {
+        let src = Arc::new(ScriptedSource::new(8 * RUN_UNITS * UNIT));
+        let (d, cache) = scripted_cache("cache-close-writer", src);
+        private_dir(cache.spill_dir()).unwrap();
+        cache.inner.locked().writers += 1;
+        let writer = WriterGuard(&cache);
+        let mut gone = cache.close(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(60), &mut gone).await.is_err(), "a writer is still at work");
+        private_dir(cache.spill_dir()).unwrap();
+        write_unit(cache.spill_dir(), 3, b"unit").unwrap();
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(60), gone).await.expect("removed").unwrap();
+        assert!(!cache.spill_dir().exists());
+        cache.inner.locked().units.insert(4, Unit { data: Bytes::from_static(b"unit"), spilling: false });
+        cache.inner.locked().pinned.insert(4);
+        cache.persist_pinned();
+        cache.rebalance();
+        assert_eq!(cache.inner.locked().writers, 0, "no writer starts on a closed cache");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -110,7 +110,12 @@ fn serve(core: Arc<TestCore>, child: &mut Child, close: CancellationToken) -> to
 fn spec() -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+        source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
+        disc_read: None,
+        title_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
         video: None,
         tracks: vec![SideTrack::copy(0)],
         attachments: false,
@@ -147,9 +152,21 @@ async fn push_job(core: &TestCore, data: &Bytes) {
     core.add_source("src-job-1", data.clone());
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: "job-1".into(), handle: "src-job-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        title: None,
+        kept: None,
+        resource: None,
+        drive: None,
+        job: "job-1".into(),
+        handle: "src-job-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
 }
 
 /// The scratch folder's lock can be taken: no worker process holds it.
@@ -169,12 +186,24 @@ async fn a_started_worker_runs_a_pass_over_its_standard_streams() {
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
 
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in");
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
-    let push = Push::Job { job: "job-1".into(), handle: "src-job-1".into(), size: data.len() as u64, prefetch: vec![unit], slice_units: Some(4) };
+    let push = Push::Job {
+        title: None,
+        kept: None,
+        resource: None,
+        drive: None,
+        job: "job-1".into(),
+        handle: "src-job-1".into(),
+        size: data.len() as u64,
+        prefetch: vec![unit],
+        slice_units: Some(4),
+    };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
     let report: Box<PassReport> = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "job-1" => Some(report),
@@ -200,7 +229,7 @@ async fn closing_the_stream_ends_the_worker_and_frees_its_scratch() {
     let mut child = start(&core, &dir, &ffmpeg);
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in");
     assert!(!scratch_free(&dir), "the running worker holds its scratch");
 
     close.cancel();
@@ -215,7 +244,7 @@ async fn closing_the_stream_ends_the_worker_and_frees_its_scratch() {
     let mut child = start(&core, &dir, &ffmpeg);
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in after a restart");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in after a restart");
     close.cancel();
     served.await.unwrap();
     tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends").unwrap();
@@ -242,7 +271,7 @@ async fn a_trial_runs_over_the_standard_streams() {
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
 
-    let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
+    let checkin = core.wait_ready(LIMIT).await.expect("a check-in");
     assert!(checkin.trials, "a started worker offers trials");
     let spec = TrialSpec { video_arguments: vec!["-c:v".into(), "libx265".into()], audio_arguments: vec![] };
     core.push(&Push::Trial { trial: "trial-1".into(), spec }, &[]).await.unwrap();
@@ -270,7 +299,7 @@ async fn closing_the_stream_mid_pass_stops_its_ffmpeg_and_the_worker() {
     let mut child = start(&core, &dir, &ffmpeg);
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in");
     push_job(&core, &Bytes::from_static(b"not really matroska, the stand-in never reads it")).await;
     let pid = take_pid(&dir).await;
     assert!(runs(&pid), "the pass is under way");
@@ -284,8 +313,8 @@ async fn closing_the_stream_mid_pass_stops_its_ffmpeg_and_the_worker() {
     // and is not counted against it at the next start.
     let state = dir.join("scratch").join("scryer-transcode-state");
     let mut ledger = JobLedger::load(&state).unwrap();
-    assert_eq!(ledger.attempt, None, "the pass is no longer under way");
-    assert_eq!(ledger.recover(&state, 0).unwrap(), None);
+    assert!(ledger.attempts.is_empty(), "the pass is no longer under way");
+    assert!(ledger.recover(&state, 0).unwrap().is_empty());
     assert_eq!(ledger.strikes("job-1"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -299,7 +328,7 @@ async fn the_first_key_is_kept_and_a_worker_with_another_is_refused() {
     let mut child = start(&core, &dir, &ffmpeg);
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in");
     close.cancel();
     served.await.unwrap();
     tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends").unwrap();
@@ -320,7 +349,7 @@ async fn the_first_key_is_kept_and_a_worker_with_another_is_refused() {
     let mut child = start(&core, &dir, &ffmpeg);
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut child, close.clone());
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("the first key checks in again");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("the first key checks in again");
     close.cancel();
     served.await.unwrap();
     tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends").unwrap();
@@ -375,7 +404,7 @@ async fn the_end_of_standard_input_alone_ends_the_worker() {
     let served = tokio::spawn(async move {
         let _ = c.serve_stream(core_end).await;
     });
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in");
 
     half.cancel();
     to_worker.await.unwrap();
@@ -435,12 +464,100 @@ async fn each_start_up_failure_ends_the_worker_with_its_own_exit_code() {
     let mut first = start(&core, &dir, &ffmpeg);
     let close = CancellationToken::new();
     let served = serve(core.clone(), &mut first, close.clone());
-    core.wait_for(LIMIT, |e| matches!(e, Event::CheckIn(_)).then_some(())).await.expect("a check-in");
+    core.wait_ready(LIMIT).await.map(|_| ()).expect("a check-in");
     let other = dir.join("other-state");
     assert_eq!(exit_code_of(&core, &dir, &ffmpeg, &["--state".as_ref(), other.as_os_str()]).await, Some(exit::SCRATCH_LOCKED.into()));
     close.cancel();
     served.await.unwrap();
     let status = tokio::time::timeout(LIMIT, first.wait()).await.expect("the worker ends").unwrap();
     assert_eq!(status.code(), Some(0), "a worker whose stream ended ends normally");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [`fake_ffmpeg`], listing NVENC too: its probe encode writes `probing`
+/// and does not end until `release` exists, then fails.
+fn probe_held_ffmpeg(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir.display();
+    let plain = std::fs::read_to_string(fake_ffmpeg(dir)).unwrap();
+    let held = format!(
+        r#"case "$*" in
+*hevc_nvenc*)
+  : > '{d}/probing'
+  while [ ! -e '{d}/release' ]; do sleep 0.05; done
+  exit 1 ;;
+esac
+"#
+    );
+    let script = plain.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{held}"), 1).replacen(
+        " V....D libx265              libx265 H.265 / HEVC (codec hevc)\n",
+        " V....D libx265              libx265 H.265 / HEVC (codec hevc)\n V....D hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)\n",
+        1,
+    );
+    assert!(script.contains("hevc_nvenc           NVIDIA"), "the listing names NVENC");
+    let p = dir.join("ffmpeg-held");
+    std::fs::write(&p, script).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// A worker whose probes take long links at once: its first check-in says
+/// it is still probing and offers nothing, a pass pushed then is refused,
+/// and once the probes end it checks in with what they found and runs a
+/// pass. A worker that probed before its hello never linked here, since
+/// the core waits a bounded time for the hello.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_says_hello_before_its_probes_end_and_takes_no_pass_until_they_do() {
+    use scryer_transcode_link::checkin::ProblemCode;
+    let dir = temp("stdio-probing");
+    let ffmpeg = probe_held_ffmpeg(&dir);
+    let core = Arc::new(TestCore::start().await.unwrap());
+    let mut child = start(&core, &dir, &ffmpeg);
+    let close = CancellationToken::new();
+    let served = serve(core.clone(), &mut child, close.clone());
+
+    let first = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in while the probes are held");
+    assert!(!dir.join("release").exists());
+    let codes: Vec<ProblemCode> = first.status.health.iter().map(|p| p.code.clone()).collect();
+    assert_eq!(codes, [ProblemCode::Probing], "probing, and nothing judged from probes not yet run");
+    assert!(!first.ffmpeg.found, "no ffmpeg facts before the probes");
+    assert_eq!(first.status.probes_age_s, None);
+
+    let data = Bytes::from_static(b"not really matroska, the stand-in never reads it");
+    push_job(&core, &data).await;
+    let refused: Box<PassReport> = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Report { job, report, .. } if job == "job-1" => Some(report),
+            _ => None,
+        })
+        .await
+        .expect("the pass is answered");
+    assert_eq!(refused.end, PassEnd::PassRefused, "{}", refused.detail);
+    assert!(refused.problems.iter().any(|p| p.code == ProblemCode::Probing), "{:?}", refused.problems);
+
+    std::fs::write(dir.join("release"), b"").unwrap();
+    let ready = core.wait_ready(LIMIT).await.expect("a check-in once the probes end");
+    assert!(ready.rev > first.rev);
+    assert!(ready.ffmpeg.found);
+    assert!(ready.status.health.iter().all(|p| p.code != ProblemCode::Probing));
+    assert!(ready.status.probes_age_s.is_some());
+
+    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 1, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
+    let report: Box<PassReport> = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Report { job, report, .. } if job == "job-1" => Some(report),
+            Event::Parked { report, .. } => panic!("a job was parked: {report:?}"),
+            _ => None,
+        })
+        .await
+        .expect("a report");
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+
+    close.cancel();
+    served.await.unwrap();
+    let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the worker ends with its stream").unwrap();
+    assert!(status.success(), "{status:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

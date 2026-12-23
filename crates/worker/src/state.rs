@@ -14,7 +14,7 @@
 //! it; a folder with `core.json` is read from it alone, and one without it
 //! (written by an older build) from the older layout.
 //!
-//! `jobs.json` is the job ledger ([`JobLedger`]): the pass under way, the
+//! `jobs.json` is the job ledger ([`JobLedger`]): the passes under way, the
 //! failures in a row per job, and the jobs parked for the operator.
 
 use std::collections::BTreeMap;
@@ -163,13 +163,17 @@ pub struct Parked {
     pub reported: bool,
 }
 
-/// What the worker keeps about passes across restarts: the pass under way,
+/// What the worker keeps about passes across restarts: the passes under way,
 /// failures in a row per job (cleared by a pass that ends in any reported
 /// way), and the jobs parked after [`PARK_STRIKES`] of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobLedger {
+    /// Read the single attempt from workers predating concurrent jobs.
+    #[serde(default, skip_serializing)]
+    attempt: Option<Attempt>,
+    /// Active run by job id. A pass only clears its own entry.
     #[serde(default)]
-    pub attempt: Option<Attempt>,
+    pub attempts: BTreeMap<String, u32>,
     /// Failures in a row per job, with the order they were first counted in.
     #[serde(default)]
     strikes: BTreeMap<String, (u64, u32)>,
@@ -192,7 +196,13 @@ impl JobLedger {
         }
         match read_optional(&dir.join(JOBS_FILE))? {
             None => Ok(Self::default()),
-            Some(t) => serde_json::from_str(&t).map_err(|_| anyhow!("{JOBS_FILE} is not a job ledger")),
+            Some(t) => {
+                let mut ledger: Self = serde_json::from_str(&t).map_err(|_| anyhow!("{JOBS_FILE} is not a job ledger"))?;
+                if let Some(old) = ledger.attempt.take() {
+                    ledger.attempts.entry(old.job).or_insert(old.run);
+                }
+                Ok(ledger)
+            }
         }
     }
 
@@ -205,14 +215,14 @@ impl JobLedger {
 
     /// A pass of `job` run `run` is about to start; saved before it does.
     pub fn begin(&mut self, dir: &Path, job: &str, run: u32) -> anyhow::Result<()> {
-        self.attempt = Some(Attempt { job: job.to_string(), run });
+        self.attempts.insert(job.to_string(), run);
         self.save(dir)
     }
 
     /// The pass ended in a way the worker reported. Its failures in a row
     /// end with it.
     pub fn end(&mut self, dir: &Path, job: &str) -> anyhow::Result<()> {
-        let was = self.attempt.take().is_some();
+        let was = self.attempts.remove(job).is_some();
         let had = self.strikes.remove(job).is_some();
         if was || had { self.save(dir) } else { Ok(()) }
     }
@@ -234,9 +244,13 @@ impl JobLedger {
     /// a row and, at [`PARK_STRIKES`], parks the job and returns its report.
     /// Saved either way.
     pub fn strike(&mut self, dir: &Path, job: &str, run: u32, reason: ParkReason, error: &str, at_ms: u64) -> anyhow::Result<Option<ParkReport>> {
-        if self.attempt.as_ref().is_some_and(|a| a.job == job) {
-            self.attempt = None;
-        }
+        self.attempts.remove(job);
+        let report = self.count_failure(job, run, reason, error, at_ms);
+        self.save(dir)?;
+        Ok(report)
+    }
+
+    fn count_failure(&mut self, job: &str, run: u32, reason: ParkReason, error: &str, at_ms: u64) -> Option<ParkReport> {
         self.strike_seq += 1;
         let seq = self.strike_seq;
         let n = {
@@ -252,8 +266,7 @@ impl JobLedger {
         crate::metrics::m::strikes(reason.code()).inc();
         let report = (n >= PARK_STRIKES).then(|| self.park(ParkReport::new(job, run, reason, n, error, at_ms)));
         crate::metrics::m::parked_jobs().set((self.parked.len() + self.unlisted.len()) as i64);
-        self.save(dir)?;
-        Ok(report)
+        report
     }
 
     fn park(&mut self, report: ParkReport) -> ParkReport {
@@ -267,11 +280,17 @@ impl JobLedger {
         report
     }
 
-    /// At start: a pass still marked as under way stopped with the process,
-    /// which counts as a failure of its job.
-    pub fn recover(&mut self, dir: &Path, at_ms: u64) -> anyhow::Result<Option<ParkReport>> {
-        let Some(a) = self.attempt.clone() else { return Ok(None) };
-        self.strike(dir, &a.job, a.run, ParkReason::CrashLoop, "the worker process stopped during the pass", at_ms)
+    /// Count every interrupted job once, committing the recovery in one write.
+    pub fn recover(&mut self, dir: &Path, at_ms: u64) -> anyhow::Result<Vec<ParkReport>> {
+        if self.attempts.is_empty() {
+            return Ok(vec![]);
+        }
+        let reports = std::mem::take(&mut self.attempts)
+            .into_iter()
+            .filter_map(|(job, run)| self.count_failure(&job, run, ParkReason::CrashLoop, "the worker process stopped during the pass", at_ms))
+            .collect();
+        self.save(dir)?;
+        Ok(reports)
     }
 
     /// Reports the core has not acknowledged yet.
@@ -415,21 +434,46 @@ mod tests {
     #[test]
     fn a_pass_left_under_way_counts_one_failure_at_the_next_start() {
         let dir = state_dir("ledger-crash");
-        let mut l = JobLedger::load(&dir).unwrap();
+        let l = JobLedger::load(&dir).unwrap();
         assert_eq!(l, JobLedger::default());
-        l.begin(&dir, "job_1", 2).unwrap();
-        // The process stops here; a new one loads the ledger.
+        write_private(&dir.join(JOBS_FILE), br#"{"attempt":{"job":"job_1","run":2}}"#).unwrap();
         let mut l = JobLedger::load(&dir).unwrap();
-        assert_eq!(l.attempt, Some(Attempt { job: "job_1".into(), run: 2 }));
-        assert_eq!(l.recover(&dir, 10).unwrap(), None);
-        let mut l2 = JobLedger::load(&dir).unwrap();
-        assert_eq!((l2.attempt.clone(), l2.strikes("job_1")), (None, 1));
-        assert_eq!(l2.recover(&dir, 11).unwrap(), None, "counted once");
+        assert_eq!(l.attempts.get("job_1"), Some(&2));
+        assert!(l.recover(&dir, 10).unwrap().is_empty());
+        let mut l = JobLedger::load(&dir).unwrap();
+        assert!(l.attempts.is_empty());
+        assert!(l.recover(&dir, 11).unwrap().is_empty(), "counted once");
         assert_eq!(JobLedger::load(&dir).unwrap().strikes("job_1"), 1);
         l.begin(&dir, "job_1", 2).unwrap();
         l.end(&dir, "job_1").unwrap();
         let l = JobLedger::load(&dir).unwrap();
-        assert_eq!((l.attempt.clone(), l.strikes("job_1")), (None, 0));
+        assert!(l.attempts.is_empty());
+        assert_eq!(l.strikes("job_1"), 0);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_attempts_end_and_recover_independently() {
+        let dir = state_dir("concurrent-attempts");
+        let mut l = JobLedger::default();
+        for n in 1..=PARK_STRIKES {
+            l.begin(&dir, "read", n).unwrap();
+            l.begin(&dir, "encode", n + 5).unwrap();
+            l.begin(&dir, "preview", n).unwrap();
+            l.end(&dir, "preview").unwrap();
+            l = JobLedger::load(&dir).unwrap();
+            let reports = l.recover(&dir, 100).unwrap();
+            assert_eq!(l.strikes("preview"), 0);
+            if n < PARK_STRIKES {
+                assert!(reports.is_empty());
+                assert_eq!((l.strikes("encode"), l.strikes("read")), (n, n));
+            } else {
+                assert_eq!(reports.len(), 2);
+                assert_eq!((reports[0].job.as_str(), reports[0].run), ("encode", n + 5));
+                assert_eq!((reports[1].job.as_str(), reports[1].run), ("read", n));
+            }
+            assert!(JobLedger::load(&dir).unwrap().attempts.is_empty());
+        }
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -448,7 +492,7 @@ mod tests {
         let r = l.strike(&dir, "job_1", 1, ParkReason::PanicLoop, "boom at src/x.rs:1", 99).unwrap().expect("parked");
         assert_eq!((r.reason, r.strikes, r.error.as_str(), r.at_ms), (ParkReason::PanicLoop, PARK_STRIKES, "boom at src/x.rs:1", 99));
         let mut l = JobLedger::load(&dir).unwrap();
-        assert!(l.is_parked("job_1") && l.attempt.is_none() && l.strikes("job_1") == 0);
+        assert!(l.is_parked("job_1") && l.attempts.is_empty() && l.strikes("job_1") == 0);
         assert_eq!(l.parked_jobs(), vec!["job_1".to_string()]);
         assert_eq!(l.unreported(), vec![r.clone()]);
         l.begin(&dir, "job_2", 1).unwrap();

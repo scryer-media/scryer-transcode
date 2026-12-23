@@ -34,6 +34,14 @@ const EVERY_FILTER: &[&str] = &[
     "atrim",
     "aresample",
     "aformat",
+    "select",
+    "tile",
+    "bwdif",
+    "fieldmatch",
+    "yadif",
+    "decimate",
+    "settb",
+    "setpts",
 ];
 
 fn listing(without: &[&str]) -> Vec<String> {
@@ -83,6 +91,7 @@ fn video(encoder: VideoEncoder) -> VideoEncode {
         scale: None,
         tonemap: None,
         dolby_vision_dual_layer: false,
+        fields: None,
         dolby_vision: false,
         expert: None,
     }
@@ -101,7 +110,7 @@ const GRID: ResumeGrid = ResumeGrid { spacing: 1536, frame: 1536, key_offset: -2
 fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: Vec<SideTrack>) -> PassSpec {
     PassSpec {
         threads: None,
-        source: Source { format, seek_cs, probe: None },
+        source: Some(Source { format, seek_cs, probe: None, video_codec: None }),
         video,
         tracks,
         attachments: false,
@@ -109,6 +118,11 @@ fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: 
         kind: Default::default(),
         audio_arguments: Vec::new(),
         length_us: None,
+        disc_read: None,
+        title_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
         compare: None,
     }
 }
@@ -2651,7 +2665,7 @@ fn a_probe_bound_is_written_before_the_input() {
     let mut spec = pass(SourceFormat::Mpegts, 0, None, vec![copy(1, None)]);
     let plain = linux(&spec).unwrap();
     assert!(!plain.argv.iter().any(|a| a == "-analyzeduration" || a == "-probesize"));
-    spec.source.probe = Some(Probe { duration_us: 30_000_000, bytes: 50_000_000 });
+    spec.source.as_mut().unwrap().probe = Some(Probe { duration_us: 30_000_000, bytes: 50_000_000 });
     let c = linux(&spec).unwrap();
     let want = ["-analyzeduration", "30000000", "-probesize", "50000000", "-f", "mpegts"].map(String::from);
     assert!(c.argv.windows(want.len()).any(|w| w == want), "{:?}", c.argv);
@@ -2662,10 +2676,10 @@ fn a_probe_bound_is_written_before_the_input() {
         Probe { duration_us: 1, bytes: MIN_PROBE_BYTES - 1 },
         Probe { duration_us: 1, bytes: MAX_PROBE_BYTES + 1 },
     ] {
-        spec.source.probe = Some(bad);
+        spec.source.as_mut().unwrap().probe = Some(bad);
         assert_eq!(linux(&spec).unwrap_err().code, codes::BOUNDS, "{bad:?}");
     }
-    let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None }).unwrap();
+    let json = serde_json::to_string(&Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None }).unwrap();
     assert_eq!(json, r#"{"format":"mpegts","seek_cs":0}"#);
 }
 
@@ -2807,7 +2821,7 @@ fn a_thread_bound_reaches_decode_filters_and_the_software_encoders_that_take_one
 fn remux(tracks: Vec<SideTrack>) -> PassSpec {
     let mut spec = pass(SourceFormat::Mpegts, 0, None, tracks);
     spec.kind = PassKind::Remux;
-    spec.source.probe = Some(Probe { duration_us: 600_000_000, bytes: MAX_PROBE_BYTES });
+    spec.source.as_mut().unwrap().probe = Some(Probe { duration_us: 600_000_000, bytes: MAX_PROBE_BYTES });
     spec
 }
 
@@ -2953,6 +2967,75 @@ fn a_remux_pass_turns_lpcm_into_flac_and_copies_the_rest() {
         let r = with_codecs(&spec, d, e).unwrap_err();
         assert_eq!((r.code, r.stream), (codes::AUDIO_CODEC, Some(0x1100)), "{d:?} {e:?}");
     }
+}
+
+/// A DVD title's video objects remux like a Blu-ray clip: the program
+/// stream demuxer, each stream by the id ffmpeg gives it, and DVD LPCM to
+/// FLAC where this ffmpeg lists `pcm_dvd` and `flac`. A program stream has
+/// no TrueHD, and only a remux names its streams by id.
+#[test]
+fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
+    let mut spec = remux(vec![by_id(0x1e0), by_id(0x80), lpcm(0xa0), by_id(0x88), by_id(0x20)]);
+    spec.source.as_mut().unwrap().format = SourceFormat::Mpeg;
+    spec.source.as_mut().unwrap().video_codec = Some(InputVideoCodec::Mpeg2video);
+    let decoders = ["pcm_dvd", "ac3", "mpeg2video"].map(String::from);
+    let encoders = ["flac"].map(String::from);
+    let c = with_codecs(&spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap();
+    let mut want = remux_head();
+    let format = want.iter().position(|a| a == "mpegts").unwrap();
+    want[format] = "mpeg".into();
+    // Its B-pictures have no PTS until the demuxer generates them.
+    let flags = want.iter().position(|a| a == "+discardcorrupt").unwrap();
+    want[flags] = "+discardcorrupt+genpts".into();
+    // The IFO's codec, so the video is read without probing it.
+    let input = want.iter().position(|a| a == "-protocol_whitelist").unwrap();
+    want.splice(input..input, ["-c:v".to_string(), "mpeg2video".into()]);
+    for id in ["480", "128", "160", "136", "32"] {
+        want.extend(["-map".into(), format!("0:i:{id}")]);
+    }
+    want.extend(["-map_metadata:g", "-1", "-map_chapters", "-1"].map(String::from));
+    for (i, codec) in ["copy", "copy", "flac", "copy", "copy"].into_iter().enumerate() {
+        want.extend([format!("-c:{i}"), codec.into()]);
+    }
+    want.extend(REMUX_TAIL.map(String::from));
+    assert_eq!(c.argv, want);
+    // The Blu-ray decoder is not the one it needs.
+    let bluray = ["pcm_bluray", "mpeg2video"].map(String::from);
+    let r = with_codecs(&spec, Codecs::Listed(&bluray), Codecs::Listed(&encoders)).unwrap_err();
+    assert_eq!((r.code, r.stream), (codes::AUDIO_CODEC, Some(0xa0)));
+    // Its video decoder must be listed, and its listing read.
+    let mpeg1 = ["pcm_dvd", "mpeg1video"].map(String::from);
+    let r = with_codecs(&spec, Codecs::Listed(&mpeg1), Codecs::Listed(&encoders)).unwrap_err();
+    assert_eq!(r.code, codes::VIDEO_DECODER);
+    assert_eq!(with_codecs(&spec, Codecs::Unknown, Codecs::Listed(&encoders)).unwrap_err().code, codes::VIDEO_DECODER);
+    let mut mpeg1_spec = spec.clone();
+    mpeg1_spec.source.as_mut().unwrap().video_codec = Some(InputVideoCodec::Mpeg1video);
+    let c = with_codecs(&mpeg1_spec, Codecs::Listed(&mpeg1), Codecs::Listed(&encoders)).unwrap();
+    assert!(c.argv.windows(2).any(|w| w == ["-c:v", "mpeg1video"]));
+    // Only a program stream names its video codec, and only these two.
+    let mut ts = spec.clone();
+    ts.source.as_mut().unwrap().format = SourceFormat::Mpegts;
+    ts.tracks.clear();
+    ts.tracks.push(by_id(0x1011));
+    assert_eq!(ts.validate().unwrap_err().code, codes::FORMAT);
+    let mut unknown = spec.clone();
+    unknown.source.as_mut().unwrap().video_codec = Some(InputVideoCodec::Unknown);
+    assert_eq!(unknown.validate().unwrap_err().code, codes::FORMAT);
+    let read: Source = serde_json::from_str(r#"{"format":"mpeg","video_codec":"vc1"}"#).unwrap();
+    assert_eq!(read.video_codec, Some(InputVideoCodec::Unknown));
+
+    let mut truehd_spec = spec.clone();
+    truehd_spec.tracks[1] = truehd(0x80);
+    let r = with_codecs(&truehd_spec, Codecs::Listed(&decoders), Codecs::Listed(&encoders)).unwrap_err();
+    assert_eq!((r.code, r.stream), (codes::REMUX, Some(0x80)));
+    let mut transcode = spec.clone();
+    transcode.kind = PassKind::Transcode;
+    transcode.tracks.retain(|t| !matches!(t, SideTrack::Lpcm { .. }));
+    assert_eq!(linux(&transcode).unwrap_err().code, codes::STREAM_ID);
+    let mut other = spec;
+    other.source.as_mut().unwrap().format = SourceFormat::Avi;
+    other.source.as_mut().unwrap().video_codec = None;
+    assert_eq!(linux(&other).unwrap_err().code, codes::REMUX);
 }
 
 /// A track with a title and a default flag.
@@ -3147,11 +3230,11 @@ fn a_remux_pass_refuses_what_a_copy_cannot_do() {
         default: DefaultFlag::Keep,
     };
     let cases: Vec<(PassSpec, &str, Option<u32>)> = vec![
-        (with(|s| s.source.format = SourceFormat::Matroska), codes::REMUX, None),
-        (with(|s| s.source.format = SourceFormat::Mov), codes::REMUX, None),
+        (with(|s| s.source.as_mut().unwrap().format = SourceFormat::Matroska), codes::REMUX, None),
+        (with(|s| s.source.as_mut().unwrap().format = SourceFormat::Mov), codes::REMUX, None),
         (with(|s| s.video = Some(video(VideoEncoder::SvtAv1))), codes::REMUX, None),
         (with(|s| s.video = Some(VideoEncode { stream_id: Some(0x1011), ..video(VideoEncoder::X265) })), codes::REMUX, None),
-        (with(|s| s.source.seek_cs = 350), codes::REMUX, None),
+        (with(|s| s.source.as_mut().unwrap().seek_cs = 350), codes::REMUX, None),
         (with(|s| s.attachments = true), codes::REMUX, None),
         (with(|s| s.covers = true), codes::REMUX, None),
         (with(|s| s.tracks.clear()), codes::BOUNDS, None),
@@ -3568,7 +3651,7 @@ fn expert_audio_arguments_encode_the_audio_tracks_and_copies_stay_copies() {
     endless.length_us = None;
     assert_eq!(refused(&endless), codes::BOUNDS);
     let mut seek = spec.clone();
-    seek.source.seek_cs = 500;
+    seek.source.as_mut().unwrap().seek_cs = 500;
     assert_eq!(refused(&seek), codes::BOUNDS);
     let mut output = spec.clone();
     output.audio_arguments.push("side.mka".into());
@@ -3946,4 +4029,163 @@ fn a_tone_map_is_refused_by_code() {
         let r = run_with(&spec, RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
         assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some(missing)));
     }
+}
+
+/// A DVD title's remux first lists the streams its source holds, with the
+/// pass's own probe limits, demuxer and video codec; the copy then leaves
+/// out the declared streams ffmpeg did not find, by id.
+#[test]
+fn a_program_stream_remux_lists_its_streams_first_and_keeps_what_it_found() {
+    let mut spec = remux(vec![by_id(0x1e0), by_id(0x81), by_id(0x80), by_id(0x20), by_id(0x21)]);
+    let source = spec.source.as_mut().unwrap();
+    source.format = SourceFormat::Mpeg;
+    source.video_codec = Some(InputVideoCodec::Mpeg2video);
+    assert!(needs_presence(&spec));
+    let d = devices();
+    let decoders = ["mpeg2video".to_string()];
+    let ctx = PassContext {
+        input: Input::Link(URL),
+        devices: &d,
+        filters: Filters::Unknown,
+        decoders: Codecs::Listed(&decoders),
+        encoders: Codecs::Unknown,
+        fork: None,
+    };
+    let c = translate_presence(&spec, &ctx).unwrap();
+    let want: Vec<String> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-analyzeduration",
+        "600000000",
+        "-probesize",
+        &MAX_PROBE_BYTES.to_string(),
+        "-f",
+        "mpeg",
+        "-c:v",
+        "mpeg2video",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-i",
+        URL,
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(c.argv, want);
+    assert!(!c.stdout);
+    // Its video decoder is held to the listing as the copy's is.
+    let none: [String; 0] = [];
+    let unlisted = PassContext { decoders: Codecs::Listed(&none), ..ctx };
+    assert_eq!(translate_presence(&spec, &unlisted).unwrap_err().code, codes::VIDEO_DECODER);
+
+    // What ffmpeg logs of the input: the second subpicture stream has no
+    // packet, and an output's streams are not the input's.
+    let log = b"Input #0, mpeg, from 'file:x':\n  Duration: 00:22:11.16, start: 0.066633, bitrate: 1 kb/s\n  Stream #0:0[0x1e0]: Video: mpeg2video (Main), yuv420p(tv, top first), 720x480 [SAR 8:9 DAR 4:3], 29.97 fps\n  Stream #0:1[0x80]: Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s\n  Stream #0:2[0x81]: Audio: ac3, 48000 Hz, 5.1(side), fltp, 448 kb/s\n  Stream #0:3[0x20]: Subtitle: dvd_subtitle\n  Stream #0:4: Data: none\nStream #1:0[0x21]: Subtitle: dvd_subtitle\n  Stream #0:5[0xzz]: Audio: ac3\nAt least one output file must be specified\n";
+    let present = present_streams(log);
+    assert_eq!(present, [0x1e0, 0x80, 0x81, 0x20]);
+    let (kept, carried) = keep_present(&spec, &present);
+    // In the spec's order, not ffmpeg's; the absent one is gone.
+    assert_eq!(carried, [0x1e0, 0x81, 0x80, 0x20]);
+    assert_eq!(kept.tracks.len(), 4);
+    kept.validate().unwrap();
+    // Not for MPEG-TS, nor for a transcode.
+    let ts = remux(vec![by_id(0x1011)]);
+    assert!(!needs_presence(&ts));
+    assert_eq!(translate_presence(&ts, &ctx).unwrap_err().code, codes::SPEC);
+}
+
+/// The `-vf` a pass writes, up to the pixel format the encoder is given.
+fn video_filter(spec: &PassSpec) -> String {
+    let c = linux(spec).unwrap();
+    let vf = c.argv.iter().position(|a| a == "-vf").expect("a video filter");
+    let (fields, format) = c.argv[vf + 1].split_once(",format=").expect("the pixel format last");
+    assert!(!format.contains(','), "{format}");
+    fields.to_string()
+}
+
+/// A field treatment comes first in the video's filters: a deinterlace
+/// before the trim, an inverse telecine from the cycle before its trim with
+/// its frames counted on from that cycle; and the pass names the field a
+/// worker must read.
+#[test]
+fn a_field_treatment_leads_the_video_filters() {
+    let with = |fields: Fields, trim_us: Option<u64>, seek_cs: u32| {
+        pass(SourceFormat::Matroska, seek_cs, Some(VideoEncode { fields: Some(fields), trim_us, ..video(VideoEncoder::X265) }), vec![])
+    };
+    let bwdif = "bwdif=mode=send_field:parity=auto:deint=all";
+    assert_eq!(video_filter(&with(Fields::Deinterlace, None, 0)), bwdif);
+    assert_eq!(video_filter(&with(Fields::Deinterlace, Some(61_500_000), 5_950)), format!("{bwdif},trim=start=61.500000"));
+    let ivtc = "fieldmatch=order=auto:combmatch=full,yadif=mode=send_frame:parity=auto:deint=interlaced,decimate,settb=expr=1/240000";
+    let first = Fields::InverseTelecine { first_frame_us: 1_500_000 };
+    assert_eq!(video_filter(&with(first, None, 0)), format!("{ivtc},setpts=expr=360000+(N+0)*10010"));
+    // On the first frame of the ninth cycle: read from the eighth cycle's
+    // first frame (35 frames in), half a frame early, and count on from its
+    // 28th film frame. The seek, a second from the source's start, is
+    // before that.
+    assert_eq!(video_filter(&with(first, Some(2_834_667), 100)), format!("trim=start=2.651150,{ivtc},setpts=expr=360000+(N+28)*10010,trim=start=2.834667"));
+    let spec = with(Fields::Deinterlace, None, 0);
+    assert!(spec.fields_used().contains(&fields::FIELDS), "{:?}", spec.fields_used());
+}
+
+/// A comparison's encode treats the copy's fields as the job's encode
+/// treats the source's: an inverse telecine counts its film frames from the
+/// copy's first frame, which is at zero; a measure is resolved first.
+#[test]
+fn a_comparison_treats_the_copys_fields() {
+    let with = |fields: Fields| {
+        let mut spec = comparison(VideoEncoder::X265);
+        spec.video.as_mut().unwrap().fields = Some(fields);
+        spec
+    };
+    let vf = |c: &CompareCommands| {
+        let at = c.encode.argv.iter().position(|a| a == "-vf").expect("a video filter");
+        c.encode.argv[at + 1].clone()
+    };
+    let ivtc = compare_on(&with(Fields::InverseTelecine { first_frame_us: 1_500_000 }), RELEASES[1], Os::Linux).unwrap();
+    assert!(
+        vf(&ivtc).starts_with(
+            "fieldmatch=order=auto:combmatch=full,yadif=mode=send_frame:parity=auto:deint=interlaced,decimate,settb=expr=1/240000,setpts=expr=0+(N+0)*10010,"
+        ),
+        "{}",
+        vf(&ivtc)
+    );
+    // The copy is the source as it is.
+    assert!(!ivtc.copy.argv.iter().any(|a| a == "-vf"));
+    let deinterlaced = compare_on(&with(Fields::Deinterlace), RELEASES[1], Os::Linux).unwrap();
+    assert!(vf(&deinterlaced).starts_with("bwdif=mode=send_field:parity=auto:deint=all,"), "{}", vf(&deinterlaced));
+    let measure = with(Fields::Measure { duration_us: 600_000_000 });
+    measure.validate().unwrap();
+    assert_eq!(compare_on(&measure, RELEASES[1], Os::Linux).unwrap_err().code, codes::SPEC);
+}
+
+/// What a field treatment cannot do is refused before any ffmpeg runs.
+#[test]
+fn a_field_treatment_refuses_what_it_cannot_do() {
+    let with = |fields: Fields, trim_us: Option<u64>, seek_cs: u32| {
+        pass(SourceFormat::Matroska, seek_cs, Some(VideoEncode { fields: Some(fields), trim_us, ..video(VideoEncoder::X265) }), vec![])
+    };
+    let first = Fields::InverseTelecine { first_frame_us: 1_500_000 };
+    let mut hardware = with(Fields::Deinterlace, None, 0);
+    hardware.video.as_mut().unwrap().decode = hw(None);
+    let cases: Vec<(PassSpec, &str)> = vec![
+        // A deinterlace that seeks past its trim.
+        (with(Fields::Deinterlace, Some(5_000_000), 500), codes::BOUNDS),
+        // An inverse telecine that seeks without a trim.
+        (with(first, None, 100), codes::SPEC),
+        // A seek, counted from the source's start, past the cycle before the
+        // trim: 1.5 s + 1.83 s is after 2.65115 s.
+        (with(first, Some(2_834_667), 183), codes::BOUNDS),
+        (with(Fields::Unknown, None, 0), codes::SPEC),
+    ];
+    for (i, (spec, code)) in cases.iter().enumerate() {
+        assert_eq!(linux(spec).unwrap_err().code, *code, "case {i}: {spec:?}");
+    }
+    assert_ne!(linux(&hardware).unwrap_err().code, "", "a field treatment decodes in software");
+    // A measure is resolved by the worker before the encode is written.
+    assert_eq!(linux(&with(Fields::Measure { duration_us: 60_000_000 }, None, 0)).unwrap_err().code, codes::SPEC);
+    // A build without the treatment's filters refuses it by name.
+    let without = listing(&["fieldmatch"]);
+    let r = run_with(&with(first, None, 0), RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("fieldmatch")));
 }

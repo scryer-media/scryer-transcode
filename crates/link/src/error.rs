@@ -83,6 +83,19 @@ pub mod codes {
     /// A notice the worker sent up the control stream did not decode or
     /// breaks one of its bounds.
     pub const NOTICE_INVALID: &str = "LINK_NOTICE_INVALID";
+    /// A chunk of a disc file is not what its hash says, as it arrived or as
+    /// it was read back from the core's disk. Sent alone again.
+    pub const CHUNK_MISMATCH: &str = "LINK_CHUNK_MISMATCH";
+    /// A finish for a file sent in chunks some of which the core does not
+    /// hold: the worker asks which and sends them.
+    pub const UPLOAD_INCOMPLETE: &str = "LINK_UPLOAD_INCOMPLETE";
+    /// The disk a core keeps a disc's files on is full. The worker keeps
+    /// the read, tries once more when its reader has ended, and otherwise ends
+    /// with this cause and leaves the rest to the next run.
+    pub const STORE_FULL: &str = "LINK_STORE_FULL";
+    /// The core could not read or write a disc's files on its own disk, for
+    /// another reason than room. The worker does as for a full one.
+    pub const STORE_FAILED: &str = "LINK_STORE_FAILED";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -118,6 +131,10 @@ pub mod codes {
         LOG_QUOTA,
         CHECKIN_MISMATCH,
         NOTICE_INVALID,
+        CHUNK_MISMATCH,
+        UPLOAD_INCOMPLETE,
+        STORE_FULL,
+        STORE_FAILED,
     ];
 }
 
@@ -157,6 +174,10 @@ pub enum ErrorKind {
     LogQuota,
     CheckinMismatch,
     NoticeInvalid,
+    ChunkMismatch,
+    UploadIncomplete,
+    StoreFull,
+    StoreFailed,
 }
 
 impl ErrorKind {
@@ -194,6 +215,10 @@ impl ErrorKind {
         Self::LogQuota,
         Self::CheckinMismatch,
         Self::NoticeInvalid,
+        Self::ChunkMismatch,
+        Self::UploadIncomplete,
+        Self::StoreFull,
+        Self::StoreFailed,
     ];
 
     pub fn code(self) -> &'static str {
@@ -232,6 +257,10 @@ impl ErrorKind {
             Self::LogQuota => LOG_QUOTA,
             Self::CheckinMismatch => CHECKIN_MISMATCH,
             Self::NoticeInvalid => NOTICE_INVALID,
+            Self::ChunkMismatch => CHUNK_MISMATCH,
+            Self::UploadIncomplete => UPLOAD_INCOMPLETE,
+            Self::StoreFull => STORE_FULL,
+            Self::StoreFailed => STORE_FAILED,
         }
     }
 

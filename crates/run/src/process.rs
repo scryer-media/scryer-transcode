@@ -28,13 +28,23 @@ pub const FFMPEG_ENV: &[&str] = &[
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Environment variables a disc reader keeps: only what Windows needs to
+/// start a process. A reader is given everything else explicitly.
+pub const READER_ENV: &[&str] = &["SystemRoot", "windir", "TEMP", "TMP"];
+
 /// A command for ffmpeg with the cleared environment, standard input from
 /// nothing, no console window on Windows, killed when dropped and tied to
 /// this process ([`crate::child::tie_to_parent`]).
 pub fn ffmpeg_command(ffmpeg: &Path) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(ffmpeg);
+    command(ffmpeg, FFMPEG_ENV)
+}
+
+/// A command for `program` set up as [`ffmpeg_command`] is, keeping only the
+/// variables in `keep`.
+pub fn command(program: &Path, keep: &[&str]) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(program);
     c.env_clear();
-    for k in FFMPEG_ENV {
+    for k in keep {
         if let Some(v) = std::env::var_os(k) {
             c.env(k, v);
         }

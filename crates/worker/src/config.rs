@@ -11,6 +11,18 @@ use scryer_transcode_link::version::Distribution;
 
 use crate::cache::CACHE_UNITS;
 
+/// Default bound on a pass's field samples ([`Timeouts::field_scan`]):
+/// at most `MAX_SPANS + 1` reads of `SPAN_FRAMES` (300) frames each after a
+/// seek. Thirteen reads of 300 SD or 1080i MPEG-2 or H.264 frames decode
+/// in seconds on any worker that can encode them; five minutes leaves a
+/// slow worker reading over the link more than ten times that.
+pub const FIELD_SCAN_BOUND: Duration = Duration::from_secs(300);
+
+/// Default bound on a menu text pass ([`Timeouts::menu_text`]): at most
+/// `MAX_MENU_PICTURES` (512) small pictures, about 20 ms each on a desktop
+/// core.
+pub const MENU_TEXT_BOUND: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Clone)]
 pub struct Timeouts {
     /// TCP connect to the core.
@@ -25,11 +37,19 @@ pub struct Timeouts {
     /// stopped.
     pub pass_stall: Duration,
     /// How long a stopped ffmpeg has to end. One that does not ends its
-    /// pass `PASS_STOP_TIMED_OUT`, and the worker takes no pass until it
+    /// pass `PASS_STOP_TIMED_OUT`, and its resource remains busy until it
     /// has ended.
     pub stop_wait: Duration,
     /// How long the worker waits for its passes to end when it stops.
     pub stopping: Duration,
+    /// All of one pass's field samples together
+    /// (`scryer_transcode_command::field_scan`). A scan that has not
+    /// finished by then ends its pass `PASS_FIELD_SCAN_TIMED_OUT`: a source
+    /// too slow to sample is a fault, not evidence of a class.
+    pub field_scan: Duration,
+    /// A menu text pass's one read of its pictures. One that has not
+    /// finished by then ends `PASS_MENU_TEXT_TIMED_OUT`.
+    pub menu_text: Duration,
     /// Any single wait of the source cache for data from the core.
     pub data_wait: Duration,
     /// One request to the core that carries no source or output data.
@@ -46,6 +66,8 @@ impl Default for Timeouts {
             pass_stall: Duration::from_secs(120),
             stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
             stopping: scryer_transcode_link::exit::STOP_BOUND,
+            field_scan: FIELD_SCAN_BOUND,
+            menu_text: MENU_TEXT_BOUND,
             data_wait: Duration::from_secs(120),
             request: Duration::from_secs(60),
         }
@@ -57,7 +79,7 @@ pub struct Intervals {
     /// A heartbeat: status only, no disk write.
     pub heartbeat: Duration,
     /// The scratch write test and hardware probes run at start, then this
-    /// often (and on `Push::Recheck`), only while no job is held.
+    /// often (and on `Push::Recheck`), only while the encoder is free.
     pub recheck: Duration,
     /// How long log records gather before a batch goes up.
     pub log_batch: Duration,
@@ -68,6 +90,10 @@ pub struct Intervals {
     /// signed refusal that does not stop the worker): slow, since only an
     /// upgrade of one side changes the answer.
     pub refused_retry: Duration,
+    /// With disc reading on, the drive inventory is looked at this often,
+    /// besides the backend's own change events. A look reads drive status
+    /// only: it does not spin a disc or write anything.
+    pub drive_poll: Duration,
 }
 
 impl Default for Intervals {
@@ -79,12 +105,84 @@ impl Default for Intervals {
             backoff_min: Duration::from_millis(200),
             backoff_max: Duration::from_secs(30),
             refused_retry: Duration::from_secs(15 * 60),
+            drive_poll: Duration::from_secs(3),
         }
+    }
+}
+
+/// A synthetic disc with a menu, for tests that read one.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::menu_fixture;
+/// The reader of chosen titles, run against a stand-in, for tests that
+/// configure it.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
+/// The synthetic drive's readers, for tests that configure them.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeMenuClips, FakeReader};
+
+#[derive(Debug, Clone, Default)]
+pub struct OpticalConfig {
+    /// `--optical`: without it nothing else here has any effect.
+    pub enabled: bool,
+    /// `--optical-drive`: only these drives; empty means every one found.
+    pub drives: Vec<PathBuf>,
+    /// `--keydb`, repeatable: the worker's own FreeMKV key files, asked
+    /// before any Scryer hands it. None is needed for disc reading to be
+    /// on. Their paths come from here only, never from a job or a search
+    /// of the system.
+    pub keydb: Vec<PathBuf>,
+    /// `--makemkv`: the MakeMKV executable. Without it the worker looks
+    /// for makemkvcon on `PATH` and in MakeMKV's install folder
+    /// ([`crate::discover::makemkv`]).
+    pub makemkv: Option<PathBuf>,
+    /// `--makemkv-registered`: the operator states a MakeMKV registration is
+    /// present, where the worker cannot detect one (macOS and Windows).
+    pub makemkv_registered: bool,
+    /// `SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`: the
+    /// operator's MakeMKV registration key, checked. Wins over the
+    /// registration in MakeMKV's own settings and over a key Scryer hands.
+    /// Its `Debug` shows no key.
+    pub makemkv_key: Option<scryer_transcode_link::keys::MakeMkvKey>,
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake: Option<PathBuf>,
+    /// The fake readers of the synthetic drive, in place of its default
+    /// one. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_readers: Option<Vec<FakeReader>>,
+    /// Where a read of the synthetic drive's own navigation blocks, as on a
+    /// device that does not answer. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_gate: Option<FakeGate>,
+    /// The synthetic drive's reader of chosen titles: a MakeMKV adapter
+    /// whose executable is a stand-in. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_title_reader: Option<scryer_transcode_optical::reader::makemkv::MakeMkv>,
+    /// What fetches the synthetic drive's menu clips; without it the worker
+    /// says it cannot. Test controls, never link arguments.
+    #[cfg(any(test, feature = "optical-fake"))]
+    pub fake_menu_clips: Option<FakeMenuClips>,
+    /// Test control: whether MakeMKV takes a key from a settings file here,
+    /// in place of the platform's answer ([`OpticalConfig::makemkv_takes_key`]).
+    #[cfg(test)]
+    pub makemkv_takes_key_here: Option<bool>,
+}
+
+impl OpticalConfig {
+    /// Whether MakeMKV on this platform takes its key from a settings file
+    /// the worker can write: Linux only.
+    pub fn makemkv_takes_key(&self) -> bool {
+        #[cfg(test)]
+        if let Some(here) = self.makemkv_takes_key_here {
+            return here;
+        }
+        cfg!(target_os = "linux")
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
+    pub optical: OpticalConfig,
     /// The worker name the operator set. Without one the worker sends no
     /// name (never the host name).
     pub name: Option<String>,
@@ -125,6 +223,7 @@ pub const DEFAULT_SCRATCH_FLOOR: u64 = 10 << 30;
 impl WorkerConfig {
     pub fn new(state: PathBuf, scratch: PathBuf, ffmpeg: PathBuf) -> Self {
         Self {
+            optical: OpticalConfig::default(),
             name: None,
             state,
             scratch,

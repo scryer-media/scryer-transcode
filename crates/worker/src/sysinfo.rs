@@ -90,6 +90,10 @@ pub fn memory_available() -> Option<u64> {
 /// Total and free bytes of the volume holding `dir`; free is what an
 /// unprivileged process may use.
 pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some(free) = crate::fault::free(dir) {
+        return Some((free, free));
+    }
     crate::fsx::volume_space(dir).ok()
 }
 

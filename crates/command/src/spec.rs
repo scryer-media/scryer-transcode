@@ -89,6 +89,18 @@ impl SourceFormat {
         matches!(self, Self::Mov | Self::Mpegts)
     }
 
+    /// Whether a seek by time lands where a read from the start reaches
+    /// that time. Not in an MPEG program stream: a DVD title's timestamps
+    /// restart or jump where its cells meet, so the demuxer, which seeks
+    /// by the stream's own clock, can land frames away from the title's
+    /// playback time; read from the start, ffmpeg evens out those jumps.
+    pub fn seeks_by_playback_time(self) -> bool {
+        match self {
+            Self::Matroska | Self::Mov | Self::Mpegts | Self::Avi | Self::Flv | Self::Asf | Self::Ogg | Self::Mxf => true,
+            Self::Mpeg | Self::Unknown => false,
+        }
+    }
+
     pub const ALL: [SourceFormat; 9] = [Self::Matroska, Self::Mov, Self::Mpegts, Self::Avi, Self::Flv, Self::Asf, Self::Ogg, Self::Mxf, Self::Mpeg];
 
     /// ffmpeg's demuxer name; None for `Unknown`.
@@ -215,7 +227,9 @@ impl VideoEncoder {
 /// that is copied, not encoded, travels as a side track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassSpec {
-    pub source: Source,
+    /// Drive passes identify their input on the job grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     #[serde(default)]
     pub video: Option<VideoEncode>,
     #[serde(default)]
@@ -273,6 +287,253 @@ pub struct PassSpec {
     /// kind only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare: Option<crate::compare::Compare>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_read: Option<DiscRead>,
+    /// The titles a [`PassKind::DiscTitleRead`] pass reads; set on that
+    /// kind only. A worker that does not know the field ignores it, and
+    /// refuses the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_read: Option<TitleRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stills: Option<Stills>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_clip: Option<PreviewClip>,
+    /// The pictures and page areas a [`PassKind::MenuText`] pass reads; set on that kind
+    /// only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_text: Option<crate::menu_text::MenuText>,
+}
+
+/// Maximum number of entries in one optical navigation listing.
+pub const MAX_DISC_FILES: usize = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderKind {
+    FreeMkv,
+    MakeMkv,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Longest path within a disc, in bytes.
+pub const MAX_DISC_PATH: usize = 255;
+
+/// A relative path within a disc, as the worker lists it and the core
+/// names it: at most [`MAX_DISC_PATH`] bytes, `/`-separated, with no empty,
+/// `.` or `..` part, no part ending in a dot or a space, no part that is a
+/// Windows device name, and no `\`, `:` or control character. One rule for
+/// the navigation listing and for a read's file list, on every platform.
+pub fn valid_disc_path(path: &str) -> bool {
+    path.len() <= MAX_DISC_PATH
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']) || windows_device_name(s))
+}
+
+/// A name Windows opens as a device rather than a file: `CON`, `PRN`,
+/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, or `COM`/`LPT` with one digit or a
+/// superscript one, two or three, in any case, whatever follows the first
+/// dot and with any spaces before it.
+fn windows_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ').to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")),
+    }
+}
+
+/// A stream file a disc read copies: `BDMV/STREAM/<name>`, or a
+/// `VIDEO_TS/<name>.VOB`, compared without case.
+pub fn disc_stream_file(path: &str) -> bool {
+    if !valid_disc_path(path) {
+        return false;
+    }
+    let path = path.to_ascii_uppercase();
+    match path.split_once('/') {
+        Some(("BDMV", rest)) => rest.strip_prefix("STREAM/").is_some_and(|leaf| !leaf.contains('/')),
+        Some(("VIDEO_TS", leaf)) => !leaf.contains('/') && leaf.ends_with(".VOB"),
+        _ => false,
+    }
+}
+
+/// A relative path within a disc, in the order used by upload indexes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscFile {
+    pub path: String,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscRead {
+    pub readers: Vec<ReaderKind>,
+    pub files: Vec<DiscFile>,
+}
+
+/// The most titles one [`TitleRead`] names.
+pub const MAX_READ_TITLES: usize = 256;
+/// The most clips one title plays: a Blu-ray playlist's play items.
+pub const MAX_TITLE_CLIPS: usize = 999;
+/// The largest playlist or clip number: five decimal digits.
+pub const MAX_DISC_NUMBER: u32 = 99_999;
+/// The largest title number of a DVD, whose title table counts from 1.
+pub const MAX_DVD_TITLE: u32 = 99;
+
+/// Where a disc title comes from, in the disc's own terms: on a Blu-ray a
+/// playlist (`BDMV/PLAYLIST/<number>.mpls`) or one clip
+/// (`BDMV/STREAM/<number>.m2ts`), by its file number; on a DVD a title, by
+/// its number in the disc's title table (`VIDEO_TS/VIDEO_TS.IFO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TitleSource {
+    Playlist {
+        number: u32,
+    },
+    Clip {
+        number: u32,
+    },
+    Title {
+        number: u32,
+    },
+    /// A source a newer peer names that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One title a [`PassKind::DiscTitleRead`] pass reads, as an MKV remux.
+/// It is read only when exactly one title of the reader's own scan comes
+/// from `source` and plays exactly `clips`; never by its runtime or its
+/// place in a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleRequest {
+    pub source: TitleSource,
+    /// The clip numbers the title plays, in play-item order, repeats
+    /// allowed: 1 to [`MAX_TITLE_CLIPS`]. For a [`TitleSource::Clip`],
+    /// exactly that clip. The core names a clip source only for a play
+    /// item that plays its whole clip. For a [`TitleSource::Title`], the
+    /// cells it plays, by their place in the title from 1.
+    pub clips: Vec<u32>,
+    /// The most bytes the title's MKV may hold; its upload target's cap.
+    pub max_bytes: u64,
+}
+
+/// A read of chosen titles, each written by the reader as one MKV remux
+/// and uploaded as `Target::Title { run, index }` for request `index`. Its
+/// reader is MakeMKV, with no fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleRead {
+    pub titles: Vec<TitleRequest>,
+}
+
+impl TitleRead {
+    /// Whether the read is within its bounds: 1 to [`MAX_READ_TITLES`]
+    /// titles, each a known source of a number within
+    /// [`MAX_DISC_NUMBER`] (a DVD title's from 1 to [`MAX_DVD_TITLE`]) with 1 to [`MAX_TITLE_CLIPS`] clips within it,
+    /// a clip source playing only itself, a cap of 1 byte to [`MAX_TITLE_READ_BYTES`]
+    /// and all caps together within it, and no title asked twice.
+    pub fn within(&self) -> bool {
+        let max_output = MAX_TITLE_READ_BYTES;
+        if self.titles.is_empty() || self.titles.len() > MAX_READ_TITLES {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.titles.len());
+        let mut total = 0u64;
+        for t in &self.titles {
+            let number_ok = |n: u32| n <= MAX_DISC_NUMBER;
+            let source_ok = match t.source {
+                TitleSource::Playlist { number } => number_ok(number),
+                TitleSource::Clip { number } => number_ok(number) && t.clips == [number],
+                TitleSource::Title { number } => (1..=MAX_DVD_TITLE).contains(&number),
+                TitleSource::Unknown => false,
+            };
+            if !source_ok || t.clips.is_empty() || t.clips.len() > MAX_TITLE_CLIPS || !t.clips.iter().all(|&c| number_ok(c)) {
+                return false;
+            }
+            if t.max_bytes == 0 || t.max_bytes > max_output || !seen.insert((t.source, t.clips.as_slice())) {
+                return false;
+            }
+            match total.checked_add(t.max_bytes) {
+                Some(sum) if sum <= max_output => total = sum,
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// The largest output a pass may upload, in bytes (the link's own bound).
+pub const MAX_TITLE_READ_BYTES: u64 = 1 << 44;
+
+/// The most frames one [`Stills`] pass takes: a scrub strip, one frame
+/// every 2 seconds for the first 4 minutes and the last 2.
+pub const MAX_STILL_FRAMES: usize = 180;
+/// The most frames one sheet holds.
+pub const MAX_SHEET_FRAMES: usize = 60;
+/// The narrowest a still may be scaled to, in pixels.
+pub const MIN_STILL_WIDTH: u32 = 16;
+/// The longest a [`PreviewClip`] runs, in microseconds.
+pub const MAX_PREVIEW_CLIP_US: u64 = 60_000_000;
+/// The height a preview clip is scaled to.
+pub const PREVIEW_CLIP_HEIGHT: u32 = 480;
+
+/// Frames of the source's first video stream at given times, as AVIF.
+/// Each time takes the first frame at or after it. Without `tile` the pass
+/// takes one frame and writes it alone (a menu background); with it, the
+/// frames are laid out in sheets `tile` columns wide, in order, each sheet
+/// holding at most [`MAX_SHEET_FRAMES`] (chapter frames, a scrub strip).
+/// Sheet `i` uploads as `Target::Still { run, index: i }`. A time that
+/// takes the same frame as the time before it, or lies past the source's
+/// end, takes none, so the pass then writes fewer frames, and may write
+/// fewer sheets, than [`Stills::sheets`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stills {
+    /// Frame times in microseconds from the source's start, rising; at most
+    /// [`MAX_STILL_FRAMES`].
+    pub frames: Vec<u64>,
+    /// Number of columns in a sheet, 1 to [`MAX_SHEET_FRAMES`]. Omit for an
+    /// individual frame.
+    pub tile: Option<u32>,
+    /// The width each frame is scaled to, even, [`MIN_STILL_WIDTH`] to
+    /// [`MAX_SCALE_SIDE`], its height following the picture's shape. Omit
+    /// for the source's own size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Tone map an HDR source to SDR for the stills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tonemap: Option<Tonemap>,
+}
+
+impl Stills {
+    /// A sheet's columns and rows.
+    pub fn layout(&self) -> (u32, u32) {
+        let columns = self.tile.unwrap_or(1).max(1);
+        let frames = self.frames.len().clamp(1, MAX_SHEET_FRAMES) as u32;
+        (columns, frames.div_ceil(columns))
+    }
+
+    /// How many sheets (or, without `tile`, frames) the pass writes.
+    pub fn sheets(&self) -> u32 {
+        let (columns, rows) = self.layout();
+        (self.frames.len() as u32).div_ceil(columns * rows)
+    }
+}
+
+/// A stretch of the source as a clip a browser plays: H.264 (libx264)
+/// [`PREVIEW_CLIP_HEIGHT`] pixels high, AAC stereo from its first audio
+/// stream when it has one, MP4 with the index at the front, no subtitles.
+/// It uploads as `Target::Clip { run }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewClip {
+    /// Start and duration in microseconds; at most
+    /// [`MAX_PREVIEW_CLIP_US`] long.
+    pub start: u64,
+    pub length: u64,
+    /// Tone map an HDR source to SDR for the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tonemap: Option<Tonemap>,
 }
 
 /// What a pass makes of its source.
@@ -282,12 +543,17 @@ pub enum PassKind {
     /// The pass as [`PassSpec`] describes it.
     #[default]
     Transcode,
-    /// The chosen streams of an MPEG-TS source copied into one Matroska
-    /// stream on standard output, with their own timestamps: no video
-    /// encode, no filter, no seek, no attachments or covers. Every stream
-    /// is named by its id (the PID): [`SideTrack::Copy`] with a
-    /// `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
-    /// (the one conversion, lossless, to FLAC) and [`SideTrack::Truehd`],
+    /// The chosen streams of an MPEG-TS source (a Blu-ray clip) or an MPEG
+    /// program stream (DVD video objects) copied into one Matroska stream
+    /// on standard output, with their own timestamps: no video encode, no
+    /// filter, no seek, no attachments or covers. Every stream is named by
+    /// its id: the PID in MPEG-TS, and in a program stream the id ffmpeg's
+    /// demuxer gives it (the stream id, `0x1e0` for the first video, or for
+    /// private stream 1 the substream id: `0x80` AC-3, `0x88` DTS, `0xa0`
+    /// LPCM, `0x20` a subpicture). The tracks are [`SideTrack::Copy`] with
+    /// a `stream_id` and no drop or subtitle conversion, [`SideTrack::Lpcm`]
+    /// (the one conversion, lossless, to FLAC) and, from MPEG-TS only,
+    /// [`SideTrack::Truehd`],
     /// which gives two output streams, the TrueHD and then its AC-3 core,
     /// so every later track's output index moves up by one; read the
     /// layout from [`PassSpec::track_outputs`]. The source's chapters and
@@ -299,6 +565,27 @@ pub enum PassKind {
     /// [`PassSpec::compare`]; no side tracks, attachments, covers or audio
     /// arguments, and no trim, key frames or cuts on the video.
     Compare,
+    DiscNavigation,
+    DiscRead,
+    Stills,
+    PreviewClip,
+    /// The text on a disc menu's button pictures ([`crate::menu_text`]),
+    /// told in the pass's report: no upload.
+    MenuText,
+    /// MakeMKV's scan of the disc's titles, reported as typed facts; no
+    /// upload, no data on the spec.
+    DiscTitleScan,
+    /// The titles [`PassSpec::title_read`] names, each read by MakeMKV as
+    /// one MKV remux.
+    DiscTitleRead,
+    /// The clips a Blu-ray's menu is drawn from, decrypted ahead of any read
+    /// of the disc and sent as a source for its menu alone, never as files
+    /// of a read; no data on the spec.
+    DiscMenuClips,
+    /// The one Matroska file of a disc title, made from the job's own source
+    /// and kept by the worker for the encodes that follow; no data on the
+    /// spec, no upload.
+    TitleBuild,
     /// A kind a newer core knows and this build does not.
     #[serde(other)]
     Unknown,
@@ -307,6 +594,22 @@ pub enum PassKind {
 impl PassKind {
     pub fn is_transcode(&self) -> bool {
         *self == PassKind::Transcode
+    }
+
+    /// A pass of a drive job: it reads the disc in the drive, never a
+    /// file source.
+    pub fn is_drive(self) -> bool {
+        match self {
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => true,
+            PassKind::Transcode
+            | PassKind::Remux
+            | PassKind::Compare
+            | PassKind::Stills
+            | PassKind::PreviewClip
+            | PassKind::MenuText
+            | PassKind::TitleBuild
+            | PassKind::Unknown => false,
+        }
     }
 }
 
@@ -323,6 +626,47 @@ pub struct Source {
     /// parameters, and copying it fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<Probe>,
+    /// What an MPEG program stream's video is read as (`-c:v` before
+    /// `-i`). ffmpeg's program stream demuxer otherwise learns the video's
+    /// codec by probing it with the raw video demuxers, which a build may
+    /// leave out; a DVD's IFO says which codec it is. Program streams only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<InputVideoCodec>,
+}
+
+impl Source {
+    /// A format and a codec this worker knows, which go together.
+    fn validate(&self) -> Result<(), Refusal> {
+        if self.format.demuxer().is_none() {
+            return no(codes::FORMAT, "a source format this worker does not know");
+        }
+        match self.video_codec {
+            Some(_) if self.format != SourceFormat::Mpeg => no(codes::FORMAT, "only an MPEG program stream source names its video codec"),
+            Some(InputVideoCodec::Unknown) => no(codes::FORMAT, "a source video codec this worker does not know"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The video codecs a program stream source can be read as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputVideoCodec {
+    Mpeg1video,
+    Mpeg2video,
+    #[serde(other)]
+    Unknown,
+}
+
+impl InputVideoCodec {
+    /// ffmpeg's decoder name, which `-c:v` names; None for `Unknown`.
+    pub fn decoder(self) -> Option<&'static str> {
+        match self {
+            Self::Mpeg1video => Some("mpeg1video"),
+            Self::Mpeg2video => Some("mpeg2video"),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// `-analyzeduration` and `-probesize`. ffmpeg stops reading as soon as
@@ -457,6 +801,87 @@ pub struct VideoEncode {
     /// the source's, and the video is decoded in software.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<Vec<String>>,
+    /// How a picture made of fields becomes whole frames, first in the
+    /// filter chain, ahead of any crop, scale, tone map or upload. Frames
+    /// decoded in software only, and not with Expert arguments. A worker
+    /// that does not know this field is not given a pass that sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Fields>,
+}
+
+/// Where an inverse telecine that starts part way reads from, and which of
+/// its frames come first ([`telecine_resume`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelecineResume {
+    /// The time it keeps decoded frames from: half a frame before
+    /// [`Self::source_frame`], so a frame whose time was rounded early is
+    /// kept.
+    pub read_from_us: u64,
+    /// The first source frame it keeps: the first of the cycle of five
+    /// before the one the trim falls in, counted from the source's first
+    /// frame. The cycle before gives the field matcher and the decimator
+    /// the frames they look back at.
+    pub source_frame: u64,
+    /// The output frame that source frame's cycle starts: four to a cycle.
+    pub output_frame: u64,
+}
+
+/// One frame of 30000/1001, in µs, as the times of a cycle are counted.
+const NTSC_FRAME_NUM_US: u128 = 1_001_000;
+const NTSC_FRAME_DEN: u128 = 30;
+
+/// Where an inverse telecine of a source whose first frame is at
+/// `first_frame_us` reads from to make its frames from `trim_us` on. A
+/// constant 30000/1001 source's frame `k` is at `first_frame_us + k ·
+/// 1001/30000 s`, and decimation keeps 4 frames of each 5 counted from the
+/// first, so a run that starts on a cycle's first frame, one cycle early,
+/// decides each later cycle as a run from the start does.
+pub fn telecine_resume(first_frame_us: u64, trim_us: u64) -> Option<TelecineResume> {
+    let since = trim_us.checked_sub(first_frame_us).unwrap_or(0) as u128;
+    let cycle = since * NTSC_FRAME_DEN / (5 * NTSC_FRAME_NUM_US);
+    let before = cycle.saturating_sub(1);
+    let source_frame = before * 5;
+    let at = first_frame_us as u128 + source_frame * NTSC_FRAME_NUM_US / NTSC_FRAME_DEN;
+    let half = NTSC_FRAME_NUM_US / NTSC_FRAME_DEN / 2;
+    Some(TelecineResume {
+        read_from_us: u64::try_from(at.saturating_sub(half)).ok()?,
+        source_frame: u64::try_from(source_frame).ok()?,
+        output_frame: u64::try_from(before * 4).ok()?,
+    })
+}
+
+/// What a pass does with a source whose pictures are made of fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fields {
+    /// The worker reads samples of the source first
+    /// ([`crate::field_scan`]) and treats it by what they show: a hard
+    /// telecine is inverse telecined, interlaced or mixed pictures are
+    /// deinterlaced, and progressive pictures are left alone. The pass
+    /// then runs as if it had named that treatment.
+    Measure {
+        /// The source's duration, which places the samples.
+        duration_us: u64,
+    },
+    /// Every frame is deinterlaced into one frame per field (`bwdif`):
+    /// 59.94 or 50 frames a second from 29.97 or 25, each at its field's
+    /// own time.
+    Deinterlace,
+    /// A hard telecine back to its film frames: fields are matched into
+    /// whole frames (`fieldmatch`), a frame left combed is deinterlaced
+    /// (`yadif`), and the repeated frame of each cycle of five is dropped
+    /// (`decimate`), giving 24000/1001 frames a second from a constant
+    /// 30000/1001. Output frame `n` is at `first_frame_us + n · 1001/24000
+    /// s`, counted from the source's first frame, so a resumed pass makes
+    /// the same frames at the same times as one that ran from the start.
+    InverseTelecine {
+        /// The time of the source's first decoded frame, as a pass from
+        /// the start reads it.
+        first_frame_us: u64,
+    },
+    /// A treatment a newer core knows and this build does not.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The bit depth of the encoded picture. Chroma subsampling is not part of
@@ -1152,9 +1577,9 @@ pub enum SideTrack {
         #[serde(default, skip_serializing_if = "DefaultFlag::is_keep")]
         default: DefaultFlag,
     },
-    /// A remux pass's LPCM audio stream (Blu-ray `pcm_bluray`, which
-    /// Matroska cannot hold as it is), decoded and encoded losslessly to
-    /// FLAC.
+    /// A remux pass's LPCM audio stream (Blu-ray `pcm_bluray` or DVD
+    /// `pcm_dvd`, which Matroska cannot hold as they are), decoded and
+    /// encoded losslessly to FLAC.
     Lpcm {
         /// The source stream by its container id.
         stream_id: u32,
@@ -1296,9 +1721,16 @@ impl SubtitleCodec {
 /// The ffmpeg encoder a conversion to SRT uses.
 pub const SRT_ENCODER: &str = "subrip";
 
-/// The ffmpeg decoder and encoder an LPCM track's conversion to FLAC uses.
+/// The ffmpeg decoder and encoder an LPCM track's conversion to FLAC uses:
+/// Blu-ray LPCM in MPEG-TS, DVD LPCM in a program stream.
 pub const LPCM_DECODER: &str = "pcm_bluray";
+pub const DVD_LPCM_DECODER: &str = "pcm_dvd";
 pub const FLAC_ENCODER: &str = "flac";
+
+/// The decoder of an LPCM track read from a `format` source.
+pub fn lpcm_decoder(format: SourceFormat) -> &'static str {
+    if format == SourceFormat::Mpeg { DVD_LPCM_DECODER } else { LPCM_DECODER }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1346,6 +1778,27 @@ pub(crate) fn track_outputs(tracks: &[SideTrack]) -> impl Iterator<Item = std::o
 }
 
 impl PassSpec {
+    /// The one [`PassKind::TitleBuild`] pass there is.
+    pub fn title_build() -> Self {
+        Self {
+            source: None,
+            video: None,
+            tracks: Vec::new(),
+            attachments: false,
+            covers: false,
+            threads: None,
+            kind: PassKind::TitleBuild,
+            audio_arguments: Vec::new(),
+            length_us: None,
+            compare: None,
+            disc_read: None,
+            title_read: None,
+            stills: None,
+            preview_clip: None,
+            menu_text: None,
+        }
+    }
+
     /// The side stream's layout: for each of [`Self::tracks`], in order,
     /// the indexes of the output streams it gives. Every track gives one,
     /// except [`SideTrack::Truehd`], which gives two: the TrueHD, then the
@@ -1357,15 +1810,114 @@ impl PassSpec {
         track_outputs(&self.tracks).collect()
     }
 
+    fn validate_optical(&self) -> Result<(), Refusal> {
+        if self.video.is_some()
+            || !self.tracks.is_empty()
+            || self.attachments
+            || self.covers
+            || self.compare.is_some()
+            || self.length_us.is_some()
+            || !self.audio_arguments.is_empty()
+        {
+            return no(codes::SPEC, "disc and preview passes have fixed outputs");
+        }
+        if let Some(read) = &self.disc_read {
+            if !matches!(read.readers.as_slice(), [ReaderKind::FreeMkv] | [ReaderKind::MakeMkv] | [ReaderKind::FreeMkv, ReaderKind::MakeMkv]) {
+                return no(codes::SPEC, "invalid optical reader order");
+            }
+            if read.files.is_empty() || read.files.len() > MAX_DISC_FILES {
+                return no(codes::BOUNDS, "disc file count out of bounds");
+            }
+            let mut paths = std::collections::HashSet::with_capacity(read.files.len());
+            let mut total = 0u64;
+            for file in &read.files {
+                if !disc_stream_file(&file.path) || !paths.insert(file.path.to_ascii_lowercase()) {
+                    return no(codes::SPEC, "invalid or repeated disc stream path");
+                }
+                let Some(sum) = total.checked_add(file.length) else {
+                    return no(codes::BOUNDS, "disc file length overflow");
+                };
+                total = sum;
+            }
+        }
+        if let Some(read) = &self.title_read
+            && !read.within()
+        {
+            return no(codes::BOUNDS, "disc titles out of bounds, unknown or repeated");
+        }
+        if let Some(stills) = &self.stills {
+            if stills.frames.is_empty()
+                || stills.frames.len() > MAX_STILL_FRAMES
+                || stills.frames.iter().any(|t| *t > MAX_TIME_US)
+                || stills.frames.windows(2).any(|w| w[0] >= w[1])
+                || stills.tile.is_some_and(|cols| !(1..=MAX_SHEET_FRAMES as u32).contains(&cols))
+                || (stills.tile.is_none() && stills.frames.len() != 1)
+            {
+                return no(codes::BOUNDS, "invalid preview frames or tile width");
+            }
+            let (columns, rows) = stills.layout();
+            if (columns * rows) as usize > MAX_SHEET_FRAMES {
+                return no(codes::BOUNDS, format!("a sheet of {columns} by {rows} holds more than {MAX_SHEET_FRAMES} frames"));
+            }
+            if stills.width.is_some_and(|w| w % 2 != 0 || !(MIN_STILL_WIDTH..=MAX_SCALE_SIDE).contains(&w)) {
+                return no(codes::BOUNDS, "a still width out of bounds");
+            }
+            if let Some(t) = stills.tonemap {
+                t.validate_source()?;
+            }
+        }
+        if let Some(text) = &self.menu_text {
+            if !text.within() {
+                return no(codes::BOUNDS, "menu pictures or areas out of bounds");
+            }
+            for frame in &text.frames {
+                if frame.source.seek_cs != 0 || frame.source.probe.is_some() {
+                    return no(codes::SPEC, "a menu's clip is read from its start");
+                }
+                frame.source.validate()?;
+            }
+            if self.source.is_none_or(|s| s.format != crate::menu_text::Reel::FORMAT) {
+                return no(codes::FORMAT, "a menu's pictures come as one reel");
+            }
+        }
+        if let Some(clip) = self.preview_clip {
+            if !(1..=MAX_PREVIEW_CLIP_US).contains(&clip.length) || clip.start > MAX_TIME_US - clip.length {
+                return no(codes::BOUNDS, "preview clip out of bounds");
+            }
+            if let Some(t) = clip.tonemap {
+                t.validate_source()?;
+            }
+        }
+        Ok(())
+    }
+
     /// What the translator cannot write correctly: kinds this worker does
     /// not know, settings the encoder does not take, contradictory fields,
     /// and values ffmpeg would read differently than the spec means. A pass
     /// that passes this translates for every dialect that has its encoder
     /// and decode path.
     pub fn validate(&self) -> Result<(), Refusal> {
-        if self.source.format.demuxer().is_none() {
-            return no(codes::FORMAT, "a source format this worker does not know");
+        if self.disc_read.is_some() != (self.kind == PassKind::DiscRead)
+            || self.title_read.is_some() != (self.kind == PassKind::DiscTitleRead)
+            || self.stills.is_some() != (self.kind == PassKind::Stills)
+            || self.preview_clip.is_some() != (self.kind == PassKind::PreviewClip)
+            || self.menu_text.is_some() != (self.kind == PassKind::MenuText)
+        {
+            return no(codes::SPEC, "pass kind and optical data disagree");
         }
+        if self.kind.is_drive() {
+            if self.source.is_some() || self.threads.is_some() {
+                return no(codes::SPEC, "a drive pass cannot take a file source or encoder threads");
+            }
+            return self.validate_optical();
+        }
+        if self.kind == PassKind::TitleBuild {
+            return if *self == Self::title_build() { Ok(()) } else { no(codes::SPEC, "a title build carries nothing of a pass") };
+        }
+        let Some(source) = self.source else {
+            return no(codes::SPEC, "missing pass source");
+        };
+        source.validate()?;
         match self.kind {
             PassKind::Transcode => {
                 if let Some(t) = self.tracks.iter().find(|t| matches!(t, SideTrack::Lpcm { .. } | SideTrack::Truehd { .. })) {
@@ -1373,8 +1925,18 @@ impl PassSpec {
                     return Err(Refusal::new(codes::REMUX, "LPCM and TrueHD tracks belong to a remux pass").with_stream(stream));
                 }
             }
-            PassKind::Remux => self.validate_remux()?,
+            PassKind::Remux => self.validate_remux(source)?,
             PassKind::Compare => self.validate_compare()?,
+            PassKind::Stills | PassKind::PreviewClip | PassKind::MenuText => {
+                if source.seek_cs != 0 || source.probe.is_some() || self.threads.is_some_and(|n| !(1..=MAX_THREADS).contains(&n)) {
+                    return no(codes::SPEC, "invalid preview source or thread limit");
+                }
+                return self.validate_optical();
+            }
+            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => {
+                return no(codes::SPEC, "unexpected drive pass");
+            }
+            PassKind::TitleBuild => return no(codes::SPEC, "unexpected title build"),
             PassKind::Unknown => return no(codes::SPEC, "a pass kind this worker does not know"),
         }
         if self.compare.is_some() && self.kind != PassKind::Compare {
@@ -1391,7 +1953,7 @@ impl PassSpec {
                     .with_stream(t.source_stream().unwrap_or_default()));
             }
             (None, false) => return no(codes::EXPERT_ARGUMENTS, "audio arguments with no audio track to encode"),
-            (Some(t), false) if self.source.seek_cs > 0 => {
+            (Some(t), false) if source.seek_cs > 0 => {
                 // Its pieces would join where the encoder restarted.
                 return Err(
                     Refusal::new(codes::BOUNDS, "a track encoded by audio arguments is read from the start").with_stream(t.source_stream().unwrap_or_default())
@@ -1414,25 +1976,62 @@ impl PassSpec {
         if self.covers && self.tracks.is_empty() {
             return no(codes::BOUNDS, "cover pictures travel in the side stream, and the pass has no side tracks");
         }
-        if let Some(p) = self.source.probe
+        if let Some(p) = source.probe
             && (p.duration_us == 0 || p.duration_us > MAX_PROBE_US || !(MIN_PROBE_BYTES..=MAX_PROBE_BYTES).contains(&p.bytes))
         {
             return no(codes::BOUNDS, format!("probe of {}µs and {} bytes is out of bounds", p.duration_us, p.bytes));
         }
-        let by_id = self.source.format.addressable_by_id();
+        // A remux names a program stream's streams by the ids ffmpeg's
+        // demuxer gives them (see `PassKind::Remux`).
+        let by_id = source.format.addressable_by_id() || (self.kind == PassKind::Remux && source.format == SourceFormat::Mpeg);
         let ids = self.video.iter().filter_map(|v| v.stream_id).chain(self.tracks.iter().filter_map(SideTrack::stream_id));
         if !by_id && let Some(id) = ids.into_iter().next() {
-            return Err(
-                Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", self.source.format)).with_stream(id)
-            );
+            return Err(Refusal::new(codes::STREAM_ID, format!("stream id {id}: a {:?} source's streams cannot be named by id", source.format)).with_stream(id));
         }
         if let Some(v) = &self.video {
             v.validate()?;
+            self.validate_fields(v, source)?;
         }
         for t in &self.tracks {
             t.validate()?;
         }
         Ok(())
+    }
+
+    /// A field treatment's place in the pass: a comparison measures its
+    /// source as a job does, and its encode treats the copy, whose timeline
+    /// starts again, from its first frame; an inverse telecine that starts
+    /// part way reads its source from before the cycle it needs
+    /// ([`telecine_resume`]).
+    fn validate_fields(&self, v: &VideoEncode, source: Source) -> Result<(), Refusal> {
+        match v.fields {
+            None => Ok(()),
+            // `bwdif` makes the first frame it sees from that frame alone:
+            // a run that starts part way reads from before its trim. The
+            // seek counts from the source's start and the trim is a source
+            // time, so a seek past the trim is refused here and the margin
+            // the caller leaves covers a start after zero.
+            Some(Fields::Deinterlace) => match v.trim_us {
+                Some(trim) if u64::from(source.seek_cs) * 10_000 >= trim => no(codes::BOUNDS, "a deinterlace's seek is not before its trim"),
+                _ => Ok(()),
+            },
+            Some(Fields::Measure { .. }) => Ok(()),
+            // A comparison's encode reads its copy from the copy's first
+            // frame, with no trim ([`crate::translate_compare`]).
+            Some(Fields::InverseTelecine { .. }) if self.kind == PassKind::Compare => Ok(()),
+            Some(Fields::InverseTelecine { first_frame_us }) => match (v.trim_us, source.seek_cs) {
+                (None, 0) => Ok(()),
+                (None, _) => no(codes::SPEC, "an inverse telecine that seeks starts at a trim"),
+                // The seek counts from the source's start, which is at or
+                // before its first frame; none reads from that start.
+                (Some(trim), seek) => match telecine_resume(first_frame_us, trim) {
+                    Some(_) if seek == 0 => Ok(()),
+                    Some(r) if r.read_from_us >= first_frame_us.saturating_add(u64::from(seek) * 10_000) => Ok(()),
+                    _ => no(codes::BOUNDS, "an inverse telecine's seek is after the cycle before its trim"),
+                },
+            },
+            Some(Fields::Unknown) => no(codes::SPEC, "a field treatment this worker does not know"),
+        }
     }
 
     /// What a comparison cannot do: anything but one video, encoded from a
@@ -1460,16 +2059,17 @@ impl PassSpec {
     }
 
     /// What a remux pass cannot do: anything but copying streams of an
-    /// MPEG-TS source named by id, and LPCM to FLAC.
-    fn validate_remux(&self) -> Result<(), Refusal> {
+    /// MPEG-TS source or an MPEG program stream named by id, and LPCM to
+    /// FLAC.
+    fn validate_remux(&self, source: Source) -> Result<(), Refusal> {
         let refuse = |why: &str| no(codes::REMUX, format!("a remux pass {why}"));
-        if self.source.format != SourceFormat::Mpegts {
-            return refuse("reads an MPEG-TS source only");
+        if !matches!(source.format, SourceFormat::Mpegts | SourceFormat::Mpeg) {
+            return refuse("reads an MPEG-TS source or an MPEG program stream only");
         }
         if self.video.is_some() {
             return refuse("encodes no video");
         }
-        if self.source.seek_cs != 0 {
+        if source.seek_cs != 0 {
             return refuse("reads its source from the start");
         }
         if self.attachments || self.covers {
@@ -1483,6 +2083,8 @@ impl PassSpec {
                 SideTrack::Copy { drop_before: Some(_), .. } => Some("drops no packets"),
                 SideTrack::Copy { subtitle: Some(Subtitle { action, .. }), .. } if *action != SubtitleAction::Copy => Some("converts no subtitle"),
                 SideTrack::Opus { .. } | SideTrack::Audio { .. } => Some("encodes no audio but LPCM to FLAC"),
+                // A program stream carries no HDMV TrueHD.
+                SideTrack::Truehd { .. } if source.format == SourceFormat::Mpeg => Some("reads TrueHD from MPEG-TS only"),
                 SideTrack::Copy { .. } | SideTrack::Lpcm { .. } | SideTrack::Truehd { .. } | SideTrack::Unknown => None,
             };
             if let Some(why) = why {
@@ -1724,7 +2326,9 @@ impl Tonemap {
         self.peak_nits.unwrap_or(DEFAULT_TONEMAP_PEAK_NITS)
     }
 
-    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+    /// What a tone map refuses whatever it is applied to: a source it
+    /// cannot map, and a peak out of bounds.
+    fn validate_source(self) -> Result<(), Refusal> {
         match self.source {
             TonemapSource::Pq | TonemapSource::Hlg => {}
             TonemapSource::DolbyVisionProfile5 => return no(codes::TONEMAP, "Dolby Vision profile 5 has no HDR10 base to tone map"),
@@ -1735,6 +2339,11 @@ impl Tonemap {
         {
             return no(codes::BOUNDS, format!("a tone map peak of {p} cd/m² is out of bounds"));
         }
+        Ok(())
+    }
+
+    fn validate(self, v: &VideoEncode) -> Result<(), Refusal> {
+        self.validate_source()?;
         if v.hdr.is_some() || v.dolby_vision || v.dolby_vision_dual_layer {
             return no(codes::TONEMAP, "a tone-mapped picture is SDR: no HDR metadata or Dolby Vision");
         }
@@ -1806,6 +2415,25 @@ impl VideoEncode {
         }
         if let Some(args) = &self.expert {
             self.validate_expert(args)?;
+        }
+        if let Some(f) = self.fields {
+            match f {
+                Fields::Measure { duration_us } if duration_us == 0 || duration_us >= MAX_TIME_US => {
+                    return no(codes::BOUNDS, "the source's duration for its field samples is out of bounds");
+                }
+                Fields::InverseTelecine { first_frame_us } if first_frame_us >= MAX_TIME_US => {
+                    return no(codes::BOUNDS, "the source's first frame time is out of bounds");
+                }
+                Fields::Measure { .. } | Fields::Deinterlace | Fields::InverseTelecine { .. } => {}
+                Fields::Unknown => return no(codes::SPEC, "a field treatment this worker does not know"),
+            }
+            if self.expert.is_some() {
+                return no(codes::SPEC, "a field treatment is not combined with Expert arguments");
+            }
+            if !matches!(self.decode, Decode::Software) {
+                // The field filters run on frames in memory.
+                return params("a field treatment needs frames decoded in software");
+            }
         }
         match &self.decode {
             Decode::Software => {}

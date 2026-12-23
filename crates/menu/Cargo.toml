@@ -1,0 +1,20 @@
+[package]
+name = "scryer-transcode-menu"
+description = "Pictures of a Blu-ray disc's HDMV menu pages and buttons, from mediaprobe's menu reader."
+version.workspace = true
+edition.workspace = true
+# mediaprobe needs 1.97.1.
+rust-version = "1.97.1"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The menu's data types only: they need no mediaprobe feature, so linking
+# this crate does not turn on the parser where only the disc reader is used.
+mediaprobe = { version = "0.5.0", default-features = false }
+png = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

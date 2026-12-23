@@ -597,9 +597,10 @@ fn format_names(text: &str, want: char) -> Vec<String> {
         .collect()
 }
 
-/// `-filters`: ` TS aap  AA->A  Apply ...`.
+/// `-filters`: ` TS aap  AA->A  Apply ...`. A row is known by its pads:
+/// releases before 8.1 print no line of dashes after the legend.
 fn filter_names(text: &str) -> Vec<String> {
-    after_rule(text)
+    text.lines()
         .filter_map(|l| {
             let mut t = l.split_whitespace();
             let (_flags, name, io) = (t.next()?, t.next()?, t.next()?);
@@ -953,6 +954,45 @@ hevc_vaapi AVOptions:
         assert_eq!(protocol_names(protocols), (vec!["async".into(), "file".into(), "pipe".into()], vec!["file".into(), "pipe".into(), "tee".into()]));
     }
 
+    /// What releases 6 to 9 print around each table: the legends grow and
+    /// lose columns, the line of dashes changes length and, for filters,
+    /// comes only with 8.1. The names are read from each.
+    #[test]
+    fn every_release_shape_of_a_table_reads() {
+        const TWO: &str = " D. = Demuxing supported\n .E = Muxing supported\n";
+        const THREE: &str = " D.. = Demuxing supported\n .E. = Muxing supported\n ..d = Is a device\n";
+        let formats = [
+            ("6", format!("File formats:\n{TWO} --\n D  aa              Audible AA\n  E avif            AVIF\n DE matroska        Matroska\n")),
+            ("7 to 9", format!("Formats:\n{THREE} ---\n D   aa              Audible AA\n  E  avif            AVIF\n DE  matroska        Matroska\n")),
+            ("a longer rule", format!("Formats:\n{THREE} ------\n D   aa              Audible AA\n  E  avif            AVIF\n DE  matroska        Matroska\n")),
+        ];
+        for (release, text) in &formats {
+            assert_eq!(read_muxers(ok(text.as_bytes())).unwrap(), ["avif", "matroska"], "{release}");
+            assert_eq!(read_demuxers(ok(text.as_bytes())).unwrap(), ["aa", "matroska"], "{release}");
+        }
+
+        const PADS: &str =
+            "  A = Audio input/output\n  V = Video input/output\n  N = Dynamic number and/or type of input/output\n  | = Source or sink filter\n";
+        const WITH_COMMANDS: &str = "  T.. = Timeline support\n  .S. = Slice threading\n  ..C = Command support\n";
+        const WITHOUT: &str = "  T. = Timeline support\n  .S = Slice threading\n";
+        let filters = [
+            ("6 and 7", format!("Filters:\n{WITH_COMMANDS}{PADS} TSC scale             V->V       Scale.\n ... buffer            |->V       Buffer.\n")),
+            ("8.0", format!("Filters:\n{WITHOUT}{PADS} TS scale             V->V       Scale.\n .. buffer            |->V       Buffer.\n")),
+            ("8.1 and 9", format!("Filters:\n{WITHOUT}{PADS}  ------\n TS scale             V->V       Scale.\n .. buffer            |->V       Buffer.\n")),
+        ];
+        for (release, text) in &filters {
+            assert_eq!(read_filters(ok(text.as_bytes())).unwrap(), ["scale", "buffer"], "{release}");
+        }
+
+        for rule in [" ------", " -------", " ---"] {
+            let codecs = format!(
+                "Encoders:\n V..... = Video\n .....D = Supports direct rendering method 1\n{rule}\n V....D libaom-av1           libaom AV1 (codec av1)\n"
+            );
+            let names: Vec<String> = read_encoders(ok(codecs.as_bytes())).unwrap().into_iter().map(|e| e.name).collect();
+            assert_eq!(names, ["libaom-av1"], "{rule}");
+        }
+    }
+
     #[test]
     fn configure_flags_keep_features_and_drop_paths() {
         let buildconf = "
@@ -1133,6 +1173,37 @@ libavutil      60. 26.101 / 60. 26.101
         let caps = assemble(FfmpegSource::Operator, &version, l).ffmpeg.capabilities;
         assert_eq!(caps.unavailable, [Listing::Encoders, Listing::Filters, Listing::BuildConf]);
         assert!(caps.encoders.is_empty());
+    }
+
+    /// Previews are made by a build that lists `setpts`, `select`, `tile`, `concat`,
+    /// `libaom-av1`, `rawvideo`, `image2`, `avif` and `matroska`, and by no
+    /// other.
+    #[test]
+    fn previews_follow_the_listed_components() {
+        let version = read_version(ok(VERSION.as_bytes())).unwrap();
+        let filters = "Filters:\n  T.. = Timeline support\n  ------\n .. setpts            V->V       Set PTS for the output video frame.\n TS select            V->N       Select video frames to pass in output.\n .. tile              V->V       Tile several successive frames together.\n .. concat            N->N       Concatenate audio and video streams.\n .. scale             V->V       Scale the input video size.\n";
+        let encoders = "Encoders:\n ------\n V....D libaom-av1           libaom AV1 (codec av1)\n V....D libx264              libx264 H.264 (codec h264)\n V..... rawvideo             raw video\n";
+        let muxers = "File formats:\n D. = Demuxing supported\n .E = Muxing supported\n --\n  E avif            AVIF\n  E image2          image2 sequence\n DE matroska        Matroska\n";
+        let caps = |filters: &str, encoders: &str, muxers: &str| {
+            let mut l = all_read(read_encoders(ok(encoders.as_bytes())), vec![]);
+            l.filters = read_filters(ok(filters.as_bytes()));
+            l.muxers = read_muxers(ok(muxers.as_bytes()));
+            assemble(FfmpegSource::Operator, &version, l).ffmpeg.capabilities
+        };
+        assert!(caps(filters, encoders, muxers).makes_previews());
+        assert!(!caps(&filters.replace(" tile ", " tilex "), encoders, muxers).makes_previews());
+        assert!(!caps(&filters.replace(" select ", " aselect "), encoders, muxers).makes_previews());
+        assert!(!caps(filters, &encoders.replace(" libaom-av1 ", " libsvtav1 "), muxers).makes_previews());
+        assert!(!caps(filters, encoders, &muxers.replace(" image2 ", " image2pipe ")).makes_previews());
+        assert!(!caps(filters, encoders, &muxers.replace(" avif ", " mov ")).makes_previews());
+        assert!(!caps(&filters.replace(" concat ", " aconcat "), encoders, muxers).makes_previews());
+        assert!(!caps(&filters.replace(" setpts ", " asetpts "), encoders, muxers).makes_previews());
+        assert!(!caps(filters, &encoders.replace(" rawvideo ", " v210 "), muxers).makes_previews());
+        assert!(!caps(filters, encoders, &muxers.replace(" matroska ", " webm ")).makes_previews());
+        let mut unread = all_read(read_encoders(ok(encoders.as_bytes())), vec![]);
+        unread.filters = read_filters(None);
+        unread.muxers = read_muxers(ok(muxers.as_bytes()));
+        assert!(!assemble(FfmpegSource::Operator, &version, unread).ffmpeg.capabilities.makes_previews());
     }
 
     #[test]

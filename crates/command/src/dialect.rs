@@ -218,10 +218,24 @@ fn base_read_failed(level: LogLevel, text: &str) -> bool {
 /// however often the pass runs.
 const X265_DOLBY_VISION_NO_MASTERING: (&str, &str) = ("x265 [error]: Dolby Vision profile - ", " requires Mastering display color volume information");
 
+/// `seek_to_start` in `fftools/ffmpeg_demux.c` logs this at warning level,
+/// in the input's context (`[in#0/mpegts @ 0x...] `), when an input `-ss`
+/// cannot seek; it then reads on from where the input is.
+const INPUT_SEEK_FAILED: &str = "could not seek to position ";
+
 fn base_fault(line: &str) -> Option<&'static str> {
     let line = line.trim_end();
     let (start, end) = X265_DOLBY_VISION_NO_MASTERING;
-    (line.starts_with(start) && line.ends_with(end)).then_some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY)
+    if line.starts_with(start) && line.ends_with(end) {
+        return Some(crate::faults::DOLBY_VISION_NEEDS_MASTERING_DISPLAY);
+    }
+    let (level, text) = base_classify_log(line);
+    let seek_failed = level == LogLevel::Warn
+        && text
+            .strip_prefix("[in#")
+            .and_then(|rest| rest.split_once("] "))
+            .is_some_and(|(context, said)| context.contains(" @ ") && said.starts_with(INPUT_SEEK_FAILED));
+    seek_failed.then_some(crate::faults::INPUT_SEEK_FAILED)
 }
 
 /// ffmpeg 8.1, the floor; 9.1 spells everything the same.
@@ -467,6 +481,21 @@ mod tests {
     /// x265's own refusal of Dolby Vision 8.1 without a mastering display,
     /// as it arrives on ffmpeg's standard error; not other x265 errors and
     /// not ffmpeg's own line that follows it.
+    /// ffmpeg's line for an input `-ss` it could not carry out, as it
+    /// arrives; not the same words at another level or from another context.
+    #[test]
+    fn a_failed_input_seek_is_a_fault() {
+        for v in [V81, V91] {
+            let d = Dialect::for_build(Some(v), Os::Linux).unwrap();
+            assert_eq!(d.fault("[in#0/mpegts @ 0x579942a54d00] [warning] could not seek to position 4799.000"), Some(crate::faults::INPUT_SEEK_FAILED));
+            assert_eq!(d.fault("[in#1/mpeg @ 0x1] [warning] could not seek to position 12.500\r"), Some(crate::faults::INPUT_SEEK_FAILED));
+            assert_eq!(d.fault("[in#0/mpegts @ 0x1] [info] could not seek to position 4799.000"), None);
+            assert_eq!(d.fault("[out#0/mp4 @ 0x1] [warning] could not seek to position 1.000"), None);
+            assert_eq!(d.fault("[warning] could not seek to position 1.000"), None);
+            assert_eq!(d.fault("[in#0/mpegts @ 0x1] [warning] Could not find codec parameters for stream 5"), None);
+        }
+    }
+
     #[test]
     fn x265_refusing_dolby_vision_without_a_mastering_display_is_a_fault() {
         for v in [V81, V91] {

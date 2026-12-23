@@ -661,7 +661,7 @@ fn avi_b_frame_source_from_its_start_writes_every_frame_once() {
     let first = Restart::first(&shape);
     let args = pass_args(&preset, &shape, &[], 0.0, &first, None);
     let video = args.video.as_ref().unwrap();
-    assert_eq!((video.trim_us, video.key_frames_us.len(), video.cuts_us.len(), args.source.seek_cs), (None, 0, 0, 0));
+    assert_eq!((video.trim_us, video.key_frames_us.len(), video.cuts_us.len(), args.source.as_ref().unwrap().seek_cs), (None, 0, 0, 0));
     guarded(&args);
     let segments = segment_frame_numbers(&args, &src);
     assert_eq!(segments, vec![(0..150).collect::<Vec<i64>>()]);

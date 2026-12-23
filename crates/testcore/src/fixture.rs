@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use scryer_transcode_command::{
     Codecs, Command as PassCommand, Dialect, PassContext, PassSpec, RateControl, Refusal, SEGMENT_LIST, SEGMENT_PATTERN, STDOUT, VideoEncoder, X265Speed,
 };
+use scryer_transcode_link::listings::{Query, read_decoders, read_version};
 
+use crate::caps;
 use crate::compose::Quality;
 
 /// A fresh, empty folder under the system temporary folder.
@@ -63,31 +65,23 @@ pub fn ffmpeg_under_test() -> Option<PathBuf> {
 /// The release of the ffmpeg under test, read as the worker reads it.
 /// `None` without one or for a build from git.
 pub fn ffmpeg_release() -> Option<scryer_transcode_link::checkin::FfmpegRelease> {
-    let out = Command::new(ffmpeg_under_test()?).args(["-hide_banner", "-version"]).output().ok()?;
-    scryer_transcode_link::checkin::FfmpegRelease::from_version_line(String::from_utf8_lossy(&out.stdout).lines().next()?)
+    caps::listed(&ffmpeg_under_test()?, Query::Version, read_version).ok()?.release()
 }
 
-/// The encoders an ffmpeg lists, by name.
+/// The encoders an ffmpeg lists, by name, read as the worker reads them.
 pub fn encoders(ffmpeg: &Path) -> Vec<String> {
-    listing(ffmpeg, "-encoders")
+    caps::encoders(ffmpeg).unwrap_or_else(|e| panic!("the encoders of {}: {e:?}", ffmpeg.display()))
 }
 
 /// The decoders an ffmpeg lists, by name.
 pub fn decoders(ffmpeg: &Path) -> Vec<String> {
-    listing(ffmpeg, "-decoders")
+    let listed = caps::listed(ffmpeg, Query::Decoders, read_decoders);
+    listed.unwrap_or_else(|e| panic!("the decoders of {}: {e:?}", ffmpeg.display())).into_iter().map(|d| d.name).collect()
 }
 
-/// The filters an ffmpeg lists, read as the worker reads them.
+/// The filters an ffmpeg lists.
 pub fn filters(ffmpeg: &Path) -> Vec<String> {
-    use scryer_transcode_link::listings::{Output, read_filters};
-    let out = Command::new(ffmpeg).args(["-hide_banner", "-filters"]).output().unwrap_or_else(|e| panic!("ffmpeg -filters: {e}"));
-    read_filters(Some(Output { success: out.status.success(), stdout: &out.stdout })).expect("the filter listing")
-}
-
-/// `-encoders` and `-decoders` print the same table.
-fn listing(ffmpeg: &Path, which: &str) -> Vec<String> {
-    let out = Command::new(ffmpeg).args(["-hide_banner", which]).output().unwrap_or_else(|e| panic!("ffmpeg {which}: {e}"));
-    crate::caps::encoder_names(&String::from_utf8_lossy(&out.stdout))
+    caps::filters(ffmpeg).unwrap_or_else(|e| panic!("the filters of {}: {e:?}", ffmpeg.display()))
 }
 
 /// Which of `wanted` the fixture ffmpeg and the ffmpeg under test lack,
@@ -147,13 +141,14 @@ pub fn video_encoder_under_test() -> VideoEncoder {
 fn video_encoder_name_under_test() -> String {
     let bin = ffmpeg_under_test().expect("no ffmpeg under test");
     let have = encoders(&bin);
-    let pick =
-        match std::env::var("SCRYER_TX_E2E_ENCODER") {
-            Ok(e) if !e.is_empty() => e,
-            _ => crate::caps::VIDEO_ENCODERS.iter().find(|e| have.iter().any(|h| h == *e)).map(|e| e.to_string()).unwrap_or_else(|| {
-                panic!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), crate::caps::VIDEO_ENCODERS.join(", "))
-            }),
-        };
+    let pick = match std::env::var("SCRYER_TX_E2E_ENCODER") {
+        Ok(e) if !e.is_empty() => e,
+        _ => caps::VIDEO_ENCODERS
+            .iter()
+            .find(|e| have.iter().any(|h| h == *e))
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| panic!("the ffmpeg under test ({}) has none of the video encoders {}", bin.display(), caps::VIDEO_ENCODERS.join(", "))),
+    };
     assert!(have.contains(&pick), "the ffmpeg under test ({}) has no {pick} encoder", bin.display());
     pick
 }
@@ -162,6 +157,31 @@ fn run_with(bin: Option<PathBuf>, role: &str, args: &[String]) {
     let bin = bin.unwrap_or_else(|| panic!("no {role} ffmpeg"));
     let out = Command::new(&bin).args(["-hide_banner", "-nostdin", "-y", "-v", "error"]).args(args).output().unwrap();
     assert!(out.status.success(), "{role} ffmpeg {} {args:?}: {}", bin.display(), String::from_utf8_lossy(&out.stderr));
+}
+
+/// A moving picture for sources made of fields: the lavfi `gradients`
+/// source, `size` at `rate`, its options open for the caller to extend
+/// (`:d=`, filters after a `,`). `gradients` draws its colours at random
+/// unless given ("random" is their default, whatever the seed) and places
+/// its line at random unless seeded, so both are pinned: every run reads the
+/// same picture. The colours are far apart in brightness, which is what
+/// `idet` compares, so its verdicts sit well clear of the field scan's
+/// thresholds.
+pub fn moving_picture(size: &str, rate: &str) -> String {
+    format!("gradients=s={size}:r={rate}:speed=0.05:n=4:seed=1:c0=0x102080:c1=0xf0e040:c2=0x30a050:c3=0xe04090")
+}
+
+/// The fixture ffmpeg's output options for an MPEG-2 source made of fields:
+/// coded as interlaced frames, top field first, unless `progressive`. One
+/// encoding thread: the slice-threaded `mpeg2video` encoder codes the same
+/// pictures differently from run to run, and a field scan's counts follow
+/// the coding noise.
+pub fn mpeg2_fields(progressive: bool) -> Vec<String> {
+    let mut args = vec!["-c:v", "mpeg2video", "-threads", "1", "-q:v", "3", "-g", "15", "-bf", "2"];
+    if !progressive {
+        args.extend(["-flags", "+ildct+ilme", "-top", "1"]);
+    }
+    args.into_iter().map(str::to_string).collect()
 }
 
 /// Run the fixture ffmpeg; panics with its log on failure.
@@ -203,7 +223,7 @@ pub fn translated_with(spec: &PassSpec, decoders: Codecs, encoders: Codecs) -> R
 
 /// A composed pass as a local ffmpeg command line: the link input becomes
 /// `input`, scratch names land in `scratch`, standard output in `side`.
-/// The worker's own run settings (no stdin, no overwrite, the log level,
+/// The worker's own run settings (no stdin, overwrite or not, the log level,
 /// the protocol list a link input needs) are left to [`run_under_test`].
 pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
     localize(translated(spec), input, scratch, side)
@@ -213,7 +233,8 @@ pub fn local_argv(spec: &PassSpec, input: &Path, scratch: &Path, side: &Path) ->
 pub fn localize(c: PassCommand, input: &Path, scratch: &Path, side: &Path) -> Vec<String> {
     let dialect = local_dialect();
     let mut argv = c.argv;
-    assert_eq!(&argv[..2], ["-nostdin", "-n"]);
+    // A preview run's retry overwrites its first try's files.
+    assert!(argv[0] == "-nostdin" && (argv[1] == "-n" || argv[1] == "-y"), "{argv:?}");
     argv.drain(..2);
     let level = dialect.log_level();
     assert_eq!(&argv[..level.len()], level);

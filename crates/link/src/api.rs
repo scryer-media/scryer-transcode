@@ -10,6 +10,8 @@
 //! GET  /v1/read/{handle}?offset=&length=                              -> 200 bytes, x-crc64-nvme
 //! PUT  /v1/up/{job}/{target}?offset=  block, x-crc64-nvme              -> 204
 //! POST /v1/up/{job}/{target}/finish   UploadFinish                    -> 204 [x-keep-from]
+//! GET  /v1/up/{job}/{target}/chunks?size=&from=&count=                -> 200 chunk window
+//! PUT  /v1/up/{job}/{target}/chunk?size=&index=  chunk, x-blake3      -> 204
 //! POST /v1/crcs/{handle}              CrcQuery                        -> 200 CrcAnswer, x-crc64-nvme
 //! POST /v1/report/{job}/{run}         PassReport                      -> 204
 //! POST /v1/park/{job}                 park::ParkReport                -> 204
@@ -21,7 +23,16 @@
 //! (`LINK_UPLOAD_OFFSET`) also carries `x-received`: the bytes the target
 //! holds in order, so a worker resending after a lost answer or a
 //! reconnect goes on from there.
+//!
+//! The two chunk requests, and the finish that follows them, are described in
+//! [`crate::chunks`].
+//!
+//! The core reads a whole upload back before it answers its finish, so the
+//! answer may take minutes for a large file. The worker waits longer the
+//! larger the file is. A finish sent again meanwhile is refused as
+//! `LINK_BUSY`, and once the file is committed as `LINK_UPLOAD_COMMITTED`.
 
+use crate::chunks::{chunk_count, chunk_span, window_fits};
 use crate::error::{ErrorKind, LinkError};
 
 /// Cache and pre-fetch granularity of the source file.
@@ -40,6 +51,9 @@ pub const MAX_SOURCE_BYTES: u64 = 1 << 50;
 /// Largest video segment index (below) and run number in a target name.
 pub use scryer_transcode_command::spec::MAX_SEGMENTS;
 pub const MAX_RUNS: u32 = 1 << 16;
+/// Disc navigation payload and previews are bounded independently of encodes.
+pub const MAX_NAVIGATION_BYTES: u64 = 256 << 20;
+pub const MAX_PREVIEW_BYTES: u64 = 2 << 30;
 /// Largest job id or handle in a path.
 pub const MAX_ID: usize = 128;
 /// h2 windows: large enough that one READ never stalls on flow control.
@@ -109,13 +123,47 @@ pub fn valid_id(s: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     /// Video segment `index` of run `run`: `r<run>-v<index>`.
-    Video { run: u32, index: u32 },
+    Video {
+        run: u32,
+        index: u32,
+    },
     /// The side stream of run `run`: `r<run>-side`.
-    Side { run: u32 },
+    Side {
+        run: u32,
+    },
     /// The copied source of comparison run `run`: `r<run>-cmp-source`.
-    CompareSource { run: u32 },
+    CompareSource {
+        run: u32,
+    },
     /// The encode of comparison run `run`: `r<run>-cmp-encode`.
-    CompareEncode { run: u32 },
+    CompareEncode {
+        run: u32,
+    },
+    Navigation {
+        run: u32,
+    },
+    /// The menu clips fetched ahead of a read ([`crate::menu_clips`]):
+    /// `r<run>-menu`.
+    MenuClips {
+        run: u32,
+    },
+    Disc {
+        run: u32,
+        index: u32,
+    },
+    Still {
+        run: u32,
+        index: u32,
+    },
+    Clip {
+        run: u32,
+    },
+    /// The MKV of title request `index` of a disc title read:
+    /// `r<run>-t<index>`.
+    Title {
+        run: u32,
+        index: u32,
+    },
 }
 
 impl Target {
@@ -125,6 +173,12 @@ impl Target {
             Self::Side { run } => format!("r{run}-side"),
             Self::CompareSource { run } => format!("r{run}-cmp-source"),
             Self::CompareEncode { run } => format!("r{run}-cmp-encode"),
+            Self::Navigation { run } => format!("r{run}-nav"),
+            Self::MenuClips { run } => format!("r{run}-menu"),
+            Self::Disc { run, index } => format!("r{run}-d{index}"),
+            Self::Still { run, index } => format!("r{run}-s{index}"),
+            Self::Clip { run } => format!("r{run}-clip"),
+            Self::Title { run, index } => format!("r{run}-t{index}"),
         }
     }
 
@@ -136,15 +190,35 @@ impl Target {
             "side" => return Some(Self::Side { run }),
             "cmp-source" => return Some(Self::CompareSource { run }),
             "cmp-encode" => return Some(Self::CompareEncode { run }),
+            "nav" => return Some(Self::Navigation { run }),
+            "menu" => return Some(Self::MenuClips { run }),
+            "clip" => return Some(Self::Clip { run }),
             _ => {}
         }
-        let index = small(what.strip_prefix('v')?, MAX_SEGMENTS)?;
-        Some(Self::Video { run, index })
+        if let Some(s) = what.strip_prefix('d') {
+            return Some(Self::Disc { run, index: small(s, scryer_transcode_command::MAX_DISC_FILES as u32)? });
+        }
+        if let Some(s) = what.strip_prefix('t') {
+            return Some(Self::Title { run, index: small(s, scryer_transcode_command::MAX_READ_TITLES as u32)? });
+        }
+        if let Some(s) = what.strip_prefix('s') {
+            return Some(Self::Still { run, index: small(s, MAX_SEGMENTS)? });
+        }
+        Some(Self::Video { run, index: small(what.strip_prefix('v')?, MAX_SEGMENTS)? })
     }
 
     pub fn run(self) -> u32 {
         match self {
-            Self::Video { run, .. } | Self::Side { run } | Self::CompareSource { run } | Self::CompareEncode { run } => run,
+            Self::Video { run, .. }
+            | Self::Side { run }
+            | Self::CompareSource { run }
+            | Self::CompareEncode { run }
+            | Self::Navigation { run }
+            | Self::MenuClips { run }
+            | Self::Disc { run, .. }
+            | Self::Still { run, .. }
+            | Self::Clip { run }
+            | Self::Title { run, .. } => run,
         }
     }
 }
@@ -178,6 +252,22 @@ pub enum Route {
         job: String,
         target: Target,
     },
+    /// Which of `count` chunks from `from` of a file of `size` bytes the core
+    /// holds ([`crate::chunks`]).
+    HeldChunks {
+        job: String,
+        target: Target,
+        size: u64,
+        from: u32,
+        count: u32,
+    },
+    /// Chunk `index` of a file of `size` bytes ([`crate::chunks`]).
+    UploadChunk {
+        job: String,
+        target: Target,
+        size: u64,
+        index: u32,
+    },
     Crcs {
         handle: String,
     },
@@ -192,6 +282,12 @@ pub enum Route {
     },
     /// A metrics snapshot ([`crate::metrics::MetricsSnapshot`]).
     Metrics,
+    /// Part of an announced key file ([`crate::keys`]).
+    KeyFile {
+        id: String,
+        offset: u64,
+        length: u64,
+    },
 }
 
 impl Route {
@@ -205,18 +301,29 @@ impl Route {
             Self::Read { handle, offset, length } => format!("/v1/read/{handle}?offset={offset}&length={length}"),
             Self::UploadBlock { job, target, offset } => format!("/v1/up/{job}/{}?offset={offset}", target.name()),
             Self::UploadFinish { job, target } => format!("/v1/up/{job}/{}/finish", target.name()),
+            Self::HeldChunks { job, target, size, from, count } => format!("/v1/up/{job}/{}/chunks?size={size}&from={from}&count={count}", target.name()),
+            Self::UploadChunk { job, target, size, index } => format!("/v1/up/{job}/{}/chunk?size={size}&index={index}", target.name()),
             Self::Crcs { handle } => format!("/v1/crcs/{handle}"),
             Self::Report { job, run } => format!("/v1/report/{job}/{run}"),
             Self::Park { job } => format!("/v1/park/{job}"),
             Self::Metrics => "/v1/metrics".into(),
+            Self::KeyFile { id, offset, length } => format!("/v1/keys/{id}?offset={offset}&length={length}"),
         }
     }
 
     pub fn method(&self) -> &'static str {
         match self {
-            Self::Read { .. } => "GET",
-            Self::UploadBlock { .. } => "PUT",
-            _ => "POST",
+            Self::Read { .. } | Self::KeyFile { .. } | Self::HeldChunks { .. } => "GET",
+            Self::UploadBlock { .. } | Self::UploadChunk { .. } => "PUT",
+            Self::CheckIn
+            | Self::Heartbeat
+            | Self::Log
+            | Self::Control
+            | Self::UploadFinish { .. }
+            | Self::Crcs { .. }
+            | Self::Report { .. }
+            | Self::Park { .. }
+            | Self::Metrics => "POST",
         }
     }
 
@@ -261,10 +368,42 @@ impl Route {
                 Self::UploadBlock { job: id(j)?, target: target(t)?, offset }
             }
             ("POST", ["up", j, t, "finish"], None) => Self::UploadFinish { job: id(j)?, target: target(t)? },
+            ("GET", ["up", j, t, "chunks"], Some(q)) => {
+                let (size, from, count) = match query_pairs(q).as_deref() {
+                    Some([("size", s), ("from", f), ("count", c)]) => {
+                        (parse_u64(s).ok_or_else(bad)?, small(f, u32::MAX).ok_or_else(bad)?, small(c, u32::MAX).ok_or_else(bad)?)
+                    }
+                    _ => return Err(bad()),
+                };
+                if !chunk_count(size).is_some_and(|chunks| window_fits(chunks, from, count)) {
+                    return Err(bad());
+                }
+                Self::HeldChunks { job: id(j)?, target: target(t)?, size, from, count }
+            }
+            ("PUT", ["up", j, t, "chunk"], Some(q)) => {
+                let (size, index) = match query_pairs(q).as_deref() {
+                    Some([("size", s), ("index", i)]) => (parse_u64(s).ok_or_else(bad)?, small(i, u32::MAX).ok_or_else(bad)?),
+                    _ => return Err(bad()),
+                };
+                if chunk_span(size, index).is_none() {
+                    return Err(bad());
+                }
+                Self::UploadChunk { job: id(j)?, target: target(t)?, size, index }
+            }
             ("POST", ["crcs", h], None) => Self::Crcs { handle: id(h)? },
             ("POST", ["report", j, r], None) => Self::Report { job: id(j)?, run: small(r, MAX_RUNS).ok_or_else(bad)? },
             ("POST", ["park", j], None) => Self::Park { job: id(j)? },
             ("POST", ["metrics"], None) => Self::Metrics,
+            ("GET", ["keys", k], Some(q)) => {
+                let (offset, length) = match query_pairs(q).as_deref() {
+                    Some([("offset", o), ("length", l)]) => (parse_u64(o).ok_or_else(bad)?, parse_u64(l).ok_or_else(bad)?),
+                    _ => return Err(bad()),
+                };
+                if length == 0 || length > crate::keys::KEY_FILE_CHUNK || offset >= crate::keys::MAX_KEY_FILE_BYTES {
+                    return Err(bad());
+                }
+                Self::KeyFile { id: id(k)?, offset, length }
+            }
             _ => return Err(bad()),
         };
         Ok(route)
@@ -291,10 +430,19 @@ mod tests {
             Route::UploadFinish { job: "job_1".into(), target: Target::Side { run: 0 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::CompareSource { run: 1 }, offset: 0 },
             Route::UploadFinish { job: "job_1".into(), target: Target::CompareEncode { run: 1 } },
+            Route::UploadBlock { job: "job_1".into(), target: Target::Navigation { run: 2 }, offset: 0 },
+            Route::UploadBlock { job: "job_1".into(), target: Target::MenuClips { run: 2 }, offset: 0 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::Disc { run: 3, index: 99_999 } },
+            Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },
+            Route::UploadFinish { job: "job_1".into(), target: Target::Title { run: 6, index: 255 } },
+            Route::HeldChunks { job: "job_1".into(), target: Target::Disc { run: 3, index: 0 }, size: 1 << 40, from: 16384, count: 16384 },
+            Route::UploadChunk { job: "job_1".into(), target: Target::Title { run: 3, index: 1 }, size: (4 << 20) + 1, index: 1 },
             Route::Crcs { handle: "h".into() },
             Route::Report { job: "job_1".into(), run: 3 },
             Route::Park { job: "job_1".into() },
             Route::Metrics,
+            Route::KeyFile { id: "k-1".into(), offset: 4 << 20, length: crate::keys::KEY_FILE_CHUNK },
         ];
         for r in all {
             assert_eq!(Route::parse(r.method(), &r.path()).unwrap(), r);
@@ -324,8 +472,23 @@ mod tests {
             ("PUT", "/v1/up/j/r0-cmp-other?offset=0"),
             ("PUT", "/v1/up/j/r0-cmp-source-1?offset=0"),
             ("PUT", "/v1/up/j/r0-x?offset=0"),
+            ("PUT", "/v1/up/j/r0-t256?offset=0"),
+            ("PUT", "/v1/up/j/r0-t01?offset=0"),
+            ("PUT", "/v1/up/j/r0-t?offset=0"),
             ("PUT", &format!("/v1/up/j/r0-v1?offset={}", MAX_OUTPUT_BYTES + 1)),
             ("POST", "/v1/up/j/r0-side"),
+            ("PUT", "/v1/up/j/r0-d0/chunk?size=4194304&index=1"),
+            ("PUT", "/v1/up/j/r0-d0/chunk?size=0&index=0"),
+            ("PUT", "/v1/up/j/r0-d0/chunk?index=0&size=1"),
+            ("PUT", "/v1/up/j/r0-d0/chunk?size=1&index=00"),
+            ("PUT", "/v1/up/j/r0-d0/chunk?size=1099511627777&index=0"),
+            ("POST", "/v1/up/j/r0-d0/chunk?size=1&index=0"),
+            ("PUT", "/v1/up/j/r0-d0/chunk"),
+            ("GET", "/v1/up/j/r0-d0/chunks?size=1&from=0&count=2"),
+            ("GET", "/v1/up/j/r0-d0/chunks?size=1&from=0&count=0"),
+            ("GET", "/v1/up/j/r0-d0/chunks?size=1&from=1&count=1"),
+            ("GET", "/v1/up/j/r0-d0/chunks?size=1099511627776&from=0&count=16385"),
+            ("GET", "/v1/up/j/r0-d0/chunks?size=1&count=1"),
             ("POST", "/v1/report/j/00"),
             ("POST", &format!("/v1/report/{}/1", "a".repeat(MAX_ID + 1))),
             ("POST", "/v2/heartbeat"),
@@ -333,6 +496,11 @@ mod tests {
             ("POST", "/v1/metrics?x=1"),
             ("POST", "/v1/park/"),
             ("POST", "/v1/park/a/b"),
+            ("POST", "/v1/keys/k?offset=0&length=1"),
+            ("GET", "/v1/keys/k?offset=0&length=0"),
+            ("GET", &format!("/v1/keys/k?offset=0&length={}", crate::keys::KEY_FILE_CHUNK + 1)),
+            ("GET", &format!("/v1/keys/k?offset={}&length=1", crate::keys::MAX_KEY_FILE_BYTES)),
+            ("GET", "/v1/keys/../k?offset=0&length=1"),
         ] {
             assert!(Route::parse(m, p).is_err(), "{m} {p}");
         }

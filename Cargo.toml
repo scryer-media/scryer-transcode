@@ -1,10 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/command", "crates/link", "crates/run", "crates/worker", "crates/testcore"]
+members = ["crates/command", "crates/link", "crates/matroska-join", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/run", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"
+# The floor of the crates that keep it: command, link and run. The join, menu
+# and optical crates and the worker declare 1.97.1 (mediaprobe), the test
+# core 1.98.
 rust-version = "1.89"
 version = "0.2.4"
 publish = false
@@ -27,17 +30,29 @@ mediaprobe = "0.1.0"
 opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+png = { version = "0.18.1", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false }
 tokio-util = "0.7.20"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 zeroize = "1.9.2"
 
+scryer-matroska-join = { path = "crates/matroska-join" }
 scryer-transcode-command = { path = "crates/command" }
 scryer-transcode-link = { path = "crates/link" }
+scryer-optical-freemkv = { path = "crates/optical-freemkv", default-features = false }
+scryer-transcode-optical = { path = "crates/optical" }
 scryer-transcode-run = { path = "crates/run" }
 scryer-transcode-worker = { path = "crates/worker" }
+
+# libfreemkv takes freemkv-unlock, and freemkv-keysources takes libfreemkv,
+# from crates.io by name and patch them to their git tags; a dependency's
+# patch does not apply here, so they are repeated. Tags v1.8.12, pinned by
+# their revisions; libfreemkv's is the helper's own.
+[patch.crates-io]
+freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", rev = "4ad0f41a2ef3823875609458ac8b8fb3340b42ba" }
+libfreemkv = { git = "https://github.com/freemkv/libfreemkv", rev = "6ee5b5f08b1840db16027378fe93565fa55940ab" }
 
 [profile.release]
 lto = "thin"

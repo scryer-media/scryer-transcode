@@ -137,6 +137,9 @@ pub const COMPARE: &str = "compare";
 pub const H264: &str = "h264";
 /// `VideoEncode.tonemap`.
 pub const TONEMAP: &str = "tonemap";
+/// `VideoEncode.fields`, with the field samples a pass reports
+/// (`PassReport.fields`).
+pub const FIELDS: &str = "fields";
 
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
@@ -198,6 +201,7 @@ pub const ALL: &[&str] = &[
     COMPARE,
     H264,
     TONEMAP,
+    FIELDS,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -224,7 +228,7 @@ impl PassSpec {
                 out.push(f);
             }
         };
-        if self.source.probe.is_some() {
+        if self.source.is_some_and(|s| s.probe.is_some()) {
             add(PROBE);
         }
         if self.threads.is_some() {
@@ -250,6 +254,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.tonemap.is_some()) {
             add(TONEMAP);
+        }
+        if self.video.as_ref().is_some_and(|v| v.fields.is_some()) {
+            add(FIELDS);
         }
         if self.covers {
             add(COVERS);
@@ -377,7 +384,7 @@ mod tests {
     fn a_pass_names_the_fields_it_sets_and_a_worker_without_the_list_reads_none() {
         let mut p = PassSpec {
             threads: None,
-            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+            source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
             video: None,
             tracks: vec![SideTrack::copy(1)],
             attachments: false,
@@ -385,6 +392,11 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            disc_read: None,
+            title_read: None,
+            stills: None,
+            preview_clip: None,
+            menu_text: None,
             compare: None,
         };
         assert!(p.fields_used().is_empty());
@@ -433,12 +445,13 @@ mod tests {
             scale: None,
             tonemap: None,
             dolby_vision_dual_layer: false,
+            fields: None,
             dolby_vision: false,
             expert: None,
         };
         let pass = |video: &VideoEncode| PassSpec {
             threads: None,
-            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+            source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
             video: Some(video.clone()),
             tracks: vec![],
             attachments: false,
@@ -446,6 +459,11 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            disc_read: None,
+            title_read: None,
+            stills: None,
+            preview_clip: None,
+            menu_text: None,
             compare: None,
         };
         assert!(pass(&video).fields_used().is_empty());
@@ -457,7 +475,7 @@ mod tests {
     fn covers_and_videotoolbox_hdr_are_named_and_hdr_elsewhere_is_not() {
         let mut p = PassSpec {
             threads: None,
-            source: Source { format: SourceFormat::Mov, seek_cs: 0, probe: None },
+            source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
             video: None,
             tracks: vec![SideTrack::copy(1)],
             attachments: false,
@@ -465,6 +483,11 @@ mod tests {
             kind: Default::default(),
             audio_arguments: Vec::new(),
             length_us: None,
+            disc_read: None,
+            title_read: None,
+            stills: None,
+            preview_clip: None,
+            menu_text: None,
             compare: None,
         };
         assert_eq!(p.fields_used(), vec![COVERS]);
@@ -496,6 +519,7 @@ mod tests {
                 scale: None,
                 tonemap: None,
                 dolby_vision_dual_layer: false,
+                fields: None,
                 dolby_vision: false,
                 expert: None,
             });

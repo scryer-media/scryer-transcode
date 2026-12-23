@@ -390,6 +390,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         scale: None,
         tonemap: None,
         dolby_vision_dual_layer: false,
+        fields: None,
         dolby_vision: false,
         expert: None,
     });
@@ -438,7 +439,12 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         .collect();
     PassSpec {
         threads: None,
-        source: Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32, probe: None },
+        source: Some(Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32, probe: None, video_codec: None }),
+        disc_read: None,
+        title_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
         video,
         tracks,
         attachments: false,

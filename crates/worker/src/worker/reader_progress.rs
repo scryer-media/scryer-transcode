@@ -1,0 +1,221 @@
+//! What a disc read tells the core of its reader: how far it has read, and
+//! that it has ended.
+//!
+//! The end is told by the reader's own task as it ends, so it does not wait
+//! for a file that goes up meanwhile. A notice can be lost with its link, and
+//! nothing follows the one of the end: it is sent again on the next link
+//! while the run lasts.
+use super::*;
+use scryer_transcode_link::messages::ReaderPhase;
+
+/// The control stream's queue of framed notices, while a session is up.
+pub(super) type NoticeQueue = Arc<Mutex<Option<mpsc::Sender<Bytes>>>>;
+
+/// Send `n` when the control stream is up and its queue has room.
+pub(super) fn send_notice(queue: &Mutex<Option<mpsc::Sender<Bytes>>>, log: &Logger, n: &Notice) {
+    let frame = match encode_notice(n) {
+        Ok(f) => f,
+        Err(e) => return log.warn("worker::link", format!("notice not sent: {e}")),
+    };
+    let sent = queue.locked().as_ref().is_some_and(|q| q.try_send(frame).is_ok());
+    if !sent {
+        log.warn("worker::link", "notice not sent: the control stream is down or its queue is full");
+    }
+}
+
+/// The reader of a job's current run, as the core is told of it.
+pub(super) struct ReaderProgress {
+    job: String,
+    queue: NoticeQueue,
+    log: Logger,
+    /// Held while a notice is queued, so the core sees them in order.
+    told: Mutex<Option<Told>>,
+    /// How many readers have begun: the next one's number.
+    begun: AtomicU64,
+}
+
+/// One reader's start, for its own task to end it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Begun(u64);
+
+struct Told {
+    /// Which start this is.
+    begun: Begun,
+    run: u32,
+    /// The furthest the reader said it has read, of `total`.
+    read: u64,
+    total: u64,
+    phase: ReaderPhase,
+    /// The bytes last told while it read, and when.
+    notice: Option<(u64, Instant)>,
+}
+
+impl ReaderProgress {
+    pub(super) fn new(job: String, queue: NoticeQueue, log: Logger) -> Self {
+        Self { job, queue, log, told: Mutex::new(None), begun: AtomicU64::new(0) }
+    }
+
+    /// A reader of `run` starts, to read `total` bytes. The core is told at
+    /// once only when it takes the place of one that ended. A reader of the
+    /// same run whose task has not said it ended yet has ended all the same:
+    /// it is told as finished first, with what it had read.
+    pub(super) fn begin(&self, run: u32, total: u64) -> Begun {
+        let mut told = self.told.locked();
+        if let Some(t) = told.as_mut().filter(|t| t.run == run && t.phase != ReaderPhase::Finished) {
+            t.phase = ReaderPhase::Finished;
+            self.send(t);
+        }
+        let replaces = told.as_ref().is_some_and(|t| t.run == run);
+        let begun = Begun(self.begun.fetch_add(1, Ordering::Relaxed));
+        let now = told.insert(Told { begun, run, read: 0, total, phase: ReaderPhase::Reading, notice: None });
+        if replaces {
+            self.send(now);
+        }
+        begun
+    }
+
+    /// The reader said it has read `read` of `total`: told at most every
+    /// [`PROGRESS_NOTICE_EVERY_SECS`], and at once when that is all of it.
+    pub(super) fn read(&self, read: u64, total: u64) {
+        let mut told = self.told.locked();
+        let Some(t) = told.as_mut() else { return };
+        t.total = total;
+        t.read = t.read.max(read).min(total);
+        let due = t.notice.is_none_or(|(before, at)| t.read > before && (t.read == total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS)));
+        if due {
+            self.send(t);
+            t.notice = Some((t.read, Instant::now()));
+        }
+    }
+
+    /// The reader that began as `begun` has ended, however it did. Said
+    /// after another has begun, it says nothing of that one.
+    pub(super) fn finished_of(&self, begun: Begun) {
+        let mut told = self.told.locked();
+        if let Some(t) = told.as_mut().filter(|t| t.begun == begun && t.phase != ReaderPhase::Finished) {
+            t.phase = ReaderPhase::Finished;
+            self.send(t);
+        }
+    }
+
+    /// The current reader has ended, however it did.
+    pub(super) fn finished(&self) {
+        let mut told = self.told.locked();
+        if let Some(t) = told.as_mut().filter(|t| t.phase != ReaderPhase::Finished) {
+            t.phase = ReaderPhase::Finished;
+            self.send(t);
+        }
+    }
+
+    /// A new link is up: tell it of `run`'s reader when that has ended.
+    pub(super) fn tell_finished_again(&self, run: u32) {
+        let told = self.told.locked();
+        if let Some(t) = told.as_ref().filter(|t| t.run == run && t.phase == ReaderPhase::Finished) {
+            self.send(t);
+        }
+    }
+
+    fn send(&self, t: &Told) {
+        let notice = Notice::PassProgress {
+            job: self.job.clone(),
+            run: t.run,
+            encoded_us: 0,
+            read_bytes: Some(t.read),
+            total_bytes: Some(t.total),
+            reader_phase: Some(t.phase),
+        };
+        send_notice(&self.queue, &self.log, &notice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scryer_transcode_link::messages::NoticeReader;
+
+    fn rig() -> (ReaderProgress, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel(8);
+        (ReaderProgress::new("j".into(), Arc::new(Mutex::new(Some(tx))), Logger::quiet()), rx)
+    }
+
+    /// Every notice sent so far, as its bytes and the reader's phase.
+    fn said(rx: &mut mpsc::Receiver<Bytes>) -> Vec<(u64, u64, ReaderPhase)> {
+        let mut reader = NoticeReader::default();
+        while let Ok(frame) = rx.try_recv() {
+            reader.feed(&frame);
+        }
+        std::iter::from_fn(|| reader.next_notice().unwrap())
+            .map(|n| match n {
+                Notice::PassProgress { read_bytes: Some(read), total_bytes: Some(total), reader_phase: Some(phase), .. } => (read, total, phase),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A reader that ends short of its total is told as ended, once, with
+    /// what it had read.
+    #[test]
+    fn a_reader_that_ends_short_is_told_as_finished() {
+        use ReaderPhase::*;
+        let (p, mut rx) = rig();
+        p.begin(1, 100);
+        assert_eq!(said(&mut rx), [], "nothing is read yet");
+        p.read(10, 100);
+        // Not due for a notice of its own.
+        p.read(97, 100);
+        p.finished();
+        p.finished();
+        assert_eq!(said(&mut rx), [(10, 100, Reading), (97, 100, Finished)]);
+        // One that said nothing of its progress, and one that said too much.
+        p.begin(2, 100);
+        p.finished();
+        p.begin(3, 100);
+        p.read(120, 100);
+        p.finished();
+        assert_eq!(said(&mut rx), [(0, 100, Finished), (100, 100, Reading), (100, 100, Finished)]);
+    }
+
+    #[test]
+    fn the_next_reader_of_a_run_is_reading_again() {
+        use ReaderPhase::*;
+        let (p, mut rx) = rig();
+        p.begin(1, 100);
+        p.finished();
+        p.begin(1, 100);
+        assert_eq!(said(&mut rx), [(0, 100, Finished), (0, 100, Reading)]);
+    }
+
+    /// A reader's task that says it ended only after the next reader began
+    /// ends its own reader and not the next.
+    #[test]
+    fn an_end_said_late_does_not_end_the_next_reader() {
+        use ReaderPhase::*;
+        let (p, mut rx) = rig();
+        let first = p.begin(1, 100);
+        p.read(10, 100);
+        let second = p.begin(1, 120);
+        p.finished_of(first);
+        p.read(50, 120);
+        assert_eq!(said(&mut rx), [(10, 100, Reading), (10, 100, Finished), (0, 120, Reading), (50, 120, Reading)]);
+        p.finished_of(second);
+        assert_eq!(said(&mut rx), [(50, 120, Finished)]);
+    }
+
+    /// The end that was told to no link is told to the next one, for the run
+    /// it is of and no other.
+    #[test]
+    fn an_end_no_link_heard_is_told_to_the_next() {
+        let (p, _) = rig();
+        *p.queue.locked() = None;
+        p.begin(1, 100);
+        p.read(97, 100);
+        p.tell_finished_again(1);
+        p.finished();
+        let (tx, mut rx) = mpsc::channel(8);
+        *p.queue.locked() = Some(tx);
+        p.tell_finished_again(2);
+        assert_eq!(said(&mut rx), []);
+        p.tell_finished_again(1);
+        assert_eq!(said(&mut rx), [(97, 100, ReaderPhase::Finished)]);
+    }
+}

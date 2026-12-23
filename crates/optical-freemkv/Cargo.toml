@@ -1,0 +1,33 @@
+[package]
+name = "scryer-optical-freemkv"
+description = "The worker's FreeMKV disc reader: a helper that copies a disc's decrypted file tree with libfreemkv and reports it as JSON lines."
+version.workspace = true
+edition.workspace = true
+# libfreemkv and freemkv-unlock need 1.88; the workspace's floor is above it.
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The helper links the library only when built for shipping:
+# `cargo build --release -p scryer-optical-freemkv --features library`.
+# Without the feature the crate holds the event format and the helper's
+# logic, which the worker and the tests use, and pulls in no library.
+[[bin]]
+name = "scryer-optical-freemkv"
+path = "src/main.rs"
+required-features = ["library"]
+
+[features]
+library = ["dep:libfreemkv", "dep:freemkv-keysources"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Tag v1.8.12, pinned by its revision. Its ripping feature, which holds the
+# tree extraction, needs freemkv-unlock, pinned in the workspace's patch.
+libfreemkv = { git = "https://github.com/freemkv/libfreemkv", rev = "6ee5b5f08b1840db16027378fe93565fa55940ab", optional = true }
+# Tag v1.8.12, pinned by its revision. Only its key-file source is used,
+# over the file given as `--keydb`; nothing of its online source or keydb
+# download is called.
+freemkv-keysources = { git = "https://github.com/freemkv/freemkv-keysources", rev = "8a06302e9bf5a27f86f39b9c81fe43793e77babf", optional = true }

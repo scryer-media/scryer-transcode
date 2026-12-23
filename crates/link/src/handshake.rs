@@ -346,7 +346,41 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
             let detail = format!("the core refused the hello; it speaks link protocols {} to {}", r.min, r.current);
             return Err(match kind {
                 ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew => LinkError::with_protocol(kind, detail, ours, r),
-                _ => LinkError::new(kind, detail),
+                ErrorKind::TokenUnknown
+                | ErrorKind::TokenUsed
+                | ErrorKind::TokenExpired
+                | ErrorKind::WorkerRevoked
+                | ErrorKind::WorkerUnknown
+                | ErrorKind::Signature
+                | ErrorKind::CoreFingerprint
+                | ErrorKind::CoreKeyChanged
+                | ErrorKind::Busy
+                | ErrorKind::Protocol
+                | ErrorKind::Timeout
+                | ErrorKind::Io
+                | ErrorKind::PushJsonTooLarge
+                | ErrorKind::PushAttachmentTooLarge
+                | ErrorKind::PushMalformed
+                | ErrorKind::BodyTooLarge
+                | ErrorKind::Stream
+                | ErrorKind::LogRecordTooLarge
+                | ErrorKind::LogBatchTooLarge
+                | ErrorKind::LogRate
+                | ErrorKind::CheckinInvalid
+                | ErrorKind::TextUnprintable
+                | ErrorKind::ReportInvalid
+                | ErrorKind::LeaseUnknown
+                | ErrorKind::UploadOffset
+                | ErrorKind::UploadQuota
+                | ErrorKind::UploadMismatch
+                | ErrorKind::UploadCommitted
+                | ErrorKind::LogQuota
+                | ErrorKind::CheckinMismatch
+                | ErrorKind::NoticeInvalid
+                | ErrorKind::ChunkMismatch
+                | ErrorKind::UploadIncomplete
+                | ErrorKind::StoreFull
+                | ErrorKind::StoreFailed => LinkError::new(kind, detail),
             });
         }
         return Err(proto_err("a hello refusal that the pinned core did not sign"));

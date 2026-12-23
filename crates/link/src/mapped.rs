@@ -130,6 +130,74 @@ pub mod codes {
         &[INVALID, IN_SCRATCH, NOT_FOUND, NOT_A_FILE, PERMISSION_DENIED, SIZE_DIFFERS, SAMPLE_DIFFERS, IO_ERROR, TIMED_OUT, READ_FAILED, FAILED_EARLIER];
 }
 
+/// One of [`codes`], typed: why a mapped source is not used, or why its read
+/// failed. Its wire form is the code and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MappedFault {
+    /// [`codes::INVALID`].
+    Invalid,
+    /// [`codes::IN_SCRATCH`].
+    InScratch,
+    /// [`codes::NOT_FOUND`].
+    NotFound,
+    /// [`codes::NOT_A_FILE`].
+    NotAFile,
+    /// [`codes::PERMISSION_DENIED`].
+    PermissionDenied,
+    /// [`codes::SIZE_DIFFERS`].
+    SizeDiffers,
+    /// [`codes::SAMPLE_DIFFERS`].
+    SampleDiffers,
+    /// [`codes::IO_ERROR`].
+    IoError,
+    /// [`codes::TIMED_OUT`].
+    TimedOut,
+    /// [`codes::READ_FAILED`].
+    ReadFailed,
+    /// [`codes::FAILED_EARLIER`].
+    FailedEarlier,
+}
+
+impl MappedFault {
+    /// Every fault this build knows.
+    pub const ALL: &[MappedFault] = &[
+        MappedFault::Invalid,
+        MappedFault::InScratch,
+        MappedFault::NotFound,
+        MappedFault::NotAFile,
+        MappedFault::PermissionDenied,
+        MappedFault::SizeDiffers,
+        MappedFault::SampleDiffers,
+        MappedFault::IoError,
+        MappedFault::TimedOut,
+        MappedFault::ReadFailed,
+        MappedFault::FailedEarlier,
+    ];
+
+    /// The stable code, as it travels on the wire.
+    pub fn code(self) -> &'static str {
+        match self {
+            MappedFault::Invalid => codes::INVALID,
+            MappedFault::InScratch => codes::IN_SCRATCH,
+            MappedFault::NotFound => codes::NOT_FOUND,
+            MappedFault::NotAFile => codes::NOT_A_FILE,
+            MappedFault::PermissionDenied => codes::PERMISSION_DENIED,
+            MappedFault::SizeDiffers => codes::SIZE_DIFFERS,
+            MappedFault::SampleDiffers => codes::SAMPLE_DIFFERS,
+            MappedFault::IoError => codes::IO_ERROR,
+            MappedFault::TimedOut => codes::TIMED_OUT,
+            MappedFault::ReadFailed => codes::READ_FAILED,
+            MappedFault::FailedEarlier => codes::FAILED_EARLIER,
+        }
+    }
+
+    /// The fault a wire code names; `None` for a code this build does not
+    /// know, which a newer worker may send.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|f| f.code() == code)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +210,30 @@ mod tests {
 
     fn sample(d: &[u8], buf: usize) -> (u64, [u8; 32]) {
         read_sample(&mut std::io::Cursor::new(d), d.len() as u64, &mut vec![0u8; buf]).unwrap()
+    }
+
+    #[test]
+    fn every_fault_keeps_its_released_code() {
+        let released = [
+            (MappedFault::Invalid, "MAPPED_INVALID"),
+            (MappedFault::InScratch, "MAPPED_IN_SCRATCH"),
+            (MappedFault::NotFound, "MAPPED_NOT_FOUND"),
+            (MappedFault::NotAFile, "MAPPED_NOT_A_FILE"),
+            (MappedFault::PermissionDenied, "MAPPED_PERMISSION_DENIED"),
+            (MappedFault::SizeDiffers, "MAPPED_SIZE_DIFFERS"),
+            (MappedFault::SampleDiffers, "MAPPED_SAMPLE_DIFFERS"),
+            (MappedFault::IoError, "MAPPED_IO_ERROR"),
+            (MappedFault::TimedOut, "MAPPED_TIMED_OUT"),
+            (MappedFault::ReadFailed, "MAPPED_READ_FAILED"),
+            (MappedFault::FailedEarlier, "MAPPED_FAILED_EARLIER"),
+        ];
+        assert_eq!(released.map(|(f, _)| f), MappedFault::ALL, "every fault is listed");
+        assert_eq!(released.map(|(_, code)| code), codes::ALL, "every code has its fault");
+        for (fault, code) in released {
+            assert_eq!(fault.code(), code);
+            assert_eq!(MappedFault::from_code(code), Some(fault));
+        }
+        assert_eq!(MappedFault::from_code("MAPPED_NEW"), None);
     }
 
     #[test]
@@ -233,7 +325,12 @@ mod tests {
         use scryer_transcode_command::{SideTrack, Source, SourceFormat};
         let spec = PassSpec {
             threads: None,
-            source: Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None },
+            source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
+            disc_read: None,
+            title_read: None,
+            stills: None,
+            preview_clip: None,
+            menu_text: None,
             video: None,
             tracks: vec![SideTrack::Copy {
                 stream: 0,
@@ -254,7 +351,7 @@ mod tests {
         digest[0] = 1;
         digest[31] = 255;
         let mapped = MappedSource { path: "/mnt/media/a b/-x:y.mkv".into(), size_bytes: 9, sample_bytes: 9, sample_blake3: digest };
-        let p = Push::Pass { job: "j".into(), run: 1, spec: Box::new(spec.clone()), keep_from: None, mapped: Some(mapped.clone()) };
+        let p = Push::Pass { title: None, job: "j".into(), run: 1, spec: Box::new(spec.clone()), keep_from: None, mapped: Some(mapped.clone()), resume: None };
         let json = serde_json::to_string(&p).unwrap();
         let bytes = format!("[1{}{}]", ",0".repeat(30), ",255");
         assert!(json.contains(&format!(r#""mapped":{{"path":"/mnt/media/a b/-x:y.mkv","size_bytes":9,"sample_bytes":9,"sample_blake3":{bytes}}}"#)), "{json}");
@@ -262,7 +359,7 @@ mod tests {
         // A digest of another length is refused, not padded.
         let short = json.replacen(&bytes, "[1,2,3]", 1);
         assert!(serde_json::from_str::<Push>(&short).is_err());
-        let old = Push::Pass { job: "j".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None };
+        let old = Push::Pass { title: None, job: "j".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
         let json = serde_json::to_string(&old).unwrap();
         assert!(!json.contains("mapped"), "{json}");
         assert_eq!(serde_json::from_str::<Push>(&json).unwrap(), old);

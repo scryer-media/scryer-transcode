@@ -7,7 +7,10 @@
 //! source as a file on the worker's host ([`mapped`]). The worker checks
 //! in after the handshake and sends heartbeats ([`checkin`]) and its log
 //! records ([`log`]); what its ffmpeg lists is read by [`listings`]; the
-//! protocol and worker versions are judged with [`version`].
+//! protocol and worker versions are judged with [`version`]. The
+//! operator's own disc key files reach workers through [`keys`]; why a disc
+//! read did not end done is a [`read_cause`]. The files of a disc read can
+//! go up in chunks that outlive the run and the job ([`chunks`]).
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -20,22 +23,35 @@ pub mod attachments;
 pub mod body;
 pub mod capabilities;
 pub mod checkin;
+pub mod chunks;
 pub mod crypto;
 pub mod enrol;
 pub mod error;
 pub mod exit;
 pub mod handshake;
+pub mod kept;
+pub mod kept_title;
+pub mod keys;
 pub mod listings;
 pub mod log;
 pub mod mapped;
+pub mod menu_clips;
 pub mod messages;
 pub mod metrics;
+pub mod navigation;
 pub mod park;
 pub mod pass;
+pub mod read_cause;
 pub mod record;
 pub mod text;
+pub mod titles;
 pub mod version;
 
 pub use crypto::{Identity, crc64, fingerprint, worker_id};
 pub use error::{ErrorKind, LinkError};
 pub use version::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+
+/// Digest of the complete file payload for a checked upload.
+pub fn blake3_digest(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}

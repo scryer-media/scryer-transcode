@@ -3,7 +3,8 @@ name = "scryer-transcode-worker"
 description = "The Scryer transcode worker: dials the core, serves the source to its own ffmpeg and uploads what ffmpeg writes."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The optical crate needs 1.97.1 (mediaprobe).
+rust-version = "1.97.1"
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -19,8 +20,12 @@ bytes = { workspace = true }
 crc-turbo = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
+# What a title made here is, in the words the core reads of any other file.
+mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+scryer-matroska-join = { workspace = true }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
+scryer-transcode-optical = { workspace = true }
 scryer-transcode-run = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -36,8 +41,13 @@ windows-sys = { workspace = true }
 [features]
 # For tests only: lets a test make a pass panic (see `fault`).
 fault-injection = []
+# Synthetic folder-backed drive for tests only. An optimized build with it
+# does not compile (see the optical crate).
+optical-fake = ["scryer-transcode-optical/optical-fake"]
 
 [dev-dependencies]
+# The synthetic drive for the worker's own tests.
+scryer-transcode-optical = { workspace = true, features = ["optical-fake"] }
 # The reference core, for the binary started with its link on its standard
 # streams.
 scryer-transcode-testcore = { path = "../testcore" }

@@ -25,7 +25,7 @@ pub trait SegmentSite: Sync {
     fn read_list(&self, list: &str) -> impl Future<Output = String> + Send;
 
     /// `waiting` segments are closed and not yet taken. Called before they
-    /// are taken, at every look.
+    /// are taken, at every look; always 0 for a pass that writes none.
     fn closed_waiting(&self, waiting: usize) {
         let _ = waiting;
     }
@@ -39,6 +39,15 @@ pub trait SegmentSite: Sync {
     /// asked for, the scratch's free bytes (`None` when they cannot be
     /// read).
     fn measure(&self, free: bool) -> impl Future<Output = (u64, Option<u64>)> + Send;
+
+    /// The scratch has fewer than `need` bytes free and the pass is about to
+    /// be stopped for it. A site that keeps things on the scratch it can do
+    /// without gives up as few of them as are needed, and returns the bytes
+    /// free after that; `None`: it has nothing to give up.
+    fn make_room(&self, need: u64) -> impl Future<Output = Option<u64>> + Send {
+        let _ = need;
+        std::future::ready(None)
+    }
 }
 
 /// How segments are watched.
@@ -49,8 +58,8 @@ pub struct SegmentWatch<'a> {
     pub list: Option<&'a str>,
     /// How often the list and the scratch are looked at while ffmpeg runs.
     pub poll: Duration,
-    /// Below this many free bytes in the scratch the pass is stopped
-    /// (0: no floor).
+    /// Below this many free bytes in the scratch, once the site has made what
+    /// room it can, the pass is stopped (0: no floor).
     pub floor_bytes: u64,
 }
 
@@ -58,8 +67,8 @@ pub struct SegmentWatch<'a> {
 /// has exited (`watch.exited`, woken by `watch.exit`) and the list was read
 /// once more, or the pass was aborted. After each look the run folder's
 /// size goes to `watch.scratch_now` and `watch.peak_scratch`; while ffmpeg
-/// runs, a scratch below the floor sets `watch.scratch_low` and cancels
-/// `abort`. A name outside the run folder or one that is not a segment is
+/// runs, a scratch below the floor that [`SegmentSite::make_room`] does not
+/// bring back above it sets `watch.scratch_low` and cancels `abort`. A name outside the run folder or one that is not a segment is
 /// an error; so is a failed [`SegmentSite::take`].
 pub async fn watch_segments<S: SegmentSite>(site: &S, how: SegmentWatch<'_>, watch: &PassWatch, abort: &CancellationToken) -> anyhow::Result<()> {
     let mut done = 0usize;
@@ -76,11 +85,17 @@ pub async fn watch_segments<S: SegmentSite>(site: &S, how: SegmentWatch<'_>, wat
                 watch.segments_up.fetch_add(size, Ordering::Relaxed);
                 done += 1;
             }
+        } else {
+            site.closed_waiting(0);
         }
-        let (now, free) = site.measure(how.floor_bytes > 0 && !last).await;
+        let (now, mut free) = site.measure(how.floor_bytes > 0 && !last).await;
         watch.scratch_now.store(now, Ordering::Relaxed);
         watch.peak_scratch.fetch_max(now, Ordering::Relaxed);
-        if free.is_some_and(|f| f < how.floor_bytes) {
+        let low = |free: Option<u64>| free.is_some_and(|f| f < how.floor_bytes);
+        if low(free) {
+            free = site.make_room(how.floor_bytes).await.or(free);
+        }
+        if low(free) {
             watch.scratch_low.store(true, Ordering::SeqCst);
             abort.cancel();
         }
@@ -112,6 +127,9 @@ mod tests {
         taken: Mutex<Vec<(u32, String)>>,
         waiting: Mutex<Vec<usize>>,
         free: Option<u64>,
+        /// The bytes free once it has made room, when it can.
+        makes: Option<u64>,
+        asked_room: Mutex<Vec<u64>>,
         asked_free: Mutex<Vec<bool>>,
         fail_take: bool,
     }
@@ -134,6 +152,10 @@ mod tests {
         async fn measure(&self, free: bool) -> (u64, Option<u64>) {
             self.asked_free.lock().unwrap().push(free);
             (7, if free { self.free } else { None })
+        }
+        async fn make_room(&self, need: u64) -> Option<u64> {
+            self.asked_room.lock().unwrap().push(need);
+            self.makes
         }
     }
 
@@ -166,6 +188,31 @@ mod tests {
         assert_eq!(*site.asked_free.lock().unwrap(), vec![true]);
     }
 
+    /// A site that can make the room is asked for it before the pass is
+    /// stopped, and only when the scratch is below the floor.
+    #[tokio::test]
+    async fn a_site_makes_room_before_the_pass_is_stopped() {
+        // Free, free once room was made, asked for, stopped.
+        for (free, makes, asked, low) in [(9, Some(10), vec![10], false), (9, Some(9), vec![10], true), (9, None, vec![10], true), (10, Some(0), vec![], false)]
+        {
+            let site = Script { free: Some(free), makes, ..Default::default() };
+            let (watch, abort) = (PassWatch::default(), CancellationToken::new());
+            // The first look is with ffmpeg running, the next after its exit.
+            let exit = async {
+                while site.waiting.lock().unwrap().is_empty() && !abort.is_cancelled() {
+                    tokio::task::yield_now().await;
+                }
+                watch.exited.store(true, Ordering::SeqCst);
+                watch.exit.notify_one();
+            };
+            let (r, ()) =
+                tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(watch_segments(&site, HOW, &watch, &abort), exit) }).await.unwrap();
+            r.unwrap();
+            assert_eq!(*site.asked_room.lock().unwrap(), asked, "{free} {makes:?}");
+            assert_eq!((watch.scratch_low.load(Ordering::SeqCst), abort.is_cancelled()), (low, low), "{free} {makes:?}");
+        }
+    }
+
     /// A segment taken at one look is not taken again at the next, and the
     /// exit wakes the watch at once.
     #[tokio::test]
@@ -185,6 +232,16 @@ mod tests {
         let (r, ()) = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(run, drive) }).await.expect("the exit ends the watch");
         r.unwrap();
         assert_eq!(*site.taken.lock().unwrap(), vec![(0, "v0000.mkv".into()), (1, "v0001.mkv".into())]);
+    }
+
+    /// A pass that writes no segments never has one waiting, and the site is
+    /// told so: what it holds until a segment is confirmed can go.
+    #[tokio::test]
+    async fn a_pass_without_segments_has_none_waiting() {
+        let (site, watch) = (Script::default(), PassWatch::default());
+        watch.exited.store(true, Ordering::SeqCst);
+        watch_segments(&site, SegmentWatch { list: None, ..HOW }, &watch, &CancellationToken::new()).await.unwrap();
+        assert_eq!(*site.waiting.lock().unwrap(), vec![0]);
     }
 
     #[tokio::test]

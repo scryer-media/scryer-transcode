@@ -15,6 +15,10 @@
 //! - macOS has neither, and each caller says what bounds an ffmpeg left
 //!   behind there (the worker: its source goes with the worker's loopback
 //!   listener, and a run folder is never reused).
+//!
+//! A child that starts children of its own (a disc reader) is also stopped
+//! as a whole tree ([`Tree`]): its process group on unix, a job object of
+//! its own on Windows.
 
 /// Set up `cmd` so the child dies with this process where the OS allows it
 /// before the child runs (Linux). Call [`after_spawn`] on the child too.
@@ -57,15 +61,119 @@ pub fn after_spawn(child: &tokio::process::Child) -> std::io::Result<()> {
     }
 }
 
+/// Start `cmd`'s child as the root of its own process tree, so
+/// [`Tree::kill`] reaches everything it starts (unix: a new process group).
+/// Call [`tree`] on the started child.
+pub fn own_tree(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// A started child's whole process tree, stopped as one. Dropping it ends
+/// whatever of the tree is left.
+///
+/// - unix: the child's process group, from [`own_tree`], killed on drop
+///   until [`Tree::reaped`]: the group's id is the child's pid, which the
+///   system may give another process once the child is reaped.
+/// - Windows: a job object of its own with kill-on-close, nested in the one
+///   that ties every child to this process. Dropping it closes the job.
+#[derive(Debug)]
+pub struct Tree {
+    #[cfg(unix)]
+    group: Option<u32>,
+    #[cfg(windows)]
+    job: windows_job::Job,
+}
+
+/// The tree of `child`, started from a command given [`own_tree`]. An error
+/// means the tree could not be held; the caller stops the child.
+pub fn tree(child: &tokio::process::Child) -> std::io::Result<Tree> {
+    #[cfg(unix)]
+    {
+        Ok(Tree { group: child.id() })
+    }
+    #[cfg(windows)]
+    {
+        let job = windows_job::Job::new()?;
+        if let Some(h) = child.raw_handle() {
+            job.assign(h)?;
+        }
+        Ok(Tree { job })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child;
+        Ok(Tree {})
+    }
+}
+
+impl Tree {
+    /// Kill every process of the tree. The caller still waits for its child.
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // SAFETY: killpg only sends a signal. The group is the child's
+            // own: it was started as the leader of a new one, and is not
+            // reaped yet (see [`Tree::reaped`]).
+            unsafe {
+                libc::killpg(group as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+    }
+
+    /// Wait until the child has exited, without reaping it, so the rest of
+    /// its tree can still be killed by the group's id (unix: `waitid` with
+    /// `WNOWAIT`). Returns at once elsewhere, where the tree is a job.
+    pub async fn exited(&self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            let _ = tokio::task::spawn_blocking(move || {
+                // SAFETY: waitid writes only the zeroed siginfo it is
+                // given; WNOWAIT leaves the child to be reaped by its
+                // owner.
+                unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    while libc::waitid(libc::P_PID, group as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) != 0 {
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// The child has been reaped: its pid, and with it the group's id, may
+    /// now belong to another process, so nothing is killed by it again.
+    pub fn reaped(&mut self) {
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 #[cfg(windows)]
 mod windows_job {
     use std::io;
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
 
     /// The job handle, as an integer so it can live in a static. Never
@@ -73,28 +181,7 @@ mod windows_job {
     static JOB: OnceLock<Result<usize, i32>> = OnceLock::new();
 
     fn job() -> io::Result<HANDLE> {
-        let r = JOB.get_or_init(|| {
-            // SAFETY: plain Win32 calls with valid pointers; the limit
-            // structure is zeroed and sized as the API requires.
-            unsafe {
-                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if h.is_null() {
-                    return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
-                }
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let ok = SetInformationJobObject(
-                    h,
-                    JobObjectExtendedLimitInformation,
-                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                if ok == 0 {
-                    return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
-                }
-                Ok(h as usize)
-            }
-        });
+        let r = JOB.get_or_init(|| kill_on_close().map(|h| h as usize).map_err(|e| e.raw_os_error().unwrap_or(0)));
         match r {
             Ok(h) => Ok(*h as HANDLE),
             Err(code) => Err(io::Error::from_raw_os_error(*code)),
@@ -109,6 +196,70 @@ mod windows_job {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// A new kill-on-close job.
+    fn kill_on_close() -> io::Result<HANDLE> {
+        // SAFETY: plain Win32 calls with valid pointers; the limit structure
+        // is zeroed and sized as the API requires. A handle is closed on
+        // failure.
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                let e = io::Error::last_os_error();
+                CloseHandle(h);
+                return Err(e);
+            }
+            Ok(h)
+        }
+    }
+
+    /// One child's tree: a kill-on-close job of its own, closed on drop.
+    #[derive(Debug)]
+    pub struct Job(usize);
+
+    impl Job {
+        pub fn new() -> io::Result<Self> {
+            kill_on_close().map(|h| Job(h as usize))
+        }
+
+        /// Put `child` in this job, nested in the one shared by every child
+        /// ([`assign`] runs first, at the start).
+        pub fn assign(&self, child: std::os::windows::io::RawHandle) -> io::Result<()> {
+            // SAFETY: the job handle is live until drop; `child` is a live
+            // process handle owned by the caller's Child.
+            if unsafe { AssignProcessToJobObject(self.0 as HANDLE, child as HANDLE) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the job handle is live until drop.
+            unsafe {
+                TerminateJobObject(self.0 as HANDLE, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned and closed once.
+            unsafe {
+                CloseHandle(self.0 as HANDLE);
+            }
+        }
     }
 }
 

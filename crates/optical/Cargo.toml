@@ -1,0 +1,39 @@
+[package]
+name = "scryer-transcode-optical"
+description = "Optical drive inventory and bounded disc navigation for the Scryer transcode worker."
+version.workspace = true
+edition.workspace = true
+# mediaprobe needs 1.97.1.
+rust-version = "1.97.1"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Synthetic directories are only available in explicit test builds. An
+# optimized build with this feature does not compile.
+optical-fake = []
+
+[dependencies]
+blake3 = { workspace = true }
+# The disc filesystem reader, and the menu reader Scryer draws a menu with:
+# which clips a menu opens is learned by reading it.
+mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+scryer-transcode-command = { workspace = true }
+scryer-transcode-link = { workspace = true }
+# The FreeMKV helper's event format only; the helper links the library.
+scryer-optical-freemkv = { workspace = true }
+scryer-transcode-run = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "process", "io-util", "fs", "time"] }
+tokio-util = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }

@@ -142,6 +142,14 @@ impl RouteHandle {
         self.source_failed.load(Ordering::Acquire)
     }
 
+    /// The route's next ffmpeg is about to start: the one before it is
+    /// served no more, and a connection made before [`Self::set_pid`] names
+    /// the new one waits for it instead of being refused.
+    pub fn starting(&self) {
+        let _ = self.pid.send(None);
+        self.lb.pids.send_modify(|g| *g += 1);
+    }
+
     /// The pass's ffmpeg started: only it is served.
     pub fn set_pid(&self, pid: u32) {
         let _ = self.pid.send(Some(pid));
@@ -376,7 +384,7 @@ async fn peer_closed(s: &TcpStream) {
 mod tests {
     use super::*;
     use crate::cache::{BoxFuture, CacheBounds, SourceRead};
-    use crate::testutil::temp;
+    use crate::testutil::{Reaped, temp};
     use bytes::Bytes;
 
     #[test]
@@ -418,7 +426,7 @@ mod tests {
     }
 
     fn cache(d: &std::path::Path) -> Arc<JobCache> {
-        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
         JobCache::new("job-1", "h", 4 * UNIT, bounds, d.join("s"), Arc::new(Zeros), Logger::quiet())
     }
 
@@ -455,6 +463,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A pass's next ffmpeg can connect before its pid is known: it waits
+    /// for it, and is not refused because the route named the one before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_ffmpeg_on_a_route_waits_for_its_pid() {
+        let shutdown = CancellationToken::new();
+        let lb = Loopback::start(shutdown.clone(), Logger::quiet()).await.unwrap();
+        let d = temp("loopback-next");
+        let cache = cache(&d);
+        let route = lb.register(cache.clone());
+        let path = route.url().split_once(&format!(":{}", lb.port)).unwrap().1.to_string();
+        // The ffmpeg before: another process.
+        route.set_pid(1);
+        route.starting();
+        let port = lb.port;
+        let early = tokio::spawn(async move { get(port, &path).await });
+        until("the early connection waits", || early.is_finished() || lb.pid_waiters.available_permits() < MAX_PID_WAITERS).await;
+        route.set_pid(std::process::id());
+        let got = early.await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 206"), "{got}");
+        assert_eq!(lb.refused.load(Ordering::Relaxed), 0);
+        drop(route);
+        cache.close(true);
+        shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Real time a paused-clock test waits on the kernel, or on the server's
+    /// tasks, before it fails.
+    const BOUND: Duration = Duration::from_secs(60);
+    /// tokio's timer resolution.
+    const TICK: Duration = Duration::from_millis(1);
+
+    /// Holds tokio's paused clock still while a test waits on the kernel (a
+    /// loopback connection, its bytes, its close). Left alone, the paused
+    /// clock jumps to the next timer whenever the runtime has nothing to
+    /// run, and a packet still crossing the loopback is nothing to run: a
+    /// head deadline or a test's own bound then fires before the packet
+    /// lands. A running `spawn_blocking` task keeps the clock still (see
+    /// `tokio::time::pause`). It lets go after [`BOUND`] of real time, so a
+    /// wait that never ends still fails.
+    struct Held {
+        release: std::sync::mpsc::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Held {
+        fn new() -> Self {
+            let (release, wait) = std::sync::mpsc::channel();
+            let task = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv_timeout(BOUND);
+            });
+            Self { release, task }
+        }
+
+        async fn release(self) {
+            drop(self.release);
+            self.task.await.unwrap();
+        }
+    }
+
+    /// `io`, a wait on the kernel, with the clock held still.
+    async fn on_kernel<T>(io: impl std::future::Future<Output = T>) -> T {
+        let held = Held::new();
+        let out = tokio::time::timeout(BOUND, io).await.expect("the kernel delivered");
+        held.release().await;
+        out
+    }
+
+    /// Yields until `done`, a state of the server's tasks, holds. Yielding
+    /// keeps the paused clock still; the bound is real time.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let give_up = std::time::Instant::now() + BOUND;
+        while !done() {
+            assert!(std::time::Instant::now() < give_up, "{what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// A connection that is not the pass's ffmpeg is closed before anything
     /// is read and never takes a serving slot; the pass's own connection
     /// sending its head a byte at a time is closed at one deadline for the
@@ -466,52 +552,51 @@ mod tests {
         let d = temp("loopback-slow");
         let cache = cache(&d);
         let route = lb.register(cache.clone());
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
-            .args(if cfg!(windows) { &["/C", "timeout", "/T", "30"][..] } else { &["30"][..] })
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        route.set_pid(child.id());
-        let mut s = TcpStream::connect(("127.0.0.1", lb.port)).await.unwrap();
-        let mut out = Vec::new();
+        let child = Reaped(
+            std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+                .args(if cfg!(windows) { &["/C", "timeout", "/T", "30"][..] } else { &["30"][..] })
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        route.set_pid(child.0.id());
         // Closed without a byte sent or read, and no slot taken.
-        tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut out)).await.expect("closed").unwrap();
-        assert!(out.is_empty());
-        assert_eq!(lb.open.available_permits(), MAX_CONNECTIONS);
-        let _ = child.kill();
-        let _ = child.wait();
-
-        // The owner, one byte per half deadline: closed at the deadline.
-        route.set_pid(std::process::id());
-        let mut s = TcpStream::connect(("127.0.0.1", lb.port)).await.unwrap();
-        let start = tokio::time::Instant::now();
-        let mut closed = false;
-        for _ in 0..8 {
-            if s.write_all(b"G").await.is_err() {
-                closed = true;
-                break;
-            }
-            let mut b = [0u8; 1];
-            match tokio::time::timeout(HEAD_DEADLINE / 2, s.read(&mut b)).await {
-                Ok(Ok(0)) | Ok(Err(_)) => {
-                    closed = true;
-                    break;
-                }
-                Ok(Ok(_)) => panic!("an answer to an unfinished head"),
-                Err(_) => {}
-            }
-        }
-        let held = start.elapsed();
-        assert!(closed, "a trickled head kept its slot past {held:?}");
-        assert!(held <= HEAD_DEADLINE + HEAD_DEADLINE / 2 + Duration::from_secs(1), "held {held:?}");
-        // The slot comes back once the connection task ends.
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while lb.open.available_permits() != MAX_CONNECTIONS {
-                tokio::task::yield_now().await;
-            }
+        let out = on_kernel(async {
+            let mut s = TcpStream::connect(("127.0.0.1", lb.port)).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.map(|_| out)
         })
-        .await
-        .expect("the slot is released");
+        .await;
+        assert!(out.unwrap().is_empty());
+        assert_eq!(lb.open.available_permits(), MAX_CONNECTIONS);
+        drop(child);
+
+        // The owner, one byte per half deadline. Time moves here only when
+        // the test moves it.
+        route.set_pid(std::process::id());
+        let held = Held::new();
+        let mut s = on_kernel(TcpStream::connect(("127.0.0.1", lb.port))).await.unwrap();
+        // The deadline starts when the owner check lets the connection take
+        // a slot. One more yield lets the serving task, queued by then, arm
+        // the deadline before the clock moves.
+        until("the owner's connection is served", || lb.open.available_permits() == MAX_CONNECTIONS - 1).await;
+        tokio::task::yield_now().await;
+        on_kernel(s.write_all(b"G")).await.unwrap();
+        tokio::time::advance(HEAD_DEADLINE / 2).await;
+        on_kernel(s.write_all(b"G")).await.unwrap();
+        // The bytes did not move the deadline: served just before it,
+        // closed and its slot back just after it.
+        tokio::time::advance(HEAD_DEADLINE - HEAD_DEADLINE / 2 - TICK).await;
+        assert_eq!(lb.open.available_permits(), MAX_CONNECTIONS - 1, "closed before its deadline");
+        tokio::time::advance(2 * TICK).await;
+        until("a trickled head is closed at its deadline", || lb.open.available_permits() == MAX_CONNECTIONS).await;
+        // Ended by a close, or by a reset when a byte was still unread.
+        let mut out = Vec::new();
+        let _ = on_kernel(s.read_to_end(&mut out)).await;
+        assert!(out.is_empty(), "an answer to an unfinished head");
+        held.release().await;
         drop(route);
         cache.close(true);
         shutdown.cancel();
@@ -532,20 +617,37 @@ mod tests {
         let shutdown = CancellationToken::new();
         let lb = Loopback::start(shutdown.clone(), Logger::quiet()).await.unwrap();
         let d = temp("loopback-short");
-        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
         let cache = JobCache::new("job-1", "h", 4 * UNIT, bounds, d.join("s"), Arc::new(Failing), Logger::quiet());
         let route = lb.register(cache.clone());
         route.set_pid(std::process::id());
         let path = route.url().split_once(&format!(":{}", lb.port)).unwrap().1.to_string();
-        let got = get(lb.port, &path).await;
-        assert!(got.starts_with("HTTP/1.1 206") && got.ends_with("\r\n\r\n"), "headers only: {got}");
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while !route.source_failed() {
-                tokio::task::yield_now().await;
+        // The request and the answer's headers cross the loopback with the
+        // clock held still.
+        let (mut s, head) = on_kernel(async {
+            let mut s = TcpStream::connect(("127.0.0.1", lb.port)).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nRange: bytes=0-3\r\n\r\n").as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut b = [0u8; 1024];
+                let n = s.read(&mut b).await.unwrap();
+                assert!(n > 0, "closed before the headers: {}", String::from_utf8_lossy(&head));
+                head.extend_from_slice(&b[..n]);
             }
+            (s, String::from_utf8_lossy(&head).into_owned())
         })
-        .await
-        .expect("marked");
+        .await;
+        assert!(head.starts_with("HTTP/1.1 206") && head.ends_with("\r\n\r\n"), "{head}");
+        // The source's failures and their pauses are the server's own timers,
+        // which the clock runs through. The connection task marks the route
+        // before it gives its slot back.
+        let all = tokio::time::timeout(Duration::from_secs(600), lb.open.acquire_many(MAX_CONNECTIONS as u32)).await;
+        drop(all.expect("every slot is released").unwrap());
+        assert!(route.source_failed(), "marked");
+        // Nothing follows the headers.
+        let mut rest = Vec::new();
+        let _ = on_kernel(s.read_to_end(&mut rest)).await;
+        assert!(rest.is_empty(), "headers only, then: {}", String::from_utf8_lossy(&rest));
         drop(route);
         cache.close(true);
         shutdown.cancel();

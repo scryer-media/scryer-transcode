@@ -295,15 +295,15 @@ pub mod m {
         global().counter("scryer_worker_passes_total", "Passes run, by how they ended.", &[("end", end)])
     }
 
-    /// `mode`: `link` or `mapped`, where the pass's ffmpeg read its source.
+    /// `mode`: `link`, `mapped` or `kept`, where the pass's ffmpeg read its source.
     pub fn pass_sources(mode: &'static str) -> Counter {
         global().counter("scryer_worker_pass_sources_total", "Passes run, by where ffmpeg read the source.", &[("mode", mode)])
     }
 
     /// `reason`: a mapped source code: why a pass that named a mapped
     /// source read over the link, or why its mapped read failed.
-    pub fn mapped_fallbacks(reason: &'static str) -> Counter {
-        global().counter("scryer_worker_mapped_fallbacks_total", "Mapped sources not used or failed, by reason.", &[("reason", reason)])
+    pub fn mapped_fallbacks(fault: scryer_transcode_link::mapped::MappedFault) -> Counter {
+        global().counter("scryer_worker_mapped_fallbacks_total", "Mapped sources not used or failed, by reason.", &[("reason", fault.code())])
     }
 
     /// `class`: `ok`, `error` (a non-zero exit) or `signal`.
@@ -321,7 +321,7 @@ pub mod m {
     }
 
     pub fn jobs_held() -> Gauge {
-        global().gauge("scryer_worker_jobs_held", "Jobs this worker holds (0 or 1).", &[])
+        global().gauge("scryer_worker_jobs_held", "Jobs this worker holds.", &[])
     }
 
     pub fn scratch_used_bytes() -> Gauge {

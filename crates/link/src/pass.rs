@@ -47,7 +47,7 @@ impl Ended {
     pub fn exit_code(&self) -> Option<i32> {
         match self {
             Ended::Exited { code, .. } => *code,
-            _ => None,
+            Ended::WaitFailed(_) | Ended::Cancelled | Ended::Aborted | Ended::Stalled => None,
         }
     }
 }
@@ -62,14 +62,19 @@ pub struct Around {
     /// A source read ffmpeg asked for failed, or a mapped source failed or
     /// changed during the pass.
     pub source_failed: bool,
+    /// ffmpeg could not seek its input to where the pass starts
+    /// ([`scryer_transcode_command::faults::INPUT_SEEK_FAILED`]), so what it
+    /// wrote starts somewhere else.
+    pub seek_failed: bool,
 }
 
 /// The pass's end and the note that goes after ffmpeg's tail in the
 /// report (empty, or one line ending in `\n`). Checked in this order: a
 /// cancel or a stall decides first, then low scratch, then a failed upload,
 /// then a wait that failed, then a failed source (ffmpeg was given less
-/// than it asked for, so whatever it made is not the whole pass), then
-/// ffmpeg's own exit.
+/// than it asked for, so whatever it made is not the whole pass), then a
+/// failed seek (whatever it made starts in the wrong place), then ffmpeg's
+/// own exit.
 pub fn end_of(ended: Ended, around: Around, stall_limit: Duration) -> (PassEnd, String) {
     let end = match ended {
         Ended::Cancelled => PassEnd::PassCancelled,
@@ -79,6 +84,7 @@ pub fn end_of(ended: Ended, around: Around, stall_limit: Duration) -> (PassEnd, 
         _ if around.upload_failed => PassEnd::PassUploadFailed,
         Ended::WaitFailed(_) => PassEnd::PassWorkerError,
         Ended::Exited { .. } if around.source_failed => PassEnd::PassSourceFailed,
+        Ended::Exited { .. } if around.seek_failed => PassEnd::PassFfmpegFailed,
         Ended::Exited { success: false, .. } => PassEnd::PassFfmpegFailed,
         Ended::Exited { success: true, .. } => PassEnd::PassDone,
     };
@@ -89,6 +95,9 @@ pub fn end_of(ended: Ended, around: Around, stall_limit: Duration) -> (PassEnd, 
         (Ended::Cancelled, _) => "cancelled\n".into(),
         (Ended::WaitFailed(k), _) => format!("could not wait for ffmpeg: {k:?}\n"),
         (_, PassEnd::PassSourceFailed) => "a source read failed; the output is not complete\n".into(),
+        (Ended::Exited { success: true, .. }, PassEnd::PassFfmpegFailed) => {
+            "ffmpeg could not seek its input to where the pass starts; the output would start elsewhere\n".into()
+        }
         (Ended::Exited { .. }, _) => String::new(),
     };
     (end, note)
@@ -161,20 +170,33 @@ impl PassWatch {
 
 /// The stall rule: a pass whose [`Activity`] has not risen anywhere for the
 /// limit is stalled. A counter that falls or repeats is not work.
+///
+/// With a warm-up, the limit is the warm-up's until the first counter first
+/// rises: work that spends a long, quiet while before it starts (a disc
+/// reader opening and scanning a disc) gets its own bound for that while.
 #[derive(Debug, Clone)]
 pub struct Stall {
     best: Activity,
     quiet_since: Instant,
     limit: Duration,
+    warmup: Option<Duration>,
 }
 
 impl Stall {
     pub fn new(start: Activity, now: Instant, limit: Duration) -> Self {
-        Stall { best: start, quiet_since: now, limit }
+        Stall { best: start, quiet_since: now, limit, warmup: None }
+    }
+
+    /// `limit` applies until the first counter first rises.
+    pub fn warming_up(self, limit: Option<Duration>) -> Self {
+        Stall { warmup: limit, ..self }
     }
 
     /// Looks at the counters at `now`; true when the pass is stalled.
     pub fn stalled(&mut self, a: Activity, now: Instant) -> bool {
+        if a.0[0] > self.best.0[0] {
+            self.warmup = None;
+        }
         let rose = a.0.iter().zip(self.best.0.iter()).any(|(n, b)| n > b);
         for (b, n) in self.best.0.iter_mut().zip(a.0) {
             *b = (*b).max(n);
@@ -183,7 +205,7 @@ impl Stall {
             self.quiet_since = now;
             return false;
         }
-        now.saturating_duration_since(self.quiet_since) >= self.limit
+        now.saturating_duration_since(self.quiet_since) >= self.warmup.unwrap_or(self.limit)
     }
 }
 
@@ -192,6 +214,25 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(120);
+
+    #[test]
+    fn a_warm_up_bounds_the_quiet_start_until_the_first_counter_rises() {
+        const WARMUP: Duration = Duration::from_secs(1_800);
+        let t0 = Instant::now();
+        let at = |c: [u64; 2]| Activity([c[0], c[1], 0, 0, 0]);
+        let mut s = Stall::new(at([0, 0]), t0, LIMIT).warming_up(Some(WARMUP));
+        // A quiet start is not stalled within the warm-up, and any counter's
+        // rise holds it off.
+        assert!(!s.stalled(at([0, 0]), t0 + LIMIT * 2));
+        assert!(!s.stalled(at([0, 1]), t0 + WARMUP - LIMIT));
+        assert!(!s.stalled(at([0, 1]), t0 + WARMUP));
+        assert!(s.stalled(at([0, 1]), t0 + WARMUP * 2 - LIMIT));
+        // Once the first counter rises the ordinary limit applies.
+        let mut s = Stall::new(at([0, 0]), t0, LIMIT).warming_up(Some(WARMUP));
+        assert!(!s.stalled(at([5, 0]), t0 + LIMIT));
+        assert!(!s.stalled(at([5, 0]), t0 + LIMIT * 2 - Duration::from_secs(1)));
+        assert!(s.stalled(at([5, 0]), t0 + LIMIT * 2));
+    }
 
     #[test]
     fn only_rising_counters_hold_off_a_stall() {
@@ -230,6 +271,11 @@ mod tests {
         assert_eq!(end_of(ok, none, LIMIT), (PassEnd::PassDone, String::new()));
         assert_eq!(end_of(failed, none, LIMIT).0, PassEnd::PassFfmpegFailed);
         assert_eq!(end_of(ok, Around { source_failed: true, ..none }, LIMIT).0, PassEnd::PassSourceFailed);
+        // A seek ffmpeg could not make fails a pass it otherwise finished.
+        let (end, note) = end_of(ok, Around { seek_failed: true, ..none }, LIMIT);
+        assert_eq!(end, PassEnd::PassFfmpegFailed);
+        assert!(note.contains("could not seek"), "{note}");
+        assert_eq!(end_of(ok, Around { source_failed: true, seek_failed: true, ..none }, LIMIT).0, PassEnd::PassSourceFailed);
         assert_eq!(end_of(failed, Around { upload_failed: true, source_failed: true, ..none }, LIMIT).0, PassEnd::PassUploadFailed);
         assert_eq!(end_of(Ended::Aborted, Around { scratch_low: true, ..none }, LIMIT).0, PassEnd::PassScratchLow);
         assert_eq!(end_of(Ended::Stalled, Around { scratch_low: true, ..none }, LIMIT).0, PassEnd::PassStalled);
