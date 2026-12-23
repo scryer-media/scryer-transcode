@@ -40,7 +40,7 @@ mod volume;
 #[cfg(any(windows, test))]
 mod windows;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod iso_fixture;
 #[cfg(test)]
 mod tests;
