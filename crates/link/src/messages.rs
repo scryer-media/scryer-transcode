@@ -887,7 +887,7 @@ pub struct PassReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,
     /// With a `menu_text` pass that is done: what each picture says, in the
-    /// reel's order. `None` for other passes and ends.
+    /// reel's order, then each area of its frames. `None` for other passes and ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_text: Option<Vec<scryer_transcode_command::menu_text::PictureText>>,
     /// With a `disc_title_scan` pass that read MakeMKV's scan: its titles.

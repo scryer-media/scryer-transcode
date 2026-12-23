@@ -298,7 +298,7 @@ pub struct PassSpec {
     pub stills: Option<Stills>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_clip: Option<PreviewClip>,
-    /// The pictures a [`PassKind::MenuText`] pass reads; set on that kind
+    /// The pictures and page areas a [`PassKind::MenuText`] pass reads; set on that kind
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_text: Option<crate::menu_text::MenuText>,
@@ -632,6 +632,20 @@ pub struct Source {
     /// leave out; a DVD's IFO says which codec it is. Program streams only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<InputVideoCodec>,
+}
+
+impl Source {
+    /// A format and a codec this worker knows, which go together.
+    fn validate(&self) -> Result<(), Refusal> {
+        if self.format.demuxer().is_none() {
+            return no(codes::FORMAT, "a source format this worker does not know");
+        }
+        match self.video_codec {
+            Some(_) if self.format != SourceFormat::Mpeg => no(codes::FORMAT, "only an MPEG program stream source names its video codec"),
+            Some(InputVideoCodec::Unknown) => no(codes::FORMAT, "a source video codec this worker does not know"),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The video codecs a program stream source can be read as.
@@ -1852,9 +1866,15 @@ impl PassSpec {
                 t.validate_source()?;
             }
         }
-        if let Some(text) = self.menu_text {
-            if !(1..=crate::menu_text::MAX_MENU_PICTURES).contains(&usize::from(text.pictures)) {
-                return no(codes::BOUNDS, "menu picture count out of bounds");
+        if let Some(text) = &self.menu_text {
+            if !text.within() {
+                return no(codes::BOUNDS, "menu pictures or areas out of bounds");
+            }
+            for frame in &text.frames {
+                if frame.source.seek_cs != 0 || frame.source.probe.is_some() {
+                    return no(codes::SPEC, "a menu's clip is read from its start");
+                }
+                frame.source.validate()?;
             }
             if self.source.is_none_or(|s| s.format != crate::menu_text::Reel::FORMAT) {
                 return no(codes::FORMAT, "a menu's pictures come as one reel");
@@ -1897,16 +1917,7 @@ impl PassSpec {
         let Some(source) = self.source else {
             return no(codes::SPEC, "missing pass source");
         };
-        if source.format.demuxer().is_none() {
-            return no(codes::FORMAT, "a source format this worker does not know");
-        }
-        match source.video_codec {
-            Some(_) if source.format != SourceFormat::Mpeg => {
-                return no(codes::FORMAT, "only an MPEG program stream source names its video codec");
-            }
-            Some(InputVideoCodec::Unknown) => return no(codes::FORMAT, "a source video codec this worker does not know"),
-            _ => {}
-        }
+        source.validate()?;
         match self.kind {
             PassKind::Transcode => {
                 if let Some(t) = self.tracks.iter().find(|t| matches!(t, SideTrack::Lpcm { .. } | SideTrack::Truehd { .. })) {

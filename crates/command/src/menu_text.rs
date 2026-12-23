@@ -1,19 +1,32 @@
 //! The text on a disc menu's buttons, read by ffmpeg's `ocr` filter
 //! (Tesseract) in Scryer's own ffmpeg build.
 //!
-//! The core draws the buttons and hands them over as one source, a [`Reel`]:
-//! a Matroska file of grey frames, one picture each. The worker reads every
-//! frame in one ffmpeg run ([`crate::translate_menu_text`]) and reports one
-//! [`PictureText`] per frame ([`read_menu_text`]). The text is what a
+//! A button's words are in its own picture or painted into the video its
+//! page is drawn over. The core draws the pictures and hands them over as a
+//! [`Reel`]: a Matroska file of grey frames, one picture each. Of a page
+//! whose words are in its video it hands over the clip's bytes instead and
+//! names the areas to read ([`MenuFrame`]): the core never decodes video.
+//! One pass takes both, as parts of one source, and reports one
+//! [`PictureText`] for each ([`MenuTextRun::read`]). The text is what a
 //! recogniser made of a picture on an untrusted disc: it is bounded and
 //! cleaned here, and is only ever compared, never obeyed.
 
 use serde::{Deserialize, Serialize};
 
-use crate::SourceFormat;
+use crate::{Command, Source, SourceFormat};
 
-/// The most pictures one pass reads.
+/// The most pictures and areas one pass reads, together.
 pub const MAX_MENU_PICTURES: usize = 512;
+/// The most pages' frames one pass reads areas of.
+pub const MAX_MENU_FRAMES: usize = 64;
+/// The widest or tallest page an area is given on, in pixels.
+pub const MAX_MENU_PAGE_SIDE: u16 = 8192;
+/// The latest time in its clip a page's frame is read at: ffmpeg decodes
+/// the clip up to it.
+pub const MAX_MENU_FRAME_MS: u32 = 10 * 60 * 1000;
+/// The most areas one ffmpeg run reads: each has a recogniser of its own,
+/// with its language data in memory.
+pub const AREAS_PER_RUN: usize = 8;
 /// The longest text kept of one picture, in characters.
 pub const MAX_MENU_TEXT: usize = 200;
 /// The most of ffmpeg's output read: past any [`MAX_MENU_PICTURES`]
@@ -128,13 +141,132 @@ impl MenuLanguage {
 }
 
 /// What a [`crate::PassKind::MenuText`] pass reads: the frames of a
-/// [`Reel`], its source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// [`Reel`], then the areas of each of `frames`, in that order. Its source
+/// is the clips of `frames` one after another, then the reel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuText {
-    /// The reel's frames, 1 to [`MAX_MENU_PICTURES`].
+    /// The reel's frames; 0 without a reel. At most [`MAX_MENU_PICTURES`]
+    /// with the areas, and at least one of either.
     pub pictures: u16,
+    /// The byte of the source the reel starts at.
+    #[serde(default, skip_serializing_if = "is_start")]
+    pub reel_at: u64,
     #[serde(default)]
     pub language: MenuLanguage,
+    /// The page frames to read areas of, at most [`MAX_MENU_FRAMES`]. A
+    /// worker that does not know the field reads the reel alone, so only
+    /// one whose check-in says `menu_frames` is given any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<MenuFrame>,
+}
+
+fn is_start(at: &u64) -> bool {
+    *at == 0
+}
+
+impl MenuText {
+    /// How many texts the pass reports: one per picture and per area.
+    pub fn readings(&self) -> usize {
+        usize::from(self.pictures) + self.frames.iter().map(|f| f.areas.len()).sum::<usize>()
+    }
+
+    /// Whether every count, time and area is within bounds.
+    pub fn within(&self) -> bool {
+        (1..=MAX_MENU_PICTURES).contains(&self.readings()) && self.frames.len() <= MAX_MENU_FRAMES && self.frames.iter().all(MenuFrame::within)
+    }
+}
+
+/// One frame of the video a menu page is drawn over, and where on it to
+/// read. The clip may be a still or run on; the frame is the first at or
+/// after `time_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuFrame {
+    /// The byte of the pass's source the clip starts at.
+    pub at: u64,
+    /// What the clip is read as; it has no seek and no probe limits.
+    pub source: Source,
+    /// The frame's time from the clip's first.
+    #[serde(default)]
+    pub time_ms: u32,
+    /// The page's size, which the areas are given in. The video may have
+    /// another: an area is scaled to it.
+    pub width: u16,
+    pub height: u16,
+    pub areas: Vec<MenuArea>,
+}
+
+impl MenuFrame {
+    fn within(&self) -> bool {
+        (1..=MAX_MENU_PAGE_SIDE).contains(&self.width)
+            && (1..=MAX_MENU_PAGE_SIDE).contains(&self.height)
+            && self.time_ms <= MAX_MENU_FRAME_MS
+            && !self.areas.is_empty()
+            && self.areas.iter().all(|a| a.on(self.width, self.height))
+    }
+}
+
+/// An area of a page, in the page's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MenuArea {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl MenuArea {
+    /// Whether it has a size and lies on a page of `width` by `height`.
+    pub fn on(self, width: u16, height: u16) -> bool {
+        let inside = |at: u16, size: u16, side: u16| size > 0 && at.checked_add(size).is_some_and(|end| end <= side);
+        inside(self.x, self.width, width) && inside(self.y, self.height, height)
+    }
+}
+
+/// One ffmpeg run of a pass ([`crate::translate_menu_text`]) and which of
+/// its texts it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuTextRun {
+    pub command: Command,
+    /// The first text it reads, by its place in the pass's.
+    pub first: usize,
+    pub count: usize,
+    /// Whether it reads a page's frame, and not the reel. A clip off a
+    /// disc may not decode, which says nothing of the pass's other texts.
+    pub frame: bool,
+}
+
+impl MenuTextRun {
+    /// Put what the run printed into `texts`, the pass's own. A frame's
+    /// entry is a `frame:N pts:P ...` line, where `P` is the text's place,
+    /// then `lavfi.ocr.text=` and the text, which may run over several
+    /// lines. A frame line that names one of the run's texts already found
+    /// is text itself; one that names no text of the run ends the last.
+    pub fn read(&self, out: &[u8], texts: &mut [PictureText]) {
+        let out = String::from_utf8_lossy(&out[..out.len().min(MAX_MENU_TEXT_OUTPUT)]);
+        let mut found: Vec<Option<String>> = vec![None; self.count.min(MAX_MENU_PICTURES)];
+        let mut current: Option<usize> = None;
+        for line in out.lines() {
+            if let Some(at) = frame_line(line) {
+                let place = at.checked_sub(self.first).filter(|n| *n < found.len());
+                if place.is_none_or(|n| found[n].is_none() && current != Some(n)) {
+                    current = place;
+                    continue;
+                }
+            }
+            let Some(slot) = current.and_then(|n| found.get_mut(n)) else { continue };
+            match (slot.as_mut(), line.strip_prefix("lavfi.ocr.text=")) {
+                (None, Some(first)) => *slot = Some(first.to_string()),
+                (None, None) => {}
+                (Some(text), _) => {
+                    text.push(' ');
+                    text.push_str(line);
+                }
+            }
+        }
+        for (slot, text) in texts.iter_mut().skip(self.first).zip(found) {
+            *slot = text.map_or(PictureText::Failed, |t| PictureText::of(&t));
+        }
+    }
 }
 
 /// What was read of one picture.
@@ -170,40 +302,12 @@ impl PictureText {
     }
 }
 
-/// Each of `pictures` frames' text in [`crate::translate_menu_text`]'s output. A
-/// frame's entry is a `frame:N ...` line, then `lavfi.ocr.text=` and the
-/// text, which may run over several lines. A frame line counts only when it
-/// names the next frame, so text that looks like one is text.
-pub fn read_menu_text(out: &[u8], pictures: u16) -> Vec<PictureText> {
-    let out = String::from_utf8_lossy(&out[..out.len().min(MAX_MENU_TEXT_OUTPUT)]);
-    let mut texts: Vec<Option<String>> = vec![None; usize::from(pictures)];
-    let mut current: Option<usize> = None;
-    for line in out.lines() {
-        if let Some(n) = frame_line(line)
-            && current.is_none_or(|c| n > c)
-        {
-            current = Some(n);
-            continue;
-        }
-        let Some(slot) = current.and_then(|n| texts.get_mut(n)) else { continue };
-        match (slot.as_mut(), line.strip_prefix("lavfi.ocr.text=")) {
-            (None, Some(first)) => *slot = Some(first.to_string()),
-            (None, None) => {}
-            (Some(text), _) => {
-                text.push(' ');
-                text.push_str(line);
-            }
-        }
-    }
-    texts.into_iter().map(|t| t.map_or(PictureText::Failed, |t| PictureText::of(&t))).collect()
-}
-
-/// The frame number of a `metadata` frame line: `frame:3    pts:3000    pts_time:3`.
+/// The timestamp of a `metadata` frame line: `frame:3    pts:3       pts_time:3`.
 fn frame_line(line: &str) -> Option<usize> {
     let mut parts = line.split_ascii_whitespace();
-    let n = parts.next()?.strip_prefix("frame:")?.parse().ok()?;
-    let pts = parts.next()?.starts_with("pts:") && parts.next()?.starts_with("pts_time:");
-    (pts && parts.next().is_none()).then_some(n)
+    parts.next()?.strip_prefix("frame:")?.parse::<u64>().ok()?;
+    let pts = parts.next()?.strip_prefix("pts:")?.parse().ok()?;
+    (parts.next()?.starts_with("pts_time:") && parts.next().is_none()).then_some(pts)
 }
 
 /// One RGBA picture, 8 bits a channel, rows top to bottom.
@@ -268,9 +372,9 @@ impl Reel {
         Some(Self { data, frames: shown.iter().map(|s| s.index).collect() })
     }
 
-    /// The pass that reads it.
+    /// The pass that reads it alone.
     pub fn menu_text(&self, language: MenuLanguage) -> MenuText {
-        MenuText { pictures: self.frames.len() as u16, language }
+        MenuText { pictures: self.frames.len() as u16, reel_at: 0, language, frames: vec![] }
     }
 
     /// The format to name as the pass's source.
@@ -349,25 +453,80 @@ mod tests {
         PictureText::Read { text: text.into() }
     }
 
+    /// What the run of texts `first..first + count` makes of `out`.
+    fn read_run(out: &str, first: usize, count: usize) -> Vec<PictureText> {
+        let command = Command { argv: vec![], shown: vec![], stdout: false, segment_list: None, attachments: false, written: vec![] };
+        let mut texts = vec![PictureText::Empty; first + count];
+        MenuTextRun { command, first, count, frame: false }.read(out.as_bytes(), &mut texts);
+        texts
+    }
+
     #[test]
     fn each_frames_text_is_its_own_and_a_missing_one_failed() {
-        let out = "frame:0    pts:0       pts_time:0\nlavfi.ocr.text=01. The Man\n who Became\n\nframe:1    pts:1000    pts_time:1\nlavfi.ocr.text=\n\
-                   frame:3    pts:3000    pts_time:3\nlavfi.ocr.text=第一話  怪獣\u{7}\n";
-        assert_eq!(
-            read_menu_text(out.as_bytes(), 5),
-            [read("01. The Man who Became"), PictureText::Empty, PictureText::Failed, read("第一話 怪獣"), PictureText::Failed]
-        );
-        assert_eq!(read_menu_text(b"", 1), [PictureText::Failed]);
+        let out = "frame:0    pts:0       pts_time:0\nlavfi.ocr.text=01. The Man\n who Became\n\nframe:1    pts:1       pts_time:1\nlavfi.ocr.text=\n\
+                   frame:3    pts:3       pts_time:3\nlavfi.ocr.text=第一話  怪獣\u{7}\n";
+        assert_eq!(read_run(out, 0, 5), [read("01. The Man who Became"), PictureText::Empty, PictureText::Failed, read("第一話 怪獣"), PictureText::Failed]);
+        assert_eq!(read_run("", 0, 1), [PictureText::Failed]);
         // More frames than asked for are dropped, and an earlier frame's
         // line inside a text is text.
         let odd = "frame:0 pts:0 pts_time:0\nlavfi.ocr.text=a\nframe:0 pts:0 pts_time:0\nframe:x\nframe:1 pts:1 pts_time:1\nlavfi.ocr.text=b\n";
-        assert_eq!(read_menu_text(odd.as_bytes(), 1), [read("a frame:0 pts:0 pts_time:0 frame:x")]);
+        assert_eq!(read_run(odd, 0, 1), [read("a frame:0 pts:0 pts_time:0 frame:x")]);
+    }
+
+    /// Areas are read side by side: their entries come in any order, and
+    /// one of another run is not this one's.
+    #[test]
+    fn a_runs_texts_go_to_their_own_places() {
+        let entry = |pts: usize, text: &str| format!("frame:0 pts:{pts} pts_time:0.1\nlavfi.ocr.text={text}\n");
+        let out = [entry(4, "second"), entry(9, "not this run's"), entry(3, "first"), entry(1, "nor this")].concat();
+        let texts = read_run(&out, 3, 3);
+        assert_eq!(texts[..3], [PictureText::Empty, PictureText::Empty, PictureText::Empty], "another run's texts are left alone");
+        assert_eq!(texts[3..], [read("first"), read("second"), PictureText::Failed]);
+    }
+
+    fn frame(areas: Vec<MenuArea>) -> MenuFrame {
+        MenuFrame {
+            at: 0,
+            source: Source { format: SourceFormat::Mpeg, seek_cs: 0, probe: None, video_codec: None },
+            time_ms: 0,
+            width: 720,
+            height: 480,
+            areas,
+        }
+    }
+
+    #[test]
+    fn a_pass_past_its_bounds_is_refused() {
+        let area = MenuArea { x: 700, y: 0, width: 20, height: 480 };
+        let text = |pictures, frames| MenuText { pictures, reel_at: 0, language: MenuLanguage::En, frames };
+        assert!(text(1, vec![]).within() && text(0, vec![frame(vec![area])]).within());
+        assert!(!text(0, vec![]).within(), "nothing to read");
+        assert!(!text(MAX_MENU_PICTURES as u16, vec![frame(vec![area])]).within());
+        assert!(!text(1, vec![frame(vec![])]).within());
+        assert!(!text(1, vec![frame(vec![area]); MAX_MENU_FRAMES + 1]).within());
+        for (off, why) in [
+            (MenuArea { x: 701, ..area }, "past the page's edge"),
+            (MenuArea { width: 0, ..area }, "no width"),
+            (MenuArea { y: u16::MAX, ..area }, "past any page"),
+        ] {
+            assert!(!text(0, vec![frame(vec![off])]).within(), "{why}");
+        }
+        assert!(!text(0, vec![MenuFrame { time_ms: MAX_MENU_FRAME_MS + 1, ..frame(vec![area]) }]).within());
+        assert!(!text(0, vec![MenuFrame { width: 0, ..frame(vec![area]) }]).within());
+    }
+
+    #[test]
+    fn a_reel_alone_travels_as_it_did() {
+        let alone = MenuText { pictures: 1, reel_at: 0, language: MenuLanguage::En, frames: vec![] };
+        assert_eq!(serde_json::to_string(&alone).unwrap(), r#"{"pictures":1,"language":"en"}"#);
+        let both = MenuText { reel_at: 9, frames: vec![frame(vec![MenuArea { x: 1, y: 2, width: 3, height: 4 }])], ..alone };
+        assert_eq!(serde_json::from_str::<MenuText>(&serde_json::to_string(&both).unwrap()).unwrap(), both);
     }
 
     #[test]
     fn text_is_cut_to_its_bound() {
         let out = format!("frame:0 pts:0 pts_time:0\nlavfi.ocr.text={}\n", "é".repeat(MAX_MENU_TEXT + 50));
-        let texts = read_menu_text(out.as_bytes(), 1);
+        let texts = read_run(&out, 0, 1);
         assert_eq!(texts, [read(&"é".repeat(MAX_MENU_TEXT))]);
         assert!(texts[0].within());
         assert!(!read(&"a".repeat(MAX_MENU_TEXT + 1)).within() && !read("").within());
@@ -405,7 +564,7 @@ mod tests {
         let p = |pixels, width, height| Rgba { width, height, pixels };
         let reel = Reel::of([p(&blank, 4, 4), p(&dot, 4, 4), p(&dot, 5, 4), p(&tall, 2, 401), p(&dark, 4, 4)]).unwrap();
         assert_eq!(reel.frames, [1, 4]);
-        assert_eq!(reel.menu_text(MenuLanguage::Ja), MenuText { pictures: 2, language: MenuLanguage::Ja });
+        assert_eq!(reel.menu_text(MenuLanguage::Ja), MenuText { pictures: 2, reel_at: 0, language: MenuLanguage::Ja, frames: vec![] });
         // One pixel and its margins, 18 by 18: white on black, then black on white.
         let last = &reel.data[reel.data.len() - 18 * 18..];
         assert_eq!(last[8 * 18 + 8], 0);

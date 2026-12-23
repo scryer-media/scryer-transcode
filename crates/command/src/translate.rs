@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use crate::codes::{self, Refusal, no};
 use crate::dialect::Dialect;
+use crate::menu_text::{AREAS_PER_RUN, MenuTextRun};
 use crate::release::ForkLevel;
 use crate::spec::*;
 use crate::trial::TrialSpec;
@@ -1217,7 +1218,10 @@ pub fn translate_presence(spec: &PassSpec, ctx: &PassContext) -> Result<Command,
 /// The filters a field scan ([`translate_field_scan`]) runs.
 pub const FIELD_SCAN_FILTERS: [&str; 2] = ["idet", "metadata"];
 /// The filters a menu text pass ([`translate_menu_text`]) runs.
-pub const MENU_TEXT_FILTERS: [&str; 3] = ["scale", "ocr", "metadata"];
+pub const MENU_TEXT_FILTERS: [&str; 4] = ["scale", "setpts", "ocr", "metadata"];
+/// The filters it also runs to read the areas of a page's frame
+/// ([`crate::menu_text::MenuFrame`]).
+pub const MENU_FRAME_FILTERS: [&str; 4] = ["bwdif", "trim", "crop", "eq"];
 /// The muxer a field scan writes its frames to: nothing is kept.
 pub const FIELD_SCAN_MUXER: &str = "null";
 /// The encoder a field scan gives the null muxer its frames through:
@@ -1289,22 +1293,31 @@ pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&
     Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
 }
 
-/// The command that reads a [`PassKind::MenuText`] pass's pictures: each
-/// frame at twice its size, at which Tesseract reads small type better, as
-/// one block of text; `metadata` prints what was read to standard output,
-/// for [`crate::menu_text::read_menu_text`]. A block and not a single line:
-/// told it holds a line, Tesseract invents letters for an empty picture.
-/// The character whitelist is emptied, since the filter's own allows ASCII
-/// alone. Refused with [`codes::FILTER`], naming the filter, when this
-/// ffmpeg lists no `ocr`.
-pub fn translate_menu_text(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Command, Refusal> {
+/// The commands that read a [`PassKind::MenuText`] pass's pictures and
+/// areas: the reel's frames in one run, then each page frame's areas, at
+/// most [`crate::menu_text::AREAS_PER_RUN`] to a run. Each picture is
+/// doubled and read as one block of text, printed for
+/// [`crate::menu_text::MenuTextRun::read`] under a timestamp that is its
+/// place among the pass's texts. A block and not a single line: told it
+/// holds a line, Tesseract invents letters for an empty picture. The
+/// character whitelist is emptied, since the filter's own allows ASCII
+/// alone.
+///
+/// An area is cut from the page's frame, brought to square pixels at about
+/// three times a DVD's lines (a disc's lettering is often only 20 lines
+/// tall) with its contrast raised, since the words lie on artwork. A frame
+/// flagged interlaced is deinterlaced first. The areas of a run are
+/// outputs of their own over one decoded frame, so the clip is read once.
+///
+/// Refused with [`codes::FILTER`], naming the filter, when this ffmpeg
+/// lacks one.
+pub fn translate_menu_text(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Vec<MenuTextRun>, Refusal> {
     spec.validate()?;
-    let Some(text) = spec.menu_text else {
+    let Some(text) = &spec.menu_text else {
         return no(codes::SPEC, "not a menu text pass");
     };
-    let source = spec.source.expect("validated");
-    let demuxer = source.format.demuxer().ok_or_else(|| Refusal::new(codes::FORMAT, "a source format this worker does not know"))?;
-    if let Some(missing) = MENU_TEXT_FILTERS.iter().find(|f| ctx.filters.has(f) == Some(false)) {
+    let frames: &[&str] = if text.frames.is_empty() { &[] } else { &MENU_FRAME_FILTERS };
+    if let Some(missing) = MENU_TEXT_FILTERS.iter().chain(frames).find(|f| ctx.filters.has(f) == Some(false)) {
         return Err(
             Refusal::new(codes::FILTER, format!("reading a menu's text needs the {missing} filter, which this ffmpeg does not list")).with_filter(missing)
         );
@@ -1312,25 +1325,68 @@ pub fn translate_menu_text(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[
     if muxers.is_some_and(|m| !m.iter().any(|n| n == FIELD_SCAN_MUXER)) {
         return no(codes::MUXER, format!("this ffmpeg has no {FIELD_SCAN_MUXER} muxer, which reading a menu's text writes to"));
     }
-    let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
-    out.all(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-    out.opt("-f", demuxer);
-    source_input(&mut out, ctx.input);
-    out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
-    out.opt("-frames:v", text.pictures.to_string());
-    // The colons of `pipe:1` are escaped as in `translate_field_scan`.
-    out.chain(
-        "-vf",
-        &[
-            "scale=w=iw*2:h=ih*2:flags=lanczos".to_string(),
+    let start = |source: Source, at: u64| {
+        let mut out = Out { argv: vec![], shown: vec![], written: vec![], used: vec![] };
+        out.all(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        if at > 0 {
+            out.opt("-skip_initial_bytes", at.to_string());
+        }
+        out.opt("-f", source.format.demuxer().expect("validated"));
+        source_video(&mut out, source, ctx)?;
+        source_input(&mut out, ctx.input);
+        Ok::<_, Refusal>(out)
+    };
+    let output = |out: &mut Out, frames: u16, mut chain: Vec<String>| {
+        out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
+        out.opt("-frames:v", frames.to_string());
+        // The colons of `pipe:1` are escaped as in `translate_field_scan`.
+        chain.extend([
             format!("ocr=language={}:whitelist=:psm=6", text.language.tesseract()),
             "metadata=mode=print:key=lavfi.ocr.text:file=pipe\\\\:1".to_string(),
-        ],
-    );
-    out.opt("-c:v", FIELD_SCAN_ENCODER);
-    out.opt("-f", FIELD_SCAN_MUXER);
-    out.push("-");
-    Ok(Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written })
+        ]);
+        out.chain("-vf", &chain);
+        out.opt("-c:v", FIELD_SCAN_ENCODER);
+        out.opt("-f", FIELD_SCAN_MUXER);
+        out.push("-");
+    };
+    let run = |out: Out, first, count, frame| MenuTextRun {
+        command: Command { argv: out.argv, shown: out.shown, stdout: false, segment_list: None, attachments: false, written: out.written },
+        first,
+        count,
+        frame,
+    };
+    let mut runs = Vec::new();
+    if text.pictures > 0 {
+        let mut out = start(spec.source.expect("validated"), text.reel_at)?;
+        output(&mut out, text.pictures, vec!["scale=w=iw*2:h=ih*2:flags=lanczos".into(), "setpts=N".into()]);
+        runs.push(run(out, 0, usize::from(text.pictures), false));
+    }
+    let mut first = usize::from(text.pictures);
+    for frame in &text.frames {
+        let (width, height) = (frame.width, frame.height);
+        let larger = if height <= 576 { 3 } else { 2 };
+        for areas in frame.areas.chunks(AREAS_PER_RUN) {
+            let mut out = start(frame.source, frame.at)?;
+            for (n, a) in areas.iter().enumerate() {
+                output(
+                    &mut out,
+                    1,
+                    vec![
+                        "bwdif=mode=send_frame:deint=interlaced".into(),
+                        format!("trim=start={}.{:03}", frame.time_ms / 1000, frame.time_ms % 1000),
+                        "trim=end_frame=1".into(),
+                        format!("crop=w=iw*{}/{width}:h=ih*{}/{height}:x=iw*{}/{width}:y=ih*{}/{height}:exact=1", a.width, a.height, a.x, a.y),
+                        format!("scale=w=iw*sar*{larger}:h=ih*{larger}:flags=lanczos"),
+                        "eq=contrast=1.6".into(),
+                        format!("setpts={}", first + n),
+                    ],
+                );
+            }
+            runs.push(run(out, first, areas.len(), true));
+            first += areas.len();
+        }
+    }
+    Ok(runs)
 }
 
 /// The stream ids of input 0 in the log of [`translate_presence`]'s

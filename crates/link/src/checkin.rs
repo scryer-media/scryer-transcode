@@ -863,6 +863,11 @@ pub struct CheckIn {
     /// worker, or an ffmpeg without the `ocr` filter): it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_text: bool,
+    /// The worker also reads the words painted into the video a menu page
+    /// is drawn over (`MenuText::frames`). Absent (an older worker, which
+    /// would read the pictures alone): it is given no frames.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu_frames: bool,
     /// The ids of the key files Scryer handed ([`crate::keys`]) that the
     /// worker holds and uses, as its last [`crate::messages::Notice::KeyFilesHeld`]
     /// said, so a core that reconnects knows them without waiting for one.
@@ -1502,6 +1507,7 @@ pub(crate) mod tests {
             optical_off: false,
             previews: false,
             menu_text: false,
+            menu_frames: false,
             key_files_held: None,
             status: Status {
                 checkin_rev: 1,

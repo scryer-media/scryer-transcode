@@ -233,6 +233,12 @@ impl FfmpegCapabilities {
             && self.muxers.iter().any(|n| n == scryer_transcode_command::FIELD_SCAN_MUXER)
     }
 
+    /// Whether it also reads words painted into a page's video
+    /// (`MenuText::frames`): it lists the filters that takes as well.
+    pub fn reads_menu_frames(&self) -> bool {
+        self.reads_menu_text() && scryer_transcode_command::MENU_FRAME_FILTERS.iter().all(|f| self.filters.iter().any(|n| n == f))
+    }
+
     /// Make the free text fit for display: what ffmpeg prints is not ours
     /// to refuse, so it is cleaned before it is sent.
     pub fn scrub(&mut self) {

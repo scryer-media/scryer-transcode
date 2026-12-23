@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use scryer_transcode_command::compare::{COMPARE_ENCODE_FILE, COMPARE_SOURCE_FILE};
+use scryer_transcode_command::menu_text::PictureText;
 use scryer_transcode_command::trial::TRIAL_WALL_SECONDS;
 use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PREVIEW_CLIP_FILE, PassKind, TrialEnd, TrialSpec, still_file};
 use scryer_transcode_link::Identity;
@@ -722,6 +723,11 @@ impl Worker {
         f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.fork.is_some() && x.capabilities.reads_menu_text())
     }
 
+    /// Whether it also reads the words painted into a menu page's video.
+    fn reads_menu_frames(&self, f: &Facts) -> bool {
+        self.reads_menu_text(f) && f.probed.ffmpeg.as_ref().is_some_and(|x| x.capabilities.reads_menu_frames())
+    }
+
     pub async fn checkin(&self) -> CheckIn {
         let status = self.status().await;
         let f = self.facts.locked();
@@ -743,6 +749,7 @@ impl Worker {
             trials: true,
             previews: self.makes_previews(&f),
             menu_text: self.reads_menu_text(&f),
+            menu_frames: self.reads_menu_frames(&f),
             optical: self.drive_status(f.optical.clone()),
             optical_off: self.inventory.is_none(),
             key_files_held: self.key_files_held(),
@@ -2424,7 +2431,7 @@ impl Worker {
             PassSource::Mapped(o) => Input::File(o.path()),
         };
         let ctx = PassContext { input, devices: &devices, filters, decoders, encoders, fork };
-        if let (PassKind::MenuText, Some(text)) = (spec.kind, spec.menu_text) {
+        if spec.kind == PassKind::MenuText {
             let route = match &source {
                 PassSource::Link { route, .. } => Some(route),
                 PassSource::Mapped(_) => None,
@@ -2435,10 +2442,9 @@ impl Worker {
                 None => read.await,
             };
             match read {
-                Ok(out) => {
-                    let mut texts = scryer_transcode_command::menu_text::read_menu_text(&out, text.pictures);
+                Ok(mut texts) => {
                     for text in &mut texts {
-                        if let scryer_transcode_command::menu_text::PictureText::Read { text } = text {
+                        if let PictureText::Read { text } = text {
                             scryer_transcode_link::text::scrub(text);
                         }
                     }
@@ -3331,8 +3337,11 @@ impl From<probe::FieldReadStop> for Measured {
     }
 }
 
-/// ffmpeg's print of what it read in a menu text pass's pictures, within
-/// `bound`. A cancel ends the ffmpeg at once ([`probe::field_read`]).
+/// What a menu text pass's pictures and areas say, its runs one after the
+/// other within `bound`. A cancel ends the ffmpeg at once
+/// ([`probe::field_read`]). A page's clip that ffmpeg reads but cannot
+/// decode leaves its own areas [`PictureText::Failed`]; a reel that does
+/// not decode, or a source that cannot be read, fails the pass.
 async fn read_menu_text(
     ffmpeg: &Path,
     spec: &guard::PassSpec,
@@ -3341,10 +3350,18 @@ async fn read_menu_text(
     route: Option<&crate::loopback::RouteHandle>,
     cancel: &CancellationToken,
     bound: Duration,
-) -> Result<Vec<u8>, Measured> {
-    let c = scryer_transcode_command::translate_menu_text(spec, ctx, muxers).map_err(Measured::Refused)?;
+) -> Result<Vec<PictureText>, Measured> {
+    let runs = scryer_transcode_command::translate_menu_text(spec, ctx, muxers).map_err(Measured::Refused)?;
     let deadline = tokio::time::Instant::now() + bound;
-    probe::field_read(ffmpeg, &c.argv, scryer_transcode_command::menu_text::MAX_MENU_TEXT_OUTPUT, route, cancel, deadline).await.map_err(Measured::from)
+    let mut texts = vec![PictureText::Failed; spec.menu_text.as_ref().map_or(0, |t| t.readings())];
+    for run in runs {
+        match probe::field_read(ffmpeg, &run.command.argv, scryer_transcode_command::menu_text::MAX_MENU_TEXT_OUTPUT, route, cancel, deadline).await {
+            Ok(out) => run.read(&out, &mut texts),
+            Err(probe::FieldReadStop::Failed(scryer_transcode_link::checkin::ProbeFailure::ExitedNonZero)) if run.frame => {}
+            Err(stop) => return Err(stop.into()),
+        }
+    }
+    Ok(texts)
 }
 
 /// The samples of a pass's video ([`scryer_transcode_command::field_scan`]):
