@@ -49,9 +49,12 @@ use std::time::Duration;
 
 use scryer_transcode_command::{ReaderKind, disc_stream_file};
 use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing, Registration};
+use scryer_transcode_link::menu_clips::MenuClipsFault;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::titles::TitleOutcome;
 use tokio_util::sync::CancellationToken;
+
+use crate::menu_clips::FetchEnd;
 
 use super::child::{Ran, Recording, reader_command, run};
 use super::image::{self, ImageFault, Stopped};
@@ -344,6 +347,73 @@ impl MakeMkv {
             };
             Copied { said: stderr, ..copied }
         })
+    }
+}
+
+/// How often the image a DVD's menu is taken from is looked at while it is
+/// written.
+const IMAGE_LOOK: Duration = Duration::from_millis(250);
+
+impl MakeMkv {
+    /// The start of a DVD's decrypted image at `to`, at least `reach` bytes
+    /// of it: the backup a read makes, stopped once it holds them. Its bytes
+    /// lie where the disc has them and are written in order. The end of its
+    /// standard error comes with the result.
+    pub(crate) async fn start_of_image(
+        &self,
+        drive: &DriveTarget,
+        to: &Path,
+        reach: u64,
+        bound: Duration,
+        cancel: &CancellationToken,
+    ) -> (Result<(), FetchEnd>, String) {
+        let (home, source) = self.registration();
+        if source == Registration::None {
+            return (Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)), String::new());
+        }
+        let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
+        let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
+        let listing_cmd = reader_command(&self.executable, &listing_args, &env, false);
+        let index = match drive_index(listing_cmd, Recording::of(to, &drive.drive), cancel, drive.device.as_os_str(), LISTING_BOUND).await {
+            Ok(index) => index,
+            Err(ended) if cancel.is_cancelled() => return (Err(FetchEnd::Pass(PassEnd::PassCancelled)), ended.said),
+            Err(ended) => return (Err(FetchEnd::Fault(MenuClipsFault::OpenFailed)), ended.said),
+        };
+        let held = || async { tokio::fs::metadata(to).await.is_ok_and(|image| image.is_file() && image.len() >= reach) };
+        let mut said = Said::default();
+        let stop = cancel.child_token();
+        let (ran, stderr) = {
+            let backup = run(reader_command(&self.executable, &backup_args(index, to), &env, false), Recording::of(to, &drive.drive), &stop, |line| {
+                if !line.starts_with("PRG") {
+                    said.hear(line, None);
+                }
+            });
+            tokio::pin!(backup);
+            let enough = async {
+                while !held().await {
+                    tokio::time::sleep(IMAGE_LOOK).await;
+                }
+            };
+            tokio::select! {
+                ran = &mut backup => ran,
+                _ = tokio::time::timeout(bound, enough) => {
+                    stop.cancel();
+                    backup.await
+                }
+            }
+        };
+        let result = if cancel.is_cancelled() {
+            Err(FetchEnd::Pass(PassEnd::PassCancelled))
+        } else if held().await {
+            Ok(())
+        } else {
+            Err(FetchEnd::Fault(match (ran, said.end) {
+                (_, Some(PassEnd::PassReaderCannotOpen)) => MenuClipsFault::OpenFailed,
+                (Ran::Cancelled, _) => MenuClipsFault::TimedOut,
+                (Ran::Exited(_) | Ran::Overlong | Ran::NotStarted, _) => MenuClipsFault::DecryptFailed,
+            }))
+        };
+        (result, stderr)
     }
 }
 

@@ -1,6 +1,13 @@
-//! A Blu-ray's menu clips, decrypted straight from the disc through
-//! MakeMKV's own library before a read has copied them, for Scryer to draw
-//! the menu from ([`scryer_transcode_link::menu_clips`]).
+//! The files a disc's menu is drawn from, decrypted straight from the disc
+//! before a read has copied them, for Scryer to draw the menu from
+//! ([`scryer_transcode_link::menu_clips`]).
+//!
+//! A Blu-ray's clips are decrypted through MakeMKV's own library. The
+//! library knows no DVD, whose menu files are often not scrambled at all and
+//! are then read as they are. A scrambled one is taken from MakeMKV's image
+//! of the disc, the one a read makes: it is written from the disc's start,
+//! where the menus are, so it is stopped as soon as it holds them
+//! ([`MakeMkv::start_of_image`]) and thrown away after the menu is out.
 //!
 //! The library starts `makemkvcon` itself and opening the disc can hang, so
 //! none of it runs in the worker: the worker's executable is started again
@@ -10,7 +17,7 @@
 //! helper opens the device, checks the disc is the one named, finds which
 //! clips the menu opens ([`crate::menu`]) and loads the library
 //! (`crate::decrypt`) only for the first of them, so a disc without such a menu
-//! never starts it.
+//! never starts it, and neither does a DVD.
 //!
 //! What it fetches has the bytes a backup of the disc has, and is still
 //! never one of a read's files: there is no read yet to give it to, a long
@@ -50,6 +57,14 @@ const STOP_BOUND: Duration = Duration::from_secs(8);
 /// The helper's own file in the run's folder.
 const FRAME_FILE: &str = "menu-clips";
 
+/// The start of a DVD's image, in the run's folder.
+const IMAGE_FILE: &str = "menu-image";
+
+/// The furthest into a DVD a scrambled menu may reach to be decrypted ahead
+/// of the read: MakeMKV writes some 2.5 MB of a disc a second, and its image
+/// up to there takes the scratch. A menu further in waits for the read.
+const MAX_IMAGE: u64 = 256 << 20;
+
 /// Why a fetch brought no clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchEnd {
@@ -82,7 +97,7 @@ pub trait MenuClipFetcher: Send + Sync {
     fn fetch(&self, drive: &DriveTarget, fingerprint: [u8; 32], dir: &Path, cancel: CancellationToken) -> Fetch;
 }
 
-/// [`MenuClipFetcher`] through MakeMKV's library, in the helper.
+/// [`MenuClipFetcher`] with the installed MakeMKV and the helper.
 #[derive(Clone)]
 pub struct LibraryFetcher {
     pub makemkv: Arc<MakeMkv>,
@@ -103,60 +118,110 @@ impl LibraryFetcher {
         }
         // The rule a read goes by, and the home it would run with.
         let (home, source) = self.makemkv.registration();
-        if source == Registration::None {
-            return Box::pin(async { Fetched::fault(MenuClipsFault::NoRegistration) });
-        }
-        let into = dir.join(FRAME_FILE);
+        let registered = source != Registration::None;
+        let (into, image) = (dir.join(FRAME_FILE), dir.join(IMAGE_FILE));
         let folder = self.makemkv.executable.parent().map(Path::to_path_buf).unwrap_or_default();
-        let mut args: Vec<OsString> = vec![helper::SUBCOMMAND.into(), drive.device.clone().into(), helper::hex(&fingerprint).into(), into.clone().into()];
-        args.push(folder.join("../lib").join(helper::LIBRARY).into());
-        args.push(helper::LIBRARY.into());
+        let mut args: Vec<OsString> = vec![helper::SUBCOMMAND.into(), drive.device.clone().into(), helper::hex(&fingerprint).into()];
+        args.extend([into.clone().into(), image.clone().into()]);
+        // Without a registration the library is not offered, and is missed
+        // only where a clip has to be decrypted.
+        if registered {
+            args.push(folder.join("../lib").join(helper::LIBRARY).into());
+            args.push(helper::LIBRARY.into());
+        }
         // The library starts `makemkvcon` by name, beside the one a read runs.
         let path = std::env::join_paths([folder.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap_or_default();
-        let env: Vec<(&str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).collect();
-        let cmd = reader_command(&self.worker, &args, &env, true);
-        let recording = Recording::of(&into, &drive.drive);
+        let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).collect();
+        let (makemkv, worker, drive) = (self.makemkv.clone(), self.worker.clone(), drive.clone());
         Box::pin(async move {
-            let stop = cancel.child_token();
-            let (told, mut ended) = tokio::sync::watch::channel(None);
-            let (ran, said) = {
-                let running = run_asked_to_end(cmd, recording, Some(STOP_BOUND), &stop, |line| {
-                    if told.borrow().is_none()
-                        && let Some(end) = helper::said(line)
-                    {
-                        told.send_replace(Some(end));
-                    }
-                });
-                tokio::pin!(running);
-                let closing = async {
-                    let heard = ended.wait_for(Option::is_some);
-                    if tokio::time::timeout(bound, heard).await.is_ok_and(|heard| heard.is_ok()) {
-                        tokio::time::sleep(CLOSE_BOUND).await;
-                    }
+            let help = || helped(reader_command(&worker, &args, &env, true), Recording::of(&into, &drive.drive), bound, &into, &cancel);
+            let (mut result, mut said) = help().await;
+            if let Err(Unfetched::NeedsImage(reach)) = result {
+                let (started, more) = if reach > MAX_IMAGE {
+                    (Err(FetchEnd::Fault(MenuClipsFault::Scrambled)), String::new())
+                } else if registered {
+                    makemkv.start_of_image(&drive, &image, reach, bound, &cancel).await
+                } else {
+                    (Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)), String::new())
                 };
-                tokio::select! {
-                    ran = &mut running => ran,
-                    () = closing => {
-                        stop.cancel();
-                        running.await
+                said.push_str(&more);
+                result = match started {
+                    Ok(()) => {
+                        let (result, more) = help().await;
+                        said.push_str(&more);
+                        result
                     }
-                }
-            };
-            let end = *told.borrow();
-            let result = if cancel.is_cancelled() {
-                Err(FetchEnd::Pass(PassEnd::PassCancelled))
-            } else {
-                match (end, ran) {
-                    (Some(helper::End::Done), _) => tokio::task::spawn_blocking(move || taken(&into)).await.ok().flatten().ok_or(MenuClipsFault::HelperFailed),
-                    (Some(helper::End::Fault(fault)), _) => Err(fault),
-                    (None, Ran::Cancelled) => Err(MenuClipsFault::TimedOut),
-                    (None, Ran::NotStarted | Ran::Overlong | Ran::Exited(_)) => Err(MenuClipsFault::HelperFailed),
-                }
-                .map_err(FetchEnd::Fault)
-            };
+                    Err(end) => Err(Unfetched::Ended(end)),
+                };
+                let _ = tokio::fs::remove_file(&image).await;
+            }
+            let result = result.map_err(|end| match end {
+                Unfetched::Ended(FetchEnd::Fault(MenuClipsFault::LibraryMissing)) if !registered => FetchEnd::Fault(MenuClipsFault::NoRegistration),
+                Unfetched::Ended(end) => end,
+                Unfetched::NeedsImage(_) => FetchEnd::Fault(MenuClipsFault::Scrambled),
+            });
             Fetched { result, said }
         })
     }
+}
+
+/// Why one run of the helper brought no clips.
+enum Unfetched {
+    Ended(FetchEnd),
+    /// It has to run again beside the start of the disc's image, of at
+    /// least this many bytes.
+    NeedsImage(u64),
+}
+
+/// Run the helper as `cmd` within `bound`: the frame it left at `into`, and
+/// the end of what it wrote to standard error.
+async fn helped(
+    cmd: tokio::process::Command,
+    recording: Option<Recording>,
+    bound: Duration,
+    into: &Path,
+    cancel: &CancellationToken,
+) -> (Result<Vec<u8>, Unfetched>, String) {
+    let stop = cancel.child_token();
+    let (told, mut ended) = tokio::sync::watch::channel(None);
+    let (ran, said) = {
+        let running = run_asked_to_end(cmd, recording, Some(STOP_BOUND), &stop, |line| {
+            if told.borrow().is_none()
+                && let Some(end) = helper::said(line)
+            {
+                told.send_replace(Some(end));
+            }
+        });
+        tokio::pin!(running);
+        let closing = async {
+            let heard = ended.wait_for(Option::is_some);
+            if tokio::time::timeout(bound, heard).await.is_ok_and(|heard| heard.is_ok()) {
+                tokio::time::sleep(CLOSE_BOUND).await;
+            }
+        };
+        tokio::select! {
+            ran = &mut running => ran,
+            () = closing => {
+                stop.cancel();
+                running.await
+            }
+        }
+    };
+    let end = *told.borrow();
+    let fault = |fault| Err(Unfetched::Ended(FetchEnd::Fault(fault)));
+    let result = match (end, ran) {
+        _ if cancel.is_cancelled() => Err(Unfetched::Ended(FetchEnd::Pass(PassEnd::PassCancelled))),
+        (Some(helper::End::Done), _) => {
+            let into = into.to_path_buf();
+            let frame = tokio::task::spawn_blocking(move || taken(&into)).await.ok().flatten();
+            frame.map_or_else(|| fault(MenuClipsFault::HelperFailed), Ok)
+        }
+        (Some(helper::End::Fault(end)), _) => fault(end),
+        (Some(helper::End::NeedsImage(reach)), _) => Err(Unfetched::NeedsImage(reach)),
+        (None, Ran::Cancelled) => fault(MenuClipsFault::TimedOut),
+        (None, Ran::NotStarted | Ran::Overlong | Ran::Exited(_)) => fault(MenuClipsFault::HelperFailed),
+    };
+    (result, said)
 }
 
 /// The helper's frame, removed from the run's folder; `None` when it is not
@@ -258,6 +323,7 @@ mod tests {
             "/dev/sr-synthetic-fixture".into(),
             "07".repeat(32),
             dir.join("run/menu-clips").display().to_string(),
+            dir.join("run/menu-image").display().to_string(),
             format!("{bin}/../lib/libmmbd.so.0"),
             "libmmbd.so.0".into(),
             dir.join("home").display().to_string(),
@@ -302,7 +368,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_started_without_a_registration_or_a_library() {
+    async fn only_a_menu_to_decrypt_needs_a_registration() {
+        let frame = scryer_transcode_link::menu_clips::encode(&[("VIDEO_TS/VTS_01_0.VOB".into(), 4, b"menu".to_vec())]).unwrap();
+        let bytes: String = frame.iter().map(|b| format!("\\{b:03o}")).collect();
+        for (name, body, expected) in [
+            ("menu-free", format!("[ $# = 5 ] || exit 1\nprintf '{bytes}' > \"$4\"\necho MENU_CLIPS_DONE\n"), Ok(frame)),
+            ("menu-library", "echo MENU_CLIPS_LIBRARY_MISSING\n".into(), Err(FetchEnd::Fault(MenuClipsFault::NoRegistration))),
+            ("menu-image", "echo MENU_CLIPS_NEEDS_IMAGE 2048\n".into(), Err(FetchEnd::Fault(MenuClipsFault::NoRegistration))),
+            ("menu-far", "echo MENU_CLIPS_NEEDS_IMAGE 268435457\n".into(), Err(FetchEnd::Fault(MenuClipsFault::Scrambled))),
+        ] {
+            let (dir, worker) = stand_in(name, &body);
+            let with = fetcher(&dir, worker);
+            let makemkv = MakeMkv { home: None, stated_registered: false, ..(*with.makemkv).clone() };
+            let without = LibraryFetcher { makemkv: Arc::new(makemkv), ..with };
+            assert_eq!(without.fetch_on(true, LONG, &target(), [7; 32], &dir, CancellationToken::new()).await.result, expected, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The helper finds the menu scrambled, and once MakeMKV has written
+    /// that much of the image, which it would go on writing, finds it there.
+    #[tokio::test]
+    async fn a_scrambled_dvd_menu_is_taken_from_the_start_of_makemkvs_image() {
+        const LISTING: &str = "echo 'DRV:0,2,999,12,\"DRIVE\",\"DISC\",\"/dev/sr-synthetic-fixture\"'\n";
+        let frame = scryer_transcode_link::menu_clips::encode(&[("VIDEO_TS/VTS_01_0.VOB".into(), 4, b"menu".to_vec())]).unwrap();
+        let bytes: String = frame.iter().map(|b| format!("\\{b:03o}")).collect();
+        let helper = format!(
+            "[ -e \"$5\" ] || {{ echo MENU_CLIPS_NEEDS_IMAGE 4096; exit 1; }}\n[ $(wc -c < \"$5\") -ge 4096 ] || exit 1\nprintf '{bytes}' > \"$4\"\necho MENU_CLIPS_DONE\n"
+        );
+        let write = "head -c 5000 /dev/zero > \"$into\"\n";
+        for (name, backup, expected) in [
+            ("menu-goes-on", format!("{write}echo 'PRGV:1,1,65536'\nexec sleep 100000\n"), Ok(frame.clone())),
+            ("menu-short-disc", format!("{write}exit 0\n"), Ok(frame.clone())),
+            ("menu-too-short", "head -c 4095 /dev/zero > \"$into\"\nexit 0\n".into(), Err(FetchEnd::Fault(MenuClipsFault::DecryptFailed))),
+            ("menu-not-opened", "exit 1\n".into(), Err(FetchEnd::Fault(MenuClipsFault::DecryptFailed))),
+        ] {
+            let (dir, worker) = stand_in(name, &helper);
+            let (bin, makemkvcon) =
+                stand_in(&format!("{name}-bin"), &format!("case \"$*\" in *disc:9999*) {LISTING}exit 0;; esac\nfor into; do :; done\n{backup}"));
+            let mut fetcher = fetcher(&dir, worker);
+            fetcher.makemkv = Arc::new(MakeMkv { executable: makemkvcon, ..(*fetcher.makemkv).clone() });
+            let run = dir.join("run");
+            std::fs::create_dir_all(&run).unwrap();
+            let fetched = fetcher.fetch_on(true, LONG, &target(), [7; 32], &run, CancellationToken::new()).await;
+            assert_eq!(fetched.result, expected, "{name}");
+            assert_eq!(std::fs::read_dir(run).unwrap().count(), 0, "{name}: the image is gone");
+            std::fs::remove_dir_all(dir).unwrap();
+            std::fs::remove_dir_all(bin).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_started_where_it_is_not_supported_or_stopped() {
         let (dir, worker) = stand_in("menu-unstarted", "touch \"$0.ran\"\n");
         let with = fetcher(&dir, worker);
         let run = |f: LibraryFetcher, supported| {
@@ -312,7 +429,8 @@ mod tests {
         assert_eq!(run(with.clone(), false).await, Err(FetchEnd::Fault(MenuClipsFault::NotSupported)));
         let makemkv = MakeMkv { home: None, stated_registered: false, ..(*with.makemkv).clone() };
         let without = LibraryFetcher { makemkv: Arc::new(makemkv), ..with.clone() };
-        assert_eq!(run(without, true).await, Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)));
+        assert_eq!(run(without, true).await, Err(FetchEnd::Fault(MenuClipsFault::HelperFailed)), "the helper is run: not every menu has to be decrypted");
+        std::fs::remove_file(dir.join("menu-unstarted.sh.ran")).unwrap();
         let stopped = CancellationToken::new();
         stopped.cancel();
         assert_eq!(with.fetch_on(true, LONG, &target(), [7; 32], &dir, stopped).await.result, Err(FetchEnd::Pass(PassEnd::PassCancelled)));

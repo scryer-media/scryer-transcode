@@ -33,6 +33,9 @@ pub enum MenuFiles {
         /// The clips a page's background picture is taken from that are not
         /// among those.
         backgrounds: Vec<String>,
+        /// The clips of `clips` a page's background is taken from. A DVD's
+        /// page lies in one file, so its menu needs no other than these.
+        pages: Vec<String>,
     },
     /// The menu opens these files, and they are not ready.
     Needs(Vec<String>),
@@ -52,14 +55,17 @@ pub fn menu_files(navigation: &Navigation<'_>, streams: &mut dyn Streams) -> Men
     }
     match menu.status {
         DiscMenuStatus::Available => {
-            let named: BTreeSet<String> = menu.pages.iter().map(|page| page.background.clip.to_ascii_uppercase()).collect();
+            // A DVD's names the sectors too: `VIDEO_TS/VTS_01_0.VOB#0-99`.
+            let file = |clip: &str| clip.split('#').next().unwrap_or_default().to_ascii_uppercase();
+            let named: BTreeSet<String> = menu.pages.iter().map(|page| file(&page.background.clip)).collect();
             let backgrounds = navigation
                 .entries
                 .iter()
                 .filter(|e| stream(&e.path) && named.contains(&e.path.to_ascii_uppercase()) && !opened.contains(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
-            MenuFiles::Found { clips: opened.into_iter().collect(), backgrounds }
+            let pages = opened.iter().filter(|path| named.contains(&path.to_ascii_uppercase())).cloned().collect();
+            MenuFiles::Found { pages, clips: opened.into_iter().collect(), backgrounds }
         }
         DiscMenuStatus::None | DiscMenuStatus::Java => MenuFiles::NoMenu,
         DiscMenuStatus::Unreadable => MenuFiles::Unreadable,
@@ -130,7 +136,7 @@ impl DiscFolder for Disc<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu_fixture::{EPISODE_CLIP, MENU_CLIP, java_files, menu_disc};
+    use crate::menu_fixture::{DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu_disc, java_files, menu_disc};
     use crate::navigation::{decode, encode};
     use scryer_transcode_command::DiscFile;
     use scryer_transcode_link::messages::PassEnd;
@@ -176,7 +182,15 @@ mod tests {
         assert_eq!(found(disc(), &[]), MenuFiles::Needs(vec![MENU_CLIP.into()]));
         assert_eq!(found(disc(), &[EPISODE_CLIP]), MenuFiles::Needs(vec![MENU_CLIP.into()]));
         // The episode is not ready, and the menu does not ask for it.
-        assert_eq!(found(disc(), &[MENU_CLIP]), MenuFiles::Found { clips: vec![MENU_CLIP.into()], backgrounds: vec![] });
+        assert_eq!(found(disc(), &[MENU_CLIP]), MenuFiles::Found { clips: vec![MENU_CLIP.into()], backgrounds: vec![], pages: vec![MENU_CLIP.into()] });
+    }
+
+    #[test]
+    fn a_dvds_menu_is_the_file_its_pages_are_in() {
+        let (vmg, disc) = ("VIDEO_TS/VIDEO_TS.VOB", || dvd_menu_disc(100, 1));
+        assert_eq!(found(disc(), &[]), MenuFiles::Needs(vec![vmg.into()]));
+        let clips = vec![vmg.into(), DVD_MENU.into()];
+        assert_eq!(found(disc(), &[vmg, DVD_MENU]), MenuFiles::Found { clips, backgrounds: vec![], pages: vec![DVD_MENU.into()] });
     }
 
     #[test]

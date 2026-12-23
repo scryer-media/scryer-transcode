@@ -1,11 +1,12 @@
 //! A disc's menu clips, fetched ahead of a read by a `disc_menu_clips` pass:
-//! the stream files a Blu-ray's menu is drawn from, decrypted, and nothing
-//! else of the disc.
+//! the stream files a disc's menu is drawn from, decrypted, and nothing else
+//! of the disc. On a Blu-ray those are clips; on a DVD the menu's own VOB
+//! files (`VIDEO_TS.VOB` and `VTS_nn_0.VOB`), of which only those with a page
+//! to draw are brought.
 //!
 //! They are a source to draw a menu from and are never files of a read: they
 //! come before there is one, no read's end verifies them, and a long clip is
-//! cut to its first [`MAX_CLIP_BYTES`]. So they
-//! have an upload target of their own
+//! cut to its first [`MAX_CLIP_BYTES`] ([`fetched_length`]). So they have an upload target of their own
 //! ([`Target::MenuClips`](crate::api::Target::MenuClips)), are checked against
 //! the BLAKE3 of what was sent and no other, and are thrown away once the read
 //! has delivered the disc's own files.
@@ -26,12 +27,14 @@ use crate::messages::PassEnd::{self, PassDiscTooLarge as TooLarge, PassDiscUnrea
 
 /// The most clips one menu is drawn from.
 pub const MAX_CLIPS: usize = 64;
-/// The most of one clip that is fetched: its graphics are at its start.
+/// The most of one Blu-ray clip that is fetched: its graphics are at its
+/// start.
 pub const MAX_CLIP_BYTES: u64 = 8 << 20;
 /// The most clips the menu's reader looks for graphics in. Those of a disc's
 /// episodes can be among them, so each may be longer than is fetched.
 const SEARCHED_CLIPS: u64 = 16;
-/// The largest frame: every clip searched, and their list.
+/// The largest frame: every clip searched, and their list. A DVD's menu
+/// files have the same room, all together.
 pub const MAX_MENU_CLIPS_BYTES: u64 = SEARCHED_CLIPS * MAX_CLIP_BYTES + (1 << 20);
 
 /// One clip of the frame.
@@ -67,6 +70,23 @@ fn is_clip(path: &str) -> bool {
         && path.to_ascii_uppercase().strip_prefix("BDMV/STREAM/").is_some_and(|name| !name.contains('/') && name.ends_with(".M2TS"))
 }
 
+/// Whether `path` is one of a DVD's menu files: the disc's own
+/// (`VIDEO_TS.VOB`) or a title set's (`VTS_nn_0.VOB`). The rest of a title
+/// set is its titles.
+pub fn is_dvd_menu(path: &str) -> bool {
+    let upper = path.to_ascii_uppercase();
+    let Some(name) = upper.strip_prefix("VIDEO_TS/") else { return false };
+    let set = name.strip_prefix("VTS_").and_then(|rest| rest.strip_suffix("_0.VOB"));
+    name == "VIDEO_TS.VOB" || set.is_some_and(|set| set.len() == 2 && set.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// How much of the start of the file at `path`, `listed` bytes long on the
+/// disc, is fetched; `None` for one no menu is drawn from. The pages of a
+/// DVD's menu lie anywhere in its file, so that comes whole or not at all.
+pub fn fetched_length(path: &str, listed: u64) -> Option<u64> {
+    if is_dvd_menu(path) { Some(listed) } else { is_clip(path).then_some(listed.min(MAX_CLIP_BYTES)) }
+}
+
 /// The frame of `clips`: path, length on the disc, and the bytes fetched.
 /// Refused when it would not decode.
 pub fn encode(clips: &[(String, u64, Vec<u8>)]) -> Result<Vec<u8>, PassEnd> {
@@ -97,7 +117,7 @@ fn check(entries: &[ClipEntry]) -> Result<(), PassEnd> {
         return Err(TooLarge);
     }
     if entries.is_empty()
-        || entries.iter().any(|e| !is_clip(&e.path) || e.listed > MAX_OUTPUT_BYTES || e.length != e.listed.min(MAX_CLIP_BYTES))
+        || entries.iter().any(|e| e.listed > MAX_OUTPUT_BYTES || fetched_length(&e.path, e.listed) != Some(e.length))
         || entries.windows(2).any(|pair| pair[0].path >= pair[1].path)
     {
         return Err(Invalid);
@@ -139,8 +159,6 @@ pub fn decode(frame: &[u8]) -> Result<MenuClips<'_>, PassEnd> {
 pub enum MenuClipsFault {
     /// The worker has no MakeMKV registration, by the rule a read goes by.
     NoRegistration,
-    /// The disc is not a Blu-ray.
-    NotBluRay,
     /// Not available on the worker's system.
     NotSupported,
     /// MakeMKV's library is not installed beside it, or lacks a function.
@@ -154,6 +172,9 @@ pub enum MenuClipsFault {
     ClipNotFound,
     /// The library could not decrypt a clip.
     DecryptFailed,
+    /// A DVD's menu file is scrambled and lies too far into the disc to be
+    /// decrypted ahead of the read, or was still scrambled after it.
+    Scrambled,
     /// The drive could not read a clip or the disc's file system.
     DiscUnreadable,
     /// The clips are larger than a fetch may bring.
@@ -170,13 +191,13 @@ impl MenuClipsFault {
     /// Every fault this build knows.
     pub const ALL: &[Self] = &[
         Self::NoRegistration,
-        Self::NotBluRay,
         Self::NotSupported,
         Self::LibraryMissing,
         Self::OpenFailed,
         Self::TimedOut,
         Self::ClipNotFound,
         Self::DecryptFailed,
+        Self::Scrambled,
         Self::DiscUnreadable,
         Self::TooLarge,
         Self::NoMenu,
@@ -188,13 +209,13 @@ impl MenuClipsFault {
     pub fn code(self) -> &'static str {
         match self {
             Self::NoRegistration => "MENU_CLIPS_NO_REGISTRATION",
-            Self::NotBluRay => "MENU_CLIPS_NOT_BLU_RAY",
             Self::NotSupported => "MENU_CLIPS_NOT_SUPPORTED",
             Self::LibraryMissing => "MENU_CLIPS_LIBRARY_MISSING",
             Self::OpenFailed => "MENU_CLIPS_OPEN_FAILED",
             Self::TimedOut => "MENU_CLIPS_TIMED_OUT",
             Self::ClipNotFound => "MENU_CLIPS_CLIP_NOT_FOUND",
             Self::DecryptFailed => "MENU_CLIPS_DECRYPT_FAILED",
+            Self::Scrambled => "MENU_CLIPS_SCRAMBLED",
             Self::DiscUnreadable => "MENU_CLIPS_DISC_UNREADABLE",
             Self::TooLarge => "MENU_CLIPS_TOO_LARGE",
             Self::NoMenu => "MENU_CLIPS_NO_MENU",
@@ -216,8 +237,8 @@ impl MenuClipsFault {
             Self::OpenFailed => PassEnd::PassReaderCannotOpen,
             Self::TooLarge => PassEnd::PassDiscTooLarge,
             Self::ClipNotFound | Self::DiscUnreadable => PassEnd::PassDiscUnreadable,
-            Self::NotBluRay | Self::NoMenu | Self::DriveBusy => PassEnd::PassRefused,
-            Self::TimedOut | Self::DecryptFailed | Self::HelperFailed => PassEnd::PassReaderFailed,
+            Self::NoMenu | Self::DriveBusy => PassEnd::PassRefused,
+            Self::TimedOut | Self::DecryptFailed | Self::Scrambled | Self::HelperFailed => PassEnd::PassReaderFailed,
         }
     }
 }
@@ -303,6 +324,25 @@ mod tests {
         assert_eq!(decode(&longer).err(), Some(Invalid));
         // A length far past the frame is not believed.
         assert_eq!(decode(&u32::MAX.to_be_bytes()).err(), Some(Invalid));
+    }
+
+    /// A DVD's menu files, and none of its titles', come whole at any size
+    /// the frame has room for.
+    #[test]
+    fn a_dvds_menu_files_come_whole() {
+        let long = MAX_CLIP_BYTES + 2048;
+        let of = |path: &str, listed: u64, sent: u64| encode(&[(path.to_owned(), listed, vec![1; sent as usize])]).map(|_| ());
+        for path in ["VIDEO_TS/VIDEO_TS.VOB", "VIDEO_TS/VTS_01_0.VOB", "video_ts/vts_99_0.vob"] {
+            assert_eq!(of(path, long, long), Ok(()), "{path}");
+            assert_eq!(of(path, long, MAX_CLIP_BYTES), Err(Invalid), "{path} cut");
+        }
+        for path in
+            ["VIDEO_TS/VTS_01_1.VOB", "VIDEO_TS/VTS_1_0.VOB", "VIDEO_TS/VTS_0a_0.VOB", "VIDEO_TS/VIDEO_TS.IFO", "VTS_01_0.VOB", "VIDEO_TS/a/VTS_01_0.VOB"]
+        {
+            assert_eq!(of(path, 1, 1), Err(Invalid), "{path}");
+        }
+        let much = MAX_MENU_CLIPS_BYTES;
+        assert_eq!(of("VIDEO_TS/VTS_01_0.VOB", much, much), Err(TooLarge));
     }
 
     #[test]

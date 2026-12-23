@@ -180,7 +180,8 @@ impl<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>> Decryptin
         Ok(())
     }
 
-    fn read(&self, path: &str, at: u64, piece: &mut [u8]) -> Result<(), RangeFault> {
+    /// The bytes at `at` of the file at `path` as the disc has them.
+    pub(crate) fn read(&self, path: &str, at: u64, piece: &mut [u8]) -> Result<(), RangeFault> {
         let mut filled = 0;
         while filled < piece.len() {
             match self.disc.borrow_mut().read_at(path, at + filled as u64, &mut piece[filled..]) {
