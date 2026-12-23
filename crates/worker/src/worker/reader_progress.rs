@@ -30,9 +30,17 @@ pub(super) struct ReaderProgress {
     log: Logger,
     /// Held while a notice is queued, so the core sees them in order.
     told: Mutex<Option<Told>>,
+    /// How many readers have begun: the next one's number.
+    begun: AtomicU64,
 }
 
+/// One reader's start, for its own task to end it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Begun(u64);
+
 struct Told {
+    /// Which start this is.
+    begun: Begun,
     run: u32,
     /// The furthest the reader said it has read, of `total`.
     read: u64,
@@ -44,18 +52,26 @@ struct Told {
 
 impl ReaderProgress {
     pub(super) fn new(job: String, queue: NoticeQueue, log: Logger) -> Self {
-        Self { job, queue, log, told: Mutex::new(None) }
+        Self { job, queue, log, told: Mutex::new(None), begun: AtomicU64::new(0) }
     }
 
     /// A reader of `run` starts, to read `total` bytes. The core is told at
-    /// once only when it takes the place of one that ended.
-    pub(super) fn begin(&self, run: u32, total: u64) {
+    /// once only when it takes the place of one that ended. A reader of the
+    /// same run whose task has not said it ended yet has ended all the same:
+    /// it is told as finished first, with what it had read.
+    pub(super) fn begin(&self, run: u32, total: u64) -> Begun {
         let mut told = self.told.locked();
-        let replaces = told.as_ref().is_some_and(|t| t.run == run && t.phase == ReaderPhase::Finished);
-        let begun = told.insert(Told { run, read: 0, total, phase: ReaderPhase::Reading, notice: None });
-        if replaces {
-            self.send(begun);
+        if let Some(t) = told.as_mut().filter(|t| t.run == run && t.phase != ReaderPhase::Finished) {
+            t.phase = ReaderPhase::Finished;
+            self.send(t);
         }
+        let replaces = told.as_ref().is_some_and(|t| t.run == run);
+        let begun = Begun(self.begun.fetch_add(1, Ordering::Relaxed));
+        let now = told.insert(Told { begun, run, read: 0, total, phase: ReaderPhase::Reading, notice: None });
+        if replaces {
+            self.send(now);
+        }
+        begun
     }
 
     /// The reader said it has read `read` of `total`: told at most every
@@ -72,7 +88,17 @@ impl ReaderProgress {
         }
     }
 
-    /// The reader has ended, however it did.
+    /// The reader that began as `begun` has ended, however it did. Said
+    /// after another has begun, it says nothing of that one.
+    pub(super) fn finished_of(&self, begun: Begun) {
+        let mut told = self.told.locked();
+        if let Some(t) = told.as_mut().filter(|t| t.begun == begun && t.phase != ReaderPhase::Finished) {
+            t.phase = ReaderPhase::Finished;
+            self.send(t);
+        }
+    }
+
+    /// The current reader has ended, however it did.
     pub(super) fn finished(&self) {
         let mut told = self.told.locked();
         if let Some(t) = told.as_mut().filter(|t| t.phase != ReaderPhase::Finished) {
@@ -157,6 +183,22 @@ mod tests {
         p.finished();
         p.begin(1, 100);
         assert_eq!(said(&mut rx), [(0, 100, Finished), (0, 100, Reading)]);
+    }
+
+    /// A reader's task that says it ended only after the next reader began
+    /// ends its own reader and not the next.
+    #[test]
+    fn an_end_said_late_does_not_end_the_next_reader() {
+        use ReaderPhase::*;
+        let (p, mut rx) = rig();
+        let first = p.begin(1, 100);
+        p.read(10, 100);
+        let second = p.begin(1, 120);
+        p.finished_of(first);
+        p.read(50, 120);
+        assert_eq!(said(&mut rx), [(10, 100, Reading), (10, 100, Finished), (0, 120, Reading), (50, 120, Reading)]);
+        p.finished_of(second);
+        assert_eq!(said(&mut rx), [(50, 120, Finished)]);
     }
 
     /// The end that was told to no link is told to the next one, for the run

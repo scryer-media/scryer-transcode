@@ -425,13 +425,13 @@ impl Worker {
         // What is kept now went up before this reader started.
         let earlier = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
         let menu = c.menu.take().map(|menu| (menu.beside(earlier), received.activity()));
-        h.reader.begin(run, target.listed_bytes);
+        let begun = h.reader.begin(run, target.listed_bytes);
         c.started = true;
         let work = Work::task(|stop| {
             let (copy, reader) = (adapter.copy(&target, &tree, events, stop), h.reader.clone());
             async move {
                 let copied = copy.await;
-                reader.finished();
+                reader.finished_of(begun);
                 copied
             }
         });
