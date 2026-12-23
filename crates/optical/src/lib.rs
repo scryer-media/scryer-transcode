@@ -156,6 +156,7 @@ impl Inventory {
         Optical {
             contract: OPTICAL_CONTRACT,
             resume_reads: true,
+            hold_reads: true,
             menu_clips: self.menu_clips.is_some(),
             drives: self
                 .backend

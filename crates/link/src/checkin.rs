@@ -699,6 +699,12 @@ pub struct Optical {
     /// workers built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_clips: bool,
+    /// The worker keeps a whole-disc read instead of sending it when the pass
+    /// asks for it ([`Resume::hold`](crate::chunks::Resume::hold)), and takes
+    /// jobs whose source is such a read ([`crate::kept`]). Absent, so false,
+    /// from workers built before it; a core ignores it if built before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_reads: bool,
 }
 
 impl Optical {
@@ -1129,7 +1135,25 @@ pub(crate) mod tests {
             }],
             resume_reads: false,
             menu_clips: false,
+            hold_reads: false,
         }
+    }
+
+    #[test]
+    fn held_reads_are_announced_and_older_peers_pass_them_by() {
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            contract: u32,
+        }
+        let mut o = optical();
+        let old = serde_json::to_value(&o).unwrap();
+        assert!(old.get("hold_reads").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().hold_reads);
+        o.hold_reads = true;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["hold_reads"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
+        assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
     }
 
     #[test]

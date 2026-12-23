@@ -29,6 +29,7 @@ pub mod enrol;
 pub mod error;
 pub mod exit;
 pub mod handshake;
+pub mod kept;
 pub mod keys;
 pub mod listings;
 pub mod log;

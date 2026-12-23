@@ -159,6 +159,20 @@
 //! whole-disc reader reads the whole disc, and only the chunks the core does
 //! not hold are sent of it.
 //!
+//! # A read that stays with the worker
+//!
+//! With [`Resume::hold`] a whole-disc read is kept and not sent: the worker
+//! makes the disc's titles from its own copy ([`crate::kept`]). Such a pass
+//! reads, retries and compares as any other. No file of it is finished, so its
+//! report's [`accepted`](crate::messages::PassReport::accepted) names instead
+//! every file the worker holds whole, by its BLAKE3, with its reader and what
+//! that could not read, and says it anew in each report. What an earlier read
+//! left is checked against its hashes first; a file that changed is read again.
+//!
+//! The worker is never done with such a read by itself. It stays until it is
+//! released, until `keep_secs` passed since a pass last used it, or until it
+//! makes way as any kept read may.
+//!
 //! # How well an accepted file was read
 //!
 //! A finish says nothing of damage. The report of a resumed pass does, however
@@ -244,12 +258,22 @@ pub struct Resume {
     /// it passes over it and sends every file as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_first: bool,
+    /// The read stays with the worker: it keeps every file as it would one
+    /// not delivered yet, sends none, and reports which it has whole ("A read
+    /// that stays with the worker"). Absent, so false, from a core built before
+    /// it. Sent only to a worker whose check-in sets `optical.hold_reads`: one
+    /// built before it would send the files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
 }
 
 impl Resume {
     /// Whether a pass of `spec` may carry this.
     pub fn valid_for(&self, spec: &PassSpec) -> bool {
-        (1..=MAX_KEEP_SECS).contains(&self.keep_secs) && resumable(spec) && (!self.menu_first || spec.kind == PassKind::DiscRead)
+        (1..=MAX_KEEP_SECS).contains(&self.keep_secs)
+            && resumable(spec)
+            && (!self.menu_first && !self.hold || spec.kind == PassKind::DiscRead)
+            && !(self.menu_first && self.hold)
     }
 }
 
@@ -637,12 +661,13 @@ pub struct FileDamage {
     pub bytes: Option<u64>,
 }
 
-/// How well a file (or title) that the core accepted was read.
+/// How well a file (or title) that the core accepted, or that the worker holds
+/// for it ([`Resume::hold`]), was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptedFile {
     /// Its place in the request's list.
     pub index: u32,
-    /// The BLAKE3 it was accepted by, as its finish gave it.
+    /// The BLAKE3 it was accepted by, as its finish gave it, or it is held by.
     pub blake3: Hash,
     /// The reader that made it.
     pub reader: ReaderKind,
@@ -856,12 +881,18 @@ mod tests {
 
     #[test]
     fn only_a_disc_read_within_its_bounds_is_resumed() {
-        let keep = |keep_secs| Resume { keep_secs, menu_first: false };
+        let keep = |keep_secs| Resume { keep_secs, menu_first: false, hold: false };
         let read = files(vec![ReaderKind::MakeMkv], 10);
         assert!(keep(1).valid_for(&read) && keep(MAX_KEEP_SECS).valid_for(&read));
         assert!(!keep(0).valid_for(&read) && !keep(MAX_KEEP_SECS + 1).valid_for(&read));
         assert!(!keep(1).valid_for(&files(vec![ReaderKind::MakeMkv], MAX_CHUNKED_FILE + 1)));
         assert!(keep(1).valid_for(&titles(TitleSource::Playlist { number: 1 }, vec![1], u64::MAX)));
+        // Only a whole-disc read stays with the worker, and then nothing goes
+        // ahead of it.
+        let held = Resume { hold: true, ..keep(1) };
+        assert!(held.valid_for(&read));
+        assert!(!held.valid_for(&titles(TitleSource::Playlist { number: 1 }, vec![1], 10)));
+        assert!(!Resume { menu_first: true, ..held }.valid_for(&read));
         let other = pass(PassKind::DiscTitleScan, None, None);
         assert!(!keep(1).valid_for(&other));
         assert_eq!(ReadId::of(&[0; 32], &other), None);

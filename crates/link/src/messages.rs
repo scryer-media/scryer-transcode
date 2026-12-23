@@ -42,6 +42,11 @@ pub enum Push {
     /// A job this worker will get a pass for. The attachment holds the
     /// pre-fetched units back to back. `slice_units` is one slice of source
     /// in `UNIT`s: the cache keeps a window of two slices behind its reader.
+    ///
+    /// `kept`: the source is byte ranges of files this worker kept of a disc
+    /// read ([`crate::kept`]), `size` long in all. `handle` then only names
+    /// it: the worker asks the core for none of it. Sent only to a worker whose
+    /// check-in sets `optical.hold_reads`.
     Job {
         job: String,
         handle: String,
@@ -54,6 +59,8 @@ pub enum Push {
         resource: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drive: Option<DriveSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept: Option<crate::kept::KeptSource>,
     },
     /// Run one pass of the job: one ffmpeg that reads the source once from
     /// the spec's seek on. The worker translates the spec into its own
@@ -590,6 +597,13 @@ pub enum PassEnd {
     /// A disc title read: a requested title's MKV, or MakeMKV's estimate of
     /// it, is larger than the request's `max_bytes`, so it was not sent.
     PassTitleTooLarge,
+    /// The worker does not have a file of the job's kept source: the read was
+    /// given up, lapsed or was released. Nothing ran; the disc has to be read
+    /// again.
+    PassKeptGone,
+    /// A file of the job's kept source is not the bytes the core named, or
+    /// failed its hashes as the pass read it. The disc has to be read again.
+    PassKeptDamaged,
     /// An end a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -627,6 +641,8 @@ impl PassEnd {
         PassEnd::PassMenuTextTimedOut,
         PassEnd::PassTitleNotMapped,
         PassEnd::PassTitleTooLarge,
+        PassEnd::PassKeptGone,
+        PassEnd::PassKeptDamaged,
         PassEnd::Unknown,
     ];
 
@@ -662,6 +678,8 @@ impl PassEnd {
             PassEnd::PassMenuTextTimedOut => "PASS_MENU_TEXT_TIMED_OUT",
             PassEnd::PassTitleNotMapped => "PASS_TITLE_NOT_MAPPED",
             PassEnd::PassTitleTooLarge => "PASS_TITLE_TOO_LARGE",
+            PassEnd::PassKeptGone => "PASS_KEPT_GONE",
+            PassEnd::PassKeptDamaged => "PASS_KEPT_DAMAGED",
             PassEnd::Unknown => "UNKNOWN",
         }
     }
@@ -867,6 +885,10 @@ pub struct PassReport {
     /// which is what lets the worker forget them ([`crate::chunks`]). Empty for
     /// other passes, when nothing was accepted, and from an older worker: a
     /// file accepted and not named here or before is not known to be good.
+    ///
+    /// With a read that stays with the worker
+    /// ([`Resume::hold`](crate::chunks::Resume::hold)): every file the worker
+    /// holds whole now, in place of those the core accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<crate::chunks::AcceptedFile>,
     /// With a `disc_menu_clips` pass that brought no clips: why. `None` for
@@ -985,6 +1007,9 @@ pub enum SourceMode {
     Link,
     /// The mapped file, opened by ffmpeg directly.
     Mapped,
+    /// Files this worker kept of a disc read, through its cache and loopback
+    /// ([`crate::kept`]).
+    Kept,
     /// A mode a newer worker reports that this build does not know.
     #[serde(other)]
     Unknown,
@@ -1193,6 +1218,11 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive job carries a file source"))
         }
+        Push::Job { kept: Some(kept), drive, handle, size, prefetch, .. }
+            if drive.is_some() || handle.is_empty() || !prefetch.is_empty() || !attachment.is_empty() || kept.size() != Some(*size) =>
+        {
+            Err(LinkError::new(ErrorKind::PushMalformed, "invalid kept source"))
+        }
         Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
         }
@@ -1361,6 +1391,49 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_source_is_bounded_and_an_older_worker_passes_it_by() {
+        use crate::kept::{KeptExtent, KeptSource, KeptSourceFile};
+        let kept = KeptSource {
+            read: "00112233445566778899aabbccddeeff".parse().unwrap(),
+            files: vec![KeptSourceFile { index: 0, size: 9, blake3: [3; 32] }],
+            extents: vec![KeptExtent { file: 0, offset: 2, length: 7 }],
+        };
+        let job = |kept: Option<KeptSource>, size: u64| Push::Job {
+            job: "j".into(),
+            handle: "h".into(),
+            size,
+            prefetch: vec![],
+            slice_units: Some(4),
+            resource: None,
+            drive: None,
+            kept,
+        };
+        let good = job(Some(kept.clone()), 7);
+        let mut reader = PushReader::default();
+        reader.feed(&encode_push(&good, &[]).unwrap());
+        assert_eq!(reader.next_push().unwrap(), Some((good.clone(), Bytes::new())));
+        assert!(encode_push(&good, &[1]).is_err(), "nothing is fetched ahead of it");
+        assert!(encode_push(&job(Some(kept.clone()), 8), &[]).is_err(), "the size is the ranges'");
+        let mut outside = kept.clone();
+        outside.extents[0].length = 8;
+        assert!(encode_push(&job(Some(outside), 8), &[]).is_err());
+        let mut both = good.clone();
+        if let Push::Job { drive, .. } = &mut both {
+            *drive = Some(DriveSource { drive: "unit".into(), generation: 1, fingerprint: None });
+        }
+        assert!(encode_push(&both, &[]).is_err());
+        // Without one the push is what it was before the field.
+        assert!(!serde_json::to_string(&job(None, 7)).unwrap().contains("kept"));
+        #[derive(Deserialize)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum Older {
+            Job { size: u64 },
+        }
+        let Older::Job { size } = serde_json::from_slice(&serde_json::to_vec(&good).unwrap()).unwrap();
+        assert_eq!(size, 7);
+    }
+
+    #[test]
     fn optical_job_and_eject_messages_round_trip() {
         let drive = DriveSource { drive: "unit".into(), generation: 4, fingerprint: Some([255; 32]) };
         assert!(valid_job_resource(None, None));
@@ -1379,6 +1452,7 @@ mod tests {
             slice_units: None,
             resource: Some("drive:unit".into()),
             drive: Some(drive),
+            kept: None,
         };
         assert!(encode_push(&job, &[1]).is_err());
         // A malformed push decodes and is refused alone; the pushes after
@@ -1890,12 +1964,17 @@ mod tests {
         struct OlderResume {
             keep_secs: u32,
         }
-        let asked = Resume { keep_secs: 60, menu_first: true };
+        let asked = Resume { keep_secs: 60, menu_first: true, hold: false };
         let json = serde_json::to_value(asked).unwrap();
         assert_eq!(json, serde_json::json!({"keep_secs": 60, "menu_first": true}));
         assert_eq!(serde_json::from_value::<OlderResume>(json.clone()).unwrap(), OlderResume { keep_secs: 60 });
         assert_eq!(serde_json::from_value::<Resume>(json).unwrap(), asked);
         assert!(!serde_json::from_value::<Resume>(serde_json::json!({"keep_secs": 60})).unwrap().menu_first);
+        let held = Resume { keep_secs: 60, menu_first: false, hold: true };
+        let json = serde_json::to_value(held).unwrap();
+        assert_eq!(json, serde_json::json!({"keep_secs": 60, "hold": true}));
+        assert_eq!(serde_json::from_value::<OlderResume>(json.clone()).unwrap(), OlderResume { keep_secs: 60 });
+        assert_eq!(serde_json::from_value::<Resume>(json).unwrap(), held);
         let spec = |v| serde_json::from_value::<PassSpec>(v).unwrap();
         let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
         assert!(asked.valid_for(&spec(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read}))));
@@ -1923,12 +2002,12 @@ mod tests {
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));
-        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60, menu_first: false }))).unwrap();
+        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60, menu_first: false, hold: false }))).unwrap();
         assert_eq!(resumed["resume"], serde_json::json!({"keep_secs": 60}));
-        assert_eq!(serde_json::from_value::<Push>(resumed.clone()).unwrap(), pass(Some(Resume { keep_secs: 60, menu_first: false })));
+        assert_eq!(serde_json::from_value::<Push>(resumed.clone()).unwrap(), pass(Some(Resume { keep_secs: 60, menu_first: false, hold: false })));
         assert_eq!(serde_json::from_value::<OlderPush>(resumed).unwrap(), OlderPush::Pass { run: 2 });
         for keep_secs in [0, MAX_KEEP_SECS + 1] {
-            assert_eq!(encode_push(&pass(Some(Resume { keep_secs, menu_first: false })), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+            assert_eq!(encode_push(&pass(Some(Resume { keep_secs, menu_first: false, hold: false })), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
         }
 
         let id = ReadId::of(&[1; 32], &spec).unwrap();
