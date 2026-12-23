@@ -346,9 +346,10 @@ fn seek_before(start_us: u64, trim_us: u64) -> u32 {
         under_test_filter = "decimate",
         under_test_filter = "settb",
         under_test_filter = "setpts",
-        under_test_filter = "trim"
+        under_test_filter = "trim",
+        under_test_muxer = "framemd5"
     )),
-    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and a video encoder, bwdif, fieldmatch, yadif, decimate, settb, setpts and trim in the ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and a video encoder, bwdif, fieldmatch, yadif, decimate, settb, setpts, trim and the framemd5 muxer in the ffmpeg under test"
 )]
 fn a_resumed_treatment_makes_the_frames_of_an_unbroken_one() {
     require(&["mpeg2video"], &[]);

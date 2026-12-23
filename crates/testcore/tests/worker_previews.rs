@@ -211,8 +211,10 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     let mdat = mp4.windows(4).position(|w| w == b"mdat").expect("an mdat box");
     assert!(moov < mdat, "the index comes first");
     // H.264 at 480 high, the picture's 16:9 kept; AAC in stereo.
-    // The last `avc1`: the first is a brand the file type box lists.
-    let avc1 = mp4.windows(4).rposition(|w| w == b"avc1").expect("an H.264 sample entry") + 4;
+    // The `avc1` of the sample description: the file type box lists one as
+    // a brand before it, and the media data may hold the same bytes.
+    let stsd = mp4.windows(4).position(|w| w == b"stsd").expect("a sample description box");
+    let avc1 = stsd + mp4[stsd..].windows(4).position(|w| w == b"avc1").expect("an H.264 sample entry") + 4;
     let size = |at: usize| u16::from_be_bytes([mp4[at], mp4[at + 1]]);
     assert_eq!((size(avc1 + 24), size(avc1 + 26)), (852, 480));
     let mp4a = mp4.windows(4).position(|w| w == b"mp4a").expect("an AAC sample entry") + 4;
