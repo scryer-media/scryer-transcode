@@ -930,6 +930,35 @@ fn audio_missing_frames_inside_an_item_is_refused() {
 }
 
 #[test]
+fn an_audio_frame_stamped_at_the_time_of_the_next_is_kept_one_frame_earlier() {
+    // The frame due at 1.512 s on the clip carries the next frame's time.
+    let late = C0.in_ms - 96 + 16 * AFRAME;
+    let mut a = audio(C0.in_ms - 96, C0.out_ms + 96);
+    for p in a.iter_mut().filter(|p| p.ts == late) {
+        p.ts += AFRAME;
+    }
+    let pieces = [piece_with(tracks(0), gop_video(C0), a, None), plain_piece(C1, 1)];
+    let (bytes, _) = run(two(Connection::Seamless5), &pieces).expect("joined");
+    let kept = packets(&bytes, 2);
+    let first: Vec<i64> = kept.iter().map(|p| p.ts).take_while(|ts| *ts < C0.out_ms - C0.in_ms).collect();
+    assert!(first.len() > 20);
+    assert!(first.windows(2).all(|w| w[1] - w[0] == AFRAME), "{first:?}");
+}
+
+#[test]
+fn one_missing_audio_frame_inside_an_item_is_refused() {
+    // The frame due at 1.512 s on the clip is not there, and the one after
+    // it has its own time.
+    let gone = C0.in_ms - 96 + 16 * AFRAME;
+    let mut a = audio(C0.in_ms - 96, C0.out_ms + 96);
+    a.retain(|p| p.ts != gone);
+    let pieces = [piece_with(tracks(0), gop_video(C0), a, None), plain_piece(C1, 1)];
+    let (item, track, due, found) = frames_missing(run(two(Connection::Seamless5), &pieces));
+    assert_eq!((item, track), (0, 2));
+    assert_eq!(found.map(|f| f - due), Some(AFRAME * 1_000_000));
+}
+
+#[test]
 fn video_missing_frames_inside_an_item_is_refused() {
     // Four frames between two key frames are gone.
     let v = gop_video(C0).into_iter().filter(|p| !(2040..=2160).contains(&p.ts)).collect();

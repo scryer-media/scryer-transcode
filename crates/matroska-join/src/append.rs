@@ -357,6 +357,17 @@ struct TrackState {
     pgs_malformed: u64,
 }
 
+/// An audio frame stamped two frames after the one before it. A source's
+/// time stamps can put a frame at the time of the one after it: nothing is
+/// missing, and the frame is kept one frame earlier.
+struct Late {
+    block: Block,
+    /// Its time as stamped, and one frame's length, in output ticks.
+    ts: i64,
+    frame: i64,
+    dur_ns: Option<i64>,
+}
+
 /// Per output track, what one item tracks.
 #[derive(Default)]
 struct ItemTrack {
@@ -382,6 +393,8 @@ struct ItemTrack {
     last_dur_ns: Option<i64>,
     seen: Option<i64>,
     step_ns: Option<i64>,
+    /// A kept frame held until the next tells whether it was stamped late.
+    late: Option<Late>,
     // the missing-frame check, output ticks: kept video frames not yet in
     // presentation order, the last frame in it, the shortest positive step
     // and the longest step with the frame before it
@@ -886,14 +899,23 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
                         sink.emit(st, j, lead, at, d.unwrap_or(0))?;
                     }
                     let d = block_dur_ns(&b, t.default_duration_ns, scale);
-                    if let Some(prev) = it.last_start {
-                        it.step(prev, ts);
+                    if let Some(late) = it.late.take() {
+                        // The frame after it has its time: it was stamped
+                        // one frame late, and belongs one frame earlier.
+                        let at = if ts == late.ts { late.ts.saturating_sub(late.frame) } else { late.ts };
+                        keep_audio(&mut sink, st, it, j, late.block, at, late.dur_ns)?;
                     }
-                    it.first.get_or_insert(ts);
-                    it.last_start = Some(ts);
-                    it.last_piece_ts = Some(b.ts);
-                    it.last_dur_ns = d;
-                    sink.emit(st, j, b, ts, d.unwrap_or(0))?;
+                    let frame = d.filter(|d| *d > 0 && *d % sink.scale == 0).map(|d| d / sink.scale);
+                    if let (Some(prev), Some(frame)) = (it.last_start, frame)
+                        && ts.saturating_sub(prev) == frame.saturating_mul(2)
+                    {
+                        // Two frames after the one before it: a frame is
+                        // missing, or this one is stamped late. The next
+                        // frame tells which.
+                        it.late = Some(Late { block: b, ts, frame, dur_ns: d });
+                        continue;
+                    }
+                    keep_audio(&mut sink, st, it, j, b, ts, d)?;
                 }
                 Class::Pgs => {
                     if !at_or_after(b.ts, scale, in45) {
@@ -956,6 +978,11 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
 
         // ---- the item's end
         for (j, t) in tracks.iter().enumerate() {
+            if t.class == Class::Audio
+                && let Some(late) = its[j].late.take()
+            {
+                keep_audio(&mut sink, &mut states[j], &mut its[j], j, late.block, late.ts, late.dur_ns)?;
+            }
             if t.class != Class::Pgs || item.tracks[j].is_none() {
                 continue;
             }
@@ -1347,6 +1374,26 @@ impl<O: Write + Seek> Sink<'_, O> {
         st.end_ns = Some(st.end_ns.map_or(end, |e| e.max(end)));
         Ok(())
     }
+}
+
+/// Keeps an audio frame of the item at `ts`, in output ticks.
+fn keep_audio<O: Write + Seek>(
+    sink: &mut Sink<'_, O>,
+    st: &mut TrackState,
+    it: &mut ItemTrack,
+    j: usize,
+    b: Block,
+    ts: i64,
+    dur_ns: Option<i64>,
+) -> Result<(), JoinError> {
+    if let Some(prev) = it.last_start {
+        it.step(prev, ts);
+    }
+    it.first.get_or_insert(ts);
+    it.last_start = Some(ts);
+    it.last_piece_ts = Some(b.ts);
+    it.last_dur_ns = dur_ns;
+    sink.emit(st, j, b, ts, dur_ns.unwrap_or(0))
 }
 
 /// Decides whether to write the display sets before the item's in-time
