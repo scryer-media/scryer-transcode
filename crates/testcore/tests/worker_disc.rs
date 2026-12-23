@@ -185,6 +185,8 @@ impl Case {
 
 fn job(id: &str, source: DriveSource) -> Push {
     Push::Job {
+        title: None,
+        kept: None,
         job: id.into(),
         resource: Some(format!("drive:{}", source.drive)),
         drive: Some(source),
@@ -202,6 +204,7 @@ fn pass(id: &str, read: Option<DiscRead>) -> Push {
 
 fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
     Push::Pass {
+        title: None,
         job: id.into(),
         run: 1,
         keep_from: None,

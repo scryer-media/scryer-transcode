@@ -73,6 +73,10 @@ pub struct CacheBounds {
     pub slice_units: u64,
     /// Bound on any single wait for data from the core.
     pub data_wait: Duration,
+    /// The source is on this worker's own disk: a unit that leaves RAM is read
+    /// there again, so none is written to scratch and nothing is held for a
+    /// restart.
+    pub local: bool,
 }
 
 /// Kept source-cache spill lives in `<scratch>/.scry-tx/<key>/` (0700), key
@@ -308,6 +312,7 @@ pub struct JobCache {
     /// is issued while a hold is set: the scratch bound.
     hold_cap: usize,
     data_wait: Duration,
+    local: bool,
     pub peak_held: AtomicU64,
     pub hold_released: AtomicU64,
     spill: PathBuf,
@@ -356,6 +361,7 @@ impl JobCache {
             behind: 2 * slice,
             hold_cap: hold_cap(cap, slice),
             data_wait: bounds.data_wait,
+            local: bounds.local,
             peak_held: AtomicU64::new(0),
             hold_released: AtomicU64::new(0),
             spill,
@@ -447,6 +453,7 @@ impl JobCache {
     /// The core says a restart would now read from source byte `byte`
     /// (None: no hold). One unit of margin below it.
     pub fn set_hold_byte(self: &Arc<Self>, byte: Option<u64>) {
+        let byte = byte.filter(|_| !self.local);
         let u = byte.map(|b| (b / UNIT).saturating_sub(1));
         {
             let mut inner = self.inner.locked();
@@ -871,6 +878,26 @@ impl JobCache {
         // `_inflight` clears the units and wakes the readers.
     }
 
+    /// Bring a local source's units back to `cap` by dropping them: those the
+    /// reader has passed, oldest first, then those furthest beyond what is
+    /// read ahead for it. What it asks for next stays, so none of it is read
+    /// twice.
+    fn drop_over_cap(&self, inner: &mut CacheInner) {
+        let over = inner.loose().saturating_sub(self.cap);
+        if over == 0 {
+            return;
+        }
+        let ahead = inner.pos.saturating_add(RUN_UNITS * (AHEAD_RUNS + 1));
+        let passed = inner.units.range(..inner.pos).map(|(k, _)| *k);
+        let beyond = inner.units.range(ahead..).rev().map(|(k, _)| *k);
+        let drop: Vec<u64> = passed.chain(beyond).filter(|k| !inner.pinned.contains(k) && !inner.waiting.contains_key(k)).take(over).collect();
+        for k in drop {
+            self.trace("dropram-local", k, k + 1);
+            inner.units.remove(&k);
+            metrics::m::cache_evictions().inc();
+        }
+    }
+
     /// Move the window to the reader and keep RAM within `cap`: drop what
     /// the window left behind or lies too far ahead (RAM and spill folder),
     /// and write the oldest RAM units beyond the cap to the spill folder.
@@ -928,7 +955,11 @@ impl JobCache {
                 inner.kept.remove(k);
             }
             metrics::m::cache_evictions().add(gone.len() as u64);
-            let mut over = inner.loose().saturating_sub(inner.spilling + self.cap);
+            if self.local {
+                self.drop_over_cap(inner);
+            }
+            let over = inner.loose().saturating_sub(inner.spilling + self.cap);
+            let mut over = if self.local { 0 } else { over };
             // Served units a restart would need go to scratch now, so a
             // killed worker does not lose them with its RAM.
             let durable = inner.hold.map(|h| h..inner.pos);
@@ -1166,6 +1197,11 @@ impl JobCache {
                 metrics::m::cache_lookups("miss").inc();
             }
             waiting.set(u);
+            // Nothing else makes room for a reader that jumped: a local
+            // source's units stay in RAM until the window leaves them.
+            if self.local {
+                self.rebalance();
+            }
             self.schedule(u, ahead);
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 bail!("source unit {u} did not arrive within {:?}", self.data_wait);
@@ -1190,7 +1226,7 @@ mod tests {
     }
 
     fn bounds(slice_units: u64) -> CacheBounds {
-        CacheBounds { cap_units: MIN_CACHE_UNITS, slice_units, data_wait: Duration::from_secs(120) }
+        CacheBounds { cap_units: MIN_CACHE_UNITS, slice_units, data_wait: Duration::from_secs(120), local: false }
     }
 
     // ------------------------------------------------------------ job cache
@@ -1269,6 +1305,32 @@ mod tests {
         assert!(src.read.load(Ordering::Relaxed) > before, "the damaged unit came over the source again");
         cache.close(true).unwrap().await.unwrap();
         assert!(!spill.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A source on this disk is read through RAM alone: units over the cap go
+    /// and are read again, one read ahead is not lost to that, and nothing is
+    /// written, whatever hold the core asks for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_source_leaves_nothing_in_scratch() {
+        let d = temp("cache-local");
+        let size = 300 * UNIT + 100;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let spill = d.join(SPILL_ROOT).join(spill_key("sample-job"));
+        let cache = JobCache::new("sample-job", "h", size, CacheBounds { local: true, ..bounds(16) }, spill.clone(), src.clone(), Logger::quiet());
+        cache.set_hold_byte(Some(0));
+        for u in 0..=300 {
+            assert_eq!(cache.get(u).await.unwrap().as_ref(), expect_unit(size, u, 0).as_slice(), "unit {u}");
+        }
+        assert_eq!(src.read.load(Ordering::Relaxed), size, "each unit was read once");
+        wait_for(&cache, settled).await;
+        assert!(cache.peak_loose.load(Ordering::Relaxed) as usize <= cache.loose_bound());
+        assert_eq!(cache.get(3).await.unwrap().as_ref(), expect_unit(size, 3, 0).as_slice(), "a unit that went is read again");
+        assert!(src.read.load(Ordering::Relaxed) > size);
+        assert!(!spill.exists());
+        if let Some(closed) = cache.close(true) {
+            closed.await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

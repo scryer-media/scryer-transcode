@@ -40,8 +40,8 @@ const SECOND_DATA: &[u8] = b"second stream";
 const THIRD: &str = "BDMV/STREAM/00003.m2ts";
 const THIRD_DATA: &[u8] = b"third stream";
 /// The read of a disc whose menu is to come first.
-const MENU_FIRST: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: true });
-const DAY: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: false });
+const MENU_FIRST: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: true, hold: false });
+const DAY: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: false });
 
 /// The first stream: three chunks and a short one, no two alike.
 fn first_data() -> Vec<u8> {
@@ -167,6 +167,8 @@ impl Rig {
     /// One job with one pass.
     async fn push(&self, job: &str, resume: Option<Resume>) {
         let drive = Push::Job {
+            title: None,
+            kept: None,
             job: job.into(),
             resource: Some(format!("drive:{}", self.source.drive)),
             drive: Some(self.source.clone()),
@@ -178,7 +180,7 @@ impl Rig {
         self.core.set_retain(vec![job.into()]);
         self.core.push(&drive, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, job).await.expect("the job is held");
-        let pass = Push::Pass { job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
+        let pass = Push::Pass { title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
         self.core.push(&pass, &[]).await.unwrap();
     }
 
@@ -446,7 +448,7 @@ async fn a_lapsed_or_released_read_is_removed_and_nothing_beside_it() {
     rig.keeps_nothing().await;
     // Kept for a second after its pass.
     rig.core.refuse_chunked_finishes(Some(0));
-    let (report, _) = rig.run("two", Some(Resume { keep_secs: 1, menu_first: false })).await;
+    let (report, _) = rig.run("two", Some(Resume { keep_secs: 1, menu_first: false, hold: false })).await;
     assert_eq!((report.end, rig.reads()), (PassEnd::PassUploadFailed, 2));
     rig.keeps_nothing().await;
     assert_eq!(fs::read(beside.join("a")).unwrap(), b"a");

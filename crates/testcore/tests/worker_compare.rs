@@ -136,6 +136,8 @@ async fn compare_with(dir: &Path, ffmpeg: PathBuf) -> (Box<PassReport>, Vec<(Tar
     let head = data.slice(..(UNIT as usize).min(data.len()));
     let unit = PrefetchUnit { index: 0, len: head.len() as u32, crc: crc64(&head) };
     let push = Push::Job {
+        title: None,
+        kept: None,
         resource: None,
         drive: None,
         job: "job-1".into(),
@@ -145,7 +147,9 @@ async fn compare_with(dir: &Path, ffmpeg: PathBuf) -> (Box<PassReport>, Vec<(Tar
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
     let mut uploads = Vec::new();
     let report = core
         .wait_for(LIMIT, |e| match e {

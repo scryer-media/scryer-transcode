@@ -221,6 +221,8 @@ enum RunTargets {
     TitleScan,
     /// A menu text pass: no upload.
     MenuText,
+    /// A pass that makes a kept title: no upload.
+    TitleBuild,
 }
 
 impl RunTargets {
@@ -527,6 +529,12 @@ impl Leases {
         self.allow_targets(worker, job, run, RunTargets::Encoder)
     }
 
+    /// Give the worker a run that makes a title from what it kept: it sends
+    /// nothing.
+    pub fn allow_title_build(&self, worker: &str, job: &str, run: u32) -> bool {
+        self.allow_targets(worker, job, run, RunTargets::TitleBuild)
+    }
+
     /// Grant a direct navigation run from the enabled optical inventory
     /// when the caller retains only this section of the check-in.
     pub fn allow_navigation(&self, worker: &str, job: &str, run: u32, optical: &crate::checkin::Optical) -> bool {
@@ -600,6 +608,7 @@ impl Leases {
     fn pass_targets(spec: &PassSpec, optical: Option<&crate::checkin::Optical>, previews: bool, menu_text: bool) -> Option<RunTargets> {
         let titles = optical.is_some_and(|o| o.title_read());
         let menu_clips = optical.is_some_and(|o| o.menu_clips);
+        let title_builds = optical.is_some_and(|o| o.title_builds.is_some());
         let optical = optical.is_some();
         spec.validate().ok()?;
         Some(match spec.kind {
@@ -609,6 +618,7 @@ impl Leases {
             PassKind::Stills if previews => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
             PassKind::PreviewClip if previews => RunTargets::Clip,
             PassKind::MenuText if menu_text => RunTargets::MenuText,
+            PassKind::TitleBuild if title_builds => RunTargets::TitleBuild,
             PassKind::DiscTitleScan if titles => RunTargets::TitleScan,
             PassKind::DiscTitleRead if titles => RunTargets::Titles(spec.title_read.as_ref()?.titles.iter().map(|t| t.max_bytes).collect()),
             PassKind::Transcode | PassKind::Remux | PassKind::Compare => RunTargets::Encoder,
@@ -620,6 +630,7 @@ impl Leases {
             | PassKind::MenuText
             | PassKind::DiscTitleScan
             | PassKind::DiscTitleRead
+            | PassKind::TitleBuild
             | PassKind::Unknown => return None,
         })
     }
@@ -639,7 +650,7 @@ impl Leases {
         }
         let drive = j.handle.is_empty() && j.size == 0 && j.runs.is_empty();
         let valid = match &targets {
-            RunTargets::Encoder => !j.handle.is_empty(),
+            RunTargets::Encoder | RunTargets::TitleBuild => !j.handle.is_empty(),
             RunTargets::Navigation => drive && j.budget <= crate::api::MAX_NAVIGATION_BYTES,
             RunTargets::MenuClips => drive && j.budget <= crate::menu_clips::MAX_MENU_CLIPS_BYTES,
             RunTargets::Disc(sizes) => drive && j.budget <= MAX_OUTPUT_BYTES && sizes.iter().sum::<u64>() == j.budget,
@@ -1545,7 +1556,7 @@ mod tests {
         use crate::messages::{Push, PushReader, encode_push};
         let spec: PassSpec = serde_json::from_str(json).unwrap();
         spec.validate().unwrap();
-        let push = Push::Pass { job: "job-1".into(), run: 0, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
+        let push = Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
         let mut r = PushReader::default();
         r.feed(&encode_push(&push, &[]).unwrap());
         assert_eq!(r.next_push().unwrap(), Some((push, Bytes::new())));

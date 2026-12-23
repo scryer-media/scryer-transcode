@@ -309,6 +309,8 @@ mod tests {
                 readers: vec![],
                 drives: vec![],
                 menu_clips: false,
+                hold_reads: false,
+                title_builds: None,
             };
             assert!(self.leases.allow_resumed_read(W, "job", 0, &spec, &optical));
         }

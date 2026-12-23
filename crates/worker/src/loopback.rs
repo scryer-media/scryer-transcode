@@ -426,7 +426,7 @@ mod tests {
     }
 
     fn cache(d: &std::path::Path) -> Arc<JobCache> {
-        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
         JobCache::new("job-1", "h", 4 * UNIT, bounds, d.join("s"), Arc::new(Zeros), Logger::quiet())
     }
 
@@ -617,7 +617,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let lb = Loopback::start(shutdown.clone(), Logger::quiet()).await.unwrap();
         let d = temp("loopback-short");
-        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30) };
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
         let cache = JobCache::new("job-1", "h", 4 * UNIT, bounds, d.join("s"), Arc::new(Failing), Logger::quiet());
         let route = lb.register(cache.clone());
         route.set_pid(std::process::id());

@@ -412,6 +412,12 @@ fn title_end(end: PassEnd) -> super::titles::TitleEnd {
         | PassEnd::PassUploadFailed
         | PassEnd::PassWorkerError
         | PassEnd::PassSourceFailed
+        | PassEnd::PassKeptGone
+        | PassEnd::PassKeptDamaged
+        | PassEnd::PassTitleChanged
+        | PassEnd::PassTitleNoRoom
+        | PassEnd::PassTitleJoinFailed
+        | PassEnd::PassAudioPhase
         | PassEnd::PassScratchLow
         | PassEnd::PassCancelled
         | PassEnd::PassWorkerPanicked
@@ -764,6 +770,12 @@ fn rank(end: PassEnd) -> u8 {
         | PassEnd::PassUploadFailed
         | PassEnd::PassWorkerError
         | PassEnd::PassSourceFailed
+        | PassEnd::PassKeptGone
+        | PassEnd::PassKeptDamaged
+        | PassEnd::PassTitleChanged
+        | PassEnd::PassTitleNoRoom
+        | PassEnd::PassTitleJoinFailed
+        | PassEnd::PassAudioPhase
         | PassEnd::PassScratchLow
         | PassEnd::PassCancelled
         | PassEnd::PassWorkerPanicked
