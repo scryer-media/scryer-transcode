@@ -4,9 +4,9 @@ use super::assemble::{ClassBuilder, Code, PUBLIC, disc, op, playlist};
 use super::{MAIN, lifecycle};
 use crate::disc::MemoryDisc;
 use crate::limits::Limits;
-use crate::player::keys::RemoteKey::{Down, Enter, Left, Right, Up};
+use crate::player::keys::RemoteKey::{self, Down, Enter, Left, Right, TopMenu, Up};
 use crate::record::Rect;
-use crate::walk::{Label, MenuMap, WalkLimits, WalkStop, walk_menu, walk_menu_until};
+use crate::walk::{Label, MenuMap, MenuPath, WalkLimits, WalkStop, walk_menu, walk_menu_until};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -92,10 +92,14 @@ fn walk(disc: MemoryDisc, limits: WalkLimits) -> MenuMap {
     walk_menu(Rc::new(disc), Limits::default(), &limits).expect("a disc with a menu")
 }
 
+fn keys(path: &MenuPath) -> Vec<RemoteKey> {
+    path.keys.iter().map(|key| key.key).collect()
+}
+
 #[test]
 fn the_walk_finds_every_item() {
     let map = walk(menu(0), WalkLimits::default());
-    let found: Vec<_> = map.playlists.iter().map(|list| (list.playlist, list.paths[0].keys.clone())).collect();
+    let found: Vec<_> = map.playlists.iter().map(|list| (list.playlist, keys(&list.paths[0]))).collect();
     assert_eq!(found, [(100, vec![Enter]), (101, vec![Right, Enter]), (102, vec![Left, Enter])], "{map:#?}");
     assert_eq!(map.playlists[0].duration_ns, 3_100_000_000_000);
     assert_eq!(map.unreached, [300]);
@@ -105,22 +109,49 @@ fn the_walk_finds_every_item() {
     assert_eq!(map.missing, []);
 }
 
+/// The texts of a screen in draw order, and those of its chosen item.
+fn texts(map: &MenuMap, screen: usize) -> (Vec<&str>, Vec<&str>) {
+    let screen = &map.screens[screen];
+    let text = |at: usize| match &screen.labels[at].label {
+        Label::Text { text } => &**text,
+        Label::Image { name, .. } => name,
+        Label::Fill { .. } => "fill",
+    };
+    ((0..screen.labels.len()).map(text).collect(), screen.highlighted.iter().map(|at| text(*at)).collect())
+}
+
 #[test]
-fn a_path_tells_what_was_shown_and_what_was_chosen() {
+fn a_screen_tells_what_it_shows_what_is_chosen_and_where_each_key_leads() {
     let map = walk(menu(0), WalkLimits::default());
-    let path = &map.playlists[1].paths[0];
-    let texts: Vec<_> = path
-        .labels
-        .iter()
-        .map(|labelled| match &labelled.label {
-            Label::Text { text } => text.as_str(),
-            Label::Image { name, .. } => name.as_str(),
-        })
-        .collect();
-    assert_eq!(texts, ["item 0", "chosen 1", "item 2"]);
-    assert!(path.highlighted.iter().any(|labelled| labelled.label == Label::Text { text: "chosen 1".into() }), "{:?}", path.highlighted);
-    assert!(!path.highlighted.iter().any(|labelled| labelled.label == Label::Text { text: "item 0".into() }), "{:?}", path.highlighted);
-    assert_ne!(path.labels[0].place, Rect::default());
+    assert_eq!(texts(&map, 0), (vec!["chosen 0", "item 1", "item 2"], vec!["chosen 0"]));
+    assert_eq!(texts(&map, 1), (vec!["item 0", "chosen 1", "item 2"], vec!["chosen 1"]));
+    assert_eq!(texts(&map, 2), (vec!["item 0", "item 1", "chosen 2"], vec!["chosen 2"]));
+    let first = &map.screens[0];
+    assert_eq!((first.width, first.height, first.playing), (1920, 1080, None));
+    assert_ne!(first.labels[0].place, Rect::default());
+    assert_eq!(first.labels[0].seen, first.labels[0].place);
+    let leads: Vec<_> = first.steps[..4].iter().map(|step| (step.key, step.plays.len(), step.screen)).collect();
+    assert_eq!(leads, [(Right, 0, Some(1)), (Down, 0, Some(0)), (Left, 0, Some(2)), (Up, 0, Some(0))]);
+    // The list plays in the menu's own title, and leaves its screen empty.
+    let enter = &first.steps[4];
+    assert_eq!((enter.key, enter.plays.iter().map(|played| played.playlist).collect::<Vec<_>>()), (Enter, vec![100]));
+    let after = &map.screens[enter.screen.expect("a screen")];
+    assert_eq!((after.playing, after.labels.len(), after.highlighted.len()), (Some(100), 0, 0));
+    assert_eq!(first.steps[5].key, TopMenu);
+    assert_eq!(first.steps.len(), 6);
+    // A way to a playlist goes over those screens.
+    let path: Vec<_> = map.playlists[1].paths[0].keys.iter().map(|key| (key.screen, key.key)).collect();
+    assert_eq!(path, [(0, Right), (1, Enter)]);
+}
+
+#[test]
+fn what_is_kept_of_the_screens_is_bounded() {
+    let one = walk(menu(0), WalkLimits { labels: 1, ..WalkLimits::default() });
+    assert!(one.screens[..3].iter().all(|screen| (screen.labels.len(), screen.more_labels) == (1, 2)));
+    let four = walk(menu(0), WalkLimits { all_labels: 4, ..WalkLimits::default() });
+    assert_eq!(four.screens[..3].iter().map(|screen| screen.labels.len()).collect::<Vec<_>>(), [3, 1, 0]);
+    let whole = walk(menu(0), WalkLimits::default());
+    assert_eq!(whole.playlists, four.playlists);
 }
 
 #[test]
@@ -128,7 +159,7 @@ fn a_menu_that_sleeps_through_the_first_key_is_walked() {
     let map = walk(menu(1), WalkLimits::default());
     let found: Vec<_> = map.playlists.iter().map(|list| list.playlist).collect();
     assert_eq!(found, [100, 101, 102], "{map:#?}");
-    assert_eq!(map.playlists[0].paths[0].keys, [Right, Enter]);
+    assert_eq!(keys(&map.playlists[0].paths[0]), [Right, Enter]);
 }
 
 #[test]
@@ -178,7 +209,7 @@ fn a_cancelled_walk_ends_at_once_with_what_it_has() {
         assert_eq!(map.background, whole.background);
     }
     let (at_start, _) = walk_until(1);
-    assert_eq!((at_start.screens, at_start.untried, at_start.tries), (0, 0, 0));
+    assert_eq!((at_start.screens.len(), at_start.untried, at_start.tries), (0, 0, 0));
     let (halfway, _) = walk_until(asked / 2);
     assert!(halfway.untried > 0, "{halfway:#?}");
     assert!(!halfway.playlists.is_empty(), "{halfway:#?}");
@@ -191,5 +222,5 @@ fn a_walk_says_why_it_stopped() {
     assert_eq!(walk(menu(0), WalkLimits { instructions: 1, ..WalkLimits::default() }).stopped, Some(WalkStop::Instructions));
     // Keys with no meaning on the screen change nothing.
     let map = walk(menu(0), WalkLimits::default());
-    assert!(map.playlists.iter().all(|list| list.paths.iter().all(|path| !path.keys.contains(&Up) && !path.keys.contains(&Down))));
+    assert!(map.playlists.iter().all(|list| list.paths.iter().all(|path| !keys(path).contains(&Up) && !keys(path).contains(&Down))));
 }

@@ -4,8 +4,12 @@
 //! The walk starts the disc, waits until it rests, and then goes breadth
 //! first: from each resting screen it presses each key on a copy of the run
 //! and waits for the next rest. A screen that looks the same as one seen
-//! before is not tried again. Every playlist that fills the screen on the
-//! way is recorded with the keys that led there and what the menu showed.
+//! before is not tried again.
+//!
+//! What it reports is those screens: what each shows, which of it is the
+//! chosen item, and where each key leads from there. A playlist that fills
+//! the screen on the way is recorded with the screens and keys that lead to
+//! it.
 
 use crate::disc::{DiscTree, EntryKind};
 use crate::draw::Drawn;
@@ -15,7 +19,7 @@ use crate::machine::Machine;
 use crate::player::keys::RemoteKey;
 use crate::record::{Detail, EventKind, MissingMember, Rect, Refusal, RunEnd, Usage};
 use crate::vm::MS;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// How far a walk goes. `Limits` bounds each run in it.
@@ -27,8 +31,11 @@ pub struct WalkLimits {
     pub screens: usize,
     /// Ways kept for one playlist; further ones are counted.
     pub paths_per_playlist: usize,
-    /// Drawn things kept per way.
+    /// Drawn things kept of one screen.
     pub labels: usize,
+    /// Drawn things kept of all screens together. What a map holds grows
+    /// with the screens found, about 100 bytes for each thing on them.
+    pub all_labels: usize,
     /// Instructions of all runs together.
     pub instructions: u64,
     /// Memory for runs kept to go on from. A screen past it is reached again
@@ -38,7 +45,15 @@ pub struct WalkLimits {
 
 impl Default for WalkLimits {
     fn default() -> Self {
-        WalkLimits { depth: 64, screens: 10_000, paths_per_playlist: 64, labels: 2_000, instructions: 1_000_000_000_000, snapshot_bytes: 1 << 30 }
+        WalkLimits {
+            depth: 64,
+            screens: 10_000,
+            paths_per_playlist: 64,
+            labels: 2_000,
+            all_labels: 500_000,
+            instructions: 1_000_000_000_000,
+            snapshot_bytes: 1 << 30,
+        }
     }
 }
 
@@ -46,7 +61,7 @@ impl Default for WalkLimits {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Label {
     Text {
-        text: String,
+        text: Rc<str>,
     },
     /// Part of an image file. `name` is the file's path on the disc, such as
     /// `BDMV/JAR/00000/x.png`, or for a file in an archive the archive's path,
@@ -54,8 +69,13 @@ pub enum Label {
     /// [`crate::image_resource`] gives its bytes. An image that is no file of
     /// the disc has a name that is the same for the same image, and no bytes.
     Image {
-        name: String,
+        name: Rc<str>,
         source: Rect,
+    },
+    /// An area of one colour: alpha, red, green and blue from the highest
+    /// byte down.
+    Fill {
+        color: u32,
     },
 }
 
@@ -63,25 +83,77 @@ pub enum Label {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Labelled {
     pub label: Label,
+    /// Where all of it was drawn. An image's `source` is stretched onto it.
     pub place: Rect,
+    /// The part of `place` that shows: what was erased or covered by
+    /// something opaque since is not in it. A thing partly covered comes as
+    /// several labels, one for each part left.
+    pub seen: Rect,
+}
+
+/// A playlist that filled the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Played {
+    pub playlist: u32,
+    /// The title that was running.
+    pub title: u16,
+    pub play_item: Option<u32>,
+    pub mark: Option<u32>,
+}
+
+/// What a key did on a screen. Without a playlist and with no other screen it
+/// did nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuStep {
+    pub key: RemoteKey,
+    /// The playlists it played, once each, in order.
+    pub plays: Vec<Played>,
+    /// The screen the disc came to rest on, by its place in
+    /// [`MenuMap::screens`]; `None` when a playlist kept the screen, the run
+    /// ended, or a limit of the walk was reached.
+    pub screen: Option<usize>,
+}
+
+/// A screen the disc came to rest on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuScreen {
+    /// Its size in pixels, which every place on it is in.
+    pub width: i32,
+    pub height: i32,
+    /// The title that was running.
+    pub title: u16,
+    /// The playlist that ran behind it.
+    pub playing: Option<u32>,
+    /// What it showed, what lies on top last. Empty when it showed nothing.
+    pub labels: Vec<Labelled>,
+    /// Labels beyond the ones kept.
+    pub more_labels: usize,
+    /// Which of `labels` belong to the chosen item, by their places there:
+    /// those that no screen an arrow key away has. Empty when none tells.
+    pub highlighted: Vec<usize>,
+    /// What each key tried on it did, in the order they were tried.
+    pub steps: Vec<MenuStep>,
+}
+
+/// A key pressed on a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuKey {
+    /// The screen's place in [`MenuMap::screens`].
+    pub screen: usize,
+    pub key: RemoteKey,
 }
 
 /// One way to a playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuPath {
-    /// The keys pressed, each after the disc came to rest.
-    pub keys: Vec<RemoteKey>,
+    /// The keys pressed, each after the disc came to rest, and where.
+    pub keys: Vec<MenuKey>,
     /// The title that was running.
     pub title: u16,
     pub play_item: Option<u32>,
     pub mark: Option<u32>,
     /// The playlists the same key played before this one.
     pub before: Vec<u32>,
-    /// What only the chosen item showed: what a neighbouring screen, one
-    /// arrow key away, did not.
-    pub highlighted: Vec<Labelled>,
-    /// Everything shown when the key was pressed.
-    pub labels: Vec<Labelled>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,8 +199,9 @@ pub struct MenuMap {
     pub faults: Vec<WalkFault>,
     /// `None` when every screen was tried with every key.
     pub stopped: Option<WalkStop>,
-    /// Different screens found.
-    pub screens: usize,
+    /// The different screens found; the first is the one the disc starts
+    /// with.
+    pub screens: Vec<MenuScreen>,
     /// Screens found but not tried with every key when the walk stopped.
     pub untried: usize,
     /// Keys tried.
@@ -326,28 +399,76 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
     Settled { rest, seen }
 }
 
-/// What is on the screen, without plain fills.
-fn labels(machine: &Machine) -> Vec<Labelled> {
-    let mut found = Vec::new();
-    let mut known = HashSet::new();
-    for item in machine.vm().player.screen.items() {
-        let label = match &*item.drawn {
-            Drawn::Text { text, .. } => Label::Text { text: text.to_string() },
-            Drawn::Image { name, source } => Label::Image { name: name.to_string(), source: *source },
-            Drawn::Fill { .. } => continue,
-        };
-        let labelled = Labelled { label, place: item.place };
-        if known.insert(labelled.clone()) {
-            found.push(labelled);
+/// What is on the screen, at most `most` things of it, and how many more
+/// there are.
+fn labels(machine: &Machine, most: usize) -> (Vec<Labelled>, usize) {
+    let items = machine.vm().player.screen.items();
+    let kept = items
+        .iter()
+        .take(most)
+        .map(|item| {
+            let label = match &*item.drawn {
+                Drawn::Text { text, .. } => Label::Text { text: text.clone() },
+                Drawn::Image { name, source } => Label::Image { name: name.clone(), source: *source },
+                Drawn::Fill { color } => Label::Fill { color: color.cast_unsigned() },
+            };
+            Labelled { label, place: item.place, seen: item.seen }
+        })
+        .collect();
+    (kept, items.len().saturating_sub(most))
+}
+
+/// The chosen item of a screen that shows `shown`: what is left of it once
+/// the things every screen in `near`, one arrow key away, also has are taken
+/// out. An item next to it looks chosen on one of those and plain on the
+/// others, so each takes out more. One that would leave nothing is another
+/// kind of screen and says nothing. A thing cut by another one around it is
+/// the same thing, so the part that shows does not count.
+fn chosen(shown: &[Labelled], near: &[&[Labelled]]) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..shown.len()).collect();
+    for other in near {
+        let other: HashSet<(&Label, Rect)> = other.iter().map(|other| (&other.label, other.place)).collect();
+        let only: Vec<usize> = left.iter().copied().filter(|at| shown.get(*at).is_some_and(|label| !other.contains(&(&label.label, label.place)))).collect();
+        if !only.is_empty() {
+            left = only;
         }
     }
-    found
+    if left.len() < shown.len() { left } else { Vec::new() }
+}
+
+/// Finds the chosen item of every screen, from those an arrow key leads to
+/// and those one leads here from.
+fn choose(screens: &mut [MenuScreen]) {
+    let mut near: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); screens.len()];
+    for (at, screen) in screens.iter().enumerate() {
+        for step in &screen.steps {
+            let Some(to) = step.screen.filter(|to| *to != at && ARROWS.contains(&step.key)) else { continue };
+            if let Some(near) = near.get_mut(at) {
+                near.insert(to);
+            }
+            if let Some(near) = near.get_mut(to) {
+                near.insert(at);
+            }
+        }
+    }
+    let found: Vec<Vec<usize>> = screens
+        .iter()
+        .zip(&near)
+        .map(|(screen, near)| {
+            let near: Vec<&[Labelled]> = near.iter().filter_map(|other| screens.get(*other)).map(|other| other.labels.as_slice()).collect();
+            chosen(&screen.labels, &near)
+        })
+        .collect();
+    for (screen, found) in screens.iter_mut().zip(found) {
+        screen.highlighted = found;
+    }
 }
 
 /// A resting point still to be tried. `machine` is `None` when the point is
 /// reached again from the start.
 struct Point {
-    keys: Vec<RemoteKey>,
+    screen: usize,
+    keys: Vec<MenuKey>,
     machine: Option<Machine>,
 }
 
@@ -357,7 +478,11 @@ struct Walk<'a> {
     root: Machine,
     queue: VecDeque<Point>,
     kept_bytes: u64,
-    known: HashSet<Look>,
+    /// The screen of each look.
+    known: HashMap<Look, usize>,
+    screens: Vec<MenuScreen>,
+    /// Labels the screens hold together.
+    labels: usize,
     found: BTreeMap<u32, MenuPlayList>,
     background: BTreeSet<u32>,
     other_titles: BTreeSet<u16>,
@@ -394,13 +519,37 @@ impl Walk<'_> {
         }
     }
 
-    fn push(&mut self, keys: Vec<RemoteKey>, machine: Machine) {
+    /// The screen a run rests on, and whether it is a new one.
+    fn screen_of(&mut self, machine: &Machine) -> (usize, bool) {
+        let look = look(machine);
+        if let Some(known) = self.known.get(&look) {
+            return (*known, false);
+        }
+        let at = self.screens.len();
+        self.known.insert(look, at);
+        let (labels, more_labels) = labels(machine, self.limits.labels.min(self.limits.all_labels.saturating_sub(self.labels)));
+        self.labels = self.labels.saturating_add(labels.len());
+        let (width, height) = machine.vm().player.object.size();
+        self.screens.push(MenuScreen {
+            width,
+            height,
+            title: look.title,
+            playing: look.playlist,
+            labels,
+            more_labels,
+            highlighted: Vec::new(),
+            steps: Vec::new(),
+        });
+        (at, true)
+    }
+
+    fn push(&mut self, screen: usize, keys: Vec<MenuKey>, machine: Machine) {
         let weight = weight(&machine);
         let is_kept = self.kept_bytes.saturating_add(weight) <= self.limits.snapshot_bytes;
         if is_kept {
             self.kept_bytes += weight;
         }
-        self.queue.push_back(Point { keys, machine: is_kept.then_some(machine) });
+        self.queue.push_back(Point { screen, keys, machine: is_kept.then_some(machine) });
     }
 
     fn is_cancelled(&self) -> bool {
@@ -416,7 +565,7 @@ impl Walk<'_> {
         }
         let mut machine = self.root.clone();
         let before = machine.usage().instructions;
-        for key in &point.keys {
+        for MenuKey { key, .. } in &point.keys {
             machine.press(*key);
             if settle(&mut machine, Some(*key), self.stop).rest == Rest::Cancelled {
                 self.stopped = Some(WalkStop::Cancelled);
@@ -427,8 +576,10 @@ impl Walk<'_> {
         if self.is_cancelled() { None } else { Some(machine) }
     }
 
-    /// Presses a key on a copy of a run and waits for the next rest.
-    fn attempt(&mut self, from: &Machine, keys: &[RemoteKey], key: RemoteKey) -> (Machine, Vec<RemoteKey>, Settled) {
+    /// Presses a key on a copy of a run, `keys` from the start and on
+    /// `screen`, and records what it did. True when it did anything: the
+    /// disc looks different or played something.
+    fn attempt(&mut self, from: &Machine, screen: usize, keys: &[MenuKey], key: RemoteKey) -> bool {
         self.tries += 1;
         let mut machine = from.clone();
         let before = machine.usage().instructions;
@@ -441,26 +592,39 @@ impl Walk<'_> {
             settled.seen.retain(|seen| seen.watched);
         }
         let mut keys = keys.to_vec();
-        keys.push(key);
+        keys.push(MenuKey { screen, key });
         match machine.end() {
             RunEnd::Idle => {}
             RunEnd::LeftJava { title, .. } => {
                 self.other_titles.insert(title);
             }
-            end @ (RunEnd::UncaughtException { .. } | RunEnd::Finished | RunEnd::Failed(_)) => self.faults.push(WalkFault { keys: keys.clone(), end }),
+            end @ (RunEnd::UncaughtException { .. } | RunEnd::Finished | RunEnd::Failed(_)) => {
+                self.faults.push(WalkFault { keys: keys.iter().map(|key| key.key).collect(), end });
+            }
         }
-        (machine, keys, settled)
+        let plays = self.note(&mut machine, &keys, &settled);
+        let is_useful = !plays.is_empty() || look(&machine) != look(from);
+        let to = self.visit(machine, keys, settled.rest);
+        if let Some(steps) = self.screens.get_mut(screen).map(|screen| &mut screen.steps) {
+            let step = MenuStep { key, plays, screen: to };
+            // A screen tried again after it woke up: the later try counts.
+            match steps.iter_mut().find(|known| known.key == key) {
+                Some(known) => *known = step,
+                None => steps.push(step),
+            }
+        }
+        is_useful
     }
 
-    /// Records what a key played. True when it played anything.
-    fn note(&mut self, machine: &mut Machine, keys: &[RemoteKey], settled: &Settled, shown: &[Labelled], highlighted: &[Labelled]) -> bool {
-        let mut before: Vec<u32> = Vec::new();
+    /// Records what a key played.
+    fn note(&mut self, machine: &mut Machine, keys: &[MenuKey], settled: &Settled) -> Vec<Played> {
+        let mut plays: Vec<Played> = Vec::new();
         for seen in &settled.seen {
             if !seen.watched {
                 self.background.insert(seen.playlist);
                 continue;
             }
-            if before.contains(&seen.playlist) {
+            if plays.iter().any(|played| played.playlist == seen.playlist) {
                 continue;
             }
             let duration_ns = machine.playlist_duration(seen.playlist);
@@ -472,70 +636,45 @@ impl Walk<'_> {
                     title: seen.title,
                     play_item: seen.play_item,
                     mark: seen.mark,
-                    before: before.clone(),
-                    highlighted: highlighted.iter().take(self.limits.labels).cloned().collect(),
-                    labels: shown.iter().take(self.limits.labels).cloned().collect(),
+                    before: plays.iter().map(|played| played.playlist).collect(),
                 });
             } else {
                 list.more_paths += 1;
             }
-            before.push(seen.playlist);
+            plays.push(Played { playlist: seen.playlist, title: seen.title, play_item: seen.play_item, mark: seen.mark });
         }
-        !before.is_empty()
+        plays
     }
 
-    /// Queues a resting point that was not seen before.
-    fn visit(&mut self, machine: Machine, keys: Vec<RemoteKey>, rest: Rest) -> bool {
+    /// The screen a run rests on, queued to be tried when it was not seen
+    /// before.
+    fn visit(&mut self, machine: Machine, keys: Vec<MenuKey>, rest: Rest) -> Option<usize> {
         match rest {
-            Rest::Over | Rest::Film | Rest::Cancelled => return false,
+            Rest::Over | Rest::Film | Rest::Cancelled => return None,
             Rest::Screen | Rest::Blank => {}
         }
-        if !self.known.insert(look(&machine)) {
-            return false;
+        let (screen, is_new) = self.screen_of(&machine);
+        if is_new {
+            if keys.len() >= self.limits.depth {
+                self.stopped.get_or_insert(WalkStop::Depth);
+            } else if self.screens.len() > self.limits.screens {
+                self.stopped.get_or_insert(WalkStop::Screens);
+            } else {
+                self.push(screen, keys, machine);
+            }
         }
-        if keys.len() >= self.limits.depth {
-            self.stopped.get_or_insert(WalkStop::Depth);
-            return false;
-        }
-        if self.known.len() > self.limits.screens {
-            self.stopped.get_or_insert(WalkStop::Screens);
-            return false;
-        }
-        self.push(keys, machine);
-        true
+        Some(screen)
     }
 
     /// Tries every key at a point, or those before the walk is cancelled.
     fn expand(&mut self, mut point: Point, may_wake: bool) {
         let Some(from) = self.resume(&mut point) else { return };
-        let shown = labels(&from);
-        let here = look(&from);
-        let mut highlighted: Option<Vec<Labelled>> = None;
+        let is_empty = from.vm().player.screen.is_blank();
         let mut is_useful = false;
-        // Arrows first: they tell the chosen item from its neighbours.
-        for key in ARROWS {
-            let (mut machine, keys, settled) = self.attempt(&from, &point.keys, key);
-            if settled.rest == Rest::Screen && highlighted.is_none() && look(&machine) != here {
-                let other: HashSet<Labelled> = labels(&machine).into_iter().collect();
-                let only: Vec<Labelled> = shown.iter().filter(|label| !other.contains(label)).cloned().collect();
-                if !only.is_empty() && only.len() < shown.len() {
-                    highlighted = Some(only);
-                }
-            }
-            is_useful |= self.note(&mut machine, &keys, &settled, &shown, highlighted.as_deref().unwrap_or(&[]));
-            is_useful |= look(&machine) != here;
-            self.visit(machine, keys, settled.rest);
-            if self.is_cancelled() {
-                return;
-            }
-        }
-        let highlighted = highlighted.unwrap_or_default();
-        let more: &[RemoteKey] = if shown.is_empty() { &[RemoteKey::Enter, RemoteKey::Popup] } else { &[RemoteKey::Enter] };
-        for key in more {
-            let (mut machine, keys, settled) = self.attempt(&from, &point.keys, *key);
-            is_useful |= self.note(&mut machine, &keys, &settled, &shown, &highlighted);
-            is_useful |= look(&machine) != here;
-            self.visit(machine, keys, settled.rest);
+        // An empty screen may have a menu that only the pop-up key shows.
+        let keys = ARROWS.into_iter().chain([RemoteKey::Enter]).chain(is_empty.then_some(RemoteKey::Popup));
+        for key in keys {
+            is_useful |= self.attempt(&from, point.screen, &point.keys, key);
             if self.is_cancelled() {
                 return;
             }
@@ -558,8 +697,14 @@ impl Walk<'_> {
                 self.stopped = Some(WalkStop::Cancelled);
             } else if rest != Rest::Over {
                 let mut keys = point.keys;
-                keys.push(RemoteKey::Right);
-                self.expand(Point { keys, machine: Some(machine) }, false);
+                keys.push(MenuKey { screen: point.screen, key: RemoteKey::Right });
+                let (screen, _) = self.screen_of(&machine);
+                if let Some(steps) = self.screens.get_mut(point.screen).map(|screen| &mut screen.steps)
+                    && let Some(woken) = steps.iter_mut().find(|step| step.key == RemoteKey::Right)
+                {
+                    woken.screen = Some(screen);
+                }
+                self.expand(Point { screen, keys, machine: Some(machine) }, false);
             }
         }
     }
@@ -586,7 +731,9 @@ pub fn walk_menu_until(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits
         root: root.clone(),
         queue: VecDeque::new(),
         kept_bytes: 0,
-        known: HashSet::new(),
+        known: HashMap::new(),
+        screens: Vec::new(),
+        labels: 0,
         found: BTreeMap::new(),
         background: BTreeSet::new(),
         other_titles: BTreeSet::new(),
@@ -613,8 +760,8 @@ pub fn walk_menu_until(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits
     }
     let is_over = matches!(settled.rest, Rest::Over | Rest::Cancelled);
     if !is_over {
-        walk.known.insert(look(&root));
-        walk.push(Vec::new(), root.clone());
+        let (screen, _) = walk.screen_of(&root);
+        walk.push(screen, Vec::new(), root.clone());
     }
     let mut untried = 0;
     let mut tried_top_menu = is_over;
@@ -638,11 +785,11 @@ pub fn walk_menu_until(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits
         // The top menu is a way in of its own.
         tried_top_menu = true;
         let from = root.clone();
-        let (mut machine, keys, settled) = walk.attempt(&from, &[], RemoteKey::TopMenu);
-        walk.note(&mut machine, &keys, &settled, &[], &[]);
-        walk.visit(machine, keys, settled.rest);
+        // Tried from the start, whose screen is the first.
+        walk.attempt(&from, 0, &[], RemoteKey::TopMenu);
     }
-    let Walk { found, mut background, other_titles, faults, stopped, tries, usage, missing, refused, known, .. } = walk;
+    let Walk { found, mut background, other_titles, faults, stopped, tries, usage, missing, refused, mut screens, .. } = walk;
+    choose(&mut screens);
     background.retain(|playlist| !found.contains_key(playlist) && !startup.contains(playlist));
     let unreached =
         playlists_of(&*disc).into_iter().filter(|number| !found.contains_key(number) && !background.contains(number) && !startup.contains(number)).collect();
@@ -654,7 +801,7 @@ pub fn walk_menu_until(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits
         other_titles: other_titles.into_iter().collect(),
         faults,
         stopped,
-        screens: known.len(),
+        screens,
         untried,
         tries,
         missing: missing.into_iter().map(|((class, member), count)| MissingMember { class, member, count }).collect(),

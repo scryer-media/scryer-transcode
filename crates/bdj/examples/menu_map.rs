@@ -1,11 +1,14 @@
 //! Prints what the Java menu of a disc folder can play.
 //!
-//! `menu_map <disc folder>` walks the menu. With `--script "wait 15; right;
+//! `menu_map <disc folder>` walks the menu and prints its screens, with what
+//! each key does on them, and the ways to each playlist. `--labels <number>`
+//! says how many of the things on a screen are printed. With `--script "wait 15; right;
 //! enter; wait 5"` it runs those steps and prints what happened. With
 //! `--budget <instructions>` the walk stops after that much work.
 
 use scryer_transcode_bdj::{
-    DiscEntry, DiscTree, EntryKind, EventKind, Label, Labelled, Limits, Machine, ReadFault, RemoteKey, RunEnd, Usage, WalkLimits, walk_menu,
+    DiscEntry, DiscTree, EntryKind, EventKind, Label, Labelled, Limits, Machine, MenuKey, MenuScreen, Played, ReadFault, RemoteKey, RunEnd, Usage, WalkLimits,
+    walk_menu,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -80,17 +83,46 @@ fn seconds(ns: u64) -> f64 {
     ns as f64 / 1e9
 }
 
-fn print_labels(what: &str, labels: &[Labelled], most: usize) {
-    for Labelled { label, place } in labels.iter().take(most) {
-        match label {
-            Label::Text { text } => println!("      {what}: {text:?} at {},{}", place.x, place.y),
-            Label::Image { name, source } => {
-                println!("      {what}: {name} [{},{} {}x{}] at {},{}", source.x, source.y, source.width, source.height, place.x, place.y);
-            }
-        }
+/// A thing on a screen, marked when it belongs to the chosen item.
+fn print_label(is_chosen: bool, labelled: &Labelled) {
+    let Labelled { label, place, seen } = labelled;
+    let what = if is_chosen { "chosen" } else { "shown" };
+    let part = if seen == place { String::new() } else { format!(", seen {},{} {}x{}", seen.x, seen.y, seen.width, seen.height) };
+    let at = format!("at {},{} {}x{}{part}", place.x, place.y, place.width, place.height);
+    match label {
+        Label::Text { text } => println!("      {what}: {text:?} {at}"),
+        Label::Image { name, source } => println!("      {what}: {name} [{},{} {}x{}] {at}", source.x, source.y, source.width, source.height),
+        Label::Fill { color } => println!("      {what}: #{color:08x} {at}"),
     }
-    if labels.len() > most {
-        println!("      {what}: and {} more", labels.len() - most);
+}
+
+fn print_screen(number: usize, screen: &MenuScreen, most: usize) {
+    println!("screen {number}: {}x{}, title {}, over {:?}", screen.width, screen.height, screen.title, screen.playing);
+    // The chosen item first, when not everything is printed.
+    let mut order: Vec<usize> = (0..screen.labels.len()).collect();
+    if order.len() > most {
+        order.sort_by_key(|at| !screen.highlighted.contains(at));
+    }
+    for at in order.iter().take(most) {
+        print_label(screen.highlighted.contains(at), &screen.labels[*at]);
+    }
+    let more = screen.labels.len().saturating_sub(most) + screen.more_labels;
+    if more > 0 {
+        println!("      and {more} more");
+    }
+    for step in &screen.steps {
+        let mut leads: Vec<String> = step
+            .plays
+            .iter()
+            .map(|Played { playlist, title, play_item, mark }| format!("plays {playlist:05} (title {title}, item {play_item:?}, mark {mark:?})"))
+            .collect();
+        match step.screen {
+            Some(to) if to == number && leads.is_empty() => leads.push("nothing".into()),
+            Some(to) if to == number => leads.push("comes back".into()),
+            Some(to) => leads.push(format!("screen {to}")),
+            None => leads.push("ends".into()),
+        }
+        println!("    {:?}: {}", step.key, leads.join(", "));
     }
 }
 
@@ -135,16 +167,18 @@ fn script(disc: Rc<Folder>, steps: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn walk(disc: Rc<Folder>, limits: &WalkLimits) -> Result<(), String> {
+fn walk(disc: Rc<Folder>, limits: &WalkLimits, most_labels: usize) -> Result<(), String> {
     let started = std::time::Instant::now();
     let map = walk_menu(disc, Limits::default(), limits).map_err(|error| error.to_string())?;
     println!("startup {:?}", map.startup);
+    for (number, screen) in map.screens.iter().enumerate() {
+        print_screen(number, screen, most_labels);
+    }
     for list in &map.playlists {
         println!("{:05} ({:.0} s): {} ways", list.playlist, seconds(list.duration_ns), list.paths.len() + list.more_paths);
         for path in list.paths.iter().take(3) {
-            println!("    {:?} title {} item {:?} mark {:?} after {:?}", path.keys, path.title, path.play_item, path.mark, path.before);
-            print_labels("chosen", &path.highlighted, 6);
-            print_labels("shown", &path.labels, 3);
+            let keys: Vec<String> = path.keys.iter().map(|MenuKey { screen, key }| format!("{key:?} on {screen}")).collect();
+            println!("    {} title {} item {:?} mark {:?} after {:?}", keys.join(", "), path.title, path.play_item, path.mark, path.before);
         }
     }
     println!("background {:?}", map.background);
@@ -162,7 +196,7 @@ fn walk(disc: Rc<Folder>, limits: &WalkLimits) -> Result<(), String> {
     println!("refused {:?}", map.refused);
     println!(
         "{} screens ({} not tried), {} keys tried, stopped {:?}, {:.1} s",
-        map.screens,
+        map.screens.len(),
         map.untried,
         map.tries,
         map.stopped,
@@ -175,16 +209,18 @@ fn walk(disc: Rc<Folder>, limits: &WalkLimits) -> Result<(), String> {
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let Some(folder) = arguments.next() else {
-        eprintln!("usage: menu_map <disc folder> [--script \"wait 15; right; enter\"]");
+        eprintln!("usage: menu_map <disc folder> [--labels <number>] [--budget <instructions>] [--script \"wait 15; right; enter\"]");
         return ExitCode::from(2);
     };
     let disc = Rc::new(Folder(folder.into()));
     let mut limits = WalkLimits::default();
     let mut steps = None;
+    let mut most_labels = 6;
     while let (Some(flag), Some(value)) = (arguments.next(), arguments.next()) {
         match (flag.to_str(), value.to_str()) {
             (Some("--script"), Some(value)) => steps = Some(value.to_string()),
             (Some("--budget"), Some(value)) if value.parse::<u64>().is_ok() => limits.instructions = value.parse().unwrap_or(limits.instructions),
+            (Some("--labels"), Some(value)) if value.parse::<usize>().is_ok() => most_labels = value.parse().unwrap_or(most_labels),
             _ => {
                 eprintln!("unknown option {flag:?} {value:?}");
                 return ExitCode::from(2);
@@ -193,7 +229,7 @@ fn main() -> ExitCode {
     }
     let done = match steps {
         Some(steps) => script(disc, &steps),
-        None => walk(disc, &limits),
+        None => walk(disc, &limits, most_labels),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
