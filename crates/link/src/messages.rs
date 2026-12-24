@@ -102,6 +102,13 @@ pub enum Push {
         /// With an encode of a job that has a `title`: the file it reads.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<crate::kept_title::TitleUse>,
+        /// With a pass that draws a disc's menu ([`crate::menu_pages`]:
+        /// `disc_menu_clips`, a disc read, a title read): the language its
+        /// menu is wanted in. Where the disc has none in it, or this is
+        /// absent, the menu is drawn in the disc's own first language. A
+        /// worker that does not know the field ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        menu_language: Option<crate::menu_pages::DiscLanguage>,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -252,6 +259,10 @@ pub enum JobRefusal {
     SourceSizeOutOfRange,
     #[serde(rename = "JOB_RESOURCE_UNAVAILABLE")]
     ResourceUnavailable,
+    /// The work needs Scryer's own ffmpeg build at the level disc and menu
+    /// work needs, and this worker has another, or none.
+    #[serde(rename = "JOB_FFMPEG_BUILD")]
+    FfmpegBuild,
     #[serde(other)]
     Unknown,
 }
@@ -920,13 +931,22 @@ pub struct PassReport {
     /// holds whole now, in place of those the core accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<crate::chunks::AcceptedFile>,
-    /// With a `disc_menu_clips` pass that brought nothing: why. With one that
-    /// is done: why the disc's Java menu files are not beside its clips
-    /// ([`MenuClipsFault::leaves_clips`](crate::menu_clips::MenuClipsFault::leaves_clips)).
-    /// `None` for other passes, for one that brought all there is, and when
-    /// the end says all there is (cancelled, the disc changed).
+    /// With a `disc_menu_clips` pass whose menu clips could not be fetched:
+    /// why. `None` for other passes, for one that fetched them, and when the
+    /// end says all there is (cancelled, the disc changed). With one that is
+    /// done it stands only beside a `menu_pages` that has pages: they were
+    /// drawn without the clips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_clips: Option<crate::menu_clips::MenuClipsReason>,
+    /// With a pass that may send a disc's finished menu, `disc_menu_clips`, a
+    /// disc read or a title read, from a worker that draws menus
+    /// ([`Optical::menu_pages`](crate::checkin::Optical::menu_pages)): whether
+    /// its pages came, and why not or not all of them ([`crate::menu_pages`]).
+    /// A failed state comes without an upload. It never decides a read's end.
+    /// `None` for other passes, for a read that was not done, for a disc with
+    /// no menu, and when the pass ended before it was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_pages: Option<crate::menu_pages::MenuPagesState>,
     /// With a `title_build` pass that is done: the title. `None` for other
     /// passes and ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1071,7 +1091,7 @@ pub struct SourceUse {
 
 /// A code as reports carry one: uppercase ASCII, digits and `_`, at most
 /// [`crate::checkin::MAX_NAME`] bytes.
-fn is_code(c: &str) -> bool {
+pub(crate) fn is_code(c: &str) -> bool {
     !c.is_empty() && c.len() <= crate::checkin::MAX_NAME && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
@@ -1153,7 +1173,11 @@ impl PassReport {
                 return bad("successful pass without a successful upload reader".into());
             }
         }
-        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || (self.end == PassEnd::PassDone && !r.leaves_clips())) {
+        if self.menu_pages.as_ref().is_some_and(|s| !is_code(s.code())) {
+            return bad("menu pages state".into());
+        }
+        let pages = self.menu_pages.as_ref().is_some_and(crate::menu_pages::MenuPagesState::has_pages);
+        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || (self.end == PassEnd::PassDone && !pages)) {
             return bad("menu clips reason".into());
         }
         if let Some(carried) = &self.carried {
@@ -1276,6 +1300,9 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
                 || title.as_ref().is_some_and(|t| mapped.is_some() || !t.valid_for(spec)) =>
         {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid title pass"))
+        }
+        Push::Pass { spec, menu_language: Some(_), .. } if !crate::menu_pages::draws_menu(spec.kind) => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "the pass draws no menu"))
         }
         Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
@@ -1414,7 +1441,7 @@ mod tests {
             length_us: None,
             compare: None,
         };
-        let p = Push::Pass { title: None, job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None };
+        let p = Push::Pass { title: None, job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None, menu_language: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -1714,7 +1741,7 @@ mod tests {
             serde_json::from_str(r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"playlist","number":1},"clips":[1],"max_bytes":1}]}}"#)
                 .unwrap();
         assert!(spec.validate().is_ok());
-        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None, title: None };
+        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None, title: None, menu_language: None };
         assert!(validate_push(&pass(None), &[]).is_ok());
         assert!(validate_push(&pass(Some(1)), &[]).is_err());
         assert!(validate_push(&pass(None), &[1]).is_err());
@@ -1987,6 +2014,7 @@ mod tests {
             kept: None,
             accepted: vec![],
             menu_clips: None,
+            menu_pages: None,
             title: None,
             phases: vec![],
         }
@@ -2009,13 +2037,74 @@ mod tests {
         assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
         r.menu_clips = Some(MenuClipsReason::Unknown("not a code".into()));
         assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
-        // A pass that is done brought its clips: only what leaves those
-        // standing may be reported beside them.
-        r.end = PassEnd::PassDone;
-        for &fault in MenuClipsFault::ALL {
-            r.menu_clips = Some(MenuClipsReason::Known(fault));
-            assert_eq!(r.validate().is_ok(), matches!(fault, MenuClipsFault::JavaTooLarge | MenuClipsFault::JavaUnreadable), "{fault:?}");
+        (r.end, r.menu_clips) = (PassEnd::PassDone, Some(MenuClipsReason::Known(MenuClipsFault::TimedOut)));
+        assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
+    }
+
+    /// The menu's language travels with the passes that draw one and with no
+    /// other; absent it is none, and an older worker passes it by.
+    #[test]
+    fn the_wanted_menu_language_travels_with_the_passes_that_draw_a_menu() {
+        use crate::menu_pages::DiscLanguage;
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum OlderPush {
+            Pass { run: u32 },
         }
+        let pass = |kind: &str, menu_language| Push::Pass {
+            title: None,
+            job: "j".into(),
+            run: 1,
+            spec: Box::new(serde_json::from_str(kind).unwrap()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+            menu_language,
+        };
+        let there = |push: &Push| {
+            let mut r = PushReader::default();
+            r.feed(&encode_push(push, &[]).unwrap());
+            r.next_push().unwrap().unwrap().0
+        };
+        let swedish = DiscLanguage::new("SV");
+        assert!(swedish.is_some());
+        let clips = r#"{"kind":"disc_menu_clips"}"#;
+        let read = r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[{"path":"BDMV/STREAM/00001.m2ts","length":5}]}}"#;
+        let titles = r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"clip","number":23},"clips":[23],"max_bytes":5}]}}"#;
+        for kind in [clips, read, titles] {
+            for language in [swedish, None] {
+                assert_eq!(there(&pass(kind, language)), pass(kind, language));
+            }
+        }
+        let json = serde_json::to_value(pass(clips, swedish)).unwrap();
+        assert_eq!(json["menu_language"], "sv");
+        assert_eq!(serde_json::from_value::<OlderPush>(json).unwrap(), OlderPush::Pass { run: 1 });
+        assert!(serde_json::to_value(pass(clips, None)).unwrap().get("menu_language").is_none());
+        for kind in [r#"{"kind":"disc_navigation"}"#, r#"{"kind":"disc_title_scan"}"#] {
+            assert_eq!(encode_push(&pass(kind, swedish), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+        }
+    }
+
+    /// The state of a disc's drawn menu travels as its code beside any end.
+    /// Its pages leave a pass that brought no clips done; its failure does not.
+    #[test]
+    fn the_state_of_menu_pages_travels_as_its_code() {
+        use crate::menu_clips::{MenuClipsFault, MenuClipsReason};
+        use crate::menu_pages::MenuPagesState;
+        let mut r = report("");
+        r.end = PassEnd::PassDone;
+        assert!(serde_json::to_value(&r).unwrap().get("menu_pages").is_none());
+        let newer = MenuPagesState::Unknown("MENU_PAGES_LATER".into());
+        for state in MenuPagesState::ALL.iter().chain([&newer]) {
+            (r.menu_pages, r.menu_clips) = (Some(state.clone()), None);
+            let body = r.encode().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["menu_pages"], state.code());
+            assert_eq!(PassReport::decode(&body).unwrap(), r);
+            r.menu_clips = Some(MenuClipsReason::Known(MenuClipsFault::NoMenu));
+            assert_eq!(r.validate().is_ok(), state.has_pages(), "{state:?}");
+        }
+        (r.menu_pages, r.menu_clips) = (Some(MenuPagesState::Unknown("not a code".into())), None);
+        assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
     }
 
     /// Sending the menu's files first is asked for in `resume`: absent it is
@@ -2061,7 +2150,7 @@ mod tests {
         }
         let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
         let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read})).unwrap();
-        let pass = |resume| Push::Pass { title: None, job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume };
+        let pass = |resume| Push::Pass { title: None, job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume, menu_language: None };
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));

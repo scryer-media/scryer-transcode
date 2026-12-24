@@ -142,9 +142,10 @@ pub enum Target {
     Navigation {
         run: u32,
     },
-    /// The menu clips fetched ahead of a read ([`crate::menu_clips`]):
-    /// `r<run>-menu`.
-    MenuClips {
+    /// The finished pages of a disc's menu of any kind
+    /// ([`crate::menu_pages`]), from a pass that fetches a menu's files or
+    /// reads the disc: `r<run>-menu-pages`.
+    MenuPages {
         run: u32,
     },
     Disc {
@@ -174,7 +175,7 @@ impl Target {
             Self::CompareSource { run } => format!("r{run}-cmp-source"),
             Self::CompareEncode { run } => format!("r{run}-cmp-encode"),
             Self::Navigation { run } => format!("r{run}-nav"),
-            Self::MenuClips { run } => format!("r{run}-menu"),
+            Self::MenuPages { run } => format!("r{run}-menu-pages"),
             Self::Disc { run, index } => format!("r{run}-d{index}"),
             Self::Still { run, index } => format!("r{run}-s{index}"),
             Self::Clip { run } => format!("r{run}-clip"),
@@ -191,7 +192,7 @@ impl Target {
             "cmp-source" => return Some(Self::CompareSource { run }),
             "cmp-encode" => return Some(Self::CompareEncode { run }),
             "nav" => return Some(Self::Navigation { run }),
-            "menu" => return Some(Self::MenuClips { run }),
+            "menu-pages" => return Some(Self::MenuPages { run }),
             "clip" => return Some(Self::Clip { run }),
             _ => {}
         }
@@ -214,7 +215,7 @@ impl Target {
             | Self::CompareSource { run }
             | Self::CompareEncode { run }
             | Self::Navigation { run }
-            | Self::MenuClips { run }
+            | Self::MenuPages { run }
             | Self::Disc { run, .. }
             | Self::Still { run, .. }
             | Self::Clip { run }
@@ -431,7 +432,8 @@ mod tests {
             Route::UploadBlock { job: "job_1".into(), target: Target::CompareSource { run: 1 }, offset: 0 },
             Route::UploadFinish { job: "job_1".into(), target: Target::CompareEncode { run: 1 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::Navigation { run: 2 }, offset: 0 },
-            Route::UploadBlock { job: "job_1".into(), target: Target::MenuClips { run: 2 }, offset: 0 },
+            Route::UploadBlock { job: "job_1".into(), target: Target::MenuPages { run: 2 }, offset: 0 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::MenuPages { run: 2 } },
             Route::UploadFinish { job: "job_1".into(), target: Target::Disc { run: 3, index: 99_999 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },
@@ -446,6 +448,16 @@ mod tests {
         ];
         for r in all {
             assert_eq!(Route::parse(r.method(), &r.path()).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn the_menu_pages_target_has_one_name() {
+        let target = Target::MenuPages { run: 7 };
+        assert_eq!((target.name().as_str(), target.run()), ("r7-menu-pages", 7));
+        assert_eq!(Target::parse("r7-menu-pages"), Some(target));
+        for other in ["r07-menu-pages", "r7-menu-pages0", "r7-menu-page", "menu-pages", "r7-menu", "r7-java-menu"] {
+            assert_eq!(Target::parse(other), None, "{other}");
         }
     }
 

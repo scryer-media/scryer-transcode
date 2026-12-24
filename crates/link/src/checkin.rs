@@ -32,6 +32,7 @@ use crate::error::{ErrorKind, LinkError};
 use crate::handshake::ClockReading;
 use crate::messages::HwFamily;
 use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
+use scryer_transcode_command::PassKind;
 pub use scryer_transcode_command::ReaderKind;
 
 /// Largest encoded check-in and heartbeat. A check-in carries the whole of
@@ -166,6 +167,40 @@ impl Ffmpeg {
     /// No ffmpeg, or one that did not run.
     pub fn missing(source: FfmpegSource) -> Self {
         Self { found: false, version: None, release: None, fork: None, source, encoders: vec![], capabilities: FfmpegCapabilities::default() }
+    }
+
+    /// Whether this worker may do disc and menu work: read discs, draw
+    /// menus, extract their frames, read their text and make previews. Only
+    /// with Scryer's own build at [`ForkLevel::DISC_AND_MENU_WORK`] or above,
+    /// known from its version line; where the ffmpeg came from
+    /// ([`Ffmpeg::source`]) and what it lists do not count. The one place
+    /// that rule is written, for both ends.
+    pub fn does_disc_and_menu_work(&self) -> bool {
+        self.found && ForkLevel::DISC_AND_MENU_WORK.reached_by(self.fork)
+    }
+
+    /// Whether a worker with this ffmpeg takes a pass of `kind`: disc and
+    /// menu work ([`is_disc_and_menu_work`]) only where it does that work.
+    pub fn takes(&self, kind: PassKind) -> bool {
+        !is_disc_and_menu_work(kind) || self.does_disc_and_menu_work()
+    }
+}
+
+/// Whether a pass of `kind` is disc and menu work, for both ends. An encode
+/// of a title already copied is a plain encode. A kind a build does not know
+/// is judged by the end that does not know it.
+pub fn is_disc_and_menu_work(kind: PassKind) -> bool {
+    match kind {
+        PassKind::DiscNavigation
+        | PassKind::DiscMenuClips
+        | PassKind::DiscRead
+        | PassKind::DiscTitleScan
+        | PassKind::DiscTitleRead
+        | PassKind::Stills
+        | PassKind::PreviewClip
+        | PassKind::MenuText
+        | PassKind::TitleBuild => true,
+        PassKind::Transcode | PassKind::Remux | PassKind::Compare | PassKind::Unknown => false,
     }
 }
 
@@ -699,13 +734,13 @@ pub struct Optical {
     /// workers built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_clips: bool,
-    /// Every `disc_menu_clips` frame of a Blu-ray with a Java menu also
-    /// carries the files the menu is run from
-    /// ([`crate::menu_clips::is_java_menu_file`]). Nothing in the pass asks
-    /// for them. Absent, so false, from workers that send clips alone; a core
-    /// ignores it if built before it.
+    /// This worker draws a disc's menu itself, of any kind, and sends its
+    /// finished pages ([`crate::menu_pages`]) from a `disc_menu_clips` pass or
+    /// from a read of the disc. The core gives each such pass room for them
+    /// ([`crate::accept::menu_pages_room`]). Absent, so false, from workers
+    /// built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub java_menu: bool,
+    pub menu_pages: bool,
     /// The worker keeps a whole-disc read instead of sending it when the pass
     /// asks for it ([`Resume::hold`](crate::chunks::Resume::hold)), and takes
     /// jobs whose source is such a read ([`crate::kept`]). Absent, so false,
@@ -862,19 +897,6 @@ pub struct CheckIn {
     /// announced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optical_off: bool,
-    /// Preview generation is independent of drive support.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub previews: bool,
-    /// The worker reads the text on a menu's buttons
-    /// (`PassKind::MenuText`), on the preview resource. Absent (an older
-    /// worker, or an ffmpeg without the `ocr` filter): it does not.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub menu_text: bool,
-    /// The worker also reads the words painted into the video a menu page
-    /// is drawn over (`MenuText::frames`). Absent (an older worker, which
-    /// would read the pictures alone): it is given no frames.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub menu_frames: bool,
     /// The ids of the key files Scryer handed ([`crate::keys`]) that the
     /// worker holds and uses, as its last [`crate::messages::Notice::KeyFilesHeld`]
     /// said, so a core that reconnects knows them without waiting for one.
@@ -1129,6 +1151,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::version::Platform;
 
+    /// An ffmpeg that does disc and menu work.
+    pub(crate) fn disc_ffmpeg() -> Ffmpeg {
+        Ffmpeg { found: true, fork: Some(ForkLevel::DISC_AND_MENU_WORK), ..Ffmpeg::missing(FfmpegSource::Bundled) }
+    }
+
     pub(crate) fn optical() -> Optical {
         Optical {
             contract: OPTICAL_CONTRACT,
@@ -1159,7 +1186,7 @@ pub(crate) mod tests {
             }],
             resume_reads: false,
             menu_clips: false,
-            java_menu: false,
+            menu_pages: false,
             hold_reads: false,
             title_builds: None,
         }
@@ -1200,18 +1227,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn java_menu_files_are_announced_and_older_peers_pass_them_by() {
+    fn disc_and_menu_work_needs_scryers_ffmpeg_at_its_level() {
+        let with = |found, fork| Ffmpeg { found, fork, ..Ffmpeg::missing(FfmpegSource::Bundled) };
+        assert!(!Ffmpeg::missing(FfmpegSource::Bundled).does_disc_and_menu_work(), "no ffmpeg");
+        assert!(!with(true, None).does_disc_and_menu_work(), "an outside build, whatever its source says");
+        assert!(!with(true, Some(ForkLevel(6))).does_disc_and_menu_work());
+        assert!(with(true, Some(ForkLevel(7))).does_disc_and_menu_work());
+        assert!(with(true, Some(ForkLevel(8))).does_disc_and_menu_work());
+        assert!(!with(false, Some(ForkLevel(7))).does_disc_and_menu_work(), "a build that did not run");
+        for source in [FfmpegSource::Operator, FfmpegSource::Path, FfmpegSource::Jellyfin, FfmpegSource::Unknown] {
+            assert!(Ffmpeg { source, ..with(true, Some(ForkLevel(7))) }.does_disc_and_menu_work(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_encode_needs_no_ffmpeg_of_scryers() {
+        let outside = Ffmpeg { found: true, ..Ffmpeg::missing(FfmpegSource::Operator) };
+        for kind in [PassKind::Transcode, PassKind::Remux, PassKind::Compare] {
+            assert!(outside.takes(kind), "{kind:?}");
+        }
+        for kind in [PassKind::DiscNavigation, PassKind::DiscRead, PassKind::DiscTitleRead, PassKind::Stills, PassKind::TitleBuild] {
+            assert!(!outside.takes(kind) && disc_ffmpeg().takes(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn menu_pages_are_announced_and_older_peers_pass_them_by() {
         #[derive(Deserialize)]
         struct OlderOptical {
             contract: u32,
         }
         let mut o = optical();
         let old = serde_json::to_value(&o).unwrap();
-        assert!(old.get("java_menu").is_none(), "false is not sent");
-        assert!(!serde_json::from_value::<Optical>(old).unwrap().java_menu);
-        o.java_menu = true;
+        assert!(old.get("menu_pages").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().menu_pages);
+        o.menu_pages = true;
         let json = serde_json::to_value(&o).unwrap();
-        assert_eq!(json["java_menu"], true);
+        assert_eq!(json["menu_pages"], true);
         assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
         assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
     }
@@ -1250,7 +1302,7 @@ pub(crate) mod tests {
         let mut c = sample();
         c.status.job = JobState::Running { job: "encode".into(), run: Some(2) };
         let old = serde_json::to_value(&c).unwrap();
-        assert!(old.get("optical").is_none() && old.get("previews").is_none() && old.get("optical_off").is_none());
+        assert!(old.get("optical").is_none() && old.get("optical_off").is_none());
         assert!(old.get("key_files_held").is_none());
         assert!(old["status"].get("jobs").is_none());
         let back = CheckIn::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
@@ -1258,7 +1310,6 @@ pub(crate) mod tests {
         assert_eq!(back.status.held_jobs(), std::slice::from_ref(&c.status.job));
 
         c.optical_off = true;
-        c.previews = true;
         assert_eq!(CheckIn::decode(&c.encode().unwrap()).unwrap(), c);
         c.optical_off = false;
         c.optical = Some(optical());
@@ -1530,9 +1581,6 @@ pub(crate) mod tests {
             trials: true,
             optical: None,
             optical_off: false,
-            previews: false,
-            menu_text: false,
-            menu_frames: false,
             key_files_held: None,
             status: Status {
                 checkin_rev: 1,

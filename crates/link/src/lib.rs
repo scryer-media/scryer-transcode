@@ -10,7 +10,10 @@
 //! protocol and worker versions are judged with [`version`]. The
 //! operator's own disc key files reach workers through [`keys`]; why a disc
 //! read did not end done is a [`read_cause`]. The files of a disc read can
-//! go up in chunks that outlive the run and the job ([`chunks`]).
+//! go up in chunks that outlive the run and the job ([`chunks`]). A disc's
+//! menu arrives finished, as its pages ([`menu_pages`]), ahead of a read or
+//! at its end; the files it is drawn from stay on the worker's host
+//! ([`menu_clips`]).
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -36,6 +39,7 @@ pub mod listings;
 pub mod log;
 pub mod mapped;
 pub mod menu_clips;
+pub mod menu_pages;
 pub mod messages;
 pub mod metrics;
 pub mod navigation;
