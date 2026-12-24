@@ -15,6 +15,7 @@ use scryer_transcode_link::api::Target;
 use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, FileDamage, ReadId, Resume};
+use scryer_transcode_link::log::{Level, Record};
 use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, Push, ReaderAttempt, ReaderPhase, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
@@ -400,6 +401,8 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
     let title_one = b"synthetic title one, past its cap".to_vec();
     let whole = [(Target::Title { run: 1, index: 0 }, TITLE_ZERO.to_vec()), (Target::Title { run: 1, index: 1 }, title_one.clone())];
 
+    // The jobs whose titles were all sent, and what their reports say.
+    let mut sent_whole = Vec::new();
     // The first title to be refused, whether title 0 was damaged here and
     // forgotten by the core before the run, what it reads and how many titles
     // it sends.
@@ -429,6 +432,10 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
         assert_eq!(runs(), reads, "{job}");
         core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
         if refuse.is_none() {
+            // All of it was sent: neither the operator nor the log is told
+            // of a disc that cannot be read.
+            assert!(report.detail.contains("every file was sent") && !report.detail.contains("PASS_DISC_UNREADABLE"), "{job}: {}", report.detail);
+            sent_whole.push((job, report.detail.clone()));
             let results: Vec<_> = report.titles.iter().map(|t| (t.index, t.outcome, t.bytes, t.makemkv_title)).collect();
             let done = |index, data: &[u8]| (index, TitleOutcome::Done, Some(data.len() as u64), Some(index));
             assert_eq!(results, [done(0, TITLE_ZERO), done(1, &title_one)], "{job}");
@@ -442,6 +449,15 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
     // not wait for.
     let gone = |e| matches!(e, Event::CheckIn(_) | Event::Heartbeat(_)).then(|| kept.exists()).filter(|there| !there);
     core.wait_for(LIMIT, gone).await.expect("the kept read is gone");
+    for (job, detail) in sent_whole {
+        let ended = |r: &Record| r.target == "worker::pass" && r.job.as_deref() == Some(job) && r.fields.iter().any(|(k, _)| k == "end");
+        let said = || core.logs().0.into_iter().map(|r| r.record).find(ended);
+        let record = match said() {
+            Some(record) => record,
+            None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
+        };
+        assert_eq!((record.level, record.message), (Level::Info, format!("pass ended: {detail}")), "{job}");
+    }
     stop.cancel();
     runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);

@@ -2022,7 +2022,7 @@ impl Worker {
         if h.source.cache().is_some() {
             fields.push(("read_bytes".into(), report.cache.read_bytes.to_string()));
         }
-        let level = if done { Level::Info } else { Level::Warn };
+        let level = if done || why::only_unvouched(&report) { Level::Info } else { Level::Warn };
         self.log.record(scryer_transcode_link::log::Record {
             time_ms: crate::logging::now_ms(),
             level,

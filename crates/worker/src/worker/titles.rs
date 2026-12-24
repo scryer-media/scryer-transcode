@@ -83,7 +83,7 @@ impl Worker {
         let cause = why.as_ref().filter(|_| end != PassEnd::PassDone).map(Why::cause);
         report.tried.push(ReaderAttempt::new(kind, end).because(cause));
         if end != PassEnd::PassDone {
-            self.log_why(h, run, LOG, reader_line(kind, end, why.as_ref(), None), report);
+            self.log_why(h, run, LOG, Level::Warn, reader_line(kind, end, why.as_ref(), None), report);
             report.reader = None;
             report.title_scan = None;
         }
@@ -117,7 +117,7 @@ impl Worker {
                     Some(end)
                 }
                 Ok(()) if reading.complete() => {
-                    let why = Why::Damage { known: 0, bytes: 0, unknown: kept.len() };
+                    let why = Why::Unvouched { count: kept.len() };
                     self.ended_without_reader(h, run, LOG, PassEnd::PassDiscUnreadable, why, report);
                     Some(PassEnd::PassDiscUnreadable)
                 }
@@ -153,14 +153,15 @@ impl Worker {
             // titles not sent, else what was sent and cannot be vouched for.
             cause = why.as_ref().map(Why::cause).or_else(|| unsent.as_ref().map(|u| u.cause(read.titles.len())));
             if why.is_none() && end == PassEnd::PassDiscUnreadable {
-                why = Some(Why::Damage { known: 0, bytes: 0, unknown: report.unreadable.len() });
+                why = Some(Why::Unvouched { count: report.unreadable.len() });
             }
             cause = cause.or_else(|| why.as_ref().map(Why::cause));
             let mut line = reader_line(kind, end, why.as_ref(), Some(Read { done: progress.read, of: progress.total }));
             if let Some(unsent) = &unsent {
                 line.push_str(&format!("; {}", unsent.line(read.titles.len())));
             }
-            self.log_why(h, run, LOG, line, report);
+            let level = why.as_ref().map_or(Level::Warn, Why::level);
+            self.log_why(h, run, LOG, level, line, report);
         }
         let mut attempt = ReaderAttempt::new(kind, end).because(cause);
         // With a title it was asked to read; else it only scanned the disc.
@@ -195,7 +196,7 @@ impl Worker {
             // A DVD, a disc of unknown format, or no MakeMKV: never another
             // reader instead.
             let (kind, end, why) = (ReaderKind::MakeMkv, PassEnd::PassReaderUnavailable, Why::NotStarted);
-            self.log_why(h, run, LOG, reader_line(kind, end, Some(&why), None), report);
+            self.log_why(h, run, LOG, Level::Warn, reader_line(kind, end, Some(&why), None), report);
             report.tried.push(ReaderAttempt::new(kind, end).because(Some(why.cause())));
             return Err(end);
         };

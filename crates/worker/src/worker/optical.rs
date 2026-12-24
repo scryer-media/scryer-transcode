@@ -244,7 +244,7 @@ impl Worker {
             Err(FetchEnd::Pass(end)) => end,
             Err(FetchEnd::Fault(fault)) => {
                 report.menu_clips = Some(MenuClipsReason::Known(fault));
-                self.log_why(h, run, LOG, format!("the disc's menu clips were not fetched: {}", fault.code()), report);
+                self.log_why(h, run, LOG, Level::Warn, format!("the disc's menu clips were not fetched: {}", fault.code()), report);
                 fault.end()
             }
         }

@@ -210,7 +210,7 @@ impl Worker {
             let adapter = match usable(&inv, kind, format).await {
                 Ok(adapter) => adapter,
                 Err(e) => {
-                    self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
+                    self.log_why(h, run, "worker::optical::read", Level::Warn, reader_line(kind, e, Some(&Why::NotStarted), None), report);
                     report.tried.push(ReaderAttempt::new(kind, e).because(Some(Why::NotStarted.cause())));
                     // The first reader's own end; a later one that cannot be
                     // used is never started and leaves the end as it was.
@@ -262,7 +262,7 @@ impl Worker {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused) {
             return;
         }
-        self.log_why(h, run, target, why.to_string(), report);
+        self.log_why(h, run, target, why.level(), why.to_string(), report);
         report.read_cause = Some(why.cause());
     }
 
@@ -327,14 +327,15 @@ impl Worker {
             let cause = cause.get_or_insert(ReadCause { file: Some(index), ..ReadCause::new(ReadCauseKind::UploadFailed) });
             cause.upload = Some(error.fault());
         }
-        self.log_why(h, run, "worker::optical::read", line, report);
+        let level = c.why.as_ref().map_or(Level::Warn, Why::level);
+        self.log_why(h, run, "worker::optical::read", level, line, report);
         attempt.because(cause)
     }
 
     /// Tell people why a reader's end is not done: one line in the log, and
     /// one in the report's detail.
-    pub(super) fn log_why(&self, h: &HeldJob, run: u32, target: &'static str, line: String, report: &mut PassReport) {
-        self.log.job(Level::Warn, target, &h.job, Some(run), line.as_str());
+    pub(super) fn log_why(&self, h: &HeldJob, run: u32, target: &'static str, level: Level, line: String, report: &mut PassReport) {
+        self.log.job(level, target, &h.job, Some(run), line.as_str());
         if !report.detail.is_empty() {
             report.detail.push('\n');
         }
@@ -600,7 +601,7 @@ impl Worker {
             }
         }
         report.unreadable = c.unreadable.iter().map(|(&index, &bytes)| Unreadable { index, bytes }).collect();
-        match damage(&report.unreadable) {
+        match damage(&report.unreadable, Some(c.kind)) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),
             None => PassEnd::PassDone,
         }
@@ -625,7 +626,7 @@ impl Worker {
             return None;
         }
         report.unreadable = unreadable(reading);
-        let Some(why) = disagreement(reading).or_else(|| damage(&report.unreadable)) else { return Some(PassEnd::PassDone) };
+        let Some(why) = disagreement(reading).or_else(|| damage(&report.unreadable, reading.reader())) else { return Some(PassEnd::PassDone) };
         self.ended_without_reader(h, run, LOG, PassEnd::PassDiscUnreadable, why, report);
         Some(PassEnd::PassDiscUnreadable)
     }
@@ -730,7 +731,7 @@ impl Worker {
         }
         c.held_back = None;
         report.unreadable = c.reading.as_ref().map(|r| unreadable(r)).unwrap_or_default();
-        match c.reading.as_ref().and_then(|r| disagreement(r)).or_else(|| damage(&report.unreadable)) {
+        match c.reading.as_ref().and_then(|r| disagreement(r)).or_else(|| damage(&report.unreadable, Some(c.kind))) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),
             None => PassEnd::PassDone,
         }
@@ -783,9 +784,13 @@ pub(super) fn unreadable(reading: &Reading) -> Vec<Unreadable> {
     reading.accepted().iter().filter_map(|(&index, damage)| damage.listed().map(|bytes| Unreadable { index, bytes })).collect()
 }
 
-/// Why a read whose files were all sent is not done, when some are damaged.
-fn damage(unreadable: &[Unreadable]) -> Option<Why> {
+/// Why a read whose files were all sent is not done, when `reader` left some
+/// damaged or, as MakeMKV, not vouched for.
+fn damage(unreadable: &[Unreadable], reader: Option<ReaderKind>) -> Option<Why> {
     let known = unreadable.iter().filter(|u| u.bytes.is_some()).count();
+    if known == 0 && !unreadable.is_empty() && reader == Some(ReaderKind::MakeMkv) {
+        return Some(Why::Unvouched { count: unreadable.len() });
+    }
     let bytes = unreadable.iter().filter_map(|u| u.bytes).fold(0, u64::saturating_add);
     (!unreadable.is_empty()).then_some(Why::Damage { known, bytes, unknown: unreadable.len() - known })
 }

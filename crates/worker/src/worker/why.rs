@@ -7,7 +7,8 @@ use std::fmt;
 use std::io;
 
 use scryer_transcode_command::ReaderKind;
-use scryer_transcode_link::messages::PassEnd;
+use scryer_transcode_link::log::Level;
+use scryer_transcode_link::messages::{PassEnd, PassReport};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleUnmapped};
 use scryer_transcode_optical::reader::titles::ScanRefused;
@@ -124,6 +125,10 @@ pub(super) enum Why {
     /// Every file went up, `known` of them with this many unreadable bytes
     /// in all, `unknown` with damage the reader cannot rule out or place.
     Damage { known: usize, bytes: u64, unknown: usize },
+    /// Every file went up and MakeMKV said no more of `count` of them: it
+    /// never vouches for a file it copied. Not a fault of the disc's, which
+    /// the pass's end alone cannot say.
+    Unvouched { count: usize },
     /// Another read of the disc gave other bytes for `count` of `of` files,
     /// the first of them `index`.
     ReadsDisagree { index: u32, count: usize, of: usize },
@@ -162,6 +167,7 @@ impl fmt::Display for Why {
             Self::Damage { known, bytes, unknown } => {
                 write!(f, "every file was sent; {known} with {bytes} unreadable bytes, {unknown} that the reader cannot vouch for")
             }
+            Self::Unvouched { count } => write!(f, "every file was sent; MakeMKV cannot vouch for {count} of them"),
             Self::ReadsDisagree { index, count, of } => {
                 write!(f, "every file was sent; two reads of the disc gave other bytes for {count} of {of} files, first listed file {index}")
             }
@@ -221,6 +227,7 @@ impl Why {
             Self::Upload { index, error } => ReadCause { file: Some(*index), upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
             Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
+            Self::Unvouched { count } => ReadCause { count: Some(counted(*count)), ..of(ReadCauseKind::Damaged) },
             Self::ReadsDisagree { index, count, of: all } => {
                 ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::ReadsDisagree) }
             }
@@ -232,6 +239,12 @@ impl Why {
             Self::Unmapped(_) => of(ReadCauseKind::TitleNotMapped),
             Self::Mkv(fault) => fault.cause(),
         }
+    }
+
+    /// How loud the log is about it: a read that sent everything is no
+    /// trouble.
+    pub fn level(&self) -> Level {
+        if matches!(self, Self::Unvouched { .. }) { Level::Info } else { Level::Warn }
     }
 }
 
@@ -255,14 +268,26 @@ pub(super) fn reader_line(reader: ReaderKind, end: PassEnd, why: Option<&Why>, r
         ReaderKind::MakeMkv => "MakeMKV",
         ReaderKind::Unknown => "a reader",
     };
-    let mut line = format!("{name} ended {}", end.code());
-    if let Some(why) = why {
-        line.push_str(&format!(": {why}"));
-    }
+    let mut line = match why {
+        // Its code would call a disc unreadable that was read whole.
+        Some(why @ Why::Unvouched { .. }) => format!("{name} ended: {why}"),
+        Some(why) => format!("{name} ended {}: {why}", end.code()),
+        None => format!("{name} ended {}", end.code()),
+    };
     if let Some(Read { done, of }) = read {
         line.push_str(&format!("; it reported {done} of {of} bytes read"));
     }
     line
+}
+
+/// Whether the pass of `report` sent every file and is not done only for
+/// MakeMKV, which vouches for none it copied ([`Why::Unvouched`]).
+pub(super) fn only_unvouched(report: &PassReport) -> bool {
+    let cause = report.read_cause.as_ref().or_else(|| report.tried.last().and_then(|tried| tried.cause.as_ref()));
+    report.end == PassEnd::PassDiscUnreadable
+        && report.reader == Some(ReaderKind::MakeMkv)
+        && cause.is_some_and(|cause| cause.kind == ReadCauseKind::Damaged)
+        && report.unreadable.iter().all(|file| file.bytes.is_none())
 }
 
 /// The titles not sent: the first, why, and how many of how many.
@@ -389,6 +414,7 @@ mod tests {
             (Why::Upload { index: 2, error: refused }, ReadCause { file: Some(2), upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),
             (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
+            (Why::Unvouched { count: 2 }, ReadCause { count: Some(2), ..of(ReadCauseKind::Damaged) }),
             (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
             (
                 Why::TooLarge { bytes: 9, max: 8, estimate: true },
@@ -405,6 +431,20 @@ mod tests {
             assert_eq!(why.cause(), cause, "{why:?}");
             assert!(why.cause().validate().is_ok());
         }
+    }
+
+    /// A read that sent everything is not called unreadable; one with bytes
+    /// that could not be read still is.
+    #[test]
+    fn a_read_only_not_vouched_for_is_not_called_unreadable() {
+        let line = |why: Why| (why.level(), reader_line(ReaderKind::MakeMkv, PassEnd::PassDiscUnreadable, Some(&why), Some(Read { done: 600, of: 600 })));
+        assert_eq!(
+            line(Why::Unvouched { count: 1 }),
+            (Level::Info, "MakeMKV ended: every file was sent; MakeMKV cannot vouch for 1 of them; it reported 600 of 600 bytes read".into())
+        );
+        let (level, damaged) = line(Why::Damage { known: 1, bytes: 4096, unknown: 0 });
+        assert_eq!(level, Level::Warn);
+        assert!(damaged.starts_with("MakeMKV ended PASS_DISC_UNREADABLE: "), "{damaged}");
     }
 
     #[test]
