@@ -100,6 +100,9 @@ jobs:
           "$RUNNER_TEMP/scryer-ffmpeg/ffmpeg" -hide_banner -version
           echo "SCRYER_TX_FFMPEG=$RUNNER_TEMP/scryer-ffmpeg/ffmpeg" >> "$GITHUB_ENV"
           echo "SCRYER_TX_FIXTURE_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+      - name: What a release archive holds, and what is never packed
+        if: runner.os == 'Linux'
+        run: sh container/archive-test.sh
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:

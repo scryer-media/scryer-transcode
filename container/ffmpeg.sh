@@ -1,13 +1,18 @@
 #!/bin/sh
-# Get the released Scryer ffmpeg the image is built with, and verify it.
+# Get the released Scryer ffmpeg the image and the worker archives carry, and
+# verify it.
 #
-#   container/ffmpeg.sh [--version VERSION] [--arch amd64|arm64] [--out DIR] [--from DIR]
+#   container/ffmpeg.sh [--version VERSION] [--arch amd64|arm64 | --target TARGET]
+#                       [--out DIR] [--from DIR]
 #
 # VERSION defaults to the one container/ffmpeg-version names; the release is
-# tag n<VERSION> of scryer-media/scryer-ffmpeg on GitHub. The architecture
-# defaults to the machine's. Writes the release archive's files (ffmpeg,
-# its licences and source notes) to DIR, default container/ffmpeg/<arch>,
-# which must be new or empty.
+# tag n<VERSION> of scryer-media/scryer-ffmpeg on GitHub. --arch names one of
+# the image's architectures, by default the machine's; --target one of the
+# release's builds instead: linux-x86_64, linux-aarch64, macos-aarch64 or
+# windows-x86_64. Writes the release archive's files (ffmpeg, or ffmpeg.exe
+# for Windows, its licences and source notes) to DIR, which must be new or
+# empty; it defaults to container/ffmpeg/<arch>, and must be given with
+# --target.
 #
 # Nothing is trusted before it is checked:
 #
@@ -29,6 +34,7 @@ repository=scryer-media/scryer-ffmpeg
 workflow=.github/workflows/scryer-release.yml
 version=
 arch=
+target=
 out=
 from=
 
@@ -36,6 +42,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --version) version=$2; shift 2 ;;
         --arch) arch=$2; shift 2 ;;
+        --target) target=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --from) from=$2; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -47,13 +54,24 @@ if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+(\.[0-9]+)*-scryer\.[0-9]+$'; t
     exit 1
 fi
 tag="n$version"
-[ -n "$arch" ] || arch=$(uname -m)
-case "$arch" in
-    amd64|x86_64) arch=amd64 target=linux-x86_64 ;;
-    arm64|aarch64) arch=arm64 target=linux-aarch64 ;;
-    *) echo "unsupported architecture: $arch" >&2; exit 2 ;;
-esac
-[ -n "$out" ] || out="$here/ffmpeg/$arch"
+program=ffmpeg
+if [ -n "$target" ]; then
+    [ -z "$arch" ] || { echo "--arch and --target exclude each other" >&2; exit 2; }
+    [ -n "$out" ] || { echo "--target needs --out" >&2; exit 2; }
+    case "$target" in
+        linux-x86_64|linux-aarch64|macos-aarch64) ;;
+        windows-x86_64) program=ffmpeg.exe ;;
+        *) echo "unsupported target: $target" >&2; exit 2 ;;
+    esac
+else
+    [ -n "$arch" ] || arch=$(uname -m)
+    case "$arch" in
+        amd64|x86_64) arch=amd64 target=linux-x86_64 ;;
+        arm64|aarch64) arch=arm64 target=linux-aarch64 ;;
+        *) echo "unsupported architecture: $arch" >&2; exit 2 ;;
+    esac
+    [ -n "$out" ] || out="$here/ffmpeg/$arch"
+fi
 if [ -d "$out" ] && [ -n "$(ls -A "$out")" ]; then
     echo "$out is not empty" >&2
     exit 1
@@ -122,11 +140,11 @@ if zstd -dc "$work/$archive" | tar -tf - | grep -E '^/|(^|/)\.\.(/|$)' | grep -q
 fi
 zstd -dc "$work/$archive" | tar -xf - -C "$work/files"
 binary=$(field "$entry | .binary")
-[ "$binary" = ffmpeg ] && [ -f "$work/files/ffmpeg" ] || { echo "$archive has no ffmpeg" >&2; exit 1; }
-[ "$(size_of "$work/files/ffmpeg")" = "$(field "$entry | .binary_size")" ] || { echo "ffmpeg has the wrong size" >&2; exit 1; }
-[ "$(b3sum --no-names "$work/files/ffmpeg")" = "$(field "$entry | .binary_blake3")" ] || { echo "ffmpeg has the wrong BLAKE3" >&2; exit 1; }
+[ "$binary" = "$program" ] && [ -f "$work/files/$program" ] || { echo "$archive has no $program" >&2; exit 1; }
+[ "$(size_of "$work/files/$program")" = "$(field "$entry | .binary_size")" ] || { echo "$program has the wrong size" >&2; exit 1; }
+[ "$(b3sum --no-names "$work/files/$program")" = "$(field "$entry | .binary_blake3")" ] || { echo "$program has the wrong BLAKE3" >&2; exit 1; }
 
 mkdir -p "$out"
 cp -R "$work/files/." "$out/"
-chmod 0755 "$out/ffmpeg"
+chmod 0755 "$out/$program"
 echo "ffmpeg $version ($target) in $out"

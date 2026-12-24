@@ -26,6 +26,7 @@ use crate::config::{OpticalConfig, WorkerConfig};
 use crate::discover;
 use crate::logging::Logger;
 use crate::worker::{StartFailure, Worker, cancel_on_signal};
+use scryer_transcode_link::checkin::FfmpegSource;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::keys::{MAX_MAKEMKV_KEY, MIN_MAKEMKV_KEY, MakeMkvKey};
 use scryer_transcode_link::log::Level;
@@ -111,8 +112,8 @@ enum Mode {
     Stdio { core: String },
 }
 
-/// The configuration, whether ffmpeg is still to be found (no `--ffmpeg`),
-/// and how the core is reached.
+/// The configuration, whether ffmpeg is still to be found (no `--ffmpeg`;
+/// its path is empty until then), and how the core is reached.
 /// Paths are taken as the OS gives them; every other argument and value is
 /// text. `env_key` is [`MAKEMKV_KEY_ENV`] as the process was given it.
 fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
@@ -204,7 +205,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         None => {}
     }
     let search = ffmpeg.is_none();
-    let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_else(discover::path_name));
+    let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_default());
     cfg.optical = optical;
     for (k, v) in rest {
         let v = v.unwrap_or_default();
@@ -313,8 +314,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         let shutdown = CancellationToken::new();
         cancel_on_signal(shutdown.clone());
         if search {
-            (cfg.ffmpeg, cfg.ffmpeg_source) = discover::discover().await;
-            log.info("worker::ffmpeg", format!("using {} ({:?})", cfg.ffmpeg.display(), cfg.ffmpeg_source));
+            let search = discover::discover().await;
+            // Only Scryer's own places are searched.
+            (cfg.ffmpeg, cfg.ffmpeg_source) = (search.path(), FfmpegSource::Bundled);
+            match search.found() {
+                Some(path) => log.info("worker::ffmpeg", format!("using {}", path.display())),
+                None => log.warn("worker::ffmpeg", search.nothing_found()),
+            }
         }
         let ran = match Worker::new(cfg, log.clone(), shutdown.clone()).await {
             Ok(worker) => match &mode {
@@ -412,13 +418,13 @@ mod tests {
     fn the_command_line_is_bounded() {
         let (c, search, mode) = parse_(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
         assert_eq!(mode, Mode::Dial);
-        assert!(search, "no --ffmpeg: the worker looks for one");
+        assert!(search && c.ffmpeg.as_os_str().is_empty(), "no --ffmpeg: the worker looks for its own");
         assert_eq!(c.cache_units, 1024);
         assert!(c.hardware_only && c.launcher_image);
         assert_eq!(c.name.as_deref(), Some("box-1"));
         let (c, search, _) = parse_(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
         assert!(!search, "an operator's path wins");
-        assert_eq!((c.ffmpeg, c.ffmpeg_source), (PathBuf::from("/opt/ff/ffmpeg"), scryer_transcode_link::checkin::FfmpegSource::Operator));
+        assert_eq!((c.ffmpeg, c.ffmpeg_source), (PathBuf::from("/opt/ff/ffmpeg"), FfmpegSource::Operator));
         assert!(parse_(args("--state s")).is_err());
         assert!(parse_(args("--state s --scratch t --cache-mib 0")).is_err());
         assert!(parse_(args("--state s --scratch t --name has/slash")).is_err());
