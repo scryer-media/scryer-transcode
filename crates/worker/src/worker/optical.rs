@@ -202,8 +202,9 @@ impl Worker {
         self.send_frame(h, run, LOG, Target::Navigation { run }, data, Why::NavigationUpload, report).await
     }
 
-    /// Fetch the files the disc's menu is drawn from, ahead of any read,
-    /// and send them as a file of their own.
+    /// Fetch the files the disc's menu is drawn or run from, ahead of any
+    /// read, and send them as a file of their own. A pass that could bring
+    /// only the clips is done, and its report says why.
     pub(super) async fn fetch_menu_clips(&self, h: &HeldJob, source: &DriveSource, run: u32, dir: &std::path::Path, report: &mut PassReport) -> PassEnd {
         const LOG: &str = "worker::optical::menu";
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
@@ -232,7 +233,7 @@ impl Worker {
         // The fetch has a bound of its own, far below this one.
         let work = Work::task(|stop| fetcher.fetch(&target, fingerprint, dir, stop));
         let fetched = self.supervise_work(h, "the fetch of the disc's menu clips", work, &CancellationToken::new(), Some(PRE_COPY_STALL), || [0, 0]).await;
-        let Fetched { result, said } = match fetched {
+        let Fetched { result, left_out, said } = match fetched {
             Ok(fetched) => fetched,
             Err(end) => return end,
         };
@@ -240,7 +241,14 @@ impl Worker {
             self.log.job(Level::Info, LOG, &h.job, Some(run), line);
         }
         match result {
-            Ok(frame) => self.send_frame(h, run, LOG, Target::MenuClips { run }, Bytes::from(frame), Why::MenuClipsUpload, report).await,
+            Ok(frame) => {
+                let end = self.send_frame(h, run, LOG, Target::MenuClips { run }, Bytes::from(frame), Why::MenuClipsUpload, report).await;
+                if let (PassEnd::PassDone, Some(fault)) = (end, left_out) {
+                    report.menu_clips = Some(MenuClipsReason::Known(fault));
+                    self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's Java menu files were not sent: {}", fault.code()));
+                }
+                end
+            }
             Err(FetchEnd::Pass(end)) => end,
             Err(FetchEnd::Fault(fault)) => {
                 report.menu_clips = Some(MenuClipsReason::Known(fault));

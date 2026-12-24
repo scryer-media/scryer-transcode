@@ -1178,6 +1178,18 @@ async fn menu_clips_are_fetched_without_a_read() {
     rig.end().await;
 }
 
+/// The clips came and the Java menu's files did not: the pass is done, and
+/// says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn java_menu_files_left_out_are_in_the_report_of_a_pass_that_is_done() {
+    let left_out = Some(MenuClipsFault::JavaTooLarge);
+    let rig = clips_rig("clips-left-out", FakeMenuClips { clips: vec![MENU_CLIP.into()], left_out, ..FakeMenuClips::default() }).await;
+    let (report, uploads) = rig.run("clips", None).await;
+    assert_eq!((report.end, report.menu_clips), (PassEnd::PassDone, left_out.map(MenuClipsReason::Known)), "{}", report.detail);
+    assert!(matches!(uploads[..], [(Target::MenuClips { run: 1 }, _)]), "{uploads:?}");
+    rig.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn why_menu_clips_did_not_come_is_in_the_report() {
     for &fault in MenuClipsFault::ALL {

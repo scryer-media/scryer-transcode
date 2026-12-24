@@ -920,9 +920,11 @@ pub struct PassReport {
     /// holds whole now, in place of those the core accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<crate::chunks::AcceptedFile>,
-    /// With a `disc_menu_clips` pass that brought no clips: why. `None` for
-    /// other passes, for one that ended done, and when the end says all there
-    /// is (cancelled, the disc changed).
+    /// With a `disc_menu_clips` pass that brought nothing: why. With one that
+    /// is done: why the disc's Java menu files are not beside its clips
+    /// ([`MenuClipsFault::leaves_clips`](crate::menu_clips::MenuClipsFault::leaves_clips)).
+    /// `None` for other passes, for one that brought all there is, and when
+    /// the end says all there is (cancelled, the disc changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_clips: Option<crate::menu_clips::MenuClipsReason>,
     /// With a `title_build` pass that is done: the title. `None` for other
@@ -1151,7 +1153,7 @@ impl PassReport {
                 return bad("successful pass without a successful upload reader".into());
             }
         }
-        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || self.end == PassEnd::PassDone) {
+        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || (self.end == PassEnd::PassDone && !r.leaves_clips())) {
             return bad("menu clips reason".into());
         }
         if let Some(carried) = &self.carried {
@@ -2007,8 +2009,13 @@ mod tests {
         assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
         r.menu_clips = Some(MenuClipsReason::Unknown("not a code".into()));
         assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
-        (r.end, r.menu_clips) = (PassEnd::PassDone, Some(MenuClipsReason::Known(MenuClipsFault::TimedOut)));
-        assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
+        // A pass that is done brought its clips: only what leaves those
+        // standing may be reported beside them.
+        r.end = PassEnd::PassDone;
+        for &fault in MenuClipsFault::ALL {
+            r.menu_clips = Some(MenuClipsReason::Known(fault));
+            assert_eq!(r.validate().is_ok(), matches!(fault, MenuClipsFault::JavaTooLarge | MenuClipsFault::JavaUnreadable), "{fault:?}");
+        }
     }
 
     /// Sending the menu's files first is asked for in `resume`: absent it is

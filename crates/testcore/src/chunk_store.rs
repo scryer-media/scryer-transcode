@@ -309,6 +309,7 @@ mod tests {
                 readers: vec![],
                 drives: vec![],
                 menu_clips: false,
+                java_menu: false,
                 hold_reads: false,
                 title_builds: None,
             };

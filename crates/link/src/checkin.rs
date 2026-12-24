@@ -699,6 +699,13 @@ pub struct Optical {
     /// workers built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_clips: bool,
+    /// Every `disc_menu_clips` frame of a Blu-ray with a Java menu also
+    /// carries the files the menu is run from
+    /// ([`crate::menu_clips::is_java_menu_file`]). Nothing in the pass asks
+    /// for them. Absent, so false, from workers that send clips alone; a core
+    /// ignores it if built before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub java_menu: bool,
     /// The worker keeps a whole-disc read instead of sending it when the pass
     /// asks for it ([`Resume::hold`](crate::chunks::Resume::hold)), and takes
     /// jobs whose source is such a read ([`crate::kept`]). Absent, so false,
@@ -1152,6 +1159,7 @@ pub(crate) mod tests {
             }],
             resume_reads: false,
             menu_clips: false,
+            java_menu: false,
             hold_reads: false,
             title_builds: None,
         }
@@ -1187,6 +1195,23 @@ pub(crate) mod tests {
         o.menu_clips = true;
         let json = serde_json::to_value(&o).unwrap();
         assert_eq!(json["menu_clips"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
+        assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
+    }
+
+    #[test]
+    fn java_menu_files_are_announced_and_older_peers_pass_them_by() {
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            contract: u32,
+        }
+        let mut o = optical();
+        let old = serde_json::to_value(&o).unwrap();
+        assert!(old.get("java_menu").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().java_menu);
+        o.java_menu = true;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["java_menu"], true);
         assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
         assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
     }

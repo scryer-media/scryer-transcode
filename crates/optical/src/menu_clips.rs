@@ -19,6 +19,12 @@
 //! (`crate::decrypt`) only for the first of them, so a disc without such a menu
 //! never starts it, and neither does a DVD.
 //!
+//! Beside a Blu-ray's clips it brings the files its Java menu is run from
+//! ([`scryer_transcode_link::menu_clips::is_java_menu_file`]), when it has
+//! one. The disc has them unscrambled, so they are read as they are: they
+//! need neither the library nor a registration, and come where the disc has
+//! no menu clip at all.
+//!
 //! What it fetches has the bytes a backup of the disc has, and is still
 //! never one of a read's files: there is no read yet to give it to, a long
 //! clip is cut to its start, and a read's files are only what its own
@@ -70,7 +76,7 @@ const IMAGE_FILE: &str = "menu-image";
 /// up to there takes the scratch. A menu further in waits for the read.
 const MAX_IMAGE: u64 = 256 << 20;
 
-/// Why a fetch brought no clips.
+/// Why a fetch brought nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchEnd {
     Fault(MenuClipsFault),
@@ -83,13 +89,21 @@ pub enum FetchEnd {
 pub struct Fetched {
     /// The frame of the clips ([`scryer_transcode_link::menu_clips::encode`]).
     pub result: Result<Vec<u8>, FetchEnd>,
+    /// Beside a frame: why the disc's Java menu files are not in it
+    /// ([`MenuClipsFault::leaves_clips`]). `None` when the disc has none or
+    /// they are.
+    pub left_out: Option<MenuClipsFault>,
     /// The end of what the helper wrote to standard error, for the log only.
     pub said: String,
 }
 
 impl Fetched {
+    fn ended(end: FetchEnd) -> Self {
+        Self { result: Err(end), left_out: None, said: String::new() }
+    }
+
     fn fault(fault: MenuClipsFault) -> Self {
-        Self { result: Err(FetchEnd::Fault(fault)), said: String::new() }
+        Self::ended(FetchEnd::Fault(fault))
     }
 }
 
@@ -165,7 +179,10 @@ impl LibraryFetcher {
                 Unfetched::Ended(end) => end,
                 Unfetched::NeedsImage(_) => FetchEnd::Fault(MenuClipsFault::Scrambled),
             });
-            Fetched { result, said }
+            match result {
+                Ok(Taken { frame, left_out }) => Fetched { result: Ok(frame), left_out, said },
+                Err(end) => Fetched { result: Err(end), left_out: None, said },
+            }
         })
     }
 }
@@ -176,7 +193,14 @@ fn libraries(folder: &Path) -> Vec<PathBuf> {
     if cfg!(windows) { vec![folder.join(helper::LIBRARY)] } else { vec![folder.join("../lib").join(helper::LIBRARY), helper::LIBRARY.into()] }
 }
 
-/// Why one run of the helper brought no clips.
+/// What one run of the helper brought: [`Fetched::result`] and
+/// [`Fetched::left_out`].
+struct Taken {
+    frame: Vec<u8>,
+    left_out: Option<MenuClipsFault>,
+}
+
+/// Why one run of the helper brought nothing.
 enum Unfetched {
     Ended(FetchEnd),
     /// It has to run again beside the start of the disc's image, of at
@@ -192,7 +216,7 @@ async fn helped(
     bound: Duration,
     into: &Path,
     cancel: &CancellationToken,
-) -> (Result<Vec<u8>, Unfetched>, String) {
+) -> (Result<Taken, Unfetched>, String) {
     let stop = cancel.child_token();
     let (told, mut ended) = tokio::sync::watch::channel(None);
     let (ran, said) = {
@@ -222,10 +246,10 @@ async fn helped(
     let fault = |fault| Err(Unfetched::Ended(FetchEnd::Fault(fault)));
     let result = match (end, ran) {
         _ if cancel.is_cancelled() => Err(Unfetched::Ended(FetchEnd::Pass(PassEnd::PassCancelled))),
-        (Some(helper::End::Done), _) => {
+        (Some(helper::End::Done { left_out }), _) => {
             let into = into.to_path_buf();
             let frame = tokio::task::spawn_blocking(move || taken(&into)).await.ok().flatten();
-            frame.map_or_else(|| fault(MenuClipsFault::HelperFailed), Ok)
+            frame.map_or_else(|| fault(MenuClipsFault::HelperFailed), |frame| Ok(Taken { frame, left_out }))
         }
         (Some(helper::End::Fault(end)), _) => fault(end),
         (Some(helper::End::NeedsImage(reach)), _) => Err(Unfetched::NeedsImage(reach)),
@@ -261,6 +285,8 @@ mod fake {
     pub struct FakeMenuClips {
         pub clips: Vec<String>,
         pub fault: Option<MenuClipsFault>,
+        /// Said beside the files given.
+        pub left_out: Option<MenuClipsFault>,
         /// Rung and waited for before it ends.
         pub gate: Option<FakeGate>,
         /// How many fetches were started.
@@ -279,7 +305,7 @@ mod fake {
                 if let Some(gate) = &fake.gate {
                     gate.reached.notify_one();
                     tokio::select! {
-                        () = cancel.cancelled() => return Fetched { result: Err(FetchEnd::Pass(PassEnd::PassCancelled)), said: String::new() },
+                        () = cancel.cancelled() => return Fetched::ended(FetchEnd::Pass(PassEnd::PassCancelled)),
                         () = gate.open.notified() => {}
                     }
                 }
@@ -289,7 +315,7 @@ mod fake {
                 let clips: Option<Vec<(String, u64, Vec<u8>)>> =
                     fake.clips.into_iter().map(|path| std::fs::read(root.join(&path)).ok().map(|bytes| (path, bytes.len() as u64, bytes))).collect();
                 let frame = clips.and_then(|clips| scryer_transcode_link::menu_clips::encode(&clips).ok());
-                Fetched { result: frame.ok_or(FetchEnd::Fault(MenuClipsFault::ClipNotFound)), said: String::new() }
+                Fetched { result: frame.ok_or(FetchEnd::Fault(MenuClipsFault::ClipNotFound)), left_out: fake.left_out, said: String::new() }
             })
         }
     }
@@ -341,6 +367,16 @@ mod tests {
             format!("{bin}:/usr/bin:/bin"),
         ];
         assert_eq!(args.lines().collect::<Vec<_>>(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_without_the_java_menus_files_says_why() {
+        let frame = scryer_transcode_link::menu_clips::encode(&[("BDMV/STREAM/00001.m2ts".into(), 4, b"clip".to_vec())]).unwrap();
+        let bytes: String = frame.iter().map(|b| format!("\\{b:03o}")).collect();
+        let body = format!("printf '{bytes}' > \"$4\"\necho MENU_CLIPS_DONE_WITHOUT MENU_CLIPS_JAVA_TOO_LARGE\n");
+        let (fetched, dir) = fetch("menu-without", &body, LONG).await;
+        assert_eq!((fetched.result, fetched.left_out), (Ok(frame), Some(MenuClipsFault::JavaTooLarge)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
