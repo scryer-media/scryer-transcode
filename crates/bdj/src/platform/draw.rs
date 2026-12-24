@@ -9,7 +9,7 @@ use super::awt::{boxed_rect, font_size, metrics, rect_of};
 use super::lang::bytes_of;
 use super::net::{content, url_source, url_text};
 use super::{NativeFn, Natives, no, nothing, null, yes};
-use crate::draw::{Blend, Component, Drawn, Item, Pen, Picture, PictureState, Surface, ascent, line_height, text_width};
+use crate::draw::{Blend, Color, Component, Drawn, Item, Pen, Picture, PictureState, Surface, ascent, line_height, text_hash, text_width};
 use crate::record::{DrawSurface, EventKind, Rect};
 use crate::vm::Vm;
 use crate::vm::flow::{Exc, Flow, Outcome, raise};
@@ -148,7 +148,17 @@ impl Stroke {
         let (rule, alpha) =
             if pen.composite.is_null() { (SRC_OVER, 1.0) } else { (vm.field_int(pen.composite, "rule"), vm.field_float(pen.composite, "alpha")) };
         let color = if pen.color.is_null() { -1 } else { vm.field_int(pen.color, "value") };
-        Ok(Some(Stroke { target: pen.target, x: pen.x, y: pen.y, clip: pen.area(), rule, alpha: (alpha * 255.0) as i32, color, on_screen, font: pen.font }))
+        Ok(Some(Stroke {
+            target: pen.target,
+            x: pen.x,
+            y: pen.y,
+            clip: pen.area(),
+            rule,
+            alpha: ((alpha * 255.0) as i32).clamp(0, OPAQUE),
+            color,
+            on_screen,
+            font: pen.font,
+        }))
     }
 
     fn surface<'a>(&self, vm: &'a mut Vm) -> Outcome<&'a mut Surface> {
@@ -164,7 +174,7 @@ impl Stroke {
     fn put(&self, vm: &mut Vm, items: Vec<Item>, blend: Blend) -> Outcome<()> {
         let limit = vm.limits.surface_items;
         if !self.on_screen {
-            vm.grow(items.len() * size_of::<Item>())?;
+            vm.grow(items.iter().map(Item::bytes).sum())?;
         }
         let there = self.surface(vm)?.len();
         vm.charge(there / 8 * items.len());
@@ -181,6 +191,12 @@ impl Stroke {
         Ok(())
     }
 
+    /// The pen's colour, with its alpha and that of the stroke together.
+    fn shade(&self) -> Color {
+        let color = self.color.cast_unsigned();
+        Color { rgb: color & 0xff_ffff, alpha: ((color >> 24) * self.alpha.cast_unsigned() / 255) as u8 }
+    }
+
     fn where_drawn(&self) -> DrawSurface {
         if self.on_screen { DrawSurface::Screen } else { DrawSurface::Image }
     }
@@ -192,12 +208,12 @@ impl Stroke {
         if seen.is_empty() {
             return Ok(());
         }
-        let alpha = (self.color >> 24 & OPAQUE) * self.alpha / OPAQUE;
-        if self.rule == CLEAR || alpha == 0 {
+        let color = self.shade();
+        if self.rule == CLEAR || color.alpha == 0 {
             return if self.rule == SRC_OVER || !covers { Ok(()) } else { self.erase(vm, &place) };
         }
         let blend = if self.rule == SRC && covers { Blend::Replace } else { Blend::Over };
-        let item = Item { drawn: Rc::new(Drawn::Fill { color: self.color }), place, seen, opaque: covers && alpha == OPAQUE };
+        let item = Item { drawn: Rc::new(Drawn::Fill { color }), place, seen, opaque: covers && color.alpha == u8::MAX };
         self.put(vm, vec![item], blend)
     }
 }
@@ -240,18 +256,30 @@ fn clear_rect(vm: &mut Vm, a: &[Value]) -> Outcome {
     Ok(Value::Nothing)
 }
 
+/// Where to end a text that may have `most` units, not within a character.
+fn text_end(units: &[u16], most: usize) -> usize {
+    if units.len() <= most {
+        return units.len();
+    }
+    let is_split = most.checked_sub(1).and_then(|last| units.get(last)).is_some_and(|unit| (0xd800..0xdc00).contains(unit));
+    if is_split { most - 1 } else { most }
+}
+
 fn draw_text(vm: &mut Vm, a: &[Value], units: &[u16], x: i32, y: i32) -> Outcome {
     let Some(stroke) = Stroke::of(vm, a.this())? else { return Ok(Value::Nothing) };
-    let alpha = (stroke.color >> 24 & OPAQUE) * stroke.alpha / OPAQUE;
-    if units.is_empty() || alpha == 0 || stroke.rule == CLEAR {
+    let color = stroke.shade();
+    if units.is_empty() || color.alpha == 0 || stroke.rule == CLEAR {
         return Ok(Value::Nothing);
     }
-    let text = String::from_utf16_lossy(units);
+    let (start, rest) = units.split_at(text_end(units, vm.limits.drawn_text_units));
+    vm.charge(rest.len());
+    let text = String::from_utf16_lossy(start);
+    let rest = if rest.is_empty() { None } else { Some(text_hash(rest)) };
     let size = font_size(vm, stroke.font);
     let (x, y) = (x.saturating_add(stroke.x), y.saturating_add(stroke.y));
     vm.record.event(vm.now, EventKind::TextDrawn { text: text.clone(), x, y, surface: stroke.where_drawn() });
     let place = Rect::new(x, y.saturating_sub(ascent(size)), text_width(units.len(), size), line_height(size));
-    let item = Item { drawn: Rc::new(Drawn::Text { text: text.into(), size, color: stroke.color }), place, seen: place.meet(&stroke.clip), opaque: false };
+    let item = Item { drawn: Rc::new(Drawn::Text { text: text.into(), rest, size, color }), place, seen: place.meet(&stroke.clip), opaque: false };
     stroke.put(vm, vec![item], Blend::Over)?;
     Ok(Value::Nothing)
 }
@@ -300,25 +328,39 @@ fn draw_image(vm: &mut Vm, a: &[Value], from: Option<Rect>, to: impl FnOnce(&Pic
         return Ok(Value::Int(1));
     }
     let name = source.name.clone();
+    let dropped = source.items.dropped();
     let mut items = source.items.taken(&from, &to, &stroke.clip);
     vm.charge(items.len() * 4 + 16);
     if let Some(name) = name {
         // A cut out of a file is one item with that cut as its source.
-        if let [only] = items.as_mut_slice() {
-            only.drawn = Rc::new(Drawn::Image { name: name.clone(), source: from });
+        if let [only] = items.as_mut_slice()
+            && let Drawn::Image { name: own, alpha, .. } = &*only.drawn
+            && *own == name
+        {
+            only.drawn = Rc::new(Drawn::Image { name: name.clone(), source: from, alpha: *alpha });
             only.place = to;
         }
         vm.record.event(vm.now, EventKind::ImageDrawn { name: name.to_string(), source: from, dest: to, surface: stroke.where_drawn() });
     }
     if stroke.alpha < OPAQUE {
+        let alpha = u8::try_from(stroke.alpha).unwrap_or(u8::MAX);
+        // Pieces of one item go on sharing what they are.
+        let mut last: Option<(Rc<Drawn>, Rc<Drawn>)> = None;
         for item in &mut items {
+            let faded = match &last {
+                Some((from, faded)) if Rc::ptr_eq(from, &item.drawn) => faded.clone(),
+                Some(_) | None => Rc::new(item.drawn.faded(alpha)),
+            };
+            last = Some((std::mem::replace(&mut item.drawn, faded.clone()), faded));
             item.opaque = false;
         }
+        items.retain(|item| item.drawn.alpha() != 0);
     }
     if stroke.rule == SRC {
         stroke.erase(vm, &to)?;
     }
     stroke.put(vm, items, Blend::Over)?;
+    stroke.surface(vm)?.miss(dropped);
     Ok(Value::Int(1))
 }
 
@@ -567,7 +609,11 @@ fn pixels(vm: &Vm, array: Ref, width: i32, height: i32) -> Picture {
     if data.iter().any(|byte| *byte != 0) {
         let name = unnamed(&data).name.unwrap_or_default();
         let area = picture.area();
-        picture.items.draw(Item { drawn: Rc::new(Drawn::Image { name, source: area }), place: area, seen: area, opaque: false }, Blend::Over, 1);
+        picture.items.draw(
+            Item { drawn: Rc::new(Drawn::Image { name, source: area, alpha: u8::MAX }), place: area, seen: area, opaque: false },
+            Blend::Over,
+            1,
+        );
     }
     picture
 }
@@ -630,6 +676,7 @@ fn copied(vm: &mut Vm, r: Ref, from: Rect, width: i32, height: i32) -> Outcome {
     for item in source.items.taken(&from, &area, &area) {
         copy.items.draw(item, Blend::Over, usize::MAX);
     }
+    copy.items.miss(source.items.dropped());
     let class = if vm.is_instance(r, "org/dvb/ui/DVBBufferedImage") { "org/dvb/ui/DVBBufferedImage" } else { "java/awt/image/BufferedImage" };
     new_image(vm, class, copy)
 }
@@ -792,7 +839,13 @@ pub(super) const NATIVES: Natives = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, fitted};
+    use super::{Rect, fitted, text_end};
+
+    #[test]
+    fn a_long_text_is_not_cut_within_a_character() {
+        let units: Vec<u16> = "ab\u{1f600}c".encode_utf16().collect();
+        assert_eq!([0, 1, 2, 3, 4, 5, 6].map(|most| text_end(&units, most)), [0, 1, 2, 2, 4, 5, 5]);
+    }
 
     #[test]
     fn a_source_outside_the_image_is_cut_from_both_sides() {

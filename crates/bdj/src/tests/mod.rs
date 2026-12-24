@@ -2,7 +2,7 @@
 
 mod assemble;
 mod limits;
-mod menu;
+pub(crate) mod menu;
 mod programs;
 
 use crate::disc::MemoryDisc;

@@ -4,7 +4,8 @@
 //! it. An opaque draw removes what it covers, piece by piece, so the list
 //! tells what a viewer sees without decoding a picture. The list grows with
 //! what is on the surface and is bounded by `Limits::surface_items`; past
-//! that the oldest item is dropped.
+//! that the oldest item is dropped and counted. A text is kept up to
+//! `Limits::drawn_text_units`.
 
 use crate::record::Rect;
 use crate::vm::value::Ref;
@@ -59,9 +60,55 @@ impl Rect {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Drawn {
-    Text { text: Rc<str>, size: i32, color: i32 },
-    Image { name: Rc<str>, source: Rect },
-    Fill { color: i32 },
+    Text {
+        /// The text, or its start.
+        text: Rc<str>,
+        /// Tells apart texts with the same start; `None` when `text` is all.
+        rest: Option<u64>,
+        size: i32,
+        color: Color,
+    },
+    Image {
+        name: Rc<str>,
+        source: Rect,
+        alpha: u8,
+    },
+    Fill {
+        color: Color,
+    },
+}
+
+/// The colour something was drawn with, and how much of it shows: the alpha
+/// of the colour and that of the pen together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Color {
+    /// Red, green and blue from the third byte down.
+    pub rgb: u32,
+    pub alpha: u8,
+}
+
+/// One alpha seen through another.
+fn through(alpha: u8, other: u8) -> u8 {
+    (u16::from(alpha) * u16::from(other) / 255) as u8
+}
+
+impl Drawn {
+    pub fn alpha(&self) -> u8 {
+        match self {
+            Drawn::Text { color, .. } | Drawn::Fill { color } => color.alpha,
+            Drawn::Image { alpha, .. } => *alpha,
+        }
+    }
+
+    /// The same thing drawn once more with an alpha of its own.
+    pub fn faded(&self, by: u8) -> Drawn {
+        let mut faded = self.clone();
+        match &mut faded {
+            Drawn::Text { color, .. } | Drawn::Fill { color } => color.alpha = through(color.alpha, by),
+            Drawn::Image { alpha, .. } => *alpha = through(*alpha, by),
+        }
+        faded
+    }
 }
 
 /// One drawn thing: where all of it was placed, and the part still seen.
@@ -71,6 +118,40 @@ pub(crate) struct Item {
     pub place: Rect,
     pub seen: Rect,
     pub opaque: bool,
+}
+
+impl Item {
+    /// Memory it holds; pieces of one text count it each.
+    pub fn bytes(&self) -> usize {
+        let text = match &*self.drawn {
+            Drawn::Text { text, .. } => text.len(),
+            Drawn::Image { .. } | Drawn::Fill { .. } => 0,
+        };
+        size_of::<Item>() + text
+    }
+
+    /// Whether both are parts of one draw.
+    pub fn is_part_of(&self, other: &Item) -> bool {
+        self.place == other.place && self.opaque == other.opaque && (Rc::ptr_eq(&self.drawn, &other.drawn) || self.drawn == other.drawn)
+    }
+
+    /// A number for what is drawn and where its origin is. Two parts of an
+    /// image side by side as in the file have the same, and so have two
+    /// fills of one colour.
+    fn identity(&self) -> u64 {
+        let mut hasher = Mixing::default();
+        self.opaque.hash(&mut hasher);
+        let place = &self.place;
+        match &*self.drawn {
+            Drawn::Text { text, rest, size, color } => (0u8, text, rest, size, color, place.x, place.y).hash(&mut hasher),
+            Drawn::Image { name, source, alpha } if (source.width, source.height) == (place.width, place.height) => {
+                (1u8, name, alpha, place.x.saturating_sub(source.x), place.y.saturating_sub(source.y)).hash(&mut hasher)
+            }
+            Drawn::Image { name, source, alpha } => (2u8, name, alpha, source, place).hash(&mut hasher),
+            Drawn::Fill { color } => (3u8, color).hash(&mut hasher),
+        }
+        hasher.finish()
+    }
 }
 
 /// How a draw meets what is there already.
@@ -86,11 +167,13 @@ pub(crate) struct Surface {
     items: Vec<Item>,
     /// Goes up with every change.
     changes: u64,
+    /// Items missing since the surface was last empty.
+    dropped: usize,
 }
 
 impl Surface {
     pub fn bytes(&self) -> usize {
-        self.items.len() * size_of::<Item>()
+        self.items.iter().map(Item::bytes).sum()
     }
 
     pub fn changes(&self) -> u64 {
@@ -105,6 +188,17 @@ impl Surface {
         self.items.len()
     }
 
+    /// How many items are missing because there were too many, here or on a
+    /// surface drawn onto this one.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Notes that something drawn from another surface lacks items.
+    pub fn miss(&mut self, items: usize) {
+        self.dropped = self.dropped.max(items);
+    }
+
     /// Whether anything but plain fills is on the surface.
     pub fn is_blank(&self) -> bool {
         self.items.iter().all(|item| matches!(*item.drawn, Drawn::Fill { .. }))
@@ -112,6 +206,7 @@ impl Surface {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.dropped = 0;
         self.changes += 1;
     }
 
@@ -141,6 +236,9 @@ impl Surface {
             }
         }
         self.items = kept;
+        if self.items.is_empty() {
+            self.dropped = 0;
+        }
         self.changes += 1;
     }
 
@@ -159,6 +257,7 @@ impl Surface {
         self.changes += 1;
         if self.items.len() > limit {
             self.items.remove(0);
+            self.dropped = self.dropped.saturating_add(1);
         }
     }
 
@@ -177,55 +276,66 @@ impl Surface {
             .collect()
     }
 
-    /// A number that is the same for surfaces that look the same.
+    /// A number that is the same for surfaces that look the same and, but
+    /// for chance, another for one that differs in a single pixel.
     ///
-    /// Each point of a grid gets what is drawn there, so it does not matter
-    /// into how many pieces an item was cut or in which order draws that do
-    /// not touch were made.
+    /// Each item counts with what it is times a measure of the area it is
+    /// seen on, and each two that overlap with their order times that of the
+    /// area they share. The measures of two areas side by side add up to that
+    /// of both, so it does not matter into how many pieces an item was cut or
+    /// in which order draws that do not touch were made.
     pub fn fingerprint(&self, width: i32, height: i32) -> u64 {
-        const ACROSS: i32 = 4;
-        const DOWN: i32 = 2;
-        let columns = (width / ACROSS).max(1) as usize;
-        let rows = (height / DOWN).max(1) as usize;
-        let mut grid = vec![0u64; columns * rows];
-        for item in &self.items {
-            let base = {
-                let mut hasher = Mixing::default();
-                match &*item.drawn {
-                    Drawn::Text { text, size, color } => (0u8, text, size, color).hash(&mut hasher),
-                    Drawn::Image { name, .. } => (1u8, name).hash(&mut hasher),
-                    Drawn::Fill { color } => (2u8, color).hash(&mut hasher),
+        const ACROSS: u64 = 1;
+        const DOWN: u64 = 2;
+        const ORDER: u64 = 3;
+        let screen = Rect::new(0, 0, width, height);
+        let (columns, rows) = (measures(screen.width, ACROSS), measures(screen.height, DOWN));
+        let measure = |area: &Rect| span(&columns, area.x, area.right()).wrapping_mul(span(&rows, area.y, area.bottom()));
+        // From the top of the screen down, each with its place in the order
+        // they were drawn in.
+        let mut things: Vec<(Rect, usize, u64)> =
+            self.items.iter().enumerate().map(|(at, item)| (item.seen.meet(&screen), at, item.identity())).filter(|(seen, ..)| !seen.is_empty()).collect();
+        things.sort_unstable_by_key(|(seen, at, _)| (seen.y, *at));
+        let mut sum = 0u64;
+        for (rank, (seen, at, identity)) in things.iter().enumerate() {
+            sum = sum.wrapping_add(identity.wrapping_mul(measure(seen)));
+            for (other, other_at, other_identity) in things.iter().skip(rank + 1).take_while(|(other, ..)| other.y < seen.bottom()) {
+                let both = seen.meet(other);
+                if !both.is_empty() {
+                    let (below, above) = if at < other_at { (identity, other_identity) } else { (other_identity, identity) };
+                    sum = sum.wrapping_add(mix(mix(ORDER, *below), *above).wrapping_mul(measure(&both)));
                 }
-                hasher.finish()
-            };
-            // Where the item's own origin is; pieces of one image keep it.
-            let origin = match &*item.drawn {
-                Drawn::Text { .. } => (item.place.x, item.place.y),
-                Drawn::Image { source, .. } => (item.place.x.saturating_sub(source.x), item.place.y.saturating_sub(source.y)),
-                Drawn::Fill { .. } => (0, 0),
-            };
-            let base = mix(mix(base, origin.0 as u64), origin.1 as u64);
-            let first_row = (item.seen.y.max(0).saturating_add(DOWN - 1)) / DOWN;
-            let first_column = (item.seen.x.max(0).saturating_add(ACROSS - 1)) / ACROSS;
-            let mut row = first_row;
-            while (row as usize) < rows && row * DOWN < item.seen.bottom() {
-                let mut column = first_column;
-                while (column as usize) < columns && column * ACROSS < item.seen.right() {
-                    if let Some(point) = grid.get_mut(row as usize * columns + column as usize) {
-                        *point = if item.opaque { base } else { mix(*point, base) };
-                    }
-                    column += 1;
-                }
-                row += 1;
             }
         }
-        grid.into_iter().fold(0, mix)
+        mix(0, sum)
     }
+}
+
+/// The measure of the first pixels of a row or column, for each number of
+/// them. Each pixel has one that no other number of pixels adds up to.
+fn measures(size: i32, seed: u64) -> Vec<u64> {
+    let mut sum = 0u64;
+    let mut all = vec![sum];
+    for at in 0..size.max(0) {
+        sum = sum.wrapping_add(mix(mix(seed, at as u64), seed));
+        all.push(sum);
+    }
+    all
+}
+
+fn span(measures: &[u64], from: i32, to: i32) -> u64 {
+    let upto = |at: i32| usize::try_from(at).ok().and_then(|at| measures.get(at)).copied().unwrap_or(0);
+    upto(to).wrapping_sub(upto(from))
 }
 
 fn mix(state: u64, value: u64) -> u64 {
     let mixed = (state.rotate_left(23) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     mixed ^ (mixed >> 29)
+}
+
+/// Hashes the UTF-16 units of a text.
+pub(crate) fn text_hash(units: &[u16]) -> u64 {
+    units.iter().fold(units.len() as u64, |state, unit| mix(state, u64::from(*unit)))
 }
 
 /// Hashes the bytes of an item; without a seed, so runs agree.
@@ -278,7 +388,12 @@ impl Picture {
         let name: Rc<str> = name.into();
         let all = Rect::new(0, 0, header.width, header.height);
         let mut items = Surface::default();
-        items.items.push(Item { drawn: Rc::new(Drawn::Image { name: name.clone(), source: all }), place: all, seen: all, opaque: header.opaque });
+        items.items.push(Item {
+            drawn: Rc::new(Drawn::Image { name: name.clone(), source: all, alpha: u8::MAX }),
+            place: all,
+            seen: all,
+            opaque: header.opaque,
+        });
         Picture { state: PictureState::Ready, width: header.width, height: header.height, name: Some(name), items }
     }
 
@@ -455,4 +570,60 @@ pub(crate) fn descent(size: i32) -> i32 {
 
 pub(crate) fn line_height(size: i32) -> i32 {
     size.saturating_mul(6) / 5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Blend, Color, Drawn, Item, Rect, Surface};
+    use std::rc::Rc;
+
+    fn image(source: Rect, place: Rect, alpha: u8) -> Item {
+        Item { drawn: Rc::new(Drawn::Image { name: "x.png".into(), source, alpha }), place, seen: place, opaque: false }
+    }
+
+    fn fill(rgb: u32, place: Rect) -> Item {
+        Item { drawn: Rc::new(Drawn::Fill { color: Color { rgb, alpha: 128 } }), place, seen: place, opaque: false }
+    }
+
+    fn print_of(items: &[Item]) -> u64 {
+        let mut surface = Surface::default();
+        for item in items {
+            surface.draw(item.clone(), Blend::Over, 100);
+        }
+        surface.fingerprint(1920, 1080)
+    }
+
+    #[test]
+    fn a_fingerprint_does_not_depend_on_how_a_thing_was_cut() {
+        let whole = Rect::new(10, 10, 100, 40);
+        let (left, right) = (Rect::new(10, 10, 33, 40), Rect::new(43, 10, 67, 40));
+        assert_eq!(print_of(&[image(whole, whole, 255)]), print_of(&[image(right, right, 255), image(left, left, 255)]));
+        let over = fill(1, Rect::new(0, 0, 60, 60));
+        assert_eq!(print_of(&[fill(2, whole), over.clone()]), print_of(&[fill(2, left), fill(2, right), over]));
+    }
+
+    #[test]
+    fn a_fingerprint_tells_apart_what_looks_different() {
+        let place = Rect::new(10, 10, 100, 40);
+        let plain = print_of(&[image(place, place, 255)]);
+        assert_ne!(plain, print_of(&[image(place, place, 128)]));
+        // More of the file on the same place, with the same corner.
+        assert_ne!(plain, print_of(&[image(Rect::new(10, 10, 200, 80), place, 255)]));
+        let (one, other) = (fill(1, place), fill(2, Rect::new(50, 20, 100, 40)));
+        assert_ne!(print_of(&[one.clone(), other.clone()]), print_of(&[other, one]));
+        // A single pixel.
+        assert_ne!(print_of(&[fill(1, Rect::new(101, 101, 1, 1))]), print_of(&[fill(1, Rect::new(102, 101, 1, 1))]));
+        assert_ne!(print_of(&[fill(1, Rect::new(101, 101, 1, 1))]), print_of(&[]));
+    }
+
+    #[test]
+    fn dropped_items_are_counted_until_the_surface_is_empty() {
+        let mut surface = Surface::default();
+        for at in 0..5 {
+            surface.draw(fill(1, Rect::new(at * 10, 0, 5, 5)), Blend::Over, 3);
+        }
+        assert_eq!((surface.len(), surface.dropped()), (3, 2));
+        surface.erase(&Rect::new(0, 0, 100, 100));
+        assert_eq!((surface.len(), surface.dropped()), (0, 0));
+    }
 }

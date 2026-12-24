@@ -7,8 +7,8 @@
 //! `--budget <instructions>` the walk stops after that much work.
 
 use scryer_transcode_bdj::{
-    DiscEntry, DiscTree, EntryKind, EventKind, Label, Labelled, Limits, Machine, MenuKey, MenuScreen, Played, ReadFault, RemoteKey, RunEnd, Usage, WalkLimits,
-    walk_menu,
+    DiscEntry, DiscTree, EntryKind, EventKind, KeyLed, KeyWait, Label, Labelled, Limits, Machine, MenuKey, MenuScreen, Played, ReadFault, RemoteKey, RunEnd,
+    Usage, WalkFaultKind, WalkLimits, walk_menu,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -87,12 +87,27 @@ fn seconds(ns: u64) -> f64 {
 fn print_label(is_chosen: bool, labelled: &Labelled) {
     let Labelled { label, place, seen } = labelled;
     let what = if is_chosen { "chosen" } else { "shown" };
-    let part = if seen == place { String::new() } else { format!(", seen {},{} {}x{}", seen.x, seen.y, seen.width, seen.height) };
+    let part = match seen.as_slice() {
+        [all] if all == place => String::new(),
+        parts => parts.iter().map(|part| format!(", seen {},{} {}x{}", part.x, part.y, part.width, part.height)).collect(),
+    };
     let at = format!("at {},{} {}x{}{part}", place.x, place.y, place.width, place.height);
     match label {
-        Label::Text { text } => println!("      {what}: {text:?} {at}"),
-        Label::Image { name, source } => println!("      {what}: {name} [{},{} {}x{}] {at}", source.x, source.y, source.width, source.height),
-        Label::Fill { color } => println!("      {what}: #{color:08x} {at}"),
+        Label::Text { text, is_cut, size, color, alpha } => {
+            let more = if *is_cut { "..." } else { "" };
+            println!("      {what}: {text:?}{more} size {size} #{color:06x} alpha {alpha} {at}");
+        }
+        Label::Image { name, source, alpha } => {
+            println!("      {what}: {name} [{},{} {}x{}] alpha {alpha} {at}", source.x, source.y, source.width, source.height);
+        }
+        Label::Fill { color, alpha } => println!("      {what}: #{color:06x} alpha {alpha} {at}"),
+    }
+}
+
+fn pressed(key: RemoteKey, wait: KeyWait) -> String {
+    match wait {
+        KeyWait::Rest => format!("{key:?}"),
+        KeyWait::Long => format!("{key:?} after a while"),
     }
 }
 
@@ -116,13 +131,24 @@ fn print_screen(number: usize, screen: &MenuScreen, most: usize) {
             .iter()
             .map(|Played { playlist, title, play_item, mark }| format!("plays {playlist:05} (title {title}, item {play_item:?}, mark {mark:?})"))
             .collect();
-        match step.screen {
-            Some(to) if to == number && leads.is_empty() => leads.push("nothing".into()),
-            Some(to) if to == number => leads.push("comes back".into()),
-            Some(to) => leads.push(format!("screen {to}")),
-            None => leads.push("ends".into()),
+        if step.more_plays > 0 {
+            leads.push(format!("plays {} more", step.more_plays));
         }
-        println!("    {:?}: {}", step.key, leads.join(", "));
+        leads.push(match step.led {
+            KeyLed::Stayed if leads.is_empty() => "nothing".into(),
+            KeyLed::Stayed => "comes back".into(),
+            KeyLed::Screen(to) => format!("screen {to}"),
+            KeyLed::Woke(to) => format!("wakes up as screen {to}"),
+            KeyLed::Playback => "stays there".into(),
+            KeyLed::OtherTitle(title) => format!("leaves for title {title}"),
+            KeyLed::Ended => "ends".into(),
+            KeyLed::Unrecorded => "a screen too many".into(),
+            KeyLed::Cancelled => "cancelled".into(),
+        });
+        println!("    {}: {}", pressed(step.key, step.wait), leads.join(", "));
+    }
+    if let Some(why) = screen.untried {
+        println!("    not tried with every key: {why:?}");
     }
 }
 
@@ -177,7 +203,7 @@ fn walk(disc: Rc<Folder>, limits: &WalkLimits, most_labels: usize) -> Result<(),
     for list in &map.playlists {
         println!("{:05} ({:.0} s): {} ways", list.playlist, seconds(list.duration_ns), list.paths.len() + list.more_paths);
         for path in list.paths.iter().take(3) {
-            let keys: Vec<String> = path.keys.iter().map(|MenuKey { screen, key }| format!("{key:?} on {screen}")).collect();
+            let keys: Vec<String> = path.keys.iter().map(|MenuKey { screen, key, wait }| format!("{} on {screen}", pressed(*key, *wait))).collect();
             println!("    {} title {} item {:?} mark {:?} after {:?}", keys.join(", "), path.title, path.play_item, path.mark, path.before);
         }
     }
@@ -185,9 +211,10 @@ fn walk(disc: Rc<Folder>, limits: &WalkLimits, most_labels: usize) -> Result<(),
     println!("not reached {:?}", map.unreached);
     println!("other titles {:?}", map.other_titles);
     for fault in &map.faults {
-        match &fault.end {
-            RunEnd::Failed(error) => println!("fault {:?}: {error}", fault.keys),
-            end => println!("fault {:?}: {end:?}", fault.keys),
+        match &fault.kind {
+            WalkFaultKind::Ended(RunEnd::Failed(error)) => println!("fault {:?}: {error}", fault.keys),
+            WalkFaultKind::Ended(end) => println!("fault {:?}: {end:?}", fault.keys),
+            WalkFaultKind::Strayed { screen } => println!("fault {:?}: did not lead to screen {screen} again", fault.keys),
         }
     }
     for missing in &map.missing {

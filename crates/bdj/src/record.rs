@@ -43,6 +43,7 @@ pub enum EventKind {
         key: crate::player::keys::RemoteKey,
     },
     TextDrawn {
+        /// Cut at `Limits::drawn_text_units`.
         text: String,
         x: i32,
         y: i32,

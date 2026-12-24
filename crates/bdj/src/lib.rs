@@ -38,10 +38,11 @@
 //! | JAR and file cache | files the disc reads | `disc_bytes`, `file_bytes` |
 //! | frames and operand stacks | call depth | `call_depth`, `threads` |
 //! | event queues | undelivered events | `heap_objects`, since each holds a new event object |
-//! | screen and off-screen buffers | draws still visible | `surface_items` per surface |
+//! | screen and off-screen buffers | draws still visible | `surface_items` per surface, `drawn_text_units` per text |
 //! | written files | what the disc stores | `storage_bytes` |
 //! | event record | what the disc does | `events` |
-//! | screens a walk reports | different screens found and what is on them | `WalkLimits::screens`, `WalkLimits::labels`, `WalkLimits::all_labels` |
+//! | screens a walk reports | different screens found and what is on them | `WalkLimits::screens`, `WalkLimits::labels`, `WalkLimits::all_labels`, `WalkLimits::label_bytes` |
+//! | what a key played | playlists started after it | `WalkLimits::plays_per_step`, `WalkLimits::paths_per_playlist` |
 //! | snapshots of the walk | screens not yet tried | `WalkLimits::snapshot_bytes`; past it a screen is reached again from the start |
 //!
 //! The Java heap gives slots back to itself, not to the host, until the run
@@ -78,5 +79,6 @@ pub use machine::{Machine, Step, run_script};
 pub use player::keys::RemoteKey;
 pub use record::{Detail, DrawSurface, EventKind, MissingMember, PlayListSelection, Rect, Refusal, Register, RunEnd, RunEvent, RunRecord, StreamKind, Usage};
 pub use walk::{
-    Label, Labelled, MenuKey, MenuMap, MenuPath, MenuPlayList, MenuScreen, MenuStep, Played, WalkFault, WalkLimits, WalkStop, walk_menu, walk_menu_until,
+    KeyLed, KeyWait, Label, Labelled, MenuKey, MenuMap, MenuPath, MenuPlayList, MenuScreen, MenuStep, Played, Untried, WalkFault, WalkFaultKind, WalkLimits,
+    WalkStop, walk_menu, walk_menu_until,
 };

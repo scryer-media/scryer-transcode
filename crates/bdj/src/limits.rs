@@ -4,7 +4,7 @@
 //! nothing is allocated because a limit allows it.
 
 /// The bounds of one run. Reaching one ends the run with
-/// [`crate::BdjError::Limit`].
+/// [`crate::BdjError::Limit`], if it does not say otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Bytecode instructions, with the work of large platform calls counted in.
@@ -40,6 +40,9 @@ pub struct Limits {
     pub events: usize,
     /// Items kept for one drawing surface.
     pub surface_items: usize,
+    /// UTF-16 units kept of one drawn text. Reaching this or `surface_items`
+    /// does not end the run: the text is cut, and an item too many counted.
+    pub drawn_text_units: usize,
 }
 
 impl Default for Limits {
@@ -61,6 +64,7 @@ impl Default for Limits {
             storage_bytes: 256 << 20,
             events: 1_000_000,
             surface_items: 20_000,
+            drawn_text_units: 4096,
         }
     }
 }
