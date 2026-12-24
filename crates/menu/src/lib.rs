@@ -60,6 +60,19 @@
 //!
 //! Units with 8-bit pixels or 4-byte offsets (`0x83` to `0x86`) are
 //! refused.
+//!
+//! # Java menus
+//!
+//! A Blu-ray's menu may be a Java program instead. The `java` feature runs
+//! one and draws its pages (the `java` module); without it nothing of that is
+//! built.
+
+#[cfg(feature = "java")]
+pub mod disc_pages;
+#[cfg(feature = "java")]
+pub mod java;
+#[cfg(feature = "java")]
+mod webp;
 
 use std::borrow::Cow;
 use std::fmt;
