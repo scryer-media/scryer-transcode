@@ -525,7 +525,7 @@ fn x265_mastering(m: &MasteringDisplay) -> String {
 /// ffmpeg hands the encoder (`decoded_side_data`) and the encoders write
 /// into the SDR stream, so `sidedata` deletes both (`f_sidedata.c`
 /// removes them from the link as well as the frames).
-fn tonemap_chain(t: &Tonemap) -> Vec<String> {
+pub(crate) fn tonemap_chain(t: &Tonemap) -> Vec<String> {
     let transfer = match t.source {
         TonemapSource::Hlg => "arib-std-b67",
         // Refused by `PassSpec::validate`.

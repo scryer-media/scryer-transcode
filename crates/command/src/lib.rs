@@ -27,6 +27,7 @@ pub mod expert;
 pub mod faults;
 pub mod field_scan;
 pub mod fields;
+pub mod menu_frames;
 pub mod menu_text;
 pub mod progress;
 pub mod release;
