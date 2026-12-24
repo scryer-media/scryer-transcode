@@ -1,0 +1,458 @@
+//! What disc code draws, kept as a list of items instead of pixels.
+//!
+//! A surface remembers each text, image and fill that is still visible on
+//! it. An opaque draw removes what it covers, piece by piece, so the list
+//! tells what a viewer sees without decoding a picture. The list grows with
+//! what is on the surface and is bounded by `Limits::surface_items`; past
+//! that the oldest item is dropped.
+
+use crate::record::Rect;
+use crate::vm::value::Ref;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+impl Rect {
+    pub(crate) fn new(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect { x, y, width: width.max(0), height: height.max(0) }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
+    pub(crate) fn right(&self) -> i32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub(crate) fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.height)
+    }
+
+    fn between(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top))
+    }
+
+    pub(crate) fn meet(&self, other: &Rect) -> Rect {
+        Rect::between(self.x.max(other.x), self.y.max(other.y), self.right().min(other.right()), self.bottom().min(other.bottom()))
+    }
+
+    pub(crate) fn moved(&self, x: i32, y: i32) -> Rect {
+        Rect { x: self.x.saturating_add(x), y: self.y.saturating_add(y), ..*self }
+    }
+
+    /// This rectangle carried along when `from` is stretched onto `to`.
+    fn mapped(&self, from: &Rect, to: &Rect) -> Rect {
+        if from.width == to.width && from.height == to.height {
+            return self.moved(to.x.saturating_sub(from.x), to.y.saturating_sub(from.y));
+        }
+        let along = |value: i32, from_at: i32, from_size: i32, to_at: i32, to_size: i32| {
+            let scaled = (i64::from(value) - i64::from(from_at)) * i64::from(to_size) / i64::from(from_size.max(1)) + i64::from(to_at);
+            scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        let left = along(self.x, from.x, from.width, to.x, to.width);
+        let top = along(self.y, from.y, from.height, to.y, to.height);
+        let right = along(self.right(), from.x, from.width, to.x, to.width);
+        let bottom = along(self.bottom(), from.y, from.height, to.y, to.height);
+        Rect::between(left, top, right.max(left.saturating_add(1)), bottom.max(top.saturating_add(1)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Drawn {
+    Text { text: Rc<str>, size: i32, color: i32 },
+    Image { name: Rc<str>, source: Rect },
+    Fill { color: i32 },
+}
+
+/// One drawn thing: where all of it was placed, and the part still seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Item {
+    pub drawn: Rc<Drawn>,
+    pub place: Rect,
+    pub seen: Rect,
+    pub opaque: bool,
+}
+
+/// How a draw meets what is there already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Blend {
+    /// The drawn pixels replace the old ones, transparent ones included.
+    Replace,
+    Over,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Surface {
+    items: Vec<Item>,
+    /// Goes up with every change.
+    changes: u64,
+}
+
+impl Surface {
+    pub fn bytes(&self) -> usize {
+        self.items.len() * size_of::<Item>()
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether anything but plain fills is on the surface.
+    pub fn is_blank(&self) -> bool {
+        self.items.iter().all(|item| matches!(*item.drawn, Drawn::Fill { .. }))
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.changes += 1;
+    }
+
+    /// Makes an area transparent.
+    pub fn erase(&mut self, area: &Rect) {
+        if area.is_empty() || !self.items.iter().any(|item| !item.seen.meet(area).is_empty()) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            let hidden = item.seen.meet(area);
+            if hidden.is_empty() {
+                kept.push(item);
+                continue;
+            }
+            let seen = item.seen;
+            let pieces = [
+                Rect::between(seen.x, seen.y, seen.right(), hidden.y),
+                Rect::between(seen.x, hidden.bottom(), seen.right(), seen.bottom()),
+                Rect::between(seen.x, hidden.y, hidden.x, hidden.bottom()),
+                Rect::between(hidden.right(), hidden.y, seen.right(), hidden.bottom()),
+            ];
+            for piece in pieces {
+                if !piece.is_empty() {
+                    kept.push(Item { seen: piece, ..item.clone() });
+                }
+            }
+        }
+        self.items = kept;
+        self.changes += 1;
+    }
+
+    /// Adds an item. Its `seen` part is already clipped.
+    pub fn draw(&mut self, item: Item, blend: Blend, limit: usize) {
+        if item.seen.is_empty() {
+            return;
+        }
+        if item.opaque || blend == Blend::Replace {
+            self.erase(&item.seen);
+        } else {
+            // Drawing the same thing twice shows it once.
+            self.items.retain(|other| *other != item);
+        }
+        self.items.push(item);
+        self.changes += 1;
+        if self.items.len() > limit {
+            self.items.remove(0);
+        }
+    }
+
+    /// The items of an area of another surface, stretched onto `to`.
+    pub fn taken(&self, from: &Rect, to: &Rect, clip: &Rect) -> Vec<Item> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                let part = item.seen.meet(from);
+                if part.is_empty() {
+                    return None;
+                }
+                let seen = part.mapped(from, to).meet(clip);
+                if seen.is_empty() { None } else { Some(Item { place: item.place.mapped(from, to), seen, ..item.clone() }) }
+            })
+            .collect()
+    }
+
+    /// A number that is the same for surfaces that look the same.
+    ///
+    /// Each point of a grid gets what is drawn there, so it does not matter
+    /// into how many pieces an item was cut or in which order draws that do
+    /// not touch were made.
+    pub fn fingerprint(&self, width: i32, height: i32) -> u64 {
+        const ACROSS: i32 = 4;
+        const DOWN: i32 = 2;
+        let columns = (width / ACROSS).max(1) as usize;
+        let rows = (height / DOWN).max(1) as usize;
+        let mut grid = vec![0u64; columns * rows];
+        for item in &self.items {
+            let base = {
+                let mut hasher = Mixing::default();
+                match &*item.drawn {
+                    Drawn::Text { text, size, color } => (0u8, text, size, color).hash(&mut hasher),
+                    Drawn::Image { name, .. } => (1u8, name).hash(&mut hasher),
+                    Drawn::Fill { color } => (2u8, color).hash(&mut hasher),
+                }
+                hasher.finish()
+            };
+            // Where the item's own origin is; pieces of one image keep it.
+            let origin = match &*item.drawn {
+                Drawn::Text { .. } => (item.place.x, item.place.y),
+                Drawn::Image { source, .. } => (item.place.x.saturating_sub(source.x), item.place.y.saturating_sub(source.y)),
+                Drawn::Fill { .. } => (0, 0),
+            };
+            let base = mix(mix(base, origin.0 as u64), origin.1 as u64);
+            let first_row = (item.seen.y.max(0).saturating_add(DOWN - 1)) / DOWN;
+            let first_column = (item.seen.x.max(0).saturating_add(ACROSS - 1)) / ACROSS;
+            let mut row = first_row;
+            while (row as usize) < rows && row * DOWN < item.seen.bottom() {
+                let mut column = first_column;
+                while (column as usize) < columns && column * ACROSS < item.seen.right() {
+                    if let Some(point) = grid.get_mut(row as usize * columns + column as usize) {
+                        *point = if item.opaque { base } else { mix(*point, base) };
+                    }
+                    column += 1;
+                }
+                row += 1;
+            }
+        }
+        grid.into_iter().fold(0, mix)
+    }
+}
+
+fn mix(state: u64, value: u64) -> u64 {
+    let mixed = (state.rotate_left(23) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    mixed ^ (mixed >> 29)
+}
+
+/// Hashes the bytes of an item; without a seed, so runs agree.
+#[derive(Default)]
+struct Mixing(u64);
+
+impl Hasher for Mixing {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = mix(self.0, u64::from(*byte));
+        }
+    }
+}
+
+/// How far an image is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PictureState {
+    Ready,
+    /// The file is missing or no image.
+    Failed,
+}
+
+/// An image: a file of the disc, or a surface disc code draws on.
+#[derive(Clone, Debug)]
+pub(crate) struct Picture {
+    pub state: PictureState,
+    pub width: i32,
+    pub height: i32,
+    /// The file an image came from. Its content is one item.
+    pub name: Option<Rc<str>>,
+    pub items: Surface,
+}
+
+impl Picture {
+    pub fn blank(width: i32, height: i32) -> Picture {
+        Picture { state: PictureState::Ready, width: width.max(0), height: height.max(0), name: None, items: Surface::default() }
+    }
+
+    pub fn failed() -> Picture {
+        Picture { state: PictureState::Failed, ..Picture::blank(-1, -1) }
+    }
+
+    /// An image file. Its pixels are never decoded.
+    pub fn file(name: &str, data: &[u8]) -> Picture {
+        let Some(header) = image_header(data) else { return Picture { name: Some(name.into()), ..Picture::failed() } };
+        let name: Rc<str> = name.into();
+        let all = Rect::new(0, 0, header.width, header.height);
+        let mut items = Surface::default();
+        items.items.push(Item { drawn: Rc::new(Drawn::Image { name: name.clone(), source: all }), place: all, seen: all, opaque: header.opaque });
+        Picture { state: PictureState::Ready, width: header.width, height: header.height, name: Some(name), items }
+    }
+
+    pub fn area(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height)
+    }
+}
+
+struct ImageHeader {
+    width: i32,
+    height: i32,
+    opaque: bool,
+}
+
+fn number(data: &[u8], at: usize, bytes: usize) -> Option<u32> {
+    data.get(at..at.checked_add(bytes)?).map(|bytes| bytes.iter().fold(0, |value, byte| value << 8 | u32::from(*byte)))
+}
+
+/// The size of a PNG, JPEG or GIF.
+fn image_header(data: &[u8]) -> Option<ImageHeader> {
+    const LARGEST: u32 = 1 << 20;
+    let sized = |width: u32, height: u32, opaque: bool| {
+        if width == 0 || height == 0 || width > LARGEST || height > LARGEST {
+            None
+        } else {
+            Some(ImageHeader { width: width as i32, height: height as i32, opaque })
+        }
+    };
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let kind = data.get(25).copied()?;
+        // Grey and colour without alpha, unless a chunk names a
+        // transparent colour before the pixels start.
+        let mut transparent = false;
+        let mut at = 8usize;
+        while let (Some(length), Some(name)) = (number(data, at, 4), data.get(at + 4..at + 8)) {
+            if name == b"tRNS" {
+                transparent = true;
+            }
+            if name == b"IDAT" || transparent {
+                break;
+            }
+            at = at.checked_add(12)?.checked_add(length as usize)?;
+        }
+        return sized(number(data, 16, 4)?, number(data, 20, 4)?, matches!(kind, 0 | 2 | 3) && !transparent);
+    }
+    if data.starts_with(&[0xff, 0xd8]) {
+        let mut at = 2usize;
+        loop {
+            while data.get(at) == Some(&0xff) && data.get(at + 1) == Some(&0xff) {
+                at += 1;
+            }
+            if data.get(at) != Some(&0xff) {
+                return None;
+            }
+            let marker = data.get(at + 1).copied()?;
+            if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                return sized(number(data, at + 7, 2)?, number(data, at + 5, 2)?, true);
+            }
+            let length = if matches!(marker, 0x01 | 0xd0..=0xd8) { 0 } else { number(data, at + 2, 2)?.max(2) as usize };
+            at = at.checked_add(2)?.checked_add(length)?;
+        }
+    }
+    if data.starts_with(b"GIF8") {
+        let little = |at: usize| data.get(at..at + 2).map(|bytes| bytes.iter().rev().fold(0, |value, byte| value << 8 | u32::from(*byte)));
+        return sized(little(6)?, little(8)?, false);
+    }
+    None
+}
+
+/// What a component's listeners listen for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListenerKind {
+    Key,
+    Focus,
+    Component,
+    Mouse,
+    Window,
+    Action,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Component {
+    pub bounds: Rect,
+    pub visible: bool,
+    pub enabled: bool,
+    pub parent: Ref,
+    pub children: Vec<Ref>,
+    pub listeners: Vec<(ListenerKind, Ref)>,
+    pub font: Ref,
+    pub foreground: Ref,
+    pub background: Ref,
+    pub cursor: Ref,
+    pub name: Ref,
+}
+
+impl Component {
+    pub fn new() -> Component {
+        Component {
+            bounds: Rect::default(),
+            visible: true,
+            enabled: true,
+            parent: Ref::NULL,
+            children: Vec::new(),
+            listeners: Vec::new(),
+            font: Ref::NULL,
+            foreground: Ref::NULL,
+            background: Ref::NULL,
+            cursor: Ref::NULL,
+            name: Ref::NULL,
+        }
+    }
+
+    pub fn trace(&self, visit: &mut Vec<Ref>) {
+        visit.extend([self.parent, self.font, self.foreground, self.background, self.cursor, self.name]);
+        visit.extend(&self.children);
+        visit.extend(self.listeners.iter().map(|(_, listener)| *listener));
+    }
+
+    /// Adds a listener; one that is there already moves to the end.
+    pub fn listen(&mut self, kind: ListenerKind, listener: Ref) {
+        self.unlisten(kind, listener);
+        self.listeners.push((kind, listener));
+    }
+
+    pub fn unlisten(&mut self, kind: ListenerKind, listener: Ref) {
+        self.listeners.retain(|entry| *entry != (kind, listener));
+    }
+
+    pub fn listening(&self, kind: ListenerKind) -> Vec<Ref> {
+        self.listeners.iter().filter(|(other, _)| *other == kind).map(|(_, listener)| *listener).collect()
+    }
+}
+
+/// A `java.awt.Graphics`.
+#[derive(Clone, Debug)]
+pub(crate) struct Pen {
+    /// The image or component drawn on.
+    pub target: Ref,
+    /// Where the pen's origin is on the target surface.
+    pub x: i32,
+    pub y: i32,
+    /// On the target surface. The outer bounds cannot be left.
+    pub bounds: Rect,
+    pub clip: Option<Rect>,
+    pub color: Ref,
+    pub font: Ref,
+    pub composite: Ref,
+    pub background: Ref,
+    pub disposed: bool,
+}
+
+impl Pen {
+    pub fn area(&self) -> Rect {
+        match &self.clip {
+            Some(clip) => clip.meet(&self.bounds),
+            None => self.bounds,
+        }
+    }
+}
+
+/// How many pixels a text takes. The fonts of a disc are not read, so the
+/// numbers are those of an average face.
+pub(crate) fn text_width(units: usize, size: i32) -> i32 {
+    (units as i64 * i64::from(size) / 2).min(i64::from(i32::MAX)) as i32
+}
+
+pub(crate) fn ascent(size: i32) -> i32 {
+    size.saturating_mul(9) / 10
+}
+
+pub(crate) fn descent(size: i32) -> i32 {
+    size.saturating_mul(3) / 10
+}
+
+pub(crate) fn line_height(size: i32) -> i32 {
+    size.saturating_mul(6) / 5
+}

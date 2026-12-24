@@ -1331,6 +1331,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scryer-transcode-bdj"
+version = "0.2.4"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
+
+[[package]]
 name = "scryer-transcode-command"
 version = "0.2.4"
 dependencies = [
