@@ -312,16 +312,19 @@ impl MakeMkv {
             let args = backup_args(index, &to);
             let cmd = reader_command(&executable, &args, &env, false);
             let recording = Recording::of(&into, &drive_id);
-            let (mut said, mut copying) = (Said::default(), false);
+            let (mut said, mut copying, mut task) = (Said::default(), false, Task::default());
             let (ran, stderr) = run(cmd, recording, &cancel, |line| {
                 // Before the copy progresses, any robot line shows it working.
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
                 }
                 if let Some(progress) = progress(line, listed_bytes, unpacking) {
-                    copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
-                    events.send(progress);
+                    if !task.prepares() {
+                        copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
+                        events.send(progress);
+                    }
                 } else {
+                    task.hear(line);
                     said.hear(line, Some(&listed));
                     if let Some(suspect) = said.suspects(line, &listed) {
                         events.send(ReaderEvent::Suspect(suspect));
@@ -469,15 +472,18 @@ impl super::titles::TitleReader for MakeMkv {
         let recording = Recording::of(into, &drive.drive);
         let into = into.to_path_buf();
         Box::pin(async move {
-            let (mut said, mut copying) = (Said::default(), false);
+            let (mut said, mut copying, mut task) = (Said::default(), false, Task::default());
             let (ran, stderr) = run(cmd, recording, &cancel, |line| {
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
                 }
                 if let Some(progress) = progress(line, expected_bytes, 0) {
-                    copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
-                    events.send(progress);
+                    if !task.prepares() {
+                        copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
+                        events.send(progress);
+                    }
                 } else {
+                    task.hear(line);
                     said.hear(line, None);
                 }
             })
@@ -784,6 +790,47 @@ fn progress(line: &str, listed_bytes: u64, after: u64) -> Option<ReaderEvent> {
     }
     let done = (u128::from(listed_bytes.saturating_sub(after)) * u128::from(total) / u128::from(max)) as u64;
     Some(ReaderEvent::Progress { bytes_done: done, bytes_total: listed_bytes })
+}
+
+/// The task MakeMKV is on, as its `PRGT:<code>,<id>,"<name>"` lines name it.
+/// Each task runs the whole-job bar from nothing, so the bar of a task that
+/// only prepares says nothing of the copy: counted, it would hold the copy's
+/// progress at its own height until the copy passed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Task {
+    /// No task named yet, or one that is not known to only prepare.
+    #[default]
+    Other,
+    /// 5018, "Scanning CD-ROM devices".
+    ScanningDrives,
+    /// 3404, "Opening Blu-ray disc".
+    OpeningBluRay,
+}
+
+impl Task {
+    fn of(code: u32) -> Self {
+        match code {
+            5018 => Self::ScanningDrives,
+            3404 => Self::OpeningBluRay,
+            _ => Self::Other,
+        }
+    }
+
+    /// Take the task a `PRGT` line names; any other line changes nothing.
+    fn hear(&mut self, line: &str) {
+        let code = line.strip_prefix("PRGT:").and_then(|rest| rest.split(',').next()).and_then(|code| code.trim().parse().ok());
+        if let Some(code) = code {
+            *self = Self::of(code);
+        }
+    }
+
+    /// Whether this task's bar is of work before the copy.
+    fn prepares(self) -> bool {
+        match self {
+            Self::ScanningDrives | Self::OpeningBluRay => true,
+            Self::Other => false,
+        }
+    }
 }
 
 /// A robot-mode line: a capitalised tag, a colon, then its fields.
@@ -1385,6 +1432,26 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
             assert_eq!(progress(line, 100, 0), None, "{line}");
         }
         assert!(is_robot("MSG:5010,0,0") && is_robot("PRGV:1,2,3") && !is_robot("libmkv: note") && !is_robot("no colon"));
+    }
+
+    #[test]
+    fn a_task_that_only_prepares_is_told_from_the_copy() {
+        let mut task = Task::default();
+        assert!(!task.prepares());
+        task.hear("PRGT:5018,0,\"Scanning CD-ROM devices\"");
+        assert_eq!(task, Task::ScanningDrives);
+        assert!(task.prepares());
+        task.hear("PRGT:3404,0,\"Opening Blu-ray disc\"");
+        assert!(task.prepares());
+        // A step of the task, a message and a line that is not a task's change nothing.
+        for line in ["PRGC:3406,0,\"Processing BD+ code\"", "MSG:5010,0,0", "PRGT:x,0,\"?\"", "PRGV:1,2,3"] {
+            task.hear(line);
+            assert_eq!(task, Task::OpeningBluRay, "{line}");
+        }
+        task.hear("PRGT:5024,0,\"Saving all titles to MKV files\"");
+        assert!(!task.prepares());
+        task.hear("PRGT:5047,0,\"Copying all files\"");
+        assert!(!task.prepares());
         assert_eq!(message("MSG:5010,0,0,\"Failed to open disc\",\"\""), None);
     }
 
@@ -1710,6 +1777,32 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         // Progress is scaled to the bytes the title is expected to be.
         assert!(events.contains(&ReaderEvent::Progress { bytes_done: 500, bytes_total: 1000 }), "{events:?}");
         assert_eq!(events.last(), Some(&ReaderEvent::Progress { bytes_done: 1000, bytes_total: 1000 }));
+    }
+
+    /// MakeMKV opens the disc as a task of its own, whose bar climbs and
+    /// then starts again from nothing when the copy begins.
+    #[tokio::test]
+    async fn a_title_read_does_not_count_the_bar_of_opening_the_disc() {
+        use crate::reader::titles::tests::CAPTURED_SHAPE;
+        const OPENS_FIRST: &str = "echo 'PRGT:5018,0,\"Scanning CD-ROM devices\"'\necho 'PRGV:65536,65536,65536'\n\
+            echo 'PRGT:3404,0,\"Opening Blu-ray disc\"'\necho 'PRGV:0,0,65536'\necho 'PRGV:5095,5095,65536'\n\
+            echo 'PRGT:5024,0,\"Saving all titles to MKV files\"'\necho 'PRGV:0,0,65536'\necho 'PRGV:656,656,65536'\n\
+            printf 'mkv-bytes' > \"$into/SYNTH_t0$title.mkv\"\necho 'MSG:5036,0,1,\"x\",\"%1\",\"x\"'\nexit 0";
+        let (dir, exe) = stand_in_titles("makemkv-title-opens-first", CAPTURED_SHAPE, OPENS_FIRST);
+        let adapter = titles_adapter(&dir, &exe);
+        let scan = scanned(&adapter, &dir).await.unwrap();
+        let (copy, events) = read_title(&adapter, &dir, &scan, 5).await;
+        assert_eq!(copy.end, TitleEnd::Written { path: dir.join("t5").join("SYNTH_t05.mkv"), bytes: 9 });
+        let progress: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                ReaderEvent::Progress { bytes_done, .. } => Some(*bytes_done),
+                ReaderEvent::Preparing | ReaderEvent::FileDone { .. } | ReaderEvent::Suspect(_) => None,
+            })
+            .collect();
+        // Only the copy's own bar: nothing, then 656 of 65536 of 1000 bytes.
+        assert_eq!(progress, [0, 10], "{events:?}");
+        assert!(events.contains(&ReaderEvent::Preparing));
     }
 
     #[tokio::test]
