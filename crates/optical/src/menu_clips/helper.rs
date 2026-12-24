@@ -2,15 +2,15 @@
 //! started with [`SUBCOMMAND`], the device, the disc's fingerprint, the file
 //! to write, where the start of a decrypted image of the disc may lie, and
 //! the library's candidate paths. It writes the frame to a file of its own
-//! and says how it ended in one line on standard output: "done", "done
-//! without" the Java menu's files and why, the fault's code, or how much of
-//! the disc's start has to be decrypted first.
+//! and says how it ended in one line on standard output: "done", the fault's
+//! code, or how much of the disc's start has to be decrypted first.
 //! The library may write there too; every other line is ignored. Why a disc
 //! did not open goes to standard error, for the log.
 //!
-//! A Blu-ray with a Java menu has the files it is run from in the frame too,
-//! read from the disc as they are. A disc whose only menu that is never
-//! opens the library.
+//! The files a Blu-ray's Java menu is run from are copied first, as they are,
+//! to a second file beside the frame's ([`crate::java_files`]). How that went
+//! is a line of its own, said before anything else is tried: the worker has
+//! them however the clips end.
 //!
 //! A DVD's menu files are read from the disc as they are. Many protected
 //! DVDs leave them clear. Where one is scrambled, the helper says how far
@@ -24,6 +24,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use scryer_transcode_link::menu_clips::MenuClipsFault;
+use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesState};
 
 /// The worker's hidden first argument that starts the helper.
 pub const SUBCOMMAND: &str = "menu-clips-helper";
@@ -32,19 +33,16 @@ pub const SUBCOMMAND: &str = "menu-clips-helper";
 pub const LIBRARY: &str = if cfg!(windows) { "libmmbd64.dll" } else { "libmmbd.so.0" };
 
 const DONE: &str = "MENU_CLIPS_DONE";
-/// Before the code of what was left out.
-const DONE_WITHOUT: &str = "MENU_CLIPS_DONE_WITHOUT ";
+/// The Java menu's files are copied.
+const JAVA_COPIED: &str = "JAVA_MENU_FILES_COPIED";
 /// Before a number of bytes.
 const NEEDS_IMAGE: &str = "MENU_CLIPS_NEEDS_IMAGE ";
 
 /// How the helper says it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
-    /// The frame is written; `left_out` says why the disc's Java menu files
-    /// are not in it.
-    Done {
-        left_out: Option<MenuClipsFault>,
-    },
+    /// The frame is written.
+    Done,
     Fault(MenuClipsFault),
     /// The DVD's menu is scrambled, and ends this many bytes into the disc.
     NeedsImage(u64),
@@ -60,10 +58,7 @@ impl From<MenuClipsFault> for End {
 pub(super) fn said(line: &str) -> Option<End> {
     let line = line.trim_end_matches(['\r', '\n']);
     if line == DONE {
-        return Some(End::Done { left_out: None });
-    }
-    if let Some(code) = line.strip_prefix(DONE_WITHOUT) {
-        return MenuClipsFault::from_code(code).filter(|fault| fault.leaves_clips()).map(|fault| End::Done { left_out: Some(fault) });
+        return Some(End::Done);
     }
     match line.strip_prefix(NEEDS_IMAGE) {
         Some(bytes) => bytes.parse().ok().map(End::NeedsImage),
@@ -78,10 +73,34 @@ pub(super) fn said(line: &str) -> Option<End> {
 )]
 fn line(end: End) -> String {
     match end {
-        End::Done { left_out: None } => DONE.to_owned(),
-        End::Done { left_out: Some(fault) } => format!("{DONE_WITHOUT}{}", fault.code()),
+        End::Done => DONE.to_owned(),
         End::Fault(fault) => fault.code().to_owned(),
         End::NeedsImage(bytes) => format!("{NEEDS_IMAGE}{bytes}"),
+    }
+}
+
+/// How the copy of the Java menu's files went, if a line of its output
+/// states it.
+pub(super) fn said_java(line: &str) -> Option<Result<(), MenuPagesFault>> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line == JAVA_COPIED {
+        return Some(Ok(()));
+    }
+    match MenuPagesState::from(line.to_owned()) {
+        MenuPagesState::Failed(fault) => Some(Err(fault)),
+        MenuPagesState::Complete | MenuPagesState::Partial(_) | MenuPagesState::Unknown(_) => None,
+    }
+}
+
+/// The line [`said_java`] reads `copied` from.
+#[cfg_attr(
+    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
+    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
+)]
+fn java_line(copied: Result<(), MenuPagesFault>) -> String {
+    match copied {
+        Ok(()) => JAVA_COPIED.to_owned(),
+        Err(fault) => MenuPagesState::Failed(fault).code().to_owned(),
     }
 }
 
@@ -110,7 +129,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
     {
         use crate::decrypt::started;
         let (end, disc, code) = match if started::own() { fetch_to_file(args) } else { Err(MenuClipsFault::HelperFailed.into()) } {
-            Ok((left_out, disc)) => (End::Done { left_out }, disc, ExitCode::SUCCESS),
+            Ok(disc) => (End::Done, disc, ExitCode::SUCCESS),
             Err(end) => (end, None, ExitCode::FAILURE),
         };
         // The frame is written; closing the disc comes after it is said.
@@ -134,10 +153,10 @@ fn say(line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-/// Fetch to the named file, giving back why the disc's Java menu files are
-/// not in it, and what must still be closed.
+/// Fetch to the named file, giving back what must still be closed.
 #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
-fn fetch_to_file(mut args: impl Iterator<Item = OsString>) -> Result<(Option<MenuClipsFault>, Option<crate::decrypt::library::Mmbd>), End> {
+fn fetch_to_file(mut args: impl Iterator<Item = OsString>) -> Result<Option<crate::decrypt::library::Mmbd>, End> {
+    use std::cell::RefCell;
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -145,6 +164,7 @@ fn fetch_to_file(mut args: impl Iterator<Item = OsString>) -> Result<(Option<Men
 
     use super::device;
     use crate::decrypt::library::Mmbd;
+    use crate::java_files;
     use crate::reader::image::Tracked;
 
     let mut next = || args.next().ok_or(MenuClipsFault::HelperFailed);
@@ -158,14 +178,21 @@ fn fetch_to_file(mut args: impl Iterator<Item = OsString>) -> Result<(Option<Men
     let (disc, span) = opened.map_err(|_| MenuClipsFault::DiscUnreadable)?;
     let disc = DiscReader::open(disc, 0).map_err(|_| MenuClipsFault::DiscUnreadable)?;
     let open = || Mmbd::open(&libraries, &drive).inspect_err(|fault| eprintln!("the library did not open the disc: {fault:?}"));
-    let Brought { frame, left_out, library } = fetch(disc, &span, fingerprint, |disc| device::navigation(&drive, disc), open).map_err(|end| match end {
+    let java = |disc: &RefCell<DiscReader<_>>| {
+        let Some(listed) = java_files::listed(disc) else { return };
+        say(&java_line(listed.and_then(|files| {
+            let file = device::create(&into.with_file_name(super::JAVA_FILE)).map_err(|_| MenuPagesFault::Other)?;
+            java_files::copy(disc, &files, &mut std::io::BufWriter::new(file))
+        })));
+    };
+    let Brought { frame, library } = fetch(disc, &span, fingerprint, |disc| device::navigation(&drive, disc), open, java).map_err(|end| match end {
         // What the image holds is decrypted, and there is no other way.
         End::NeedsImage(_) if imaged => End::Fault(MenuClipsFault::Scrambled),
         end => end,
     })?;
     let written = device::create(&into).and_then(|mut file| file.write_all(&frame));
     written.map_err(|_| MenuClipsFault::HelperFailed)?;
-    Ok((left_out, library))
+    Ok(library)
 }
 
 #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(test, unix)))]
@@ -180,9 +207,7 @@ mod fetching {
 
     use mediaprobe::DiscReader;
     use scryer_transcode_link::checkin::DiscFormat;
-    use scryer_transcode_link::menu_clips::{
-        MAX_CLIP_BYTES, MAX_CLIPS, MAX_CLIPS_BYTES, MenuClipsFault, encode, fetched_length, is_java_menu_file, java_files_fit,
-    };
+    use scryer_transcode_link::menu_clips::{MAX_CLIP_BYTES, MAX_CLIPS, MAX_MENU_CLIPS_BYTES, MenuClipsFault, encode, fetched_length};
     use scryer_transcode_link::messages::PassEnd;
 
     use super::End;
@@ -196,6 +221,9 @@ mod fetching {
 
     /// A DVD's sector, and the pack that fills one.
     const SECTOR: usize = 2048;
+
+    /// The most bytes of clips in a frame, beside its header.
+    const MAX_CLIPS_BYTES: u64 = MAX_MENU_CLIPS_BYTES - (1 << 20);
 
     /// The disc, with what `image` holds of its start in place of its own
     /// sectors. The image's length is not trusted to be of whole sectors.
@@ -269,47 +297,13 @@ mod fetching {
     /// What a fetch brought.
     pub(crate) struct Brought<D> {
         pub(crate) frame: Vec<u8>,
-        /// Why the disc's Java menu files are not in the frame.
-        pub(crate) left_out: Option<MenuClipsFault>,
         /// The opened decryptor, for the caller to close.
         pub(crate) library: Option<D>,
     }
 
-    /// The files the Java menu of `disc` is run from, as the disc has them;
-    /// none when it has no such menu. The disc reader's list answers which
-    /// there are and how long, so a set over its bounds is refused before
-    /// any is read.
-    fn java_files<R: Read + Seek>(disc: &RefCell<DiscReader<R>>) -> Result<Vec<(String, u64, Vec<u8>)>, MenuClipsFault> {
-        let mut disc = disc.borrow_mut();
-        let listed: Vec<(String, u64)> = disc.files().filter(|(path, _)| is_java_menu_file(path)).map(|(path, length)| (path.to_owned(), length)).collect();
-        // The reader lists every name in upper case.
-        if !listed.iter().any(|(path, _)| path.starts_with("BDMV/BDJO/") && path.ends_with(".BDJO")) {
-            return Ok(Vec::new());
-        }
-        if !java_files_fit(listed.iter().map(|&(_, length)| length)) {
-            return Err(MenuClipsFault::JavaTooLarge);
-        }
-        let mut piece = vec![0; 256 * SECTOR];
-        let mut files = Vec::with_capacity(listed.len());
-        for (path, length) in listed {
-            let mut bytes = Vec::new();
-            while (bytes.len() as u64) < length {
-                let wanted = usize::try_from(length - bytes.len() as u64).unwrap_or(usize::MAX).min(piece.len());
-                let into = piece.get_mut(..wanted).ok_or(MenuClipsFault::JavaUnreadable)?;
-                let read = disc.read_at(&path, bytes.len() as u64, into).map_err(|_| MenuClipsFault::JavaUnreadable)?;
-                match into.get(..read) {
-                    Some(read) if !read.is_empty() => bytes.extend_from_slice(read),
-                    _ => return Err(MenuClipsFault::JavaUnreadable),
-                }
-            }
-            files.push((path, length, bytes));
-        }
-        Ok(files)
-    }
-
     /// Fetch the menu's clips from `disc`, which must be the one with
-    /// `fingerprint`, and beside a Blu-ray's the files its Java menu is run
-    /// from. A disc with those needs no menu clip.
+    /// `fingerprint`. `java` is given a Blu-ray's disc once that is known,
+    /// before its clips are looked for, to copy what its Java menu needs.
     /// `open` is called at most once, for the first clip of a Blu-ray: a
     /// DVD's menu is read as the disc has it. `span` is where `disc` was
     /// read. `navigation_of` is the folder the disc's navigation is taken
@@ -321,6 +315,7 @@ mod fetching {
         fingerprint: [u8; 32],
         navigation_of: impl FnOnce(Folder<R>) -> F,
         open: impl FnMut() -> Result<D, OpenFault>,
+        java: impl FnOnce(&RefCell<DiscReader<R>>),
     ) -> Result<Brought<D>, End> {
         let disc = Rc::new(RefCell::new(disc));
         let frame = navigation::encode(&navigation_of(Folder(disc.clone())), Some(fingerprint), &|| false).map_err(|end| match end {
@@ -336,17 +331,18 @@ mod fetching {
             DiscFormat::Unknown => return Err(MenuClipsFault::NoMenu.into()),
         };
         let listed = listed.into_iter().map(|(path, length)| (path.to_owned(), length)).collect();
+        if !dvd {
+            java(&disc);
+        }
         let mut clips = Clips { dvd, disc: Decrypting::new(disc.clone(), listed, open), got: HashMap::new(), bytes: 0, fault: None };
         let found = menu_files(&nav, &mut clips);
         if let Some(fault) = clips.fault {
             return Err(fault.into());
         }
-        // Why there is no clip to bring: a fault, unless the disc's Java
-        // menu files are brought.
-        let (backgrounds, pages, clipless) = match found {
-            MenuFiles::Found { backgrounds, pages, .. } => (backgrounds, pages, None),
-            MenuFiles::NoMenu => (Default::default(), Default::default(), Some(MenuClipsFault::NoMenu)),
-            MenuFiles::Needs(_) | MenuFiles::Unreadable => (Default::default(), Default::default(), Some(MenuClipsFault::ClipNotFound)),
+        let (backgrounds, pages) = match found {
+            MenuFiles::Found { backgrounds, pages, .. } => (backgrounds, pages),
+            MenuFiles::NoMenu => return Err(MenuClipsFault::NoMenu.into()),
+            MenuFiles::Needs(_) | MenuFiles::Unreadable => return Err(MenuClipsFault::ClipNotFound.into()),
         };
         if dvd {
             // Which files those are is known from the navigation packs, which
@@ -373,7 +369,7 @@ mod fetching {
                 let _ = clips.clip(&path);
             }
         }
-        let mut got: Vec<(String, u64, Vec<u8>)> = clips
+        let got: Vec<(String, u64, Vec<u8>)> = clips
             .got
             .into_iter()
             .map(|(path, bytes)| {
@@ -381,20 +377,8 @@ mod fetching {
                 (path, listed, bytes)
             })
             .collect();
-        let (java, left_out) = match if dvd { Ok(Vec::new()) } else { java_files(&disc) } {
-            Ok(files) => (files, None),
-            Err(fault) => (Vec::new(), Some(fault)),
-        };
-        if let Some(fault) = clipless {
-            if java.is_empty() {
-                return Err(left_out.unwrap_or(fault).into());
-            }
-            // What was read before the menu turned out to have no clip.
-            got.clear();
-        }
-        got.extend(java);
         let frame = encode(&got).map_err(|end| if end == PassEnd::PassDiscTooLarge { MenuClipsFault::TooLarge } else { MenuClipsFault::DiscUnreadable })?;
-        Ok(Brought { frame, left_out, library: clips.disc.into_decryptor() })
+        Ok(Brought { frame, library: clips.disc.into_decryptor() })
     }
 
     /// The disc's clips, each read and decrypted whole, up to
@@ -499,10 +483,11 @@ mod tests {
     use crate::decrypt::{Decryptor, OpenFault, UNIT};
     use crate::device_folder::{Folder, Mounted};
     use crate::iso_fixture::iso;
-    use crate::menu_fixture::{DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu, dvd_menu_disc, java_files, menu_clip, menu_disc};
+    use crate::java_files::{self, JavaFiles};
+    use crate::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu, dvd_menu_disc, menu_clip, menu_disc};
     use crate::reader::image::Tracked;
     use mediaprobe::DiscReader;
-    use scryer_transcode_link::menu_clips::{MAX_JAVA_FILE_BYTES, decode, is_java_menu_file};
+    use scryer_transcode_link::menu_clips::decode;
     use std::cell::{Cell, RefCell};
     use std::io::Cursor;
     use std::rc::Rc;
@@ -567,6 +552,7 @@ mod tests {
                 opened.set(opened.get() + 1);
                 stand()
             },
+            |_| {},
         );
         if let Ok(got) = &got {
             assert_eq!(got.library.is_some(), opened.get() > 0, "the caller closes what was opened");
@@ -584,7 +570,8 @@ mod tests {
         let disc = menu_disc(300, 3);
         assert!(disc.iter().any(|(path, _)| *path == EPISODE_CLIP));
         let (clips, opened) = fetched(&disc, good);
-        // The disc reader lists every name in upper case.
+        // No clip, and no backup. The disc reader lists every name in upper
+        // case.
         assert_eq!(clips.unwrap(), [(MENU_CLIP.to_ascii_uppercase(), menu_clip(300))]);
         assert_eq!(opened, 1);
     }
@@ -606,7 +593,7 @@ mod tests {
         let print = crate::navigation::decode(&navigation).unwrap().fingerprint;
         let fetched = |files: &[(&'static str, Vec<u8>)]| -> Result<Vec<(String, Vec<u8>)>, End> {
             let mounted = |disc| Mounted { volume: volume(), disc };
-            let Brought { frame, .. } = fetch(open(image(files)), &Cell::new(None), print, mounted, good)?;
+            let Brought { frame, .. } = fetch(open(image(files)), &Cell::new(None), print, mounted, good, |_| {})?;
             Ok(decode(&frame).unwrap().iter().map(|(e, b)| (e.path.clone(), b.to_vec())).collect())
         };
         assert_eq!(fetched(&files), Ok(vec![(MENU_CLIP.to_owned(), menu_clip(300))]));
@@ -628,20 +615,18 @@ mod tests {
         // Said to be decrypted, and not a transport stream.
         assert_eq!(fetched(&disc, || Ok(Stand { wrong: true, ..good()? })).0, Err(MenuClipsFault::DecryptFailed.into()));
         // No library is opened for a disc with nothing to fetch.
-        let mut no_program = java_files();
-        no_program.retain(|(path, _)| !path.starts_with("BDMV/BDJO/"));
-        assert_eq!(fetched(&no_program, good), (Err(MenuClipsFault::NoMenu.into()), 0));
+        assert_eq!(fetched(&menu_fixture::java_files(), good), (Err(MenuClipsFault::NoMenu.into()), 0));
         assert_eq!(fetched(&[("VIDEO_TS/VTS_01_1.VOB", vec![0; 2048])], good), (Err(MenuClipsFault::NoMenu.into()), 0));
         let mut cut = disc.clone();
         cut[1].1.truncate(12);
         assert_eq!(fetched(&cut, good), (Err(MenuClipsFault::ClipNotFound.into()), 0));
         // Another disc than the one asked for.
-        let other = fetch(open(image(&disc)), &Cell::new(None), [0; 32], |disc| disc, good);
+        let other = fetch(open(image(&disc)), &Cell::new(None), [0; 32], |disc| disc, good, |_| panic!("another disc's files"));
         assert_eq!(other.err(), Some(MenuClipsFault::DiscUnreadable.into()));
     }
 
     fn java_disc() -> Vec<(&'static str, Vec<u8>)> {
-        let mut disc = java_files();
+        let mut disc = menu_fixture::java_files();
         disc.extend([
             ("BDMV/BDJO/00000.bdjo", b"object".to_vec()),
             ("BDMV/JAR/00000.jar", vec![7; 600_000]),
@@ -652,48 +637,52 @@ mod tests {
         disc
     }
 
-    fn java_of(disc: &[(&'static str, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
-        let mut java: Vec<_> =
-            disc.iter().filter(|(path, _)| is_java_menu_file(path)).map(|(path, bytes)| (path.to_ascii_uppercase(), bytes.clone())).collect();
-        java.sort();
-        java
+    /// How the clips and the copy of the Java menu's files ended.
+    fn copied(files: &[(&'static str, Vec<u8>)]) -> (Result<(), End>, Option<Result<Vec<(String, Vec<u8>)>, MenuPagesFault>>) {
+        let image = image(files);
+        let print = fingerprint(&image);
+        let mut copied = None;
+        let java = |disc: &RefCell<DiscReader<_>>| {
+            copied = java_files::listed(disc).map(|listed| {
+                let mut out = Vec::new();
+                java_files::copy(disc, &listed?, &mut out)?;
+                Ok(JavaFiles::read(&*out).unwrap().into_files())
+            });
+        };
+        let clips = fetch(open(image), &Cell::new(None), print, |disc| disc, good, java).map(|_| ());
+        (clips, copied)
     }
 
     #[test]
-    fn a_java_menus_files_come_as_the_disc_has_them_without_the_library() {
+    fn a_java_menus_files_are_copied_whether_or_not_the_disc_has_clips() {
         let disc = java_disc();
-        let java = java_of(&disc);
-        assert!(java.iter().any(|(path, _)| path == "BDMV/INDEX.BDMV") && java.iter().all(|(path, _)| !path.contains("BACKUP")));
-        assert_eq!(fetched(&disc, || Err(OpenFault::LibraryMissing)), (Ok(java), 0));
-    }
-
-    #[test]
-    fn a_java_menus_files_come_beside_the_clips_of_a_disc_with_both() {
-        let mut disc = menu_disc(300, 1);
-        disc.push(("BDMV/BDJO/00000.bdjo", b"object".to_vec()));
-        let mut expected = java_of(&disc);
-        expected.push((MENU_CLIP.to_ascii_uppercase(), menu_clip(300)));
+        let (clips, java) = copied(&disc);
+        assert_eq!(clips, Err(MenuClipsFault::NoMenu.into()));
+        let mut java = java.unwrap().unwrap();
+        java.sort();
+        // The disc reader lists every name in upper case.
+        let mut expected: Vec<_> = disc
+            .iter()
+            .filter(|(path, _)| !path.contains("BACKUP") && !path.contains("STREAM"))
+            .map(|(path, bytes)| (path.to_ascii_uppercase(), bytes.clone()))
+            .collect();
         expected.sort();
-        assert_eq!(fetched(&disc, good), (Ok(expected), 1));
+        assert_eq!(java, expected);
+
+        let mut both = menu_disc(300, 1);
+        assert_eq!(copied(&both), (Ok(()), None), "a disc without a Java menu");
+        both.push(("BDMV/BDJO/00000.bdjo", b"object".to_vec()));
+        let (clips, java) = copied(&both);
+        let paths: Vec<_> = java.unwrap().unwrap().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(clips, Ok(()));
+        assert!(paths.iter().any(|path| path == "BDMV/BDJO/00000.BDJO") && paths.iter().all(|path| !path.contains("STREAM")), "{paths:?}");
     }
 
-    /// Over their bounds none comes, and the clips still do.
     #[test]
     fn java_menu_files_over_a_bound_leave_the_clips() {
-        let huge = ("BDMV/JAR/00000.jar", vec![0; MAX_JAVA_FILE_BYTES as usize + 1]);
-        let run = |disc: &[(&'static str, Vec<u8>)]| {
-            let image = image(disc);
-            let print = fingerprint(&image);
-            fetch(open(image), &Cell::new(None), print, |disc| disc, good)
-        };
-        let mut both = menu_disc(300, 1);
-        both.extend([("BDMV/BDJO/00000.bdjo", b"object".to_vec()), huge.clone()]);
-        let got = run(&both).map_err(|end| format!("{end:?}")).unwrap();
-        assert_eq!(got.left_out, Some(MenuClipsFault::JavaTooLarge));
-        assert_eq!(decode(&got.frame).unwrap().iter().map(|(e, _)| e.path.clone()).collect::<Vec<_>>(), [MENU_CLIP.to_ascii_uppercase()]);
-        let mut alone = java_files();
-        alone.extend([("BDMV/BDJO/00000.bdjo", b"object".to_vec()), huge]);
-        assert_eq!(run(&alone).err(), Some(MenuClipsFault::JavaTooLarge.into()));
+        let mut disc = menu_disc(300, 1);
+        disc.extend([("BDMV/BDJO/00000.bdjo", b"object".to_vec()), ("BDMV/JAR/00000.jar", vec![0; (64 << 20) + 1])]);
+        assert_eq!(copied(&disc), (Ok(()), Some(Err(MenuPagesFault::LimitReached))));
     }
 
     /// `clear` as a protected DVD has it: past its first 128 bytes, every
@@ -719,7 +708,7 @@ mod tests {
         let source = Overlaid::new(Cursor::new(disc.to_vec()), held.map(|held| Cursor::new(held.to_vec()))).unwrap();
         let (source, span) = Tracked::new(source).unwrap();
         let never = || -> Result<Stand, OpenFault> { panic!("the library is for Blu-rays") };
-        let Brought { frame, .. } = fetch(DiscReader::open(source, 0).unwrap(), &span, print, |disc| disc, never)?;
+        let Brought { frame, .. } = fetch(DiscReader::open(source, 0).unwrap(), &span, print, |disc| disc, never, |_| panic!("a DVD has no Java menu"))?;
         Ok(decode(&frame).unwrap().iter().map(|(e, b)| (e.path.clone(), b.to_vec())).collect())
     }
 
@@ -762,7 +751,7 @@ mod tests {
         for keep in (0..whole.len()).step_by(2048) {
             if let Ok(disc) = DiscReader::open(Cursor::new(whole[..keep].to_vec()), 0) {
                 // What it can still give is the menu's clip, whole.
-                if let Ok(Brought { frame, .. }) = fetch(disc, &Cell::new(None), print, |disc| disc, good) {
+                if let Ok(Brought { frame, .. }) = fetch(disc, &Cell::new(None), print, |disc| disc, good, |_| {}) {
                     assert_eq!(decode(&frame).unwrap().iter().next().unwrap().1, menu_clip(300));
                 }
             }
@@ -772,21 +761,24 @@ mod tests {
             let mut bad = whole.clone();
             bad[at] = 0xff;
             if let Ok(disc) = DiscReader::open(Cursor::new(bad), 0) {
-                let _ = fetch(disc, &Cell::new(None), print, |disc| disc, good);
+                let _ = fetch(disc, &Cell::new(None), print, |disc| disc, good, |_| {});
             }
         }
     }
 
     #[test]
     fn the_helper_says_one_end() {
-        assert_eq!(said("MENU_CLIPS_DONE\n"), Some(End::Done { left_out: None }));
-        let done = [None, Some(MenuClipsFault::JavaTooLarge), Some(MenuClipsFault::JavaUnreadable)].map(|left_out| End::Done { left_out });
-        let ends = MenuClipsFault::ALL.iter().map(|&fault| End::Fault(fault)).chain(done).chain([End::NeedsImage(0), End::NeedsImage(u64::MAX)]);
+        assert_eq!(said("MENU_CLIPS_DONE\n"), Some(End::Done));
+        let ends = MenuClipsFault::ALL.iter().map(|&fault| End::Fault(fault)).chain([End::Done, End::NeedsImage(0), End::NeedsImage(u64::MAX)]);
         for end in ends {
             assert_eq!(said(&line(end)), Some(end));
+            assert_eq!(said_java(&line(end)), None);
+        }
+        for copied in [Ok(()), Err(MenuPagesFault::LimitReached), Err(MenuPagesFault::FileUnreadable), Err(MenuPagesFault::Other)] {
+            assert_eq!(said_java(&format!("{}\n", java_line(copied))), Some(copied));
+            assert_eq!(said(&java_line(copied)), None);
         }
         assert_eq!(said("MENU_CLIPS_NEEDS_IMAGE many"), None);
-        assert_eq!(said("MENU_CLIPS_DONE_WITHOUT MENU_CLIPS_TIMED_OUT"), None, "nothing came");
         assert_eq!(said("Using LibreDrive mode"), None);
         let print = std::array::from_fn(|n| n as u8 * 7);
         assert_eq!(from_hex(&hex(&print)), Some(print));

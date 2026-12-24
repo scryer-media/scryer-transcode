@@ -20,10 +20,9 @@
 //! never starts it, and neither does a DVD.
 //!
 //! Beside a Blu-ray's clips it brings the files its Java menu is run from
-//! ([`scryer_transcode_link::menu_clips::is_java_menu_file`]), when it has
-//! one. The disc has them unscrambled, so they are read as they are: they
-//! need neither the library nor a registration, and come where the disc has
-//! no menu clip at all.
+//! ([`JavaFiles`]), when it has one, for the worker to run it. The disc has
+//! them unscrambled, so they are read as they are: they need neither the
+//! library nor a registration, and come whatever became of the clips.
 //!
 //! What it fetches has the bytes a backup of the disc has, and is still
 //! never one of a read's files: there is no read yet to give it to, a long
@@ -38,10 +37,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scryer_transcode_link::checkin::Registration;
+use scryer_transcode_link::menu_pages::MenuPagesFault;
 use scryer_transcode_link::menu_clips::{MAX_MENU_CLIPS_BYTES, MenuClipsFault, decode};
 use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
+use crate::java_files::JavaFiles;
 use crate::reader::DriveTarget;
 use crate::reader::child::{Ran, Recording, reader_command, run_asked_to_end};
 use crate::reader::makemkv::MakeMkv;
@@ -68,6 +69,9 @@ const STOP_BOUND: Duration = Duration::from_secs(8);
 /// The helper's own file in the run's folder.
 const FRAME_FILE: &str = "menu-clips";
 
+/// Its copy of the Java menu's files, beside that one.
+const JAVA_FILE: &str = "menu-java-files";
+
 /// The start of a DVD's image, in the run's folder.
 const IMAGE_FILE: &str = "menu-image";
 
@@ -89,17 +93,17 @@ pub enum FetchEnd {
 pub struct Fetched {
     /// The frame of the clips ([`scryer_transcode_link::menu_clips::encode`]).
     pub result: Result<Vec<u8>, FetchEnd>,
-    /// Beside a frame: why the disc's Java menu files are not in it
-    /// ([`MenuClipsFault::leaves_clips`]). `None` when the disc has none or
-    /// they are.
-    pub left_out: Option<MenuClipsFault>,
+    /// The files the disc's Java menu is run from, or why they were not
+    /// read, however the clips ended. `None` when the disc is not known to
+    /// have such a menu.
+    pub java: Option<Result<JavaFiles, MenuPagesFault>>,
     /// The end of what the helper wrote to standard error, for the log only.
     pub said: String,
 }
 
 impl Fetched {
     fn ended(end: FetchEnd) -> Self {
-        Self { result: Err(end), left_out: None, said: String::new() }
+        Self { result: Err(end), java: None, said: String::new() }
     }
 
     fn fault(fault: MenuClipsFault) -> Self {
@@ -154,7 +158,7 @@ impl LibraryFetcher {
         let (makemkv, worker, drive) = (self.makemkv.clone(), self.worker.clone(), drive.clone());
         Box::pin(async move {
             let help = || helped(reader_command(&worker, &args, &env, true), Recording::of(&into, &drive.drive), bound, &into, &cancel);
-            let (mut result, mut said) = help().await;
+            let (mut result, mut java, mut said) = help().await;
             if let Err(Unfetched::NeedsImage(reach)) = result {
                 let (started, more) = if reach > MAX_IMAGE {
                     (Err(FetchEnd::Fault(MenuClipsFault::Scrambled)), String::new())
@@ -166,8 +170,9 @@ impl LibraryFetcher {
                 said.push_str(&more);
                 result = match started {
                     Ok(()) => {
-                        let (result, more) = help().await;
+                        let (result, again, more) = help().await;
                         said.push_str(&more);
+                        java = java.or(again);
                         result
                     }
                     Err(end) => Err(Unfetched::Ended(end)),
@@ -179,10 +184,7 @@ impl LibraryFetcher {
                 Unfetched::Ended(end) => end,
                 Unfetched::NeedsImage(_) => FetchEnd::Fault(MenuClipsFault::Scrambled),
             });
-            match result {
-                Ok(Taken { frame, left_out }) => Fetched { result: Ok(frame), left_out, said },
-                Err(end) => Fetched { result: Err(end), left_out: None, said },
-            }
+            Fetched { result, java, said }
         })
     }
 }
@@ -193,13 +195,6 @@ fn libraries(folder: &Path) -> Vec<PathBuf> {
     if cfg!(windows) { vec![folder.join(helper::LIBRARY)] } else { vec![folder.join("../lib").join(helper::LIBRARY), helper::LIBRARY.into()] }
 }
 
-/// What one run of the helper brought: [`Fetched::result`] and
-/// [`Fetched::left_out`].
-struct Taken {
-    frame: Vec<u8>,
-    left_out: Option<MenuClipsFault>,
-}
-
 /// Why one run of the helper brought nothing.
 enum Unfetched {
     Ended(FetchEnd),
@@ -208,23 +203,29 @@ enum Unfetched {
     NeedsImage(u64),
 }
 
-/// Run the helper as `cmd` within `bound`: the frame it left at `into`, and
-/// the end of what it wrote to standard error.
+/// Run the helper as `cmd` within `bound`: the frame it left at `into`, the
+/// Java menu's files it left beside it, and the end of what it wrote to
+/// standard error.
 async fn helped(
     cmd: tokio::process::Command,
     recording: Option<Recording>,
     bound: Duration,
     into: &Path,
     cancel: &CancellationToken,
-) -> (Result<Taken, Unfetched>, String) {
+) -> (Result<Vec<u8>, Unfetched>, Option<Result<JavaFiles, MenuPagesFault>>, String) {
     let stop = cancel.child_token();
     let (told, mut ended) = tokio::sync::watch::channel(None);
+    let copied = std::sync::OnceLock::new();
     let (ran, said) = {
         let running = run_asked_to_end(cmd, recording, Some(STOP_BOUND), &stop, |line| {
             if told.borrow().is_none()
                 && let Some(end) = helper::said(line)
             {
                 told.send_replace(Some(end));
+            }
+            if let Some(java) = helper::said_java(line) {
+                // The first is kept.
+                let _ = copied.set(java);
             }
         });
         tokio::pin!(running);
@@ -246,17 +247,34 @@ async fn helped(
     let fault = |fault| Err(Unfetched::Ended(FetchEnd::Fault(fault)));
     let result = match (end, ran) {
         _ if cancel.is_cancelled() => Err(Unfetched::Ended(FetchEnd::Pass(PassEnd::PassCancelled))),
-        (Some(helper::End::Done { left_out }), _) => {
+        (Some(helper::End::Done), _) => {
             let into = into.to_path_buf();
             let frame = tokio::task::spawn_blocking(move || taken(&into)).await.ok().flatten();
-            frame.map_or_else(|| fault(MenuClipsFault::HelperFailed), |frame| Ok(Taken { frame, left_out }))
+            frame.map_or_else(|| fault(MenuClipsFault::HelperFailed), Ok)
         }
         (Some(helper::End::Fault(end)), _) => fault(end),
         (Some(helper::End::NeedsImage(reach)), _) => Err(Unfetched::NeedsImage(reach)),
         (None, Ran::Cancelled) => fault(MenuClipsFault::TimedOut),
         (None, Ran::NotStarted | Ran::Overlong | Ran::Exited(_)) => fault(MenuClipsFault::HelperFailed),
     };
-    (result, said)
+    let java = match copied.into_inner() {
+        None => None,
+        Some(Err(fault)) => Some(Err(fault)),
+        Some(Ok(())) => {
+            let path = into.with_file_name(JAVA_FILE);
+            let read = tokio::task::spawn_blocking(move || java_taken(&path)).await.ok().flatten();
+            Some(read.ok_or(MenuPagesFault::Other))
+        }
+    };
+    (result, java, said)
+}
+
+/// The helper's copy of the Java menu's files, removed from the run's
+/// folder; `None` when it is not one.
+fn java_taken(path: &Path) -> Option<JavaFiles> {
+    let files = JavaFiles::read(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok();
+    let _ = std::fs::remove_file(path);
+    files
 }
 
 /// The helper's frame, removed from the run's folder; `None` when it is not
@@ -285,8 +303,8 @@ mod fake {
     pub struct FakeMenuClips {
         pub clips: Vec<String>,
         pub fault: Option<MenuClipsFault>,
-        /// Said beside the files given.
-        pub left_out: Option<MenuClipsFault>,
+        /// Given beside the clips or the fault.
+        pub java: Option<Result<JavaFiles, MenuPagesFault>>,
         /// Rung and waited for before it ends.
         pub gate: Option<FakeGate>,
         /// How many fetches were started.
@@ -310,12 +328,12 @@ mod fake {
                     }
                 }
                 if let Some(fault) = fake.fault {
-                    return Fetched::fault(fault);
+                    return Fetched { java: fake.java, ..Fetched::fault(fault) };
                 }
                 let clips: Option<Vec<(String, u64, Vec<u8>)>> =
                     fake.clips.into_iter().map(|path| std::fs::read(root.join(&path)).ok().map(|bytes| (path, bytes.len() as u64, bytes))).collect();
                 let frame = clips.and_then(|clips| scryer_transcode_link::menu_clips::encode(&clips).ok());
-                Fetched { result: frame.ok_or(FetchEnd::Fault(MenuClipsFault::ClipNotFound)), left_out: fake.left_out, said: String::new() }
+                Fetched { result: frame.ok_or(FetchEnd::Fault(MenuClipsFault::ClipNotFound)), java: fake.java, said: String::new() }
             })
         }
     }
@@ -370,14 +388,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Whatever became of the clips.
     #[tokio::test]
-    async fn a_frame_without_the_java_menus_files_says_why() {
-        let frame = scryer_transcode_link::menu_clips::encode(&[("BDMV/STREAM/00001.m2ts".into(), 4, b"clip".to_vec())]).unwrap();
-        let bytes: String = frame.iter().map(|b| format!("\\{b:03o}")).collect();
-        let body = format!("printf '{bytes}' > \"$4\"\necho MENU_CLIPS_DONE_WITHOUT MENU_CLIPS_JAVA_TOO_LARGE\n");
-        let (fetched, dir) = fetch("menu-without", &body, LONG).await;
-        assert_eq!((fetched.result, fetched.left_out), (Ok(frame), Some(MenuClipsFault::JavaTooLarge)));
-        std::fs::remove_dir_all(dir).unwrap();
+    async fn the_java_menus_files_are_taken_beside_any_end() {
+        // One file, "BDMV/index.bdmv", of three bytes.
+        let copy = "\\001\\000\\000\\000\\017\\000BDMV/index.bdmv\\003\\000\\000\\000\\000\\000\\000\\000abc";
+        let java = |copy: &str, line: &str, end: &str| format!("printf '{copy}' > \"$(dirname \"$4\")/menu-java-files\"\necho {line}\necho {end}\n");
+        for (name, body, expected) in [
+            ("menu-java", java(copy, "JAVA_MENU_FILES_COPIED", "MENU_CLIPS_NO_MENU"), Ok(vec![("BDMV/index.bdmv".to_owned(), b"abc".to_vec())])),
+            ("menu-java-cut", java("\\001", "JAVA_MENU_FILES_COPIED", "MENU_CLIPS_NO_MENU"), Err(MenuPagesFault::Other)),
+            ("menu-java-long", "echo MENU_PAGES_FAILED_LIMIT_REACHED\necho MENU_CLIPS_NO_MENU\n".into(), Err(MenuPagesFault::LimitReached)),
+        ] {
+            let (fetched, dir) = fetch(name, &body, LONG).await;
+            assert_eq!(fetched.result, Err(FetchEnd::Fault(MenuClipsFault::NoMenu)), "{name}");
+            assert_eq!(fetched.java.unwrap().map(JavaFiles::into_files), expected, "{name}");
+            assert_eq!(std::fs::read_dir(dir.join("run")).unwrap().count(), 0, "{name}: the copy is gone");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

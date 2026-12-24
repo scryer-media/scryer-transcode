@@ -120,7 +120,9 @@ pub fn menu_clip(x: u16) -> Vec<u8> {
     button.extend([0, 1, 0, 1, 0, 0xff]);
     button.extend([0xff; 4]);
     button.extend(1_u16.to_be_bytes());
-    button.extend(play(10));
+    // Jump to movie object 1, which plays playlist 10: a button's commands
+    // name no playlist that is not in the menu's own.
+    button.extend([0x21, 0x80, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     let mut pages = vec![0x80, 0, 0, 0, 1];
     pages.extend([0, 0]);
     pages.extend([0; 12]);
@@ -199,7 +201,8 @@ const SECTOR: usize = 2048;
 
 /// A synthetic DVD of one title, `episode` sectors long: its title set's
 /// menu is one page with one button, at `x`, that plays the title's first
-/// chapter; the disc's own menu file shows nothing to choose from.
+/// chapter; the disc's own menu file shows nothing to choose from. The menu
+/// is there in English and in French, and looks the same in both.
 pub fn dvd_menu_disc(x: u16, episode: usize) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("VIDEO_TS/VIDEO_TS.IFO", dvd_information(b"DVDVIDEO-VMG", 0xc8, 0x82, 0)),
@@ -213,7 +216,7 @@ pub fn dvd_menu_disc(x: u16, episode: usize) -> Vec<(&'static str, Vec<u8>)> {
 /// The bytes of [`DVD_MENU`]: the page's navigation pack and its picture's.
 pub fn dvd_menu(x: u16) -> Vec<u8> {
     // One control sequence over four bytes of run-length data.
-    let unit = [0, 30, 0, 8, 0x45, 0xbc, 0, 0, 0, 0, 0, 8, 0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05, 0, 0, 3, 0, 0, 1, 0x06, 0, 4, 0, 5, 0x01, 0xff];
+    let unit = [0, 30, 0, 8, 0x45, 0xbb, 0, 0, 0, 0, 0, 8, 0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05, 0, 0, 3, 0, 0, 1, 0x06, 0, 4, 0, 5, 0x01, 0xff];
     let mut picture = vec![0x80, 0, 0, 0x20];
     picture.extend((unit.len() as u16).to_be_bytes());
     picture.extend(&unit[2..]);
@@ -257,8 +260,8 @@ fn dvd_navigation(button: Option<u16>) -> Vec<u8> {
 }
 
 /// An information file: its header sector, the disc's title table when it
-/// is the video manager's, and at `pointer` a table of one menu, `entry`,
-/// from the file's first sector to its `last`.
+/// is the video manager's, and at `pointer` a table of one menu, `entry`, in
+/// English and in French, from the file's first sector to its `last`.
 fn dvd_information(signature: &[u8; 12], pointer: usize, entry: u8, last: u32) -> Vec<u8> {
     let mut chain = vec![0; 260];
     chain[3] = 1;
@@ -268,7 +271,8 @@ fn dvd_information(signature: &[u8; 12], pointer: usize, entry: u8, last: u32) -
     unit.extend(&chain);
     let end = unit.len() as u32 - 1;
     unit[4..8].copy_from_slice(&end.to_be_bytes());
-    let mut menus = vec![0, 1, 0, 0, 0, 0, 0, 0, b'e', b'n', 0, 0, 0, 0, 0, 16];
+    // Both languages show the one unit.
+    let mut menus = vec![0, 2, 0, 0, 0, 0, 0, 0, b'e', b'n', 0, 0, 0, 0, 0, 24, b'f', b'r', 0, 0, 0, 0, 0, 24];
     menus.extend(unit);
     let end = menus.len() as u32 - 1;
     menus[4..8].copy_from_slice(&end.to_be_bytes());

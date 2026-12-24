@@ -30,6 +30,7 @@ pub mod linux;
 mod linux_backend;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+pub mod java_files;
 pub mod menu;
 pub mod menu_clips;
 #[cfg(any(test, feature = "optical-fake"))]
@@ -161,7 +162,8 @@ impl Inventory {
             hold_reads: true,
             title_builds: Some(scryer_transcode_link::checkin::TitleBuilds { analysis: mediaprobe::ANALYSIS_REVISION }),
             menu_clips: self.menu_clips.is_some(),
-            java_menu: self.menu_clips.is_some(),
+            // A menu is drawn from the files fetched for it, or from a read's.
+            menu_pages: self.menu_clips.is_some() || !self.readers.is_empty(),
             drives: self
                 .backend
                 .as_ref()
