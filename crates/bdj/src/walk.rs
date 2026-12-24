@@ -48,7 +48,11 @@ pub enum Label {
     Text {
         text: String,
     },
-    /// Part of an image file of the disc.
+    /// Part of an image file. `name` is the file's path on the disc, such as
+    /// `BDMV/JAR/00000/x.png`, or for a file in an archive the archive's path,
+    /// `!/` and the path in it, such as `BDMV/JAR/00000.jar!/menu/x.png`.
+    /// [`crate::image_resource`] gives its bytes. An image that is no file of
+    /// the disc has a name that is the same for the same image, and no bytes.
     Image {
         name: String,
         source: Rect,
@@ -103,6 +107,8 @@ pub enum WalkStop {
     Depth,
     Screens,
     Instructions,
+    /// The caller asked for it. This takes the place of any other reason.
+    Cancelled,
 }
 
 /// What a disc's menu can play.
@@ -123,7 +129,7 @@ pub struct MenuMap {
     pub stopped: Option<WalkStop>,
     /// Different screens found.
     pub screens: usize,
-    /// Screens found but not tried when the walk stopped.
+    /// Screens found but not tried with every key when the walk stopped.
     pub untried: usize,
     /// Keys tried.
     pub tries: usize,
@@ -169,6 +175,8 @@ enum Rest {
     /// A long playlist has the whole screen.
     Film,
     Over,
+    /// The caller wants the walk to end; the disc did not come to rest.
+    Cancelled,
 }
 
 /// A playlist seen while waiting for a rest.
@@ -208,8 +216,24 @@ fn next_look(machine: &Machine, last: Look, drawn: u64) -> Look {
     Look { screen: last.screen, title: player.title, playlist: machine.playing().map(|playing| playing.playlist) }
 }
 
-/// Lets the disc run until it rests.
-fn settle(machine: &mut Machine, after: Option<RemoteKey>) -> Settled {
+/// Asks whether the walk is to end.
+type Stop<'a> = &'a dyn Fn() -> bool;
+
+/// Lets time pass, and asks in between whether to stop. False when stopped.
+fn wait(machine: &mut Machine, time: u64, stop: Stop) -> bool {
+    let until = machine.vm().now.saturating_add(time);
+    while !machine.is_over() && machine.vm().now < until {
+        if stop() {
+            return false;
+        }
+        machine.run_for(LOOK.min(until.saturating_sub(machine.vm().now)));
+    }
+    true
+}
+
+/// Lets the disc run until it rests. `stop` is asked before each look, which
+/// is at most 20 million instructions after the last.
+fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settled {
     let start = machine.vm().now;
     let mut seen: Vec<Seen> = Vec::new();
     // The events before are of earlier keys.
@@ -221,6 +245,9 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>) -> Settled {
     let mut changed = start;
     let mut blank_since: Option<u64> = None;
     let rest = loop {
+        if stop() {
+            break Rest::Cancelled;
+        }
         machine.run_for(LOOK);
         let now = machine.vm().now;
         for event in machine.events().iter().skip(read) {
@@ -324,8 +351,9 @@ struct Point {
     machine: Option<Machine>,
 }
 
-struct Walk {
+struct Walk<'a> {
     limits: WalkLimits,
+    stop: Stop<'a>,
     root: Machine,
     queue: VecDeque<Point>,
     kept_bytes: u64,
@@ -346,7 +374,7 @@ fn weight(machine: &Machine) -> u64 {
     machine.vm().heap.bytes().saturating_add(1 << 20)
 }
 
-impl Walk {
+impl Walk<'_> {
     /// Adds what a run did since `before`.
     fn account(&mut self, before: u64, machine: &Machine) {
         let usage = machine.usage();
@@ -375,20 +403,28 @@ impl Walk {
         self.queue.push_back(Point { keys, machine: is_kept.then_some(machine) });
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.stopped == Some(WalkStop::Cancelled)
+    }
+
     /// The run at a point, made again from the start when it was not kept.
-    fn resume(&mut self, point: &mut Point) -> Machine {
+    /// `None` when the walk was cancelled on the way.
+    fn resume(&mut self, point: &mut Point) -> Option<Machine> {
         if let Some(machine) = point.machine.take() {
             self.kept_bytes = self.kept_bytes.saturating_sub(weight(&machine));
-            return machine;
+            return Some(machine);
         }
         let mut machine = self.root.clone();
         let before = machine.usage().instructions;
         for key in &point.keys {
             machine.press(*key);
-            settle(&mut machine, Some(*key));
+            if settle(&mut machine, Some(*key), self.stop).rest == Rest::Cancelled {
+                self.stopped = Some(WalkStop::Cancelled);
+                break;
+            }
         }
         self.account(before, &machine);
-        machine
+        if self.is_cancelled() { None } else { Some(machine) }
     }
 
     /// Presses a key on a copy of a run and waits for the next rest.
@@ -397,8 +433,13 @@ impl Walk {
         let mut machine = from.clone();
         let before = machine.usage().instructions;
         machine.press(key);
-        let settled = settle(&mut machine, Some(key));
+        let mut settled = settle(&mut machine, Some(key), self.stop);
         self.account(before, &machine);
+        if settled.rest == Rest::Cancelled {
+            self.stopped = Some(WalkStop::Cancelled);
+            // What was not watched yet might still have been.
+            settled.seen.retain(|seen| seen.watched);
+        }
         let mut keys = keys.to_vec();
         keys.push(key);
         match machine.end() {
@@ -446,7 +487,7 @@ impl Walk {
     /// Queues a resting point that was not seen before.
     fn visit(&mut self, machine: Machine, keys: Vec<RemoteKey>, rest: Rest) -> bool {
         match rest {
-            Rest::Over | Rest::Film => return false,
+            Rest::Over | Rest::Film | Rest::Cancelled => return false,
             Rest::Screen | Rest::Blank => {}
         }
         if !self.known.insert(look(&machine)) {
@@ -464,9 +505,9 @@ impl Walk {
         true
     }
 
-    /// Tries every key at a point.
+    /// Tries every key at a point, or those before the walk is cancelled.
     fn expand(&mut self, mut point: Point, may_wake: bool) {
-        let from = self.resume(&mut point);
+        let Some(from) = self.resume(&mut point) else { return };
         let shown = labels(&from);
         let here = look(&from);
         let mut highlighted: Option<Vec<Labelled>> = None;
@@ -484,6 +525,9 @@ impl Walk {
             is_useful |= self.note(&mut machine, &keys, &settled, &shown, highlighted.as_deref().unwrap_or(&[]));
             is_useful |= look(&machine) != here;
             self.visit(machine, keys, settled.rest);
+            if self.is_cancelled() {
+                return;
+            }
         }
         let highlighted = highlighted.unwrap_or_default();
         let more: &[RemoteKey] = if shown.is_empty() { &[RemoteKey::Enter, RemoteKey::Popup] } else { &[RemoteKey::Enter] };
@@ -492,18 +536,27 @@ impl Walk {
             is_useful |= self.note(&mut machine, &keys, &settled, &shown, &highlighted);
             is_useful |= look(&machine) != here;
             self.visit(machine, keys, settled.rest);
+            if self.is_cancelled() {
+                return;
+            }
         }
         if !is_useful && may_wake {
             // Some menus take the first key only to wake up, or take keys
             // late. The same screen is tried once more after both.
             let mut machine = from;
             let before = machine.usage().instructions;
-            machine.run_for(QUIET_BLANK);
-            machine.press(RemoteKey::Right);
-            let settled = settle(&mut machine, Some(RemoteKey::Right));
-            machine.run_for(QUIET_TITLE);
+            let mut rest = Rest::Cancelled;
+            if wait(&mut machine, QUIET_BLANK, self.stop) {
+                machine.press(RemoteKey::Right);
+                rest = settle(&mut machine, Some(RemoteKey::Right), self.stop).rest;
+            }
+            if rest != Rest::Cancelled && !wait(&mut machine, QUIET_TITLE, self.stop) {
+                rest = Rest::Cancelled;
+            }
             self.account(before, &machine);
-            if !matches!(settled.rest, Rest::Over) {
+            if rest == Rest::Cancelled {
+                self.stopped = Some(WalkStop::Cancelled);
+            } else if rest != Rest::Over {
                 let mut keys = point.keys;
                 keys.push(RemoteKey::Right);
                 self.expand(Point { keys, machine: Some(machine) }, false);
@@ -515,10 +568,21 @@ impl Walk {
 /// Walks the menu of a disc. An error means the disc has no menu to run;
 /// what goes wrong later is part of the map.
 pub fn walk_menu(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits) -> Result<MenuMap, BdjError> {
+    walk_menu_until(disc, limits, walk, &|| false)
+}
+
+/// As [`walk_menu`], but ends with [`WalkStop::Cancelled`] and what it has
+/// once `stop` says true.
+///
+/// `stop` is asked before each key and, while the disc runs, each 20 million
+/// instructions at the latest, so it should answer at once. A callback the
+/// platform makes into the disc's code is not interrupted; `Limits` bounds it.
+pub fn walk_menu_until(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits, stop: &dyn Fn() -> bool) -> Result<MenuMap, BdjError> {
     let mut root = Machine::start(disc.clone(), limits, Detail::Selections)?;
-    let settled = settle(&mut root, None);
+    let settled = settle(&mut root, None, stop);
     let mut walk = Walk {
         limits: walk.clone(),
+        stop,
         root: root.clone(),
         queue: VecDeque::new(),
         kept_bytes: 0,
@@ -527,7 +591,7 @@ pub fn walk_menu(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits) -> R
         background: BTreeSet::new(),
         other_titles: BTreeSet::new(),
         faults: Vec::new(),
-        stopped: None,
+        stopped: (settled.rest == Rest::Cancelled).then_some(WalkStop::Cancelled),
         tries: 0,
         usage: Usage::default(),
         missing: BTreeMap::new(),
@@ -547,12 +611,13 @@ pub fn walk_menu(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits) -> R
         }
         end @ (RunEnd::UncaughtException { .. } | RunEnd::Finished | RunEnd::Failed(_)) => walk.faults.push(WalkFault { keys: Vec::new(), end }),
     }
-    if settled.rest != Rest::Over {
+    let is_over = matches!(settled.rest, Rest::Over | Rest::Cancelled);
+    if !is_over {
         walk.known.insert(look(&root));
         walk.push(Vec::new(), root.clone());
     }
     let mut untried = 0;
-    let mut tried_top_menu = settled.rest == Rest::Over;
+    let mut tried_top_menu = is_over;
     loop {
         while let Some(point) = walk.queue.pop_front() {
             if walk.usage.instructions >= walk.limits.instructions {
@@ -562,8 +627,12 @@ pub fn walk_menu(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits) -> R
                 break;
             }
             walk.expand(point, true);
+            if walk.is_cancelled() {
+                untried = walk.queue.len() + 1;
+                walk.queue.clear();
+            }
         }
-        if tried_top_menu || walk.stopped == Some(WalkStop::Instructions) {
+        if tried_top_menu || matches!(walk.stopped, Some(WalkStop::Instructions | WalkStop::Cancelled)) {
             break;
         }
         // The top menu is a way in of its own.

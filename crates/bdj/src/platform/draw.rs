@@ -7,7 +7,7 @@
 
 use super::awt::{boxed_rect, font_size, metrics, rect_of};
 use super::lang::bytes_of;
-use super::net::{content, url_text};
+use super::net::{content, url_source, url_text};
 use super::{NativeFn, Natives, no, nothing, null, yes};
 use crate::draw::{Blend, Component, Drawn, Item, Pen, Picture, PictureState, Surface, ascent, line_height, text_width};
 use crate::record::{DrawSurface, EventKind, Rect};
@@ -542,15 +542,6 @@ fn unnamed(data: &[u8]) -> Picture {
     Picture::file(&format!("image-{hash:016x}"), data)
 }
 
-/// The name of an image file in the record: the archive and the path in
-/// it, or the path on the disc.
-fn image_name(text: &str) -> &str {
-    let text = text.strip_prefix("jar:").unwrap_or(text);
-    let text = text.strip_prefix("file:").unwrap_or(text);
-    let text = text.strip_prefix(crate::files::DISC_ROOT).unwrap_or(text).trim_start_matches('/');
-    text.strip_prefix("BDMV/JAR/").unwrap_or(text)
-}
-
 fn load(vm: &mut Vm, source: Ref) -> Outcome<Picture> {
     let is_url = vm.is_instance(source, "java/net/URL");
     let text = if is_url { url_text(vm, source)? } else { vm.text(source)? };
@@ -558,7 +549,8 @@ fn load(vm: &mut Vm, source: Ref) -> Outcome<Picture> {
     match data {
         Ok(data) => {
             vm.charge(1000);
-            Ok(Picture::file(image_name(&text), &data))
+            let name = if is_url { url_source(vm, &text) } else { vm.source_name(&text) };
+            Ok(Picture::file(&name, &data))
         }
         Err(Flow::Raise(..)) => Ok(Picture::failed()),
         Err(flow) => Err(flow),
@@ -800,7 +792,7 @@ pub(super) const NATIVES: Natives = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, fitted, image_name};
+    use super::{Rect, fitted};
 
     #[test]
     fn a_source_outside_the_image_is_cut_from_both_sides() {
@@ -808,11 +800,5 @@ mod tests {
         let (from, to) = fitted(Rect::new(50, 0, 100, 100), Rect::new(0, 0, 200, 200), &image);
         assert_eq!((from, to), (Rect::new(50, 0, 50, 100), Rect::new(0, 0, 100, 200)));
         assert!(fitted(Rect::new(200, 0, 10, 10), Rect::new(0, 0, 10, 10), &image).0.is_empty());
-    }
-
-    #[test]
-    fn images_are_named_by_archive_and_path() {
-        assert_eq!(image_name("jar:file:/disc/BDMV/JAR/00001.jar!/menu/a.png"), "00001.jar!/menu/a.png");
-        assert_eq!(image_name("/disc/BDMV/AUXDATA/b.png"), "BDMV/AUXDATA/b.png");
     }
 }

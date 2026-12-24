@@ -71,8 +71,9 @@ mod tests;
 
 pub use disc::{DiscEntry, DiscTree, EntryKind, MemoryDisc, ReadFault};
 pub use error::{BdjError, ClassFault, CodeFault, DiscFileKind, FileFault};
+pub use files::image_resource;
 pub use limits::{LimitKind, Limits};
 pub use machine::{Machine, Step, run_script};
 pub use player::keys::RemoteKey;
 pub use record::{Detail, DrawSurface, EventKind, MissingMember, PlayListSelection, Rect, Refusal, Register, RunEnd, RunEvent, RunRecord, StreamKind, Usage};
-pub use walk::{Label, Labelled, MenuMap, MenuPath, MenuPlayList, WalkFault, WalkLimits, WalkStop, walk_menu};
+pub use walk::{Label, Labelled, MenuMap, MenuPath, MenuPlayList, WalkFault, WalkLimits, WalkStop, walk_menu, walk_menu_until};

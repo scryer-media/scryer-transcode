@@ -1,5 +1,8 @@
-use super::assemble::{ABSTRACT, ClassBuilder, INTERFACE, PUBLIC, STATIC, SYNCHRONIZED, op};
-use super::{MAIN, SECOND, out, program, run, told, xlet};
+use super::assemble::{ABSTRACT, ClassBuilder, Code, INTERFACE, PUBLIC, STATIC, SYNCHRONIZED, disc, jar, op};
+use super::{MAIN, SECOND, out, program, run, run_with, told, xlet};
+use crate::error::BdjError;
+use crate::files::image_resource;
+use crate::limits::{LimitKind, Limits};
 use crate::record::{EventKind, Refusal, RunEnd};
 
 #[test]
@@ -246,4 +249,74 @@ fn a_damaged_class_is_an_error_and_never_a_panic() {
             run(data);
         }
     }
+}
+
+/// The start of a PNG, up to the size, and a mark to tell it by.
+fn png(mark: u8) -> Vec<u8> {
+    let mut file = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    file.extend([0, 0, 0, 4, 0, 0, 0, 4, 8, 6, 0, 0, 0, 0, 0, 0, mark]);
+    file
+}
+
+#[test]
+fn a_recorded_image_name_leads_to_the_file() {
+    /// Draws the image a source on the stack leads to.
+    fn draw(code: &mut Code, descriptor: &str, source: impl FnOnce(&mut Code)) {
+        code.class(op::NEW, "java/awt/image/BufferedImage").op(op::DUP).int(8).int(8).int(2);
+        code.call(op::SPECIAL, "java/awt/image/BufferedImage", "<init>", "(III)V");
+        code.call(op::VIRTUAL, "java/awt/image/BufferedImage", "createGraphics", "()Ljava/awt/Graphics2D;");
+        code.call(op::STATIC, "java/awt/Toolkit", "getDefaultToolkit", "()Ljava/awt/Toolkit;");
+        source(code);
+        code.call(op::VIRTUAL, "java/awt/Toolkit", "createImage", descriptor).int(0).int(0).op(0x01);
+        code.call(op::VIRTUAL, "java/awt/Graphics", "drawImage", "(Ljava/awt/Image;IILjava/awt/image/ImageObserver;)Z").op(op::POP);
+    }
+    let main = program(|code| {
+        for path in ["/disc/BDMV/JAR/00000/../00000/a.png", "/disc/BDMV/AUXDATA/b.png", "menu/c.png"] {
+            draw(code, "(Ljava/lang/String;)Ljava/awt/Image;", |code| {
+                code.text(path);
+            });
+        }
+        for address in ["file://localhost/disc/BDMV/AUXDATA/b.png", "jar:file:/disc/BDMV/JAR/00001.jar!/menu/c.png"] {
+            draw(code, "(Ljava/net/URL;)Ljava/awt/Image;", |code| {
+                code.class(op::NEW, "java/net/URL").op(op::DUP).text(address);
+                code.call(op::SPECIAL, "java/net/URL", "<init>", "(Ljava/lang/String;)V");
+            });
+        }
+    })
+    .build();
+    let mut disc = disc("sample.Main", &[]);
+    disc.insert("BDMV/JAR/00001.jar", jar(&[(format!("{}.class", main.0), main.1), ("menu/c.png".to_string(), png(3))]));
+    disc.insert("BDMV/JAR/00000/a.png", png(1));
+    disc.insert("BDMV/AUXDATA/b.png", png(2));
+    disc.insert("BDMV/STREAM/d.png", png(4));
+
+    let record = run_with(disc.clone(), Limits::default());
+    let names: Vec<&str> =
+        record.events.iter().filter_map(|event| if let EventKind::ImageDrawn { name, .. } = &event.kind { Some(name.as_str()) } else { None }).collect();
+    let (beside, data, inside) = ("BDMV/JAR/00000/a.png", "BDMV/AUXDATA/b.png", "BDMV/JAR/00001.jar!/menu/c.png");
+    assert_eq!(names, [beside, data, inside, data, inside], "{record:#?}");
+
+    let limits = Limits::default();
+    for (name, mark) in [(beside, 1), (data, 2), (inside, 3)] {
+        assert_eq!(image_resource(&disc, &limits, name), Ok(Some(png(mark))), "{name}");
+    }
+    for name in [
+        "",
+        "BDMV/AUXDATA",
+        "BDMV/AUXDATA/none.png",
+        "BDMV/JAR/00001.jar!/none.png",
+        "BDMV/JAR/00001.jar!/sample/Main.class",
+        "BDMV/JAR/00009.jar!/menu/c.png",
+        "BDMV/STREAM/d.png",
+        "BDMV/AUXDATA/../STREAM/d.png",
+        "/persistent/a.png",
+        "image-0123456789abcdef",
+    ] {
+        assert_eq!(image_resource(&disc, &limits, name), Ok(None), "{name}");
+    }
+    let small = Limits { file_bytes: 8, ..Limits::default() };
+    assert_eq!(image_resource(&disc, &small, data), Err(BdjError::Limit { which: LimitKind::FileBytes }));
+    let small = Limits { jar_entry_bytes: 8, ..Limits::default() };
+    assert_eq!(image_resource(&disc, &small, inside), Err(BdjError::Limit { which: LimitKind::JarEntryBytes }));
+    assert!(matches!(image_resource(&disc, &limits, "BDMV/AUXDATA/b.png!/c.png"), Err(BdjError::MalformedFile { .. })));
 }

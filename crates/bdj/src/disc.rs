@@ -3,6 +3,11 @@
 //! Paths are relative to the disc root, use `/` and never start with one or
 //! hold `.` or `..`: the interpreter resolves those itself, so a path from
 //! disc code cannot name a file outside the tree.
+//!
+//! Names are asked for as the disc's own files and code spell them, such as
+//! `BDMV/index.bdmv`, and a disc is read without regard to case. A tree whose
+//! names have another case than that, such as one listed in upper case, has to
+//! find them without regard to case.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;

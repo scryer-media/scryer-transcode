@@ -6,7 +6,8 @@ use crate::disc::MemoryDisc;
 use crate::limits::Limits;
 use crate::player::keys::RemoteKey::{Down, Enter, Left, Right, Up};
 use crate::record::Rect;
-use crate::walk::{Label, MenuMap, WalkLimits, WalkStop, walk_menu};
+use crate::walk::{Label, MenuMap, WalkLimits, WalkStop, walk_menu, walk_menu_until};
+use std::cell::Cell;
 use std::rc::Rc;
 
 const ITEMS: i32 = 3;
@@ -150,6 +151,37 @@ fn without_kept_runs_the_walk_finds_the_same() {
     assert_eq!(kept.playlists, replayed.playlists);
     assert_eq!(kept.screens, replayed.screens);
     assert!(replayed.usage.instructions > kept.usage.instructions);
+}
+
+/// The walk, told to stop when it asks for the `last` time, and how often it
+/// asked.
+fn walk_until(last: usize) -> (MenuMap, usize) {
+    let asked = Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() >= last
+    };
+    let map = walk_menu_until(Rc::new(menu(0)), Limits::default(), &WalkLimits::default(), &stop).expect("a disc with a menu");
+    (map, asked.get())
+}
+
+#[test]
+fn a_cancelled_walk_ends_at_once_with_what_it_has() {
+    let (whole, asked) = walk_until(usize::MAX);
+    assert_eq!(whole, walk(menu(0), WalkLimits::default()));
+    for last in [1, asked / 4, asked / 2, asked] {
+        let (map, asked) = walk_until(last);
+        assert_eq!(map.stopped, Some(WalkStop::Cancelled));
+        assert_eq!(asked, last);
+        assert!(map.usage.instructions <= whole.usage.instructions);
+        assert!(map.playlists.iter().all(|list| whole.playlists.iter().any(|other| other.playlist == list.playlist)));
+        assert_eq!(map.background, whole.background);
+    }
+    let (at_start, _) = walk_until(1);
+    assert_eq!((at_start.screens, at_start.untried, at_start.tries), (0, 0, 0));
+    let (halfway, _) = walk_until(asked / 2);
+    assert!(halfway.untried > 0, "{halfway:#?}");
+    assert!(!halfway.playlists.is_empty(), "{halfway:#?}");
 }
 
 #[test]

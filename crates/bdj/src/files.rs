@@ -4,10 +4,10 @@
 //! Storage grows with what the disc writes and is bounded by
 //! `Limits::storage_bytes`.
 
-use crate::disc::{EntryKind, normalize};
+use crate::disc::{DiscTree, EntryKind, normalize};
 use crate::error::BdjError;
 use crate::jar::Jar;
-use crate::limits::LimitKind;
+use crate::limits::{LimitKind, Limits};
 use crate::record::Refusal;
 use crate::vm::Vm;
 use crate::vm::flow::{Exc, Outcome, raise};
@@ -18,6 +18,62 @@ pub(crate) const DISC_ROOT: &str = "/disc";
 pub(crate) const PERSISTENT_ROOT: &str = "/persistent";
 pub(crate) const BINDING_ROOT: &str = "/binding";
 const HOME_ROOT: &str = "/home";
+
+/// Between an archive and a file in it, in the name of an image and in a URL.
+const IN_ARCHIVE: &str = "!/";
+
+/// Whether a path of the disc is of its streams, which are never read.
+fn is_stream(path: &str) -> bool {
+    path.to_ascii_uppercase().starts_with("BDMV/STREAM/")
+}
+
+/// The size of a file of the disc, `None` when there is none.
+fn file_size(disc: &dyn DiscTree, limits: &Limits, path: &str) -> Result<Option<u64>, BdjError> {
+    match disc.stat(path) {
+        Some(EntryKind::File { size }) if size > limits.file_bytes => Err(BdjError::Limit { which: LimitKind::FileBytes }),
+        Some(EntryKind::File { size }) => Ok(Some(size)),
+        Some(EntryKind::Directory) | None => Ok(None),
+    }
+}
+
+/// A file that has a [`file_size`].
+fn read_whole(disc: &dyn DiscTree, limits: &Limits, path: &str) -> Result<Vec<u8>, BdjError> {
+    let data = disc.read(path).map_err(|_| BdjError::UnreadableFile { path: path.to_string() })?;
+    if data.len() as u64 > limits.file_bytes {
+        return Err(BdjError::Limit { which: LimitKind::FileBytes });
+    }
+    Ok(data)
+}
+
+/// The name of a file in an archive, both as [`image_resource`] takes them.
+pub(crate) fn name_in_archive(archive: &str, entry: &str) -> String {
+    format!("{archive}{IN_ARCHIVE}{entry}")
+}
+
+/// The bytes of the image file a [`crate::Label::Image`] names, `None` when
+/// the disc has no such file: an image the disc's code made up, from bytes or
+/// in storage, has a name of its own that leads nowhere.
+///
+/// Each call for a file in a JAR reads the JAR, so the caller asks once per
+/// name. The limits bound the file, the JAR and what is unpacked from it.
+pub fn image_resource(disc: &dyn DiscTree, limits: &Limits, name: &str) -> Result<Option<Vec<u8>>, BdjError> {
+    if name.starts_with('/') {
+        return Ok(None);
+    }
+    let (file, entry) = match name.split_once(IN_ARCHIVE) {
+        Some((archive, entry)) => (archive, Some(entry)),
+        None => (name, None),
+    };
+    let path = normalize(file);
+    let path = path.trim_start_matches('/');
+    if is_stream(path) || entry.is_some_and(|entry| entry.ends_with(".class")) || file_size(disc, limits, path)?.is_none() {
+        return Ok(None);
+    }
+    let data = read_whole(disc, limits, path)?;
+    let Some(entry) = entry else { return Ok(Some(data)) };
+    let damaged = |fault| crate::vm::jar_error(path, fault);
+    Jar::open(data.into(), limits).map_err(damaged)?.read(entry, limits).transpose().map_err(damaged)
+}
 
 /// A JAR whose files show up as a directory.
 #[derive(Clone, Debug)]
@@ -103,6 +159,18 @@ impl Vm {
         format!("{HOME_ROOT}/{}", self.current.app.0)
     }
 
+    /// The name of a file in the record, which [`image_resource`] takes: its
+    /// path on the disc, or the JAR's and its path in there. A file that is
+    /// not of the disc keeps its absolute path.
+    pub fn source_name(&self, path: &str) -> String {
+        let path = self.absolute(path);
+        match self.files.place(&path) {
+            Place::Disc(rest) => rest.to_string(),
+            Place::Mount(mount, rest) => name_in_archive(&format!("BDMV/JAR/{}.jar", mount.jar_name), rest),
+            Place::Storage | Place::Root | Place::Elsewhere => path,
+        }
+    }
+
     pub fn stat_file(&mut self, path: &str) -> Option<EntryKind> {
         let path = self.absolute(path);
         let found = match self.files.place(&path) {
@@ -134,7 +202,7 @@ impl Vm {
             Place::Root => return raise(Exc::FileNotFound, path),
             Place::Disc(rest) => {
                 let rest = rest.to_string();
-                if rest.to_ascii_uppercase().starts_with("BDMV/STREAM/") {
+                if is_stream(&rest) {
                     self.record.refuse(self.now, Refusal::StreamFile);
                     return raise(Exc::FileNotFound, path);
                 }
@@ -164,15 +232,9 @@ impl Vm {
 
     /// A file of the disc tree, `None` when there is none.
     pub fn read_disc(&mut self, path: &str) -> Result<Option<Rc<[u8]>>, BdjError> {
-        let Some(EntryKind::File { size }) = self.disc.stat(path) else { return Ok(None) };
-        if size > self.limits.file_bytes {
-            return Err(BdjError::Limit { which: LimitKind::FileBytes });
-        }
+        let Some(size) = file_size(&*self.disc, &self.limits, path)? else { return Ok(None) };
         self.take_disc_bytes(size)?;
-        let data = self.disc.read(path).map_err(|_| BdjError::UnreadableFile { path: path.to_string() })?;
-        if data.len() as u64 > self.limits.file_bytes {
-            return Err(BdjError::Limit { which: LimitKind::FileBytes });
-        }
+        let data = read_whole(&*self.disc, &self.limits, path)?;
         self.charge(data.len() / 256);
         Ok(Some(data.into()))
     }

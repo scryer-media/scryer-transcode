@@ -59,6 +59,15 @@ pub(super) fn read_url(vm: &mut Vm, text: &str) -> Outcome<Rc<[u8]>> {
     }
 }
 
+/// The name in the record of the file behind a URL.
+pub(super) fn url_source(vm: &Vm, text: &str) -> String {
+    match place(text) {
+        Place::File(path) => vm.source_name(path),
+        Place::Entry { archive, name } => crate::files::name_in_archive(&vm.source_name(archive), name),
+        Place::Elsewhere => text.to_string(),
+    }
+}
+
 /// The path of a `file:` URL.
 pub(super) fn url_path(text: &str) -> Option<&str> {
     match place(text) {
