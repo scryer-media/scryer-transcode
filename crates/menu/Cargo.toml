@@ -1,6 +1,6 @@
 [package]
 name = "scryer-transcode-menu"
-description = "Pictures of a Blu-ray disc's HDMV menu pages and buttons, from mediaprobe's menu reader."
+description = "Pictures of a disc's menu pages and buttons, from mediaprobe's menu reader or by running a Java menu."
 version.workspace = true
 edition.workspace = true
 # mediaprobe needs 1.97.1.
@@ -9,12 +9,33 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Runs and draws a Blu-ray's Java menu. Only the worker needs it.
+java = ["dep:gif", "dep:scryer-transcode-bdj", "dep:scryer-transcode-command", "dep:scryer-transcode-link", "dep:webp-turbo", "dep:zune-core", "dep:zune-jpeg"]
+
 [dependencies]
+gif = { workspace = true, optional = true }
 # The menu's data types only: they need no mediaprobe feature, so linking
 # this crate does not turn on the parser where only the disc reader is used.
 mediaprobe = { version = "0.5.0", default-features = false }
 png = { workspace = true }
+scryer-transcode-bdj = { workspace = true, optional = true }
+scryer-transcode-command = { workspace = true, optional = true }
+scryer-transcode-link = { workspace = true, optional = true }
 serde = { workspace = true }
+webp-turbo = { workspace = true, optional = true }
+zune-core = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The parser, for the example that draws a disc folder.
+mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
 serde_json = { workspace = true }
+
+[[example]]
+name = "java_menu"
+required-features = ["java"]
+
+[[example]]
+name = "disc_pages"
+required-features = ["java"]

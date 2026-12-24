@@ -25,6 +25,8 @@ mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"]
 scryer-matroska-join = { workspace = true }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
+# Runs and draws a Blu-ray's Java menu.
+scryer-transcode-menu = { workspace = true, features = ["java"] }
 scryer-transcode-optical = { workspace = true }
 scryer-transcode-run = { workspace = true }
 serde = { workspace = true }

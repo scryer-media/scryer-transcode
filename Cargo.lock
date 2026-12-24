@@ -87,6 +87,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "base64-simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195"
+dependencies = [
+ "outref",
+ "vsimd",
+]
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -588,6 +598,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "weezl",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1070,6 +1089,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
 
 [[package]]
+name = "outref"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1350,6 +1375,7 @@ name = "scryer-transcode-link"
 version = "0.2.4"
 dependencies = [
  "aes-gcm",
+ "base64-simd",
  "blake3",
  "bytes",
  "crc-turbo",
@@ -1369,10 +1395,17 @@ dependencies = [
 name = "scryer-transcode-menu"
 version = "0.2.4"
 dependencies = [
+ "gif",
  "mediaprobe 0.5.0",
  "png",
+ "scryer-transcode-bdj",
+ "scryer-transcode-command",
+ "scryer-transcode-link",
  "serde",
  "serde_json",
+ "webp-turbo",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1441,6 +1474,7 @@ dependencies = [
  "scryer-matroska-join",
  "scryer-transcode-command",
  "scryer-transcode-link",
+ "scryer-transcode-menu",
  "scryer-transcode-optical",
  "scryer-transcode-run",
  "scryer-transcode-testcore",
@@ -1914,6 +1948,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vsimd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1973,6 +2013,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "webp-turbo"
+version = "0.3.0"
+source = "git+https://github.com/scryer-media/webp-turbo?rev=90556a701c64d883af0c474486beb0db629c34eb#90556a701c64d883af0c474486beb0db629c34eb"
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1980,6 +2025,12 @@ checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "windows-link"
@@ -2240,4 +2291,17 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.4+scryer.1"
+source = "git+https://github.com/scryer-media/scryer-image-forks?rev=717aca46696fc2b7ba195cc2c175277711a83df1#717aca46696fc2b7ba195cc2c175277711a83df1"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15+scryer.3"
+source = "git+https://github.com/scryer-media/scryer-image-forks?rev=717aca46696fc2b7ba195cc2c175277711a83df1#717aca46696fc2b7ba195cc2c175277711a83df1"
+dependencies = [
+ "zune-core",
 ]
