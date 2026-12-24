@@ -32,10 +32,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use h2::server::SendResponse;
+use scryer_transcode_command::ForkLevel;
 use scryer_transcode_link::accept::{Authorized, BoxFuture, ChunkLease, Closer, Handler, HeldFile, JobGrant, Leases, ServeLimits, UploadLimits, serve};
 use scryer_transcode_link::api::{CRC_HEADER, MAX_UPLOAD_BLOCK, REASON_HEADER, Route, Target, crc_header_value};
 use scryer_transcode_link::body::{read_body, send_all};
-use scryer_transcode_link::checkin::{OPTICAL_CONTRACT, Optical};
+use scryer_transcode_link::checkin::{Ffmpeg, FfmpegSource, OPTICAL_CONTRACT, Optical};
 use scryer_transcode_link::chunks::{CHUNK_HASH_HEADER, ChunkMap, Hash, chunk_hash, chunk_span, parse_hash_header};
 use scryer_transcode_link::handshake::{Accepted, ClientHello, CorePin, ServerPolicy, WorkerRecord, client_handshake};
 use scryer_transcode_link::messages::{MAX_UPLOAD_FINISH, PassSpec, UploadFinish};
@@ -578,16 +579,17 @@ impl Handler for Core {
             readers: vec![],
             drives: vec![],
             menu_clips: false,
-            java_menu: false,
+            menu_pages: false,
             hold_reads: false,
             title_builds: None,
         };
+        let ffmpeg = Ffmpeg { found: true, fork: Some(ForkLevel::DISC_AND_MENU_WORK), ..Ffmpeg::missing(FfmpegSource::Bundled) };
         self.leases.grant(&who.worker_id, JobGrant { job: SOURCE.into(), handle: SOURCE.into(), size: SOURCE_BYTES, output_budget: 0 });
         for (way, job) in self.options.jobs() {
             self.leases.grant(&who.worker_id, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: self.options.files.iter().sum() });
             let granted = match way {
-                Way::Chunks => self.leases.allow_resumed_read(&who.worker_id, &job, 0, &spec, &optical),
-                Way::Whole => self.leases.allow_disc_read(&who.worker_id, &job, 0, &spec, &optical),
+                Way::Chunks => self.leases.allow_resumed_read(&who.worker_id, &job, 0, &spec, &optical, &ffmpeg),
+                Way::Whole => self.leases.allow_disc_read(&who.worker_id, &job, 0, &spec, &optical, &ffmpeg),
             };
             assert!(granted, "the files make a valid disc read");
         }

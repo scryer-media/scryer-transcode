@@ -115,6 +115,22 @@ impl ReaderProgress {
         }
     }
 
+    /// Work of `run` with no reader goes on, a disc's menu being drawn: the
+    /// core is told that the pass runs, with what the run's reader last had
+    /// read. Nothing is told while no session is up.
+    pub(super) fn working(&self, run: u32) {
+        if self.queue.locked().is_none() {
+            return;
+        }
+        let told = self.told.locked();
+        if let Some(t) = told.as_ref().filter(|t| t.run == run) {
+            return self.send(t);
+        }
+        let (read_bytes, total_bytes, reader_phase) = (None, None, None);
+        let notice = Notice::PassProgress { job: self.job.clone(), run, encoded_us: 0, read_bytes, total_bytes, reader_phase };
+        send_notice(&self.queue, &self.log, &notice);
+    }
+
     fn send(&self, t: &Told) {
         let notice = Notice::PassProgress {
             job: self.job.clone(),
@@ -199,6 +215,27 @@ mod tests {
         assert_eq!(said(&mut rx), [(10, 100, Reading), (10, 100, Finished), (0, 120, Reading), (50, 120, Reading)]);
         p.finished_of(second);
         assert_eq!(said(&mut rx), [(50, 120, Finished)]);
+    }
+
+    /// Work past the reader tells of the run again and changes nothing.
+    #[test]
+    fn work_past_the_reader_is_told_as_the_run_going_on() {
+        let (p, mut rx) = rig();
+        p.begin(1, 100);
+        p.read(100, 100);
+        p.finished();
+        p.working(1);
+        let finished = (100, 100, ReaderPhase::Finished);
+        assert_eq!(said(&mut rx), [(100, 100, ReaderPhase::Reading), finished, finished]);
+        // A run with no reader has no numbers to tell.
+        p.working(2);
+        let mut reader = NoticeReader::default();
+        reader.feed(&rx.try_recv().unwrap());
+        let bare = Notice::PassProgress { job: "j".into(), run: 2, encoded_us: 0, read_bytes: None, total_bytes: None, reader_phase: None };
+        assert_eq!(reader.next_notice().unwrap(), Some(bare));
+        *p.queue.locked() = None;
+        p.working(1);
+        assert!(rx.try_recv().is_err());
     }
 
     /// The end that was told to no link is told to the next one, for the run

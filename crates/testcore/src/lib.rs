@@ -9,6 +9,7 @@ pub mod facts;
 pub mod fixture;
 pub mod mkv;
 pub mod server;
+pub mod standin;
 
 #[cfg(test)]
 mod defects;

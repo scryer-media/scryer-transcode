@@ -12,6 +12,7 @@ use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, No
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::disc_ffmpeg;
 use scryer_transcode_worker::cache::spill_key;
 use scryer_transcode_worker::config::{FakeGate, FakeReader, KeyHome, MakeMkv, WorkerConfig};
 use scryer_transcode_worker::fsx::WORK_DIR;
@@ -203,6 +204,7 @@ fn pass(id: &str, read: Option<DiscRead>) -> Push {
 
 fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
     Push::Pass {
+        menu_language: None,
         title: None,
         job: id.into(),
         run: 1,
@@ -253,7 +255,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     fs::write(streams.join(second_name), second).unwrap();
     let core = TestCore::start().await.unwrap();
     let scratch = dir.join("scratch");
-    let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), dir.join("missing-ffmpeg"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), disc_ffmpeg(&dir));
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
     let held = FakeGate { path: FIRST.into(), reached: Arc::new(Notify::new()), open: Arc::new(Notify::new()) };
@@ -266,7 +268,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     let runner = tokio::spawn(worker.clone().run());
     let drive = core
         .wait_for(LIMIT, |e| match e {
-            Event::CheckIn(c) => {
+            Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => {
                 let optical = c.optical?;
                 assert_eq!(
                     optical.readers.iter().any(|r| r.kind == ReaderKind::FreeMkv && r.ready && r.version.as_deref() == Some("synthetic-fixture")),
@@ -606,7 +608,7 @@ impl Bench {
             fs::write(path, bytes).unwrap();
         }
         let core = TestCore::start().await.unwrap();
-        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
         cfg.optical.enabled = true;
         cfg.optical.fake = Some(slot);
         cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::FreeMkv), FakeReader::new(ReaderKind::MakeMkv)]);
@@ -620,7 +622,7 @@ impl Bench {
         let runner = tokio::spawn(worker.run());
         let drive = core
             .wait_for(LIMIT, |e| match e {
-                Event::CheckIn(c) => c.optical?.drives.into_iter().find(|d| d.state == DriveState::Ready),
+                Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => c.optical?.drives.into_iter().find(|d| d.state == DriveState::Ready),
                 _ => None,
             })
             .await

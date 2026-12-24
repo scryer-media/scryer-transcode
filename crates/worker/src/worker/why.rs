@@ -103,8 +103,8 @@ pub(super) enum Why {
     Navigation { end: PassEnd },
     /// The navigation was read; its upload did not complete.
     NavigationUpload(UploadError),
-    /// The menu clips were fetched; their upload did not complete.
-    MenuClipsUpload(UploadError),
+    /// The disc's menu was drawn; its upload did not complete.
+    MenuPagesUpload(UploadError),
     /// The reader was not started: it cannot be used for this disc.
     NotStarted,
     /// The reader ended well, and listed files are not as they must be.
@@ -151,7 +151,7 @@ impl fmt::Display for Why {
             Self::DriveCheck { end } => write!(f, "the drive's check ended {}: no reader was started", end.code()),
             Self::Navigation { end } => write!(f, "the drive's navigation read ended {}", end.code()),
             Self::NavigationUpload(error) => write!(f, "the disc's navigation was read but could not be sent: {error}"),
-            Self::MenuClipsUpload(error) => write!(f, "the disc's menu clips were fetched but could not be sent: {error}"),
+            Self::MenuPagesUpload(error) => write!(f, "the disc's menu was drawn but could not be sent: {error}"),
             Self::NotStarted => f.write_str("it cannot be used for this disc and was not started"),
             Self::Files(a) => write!(f, "{} of {} listed files not as listed, first {} of {} bytes: {}", a.count, a.of, a.path, a.length, a.fault),
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
@@ -213,7 +213,7 @@ impl Why {
             },
             Self::DriveCheck { .. } => of(ReadCauseKind::DriveCheckFailed),
             Self::Navigation { .. } => of(ReadCauseKind::NavigationFailed),
-            Self::NavigationUpload(error) | Self::MenuClipsUpload(error) | Self::MkvUpload(error) => {
+            Self::NavigationUpload(error) | Self::MenuPagesUpload(error) | Self::MkvUpload(error) => {
                 ReadCause { upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) }
             }
             Self::NotStarted => of(ReadCauseKind::ReaderNotStarted),

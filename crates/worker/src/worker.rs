@@ -60,6 +60,7 @@ use scryer_transcode_link::kept::KeptSource;
 use scryer_transcode_link::kept_title::{KeptTitle, TitleUse};
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedFault, MappedSource};
+use scryer_transcode_link::menu_pages::DiscLanguage;
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, DriveSource, EjectRefusal, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec,
     PrefetchUnit, Push, PushReader, Ran, SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
@@ -162,11 +163,14 @@ const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
 mod early;
 mod in_tree;
+mod java_menu;
 mod kept;
 mod kept_source;
 mod kept_title;
 mod keys;
 mod makemkv_key;
+mod menu_pages;
+mod menu_work;
 mod optical;
 mod read;
 mod reader_progress;
@@ -214,6 +218,42 @@ impl JobSource {
             Self::Kept { title, .. } => title.as_ref(),
             Self::File(_) | Self::Drive(_) => None,
         }
+    }
+}
+
+/// The report of a pass that ends so and has done nothing yet.
+fn unfinished(end: PassEnd) -> PassReport {
+    PassReport {
+        end,
+        detail: String::new(),
+        exit_code: None,
+        wall_ms: 0,
+        peak_scratch_bytes: 0,
+        cache: Default::default(),
+        problems: vec![],
+        guard: None,
+        guard_filter: None,
+        guard_stream: None,
+        source: None,
+        attachments: None,
+        ran: None,
+        fault: None,
+        hashes_unverified: false,
+        carried: None,
+        fields: None,
+        reader: None,
+        tried: vec![],
+        read_cause: None,
+        unreadable: vec![],
+        title_scan: None,
+        menu_text: None,
+        titles: vec![],
+        kept: None,
+        accepted: vec![],
+        menu_clips: None,
+        menu_pages: None,
+        title: None,
+        phases: vec![],
     }
 }
 
@@ -277,6 +317,18 @@ struct HeldJobs {
 impl HeldJobs {
     fn job(&self, job: &str) -> Option<Arc<HeldJob>> {
         self.by_resource.get(self.resource_of.get(job)?).cloned()
+    }
+
+    /// Move `h` from the key `from` to `to`. `false` when it is not held
+    /// under `from`.
+    fn rekey(&mut self, h: &Arc<HeldJob>, to: String, from: &str) -> bool {
+        if !self.by_resource.get(from).is_some_and(|holder| Arc::ptr_eq(holder, h)) {
+            return false;
+        }
+        self.by_resource.remove(from);
+        self.resource_of.insert(h.job.clone(), to.clone());
+        self.by_resource.insert(to, h.clone());
+        true
     }
 
     fn states(&self) -> (JobState, Vec<JobState>) {
@@ -710,22 +762,14 @@ impl Worker {
         }
     }
 
-    /// Whether this worker takes preview passes: its ffmpeg lists what a
-    /// stills pass needs. Independent of disc reading.
-    fn makes_previews(&self, f: &Facts) -> bool {
-        f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.capabilities.makes_previews())
-    }
-
-    /// Whether this worker reads menu text: its ffmpeg is Scryer's build
-    /// with the `ocr` filter, which holds the language data. The pass runs
-    /// on the preview resource; making previews is not needed for it.
-    fn reads_menu_text(&self, f: &Facts) -> bool {
-        f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.fork.is_some() && x.capabilities.reads_menu_text())
-    }
-
-    /// Whether it also reads the words painted into a menu page's video.
-    fn reads_menu_frames(&self, f: &Facts) -> bool {
-        self.reads_menu_text(f) && f.probed.ffmpeg.as_ref().is_some_and(|x| x.capabilities.reads_menu_frames())
+    /// Why this worker does not do disc and menu work now: it needs Scryer's
+    /// own ffmpeg ([`Ffmpeg::does_disc_and_menu_work`]).
+    fn disc_work_refusal(&self, f: &Facts) -> Option<JobRefusal> {
+        match &f.probed.ffmpeg {
+            None => Some(JobRefusal::ResourceUnavailable),
+            Some(ffmpeg) if ffmpeg.does_disc_and_menu_work() => None,
+            Some(_) => Some(JobRefusal::FfmpegBuild),
+        }
     }
 
     pub async fn checkin(&self) -> CheckIn {
@@ -747,9 +791,6 @@ impl Worker {
             status,
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             trials: true,
-            previews: self.makes_previews(&f),
-            menu_text: self.reads_menu_text(&f),
-            menu_frames: self.reads_menu_frames(&f),
             optical: self.drive_status(f.optical.clone()),
             optical_off: self.inventory.is_none(),
             key_files_held: self.key_files_held(),
@@ -1266,37 +1307,7 @@ impl Worker {
     /// Report a pass that did not start: `PassNotHeld`, or `PassRefused`
     /// for a malformed push.
     fn not_started(&self, job: String, run: u32, end: PassEnd) {
-        let report = PassReport {
-            end,
-            detail: String::new(),
-            exit_code: None,
-            wall_ms: 0,
-            peak_scratch_bytes: 0,
-            cache: Default::default(),
-            problems: vec![],
-            guard: None,
-            guard_filter: None,
-            guard_stream: None,
-            source: None,
-            attachments: None,
-            ran: None,
-            fault: None,
-            hashes_unverified: false,
-            carried: None,
-            fields: None,
-            reader: None,
-            tried: vec![],
-            read_cause: None,
-            unreadable: vec![],
-            title_scan: None,
-            menu_text: None,
-            titles: vec![],
-            kept: None,
-            accepted: vec![],
-            menu_clips: None,
-            title: None,
-            phases: vec![],
-        };
+        let report = unfinished(end);
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
             let _ = link.post_json(&Route::Report { job, run }, &report, SMALL_ANSWER).await;
@@ -1404,11 +1415,7 @@ impl Worker {
             Push::Job { job, handle, size, prefetch, slice_units, resource, drive, kept, title } => {
                 let supported = match drive.as_ref() {
                     None => match resource.as_deref().unwrap_or(ENCODER) {
-                        ENCODER => true,
-                        PREVIEW => {
-                            let f = self.facts.locked();
-                            self.makes_previews(&f) || self.reads_menu_text(&f)
-                        }
+                        ENCODER | PREVIEW => true,
                         _ => false,
                     },
                     Some(source) => {
@@ -1423,13 +1430,19 @@ impl Worker {
                     return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
                 }
                 let resource = resource.as_deref().unwrap_or(ENCODER);
+                if drive.is_some() || resource == PREVIEW {
+                    let refusal = self.disc_work_refusal(&self.facts.locked());
+                    if let Some(reason) = refusal {
+                        return self.notify(Notice::JobRefused { job, reason, held: None });
+                    }
+                }
                 self.take_job(resource, job, drive, kept.map(|kept| (kept, title.map(|t| *t))), handle, size, &prefetch, slice_units, &att).await;
             }
             Push::Eject { request, drive, generation } => {
                 let result = self.eject(drive, generation).await;
                 self.notify(Notice::ejected(request, result));
             }
-            Push::Pass { job, run, spec, keep_from, mapped, resume, title } => {
+            Push::Pass { job, run, spec, keep_from, mapped, resume, title, menu_language } => {
                 let held = self.held.locked().job(&job);
                 let Some(h) = held.filter(|h| !h.cancel.is_cancelled()) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -1439,13 +1452,18 @@ impl Worker {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
                     return self.not_started(job, run, PassEnd::PassNotHeld);
                 }
+                // An earlier pass gave the drive up while it drew the menu.
+                if !self.take_drive_back(&h) {
+                    self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a drive another job has taken");
+                    return self.not_started(job, run, PassEnd::PassNotHeld);
+                }
                 h.run.send_replace(Some(run));
                 if let Some(cache) = h.source.cache() {
                     cache.set_hold_byte(keep_from);
                 }
                 self.passes.send_modify(|n| *n += 1);
                 let me = self.clone();
-                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume, title).await });
+                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume, title, menu_language).await });
             }
             Push::Cancel { job } => {
                 self.drop_job(&job).await;
@@ -1621,6 +1639,10 @@ impl Worker {
     ) {
         if self.ledger.locked().is_parked(&job) {
             self.log.job(Level::Warn, "worker::job", &job, None, "this job is parked on this worker until the operator releases it; push ignored");
+            return;
+        }
+        // Its menu is being drawn with the drive given up: it goes on.
+        if drive.as_ref().is_some_and(|drive| self.drawing_menu_of(&job, drive).is_some()) {
             return;
         }
         let now = {
@@ -1893,7 +1915,17 @@ impl Worker {
     /// the job on this worker. The pass runs as its own task: a panic in it
     /// is reported, counted against the job, and drops the job (see
     /// [`Self::panicked`]). Called with the pass counted in `passes`.
-    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec, mapped: Option<MappedSource>, resume: Option<Resume>, title: Option<TitleUse>) {
+    #[allow(clippy::too_many_arguments)]
+    async fn pass(
+        self: Arc<Self>,
+        h: Arc<HeldJob>,
+        run: u32,
+        spec: PassSpec,
+        mapped: Option<MappedSource>,
+        resume: Option<Resume>,
+        title: Option<TitleUse>,
+        menu_language: Option<DiscLanguage>,
+    ) {
         let ends_job = spec.kind != PassKind::TitleBuild;
         if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
             self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
@@ -1906,37 +1938,7 @@ impl Worker {
         let reading: Arc<Mutex<Option<Reading>>> = Arc::default();
         let left = reading.clone();
         let outcome = panicguard::run(async move {
-            let mut report = PassReport {
-                end: PassEnd::PassWorkerError,
-                detail: String::new(),
-                exit_code: None,
-                wall_ms: 0,
-                peak_scratch_bytes: 0,
-                cache: Default::default(),
-                problems: vec![],
-                guard: None,
-                guard_filter: None,
-                guard_stream: None,
-                source: None,
-                attachments: None,
-                ran: None,
-                fault: None,
-                hashes_unverified: false,
-                carried: None,
-                fields: None,
-                reader: None,
-                tried: vec![],
-                read_cause: None,
-                unreadable: vec![],
-                title_scan: None,
-                menu_text: None,
-                titles: vec![],
-                kept: None,
-                accepted: vec![],
-                menu_clips: None,
-                title: None,
-                phases: vec![],
-            };
+            let mut report = unfinished(PassEnd::PassWorkerError);
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(started) = me.injected_fault(&hh.job) {
                 started.notify_one();
@@ -1944,7 +1946,7 @@ impl Worker {
                 report.end = PassEnd::PassCancelled;
                 return report;
             }
-            me.run_pass(&hh, run, &spec, (mapped, resume, title), &d, &mut report, &left).await;
+            me.run_pass(&hh, run, &spec, (mapped, resume, title, menu_language), &d, &mut report, &left).await;
             report
         })
         .await;
@@ -1985,6 +1987,7 @@ impl Worker {
                 kept: None,
                 accepted: vec![],
                 menu_clips: None,
+                menu_pages: None,
                 title: None,
                 phases: vec![],
             },
@@ -2176,6 +2179,7 @@ impl Worker {
             kept: None,
             accepted: vec![],
             menu_clips: None,
+            menu_pages: None,
             title: None,
             phases: vec![],
         }
@@ -2252,11 +2256,21 @@ impl Worker {
         h: &Arc<HeldJob>,
         run: u32,
         spec: &PassSpec,
-        (mapped, resume, title_use): (Option<MappedSource>, Option<Resume>, Option<TitleUse>),
+        (mapped, resume, title_use, menu_language): (Option<MappedSource>, Option<Resume>, Option<TitleUse>, Option<DiscLanguage>),
         dir: &Path,
         report: &mut PassReport,
         left: &Mutex<Option<Reading>>,
     ) {
+        // The build may have changed since the job was taken.
+        if checkin::is_disc_and_menu_work(spec.kind) {
+            let refusal = self.disc_work_refusal(&self.facts.locked());
+            if refusal.is_some() {
+                report.end = PassEnd::PassRefused;
+                report.guard = Some(scryer_transcode_command::codes::FFMPEG_BUILD.into());
+                report.detail = "disc and menu work needs Scryer's own ffmpeg build, and this worker has another, or none\n".into();
+                return;
+            }
+        }
         match &h.source {
             JobSource::Drive(source) => {
                 let mut reading = None;
@@ -2267,7 +2281,7 @@ impl Worker {
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run, report).await,
-                        PassKind::DiscMenuClips => self.fetch_menu_clips(h, source, run, dir, report).await,
+                        PassKind::DiscMenuClips => self.menu_ahead(h, run, source, menu_language.clone(), dir, report).await,
                         PassKind::DiscRead => match &spec.disc_read {
                             Some(read) => self.read_disc(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
@@ -2288,6 +2302,9 @@ impl Worker {
                         | PassKind::Unknown => PassEnd::PassRefused,
                     }
                 };
+                if matches!(spec.kind, PassKind::DiscRead | PassKind::DiscTitleRead) {
+                    self.menu_after_read(h, run, source, spec, menu_language, dir, reading.as_ref(), report).await;
+                }
                 report.kept = reading.as_mut().map(|r| r.ended(report.end));
                 if let Some(reading) = reading.as_mut() {
                     report.accepted = self.said_of_accepted(h, run, reading).await;
@@ -3412,6 +3429,7 @@ async fn measure_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scryer_transcode_command::ForkLevel;
 
     struct NoSource;
     impl SourceRead for NoSource {
@@ -3588,35 +3606,36 @@ mod tests {
             notices.feed(&rx.recv().await.unwrap());
             assert_eq!(notices.next_notice().unwrap(), Some(Notice::ejected("request".into(), Err(EjectRefusal::Disabled))));
             let checkin = worker.checkin().await;
-            assert!(checkin.optical.is_none() && checkin.optical_off && !checkin.previews);
+            assert!(checkin.optical.is_none() && checkin.optical_off);
             assert_eq!(checkin.status.job, JobState::Running { job: "encode".into(), run: None });
             assert_eq!(checkin.status.jobs, [checkin.status.job]);
             assert_eq!(worker.caches.locked().len(), 1);
-            // An ffmpeg that lists what stills need makes previews, with disc
-            // reading off, and the preview resource then takes a job.
-            let mut ffmpeg = Ffmpeg::missing(checkin::FfmpegSource::Path);
-            ffmpeg.found = true;
-            let c = &mut ffmpeg.capabilities;
-            c.filters = scryer_transcode_command::STILL_FILTERS.iter().map(|f| f.to_string()).collect();
-            c.encoders = [scryer_transcode_command::STILL_ENCODER, scryer_transcode_command::STILL_PART_ENCODER]
-                .iter()
-                .map(|e| checkin::CodecEntry { name: e.to_string(), ..Default::default() })
-                .collect();
-            c.muxers = scryer_transcode_command::STILL_MUXERS.iter().map(|m| m.to_string()).collect();
-            worker.facts.locked().probed.ffmpeg = Some(ffmpeg.clone());
-            let checkin = worker.checkin().await;
-            assert!(checkin.previews && checkin.optical_off);
+            // Any other build does no preview, and neither does an older one
+            // of Scryer's own.
+            let of = |found, fork: Option<u32>| Ffmpeg { found, fork: fork.map(ForkLevel), ..Ffmpeg::missing(checkin::FfmpegSource::Path) };
+            let level = ForkLevel::DISC_AND_MENU_WORK.0;
+            for (name, ffmpeg) in [("missing", of(false, None)), ("outside", of(true, None)), ("older", of(true, Some(level - 1)))] {
+                worker.facts.locked().probed.ffmpeg = Some(ffmpeg);
+                worker.on_job_push(job(name, Some(PREVIEW), None), Bytes::new()).await;
+                notices.feed(&rx.recv().await.unwrap());
+                assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: name.into(), reason: JobRefusal::FfmpegBuild, held: None }));
+            }
+            // At the level it does, with disc reading off.
+            worker.facts.locked().probed.ffmpeg = Some(of(true, Some(level)));
             worker.on_job_push(job("still", Some(PREVIEW), None), Bytes::new()).await;
-            assert_eq!(worker.held.locked().job("still").map(|h| h.job.clone()).as_deref(), Some("still"));
+            let held = worker.held.locked().job("still").expect("the job is held");
             assert_eq!(worker.caches.locked().len(), 2);
+            // The build changed after the job was taken: its passes are not
+            // run.
+            worker.facts.locked().probed.ffmpeg = Some(of(true, None));
+            for kind in ["stills", "disc_navigation", "title_build"] {
+                let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": kind})).unwrap();
+                let mut report = unfinished(PassEnd::PassWorkerError);
+                worker.run_pass(&held, 1, &spec, (None, None, None, None), &dir.join("run"), &mut report, &Mutex::default()).await;
+                let refused = (PassEnd::PassRefused, Some(scryer_transcode_command::codes::FFMPEG_BUILD));
+                assert_eq!((report.end, report.guard.as_deref()), refused, "{kind}");
+            }
             worker.drop_job("still").await;
-            // Without one of them, it does not.
-            ffmpeg.capabilities.muxers.clear();
-            worker.facts.locked().probed.ffmpeg = Some(ffmpeg);
-            assert!(!worker.checkin().await.previews);
-            worker.on_job_push(job("still-2", Some(PREVIEW), None), Bytes::new()).await;
-            notices.feed(&rx.recv().await.unwrap());
-            assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: "still-2".into(), reason: JobRefusal::ResourceUnavailable, held: None }));
             worker.drop_job("encode").await;
             stop.cancel();
         })
@@ -3662,7 +3681,7 @@ mod tests {
                 worker.take_job(resource, job.into(), None, None, job.into(), 1, &[], None, &Bytes::new()).await;
                 let started = Arc::new(Notify::new());
                 crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-                let pass = Push::Pass { title: None, job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
+                let pass = Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
                 worker.on_job_push(pass, Bytes::new()).await;
                 started.notified().await;
                 let run_dir = worker.job_dir(job).join(format!("run-{run}"));
@@ -3739,7 +3758,7 @@ mod tests {
             worker.take_job(ENCODER, "encode".into(), None, None, "first".into(), 1, &[], None, &Bytes::new()).await;
             let started = Arc::new(Notify::new());
             crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-            let pass = Push::Pass { title: None, job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
+            let pass = Push::Pass { menu_language: None, title: None, job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
             worker.on_job_push(pass, Bytes::new()).await;
             started.notified().await;
             let first = worker.held.locked().job("encode").unwrap();

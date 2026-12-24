@@ -528,8 +528,13 @@ impl TestCore {
                 }
             }
             Push::Pass { job, run, spec, resume, .. } if spec.kind.is_drive() => {
+                // What the pages of the disc's menu may add to the job.
+                let pages = {
+                    let checkin = self.shared.checkin.lock().unwrap();
+                    checkin.as_ref().and_then(|c| c.optical.as_ref()).map_or(0, scryer_transcode_link::accept::menu_pages_room)
+                };
                 if let Some(read) = &spec.disc_read {
-                    let output_budget = read.files.iter().map(|f| f.length).sum();
+                    let output_budget = read.files.iter().map(|f| f.length).sum::<u64>() + pages;
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
@@ -539,25 +544,24 @@ impl TestCore {
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: 0 });
                 }
                 if let Some(read) = &spec.title_read {
-                    let output_budget = read.titles.iter().map(|t| t.max_bytes).sum();
+                    let output_budget = read.titles.iter().map(|t| t.max_bytes).sum::<u64>() + pages;
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
                 if spec.kind == scryer_transcode_command::PassKind::DiscMenuClips {
                     self.shared.end_job(&worker, job);
-                    let output_budget = scryer_transcode_link::menu_clips::MAX_MENU_CLIPS_BYTES;
-                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: pages });
                 }
                 let c = self.shared.checkin.lock().unwrap();
                 // A read that stays with the worker sends nothing but its report.
                 if let Some(resume) = resume.filter(|r| !r.hold) {
                     let fingerprint = self.shared.discs.lock().unwrap().get(job).copied();
                     let read = fingerprint.and_then(|f| ReadId::of(&f, spec)).ok_or_else(|| anyhow::anyhow!("no disc to resume"))?;
-                    let optical = c.as_ref().and_then(|c| c.optical.as_ref());
+                    let offered = c.as_ref().and_then(|c| Some((c.optical.as_ref()?, &c.ffmpeg)));
                     let leases = &self.shared.leases;
-                    let granted = optical.is_some_and(|o| match resume.menu_first {
-                        true => leases.allow_menu_first_read(&worker, job, *run, spec, o),
-                        false => leases.allow_resumed_read(&worker, job, *run, spec, o),
+                    let granted = offered.is_some_and(|(o, ffmpeg)| match resume.menu_first {
+                        true => leases.allow_menu_first_read(&worker, job, *run, spec, o, ffmpeg),
+                        false => leases.allow_resumed_read(&worker, job, *run, spec, o, ffmpeg),
                     });
                     anyhow::ensure!(granted, "resumed read was not granted");
                     self.shared.disc_reads.lock().unwrap().insert((job.clone(), *run), read);
@@ -576,7 +580,10 @@ impl TestCore {
             }
             Push::Pass { job, run, spec, .. } => {
                 match spec.kind {
-                    scryer_transcode_command::PassKind::TitleBuild => self.shared.leases.allow_title_build(&worker, job, *run),
+                    scryer_transcode_command::PassKind::TitleBuild => {
+                        let c = self.shared.checkin.lock().unwrap();
+                        c.as_ref().is_some_and(|c| self.shared.leases.allow_title_build(&worker, job, *run, &c.ffmpeg))
+                    }
                     _ => self.shared.leases.allow_run(&worker, job, *run),
                 };
             }

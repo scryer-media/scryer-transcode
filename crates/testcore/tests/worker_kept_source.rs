@@ -20,6 +20,7 @@ use scryer_transcode_link::kept_title::{KeptTitle, PhaseCheck, PhaseFound, Title
 use scryer_transcode_link::messages::{DriveSource, PassEnd, PassReport, Push, SourceMode};
 use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, require, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::{disc_ffmpeg, disc_ffmpeg_of};
 use scryer_transcode_worker::config::{FakeFaults, FakeReader, WorkerConfig};
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
@@ -91,7 +92,7 @@ impl Rig {
         fs::write(slot.join(FIRST), &first).unwrap();
         fs::write(slot.join(SECOND), SECOND_DATA).unwrap();
         let core = TestCore::start().await.unwrap();
-        let ffmpeg = if ffmpeg { ffmpeg_under_test().unwrap() } else { dir.join("missing-ffmpeg") };
+        let ffmpeg = if ffmpeg { disc_ffmpeg_of(&dir, &ffmpeg_under_test().unwrap()) } else { disc_ffmpeg(&dir) };
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
         cfg.optical.enabled = true;
         cfg.optical.fake = Some(slot);
@@ -125,6 +126,7 @@ impl Rig {
             .core
             .wait_for(LIMIT, |e| match e {
                 Event::CheckIn(c) if !c.status.health.iter().any(|p| p.code == scryer_transcode_link::checkin::ProblemCode::Probing) => {
+                    assert!(c.ffmpeg.does_disc_and_menu_work());
                     let optical = c.optical?;
                     assert!(optical.hold_reads);
                     optical.drives.into_iter().find(|d| d.state == DriveState::Ready)
@@ -151,7 +153,7 @@ impl Rig {
         self.core.set_retain(vec![job.clone()]);
         self.core.push(&push, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, &job).await.expect("the job is held");
-        self.core.push(&Push::Pass { title: None, job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[]).await.unwrap();
+        self.core.push(&Push::Pass { menu_language: None, title: None, job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[]).await.unwrap();
     }
 
     /// A drive job with the rig's drive pass, to its report.
@@ -448,7 +450,7 @@ impl Rig {
 
     /// One pass of a job that stays held.
     async fn run(&self, job: &str, run: u32, spec: PassSpec, title: Option<TitleUse>) -> Answer {
-        self.core.push(&Push::Pass { title, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }, &[]).await.unwrap();
+        self.core.push(&Push::Pass { menu_language: None, title, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }, &[]).await.unwrap();
         let mut uploads = Vec::new();
         let report = self
             .core

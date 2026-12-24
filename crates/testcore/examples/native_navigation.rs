@@ -7,6 +7,7 @@ use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::messages::{DriveSource, PassEnd, Push};
 use scryer_transcode_link::navigation::decode;
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::disc_ffmpeg;
 use scryer_transcode_worker::config::WorkerConfig;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
@@ -25,7 +26,7 @@ async fn navigate() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("native-navigation-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let core = TestCore::start().await?;
-    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
     cfg.optical.enabled = true;
     cfg.optical.drives = vec![std::env::args_os().nth(1).context("missing device")?.into()];
     cfg.scratch_floor_bytes = 0;
@@ -36,7 +37,7 @@ async fn navigate() -> Result<()> {
     let runner = tokio::spawn(worker.run());
     let drive = core
         .wait_for(LIMIT, |e| match e {
-            Event::CheckIn(c) => c.optical?.drives.into_iter().next(),
+            Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => c.optical?.drives.into_iter().next(),
             _ => None,
         })
         .await
@@ -55,6 +56,7 @@ async fn navigate() -> Result<()> {
         slice_units: None,
     };
     let pass = Push::Pass {
+        menu_language: None,
         title: None,
         job: "nav".into(),
         run: 1,

@@ -117,7 +117,7 @@ async fn a_pass_report_names_the_command_and_the_ffmpeg_that_ran_it() {
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
+    core.push(&Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
         .await
         .unwrap();
     let report: Box<PassReport> = core

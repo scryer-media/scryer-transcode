@@ -4,9 +4,7 @@ use super::*;
 use crate::client::UploadError;
 use crate::config::OpticalConfig;
 use scryer_transcode_link::checkin::{DriveState, Optical};
-use scryer_transcode_link::menu_clips::MenuClipsReason;
-use scryer_transcode_optical::menu_clips::{FetchEnd, Fetched, LibraryFetcher, MenuClipFetcher};
-use scryer_transcode_optical::reader::PRE_COPY_STALL;
+use scryer_transcode_optical::menu_clips::{LibraryFetcher, MenuClipFetcher};
 use scryer_transcode_optical::reader::freemkv::HandedKeys;
 use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 
@@ -161,7 +159,7 @@ impl Worker {
         let mut optical = optical?;
         let jobs = self.held.locked();
         for drive in &mut optical.drives {
-            if drive.state == DriveState::Ready && jobs.by_resource.contains_key(&format!("drive:{}", drive.id)) {
+            if drive.state == DriveState::Ready && jobs.by_resource.contains_key(&super::menu_work::drive_key(&drive.id)) {
                 drive.state = DriveState::Reading;
             }
         }
@@ -170,7 +168,7 @@ impl Worker {
 
     pub(super) async fn eject(&self, drive: String, generation: u64) -> Result<(), EjectRefusal> {
         let inv = self.inventory.clone().ok_or(EjectRefusal::Disabled)?;
-        if self.held.locked().by_resource.contains_key(&format!("drive:{drive}")) {
+        if self.held.locked().by_resource.contains_key(&super::menu_work::drive_key(&drive)) {
             return Err(EjectRefusal::DriveBusy);
         }
         let result = tokio::task::spawn_blocking(move || inv.eject(&drive, generation)).await.map_err(|_| EjectRefusal::DriveNotFound)?;
@@ -202,65 +200,9 @@ impl Worker {
         self.send_frame(h, run, LOG, Target::Navigation { run }, data, Why::NavigationUpload, report).await
     }
 
-    /// Fetch the files the disc's menu is drawn or run from, ahead of any
-    /// read, and send them as a file of their own. A pass that could bring
-    /// only the clips is done, and its report says why.
-    pub(super) async fn fetch_menu_clips(&self, h: &HeldJob, source: &DriveSource, run: u32, dir: &std::path::Path, report: &mut PassReport) -> PassEnd {
-        const LOG: &str = "worker::optical::menu";
-        let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
-        let (Some(fetcher), Some(fingerprint)) = (inv.menu_clips(), source.fingerprint) else { return PassEnd::PassRefused };
-        let of = source.clone();
-        let work = Work::blocking(move |_| inv.prepare_menu_clips(&of));
-        let ready = self.supervise_work(h, "the drive's check before its menu clips", work, &CancellationToken::new(), None, || [0, 0]).await;
-        let target = match ready.flatten() {
-            Ok(target) => target,
-            Err(end) => {
-                self.ended_without_reader(h, run, LOG, end, Why::DriveCheck { end }, report);
-                return end;
-            }
-        };
-        // The helper's frame and its record are written there.
-        let folder = dir.to_path_buf();
-        match tokio::task::spawn_blocking(move || private_dir(&folder)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let end = PassEnd::PassScratchLow;
-                self.ended_without_reader(h, run, LOG, end, Why::Folder(e.kind()), report);
-                return end;
-            }
-            Err(_) => return PassEnd::PassWorkerError,
-        }
-        // The fetch has a bound of its own, far below this one.
-        let work = Work::task(|stop| fetcher.fetch(&target, fingerprint, dir, stop));
-        let fetched = self.supervise_work(h, "the fetch of the disc's menu clips", work, &CancellationToken::new(), Some(PRE_COPY_STALL), || [0, 0]).await;
-        let Fetched { result, left_out, said } = match fetched {
-            Ok(fetched) => fetched,
-            Err(end) => return end,
-        };
-        for line in super::read::said_lines(&said) {
-            self.log.job(Level::Info, LOG, &h.job, Some(run), line);
-        }
-        match result {
-            Ok(frame) => {
-                let end = self.send_frame(h, run, LOG, Target::MenuClips { run }, Bytes::from(frame), Why::MenuClipsUpload, report).await;
-                if let (PassEnd::PassDone, Some(fault)) = (end, left_out) {
-                    report.menu_clips = Some(MenuClipsReason::Known(fault));
-                    self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's Java menu files were not sent: {}", fault.code()));
-                }
-                end
-            }
-            Err(FetchEnd::Pass(end)) => end,
-            Err(FetchEnd::Fault(fault)) => {
-                report.menu_clips = Some(MenuClipsReason::Known(fault));
-                self.log_why(h, run, LOG, Level::Warn, format!("the disc's menu clips were not fetched: {}", fault.code()), report);
-                fault.end()
-            }
-        }
-    }
-
     /// Send `data`, the whole of what a pass made, as `target`.
     #[allow(clippy::too_many_arguments)]
-    async fn send_frame(
+    pub(super) async fn send_frame(
         &self,
         h: &HeldJob,
         run: u32,
@@ -284,9 +226,9 @@ impl Worker {
         }
     }
 
-    // Navigation and menu clips are already bounded and in memory.
+    // Navigation and menu pages are already bounded and in memory.
     // Reuse slices directly, without creating a second copy in scratch.
-    async fn upload_bytes(&self, h: &HeldJob, target: Target, data: Bytes) -> Result<(), UploadError> {
+    pub(super) async fn upload_bytes(&self, h: &HeldJob, target: Target, data: Bytes) -> Result<(), UploadError> {
         let limit = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
         let mut crc = crc64(&[]);
         for start in (0..data.len()).step_by(UPLOAD_BLOCK) {
@@ -423,6 +365,68 @@ mod tests {
         })
         .await
         .expect("idle drive refresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A disc is read only with Scryer's own ffmpeg at the level that work
+    /// needs, and ejected with any.
+    #[tokio::test]
+    async fn a_drive_job_needs_scryers_ffmpeg_and_an_eject_does_not() {
+        use scryer_transcode_command::ForkLevel;
+        use scryer_transcode_link::checkin::FfmpegSource;
+        use scryer_transcode_link::messages::NoticeReader;
+
+        let dir = crate::testutil::temp("drive-build");
+        let slot = dir.join("slot");
+        std::fs::create_dir_all(slot.join("BDMV")).unwrap();
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.enabled = true;
+        cfg.optical.fake = Some(slot);
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            *worker.notices.locked() = Some(tx);
+            let mut notices = NoticeReader::default();
+            let inv = worker.inventory.clone().unwrap();
+            worker.refresh_inventory(&inv).await;
+            let drive = worker.facts.locked().optical.as_ref().unwrap().drives[0].clone();
+            assert_eq!(drive.state, DriveState::Ready);
+            let source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
+            let job = |name: &str| Push::Job {
+                title: None,
+                kept: None,
+                job: name.into(),
+                resource: Some(super::super::menu_work::drive_key(&source.drive)),
+                handle: String::new(),
+                size: 0,
+                prefetch: vec![],
+                slice_units: None,
+                drive: Some(source.clone()),
+            };
+            let of = |fork: Option<u32>| Ffmpeg { found: true, fork: fork.map(ForkLevel), ..Ffmpeg::missing(FfmpegSource::Path) };
+            let level = ForkLevel::DISC_AND_MENU_WORK.0;
+            for (name, ffmpeg, reason) in [
+                ("probing", None, JobRefusal::ResourceUnavailable),
+                ("outside", Some(of(None)), JobRefusal::FfmpegBuild),
+                ("older", Some(of(Some(level - 1))), JobRefusal::FfmpegBuild),
+            ] {
+                worker.facts.locked().probed.ffmpeg = ffmpeg;
+                worker.on_job_push(job(name), Bytes::new()).await;
+                notices.feed(&rx.recv().await.unwrap());
+                assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: name.into(), reason, held: None }));
+            }
+            worker.on_job_push(Push::Eject { drive: drive.id.clone(), generation: drive.generation, request: "out".into() }, Bytes::new()).await;
+            notices.feed(&rx.recv().await.unwrap());
+            assert!(matches!(notices.next_notice().unwrap(), Some(Notice::Ejected { request, ok: true, .. }) if request == "out"));
+            worker.refresh_inventory(&inv).await;
+            worker.facts.locked().probed.ffmpeg = Some(of(Some(level)));
+            worker.on_job_push(job("taken"), Bytes::new()).await;
+            assert!(worker.held.locked().job("taken").is_some());
+            stop.cancel();
+        })
+        .await
+        .expect("each push was answered");
         let _ = std::fs::remove_dir_all(dir);
     }
 

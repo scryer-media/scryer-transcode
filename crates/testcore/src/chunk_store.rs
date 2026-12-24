@@ -309,11 +309,16 @@ mod tests {
                 readers: vec![],
                 drives: vec![],
                 menu_clips: false,
-                java_menu: false,
+                menu_pages: false,
                 hold_reads: false,
                 title_builds: None,
             };
-            assert!(self.leases.allow_resumed_read(W, "job", 0, &spec, &optical));
+            let ffmpeg = scryer_transcode_link::checkin::Ffmpeg {
+                found: true,
+                fork: Some(scryer_transcode_command::ForkLevel::DISC_AND_MENU_WORK),
+                ..scryer_transcode_link::checkin::Ffmpeg::missing(scryer_transcode_link::checkin::FfmpegSource::Bundled)
+            };
+            assert!(self.leases.allow_resumed_read(W, "job", 0, &spec, &optical, &ffmpeg));
         }
 
         fn target(&self) -> Target {

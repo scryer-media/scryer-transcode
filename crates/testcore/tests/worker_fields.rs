@@ -121,7 +121,7 @@ async fn push_pass(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) {
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { title: None, job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { menu_language: None, title: None, job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
 }
 
 /// The report of `job`'s run 0, and every file it uploaded.

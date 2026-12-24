@@ -21,6 +21,7 @@ use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::disc_ffmpeg;
 use scryer_transcode_worker::config::{FakeReader, KeyHome, MakeMkv, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
@@ -113,11 +114,12 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, spec: PassSpec) -> Push {
-    Push::Pass { title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+    Push::Pass { menu_language: None, title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
 }
 
 fn resumed(job: &str, spec: PassSpec) -> Push {
     Push::Pass {
+        menu_language: None,
         title: None,
         job: job.into(),
         run: 1,
@@ -183,7 +185,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
     let exe = stand_in(dir, slot.to_str().unwrap());
 
     let core = TestCore::start().await.unwrap();
-    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(dir));
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
     cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::MakeMkv)]);
@@ -200,7 +202,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
     // Check-in: MakeMKV, able to read titles.
     let drive = core
         .wait_for(LIMIT, |e| match e {
-            Event::CheckIn(c) => {
+            Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => {
                 let optical = c.optical?;
                 assert!(optical.readers.iter().any(|r| r.kind == ReaderKind::MakeMkv && r.title_read));
                 assert!(optical.title_read());

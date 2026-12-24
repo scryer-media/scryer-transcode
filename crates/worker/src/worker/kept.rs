@@ -206,6 +206,11 @@ pub(super) struct KeptFile {
     pub map: Arc<ChunkMap>,
 }
 
+/// Where the data of file `index` of the read kept in `dir` is.
+pub(super) fn data_path(dir: &Path, index: u32) -> PathBuf {
+    dir.join(data_name(index))
+}
+
 fn data_name(index: u32) -> String {
     format!("f{index}")
 }

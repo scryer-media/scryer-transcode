@@ -17,6 +17,7 @@ use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, 
 use scryer_transcode_testcore::avif::Avif;
 use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::{disc_ffmpeg, disc_ffmpeg_of};
 use scryer_transcode_worker::config::WorkerConfig;
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
@@ -84,7 +85,7 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, run: u32, spec: PassSpec) -> Push {
-    Push::Pass { title: None, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+    Push::Pass { menu_language: None, title: None, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
 }
 
 /// Every upload of `job` until its report.
@@ -166,7 +167,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
 
     let core = TestCore::start().await.unwrap();
     let scratch = dir.join("scratch");
-    let ffmpeg = ffmpeg_under_test().filter(|_| can_preview).unwrap_or_else(|| dir.join("missing-ffmpeg"));
+    let ffmpeg = ffmpeg_under_test().filter(|_| can_preview).map_or_else(|| disc_ffmpeg(&dir), |real| disc_ffmpeg_of(&dir, &real));
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), ffmpeg);
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
@@ -181,14 +182,14 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let runner = tokio::spawn(worker.clone().run());
 
     // Check-in: the drive, ready, and the reader.
-    let (drive, previews) = core
+    let drive = core
         .wait_for(LIMIT, |e| match e {
-            Event::CheckIn(c) => {
+            Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => {
                 let optical = c.optical?;
                 let reader = optical.readers.iter().find(|r| r.kind == ReaderKind::FreeMkv)?;
                 assert!(reader.ready);
                 assert_eq!(reader.version.as_deref(), Some("synthetic-fixture"));
-                optical.drives.into_iter().find(|d| d.state == DriveState::Ready).map(|d| (d, c.previews))
+                optical.drives.into_iter().find(|d| d.state == DriveState::Ready)
             }
             _ => None,
         })
@@ -270,7 +271,6 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
 
     // Previews of what was read, where the ffmpeg under test can make them.
     if can_preview {
-        assert!(previews, "the worker offers previews on an ffmpeg that can make them");
         let data = Bytes::from(uploads[0].1.clone());
         let source = Some(Source { format: SourceFormat::Mpegts, seek_cs: 0, probe: None, video_codec: None });
         let mut stills = PassSpec { source: source.clone(), ..spec(PassKind::Stills) };

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -15,14 +15,18 @@ use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
 use scryer_transcode_link::error::ErrorKind;
 use scryer_transcode_link::log::Level;
-use scryer_transcode_link::menu_clips::{self, MenuClipsFault, MenuClipsReason};
+use scryer_transcode_link::menu_clips::{MenuClipsFault, MenuClipsReason};
+use scryer_transcode_link::menu_pages::{
+    self, DiscLanguage, DrawnTargetKind, MenuPages, MenuPagesFault, MenuPagesKind, MenuPagesPartial, MenuPagesSource, MenuPagesState,
+};
 use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, Push, ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
 use scryer_transcode_testcore::chunk_store::Stored;
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{ChunkSeen, Event, TestCore};
-use scryer_transcode_worker::config::menu_fixture::{EPISODE_CLIP, MENU_CLIP, menu_clip, menu_disc};
-use scryer_transcode_worker::config::{FakeFaults, FakeGate, FakeMenuClips, FakeReader, WorkerConfig};
+use scryer_transcode_testcore::standin::disc_ffmpeg;
+use scryer_transcode_worker::config::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu_disc, menu_clip, menu_disc};
+use scryer_transcode_worker::config::{FakeFaults, FakeGate, FakeMenuClips, FakeReader, JavaFiles, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
@@ -32,6 +36,23 @@ use tokio_util::sync::CancellationToken;
 
 mod common;
 use common::scratch_let_go;
+mod java_program;
+
+/// What the shared assembler puts a disc's files in.
+mod disc {
+    #[derive(Default)]
+    pub struct MemoryDisc(pub Vec<(String, Vec<u8>)>);
+
+    impl MemoryDisc {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn insert(&mut self, path: impl Into<String>, bytes: Vec<u8>) {
+            self.0.push((path.into(), bytes));
+        }
+    }
+}
 
 const LIMIT: Duration = Duration::from_secs(180);
 const SECOND: &str = "BDMV/STREAM/00002.m2ts";
@@ -60,6 +81,10 @@ struct Rig {
     reads: Arc<AtomicU64>,
     source: DriveSource,
     spec: PassSpec,
+    menu_language: Option<DiscLanguage>,
+    /// The frames of menu pages that came up to a report, apart from the
+    /// files of the pass.
+    pages: Mutex<Vec<Vec<u8>>>,
 }
 
 fn spec(kind: PassKind, disc_read: Option<DiscRead>) -> PassSpec {
@@ -113,7 +138,7 @@ impl Rig {
             fs::write(slot.join(path), data).unwrap();
         }
         let core = TestCore::start().await.unwrap();
-        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
         cfg.optical.enabled = true;
         cfg.optical.fake = Some(slot);
         let reads = readers[0].runs.clone();
@@ -125,7 +150,7 @@ impl Rig {
         cfg.core = Some(core.addr.to_string());
         cfg.enrol = Some(core.enrolment());
         let source = DriveSource { drive: String::new(), generation: 0, fingerprint: None };
-        let mut rig = Self { core, dir, cfg, running: None, reads, source, spec: spec(PassKind::DiscNavigation, None) };
+        let mut rig = Self { core, dir, cfg, running: None, reads, source, spec: spec(PassKind::DiscNavigation, None), menu_language: None, pages: Mutex::default() };
         rig.start().await;
         let (report, uploads) = rig.run("nav", None).await;
         assert_eq!(report.end, PassEnd::PassDone);
@@ -143,7 +168,7 @@ impl Rig {
         let drive = self
             .core
             .wait_for(LIMIT, |e| match e {
-                Event::CheckIn(c) => {
+                Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => {
                     let optical = c.optical?;
                     assert!(optical.resume_reads);
                     optical.drives.into_iter().find(|d| d.state == DriveState::Ready)
@@ -180,7 +205,7 @@ impl Rig {
         self.core.set_retain(vec![job.into()]);
         self.core.push(&drive, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, job).await.expect("the job is held");
-        let pass = Push::Pass { title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
+        let pass = Push::Pass { menu_language: self.menu_language, title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume, spec: Box::new(self.spec.clone()) };
         self.core.push(&pass, &[]).await.unwrap();
     }
 
@@ -197,7 +222,10 @@ impl Rig {
             .core
             .wait_for(LIMIT, |e| match e {
                 Event::Uploaded { job: j, target, data } if j == job => {
-                    uploads.push((target, data));
+                    match target {
+                        Target::MenuPages { run: 1 } => self.pages.lock().unwrap().push(data),
+                        _ => uploads.push((target, data)),
+                    }
                     None
                 }
                 Event::Report { job: j, report, .. } if j == job => Some(report),
@@ -961,6 +989,14 @@ fn episode() -> Vec<u8> {
 }
 
 impl Rig {
+    /// The one frame of menu pages that came since this was last asked, or
+    /// none.
+    fn menu_drawn(&self) -> Option<MenuPages> {
+        let frames = std::mem::take(&mut *self.pages.lock().unwrap());
+        assert!(frames.len() <= 1, "one frame a run");
+        frames.first().map(|frame| menu_pages::decode(frame).unwrap())
+    }
+
     async fn menu(tag: &str, reader: FakeReader) -> Self {
         let rig = Self::disc(tag, vec![reader], &menu_disc(100, 4), None).await;
         rig.core.push(&Push::LogLevel { level: Level::Debug }, &[]).await.unwrap();
@@ -981,7 +1017,10 @@ impl Rig {
         let mut uploads = Vec::new();
         let done = |e| match e {
             Event::Uploaded { job: j, target, data } if j == job => {
-                uploads.push((target, data));
+                match target {
+                    Target::MenuPages { run: 1 } => self.pages.lock().unwrap().push(data),
+                    _ => uploads.push((target, data)),
+                }
                 None
             }
             Event::Report { job: j, report, .. } if j == job => Some(report),
@@ -1159,35 +1198,130 @@ async fn another_copy_of_a_kept_menu_file_is_not_sent_ahead() {
     rig.end().await;
 }
 
-async fn clips_rig(tag: &str, fake: FakeMenuClips) -> Rig {
-    let mut rig = Rig::disc(tag, vec![reader()], &menu_disc(100, 4), Some(fake)).await;
+/// A pass that fetches the menu of the disc `files`.
+async fn fetch_rig(tag: &str, files: &[(&str, Vec<u8>)], fake: FakeMenuClips) -> Rig {
+    let mut rig = Rig::disc(tag, vec![reader()], files, Some(fake)).await;
     rig.spec = spec(PassKind::DiscMenuClips, None);
     rig
 }
 
+async fn clips_rig(tag: &str, fake: FakeMenuClips) -> Rig {
+    fetch_rig(tag, &menu_disc(100, 4), fake).await
+}
+
+/// The state of an HDMV or DVD menu drawn with an ffmpeg that gives no
+/// frame.
+const WITHOUT_FRAMES: MenuPagesState = MenuPagesState::Partial(MenuPagesPartial::BackgroundMissing);
+
+/// The menu of [`menu_disc`]: one page whose one button plays the episode.
+fn assert_menu(menu: &MenuPages, state: &Option<MenuPagesState>, source: MenuPagesSource) {
+    let facts = &menu.facts;
+    assert_eq!((state.as_ref(), &facts.state), (Some(&facts.state), &WITHOUT_FRAMES));
+    assert_eq!((facts.kind, facts.source), (MenuPagesKind::Hdmv, source));
+    let [page] = &facts.pages[..] else { panic!("{:?}", facts.pages) };
+    let [button] = &page.buttons[..] else { panic!("{:?}", page.buttons) };
+    let plays: Vec<_> = button.targets.iter().map(|target| (target.kind, target.number)).collect();
+    assert_eq!(plays, [(DrawnTargetKind::Playlist, Some(10))]);
+    assert_eq!(button.area.map(|area| area.x), Some(100));
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn menu_clips_are_fetched_without_a_read() {
+async fn a_menu_is_fetched_and_drawn_without_a_read() {
     let rig = clips_rig("clips", FakeMenuClips { clips: vec![MENU_CLIP.into()], ..FakeMenuClips::default() }).await;
     let (report, uploads) = rig.run("clips", None).await;
     assert_eq!((report.end, &report.menu_clips), (PassEnd::PassDone, &None), "{}", report.detail);
-    let [(Target::MenuClips { run: 1 }, frame)] = &uploads[..] else { panic!("{uploads:?}") };
-    let clips = menu_clips::decode(frame).unwrap();
-    let clips: Vec<_> = clips.iter().map(|(entry, bytes)| (entry.path.clone(), bytes.to_vec())).collect();
-    assert_eq!(clips, [(MENU_CLIP.to_owned(), menu_clip(100))]);
+    assert!(uploads.is_empty(), "the clips stay with the worker");
+    assert_menu(&rig.menu_drawn().expect("the menu's pages"), &report.menu_pages, MenuPagesSource::FetchedAhead);
     assert_eq!(rig.reads(), 0);
     rig.end().await;
 }
 
-/// The clips came and the Java menu's files did not: the pass is done, and
-/// says so.
+/// The menu of a DVD is drawn in the language the pass names, and without
+/// one in the disc's first.
 #[tokio::test(flavor = "multi_thread")]
-async fn java_menu_files_left_out_are_in_the_report_of_a_pass_that_is_done() {
-    let left_out = Some(MenuClipsFault::JavaTooLarge);
-    let rig = clips_rig("clips-left-out", FakeMenuClips { clips: vec![MENU_CLIP.into()], left_out, ..FakeMenuClips::default() }).await;
-    let (report, uploads) = rig.run("clips", None).await;
-    assert_eq!((report.end, report.menu_clips), (PassEnd::PassDone, left_out.map(MenuClipsReason::Known)), "{}", report.detail);
-    assert!(matches!(uploads[..], [(Target::MenuClips { run: 1 }, _)]), "{uploads:?}");
+async fn a_menu_is_drawn_in_the_language_the_pass_names() {
+    let fake = FakeMenuClips { clips: vec!["VIDEO_TS/VIDEO_TS.VOB".into(), DVD_MENU.into()], ..FakeMenuClips::default() };
+    let mut rig = fetch_rig("clips-language", &dvd_menu_disc(40, 1), fake).await;
+    for (job, asked, drawn) in [("default", None, "en"), ("french", Some("fr"), "fr"), ("absent", Some("ja"), "en")] {
+        rig.menu_language = asked.map(|code| DiscLanguage::new(code).unwrap());
+        let (report, _) = rig.run(job, None).await;
+        assert_eq!((report.end, &report.menu_pages), (PassEnd::PassDone, &Some(WITHOUT_FRAMES)), "{job}: {}", report.detail);
+        let menu = rig.menu_drawn().expect("the menu's pages");
+        assert_eq!((menu.facts.kind, menu.facts.language), (MenuPagesKind::Dvd, DiscLanguage::new(drawn)), "{job}");
+    }
     rig.end().await;
+}
+
+/// What a pass that fetches `fake` of a disc with a Java menu reports, and
+/// the pages it sends.
+async fn java_pass(tag: &str, fake: FakeMenuClips) -> (Box<PassReport>, Option<MenuPages>) {
+    let rig = fetch_rig(tag, &menu_fixture::java_files(), fake).await;
+    let (report, uploads) = rig.run("clips", None).await;
+    assert!(uploads.is_empty());
+    let menu = rig.menu_drawn();
+    rig.end().await;
+    (report, menu)
+}
+
+fn java_files() -> JavaFiles {
+    JavaFiles::synthetic(java_program::disc())
+}
+
+/// The pages of the Java menu every such test runs: three items in a
+/// column, each of which plays a playlist.
+fn assert_java_pages(state: &Option<MenuPagesState>, menu: &MenuPages) {
+    let facts = &menu.facts;
+    assert_eq!((state.as_ref(), &facts.state), (Some(&facts.state), &MenuPagesState::Complete));
+    assert_eq!((facts.kind, facts.source), (MenuPagesKind::Java, MenuPagesSource::FetchedAhead));
+    let [page] = &facts.pages[..] else { panic!("{:?}", facts.pages) };
+    let mut items: Vec<_> = page
+        .buttons
+        .iter()
+        .map(|item| {
+            let area = item.area.expect("a place");
+            let own = item.targets.iter().filter(|target| target.kind == DrawnTargetKind::Playlist && !target.at_startup && !target.behind_menu);
+            assert!(item.normal.is_some() && item.chosen.is_some());
+            ((area.x, area.y, area.width, area.height), own.map(|target| target.number).collect::<Vec<_>>())
+        })
+        .collect();
+    items.sort();
+    assert_eq!(items, [((100, 100, 300, 50), vec![Some(100)]), ((100, 200, 300, 50), vec![Some(101)]), ((100, 300, 300, 50), vec![Some(102)])]);
+}
+
+/// With clips beside it, and without any.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_java_menu_is_drawn_like_any_other() {
+    for (tag, fault) in [("java-clips", None), ("java-alone", Some(MenuClipsFault::NoMenu))] {
+        let fake = FakeMenuClips { clips: vec![MENU_CLIP.into()], fault, java: Some(Ok(java_files())), ..FakeMenuClips::default() };
+        let (report, menu) = java_pass(tag, fake).await;
+        assert_eq!((report.end, &report.menu_clips), (PassEnd::PassDone, &fault.map(MenuClipsReason::Known)), "{tag}: {}", report.detail);
+        assert_java_pages(&report.menu_pages, &menu.expect("the menu's pages"));
+    }
+}
+
+/// Its files could not be read, did not come, or are no program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_java_menu_that_fails_says_why_and_sends_nothing() {
+    let broken = java_program::disc().into_iter().map(|(path, bytes)| if path.ends_with(".jar") { (path, vec![0; 64]) } else { (path, bytes) }).collect();
+    for (tag, java, expected) in [
+        ("java-unreadable", Some(Err(MenuPagesFault::FileUnreadable)), Some(MenuPagesFault::FileUnreadable)),
+        ("java-absent", None, Some(MenuPagesFault::FileMissing)),
+        ("java-broken", Some(Ok(JavaFiles::synthetic(broken))), None),
+    ] {
+        let (report, menu) = java_pass(tag, FakeMenuClips { clips: vec![MENU_CLIP.into()], java, ..FakeMenuClips::default() }).await;
+        assert_eq!((report.end, &report.menu_clips), (PassEnd::PassDone, &None), "{tag}: {}", report.detail);
+        let Some(MenuPagesState::Failed(fault)) = report.menu_pages else { panic!("{tag}: {:?}", report.menu_pages) };
+        assert!(expected.is_none_or(|expected| expected == fault), "{tag}: {fault:?}");
+        assert!(menu.is_none(), "{tag}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_neither_clips_nor_pages_the_clips_fault_ends_the_pass() {
+    let (fault, java) = (MenuClipsFault::OpenFailed, MenuPagesFault::LimitReached);
+    let (report, menu) = java_pass("java-neither", FakeMenuClips { fault: Some(fault), java: Some(Err(java)), ..FakeMenuClips::default() }).await;
+    assert_eq!((report.end, report.menu_clips), (fault.end(), Some(MenuClipsReason::Known(fault))));
+    assert_eq!((report.menu_pages, menu), (Some(MenuPagesState::Failed(java)), None));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1196,9 +1330,92 @@ async fn why_menu_clips_did_not_come_is_in_the_report() {
         let rig = clips_rig(&format!("clips-{}", fault.code().to_lowercase()), FakeMenuClips { fault: Some(fault), ..FakeMenuClips::default() }).await;
         let (report, uploads) = rig.run("clips", None).await;
         assert_eq!((report.end, report.menu_clips), (fault.end(), Some(MenuClipsReason::Known(fault))));
-        assert!(uploads.is_empty());
+        // A disc without a menu is no failure of its pages.
+        assert_eq!(report.menu_pages.is_none(), fault == MenuClipsFault::NoMenu, "{fault:?}: {:?}", report.menu_pages);
+        assert!(report.menu_pages.is_none_or(|state| !state.has_pages()));
+        assert!(uploads.is_empty() && rig.menu_drawn().is_none());
         rig.end().await;
     }
+}
+
+/// From the read's own files, once, after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_reads_menu_is_drawn_from_its_files() {
+    for (tag, resume) in [("pages-day", DAY), ("pages-menu-first", MENU_FIRST)] {
+        let rig = Rig::menu(tag, reader()).await;
+        let (report, uploads) = rig.run("read", resume).await;
+        assert_eq!((report.end, uploads.len()), (PassEnd::PassDone, 2), "{tag}: {}", report.detail);
+        assert_menu(&rig.menu_drawn().expect("the menu's pages"), &report.menu_pages, MenuPagesSource::FinishedRead);
+        rig.end().await;
+    }
+}
+
+/// A read that keeps nothing here has its menu fetched, and is none the
+/// worse when that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_menu_never_fails_the_read() {
+    let fault = MenuClipsFault::DiscUnreadable;
+    for (tag, fault) in [("pages-fetched", None), ("pages-failed", Some(fault))] {
+        let fake = FakeMenuClips { clips: vec![MENU_CLIP.into()], fault, ..FakeMenuClips::default() };
+        let fetches = fake.runs.clone();
+        let rig = Rig::disc(tag, vec![reader()], &menu_disc(100, 4), Some(fake)).await;
+        let (report, uploads) = rig.run("read", None).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{tag}: {}", report.detail);
+        assert_eq!(uploads, [(MENU, menu_clip(100)), (EPISODE, episode())], "{tag}");
+        assert_eq!((fetches.load(Ordering::SeqCst), &report.menu_clips), (1, &None), "{tag}");
+        match (fault, rig.menu_drawn()) {
+            (None, Some(menu)) => assert_menu(&menu, &report.menu_pages, MenuPagesSource::FetchedAhead),
+            (Some(_), None) => assert_eq!(report.menu_pages, Some(MenuPagesState::Failed(MenuPagesFault::FileUnreadable)), "{tag}"),
+            (_, menu) => panic!("{tag}: {menu:?}"),
+        }
+        rig.end().await;
+    }
+}
+
+/// While the menu is drawn the pass is told to go on, its drive is free for
+/// another job, and a cancel ends it at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_menu_is_drawn_without_the_drive_and_stops_with_its_job() {
+    let rig = Rig::menu("pages-cancel", reader()).await;
+    let drawing = Arc::new(tokio::sync::Notify::new());
+    fault::hold_menu("pages-cancel-read", drawing.clone());
+    rig.push("pages-cancel-read", DAY).await;
+    tokio::time::timeout(LIMIT, drawing.notified()).await.expect("the menu is being drawn");
+    let goes_on = |e| match e {
+        Event::Uploaded { target: Target::MenuPages { .. }, .. } | Event::Report { .. } => panic!("the menu is held"),
+        Event::Notice(Notice::PassProgress { job, run: 1, .. }) if job == "pages-cancel-read" => Some(()),
+        _ => None,
+    };
+    rig.core.wait_for(LIMIT, goes_on).await.expect("the pass is told to go on");
+    let other = Push::Job {
+        title: None,
+        kept: None,
+        job: "other".into(),
+        resource: Some(format!("drive:{}", rig.source.drive)),
+        drive: Some(rig.source.clone()),
+        handle: String::new(),
+        size: 0,
+        prefetch: vec![],
+        slice_units: None,
+    };
+    rig.core.set_retain(vec!["pages-cancel-read".into(), "other".into()]);
+    rig.core.push(&other, &[]).await.unwrap();
+    let both = |e| match e {
+        Event::CheckIn(c) => (c.status.jobs.len() == 2).then_some(()),
+        Event::Heartbeat(h) => (h.status.jobs.len() == 2).then_some(()),
+        Event::Notice(Notice::JobRefused { reason, .. }) => panic!("{reason:?}"),
+        _ => None,
+    };
+    rig.core.wait_for(LIMIT, both).await.expect("the drive went to the other job");
+    rig.core.push(&Push::Cancel { job: "pages-cancel-read".into() }, &[]).await.unwrap();
+    let gone = |e| match e {
+        Event::Uploaded { target: Target::MenuPages { .. }, .. } => panic!("no pages of a cancelled job"),
+        Event::CheckIn(c) => (c.status.jobs.len() == 1).then_some(()),
+        Event::Heartbeat(h) => (h.status.jobs.len() == 1).then_some(()),
+        _ => None,
+    };
+    rig.core.wait_for(LIMIT, gone).await.expect("the cancelled job is gone");
+    rig.end().await;
 }
 
 /// The core ends the fetch when it wants the drive for a read.

@@ -53,7 +53,7 @@ use again::{Fetch, Finishing, Missing, Verdict, disagreement};
 mod again;
 
 /// The reader's tree within the run folder.
-const TREE: &str = "tree";
+pub(super) const TREE: &str = "tree";
 
 /// One reader's copy as it goes.
 struct Copying<'a> {

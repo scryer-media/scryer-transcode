@@ -119,6 +119,8 @@ pub use scryer_transcode_optical::menu_fixture;
 pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 /// The synthetic drive's readers, for tests that configure them.
 #[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::java_files::JavaFiles;
+#[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeMenuClips, FakeReader};
 
 #[derive(Debug, Clone, Default)]

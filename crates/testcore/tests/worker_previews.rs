@@ -14,6 +14,7 @@ use scryer_transcode_link::messages::{PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_testcore::avif::{Avif, Colour, is_yuv420p8};
 use scryer_transcode_testcore::fixture::{av_source, ffmpeg_under_test, require, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::disc_ffmpeg_of;
 use scryer_transcode_worker::config::WorkerConfig;
 use scryer_transcode_worker::fault::{self, Fault};
 use scryer_transcode_worker::logging::Logger;
@@ -68,7 +69,7 @@ async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSp
     let job = job.as_str();
     self::job(core, job, source, Some("preview"), data).await;
     core.wait_taken(LIMIT, job).await.expect("the preview job is held");
-    core.push(&Push::Pass { title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
     let mut uploads = Vec::new();
     let report = core
         .wait_for(LIMIT, |e| match e {
@@ -92,7 +93,8 @@ async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSp
 /// A worker on the ffmpeg under test, linked to `core`, its folders in
 /// `dir`; the token stops its task.
 async fn worker(core: &TestCore, dir: &std::path::Path) -> (Arc<Worker>, tokio_util::sync::CancellationToken, tokio::task::JoinHandle<anyhow::Result<()>>) {
-    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().expect("an ffmpeg under test"));
+    let ffmpeg = disc_ffmpeg_of(dir, &ffmpeg_under_test().expect("an ffmpeg under test"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
     cfg.core = Some(core.addr.to_string());
     cfg.scratch_floor_bytes = 0;
@@ -148,8 +150,8 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
         core.add_source(&format!("src-{j}"), data.clone());
     }
     let (w, stop, task) = worker(&core, &dir).await;
-    let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
-    assert!(checkin.previews, "the ffmpeg under test lists select, tile, concat, libaom-av1, rawvideo, image2, avif and matroska");
+    let checkin = core.wait_ready(LIMIT).await.expect("a check-in");
+    assert!(checkin.ffmpeg.does_disc_and_menu_work());
 
     // The encoder's pass holds it until its job is cancelled.
     let started = Arc::new(tokio::sync::Notify::new());
@@ -157,6 +159,7 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     job(&core, "encode", "encode", None, &data).await;
     core.push(
         &Push::Pass {
+            menu_language: None,
             title: None,
             job: "encode".into(),
             run: 0,
@@ -283,8 +286,8 @@ async fn a_stills_run_of_many_times_makes_every_still() {
     core.add_source("src-mkv", mkv.clone());
     core.add_source("src-vob", vob.clone());
     let (w, stop, task) = worker(&core, &dir).await;
-    let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
-    assert!(checkin.previews);
+    let checkin = core.wait_ready(LIMIT).await.expect("a check-in");
+    assert!(checkin.ffmpeg.does_disc_and_menu_work());
 
     let chapters = |apart: u64| (0..30).flat_map(|c| (0..4).map(move |i| c * apart + S / 2 + i * S)).collect::<Vec<u64>>();
     let matroska = Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None };
