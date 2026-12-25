@@ -485,6 +485,7 @@ pub enum ProblemCode {
     SourceGuardUnavailable,
     FfmpegTooOld,
     Probing,
+    Paused,
     Other(String),
 }
 
@@ -511,6 +512,11 @@ pub mod codes {
     /// and ffmpeg probes: what it can run is not known yet. It takes no job
     /// until they end and a check-in with their result follows.
     pub const PROBING: &str = "WORKER_PROBING";
+    /// The person at the worker's machine paused it, or it finishes its jobs
+    /// before an update: it takes no new job or trial until resumed. A job
+    /// it already holds goes on, passes pushed for it included. A core built
+    /// before this code ignores it; the worker refuses the jobs it is sent.
+    pub const PAUSED: &str = "WORKER_PAUSED";
     pub const ALL: &[&str] = &[
         SCRATCH_NOT_WRITABLE,
         SCRATCH_BELOW_FLOOR,
@@ -521,6 +527,7 @@ pub mod codes {
         SOURCE_GUARD_UNAVAILABLE,
         FFMPEG_TOO_OLD,
         PROBING,
+        PAUSED,
     ];
 }
 
@@ -535,6 +542,7 @@ impl ProblemCode {
         Self::SourceGuardUnavailable,
         Self::FfmpegTooOld,
         Self::Probing,
+        Self::Paused,
     ];
 
     pub fn code(&self) -> &str {
@@ -548,6 +556,7 @@ impl ProblemCode {
             Self::SourceGuardUnavailable => codes::SOURCE_GUARD_UNAVAILABLE,
             Self::FfmpegTooOld => codes::FFMPEG_TOO_OLD,
             Self::Probing => codes::PROBING,
+            Self::Paused => codes::PAUSED,
             Self::Other(c) => c,
         }
     }
@@ -562,7 +571,8 @@ impl ProblemCode {
     }
 
     /// The worker takes no job while this problem stands, and refuses a
-    /// pass with it.
+    /// pass with it; [`Self::Paused`] alone lets the passes of a job it
+    /// already holds go on.
     pub fn blocks_jobs(&self) -> bool {
         !matches!(self, Self::ClockSkew | Self::Other(_))
     }
@@ -638,6 +648,8 @@ pub struct HealthInputs {
     /// The first write test and probes have not ended: the facts above
     /// that come from them are not known yet.
     pub probing: bool,
+    /// The worker takes no new job, as it was told on its own machine.
+    pub paused: bool,
 }
 
 /// The health problems these facts amount to. The worker runs it for every
@@ -679,6 +691,9 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
         && c.least_skew_ms() > MAX_CLOCK_SKEW_MS
     {
         out.push(Problem { skew_ms: Some(c.offset_ms), bound_ms: Some(MAX_CLOCK_SKEW_MS), ..Problem::new(ProblemCode::ClockSkew) });
+    }
+    if i.paused {
+        out.push(Problem::new(ProblemCode::Paused));
     }
     out
 }
@@ -1951,6 +1966,14 @@ pub(crate) mod tests {
     fn source_guard_unavailable() {
         assert_eq!(codes_of(&HealthInputs { source_guard_failed: true, ..healthy() }), [ProblemCode::SourceGuardUnavailable]);
         assert!(ProblemCode::SourceGuardUnavailable.blocks_jobs());
+    }
+
+    #[test]
+    fn a_paused_worker_says_so_beside_its_other_problems() {
+        assert_eq!(codes_of(&HealthInputs { paused: true, ..healthy() }), [ProblemCode::Paused]);
+        assert_eq!(codes_of(&HealthInputs { paused: true, free_bytes: Some(99), ..healthy() }), [ProblemCode::ScratchBelowFloor, ProblemCode::Paused]);
+        assert!(ProblemCode::Paused.blocks_jobs());
+        assert_eq!(ProblemCode::Paused.code(), "WORKER_PAUSED");
     }
 
     #[test]

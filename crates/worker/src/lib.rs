@@ -6,6 +6,7 @@ pub mod client;
 pub mod config;
 pub mod config_error;
 pub mod config_file;
+pub mod control_pipe;
 pub mod discover;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod fault;

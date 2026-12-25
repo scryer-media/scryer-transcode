@@ -31,6 +31,7 @@ pub enum Flag {
     Image,
     LinkStdio,
     CoreFingerprint,
+    ControlStdio,
     Optical,
     OpticalDrive,
     Keydb,
@@ -66,6 +67,7 @@ impl Flag {
         Self::Image,
         Self::LinkStdio,
         Self::CoreFingerprint,
+        Self::ControlStdio,
         Self::Optical,
         Self::OpticalDrive,
         Self::Keydb,
@@ -102,6 +104,7 @@ impl Flag {
             Self::Image => "--image",
             Self::LinkStdio => "--link-stdio",
             Self::CoreFingerprint => "--core-fingerprint",
+            Self::ControlStdio => "--control-stdio",
             Self::Optical => "--optical",
             Self::OpticalDrive => "--optical-drive",
             Self::Keydb => "--keydb",
@@ -310,6 +313,10 @@ pub enum Conflict {
     FingerprintWithoutStdio,
     /// Standard input carries the link.
     StdioKeyFromStdin,
+    /// Both take the standard streams.
+    ControlWithLinkStdio,
+    /// Standard input carries the control channel; `Flag` would read it.
+    ControlStdinTaken(Flag),
     /// The MakeMKV key in the environment and in a file.
     KeyGivenTwice,
 }
@@ -427,6 +434,10 @@ impl fmt::Display for ConfigError {
             Self::FlagNotText(flag) => write!(f, "{} takes text", flag.name()),
             Self::FolderMissing => f.write_str("--state and --scratch are required, on the command line or in the configuration file"),
             Self::Conflict(c) => f.write_str(match c {
+                Conflict::ControlStdinTaken(flag) => {
+                    return write!(f, "--control-stdio takes no {} -: standard input carries the control channel", flag.name());
+                }
+                Conflict::ControlWithLinkStdio => "--control-stdio and --link-stdio both take the standard streams",
                 Conflict::StdioWithConfig => "--link-stdio takes no --config",
                 Conflict::StdioWithEnrolment => "--link-stdio takes no --enrol-file or --core",
                 Conflict::StdioWithoutFingerprint => "--link-stdio needs --core-fingerprint",

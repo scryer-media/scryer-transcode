@@ -33,18 +33,24 @@
 //! or by hand (`--core`, `--enrol-file`, `--image`, `--link-stdio`) is a
 //! flag only.
 //!
+//! A program that runs the worker reads and replaces the file through it
+//! ([`write()`]). The file is then written anew: the comments and the order
+//! someone gave it are not kept.
+//!
 //! The file's size is bounded before it is parsed, which bounds every
 //! string and list in it; the parser bounds how deep tables nest.
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use scryer_transcode_link::control::{ConfigCause, ConfigChange, ConfigFault, ConfigKey, ConfigSettings, TakesEffect};
 use scryer_transcode_link::log::Level;
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use toml::Spanned;
 use toml::de::{DeString, DeTable, DeValue};
 
 use crate::config_error::{ConfigError, Key, Origin, Position, Secret, Takes, ValueType};
+use crate::fsx::{private_options, sync_parent};
 
 /// The one version of the file this worker reads.
 pub const VERSION: u64 = 1;
@@ -175,6 +181,285 @@ pub fn parse(data: &[u8]) -> Result<Settings, ConfigError> {
     let mut out = Settings::default();
     file.table(None, table, &mut out)?;
     Ok(out)
+}
+
+/// `settings` as the control channel carries them.
+pub fn spoken(settings: &Settings) -> ConfigSettings {
+    // The file is UTF-8, so are the paths read from it.
+    let path = |p: &PathBuf| p.to_string_lossy().into_owned();
+    let paths = |l: &Vec<PathBuf>| l.iter().map(path).collect();
+    ConfigSettings {
+        name: settings.name.clone(),
+        state: settings.state.as_ref().map(path),
+        scratch_path: settings.scratch.as_ref().map(path),
+        scratch_label: settings.scratch_label.clone(),
+        scratch_floor_gib: settings.scratch_floor_bytes.map(|b| b >> 30),
+        cache_mib: settings.cache_units.map(|u| u as u64 / 16),
+        ffmpeg: settings.ffmpeg.as_ref().map(path),
+        hardware_only: settings.hardware_only,
+        nice: settings.nice,
+        log_level: settings.log_level,
+        log_file: settings.log_file.clone(),
+        optical_enabled: settings.optical,
+        optical_drives: settings.drives.as_ref().map(paths),
+        optical_key_files: settings.key_files.as_ref().map(paths),
+        optical_makemkv: settings.makemkv.as_ref().map(path),
+        optical_makemkv_registered: settings.makemkv_registered,
+        stranger: None,
+    }
+}
+
+/// `text` as a TOML basic string.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A file holding `s`. Whether the file may hold them is for [`parse`] to
+/// say of it.
+fn render(s: &ConfigSettings) -> String {
+    let text = |v: &Option<String>| v.as_deref().map(quoted);
+    let list = |v: &Option<Vec<String>>| v.as_ref().map(|l| format!("[{}]", l.iter().map(|t| quoted(t)).collect::<Vec<_>>().join(", ")));
+    let level = s.log_level.map(|l| {
+        quoted(match l {
+            Level::Error => "error",
+            Level::Warn => "warn",
+            Level::Info => "info",
+            Level::Debug => "debug",
+            Level::Trace => "trace",
+            // No level the file takes.
+            Level::Unknown => "unknown",
+        })
+    });
+    let number = |v: Option<u64>| v.map(|n| n.to_string());
+    let flag = |v: Option<bool>| v.map(|b| b.to_string());
+    let mut out = format!("version = {VERSION}\n");
+    let mut table = |head: &str, lines: &[(&str, Option<String>)]| {
+        if lines.iter().any(|(_, v)| v.is_some()) {
+            out.push_str(head);
+        }
+        for (key, value) in lines {
+            if let Some(value) = value {
+                out.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+    };
+    table(
+        "",
+        &[
+            ("name", text(&s.name)),
+            ("state", text(&s.state)),
+            ("cache_mib", number(s.cache_mib)),
+            ("ffmpeg", text(&s.ffmpeg)),
+            ("hardware_only", flag(s.hardware_only)),
+            ("nice", flag(s.nice)),
+            ("log_level", level),
+            ("log_file", text(&s.log_file)),
+        ],
+    );
+    table("\n[scratch]\n", &[("path", text(&s.scratch_path)), ("label", text(&s.scratch_label)), ("floor_gib", number(s.scratch_floor_gib))]);
+    table(
+        "\n[optical]\n",
+        &[
+            ("enabled", flag(s.optical_enabled)),
+            ("drives", list(&s.optical_drives)),
+            ("key_files", list(&s.optical_key_files)),
+            ("makemkv", text(&s.optical_makemkv)),
+            ("makemkv_registered", flag(s.optical_makemkv_registered)),
+        ],
+    );
+    out
+}
+
+/// Why the file was not replaced. It is as it was in every case.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// The settings given are refused. Places are those of a file nobody
+    /// saw, so they say nothing.
+    Settings(ConfigError),
+    /// The file as it is cannot be read, so it is not replaced: what is in
+    /// it is someone's to mend.
+    File(ConfigError),
+    NotWritten(io::ErrorKind),
+}
+
+/// Replace the settings in the file at `path` with `wanted`, for a worker
+/// started with `flags`, and say what changed. The file is read again
+/// first, so what someone wrote since is compared with, and it is not
+/// written when nothing changes. A file that is gone is made anew.
+/// Blocking.
+pub fn write(path: &Path, flags: &Settings, wanted: &ConfigSettings) -> Result<Vec<ConfigChange>, WriteError> {
+    if let Some(name) = &wanted.stranger {
+        let at = Position { line: 1, column: 1 };
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        return Err(WriteError::Settings(match secret(bare) {
+            Some(secret) => ConfigError::SecretInFile { secret, at },
+            None => ConfigError::UnknownKey { key: name.clone(), at },
+        }));
+    }
+    let text = render(wanted);
+    let new = parse(text.as_bytes()).map_err(WriteError::Settings)?;
+    let started = flags.clone().over(new.clone());
+    if started.state.is_none() || started.scratch.is_none() {
+        return Err(WriteError::Settings(ConfigError::FolderMissing));
+    }
+    let old = match read(path) {
+        Ok(old) => old,
+        Err(ConfigError::Unreadable(io::ErrorKind::NotFound)) => Settings::default(),
+        Err(e) => return Err(WriteError::File(e)),
+    };
+    let changed = changes(&old, &new, flags);
+    if !changed.is_empty() {
+        replace(path, text.as_bytes()).map_err(|e| WriteError::NotWritten(e.kind()))?;
+    }
+    Ok(changed)
+}
+
+/// The settings that differ. Each is read when the worker starts, so none
+/// takes effect before.
+fn changes(old: &Settings, new: &Settings, flags: &Settings) -> Vec<ConfigChange> {
+    fn one<T: PartialEq>(key: ConfigKey, old: &Option<T>, new: &Option<T>, flag: &Option<T>) -> Option<ConfigChange> {
+        let takes_effect = if flag.is_some() { TakesEffect::FlagWins } else { TakesEffect::NextStart };
+        (old != new).then_some(ConfigChange { key, takes_effect })
+    }
+    [
+        one(ConfigKey::Name, &old.name, &new.name, &flags.name),
+        one(ConfigKey::State, &old.state, &new.state, &flags.state),
+        one(ConfigKey::ScratchPath, &old.scratch, &new.scratch, &flags.scratch),
+        one(ConfigKey::ScratchLabel, &old.scratch_label, &new.scratch_label, &flags.scratch_label),
+        one(ConfigKey::ScratchFloorGib, &old.scratch_floor_bytes, &new.scratch_floor_bytes, &flags.scratch_floor_bytes),
+        one(ConfigKey::CacheMib, &old.cache_units, &new.cache_units, &flags.cache_units),
+        one(ConfigKey::Ffmpeg, &old.ffmpeg, &new.ffmpeg, &flags.ffmpeg),
+        one(ConfigKey::HardwareOnly, &old.hardware_only, &new.hardware_only, &flags.hardware_only),
+        one(ConfigKey::Nice, &old.nice, &new.nice, &flags.nice),
+        one(ConfigKey::LogLevel, &old.log_level, &new.log_level, &flags.log_level),
+        one(ConfigKey::LogFile, &old.log_file, &new.log_file, &flags.log_file),
+        one(ConfigKey::OpticalEnabled, &old.optical, &new.optical, &flags.optical),
+        one(ConfigKey::OpticalDrives, &old.drives, &new.drives, &flags.drives),
+        one(ConfigKey::OpticalKeyFiles, &old.key_files, &new.key_files, &flags.key_files),
+        one(ConfigKey::OpticalMakemkv, &old.makemkv, &new.makemkv, &flags.makemkv),
+        one(ConfigKey::OpticalMakemkvRegistered, &old.makemkv_registered, &new.makemkv_registered, &flags.makemkv_registered),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What the new file is called until it takes the old one's place, after
+/// the old one's name.
+const NEW_SUFFIX: &str = ".scryer-new";
+
+/// Write `data` beside `path`, sync it and rename it into place. A link is
+/// followed, so it stays one. On Unix the file keeps its permissions; a new
+/// one is its user's alone.
+fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let target = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let mut name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_os_string();
+    name.push(NEW_SUFFIX);
+    let new = target.with_file_name(name);
+    // Left by a worker that was killed while writing it.
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = (|| {
+        let mut f = private_options().create_new(true).open(&new)?;
+        f.write_all(data)?;
+        #[cfg(unix)]
+        if let Ok(m) = std::fs::metadata(&target) {
+            f.set_permissions(m.permissions())?;
+        }
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&new, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written?;
+    sync_parent(&target)
+}
+
+/// `e` as the control channel tells it. `placed`: its place is one in the
+/// file that someone can look at.
+pub fn fault(e: &ConfigError, placed: bool) -> ConfigFault {
+    let (code, key, stranger, at) = match e {
+        ConfigError::FolderMissing => (ConfigCause::FolderMissing, None, None, None),
+        ConfigError::OutOfRange { origin, .. } => (ConfigCause::OutOfRange, origin_key(origin), None, origin_place(origin)),
+        ConfigError::TooMany { origin, .. } => (ConfigCause::TooMany, origin_key(origin), None, origin_place(origin)),
+        ConfigError::Unreadable(_) => (ConfigCause::Unreadable, None, None, None),
+        ConfigError::TooLarge(_) => (ConfigCause::TooLarge, None, None, None),
+        ConfigError::Syntax(at) => (ConfigCause::Syntax, None, None, Some(*at)),
+        ConfigError::UnknownKey { key, at } => {
+            let mut name = key.clone();
+            scryer_transcode_link::text::scrub(&mut name);
+            (ConfigCause::UnknownKey, None, Some(name), Some(*at))
+        }
+        ConfigError::WrongType { key, at, .. } => (ConfigCause::WrongType, Some(*key), None, Some(*at)),
+        ConfigError::SecretInFile { at, .. } => (ConfigCause::SecretInFile, None, None, Some(*at)),
+        ConfigError::Version { at } => (ConfigCause::Version, Some(Key::Version), None, *at),
+        // Of the command line alone; neither settings nor a file have them.
+        ConfigError::UnknownFlag { .. }
+        | ConfigError::FlagValueMissing(_)
+        | ConfigError::FlagNotText(_)
+        | ConfigError::Conflict(_)
+        | ConfigError::SecretUnreadable { .. }
+        | ConfigError::KeyInvalid(_) => (ConfigCause::Unknown, None, None, None),
+    };
+    let at = at.filter(|_| placed);
+    ConfigFault { code, key: key.map(spoken_key), stranger, line: at.map(|p| p.line as u64), column: at.map(|p| p.column as u64) }
+}
+
+fn origin_key(origin: &Origin) -> Option<Key> {
+    match origin {
+        Origin::File(key, _) => Some(*key),
+        Origin::Flag(_) => None,
+    }
+}
+
+fn origin_place(origin: &Origin) -> Option<Position> {
+    match origin {
+        Origin::File(_, at) => Some(*at),
+        Origin::Flag(_) => None,
+    }
+}
+
+fn spoken_key(key: Key) -> ConfigKey {
+    match key {
+        Key::Version => ConfigKey::Version,
+        Key::Name => ConfigKey::Name,
+        Key::State => ConfigKey::State,
+        Key::Scratch => ConfigKey::Scratch,
+        Key::ScratchPath => ConfigKey::ScratchPath,
+        Key::ScratchLabel => ConfigKey::ScratchLabel,
+        Key::ScratchFloorGib => ConfigKey::ScratchFloorGib,
+        Key::CacheMib => ConfigKey::CacheMib,
+        Key::Ffmpeg => ConfigKey::Ffmpeg,
+        Key::HardwareOnly => ConfigKey::HardwareOnly,
+        Key::Nice => ConfigKey::Nice,
+        Key::LogLevel => ConfigKey::LogLevel,
+        Key::LogFile => ConfigKey::LogFile,
+        Key::Optical => ConfigKey::Optical,
+        Key::OpticalEnabled => ConfigKey::OpticalEnabled,
+        Key::OpticalDrives => ConfigKey::OpticalDrives,
+        Key::OpticalKeyFiles => ConfigKey::OpticalKeyFiles,
+        Key::OpticalMakemkv => ConfigKey::OpticalMakemkv,
+        Key::OpticalMakemkvRegistered => ConfigKey::OpticalMakemkvRegistered,
+    }
 }
 
 /// The place of byte `index` of `data`.
@@ -391,6 +676,107 @@ mod tests {
             assert!(parse(list(most).as_bytes()).is_ok(), "{key}");
             assert!(matches!(refused(&list(most + 1)), ConfigError::TooMany { most: m, .. } if m == most), "{key}");
         }
+    }
+
+    /// Every setting, with text that TOML has to escape.
+    fn full() -> ConfigSettings {
+        ConfigSettings {
+            name: Some("box-1".into()),
+            state: Some("C:\\worker \"state\"".into()),
+            scratch_path: Some("/srv/scr\u{e4}tch\t\u{7f}".into()),
+            scratch_label: Some("fast".into()),
+            scratch_floor_gib: Some(10),
+            cache_mib: Some(256),
+            ffmpeg: Some("/opt/ffmpeg".into()),
+            hardware_only: Some(true),
+            nice: Some(false),
+            log_level: Some(Level::Debug),
+            log_file: Some("worker.log".into()),
+            optical_enabled: Some(true),
+            optical_drives: Some(vec!["/dev/a".into(), "/dev/b".into()]),
+            optical_key_files: Some(Vec::new()),
+            optical_makemkv: Some("/opt/makemkvcon".into()),
+            optical_makemkv_registered: Some(true),
+            stranger: None,
+        }
+    }
+
+    #[test]
+    fn settings_written_are_the_settings_read() {
+        let dir = crate::testutil::temp("config-file-write");
+        let path = dir.join("worker.toml");
+        std::fs::write(&path, "# a comment\nversion = 1\nname = 'old'\nnice = false\n").unwrap();
+        std::fs::write(dir.join("worker.toml.scryer-new"), "left behind").unwrap();
+        let flags = Settings { ffmpeg: Some("/other/ffmpeg".into()), ..Settings::default() };
+        let changed = write(&path, &flags, &full()).unwrap();
+        assert_eq!(spoken(&read(&path).unwrap()), full());
+        assert_eq!(changed.len(), 15, "every setting but the unchanged one: {changed:?}");
+        for c in &changed {
+            assert_ne!(c.key, ConfigKey::Nice);
+            assert_eq!(c.takes_effect, if c.key == ConfigKey::Ffmpeg { TakesEffect::FlagWins } else { TakesEffect::NextStart });
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["worker.toml"], "nothing is left beside it");
+        // The same settings again: not written.
+        std::fs::write(&path, format!("# kept\n{}", render(&full()))).unwrap();
+        assert_eq!(write(&path, &flags, &full()), Ok(Vec::new()));
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("# kept"));
+        // A setting left out goes back to its default.
+        let changed = write(&path, &flags, &ConfigSettings { name: None, ..full() }).unwrap();
+        assert_eq!(changed, [ConfigChange { key: ConfigKey::Name, takes_effect: TakesEffect::NextStart }]);
+        assert_eq!(read(&path).unwrap().name, None);
+        // A file that is gone is made anew.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(write(&path, &flags, &full()).unwrap().len(), 16);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_that_are_refused_leave_the_file_as_it_was() {
+        let dir = crate::testutil::temp("config-file-refused");
+        let path = dir.join("worker.toml");
+        let before = "# mine\nversion = 1\nstate = 's'\n";
+        std::fs::write(&path, before).unwrap();
+        let refusal = |s: ConfigSettings| match write(&path, &Settings::default(), &s) {
+            Err(WriteError::Settings(e)) => fault(&e, false),
+            other => panic!("not refused: {other:?}"),
+        };
+        let of = |code, key| ConfigFault { code, key, stranger: None, line: None, column: None };
+        assert_eq!(refusal(ConfigSettings { cache_mib: Some(0), ..full() }), of(ConfigCause::OutOfRange, Some(ConfigKey::CacheMib)));
+        assert_eq!(refusal(ConfigSettings { scratch_floor_gib: Some(u64::MAX), ..full() }), of(ConfigCause::OutOfRange, Some(ConfigKey::ScratchFloorGib)));
+        assert_eq!(refusal(ConfigSettings { log_level: Some(Level::Unknown), ..full() }), of(ConfigCause::OutOfRange, Some(ConfigKey::LogLevel)));
+        let many = Some(vec!["d".into(); MAX_DRIVES + 1]);
+        assert_eq!(refusal(ConfigSettings { optical_drives: many, ..full() }), of(ConfigCause::TooMany, Some(ConfigKey::OpticalDrives)));
+        assert_eq!(refusal(ConfigSettings { scratch_path: None, ..full() }), of(ConfigCause::FolderMissing, None));
+        assert_eq!(refusal(ConfigSettings { stranger: Some("makemkv_key".into()), ..full() }), of(ConfigCause::SecretInFile, None));
+        assert_eq!(refusal(ConfigSettings { stranger: Some("scratch.token".into()), ..full() }), of(ConfigCause::SecretInFile, None));
+        let unknown = refusal(ConfigSettings { stranger: Some("nmae".into()), ..full() });
+        assert_eq!((unknown.code, unknown.stranger.as_deref()), (ConfigCause::UnknownKey, Some("nmae")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // A file someone has to mend is not replaced, and its place is told.
+        let broken = "version = 1\nnmae = 'x'\n";
+        std::fs::write(&path, broken).unwrap();
+        let Err(WriteError::File(e)) = write(&path, &Settings::default(), &full()) else { panic!("a broken file was replaced") };
+        assert_eq!((fault(&e, true).line, fault(&e, true).column), (Some(2), Some(1)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions_and_its_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testutil::temp("config-file-link");
+        let (file, link) = (dir.join("real.toml"), dir.join("worker.toml"));
+        std::fs::write(&file, "version = 1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write(&link, &Settings::default(), &full()).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(spoken(&read(&file).unwrap()), full());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

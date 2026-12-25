@@ -192,3 +192,10 @@ path = "fuzz_targets/worker_config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "control_frames"
+path = "fuzz_targets/control_frames.rs"
+test = false
+doc = false
+bench = false

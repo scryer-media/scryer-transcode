@@ -11,10 +11,19 @@
 //! (`--core-fingerprint`, public) instead of an enrolment string, and its
 //! state folder defaults to [`STDIO_STATE_DIR`] inside the scratch folder.
 //!
+//! `--control-stdio` is the worker a program on its own machine starts and
+//! runs, such as a tray app: that program's requests come on standard input
+//! and the answers go out on standard output
+//! ([`scryer_transcode_link::control`]). They are pipes only the two
+//! processes hold. The worker dials its core as ever, waits to be enrolled
+//! instead of ending when it is not, and ends when standard input closes.
+//! The two `-stdio` flags are refused together, and `-` for a secret with
+//! either.
+//!
 //! The operator's MakeMKV registration key is a secret too, never an
 //! argument: it is read from the environment ([`MAKEMKV_KEY_ENV`], for a
 //! container's compose file) or from a file (`--makemkv-key-file FILE|-`;
-//! not `-` with `--link-stdio`, whose standard input is the link), and
+//! not `-` with `--link-stdio` or `--control-stdio`), and
 //! checked ([`MakeMkvKey`]) before anything else starts. It wins over a
 //! key Scryer hands. No child process is given the worker's environment.
 //!
@@ -28,9 +37,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::config::{OpticalConfig, WorkerConfig};
+use crate::config::{ControlConfig, OpticalConfig, WorkerConfig};
 use crate::config_error::{ConfigError, Conflict, Flag, KeySource, Origin, Secret};
 use crate::config_file::{self, Settings};
+use crate::control_pipe;
 use crate::discover;
 use crate::log_file::LogFile;
 use crate::logging::Logger;
@@ -44,11 +54,12 @@ use tokio_util::sync::CancellationToken;
 
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
-  [--log-level error|warn|info|debug|trace] [--log-file NAME] [--image] [--config FILE]
+  [--log-level error|warn|info|debug|trace] [--log-file NAME] [--image] [--config FILE] [--control-stdio]
   [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]
     [--makemkv-key-file FILE|-] [--optical-keep-menu DIR]]
   --config reads the settings from a TOML file; a flag wins over it, and it may hold --state and --scratch
   --log-file writes the log to that file in the state folder's logs folder instead of to standard error
+  --control-stdio is for a program that starts and runs the worker: it speaks to it on standard input and output
   --optical-keep-menu is a development aid: the files fetched for a disc's menu are also copied to a new folder in DIR
   environment: SCRYER_TRANSCODE_MAKEMKV_KEY, the MakeMKV registration key (or --makemkv-key-file)
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
@@ -149,7 +160,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
     let mut flags = Settings::default();
     let mut config = None;
     let (mut core, mut enrol_file, mut image, mut keep_menu) = (None, None, false, None);
-    let (mut stdio, mut core_fingerprint) = (false, None);
+    let (mut stdio, mut core_fingerprint, mut control) = (false, None, false);
     let mut key_file: Option<String> = None;
     #[cfg(any(test, feature = "optical-fake"))]
     let (mut fake, mut fake_makemkv, mut fake_damage) = (None, false, Vec::new());
@@ -176,6 +187,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             Flag::LogFile => flags.log_file = Some(config_file::file_name(&text_after(flag, &mut it)?, origin)?),
             Flag::Image => image = true,
             Flag::LinkStdio => stdio = true,
+            Flag::ControlStdio => control = true,
             Flag::CoreFingerprint => core_fingerprint = Some(text_after(flag, &mut it)?),
             Flag::Optical => flags.optical = Some(true),
             Flag::OpticalDrive => flags.drives.get_or_insert_default().push(path_after(flag, &mut it)?),
@@ -200,6 +212,16 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         }
     }
     let refused = |c| Err(ConfigError::Conflict(c));
+    if control {
+        if stdio {
+            return refused(Conflict::ControlWithLinkStdio);
+        }
+        for (flag, file) in [(Flag::EnrolFile, &enrol_file), (Flag::MakemkvKeyFile, &key_file)] {
+            if file.as_deref() == Some("-") {
+                return refused(Conflict::ControlStdinTaken(flag));
+            }
+        }
+    }
     let mode = match (stdio, core_fingerprint) {
         (true, _) if config.is_some() => return refused(Conflict::StdioWithConfig),
         (true, Some(fingerprint)) if !fingerprint.trim().is_empty() => {
@@ -212,6 +234,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         (false, Some(_)) => return refused(Conflict::FingerprintWithoutStdio),
         (false, None) => Mode::Dial,
     };
+    let control = control.then(|| ControlConfig { config_file: config.clone(), flags: flags.clone() });
     let s = match config {
         Some(file) => flags.over(config_file::read(&file)?),
         None => flags,
@@ -272,6 +295,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
     cfg.nice = s.nice.unwrap_or(cfg.nice);
     cfg.local_log_level = s.log_level.unwrap_or(cfg.local_log_level);
     cfg.log_file = s.log_file;
+    cfg.control = control;
     cfg.enrol = enrol_file.map(|f| read_enrolment(&f)).transpose()?;
     Ok(Some((cfg, search, mode)))
 }
@@ -355,8 +379,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 None => log.warn("worker::ffmpeg", search.nothing_found()),
             }
         }
+        let controlled = cfg.control.is_some();
         let ran = match Worker::new(cfg, log.clone(), shutdown.clone()).await {
             Ok(worker) => match &mode {
+                Mode::Dial if controlled => match control_pipe::read_stdin() {
+                    Ok(requests) => worker.run_controlled(requests, tokio::io::stdout()).await,
+                    Err(e) => Err(e.into()),
+                },
                 Mode::Dial => worker.run().await,
                 Mode::Stdio { core } => worker.run_on(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), core).await,
             },
@@ -389,6 +418,32 @@ mod tests {
 
     fn args(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_controlled_worker_keeps_its_file_and_flags_and_shares_no_stream() {
+        let (c, _, mode) = parse_(args("--state s --scratch t --control-stdio")).unwrap().unwrap();
+        assert_eq!(mode, Mode::Dial);
+        let control = c.control.unwrap();
+        assert_eq!((control.config_file, control.flags.state), (None, Some(PathBuf::from("s"))));
+        assert!(parse_(args("--state s --scratch t")).unwrap().unwrap().0.control.is_none());
+        let (dir, _) = with_file("control", "version = 1\nname = 'box'\n[scratch]\npath = 't'\n");
+        let file = dir.join("worker.toml");
+        let mut given = args("--state s --control-stdio --config");
+        given.push(file.clone().into_os_string());
+        let (c, _, _) = parse_(given).unwrap().unwrap();
+        let control = c.control.unwrap();
+        assert_eq!((control.config_file, control.flags.name, c.name), (Some(file), None, Some("box".into())));
+        let _ = std::fs::remove_dir_all(dir);
+
+        for (with, conflict) in [
+            ("--link-stdio --core-fingerprint ab", Conflict::ControlWithLinkStdio),
+            ("--enrol-file -", Conflict::ControlStdinTaken(Flag::EnrolFile)),
+            ("--makemkv-key-file -", Conflict::ControlStdinTaken(Flag::MakemkvKeyFile)),
+        ] {
+            let e = parse_(args(&format!("--state s --scratch t --control-stdio {with}"))).unwrap_err();
+            assert_eq!(e, ConfigError::Conflict(conflict), "{with}");
+        }
     }
 
     #[test]

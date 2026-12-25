@@ -52,6 +52,7 @@ use scryer_transcode_link::checkin::{
     WriteTest,
 };
 use scryer_transcode_link::chunks::Resume;
+use scryer_transcode_link::control::RefusalCode;
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
@@ -154,6 +155,7 @@ use crate::panicguard::{self, Outcome, PanicInfo};
 use crate::probe::{self, Probed};
 use crate::state::{self, JobLedger};
 use crate::sysinfo;
+use control::{Phase, Presents};
 use kept_source::KeptRead;
 use kept_title::{SideOutput, TitleWork};
 use reading::Reading;
@@ -184,6 +186,7 @@ const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
+mod control;
 mod early;
 mod in_tree;
 mod java_menu;
@@ -436,6 +439,8 @@ pub struct Worker {
     queue_rx: Mutex<Option<mpsc::Receiver<(Push, Bytes)>>>,
     /// Pass tasks still running (their report included).
     passes: watch::Sender<usize>,
+    /// What a program on this machine told the worker, and what it is told.
+    control: control::Control,
     shutdown: CancellationToken,
     /// The spellings of the operator's scratch root; a mapped source inside
     /// it is never read.
@@ -631,6 +636,13 @@ impl Worker {
             Err(e) => log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
         }
         m::parked_jobs().set((ledger.parked.len() + ledger.unlisted.len()) as i64);
+        // A pause that cannot be read is kept: the worker says it is paused,
+        // and a resume ends it.
+        let paused = cfg.control.is_some()
+            && state::load_paused(&cfg.state).unwrap_or_else(|e| {
+                log.error("worker::control", format!("whether the worker is paused could not be read; it starts paused: {e:#}"));
+                true
+            });
         let (queue, queue_rx) = mpsc::channel(JOB_QUEUE);
         let now = Instant::now();
         let facts = Facts {
@@ -685,6 +697,7 @@ impl Worker {
             queue,
             queue_rx: Mutex::new(Some(queue_rx)),
             passes: watch::channel(0).0,
+            control: control::Control::new(paused),
             shutdown,
             scratch_roots,
             _scratch_lock: lock,
@@ -732,6 +745,7 @@ impl Worker {
             self.rev.fetch_add(1, Ordering::SeqCst);
             self.facts_changed.notify_one();
         }
+        self.control.changed();
     }
 
     fn health_inputs(&self, free: Option<u64>) -> HealthInputs {
@@ -748,6 +762,7 @@ impl Worker {
             clock: *self.clock.locked(),
             source_guard_failed: !self.loopback.guard_ok(),
             probing: f.probed_at.is_none(),
+            paused: self.control.takes_no_job(),
         }
     }
 
@@ -834,20 +849,32 @@ impl Worker {
         c
     }
 
-    /// Problems that stop this worker from taking a pass.
+    /// Problems that stop this worker from running a pass of a job it holds.
+    /// A pause is none: the jobs held go on.
     async fn blocking_problems(&self) -> Vec<Problem> {
-        self.status().await.health.into_iter().filter(|p| p.code.blocks_jobs()).collect()
+        self.status().await.health.into_iter().filter(|p| p.code.blocks_jobs() && p.code != ProblemCode::Paused).collect()
     }
 
     /// Enrol if needed, then keep one connection to the core, redialling
     /// with backoff. Returns on shutdown, or with an error when the core
     /// made a decision redialling will not change.
+    ///
+    /// With a control channel neither that decision nor a missing enrolment
+    /// ends it: it waits for an enrolment string from the channel. One that
+    /// comes while a link is up ends that link's session first, and one the
+    /// core does not take leaves the saved enrolment in use.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         // The stream opens only when the worker dials, after its probes: the
         // core's bound on the hello is never spent on them, and its first
         // check-in already says what the worker runs and which drives it
         // has.
-        self.recheck().await;
+        let controlled = self.cfg.control.is_some();
+        self.control.enter(Phase::Probing);
+        tokio::select! {
+            _ = self.recheck() => {}
+            // The program that runs the worker does not wait for its probes.
+            _ = self.shutdown.cancelled(), if controlled => return Ok(()),
+        }
         if let Some(inv) = &self.inventory {
             self.refresh_inventory(inv).await;
         }
@@ -871,8 +898,8 @@ impl Worker {
         // worker with the saved enrolment left as it was.
         let given = self.cfg.enrol.as_ref().map(|s| (s, state::enrol_mac(&id, s)));
         let mut pending = match (&core, given) {
-            (None, None) => return Err(StartFailure::NotEnrolled.into()),
-            (Some(_), None) => None,
+            (None, None) if !controlled => return Err(StartFailure::NotEnrolled.into()),
+            (_, None) => None,
             (Some(_), Some((_, mac))) if saved_mac.as_deref().is_none_or(|m| scryer_transcode_link::crypto::secret_eq(m.as_bytes(), mac.as_bytes())) => {
                 self.log.info("worker::link", "already enrolled with this enrolment string: it is ignored");
                 None
@@ -881,12 +908,10 @@ impl Worker {
                 if core.is_some() {
                     self.log.info("worker::link", "a new enrolment string was given: enrolling again");
                 }
-                Some((Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?, mac))
+                let e = Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?;
+                Some(control::Given::new(e, mac, &self.log))
             }
         };
-        if let Some((e, _)) = &pending {
-            self.log.add_secret(&e.token);
-        }
         let mut backoff = self.cfg.intervals.backoff_min;
         let mut attempt = 0u64;
         let mut dialled = false;
@@ -895,31 +920,65 @@ impl Worker {
                 self.stopping().await;
                 return Ok(());
             }
+            let asked = match self.control.take_enrolment() {
+                None => None,
+                Some(text) => {
+                    let Some(e) = Enrolment::parse(text.expose()) else {
+                        self.control.answer_enrolment(Err(RefusalCode::EnrolmentMalformed.into()));
+                        continue;
+                    };
+                    self.log.info("worker::link", "an enrolment string was given on this machine: enrolling");
+                    (backoff, attempt) = (self.cfg.intervals.backoff_min, 0);
+                    Some(control::Given::new(e, state::enrol_mac(&id, text.expose()), &self.log))
+                }
+            };
+            let is_asked = asked.is_some();
+            let (addr, pin, presents) = match (asked, &pending, &core) {
+                // Used for this one dial, and gone with it.
+                (Some(given), ..) => given.into_dial(self.cfg.core.as_deref()),
+                (None, Some(given), _) => given.clone().into_dial(self.cfg.core.as_deref()),
+                (None, None, Some((public, addr))) => (self.cfg.core.as_ref().unwrap_or(addr).clone(), CorePin::Key(public.clone()), Presents::Key),
+                (None, None, None) if controlled => {
+                    self.control.enter(Phase::NotEnrolled);
+                    tokio::select! {
+                        _ = self.control.enrolment_given() => {}
+                        _ = self.shutdown.cancelled() => {}
+                    }
+                    continue;
+                }
+                (None, None, None) => return Err(StartFailure::NotEnrolled.into()),
+            };
             if dialled {
                 m::link_reconnects().inc();
             }
             dialled = true;
             attempt += 1;
-            let r = match (&pending, &core) {
-                (Some((e, mac)), _) => {
-                    let addr = self.cfg.core.clone().unwrap_or_else(|| e.address.clone());
-                    self.dial(&addr, &id, &CorePin::Fingerprint(e.fingerprint.clone()), Some((&e.token, mac))).await
+            self.control.dialling(&addr);
+            let r = self.dial(&addr, &id, &pin, presents).await;
+            if let Err(e) = &r {
+                self.control.link_failed(e);
+            }
+            if is_asked {
+                if self.control.enrolment_unanswered() {
+                    let refusal = control::enrolment_failed(&r);
+                    self.log.with(
+                        Level::Warn,
+                        "worker::link",
+                        "the enrolment string given on this machine did not enrol the worker",
+                        vec![("code".into(), r.as_ref().err().map_or(ErrorKind::Io, control::kind_of).code().into())],
+                    );
+                    self.control.answer_enrolment(Err(refusal));
+                    continue;
                 }
-                (None, Some((public, addr))) => {
-                    let addr = self.cfg.core.clone().unwrap_or_else(|| addr.clone());
-                    self.dial(&addr, &id, &CorePin::Key(public.clone()), None).await
-                }
-                (None, None) => return Err(StartFailure::NotEnrolled.into()),
-            };
-            if let Some((_, mac)) = &pending
+                core = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?.and_then(|s| s.core);
+                pending = None;
+            } else if let Some(given) = &pending
                 && let Some(s) = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?
                 && s.core.is_some()
-                && s.enrolled_with(mac)
+                && s.enrolled_with(&given.mac)
             {
                 core = s.core;
-                if let Some((e, _)) = pending.take() {
-                    self.log.forget_secret(&e.token);
-                }
+                pending = None;
             }
             if self.shutdown.is_cancelled() {
                 self.stopping().await;
@@ -945,8 +1004,21 @@ impl Worker {
                     match le {
                         Some(le) if le.is_final() => {
                             self.log.with(Level::Error, "worker::link", format!("the core refused this worker: {}", le.detail()), fields);
-                            self.stopping().await;
-                            return Err(StartFailure::mark_final(e));
+                            let failed = StartFailure::mark_final(e);
+                            if !controlled {
+                                self.stopping().await;
+                                return Err(failed);
+                            }
+                            // What another start would do with the string
+                            // given at this one: nothing.
+                            pending = None;
+                            self.control.enter(Phase::Refused(StartFailure::exit_code_of(&failed)));
+                            self.retain(Vec::new()).await;
+                            tokio::select! {
+                                _ = self.control.enrolment_given() => {}
+                                _ = self.shutdown.cancelled() => {}
+                            }
+                            continue;
                         }
                         Some(le) if matches!(le.kind(), ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew) => {
                             wait = self.cfg.intervals.refused_retry;
@@ -967,6 +1039,7 @@ impl Worker {
                     self.stopping().await;
                     return Ok(());
                 }
+                _ = self.control.enrolment_given() => continue,
             }
             backoff = (backoff * 2).min(self.cfg.intervals.backoff_max);
         }
@@ -1013,7 +1086,7 @@ impl Worker {
                 id
             }
         };
-        let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Some(""), None).await;
+        let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Presents::Started).await;
         self.shutdown.cancel();
         self.stopping().await;
         r.map(|_| ()).map_err(StartFailure::mark_final)
@@ -1052,36 +1125,32 @@ impl Worker {
 
     /// One connection. `Ok(Some(up))` when a session ran, with how long the
     /// connection was up; `Ok(None)` when the dial ended at shutdown.
-    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, enrol: Option<(&str, &str)>) -> anyhow::Result<Option<Duration>> {
+    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>> {
         let t = &self.cfg.timeouts;
         let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
         let _ = tcp.set_nodelay(true);
-        self.connect(tcp, id, pin, enrol.map(|e| e.0), enrol.map(|e| (addr, e.1))).await
+        self.connect(tcp, id, pin, presents).await
     }
 
-    /// The handshake and one session on `io`. With `save`, the enrolment
-    /// (the address and the enrolment string's hash) is saved once the core
-    /// welcomed the worker.
-    async fn connect<S>(
-        self: &Arc<Self>,
-        io: S,
-        id: &Identity,
-        pin: &CorePin,
-        token: Option<&str>,
-        save: Option<(&str, &str)>,
-    ) -> anyhow::Result<Option<Duration>>
+    /// The handshake and one session on `io`. An enrolment (the address and
+    /// the enrolment string's hash) is saved once the core welcomed the
+    /// worker, and its token dropped.
+    async fn connect<S>(self: &Arc<Self>, io: S, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let t = &self.cfg.timeouts;
         let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: self.cfg.distribution };
         let name = self.cfg.name.as_deref().unwrap_or("");
-        let link =
-            client_handshake(io, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await.inspect_err(|_| m::handshake_failures().inc())?;
+        let link = client_handshake(io, id, pin, ClientHello { token: presents.token(), name, facts: &facts }, t.handshake)
+            .await
+            .inspect_err(|_| m::handshake_failures().inc())?;
         *self.clock.locked() = Some(link.clock);
-        if let Some((addr, mac)) = save {
-            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context(StartFailure::StateUnusable)?;
+        self.control.linked(link.core_range);
+        if let Some((address, mac)) = presents.spent() {
+            state::save_core(&self.cfg.state, &link.core_public, &address, &mac).context(StartFailure::StateUnusable)?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
+            self.control.answer_enrolment(Ok(()));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));
         }
@@ -1143,11 +1212,13 @@ impl Worker {
         // Held jobs and their passes stay: what they send waits for the next
         // link, and the pass's stall bound ends a pass that cannot go on.
         self.links.set(None);
+        self.control.changed();
         r
     }
 
     async fn session_up(self: &Arc<Self>, link: &Link, session: &CancellationToken) -> anyhow::Result<()> {
         self.links.set(Some(link.clone()));
+        self.control.changed();
         self.retry_key_files();
         let me = self.clone();
         let (l, s) = (link.clone(), session.clone());
@@ -1200,6 +1271,8 @@ impl Worker {
             let chunk = tokio::select! {
                 c = body.data() => c,
                 _ = session.cancelled() => None,
+                // The run loop dials with it once this session has ended.
+                _ = self.control.enrolment_given() => return Ok(()),
                 _ = self.shutdown.cancelled() => {
                     self.wind_down(link, &logs_stop, logs).await;
                     return Ok(());
@@ -1365,6 +1438,7 @@ impl Worker {
     fn update_busy(&self, held: &HeldJobs) {
         self.busy.send_replace(held.by_resource.contains_key(ENCODER));
         m::jobs_held().set(held.by_resource.len() as i64);
+        self.control.changed();
     }
 
     fn release_resource(&self, h: &Arc<HeldJob>) {
@@ -1524,12 +1598,18 @@ impl Worker {
                     let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
                     return self.notify(Notice::TrialEnded { trial, end });
                 }
+                if self.control.takes_no_job() {
+                    let detail = "the worker is paused".to_string();
+                    let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
+                    return self.notify(Notice::TrialEnded { trial, end });
+                }
                 let busy = *self.busy.borrow();
                 if busy || self.trialing.swap(true, Ordering::SeqCst) {
                     let detail = "the worker is busy with a job or another trial".to_string();
                     let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
                     return self.notify(Notice::TrialEnded { trial, end });
                 }
+                self.control.changed();
                 let me = self.clone();
                 let stop = self.shutdown.child_token();
                 let cancelled = CancellationToken::new();
@@ -1537,6 +1617,7 @@ impl Worker {
                 let task = tokio::spawn(async move {
                     let end = me.run_trial(&trial, &spec, stopped, asked).await;
                     me.trialing.store(false, Ordering::SeqCst);
+                    me.control.changed();
                     me.notify(Notice::TrialEnded { trial, end: sendable(end) });
                 });
                 *self.trial.locked() = Some(RunningTrial { id, stop, cancelled, task });
@@ -1675,6 +1756,12 @@ impl Worker {
         if self.ledger.locked().is_parked(&job) {
             self.log.job(Level::Warn, "worker::job", &job, None, "this job is parked on this worker until the operator releases it; push ignored");
             return;
+        }
+        // A job held already goes on when it is pushed again. The core is
+        // told `WORKER_PAUSED` too; one built before that code pushes on.
+        if self.control.takes_no_job() && !self.held.locked().resource_of.contains_key(&job) {
+            self.log.job(Level::Info, "worker::job", &job, None, "job refused: the worker is paused");
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
         }
         // Its menu is being drawn with the drive given up: it goes on.
         if drive.as_ref().is_some_and(|drive| self.drawing_menu_of(&job, drive).is_some()) {
@@ -2105,6 +2192,7 @@ impl Worker {
             let _ = tokio::fs::remove_dir_all(&jd).await;
         }
         self.passes.send_modify(|n| *n = n.saturating_sub(1));
+        self.control.changed();
     }
 
     /// Reserve this resource until the stopped work of `h`'s pass `run` has

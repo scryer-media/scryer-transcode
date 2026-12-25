@@ -108,6 +108,9 @@ pub struct Intervals {
     /// besides the backend's own change events. A look reads drive status
     /// only: it does not spin a disc or write anything.
     pub drive_poll: Duration,
+    /// The least time between two status events on the control channel;
+    /// changes in between are told together.
+    pub control_status: Duration,
 }
 
 impl Default for Intervals {
@@ -120,6 +123,7 @@ impl Default for Intervals {
             backoff_max: Duration::from_secs(30),
             refused_retry: Duration::from_secs(15 * 60),
             drive_poll: Duration::from_secs(3),
+            control_status: Duration::from_millis(250),
         }
     }
 }
@@ -229,6 +233,16 @@ impl OpticalConfig {
     }
 }
 
+/// `--control-stdio`: the worker is run by a program on its own machine
+/// that speaks to it ([`scryer_transcode_link::control`]).
+#[derive(Debug, Clone, Default)]
+pub struct ControlConfig {
+    /// `--config`: the file the program may read and replace.
+    pub config_file: Option<PathBuf>,
+    /// The settings given as flags, which win over the file.
+    pub flags: crate::config_file::Settings,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub optical: OpticalConfig,
@@ -265,6 +279,9 @@ pub struct WorkerConfig {
     /// `--log-file`: the local log goes to a file of this name in the state
     /// folder ([`crate::log_file`]) instead of to standard error.
     pub log_file: Option<String>,
+    /// The control channel; without it the worker takes no word from its
+    /// own machine and a pause told over it earlier has no effect.
+    pub control: Option<ControlConfig>,
     pub timeouts: Timeouts,
     pub intervals: Intervals,
 }
@@ -292,6 +309,7 @@ impl WorkerConfig {
             nice: true,
             local_log_level: Level::Info,
             log_file: None,
+            control: None,
             timeouts: Timeouts::default(),
             intervals: Intervals::default(),
         }

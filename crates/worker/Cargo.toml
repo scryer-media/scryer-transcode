@@ -35,14 +35,15 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "pro
 tokio-util = { workspace = true }
 # Reads the configuration file, with the place of every key.
 toml = { workspace = true }
+# Zeroes secrets: the enrolment string given over the control channel, and
+# the Windows registry's copy of the MakeMKV key.
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
-# Zeroes the registry's copy of the MakeMKV key.
-zeroize = { workspace = true }
 
 [features]
 # For tests only: lets a test make a pass panic (see `fault`).

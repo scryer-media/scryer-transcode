@@ -177,6 +177,7 @@ impl Worker {
     pub(super) fn drives_changed(&self) {
         self.rev.fetch_add(1, Ordering::SeqCst);
         self.facts_changed.notify_one();
+        self.control.changed();
     }
 
     /// The drives read once at the start, unless they already were, then

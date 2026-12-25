@@ -16,6 +16,9 @@
 //!
 //! `jobs.json` is the job ledger ([`JobLedger`]): the passes under way, the
 //! failures in a row per job, and the jobs parked for the operator.
+//!
+//! `paused.json` says whether the person at this machine paused the worker
+//! ([`load_paused`]); only a worker with a control channel reads it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -134,6 +137,32 @@ fn write_older_layout(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &st
     write_private(&dir.join("core.addr"), addr.as_bytes())?;
     write_private(&dir.join("enrol.mac"), enrol_mac.as_bytes())?;
     write_private(&dir.join("core.pub"), hex(core_public).as_bytes())?;
+    Ok(())
+}
+
+/// The file holding the pause.
+const PAUSED_FILE: &str = "paused.json";
+
+#[derive(Serialize, Deserialize)]
+struct PausedFile {
+    paused: bool,
+}
+
+/// Whether the worker was paused when it last ran.
+pub fn load_paused(dir: &Path) -> anyhow::Result<bool> {
+    if !check_state_dir(dir)? {
+        return Ok(false);
+    }
+    match read_optional(&dir.join(PAUSED_FILE))? {
+        None => Ok(false),
+        Some(t) => Ok(serde_json::from_str::<PausedFile>(&t)?.paused),
+    }
+}
+
+/// Blocking.
+pub fn save_paused(dir: &Path, paused: bool) -> anyhow::Result<()> {
+    private_dir(dir)?;
+    write_private(&dir.join(PAUSED_FILE), &serde_json::to_vec(&PausedFile { paused })?)?;
     Ok(())
 }
 
@@ -504,6 +533,19 @@ mod tests {
         assert!(l.release(&dir, "job_1").unwrap());
         assert!(!JobLedger::load(&dir).unwrap().is_parked("job_1"));
         assert!(!l.release(&dir, "job_1").unwrap());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_pause_is_kept_until_it_ends() {
+        let dir = state_dir("paused");
+        assert!(!load_paused(&dir).unwrap());
+        save_paused(&dir, true).unwrap();
+        assert!(load_paused(&dir).unwrap());
+        save_paused(&dir, false).unwrap();
+        assert!(!load_paused(&dir).unwrap());
+        std::fs::write(dir.join(PAUSED_FILE), b"{").unwrap();
+        assert!(load_paused(&dir).is_err());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

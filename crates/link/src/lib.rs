@@ -17,6 +17,9 @@
 //! at its end; the files it is drawn from stay on the worker's host
 //! ([`menu_clips`]).
 //!
+//! A program on the worker's own machine that started the worker speaks to
+//! it over another channel, with messages of its own ([`control`]).
+//!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
 //! [`handshake::ServerPolicy`]. Every error carries an [`ErrorKind`] with a
@@ -29,6 +32,7 @@ pub mod body;
 pub mod capabilities;
 pub mod checkin;
 pub mod chunks;
+pub mod control;
 pub mod crypto;
 pub mod enrol;
 pub mod error;
