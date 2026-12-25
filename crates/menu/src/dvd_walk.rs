@@ -390,9 +390,9 @@ impl Path {
 pub fn walk<'a>(menu: &DiscMenu, language: Option<&str>, read: &'a mut Read<'a>, stop: &'a dyn Fn() -> bool) -> Option<Walked> {
     let mut found = HashMap::new();
     for page in &menu.pages {
-        for (button, (domain, chain)) in page.buttons.iter().zip(std::iter::repeat(chain_of(page)).flatten()) {
-            found.insert((domain, chain, button.id), Tally::default());
-        }
+        // One that names no chain never comes up as the walk knows it.
+        let Some((domain, chain)) = chain_of(page) else { continue };
+        found.extend(page.buttons.iter().map(|button| ((domain, chain, button.id), Tally::default())));
     }
     let mut walk = Walk {
         disc: Disc::open(read, language, stop)?,

@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use libfuzzer_sys::fuzz_target;
 use scryer_transcode_menu::dvd_walk::walk;
-use scryer_transcode_menu::{DiscMenu, MenuButton, MenuPage, MenuTarget};
+use scryer_transcode_menu::{DiscMenu, MenuButton, MenuPage, MenuProgramChain, MenuTarget};
 
 const SECTOR: usize = 2048;
 /// The tables an information file points at, and its first play chain.
@@ -60,7 +60,10 @@ fuzz_target!(|data: &[u8]| {
     let asked = Cell::new(0);
     let stop = || asked.replace(asked.get() + 1) > 2000;
     let button = |id| MenuButton { id, targets: vec![MenuTarget::default()], ..Default::default() };
-    let page = |id| MenuPage { id, buttons: (1..=4).map(button).collect(), ..Default::default() };
+    // The first chains of the disc's own menus and of the title set's, and one
+    // page that names none.
+    let chain = |id: u8| (id < 3).then(|| MenuProgramChain { title_set: id & 1, number: u16::from(id / 2) + 1, language: None });
+    let page = |id| MenuPage { id, program_chain: chain(id), buttons: (1..=4).map(button).collect(), ..Default::default() };
     let mut menu = DiscMenu { pages: (0..4).map(page).collect(), ..Default::default() };
     if let Some(walked) = walk(&menu, None, &mut read, &stop) {
         assert!(walked.buttons.keys().all(|(page, button)| *page < 4 && (1..=4).contains(button)));
