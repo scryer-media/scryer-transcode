@@ -2,7 +2,9 @@
 //! that it has ended.
 //!
 //! The end is told by the reader's own task as it ends, so it does not wait
-//! for a file that goes up meanwhile. A notice can be lost with its link, and
+//! for a file that goes up meanwhile. It is told with the last bytes the reader
+//! reported, which may still wait behind that file to be taken: once they are,
+//! they say nothing new and are not told. A notice can be lost with its link, and
 //! nothing follows the one of the end: it is sent again on the next link
 //! while the run lasts.
 //!
@@ -56,6 +58,14 @@ struct Told {
     notice: Option<(u64, Instant)>,
 }
 
+impl Told {
+    /// The reader said it has read `read` of `total`.
+    fn reach(&mut self, read: u64, total: u64) {
+        self.total = total;
+        self.read = self.read.max(read).min(total);
+    }
+}
+
 /// The image a menu is taken from, as it was last told.
 #[derive(Clone, Copy)]
 struct ImageTold {
@@ -92,12 +102,13 @@ impl ReaderProgress {
 
     /// The reader said it has read `read` of `total`: told at most every
     /// [`PROGRESS_NOTICE_EVERY_SECS`], and at once when that is all of it.
+    /// Taken only after the reader ended, it is not told: its end was.
     pub(super) fn read(&self, read: u64, total: u64) {
         let mut told = self.told.locked();
         let Some(t) = told.as_mut() else { return };
-        t.total = total;
-        t.read = t.read.max(read).min(total);
-        let due = t.notice.is_none_or(|(before, at)| t.read > before && (t.read == total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS)));
+        t.reach(read, total);
+        let due = t.phase != ReaderPhase::Finished
+            && t.notice.is_none_or(|(before, at)| t.read > before && (t.read == total || at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS)));
         if due {
             self.send(t);
             t.notice = Some((t.read, Instant::now()));
@@ -105,10 +116,18 @@ impl ReaderProgress {
     }
 
     /// The reader that began as `begun` has ended, however it did. Said
-    /// after another has begun, it says nothing of that one.
-    pub(super) fn finished_of(&self, begun: Begun) {
+    /// after another has begun, it says nothing of that one. `last` is the
+    /// newest progress it reported, as bytes read and their total.
+    pub(super) fn finished_of(&self, begun: Begun, last: Option<(u64, u64)>) {
+        self.end(last, |t| t.begun == begun);
+    }
+
+    fn end(&self, last: Option<(u64, u64)>, which: impl FnOnce(&Told) -> bool) {
         let mut told = self.told.locked();
-        if let Some(t) = told.as_mut().filter(|t| t.begun == begun && t.phase != ReaderPhase::Finished) {
+        if let Some(t) = told.as_mut().filter(|t| t.phase != ReaderPhase::Finished && which(t)) {
+            if let Some((read, total)) = last {
+                t.reach(read, total);
+            }
             t.phase = ReaderPhase::Finished;
             self.send(t);
         }
@@ -149,13 +168,10 @@ impl ReaderProgress {
         send_notice(&self.queue, &self.log, &notice);
     }
 
-    /// The current reader has ended, however it did.
-    pub(super) fn finished(&self) {
-        let mut told = self.told.locked();
-        if let Some(t) = told.as_mut().filter(|t| t.phase != ReaderPhase::Finished) {
-            t.phase = ReaderPhase::Finished;
-            self.send(t);
-        }
+    /// The current reader has ended, however it did, with `last` as in
+    /// [`Self::finished_of`].
+    pub(super) fn finished(&self, last: Option<(u64, u64)>) {
+        self.end(last, |_| true);
     }
 
     /// A new link is up: tell it of `run`'s reader when that has ended.
@@ -234,16 +250,31 @@ mod tests {
         p.read(10, 100);
         // Not due for a notice of its own.
         p.read(97, 100);
-        p.finished();
-        p.finished();
+        p.finished(None);
+        p.finished(None);
         assert_eq!(said(&mut rx), [(10, 100, Reading), (97, 100, Finished)]);
         // One that said nothing of its progress, and one that said too much.
         p.begin(2, 100);
-        p.finished();
+        p.finished(None);
         p.begin(3, 100);
         p.read(120, 100);
-        p.finished();
+        p.finished(None);
         assert_eq!(said(&mut rx), [(0, 100, Finished), (100, 100, Reading), (100, 100, Finished)]);
+    }
+
+    /// Progress that still waits when the reader ends is told with its end,
+    /// and not as a second end once it is taken.
+    #[test]
+    fn progress_taken_after_the_end_is_told_with_the_end_and_once() {
+        use ReaderPhase::*;
+        let (p, mut rx) = rig();
+        let begun = p.begin(1, 25);
+        p.finished_of(begun, Some((22, 35)));
+        p.read(22, 35);
+        assert_eq!(said(&mut rx), [(22, 35, Finished)]);
+        p.begin(1, 25);
+        p.read(30, 35);
+        assert_eq!(said(&mut rx), [(0, 25, Reading), (30, 35, Reading)]);
     }
 
     #[test]
@@ -251,7 +282,7 @@ mod tests {
         use ReaderPhase::*;
         let (p, mut rx) = rig();
         p.begin(1, 100);
-        p.finished();
+        p.finished(None);
         p.begin(1, 100);
         assert_eq!(said(&mut rx), [(0, 100, Finished), (0, 100, Reading)]);
     }
@@ -265,10 +296,10 @@ mod tests {
         let first = p.begin(1, 100);
         p.read(10, 100);
         let second = p.begin(1, 120);
-        p.finished_of(first);
+        p.finished_of(first, None);
         p.read(50, 120);
         assert_eq!(said(&mut rx), [(10, 100, Reading), (10, 100, Finished), (0, 120, Reading), (50, 120, Reading)]);
-        p.finished_of(second);
+        p.finished_of(second, None);
         assert_eq!(said(&mut rx), [(50, 120, Finished)]);
     }
 
@@ -278,7 +309,7 @@ mod tests {
         let (p, mut rx) = rig();
         p.begin(1, 100);
         p.read(100, 100);
-        p.finished();
+        p.finished(None);
         p.working(1);
         let finished = (100, 100, ReaderPhase::Finished);
         assert_eq!(said(&mut rx), [(100, 100, ReaderPhase::Reading), finished, finished]);
@@ -323,7 +354,7 @@ mod tests {
         p.begin(1, 100);
         p.read(97, 100);
         p.tell_finished_again(1);
-        p.finished();
+        p.finished(None);
         let (tx, mut rx) = mpsc::channel(8);
         *p.queue.locked() = Some(tx);
         p.tell_finished_again(2);

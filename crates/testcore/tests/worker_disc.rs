@@ -848,8 +848,8 @@ async fn a_reader_is_told_as_finished_when_it_ends_however_far_it_read() {
     .await
     .expect("both readers told as finished");
     let first = said.iter().position(|(.., phase)| *phase == ReaderPhase::Finished).unwrap();
-    let (read, total, _) = said[first];
-    assert!(read < total, "FreeMKV ended short: {said:?}");
+    // The navigation and the first stream, of those and the second.
+    assert_eq!(said[first], (22, 35, ReaderPhase::Finished), "FreeMKV ended short: {said:?}");
     assert_eq!(said[first + 1].2, ReaderPhase::Reading, "{said:?}");
 
     core.hold_blocks(false);
@@ -861,6 +861,49 @@ async fn a_reader_is_told_as_finished_when_it_ends_however_far_it_read() {
         .await
         .expect("the read's report");
     assert_eq!(end, PassEnd::PassDone);
+    bench.finish().await;
+}
+
+/// A reader that ends while the read is busy with an upload, its last
+/// progress not taken yet: it is told as finished once, with all it had read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_ends_behind_an_upload_is_told_as_finished_once_with_all_it_read() {
+    let gate = FakeGate { path: SECOND.into(), reached: Arc::new(Notify::new()), open: Arc::new(Notify::new()) };
+    let mut free = FakeReader::new(ReaderKind::FreeMkv);
+    free.faults.gate = Some(gate.clone());
+    let files: [(&str, &[u8]); 3] = [("BDMV/index.bdmv", b"navigation"), (FIRST, b"first stream"), (SECOND, b"second stream")];
+    let bench = Bench::start("reader-finished-once", &files, |cfg| cfg.optical.fake_readers = Some(vec![free])).await;
+    let core = &bench.core;
+    let source = bench.fingerprinted().await;
+    core.hold_job("read");
+    core.push(&job("read", source), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the job is held");
+    let files = [(FIRST, 12), (SECOND, 13)].map(|(path, length)| DiscFile { path: path.into(), length }).to_vec();
+    core.push(&pass("read", Some(DiscRead { readers: vec![ReaderKind::FreeMkv], files })), &[]).await.unwrap();
+
+    // The first file's upload holds the read before the second is copied, so
+    // what the reader says from here on waits.
+    core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { job, .. } if job == "read").then_some(())).await.expect("the first upload is held");
+    gate.open.notify_one();
+    let ended = |e: &Event| match e {
+        Event::Notice(Notice::PassProgress { job, run: 1, read_bytes, total_bytes, reader_phase: Some(ReaderPhase::Finished), .. }) if job == "read" => {
+            Some((*read_bytes, *total_bytes))
+        }
+        _ => None,
+    };
+    let mut ends = vec![core.wait_for(LIMIT, |e| ended(&e)).await.expect("the reader told as finished")];
+    core.hold_blocks(false);
+    let end = core
+        .wait_for(LIMIT, |e| {
+            ends.extend(ended(&e));
+            match e {
+                Event::Report { job, run: 1, report } if job == "read" => Some(report.end),
+                _ => None,
+            }
+        })
+        .await
+        .expect("the read's report");
+    assert_eq!((end, ends), (PassEnd::PassDone, vec![(Some(35), Some(35))]));
     bench.finish().await;
 }
 

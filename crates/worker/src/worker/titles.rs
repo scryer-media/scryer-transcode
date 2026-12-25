@@ -63,6 +63,12 @@ struct Progress {
     last: Option<u32>,
 }
 
+/// The bytes read of all `total` requested, with `before` of titles already
+/// ended and `done` of the one being read.
+fn read_of_all(before: u64, done: u64, total: u64) -> u64 {
+    before.saturating_add(done).min(total)
+}
+
 impl Worker {
     /// A `disc_title_scan` pass: MakeMKV's scan, sent in the report.
     pub(super) async fn scan_titles(self: &Arc<Self>, h: &HeldJob, run: u32, dir: &Path, report: &mut PassReport) -> PassEnd {
@@ -320,7 +326,7 @@ impl Worker {
                                     // No title after it is read. One that did
                                     // not stop in time may still run.
                                     if !matches!(end, PassEnd::PassCancelled | PassEnd::PassStopTimedOut) {
-                                        h.reader.finished();
+                                        h.reader.finished(None);
                                     }
                                     stopped = Some(end);
                                 }
@@ -402,13 +408,14 @@ impl Worker {
     ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
         let (events, mut received) = events();
         let (reader, target, scan, folder) = (p.reader.clone(), p.target.clone(), scan.clone(), into.to_path_buf());
-        let ends = (progress.last == Some(index)).then(|| h.reader.clone());
+        let ends = (progress.last == Some(index)).then(|| (h.reader.clone(), received.newest()));
+        let (before, total) = (progress.before, progress.total);
         let work = Work::task(move |stop| {
             let read = reader.read(&target, &scan, title, &folder, max_bytes, events, stop);
             async move {
                 let copy = read.await;
-                if let Some(reader) = ends {
-                    reader.finished();
+                if let Some((reader, newest)) = ends {
+                    reader.finished(newest.progress().map(|(done, _)| (read_of_all(before, done, total), total)));
                 }
                 copy
             }
@@ -521,7 +528,7 @@ impl Worker {
             }
             ReaderEvent::Progress { bytes_done, .. } => {
                 done.fetch_max(bytes_done, Ordering::Relaxed);
-                let read = progress.before.saturating_add(bytes_done).min(progress.total);
+                let read = read_of_all(progress.before, bytes_done, progress.total);
                 progress.read = progress.read.max(read);
                 h.reader.read(read, progress.total);
             }
