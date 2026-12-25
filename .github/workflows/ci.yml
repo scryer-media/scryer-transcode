@@ -139,7 +139,8 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # Every target at FUZZ_SECONDS, plus the build.
+    timeout-minutes: 90
     env:
       # Seconds each target runs.
       FUZZ_SECONDS: "120"
