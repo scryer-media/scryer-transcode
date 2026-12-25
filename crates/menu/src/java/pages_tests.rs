@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use scryer_transcode_bdj::{MemoryDisc, Played, StreamChoice, Untried};
+use scryer_transcode_bdj::{KeySelected, MemoryDisc, Played, StreamChoice, Untried};
 
 use super::super::draw::paint;
 use super::super::images::Images;
@@ -116,7 +116,7 @@ fn plays_are_the_walks_with_what_runs_without_the_item_marked() {
         screen.playing = Some(77);
     }
     // It comes back to its own screen, behind which 77 runs.
-    let played = |playlist| Played { playlist, title: 1, play_item: Some(2), mark: Some(3), choice: StreamChoice::default() };
+    let played = |playlist| Played { playlist, title: 1, play_item: Some(2), mark: Some(3), choice: StreamChoice::default(), selected: KeySelected::default() };
     enter(&mut screens[0]).plays = [5, 10, 6, 77, 10].map(played).to_vec();
     let mut map = map(screens);
     map.startup = vec![5];
@@ -491,4 +491,44 @@ fn an_item_is_on_the_page_that_shows_it() {
         }
         assert_eq!((plan.pages.len(), seen), (sets.len(), count), "from {start}");
     }
+}
+
+/// The first item plays 10 with `one` selected and the second with `two`.
+fn selecting(one: Played, two: Played) -> MenuMap {
+    let places = [(rect(20, 20, 100, 30), 10), (rect(20, 100, 100, 30), 11)];
+    let mut screens = page(1, 0, DOWN, &places);
+    enter(&mut screens[0]).plays = vec![one];
+    enter(&mut screens[1]).plays = vec![two];
+    map(screens)
+}
+
+fn playing(audio: Option<u32>, subtitle: Option<u32>, angle: Option<u32>) -> Played {
+    Played { playlist: 10, title: 1, play_item: None, mark: None, choice: StreamChoice::default(), selected: KeySelected { audio, subtitle, angle } }
+}
+
+#[test]
+fn a_play_carries_the_streams_and_the_angle_its_item_selected() {
+    let plan = plan(&selecting(playing(Some(2), Some(5), Some(3)), playing(None, None, None)));
+    let mut items: Vec<_> = plan.pages[0].items.iter().collect();
+    items.sort_by_key(|item| item.screen);
+    let play = |audio, subtitle, angle| DrawnTarget { audio, subtitle, angle, ..DrawnTarget::new(DrawnTargetKind::Playlist, Some(10)) };
+    assert_eq!(items[0].plays, [play(Some(2), Some(5), Some(3))]);
+    assert_eq!(items[1].plays, [play(None, None, None)]);
+}
+
+#[test]
+fn copies_of_a_page_whose_items_select_other_streams_are_both_kept() {
+    let pages = |played: Played| {
+        let mut map = languages(11);
+        enter(&mut map.screens[7]).plays = vec![Played { playlist: 10, ..played }];
+        plan(&map).pages.len()
+    };
+    assert_eq!(pages(playing(None, None, None)), 2);
+    for played in [playing(Some(2), None, None), playing(None, Some(2), None), playing(None, None, Some(2))] {
+        assert_eq!(pages(played), 3);
+    }
+    // What only was in force is no difference.
+    let mut in_force = playing(None, None, None);
+    in_force.choice.audio = Some(2);
+    assert_eq!(pages(in_force), 2);
 }

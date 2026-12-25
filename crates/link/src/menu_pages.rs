@@ -71,7 +71,11 @@
 //!   running, which are [`computed`](DrawnTarget::computed);
 //! - on a Java menu, `targets` is every playlist that played once the button
 //!   was chosen. One the disc also plays at its start or behind the menu says
-//!   so, and is no evidence of what the button is for.
+//!   so, and is no evidence of what the button is for. Its `audio`, `subtitle`
+//!   and `angle` are what the program selected after the button was chosen,
+//!   and only where that is not what was in force before: a playlist that
+//!   plays with what the player picks, or with what was selected on an
+//!   earlier page, carries none.
 //!
 //! Buttons are shown whether or not they lead anywhere.
 //!
@@ -705,6 +709,9 @@ pub struct DrawnTarget {
     /// The subtitle stream number selected on the way, when one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<u16>,
+    /// Java: the angle selected on the way, from 1, when one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<u16>,
     /// The target depends on a value the button's commands do not set. The
     /// disc may never reach it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -743,6 +750,7 @@ impl DrawnTarget {
             title_set: None,
             audio: None,
             subtitle: None,
+            angle: None,
             computed: false,
             by_running: false,
             title: None,

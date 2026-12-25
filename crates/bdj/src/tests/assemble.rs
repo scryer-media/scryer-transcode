@@ -399,6 +399,11 @@ fn text(file: &mut Vec<u8>, text: &str) {
 }
 
 pub fn java_object(main_class: &str) -> Vec<u8> {
+    java_object_with(main_class, 1 << 20, &[])
+}
+
+/// An object with the flags beside the count of the playlists it lists.
+pub fn java_object_with(main_class: &str, flags: u32, playlists: &[&str]) -> Vec<u8> {
     let mut fields = vec![0; 4];
     fields.extend(0x1000u16.to_be_bytes());
     fields.extend([0, 2, 2, 0, 0, 0]);
@@ -425,8 +430,12 @@ pub fn java_object(main_class: &str) -> Vec<u8> {
     file.extend((terminal.len() as u32).to_be_bytes());
     file.extend(terminal);
     file.extend(0u32.to_be_bytes());
-    file.extend(4u32.to_be_bytes());
-    file.extend((1u32 << 20).to_be_bytes());
+    file.extend((4 + 6 * playlists.len() as u32).to_be_bytes());
+    file.extend(((playlists.len() as u32) << 21 | flags).to_be_bytes());
+    for playlist in playlists {
+        file.extend(playlist.as_bytes());
+        file.push(0);
+    }
     file.extend((table.len() as u32).to_be_bytes());
     file.extend(table);
     file.extend(u32::MAX.to_be_bytes());
@@ -435,15 +444,35 @@ pub fn java_object(main_class: &str) -> Vec<u8> {
 
 /// A playlist of one item.
 pub fn playlist(seconds: u32) -> Vec<u8> {
-    let mut item = vec![0; 32];
+    playlist_of(seconds, vec![0; 32])
+}
+
+/// A playlist of one item with streams in these languages.
+pub fn playlist_with(seconds: u32, audio: &[&str], subtitles: &[&str]) -> Vec<u8> {
+    let mut item = vec![0; 32 + 4];
+    item.extend([0, audio.len() as u8, subtitles.len() as u8, 0, 0, 0, 0]);
+    item.extend([0; 5]);
+    for language in audio {
+        item.extend([0, 5, 0x81, 0x31]);
+        item.extend(language.as_bytes());
+    }
+    for language in subtitles {
+        item.extend([0, 4, 0x90]);
+        item.extend(language.as_bytes());
+    }
+    playlist_of(seconds, item)
+}
+
+fn playlist_of(seconds: u32, mut item: Vec<u8>) -> Vec<u8> {
+    let length = item.len() as u16;
     item[16..20].copy_from_slice(&(seconds * 45_000).to_be_bytes());
     let mut file = b"MPLS0200".to_vec();
     file.extend(40u32.to_be_bytes());
-    file.extend((40u32 + 10 + 34).to_be_bytes());
+    file.extend((40u32 + 12 + u32::from(length)).to_be_bytes());
     file.resize(40, 0);
     file.extend([0; 6]);
     file.extend([0, 1, 0, 0]);
-    file.extend(32u16.to_be_bytes());
+    file.extend(length.to_be_bytes());
     file.extend(item);
     file.extend([0; 6]);
     file

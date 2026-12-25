@@ -1,11 +1,12 @@
 //! Events, listeners and the event thread, and what the platform's
 //! constructors and factories keep of what they are given.
 
-use super::assemble::{ClassBuilder, Code, PUBLIC, disc, op};
+use super::assemble::{ClassBuilder, Code, PUBLIC, disc, java_object_with, op, playlist, playlist_with};
 use super::{MAIN, SECOND, lifecycle, out, program, run, run_with, told};
 use crate::limits::Limits;
 use crate::machine::{Step, run_script};
 use crate::player::keys::RemoteKey;
+use crate::record::{EventKind, StreamKind};
 use std::rc::Rc;
 
 const IFNULL: u8 = 0xc6;
@@ -268,5 +269,185 @@ fn a_locator_keeps_the_streams_it_names() {
     });
     let record = run(&[main.build()]);
     assert_eq!(told(&record), [(1, 2), (2, 3), (3, -1), (4, 2), (5, 1)]);
+    assert_eq!(record.missing, []);
+}
+
+const BD_LOCATOR: &str = "org/bluray/net/BDLocator";
+const ACONST_NULL: u8 = 0x01;
+const AALOAD: u8 = 0x32;
+const ARRAY_LENGTH: u8 = 0xbe;
+
+/// Leaves a disc locator read from `text` on the stack.
+fn bd_locator(code: &mut Code, text: &str) {
+    code.class(op::NEW, BD_LOCATOR).op(op::DUP).text(text).call(op::SPECIAL, BD_LOCATOR, "<init>", "(Ljava/lang/String;)V");
+}
+
+/// Tells 1 when `body`, which leaves nothing on the stack, throws `class`
+/// and 0 when it does not throw.
+fn throws(code: &mut Code, register: i32, class: &str, body: impl FnOnce(&mut Code)) {
+    let (start, end, handler, after) = (code.place(), code.place(), code.place(), code.place());
+    code.here(start);
+    body(code);
+    code.here(end);
+    out(code, register, |code| {
+        code.int(0);
+    });
+    code.jump(op::GOTO, after).here(handler).op(op::POP);
+    out(code, register, |code| {
+        code.int(1);
+    });
+    code.here(after).handler(start, end, handler, class);
+}
+
+#[test]
+fn a_locator_given_by_number_names_an_archive_or_a_sound() {
+    let mut main = program(|code| {
+        for (at, (title, jar, sound, text)) in [(2, 5, -1, "bd://2.JAR:00005"), (-1, -1, 31, "bd://SOUND:1f")].into_iter().enumerate() {
+            let register = 10 * at as i32;
+            code.class(op::NEW, BD_LOCATOR).op(op::DUP).op(ACONST_NULL).int(title).int(jar).int(sound);
+            code.call(op::SPECIAL, BD_LOCATOR, "<init>", "(Ljava/lang/String;III)V").local(op::ASTORE, 1);
+            for (part, name) in [(1, "getJarFileId"), (2, "getSoundId"), (3, "getPlayListId")] {
+                out(code, register + part, |code| {
+                    code.local(op::ALOAD, 1).call(op::VIRTUAL, BD_LOCATOR, name, "()I");
+                });
+            }
+            out(code, register + 4, |code| {
+                code.local(op::ALOAD, 1).call(op::VIRTUAL, BD_LOCATOR, "getUrl", "()Ljava/lang/String;");
+                is_text(code, text);
+            });
+        }
+        bd_locator(code, "bd://JAR:00001/a/b");
+        code.local(op::ASTORE, 1);
+        out(code, 21, |code| {
+            code.local(op::ALOAD, 1).call(op::VIRTUAL, BD_LOCATOR, "getPathSegments", "()Ljava/lang/String;");
+            is_text(code, "/a/b");
+        });
+        out(code, 22, |code| {
+            code.local(op::ALOAD, 1).call(op::VIRTUAL, BD_LOCATOR, "getUrl", "()Ljava/lang/String;");
+            is_text(code, "bd://JAR:00001/a/b");
+        });
+    });
+    let record = run(&[main.build()]);
+    assert_eq!(told(&record), [(1, 5), (2, -1), (3, -1), (4, 1), (11, -1), (12, 31), (13, -1), (14, 1), (21, 1), (22, 1)]);
+    assert_eq!(record.missing, []);
+}
+
+#[test]
+fn a_locator_that_is_not_valid_is_refused_when_it_is_made() {
+    const INVALID: &str = "org/davic/net/InvalidLocatorException";
+    let mut main = program(|code| {
+        throws(code, 1, INVALID, |code| {
+            bd_locator(code, "bd://1.PLAYLIST:00001.LATER:1");
+            code.op(op::POP);
+        });
+        throws(code, 2, INVALID, |code| {
+            code.class(op::NEW, BD_LOCATOR).op(op::DUP).op(ACONST_NULL).int(1).int(1).int(1);
+            code.call(op::SPECIAL, BD_LOCATOR, "<init>", "(Ljava/lang/String;III)V").op(op::POP);
+        });
+        throws(code, 3, INVALID, |code| {
+            bd_locator(code, "bd://1.PLAYLIST:00001.ITEM:2&A1:3");
+            code.op(op::POP);
+        });
+        throws(code, 4, "javax/tv/locator/MalformedLocatorException", |code| {
+            code.call(op::STATIC, "javax/tv/locator/LocatorFactory", "getInstance", "()Ljavax/tv/locator/LocatorFactory;").text("bd:/later");
+            code.call(op::VIRTUAL, "javax/tv/locator/LocatorFactory", "createLocator", "(Ljava/lang/String;)Ljavax/tv/locator/Locator;").op(op::POP);
+        });
+    });
+    let record = run(&[main.build()]);
+    assert_eq!(told(&record), [(1, 1), (2, 1), (3, 0), (4, 1)]);
+}
+
+/// Tells how many playlists title 1 has, then the number, the items and the
+/// locator of the last.
+fn playlists_of_title(flags: u32, listed: &[&str]) -> Vec<(u16, i32)> {
+    const TITLE: &str = "org/bluray/ti/Title";
+    const LIST: &str = "org/bluray/ti/PlayList";
+    let mut main = program(|code| {
+        code.call(op::STATIC, "javax/tv/service/SIManager", "createInstance", "()Ljavax/tv/service/SIManager;");
+        bd_locator(code, "bd://1");
+        code.call(op::VIRTUAL, "javax/tv/service/SIManager", "getService", "(Ljavax/tv/locator/Locator;)Ljavax/tv/service/Service;").local(op::ASTORE, 1);
+        code.local(op::ALOAD, 1).interface(TITLE, "getPlayLists", "()[Lorg/bluray/ti/PlayList;", 1).local(op::ASTORE, 2);
+        out(code, 1, |code| {
+            code.local(op::ALOAD, 2).op(ARRAY_LENGTH);
+        });
+        out(code, 2, |code| {
+            code.local(op::ALOAD, 1).interface(TITLE, "hasAutoPlayList", "()Z", 1);
+        });
+        code.local(op::ALOAD, 2).local(op::ALOAD, 2).op(ARRAY_LENGTH).int(1).op(op::ISUB).op(AALOAD).local(op::ASTORE, 3);
+        out(code, 3, |code| {
+            code.local(op::ALOAD, 3).interface(LIST, "getId", "()I", 1);
+        });
+        code.local(op::ALOAD, 3).interface(LIST, "getPlayItems", "()[Lorg/bluray/ti/PlayItem;", 1).local(op::ASTORE, 4);
+        out(code, 4, |code| {
+            code.local(op::ALOAD, 4).op(ARRAY_LENGTH);
+        });
+        out(code, 5, |code| {
+            code.local(op::ALOAD, 4).int(0).op(AALOAD).interface("javax/tv/service/SIElement", "getLocator", "()Ljavax/tv/locator/Locator;", 1);
+            code.call(op::VIRTUAL, BD_LOCATOR, "getPlayItemId", "()I");
+        });
+        out(code, 6, |code| {
+            code.local(op::ALOAD, 3).interface(LIST, "getFileName", "()Ljava/lang/String;", 1);
+            is_text(code, "00300");
+        });
+    });
+    let mut disc = disc("sample.Main", &[main.build()]);
+    disc.insert("BDMV/BDJO/00001.bdjo", java_object_with("sample.Main", flags, listed));
+    for number in [100, 200, 300] {
+        disc.insert(format!("BDMV/PLAYLIST/{number:05}.mpls"), playlist(60));
+    }
+    let record = run_with(disc, Limits::default());
+    assert_eq!(record.missing, []);
+    told(&record)
+}
+
+#[test]
+fn a_title_tells_the_playlists_it_may_play() {
+    assert_eq!(playlists_of_title(1 << 20, &[]), [(1, 3), (2, 0), (3, 300), (4, 1), (5, 0), (6, 1)]);
+    assert_eq!(playlists_of_title(1 << 19, &["00100", "00300"]), [(1, 2), (2, 1), (3, 300), (4, 1), (5, 0), (6, 1)]);
+}
+
+#[test]
+fn a_stream_is_selected_by_the_locator_that_names_it() {
+    const CONTROL: &str = "javax/tv/media/MediaSelectControl";
+    const INVALID: &str = "javax/tv/locator/InvalidLocatorException";
+    let call = |code: &mut Code, name: &str, texts: &[&str]| {
+        code.local(op::ALOAD, 2);
+        for text in texts {
+            bd_locator(code, text);
+        }
+        code.interface(CONTROL, name, &format!("({})V", "Ljavax/tv/locator/Locator;".repeat(texts.len())), 1 + texts.len() as u8);
+    };
+    let mut main = program(|code| {
+        code.class(op::NEW, "javax/media/MediaLocator").op(op::DUP).text("bd://0.PLAYLIST:00100");
+        code.call(op::SPECIAL, "javax/media/MediaLocator", "<init>", "(Ljava/lang/String;)V");
+        code.call(op::STATIC, "javax/media/Manager", "createPlayer", "(Ljavax/media/MediaLocator;)Ljavax/media/Player;").local(op::ASTORE, 1);
+        code.local(op::ALOAD, 1).interface("javax/media/Player", "start", "()V", 1);
+        code.long(1_000).call(op::STATIC, "java/lang/Thread", "sleep", "(J)V");
+        code.local(op::ALOAD, 1).text("javax.tv.media.MediaSelectControl");
+        code.interface("javax/media/Controller", "getControl", "(Ljava/lang/String;)Ljavax/media/Control;", 2).local(op::ASTORE, 2);
+        throws(code, 1, INVALID, |code| call(code, "select", &["bd://0.PLAYLIST:00100.A1:2"]));
+        // There is no ninth, it names another playlist, and it names two.
+        throws(code, 2, INVALID, |code| call(code, "select", &["bd://0.PLAYLIST:00100.A1:9"]));
+        throws(code, 3, INVALID, |code| call(code, "select", &["bd://0.PLAYLIST:00200.A1:1"]));
+        throws(code, 4, INVALID, |code| call(code, "select", &["bd://0.PLAYLIST:00100.A1:1&P:1"]));
+        throws(code, 5, INVALID, |code| call(code, "replace", &["bd://0.PLAYLIST:00100.A1:1", "bd://0.PLAYLIST:00100.A1:3"]));
+        throws(code, 6, INVALID, |code| call(code, "replace", &["bd://0.PLAYLIST:00100.A1:2", "bd://0.PLAYLIST:00100.A1:3"]));
+        for (register, name) in [(7, "add"), (8, "remove")] {
+            throws(code, register, "javax/tv/service/selection/InvalidServiceComponentException", |code| call(code, name, &["bd://0.PLAYLIST:00100.A1:1"]));
+        }
+        // The audio and the subtitle.
+        out(code, 9, |code| {
+            code.local(op::ALOAD, 2).interface(CONTROL, "getCurrentSelection", "()[Ljavax/tv/locator/Locator;", 1).op(ARRAY_LENGTH);
+        });
+    });
+    let mut disc = disc("sample.Main", &[main.build()]);
+    disc.insert("BDMV/PLAYLIST/00100.mpls", playlist_with(60, &["eng", "fra", "deu"], &["eng"]));
+    let record = run_with(disc, Limits::default());
+    assert_eq!(told(&record), [(1, 0), (2, 1), (3, 1), (4, 1), (5, 1), (6, 0), (7, 1), (8, 1), (9, 2)]);
+    let audio = record.events.iter().filter_map(|event| match event.kind {
+        EventKind::StreamSelected { stream: StreamKind::PrimaryAudio, number, .. } => Some(number),
+        _ => None,
+    });
+    assert_eq!(audio.collect::<Vec<_>>(), [2, 3]);
     assert_eq!(record.missing, []);
 }

@@ -1,12 +1,12 @@
 //! A small menu, and what the walk makes of it.
 
-use super::assemble::{ClassBuilder, Code, PUBLIC, disc, op, playlist};
+use super::assemble::{ClassBuilder, Code, PUBLIC, disc, op, playlist, playlist_with};
 use super::{MAIN, lifecycle};
 use crate::disc::MemoryDisc;
 use crate::limits::Limits;
 use crate::player::keys::RemoteKey::{self, Down, Enter, Left, Right, TopMenu, Up};
-use crate::record::{Rect, StreamChoice};
-use crate::walk::{KeyLed, KeyWait, Label, Labelled, MenuMap, MenuPath, MenuStep, Untried, WalkLimits, WalkStop, walk_menu, walk_menu_until};
+use crate::record::{KeySelected, Rect, StreamChoice};
+use crate::walk::{KeyLed, KeyWait, Label, Labelled, MenuMap, MenuPath, MenuStep, Played, Untried, WalkLimits, WalkStop, walk_menu, walk_menu_until};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -441,9 +441,66 @@ fn a_long_text_is_cut_and_still_tells_screens_apart() {
 
 /// What each item of the menu, from the first on, plays with.
 fn choices(play: &dyn Fn(&mut Code)) -> Vec<(u32, StreamChoice)> {
-    let map = walk(menu_of(Parts { play: Some(play), ..PLAIN }), WalkLimits::default());
+    entered(menu_of(Parts { play: Some(play), ..PLAIN })).into_iter().map(|played| (played.playlist, played.choice)).collect()
+}
+
+/// What enter played on each of the three items.
+fn entered(disc: MemoryDisc) -> Vec<Played> {
+    let map = walk(disc, WalkLimits::default());
     let enters = map.screens[..3].iter().map(|screen| screen.steps.iter().find(|step| step.key == Enter).expect("enter was pressed"));
-    enters.flat_map(|step| step.plays.iter().map(|played| (played.playlist, played.choice))).collect()
+    enters.flat_map(|step| step.plays.clone()).collect()
+}
+
+/// What each item selected, and the audio and subtitle in force with it.
+fn selected(disc: MemoryDisc) -> Vec<(KeySelected, Option<u32>, Option<u32>)> {
+    let mut found: Vec<_> = entered(disc).into_iter().map(|played| (played.selected, played.choice.audio, played.choice.subtitle)).collect();
+    found.sort_by_key(|(selected, audio, _)| (selected.audio, *audio));
+    found
+}
+
+#[test]
+fn a_play_tells_what_the_disc_selected_and_not_what_the_player_picked() {
+    // 0 names no stream, so the player picks the first for that item.
+    let mut disc = menu_of(Parts {
+        play: Some(&|code| {
+            ending_in_chosen(code, "bd://0.PLAYLIST:00100.A1:");
+            play(code);
+        }),
+        ..PLAIN
+    });
+    disc.insert("BDMV/PLAYLIST/00100.mpls", playlist_with(3_000, &["eng", "fra", "deu"], &["eng"]));
+    let of = |audio| KeySelected { audio, ..KeySelected::default() };
+    assert_eq!(selected(disc), [(of(None), Some(1), Some(1)), (of(Some(1)), Some(1), Some(1)), (of(Some(2)), Some(2), Some(1))]);
+}
+
+#[test]
+fn a_stream_the_item_does_not_have_was_not_selected() {
+    let mut disc = menu_of(Parts {
+        play: Some(&|code| {
+            ending_in_chosen(code, "bd://0.PLAYLIST:00100.A1:1");
+            play(code);
+        }),
+        ..PLAIN
+    });
+    disc.insert("BDMV/PLAYLIST/00100.mpls", playlist_with(3_000, &["eng"], &[]));
+    assert_eq!(selected(disc), [(KeySelected::default(), Some(1), None); 3]);
+}
+
+#[test]
+fn what_was_in_force_when_the_key_was_pressed_was_not_selected_by_it() {
+    let disc = menu_of(Parts {
+        first: &|code| {
+            code.text("bd://0.PLAYLIST:00300.A1:11&P:3");
+            play(code);
+        },
+        play: Some(&|code| {
+            ending_in_chosen(code, "bd://0.PLAYLIST:00100.P:3&A1:1");
+            play(code);
+        }),
+        ..PLAIN
+    });
+    let of = |audio| KeySelected { audio, ..KeySelected::default() };
+    assert_eq!(selected(disc), [(of(None), Some(11), Some(3)), (of(Some(10)), Some(10), Some(3)), (of(Some(12)), Some(12), Some(3))]);
 }
 
 #[test]
@@ -461,7 +518,7 @@ fn items_that_differ_only_in_language_play_with_different_streams() {
 
 #[test]
 fn a_choice_made_while_the_playlist_plays_is_kept() {
-    let found = choices(&|code| {
+    let choose = |code: &mut Code| {
         code.class(op::NEW, "javax/media/MediaLocator").op(op::DUP).text("bd://0.PLAYLIST:00100");
         code.call(op::SPECIAL, "javax/media/MediaLocator", "<init>", "(Ljava/lang/String;)V");
         code.call(op::STATIC, "javax/media/Manager", "createPlayer", "(Ljavax/media/MediaLocator;)Ljavax/media/Player;").local(op::ASTORE, 4);
@@ -471,10 +528,11 @@ fn a_choice_made_while_the_playlist_plays_is_kept() {
         code.interface("javax/media/Controller", "getControl", "(Ljava/lang/String;)Ljavax/media/Control;", 2);
         code.op(op::ALOAD_0).field(op::GETFIELD, MAIN, "chosen", "I").int(1).op(op::IADD);
         code.interface("org/bluray/media/AngleControl", "selectAngle", "(I)V", 2);
-    });
-    let mut angles: Vec<_> = found.into_iter().map(|(_, choice)| choice.angle).collect();
+    };
+    let found = entered(menu_of(Parts { play: Some(&choose), ..PLAIN }));
+    let mut angles: Vec<_> = found.into_iter().map(|played| (played.choice.angle, played.selected.angle)).collect();
     angles.sort_unstable();
-    assert_eq!(angles, [1, 2, 3]);
+    assert_eq!(angles, [(1, None), (2, Some(2)), (3, Some(3))]);
 }
 
 /// Goes on to playlist 300 three seconds after an item's own.

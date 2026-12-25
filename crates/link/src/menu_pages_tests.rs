@@ -142,7 +142,8 @@ fn dvd() -> Menu {
 }
 
 fn java() -> Menu {
-    let play = DrawnTarget { item: Some(1), mark: Some(2), at_startup: true, behind_menu: true, ..playlist(800) };
+    let play =
+        DrawnTarget { item: Some(1), mark: Some(2), audio: Some(3), subtitle: Some(4), angle: Some(2), at_startup: true, behind_menu: true, ..playlist(800) };
     let first = DrawnPage {
         width: 1280,
         height: 720,
@@ -548,7 +549,7 @@ fn what_a_newer_worker_says_is_unknown_and_its_pages_are_kept() {
             "kind": kind, "state": state, "source": "later", "menu_hash": NO_HASH, "newer": 1, "pictures": [],
             "pages": [{ "width": 10, "height": 10, "background": "later", "aspect": "later", "wide_fit": "later", "newer": 1, "buttons": [{
                 "depends_on": "later",
-                "targets": [{ "kind": "later", "number": 1 }],
+                "targets": [{ "kind": "later", "number": 1, "newer": 1 }],
                 "readings": [{ "place": "later", "state": "later", "text": "x" }],
             }] }],
         }))
@@ -567,4 +568,16 @@ fn what_a_newer_worker_says_is_unknown_and_its_pages_are_kept() {
     for state in MenuPagesState::ALL.iter().filter(|s| !s.has_pages()) {
         assert_eq!(decode(&of("hdmv", state.code())), Err(MenuPagesError::StateWithoutPages));
     }
+}
+
+#[test]
+fn a_target_that_selects_nothing_says_nothing_of_it() {
+    let plain = serde_json::to_value(playlist(800)).unwrap();
+    for name in ["audio", "subtitle", "angle"] {
+        assert_eq!(plain.get(name), None);
+    }
+    let chosen = DrawnTarget { angle: Some(2), ..playlist(800) };
+    assert_eq!(serde_json::to_value(chosen).unwrap()["angle"], 2);
+    // An older worker sends none.
+    assert_eq!(serde_json::from_value::<DrawnTarget>(plain).unwrap(), playlist(800));
 }

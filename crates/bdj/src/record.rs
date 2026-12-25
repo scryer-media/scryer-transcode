@@ -34,6 +34,9 @@ pub enum EventKind {
         number: u32,
         /// Whether the stream is shown; always true for primary audio.
         shown: bool,
+        /// Whether the disc named the number. It did not where it only showed
+        /// or hid the subtitles in force.
+        is_named: bool,
     },
     AngleSelected {
         angle: u32,
@@ -72,6 +75,47 @@ pub struct PlayListSelection {
     pub play_item: Option<u32>,
     pub mark: Option<u32>,
     pub choice: StreamChoice,
+    pub by_disc: DiscSelected,
+}
+
+/// Which stream numbers in force the disc selected. The player picked the
+/// others from what the item has, or nothing did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DiscSelected {
+    pub audio: bool,
+    pub subtitle: bool,
+}
+
+impl DiscSelected {
+    pub(crate) fn set(&mut self, stream: StreamKind, selected: bool) {
+        match stream {
+            StreamKind::PrimaryAudio => self.audio = selected,
+            StreamKind::Subtitle => self.subtitle = selected,
+            StreamKind::SecondaryAudio | StreamKind::SecondaryVideo => {}
+        }
+    }
+}
+
+/// What the disc selected between a key and what the key played: each is set
+/// only where the disc selected it and it is not what was in force when the
+/// key was pressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeySelected {
+    pub audio: Option<u32>,
+    /// Whether it is shown is not told.
+    pub subtitle: Option<u32>,
+    pub angle: Option<u32>,
+}
+
+impl KeySelected {
+    pub(crate) fn between(before: &StreamChoice, played: &StreamChoice, by_disc: DiscSelected) -> KeySelected {
+        // The player never changes the angle by itself.
+        KeySelected {
+            audio: played.audio.filter(|_| by_disc.audio && played.audio != before.audio),
+            subtitle: played.subtitle.filter(|_| by_disc.subtitle && played.subtitle != before.subtitle),
+            angle: (played.angle != before.angle).then_some(played.angle),
+        }
+    }
 }
 
 /// The streams and the angle a playlist plays with. Numbers count from 1;

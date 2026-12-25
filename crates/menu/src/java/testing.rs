@@ -1,6 +1,6 @@
 //! Menus made up for tests, as a walk would have found them.
 
-use scryer_transcode_bdj::{KeyLed, KeyWait, Label, Labelled, MenuMap, MenuScreen, MenuStep, Played, Rect, RemoteKey, StreamChoice, Usage};
+use scryer_transcode_bdj::{KeyLed, KeySelected, KeyWait, Label, Labelled, MenuMap, MenuScreen, MenuStep, Played, Rect, RemoteKey, StreamChoice, Usage};
 
 pub fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
     Rect { x, y, width, height }
@@ -25,7 +25,10 @@ pub fn screen(labels: Vec<Labelled>) -> MenuScreen {
 }
 
 pub fn step(key: RemoteKey, plays: &[u32], led: KeyLed) -> MenuStep {
-    let plays = plays.iter().map(|&playlist| Played { playlist, title: 1, play_item: None, mark: None, choice: StreamChoice::default() }).collect();
+    let plays = plays
+        .iter()
+        .map(|&playlist| Played { playlist, title: 1, play_item: None, mark: None, choice: StreamChoice::default(), selected: KeySelected::default() })
+        .collect();
     MenuStep { key, wait: KeyWait::Rest, plays, more_plays: 0, led }
 }
 

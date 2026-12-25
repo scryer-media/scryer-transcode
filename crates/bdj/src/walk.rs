@@ -23,7 +23,7 @@ use crate::error::BdjError;
 use crate::limits::Limits;
 use crate::machine::Machine;
 use crate::player::keys::RemoteKey;
-use crate::record::{Detail, EventKind, MissingMember, Rect, Refusal, RunEnd, StreamChoice, Usage};
+use crate::record::{Detail, DiscSelected, EventKind, KeySelected, MissingMember, Rect, Refusal, RunEnd, StreamChoice, Usage};
 use crate::vm::MS;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -126,6 +126,8 @@ pub struct Played {
     /// What it played with, as far as the disc had chosen when it came to
     /// rest. Two items of a menu may differ in nothing else.
     pub choice: StreamChoice,
+    /// What of that the disc selected since the key was pressed.
+    pub selected: KeySelected,
 }
 
 /// When a key is pressed.
@@ -375,6 +377,7 @@ struct Seen {
     play_item: Option<u32>,
     mark: Option<u32>,
     choice: StreamChoice,
+    by_disc: DiscSelected,
     /// Whether it still plays, so that a choice made now is for it.
     plays_on: bool,
     /// It filled the screen for a while.
@@ -398,6 +401,8 @@ struct Settled {
     seen: Vec<Seen>,
     /// The look before any time passed.
     before: Look,
+    /// The streams and the angle in force then.
+    in_force: StreamChoice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,6 +452,7 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
     let mut title = machine.vm().player.title;
     let mut is_new_title = after.is_none();
     let before = look(machine);
+    let in_force = machine.vm().player.choice();
     let mut last = before;
     let mut drawn = machine.vm().player.screen.changes();
     let mut changed = start;
@@ -472,6 +478,7 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
                         play_item: selection.play_item,
                         mark: selection.mark,
                         choice: selection.choice,
+                        by_disc: selection.by_disc,
                         plays_on: true,
                         watched: false,
                         covered: false,
@@ -486,9 +493,12 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
                         last.plays_on = false;
                     }
                 }
-                EventKind::StreamSelected { stream, number, shown } => {
+                EventKind::StreamSelected { stream, number, shown, is_named } => {
                     if let Some(last) = seen.last_mut().filter(|last| last.plays_on) {
                         last.choice.select(*stream, *number, *shown);
+                        if *is_named {
+                            last.by_disc.set(*stream, true);
+                        }
                     }
                 }
                 EventKind::AngleSelected { angle } => {
@@ -566,7 +576,7 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
             break Rest::Blank;
         }
     };
-    Settled { rest, seen, before }
+    Settled { rest, seen, before, in_force }
 }
 
 /// Presses a key as `wait` says and lets the disc run until it rests.
@@ -576,7 +586,7 @@ fn press(machine: &mut Machine, key: RemoteKey, when: KeyWait, stop: Stop) -> Se
         KeyWait::Long => true,
     };
     if is_late && !wait(machine, QUIET_BLANK, stop) {
-        return Settled { rest: Rest::Cancelled, seen: Vec::new(), before: look(machine) };
+        return Settled { rest: Rest::Cancelled, seen: Vec::new(), before: look(machine), in_force: machine.vm().player.choice() };
     }
     machine.press(key);
     let mut settled = settle(machine, Some(key), stop);
@@ -1003,7 +1013,14 @@ impl<'a> Walk<'a> {
                 list.more_paths += 1;
             }
             if is_kept {
-                plays.push(Played { playlist: seen.playlist, title: seen.title, play_item: seen.play_item, mark: seen.mark, choice: seen.choice });
+                plays.push(Played {
+                    playlist: seen.playlist,
+                    title: seen.title,
+                    play_item: seen.play_item,
+                    mark: seen.mark,
+                    choice: seen.choice,
+                    selected: KeySelected::between(&settled.in_force, &seen.choice, seen.by_disc),
+                });
             } else {
                 more_plays += 1;
             }
@@ -1214,7 +1231,7 @@ pub fn walk_menu_until(disc: Rc<dyn DiscTree>, limits: Limits, walk: &WalkLimits
 }
 
 /// The numbers of the playlist files of a disc.
-fn playlists_of(disc: &dyn DiscTree) -> BTreeSet<u32> {
+pub(crate) fn playlists_of(disc: &dyn DiscTree) -> BTreeSet<u32> {
     disc.list("BDMV/PLAYLIST")
         .iter()
         .filter(|entry| matches!(entry.kind, EntryKind::File { .. }))

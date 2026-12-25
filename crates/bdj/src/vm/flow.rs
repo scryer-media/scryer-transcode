@@ -44,8 +44,12 @@ pub(crate) enum Exc {
     PermissionDenied,
     RasterFormat,
     UnsupportedDrawing,
+    InsufficientResources,
+    InvalidDiscLocator,
     InvalidLocator,
     InvalidPlayList,
+    InvalidServiceComponent,
+    MalformedLocator,
     NumberFormat,
     PreparingFailed,
     Security,
@@ -59,7 +63,7 @@ pub(crate) enum Exc {
 
 impl Exc {
     #[cfg(test)]
-    pub const ALL: [Exc; 47] = [
+    pub const ALL: [Exc; 51] = [
         Exc::AlreadyBound,
         Exc::Arithmetic,
         Exc::ArrayIndex,
@@ -96,8 +100,12 @@ impl Exc {
         Exc::PermissionDenied,
         Exc::RasterFormat,
         Exc::UnsupportedDrawing,
+        Exc::InsufficientResources,
+        Exc::InvalidDiscLocator,
         Exc::InvalidLocator,
         Exc::InvalidPlayList,
+        Exc::InvalidServiceComponent,
+        Exc::MalformedLocator,
         Exc::NumberFormat,
         Exc::PreparingFailed,
         Exc::Security,
@@ -148,7 +156,11 @@ impl Exc {
             Exc::RasterFormat => "org/dvb/ui/DVBRasterFormatException",
             Exc::UnsupportedDrawing => "org/dvb/ui/UnsupportedDrawingOperationException",
             Exc::InvalidPlayList => "org/bluray/media/InvalidPlayListException",
+            Exc::InsufficientResources => "javax/tv/service/selection/InsufficientResourcesException",
+            Exc::InvalidDiscLocator => "org/davic/net/InvalidLocatorException",
             Exc::InvalidLocator => "javax/tv/locator/InvalidLocatorException",
+            Exc::InvalidServiceComponent => "javax/tv/service/selection/InvalidServiceComponentException",
+            Exc::MalformedLocator => "javax/tv/locator/MalformedLocatorException",
             Exc::NumberFormat => "java/lang/NumberFormatException",
             Exc::PreparingFailed => "org/bluray/vfs/PreparingFailedException",
             Exc::Security => "java/lang/SecurityException",

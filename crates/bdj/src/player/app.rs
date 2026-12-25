@@ -108,7 +108,7 @@ impl Vm {
         self.player.pending = Some(Pending { title, restart, leaving: None });
     }
 
-    fn java_object(&mut self, name: &str) -> Result<JavaObject, BdjError> {
+    pub fn java_object(&mut self, name: &str) -> Result<JavaObject, BdjError> {
         for directory in ["BDMV/BDJO", "BDMV/BACKUP/BDJO"] {
             let path = format!("{directory}/{name}.bdjo");
             let Some(data) = self.read_disc(&path)? else { continue };

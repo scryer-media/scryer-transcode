@@ -77,57 +77,21 @@ impl Place {
 
     /// Reads `bd://<title>.PLAYLIST:<n>.ITEM:<n>.MARK:<n>` and its kin.
     pub fn parse(text: &str) -> Option<Place> {
-        let rest = text.strip_prefix("bd:")?.trim_start_matches('/');
-        let mut place = Place::NOWHERE;
-        for part in rest.split(['.', '&']) {
-            let Some((name, number)) = part.split_once(':') else {
-                if part.len() <= 8 && !part.is_empty() {
-                    place.title = i32::from_str_radix(part.trim_start_matches("0x"), 16).ok()?;
-                }
-                continue;
-            };
-            let slot = match name {
-                "PLAYLIST" => &mut place.playlist,
-                "ITEM" => &mut place.item,
-                "MARK" => &mut place.mark,
-                "JAR" => &mut place.jar,
-                "SOUND" => &mut place.sound,
-                _ => {
-                    // Other additions are passed over.
-                    if let Some(slot) = place.tagged(name) {
-                        *slot = number.parse().ok().filter(|number| *number >= 0)?;
-                    }
-                    continue;
-                }
-            };
-            *slot = number.parse().ok()?;
-        }
-        Some(place)
+        Address::parse(text).map(|address| address.place)
     }
 
-    fn text(&self) -> String {
-        let mut text = "bd://".to_string();
-        if self.title >= 0 {
-            text.push_str(&format!("{:x}", self.title));
-        }
-        let mut add = |part: String| {
-            if !text.ends_with('/') {
-                text.push('.');
-            }
-            text.push_str(&part);
-        };
-        for (name, value, digits) in
-            [("JAR", self.jar, 5), ("SOUND", self.sound, 2), ("PLAYLIST", self.playlist, 5), ("ITEM", self.item, 1), ("MARK", self.mark, 1)]
-        {
-            if value >= 0 {
-                add(format!("{name}:{value:0digits$}"));
-            }
-        }
-        let tags = if self.playlist >= 0 { self.tags(["A1", "A2", "V1", "V2", "P"]) } else { Vec::new() };
-        if !tags.is_empty() {
-            add(tags.join("&"));
-        }
-        text
+    /// The place, `None` when a number is out of range or it names both an
+    /// archive and a sound.
+    fn checked(self) -> Option<Place> {
+        let is_within = |number: i32, last: i32| (-1..=last).contains(&number);
+        let is_valid = is_title_number(self.title)
+            && is_within(self.playlist, LAST_PLAYLIST)
+            && is_within(self.item, LAST_ITEM)
+            && is_within(self.mark, LAST_ITEM)
+            && is_within(self.jar, LAST_JAR)
+            && is_within(self.sound, LAST_SOUND)
+            && (self.jar < 0 || self.sound < 0);
+        is_valid.then_some(self)
     }
 
     fn fields(&self) -> [(&'static str, Value); 11] {
@@ -165,38 +129,179 @@ impl Place {
     }
 }
 
-pub(super) fn locator(vm: &mut Vm, place: Place) -> Outcome {
-    let text = vm.string(&place.text())?;
-    let mut fields = place.fields().to_vec();
-    fields.push(("text", text));
-    vm.make("org/bluray/net/BDLocator", &fields).map(Value::Ref)
+const LAST_PLAYLIST: i32 = 1_999;
+const LAST_ITEM: i32 = 998;
+const LAST_JAR: i32 = 99_999;
+const LAST_SOUND: i32 = 127;
+
+/// -1 is no title, and the last two are the one to resume and the first
+/// playback.
+fn is_title_number(number: i32) -> bool {
+    (-1..=999).contains(&number) || matches!(number, 65_534 | 65_535)
 }
 
-fn set_locator(vm: &mut Vm, r: Ref, place: Place, text: &str) -> Outcome {
-    let text = vm.string(text)?;
-    vm.set_field(r, "text", text);
-    for (name, value) in place.fields() {
+fn is_disc_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// All a disc locator says: its place, and the parts that are text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Address {
+    place: Place,
+    disc: Option<String>,
+    /// What follows the number of an archive.
+    segments: Option<String>,
+}
+
+impl Address {
+    fn at(place: Place) -> Address {
+        Address { place, disc: None, segments: None }
+    }
+
+    /// Reads a locator; `None` when any part of it is not known, is out of
+    /// range or is out of place. An archive and a sound are named alone.
+    fn parse(text: &str) -> Option<Address> {
+        let rest = text.strip_prefix("bd://")?;
+        let mut address = Address::at(Place::NOWHERE);
+        if let Some(archive) = rest.strip_prefix("JAR:") {
+            let (number, segments) = archive.split_at_checked(5)?;
+            address.place.jar = number.parse().ok()?;
+            address.segments = (!segments.is_empty()).then(|| segments.to_string());
+        } else if let Some(number) = rest.strip_prefix("SOUND:") {
+            address.place.sound = i32::from_str_radix(number, 16).ok()?;
+        } else {
+            address.read_playlist(rest)?;
+        }
+        address.place = address.place.checked()?;
+        Some(address)
+    }
+
+    /// Reads parts divided by dots, and by `&` from a stream's tag on. Where
+    /// one of the two is not found the other divides, except in front of the
+    /// first part.
+    fn read_playlist(&mut self, text: &str) -> Option<()> {
+        let mut is_after_tag = false;
+        let mut found = text.split_once('.');
+        let mut left = text;
+        loop {
+            let (part, next) = found.map_or((left, None), |(part, next)| (part, Some(next)));
+            is_after_tag |= self.read_part(part)?;
+            let Some(next) = next else { return Some(()) };
+            left = next;
+            is_after_tag &= next.contains('&');
+            let first = if is_after_tag { '&' } else { '.' };
+            found = next.split_once(first).or_else(|| next.split_once('&'));
+        }
+    }
+
+    /// Reads one part and tells whether it is a stream's tag.
+    fn read_part(&mut self, part: &str) -> Option<bool> {
+        let place = &mut self.place;
+        if place.playlist < 0 {
+            if is_disc_id(part) {
+                self.disc = Some(part.to_string());
+            } else if part.len() <= 4 {
+                place.title = i32::from_str_radix(part, 16).ok()?;
+            } else {
+                place.playlist = part.strip_prefix("PLAYLIST:")?.parse().ok()?;
+            }
+            return Some(false);
+        }
+        let (name, number) = part.split_once(':')?;
+        let number: i32 = number.parse().ok()?;
+        match name {
+            "ITEM" => place.item = number,
+            "MARK" => place.mark = number,
+            _ => {
+                *place.tagged(name)? = Some(number).filter(|number| *number >= 0)?;
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    fn text(&self) -> String {
+        let place = &self.place;
+        let mut parts: Vec<String> = self.disc.iter().cloned().collect();
+        if place.title >= 0 {
+            parts.push(format!("{:x}", place.title));
+        }
+        if place.jar >= 0 {
+            parts.push(format!("JAR:{:05}{}", place.jar, self.segments.as_deref().unwrap_or_default()));
+        } else if place.playlist >= 0 {
+            for (name, number) in [("PLAYLIST", place.playlist), ("ITEM", place.item), ("MARK", place.mark)] {
+                if number >= 0 {
+                    parts.push(format!("{name}:{number:05}"));
+                }
+            }
+            let tags = place.tags(["A1", "A2", "V1", "V2", "P"]);
+            if !tags.is_empty() {
+                parts.push(tags.join("&"));
+            }
+        } else if place.sound >= 0 {
+            parts.push(format!("SOUND:{:x}", place.sound));
+        }
+        format!("bd://{}", parts.join("."))
+    }
+
+    /// The address of a `BDLocator`.
+    fn of(vm: &Vm, r: Ref) -> Outcome<Address> {
+        let part = |name| {
+            let text = vm.field_ref(r, name);
+            if text.is_null() { Ok(None) } else { vm.text(text).map(Some) }
+        };
+        Ok(Address { place: Place::of(vm, r), disc: part("disc")?, segments: part("segments")? })
+    }
+}
+
+pub(super) fn locator(vm: &mut Vm, place: Place) -> Outcome {
+    let address = Address::at(place);
+    new_locator(vm, &address, &address.text())
+}
+
+fn new_locator(vm: &mut Vm, address: &Address, text: &str) -> Outcome {
+    let r = vm.make("org/bluray/net/BDLocator", &[])?;
+    set_locator(vm, r, address, text)?;
+    Ok(Value::Ref(r))
+}
+
+fn set_locator(vm: &mut Vm, r: Ref, address: &Address, text: &str) -> Outcome {
+    for (name, part) in [("text", Some(text)), ("disc", address.disc.as_deref()), ("segments", address.segments.as_deref())] {
+        let part = match part {
+            Some(part) => vm.string(part)?,
+            None => NULL,
+        };
+        vm.set_field(r, name, part);
+    }
+    for (name, value) in address.place.fields() {
         vm.set_field(r, name, value);
     }
     Ok(Value::Nothing)
 }
 
-/// Part of a place given by number: anything out of range is refused.
-fn numbered(vm: &mut Vm, a: &[Value]) -> Outcome {
-    let part = |at: usize| if at < a.len() { a.int(at) } else { -1 };
-    let mut place = Place { title: part(2), playlist: part(3), item: part(4), mark: part(5), ..Place::NOWHERE };
-    if place.playlist > 99_999 {
-        return raise(Exc::InvalidLocator, "playlist");
+/// A locator given by the disc's id and the numbers in `place`.
+fn numbered(vm: &mut Vm, a: &[Value], place: Place) -> Outcome {
+    let disc = if a.at(1).is_null() { None } else { Some(vm.text(a.at(1))?) };
+    if disc.as_deref().is_some_and(|disc| !is_disc_id(disc)) {
+        return raise(Exc::InvalidDiscLocator, "disc");
     }
-    if a.len() > 6 && !a.at(6).is_null() {
+    let Some(place) = place.checked() else { return raise(Exc::InvalidDiscLocator, format!("{place:?}")) };
+    let address = Address { place, disc, segments: None };
+    set_locator(vm, a.this(), &address, &address.text())
+}
+
+/// A locator given by number, with the streams of a playlist as tags.
+fn numbered_with_tags(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let mut place = Place { title: a.int(2), playlist: a.int(3), item: a.int(4), mark: a.int(5), ..Place::NOWHERE };
+    if !a.at(6).is_null() {
         for tag in elements(vm, a.at(6))? {
             let text = vm.text(tag)?;
             let named = text.split_once(':').and_then(|(name, number)| Some((place.tagged(name)?, number.parse().ok()?)));
-            let Some((slot, number)) = named else { return raise(Exc::InvalidLocator, text) };
+            let Some((slot, number)) = named else { return raise(Exc::InvalidDiscLocator, text) };
             *slot = number;
         }
     }
-    set_locator(vm, a.this(), place, &place.text())
+    numbered(vm, a, place)
 }
 
 /// Changes one number of a locator, and its text with it.
@@ -205,7 +310,8 @@ macro_rules! renumber {
         |vm: &mut Vm, a: &[Value]| {
             if a.int(1) >= 0 && a.int(1) != vm.field_int(a.this(), $field) {
                 vm.set_field(a.this(), $field, a.value(1));
-                let text = vm.string(&Place::of(vm, a.this()).text())?;
+                let text = Address::of(vm, a.this())?.text();
+                let text = vm.string(&text)?;
                 vm.set_field(a.this(), "text", text);
             }
             Ok(Value::Nothing)
@@ -222,19 +328,24 @@ fn component_tags(vm: &Vm, r: Ref) -> Vec<String> {
 const BD_LOCATOR: &[(&str, &str, NativeFn)] = &[
     ("<init>", "(Ljava/lang/String;)", |vm, a| {
         let text = vm.text(a.at(1))?;
-        match Place::parse(&text) {
-            Some(place) => set_locator(vm, a.this(), place, &text),
-            None => raise(Exc::InvalidLocator, text),
+        match Address::parse(&text) {
+            Some(address) => set_locator(vm, a.this(), &address, &text),
+            None => raise(Exc::InvalidDiscLocator, text),
         }
     }),
-    ("<init>", "(Ljava/lang/String;II", numbered),
+    ("<init>", "(Ljava/lang/String;II)", |vm, a| numbered(vm, a, Place { title: a.int(2), playlist: a.int(3), ..Place::NOWHERE })),
+    ("<init>", "(Ljava/lang/String;III)", |vm, a| numbered(vm, a, Place { title: a.int(2), jar: a.int(3), sound: a.int(4), ..Place::NOWHERE })),
+    ("<init>", "(Ljava/lang/String;IIII[", numbered_with_tags),
     ("getTitleNumber", "", get!("title")),
     ("getPlayListId", "", get!("playlist")),
     ("getPlayItemId", "", get!("item")),
     ("getMarkId", "", get!("mark")),
     ("getJarFileId", "", get!("jar")),
     ("getSoundId", "", get!("sound")),
-    ("getDiscId", "", |vm, _| vm.string(super::DISC_ID)),
+    ("getDiscId", "", |vm, a| {
+        let disc = vm.field_ref(a.this(), "disc");
+        if disc.is_null() { vm.string(super::DISC_ID) } else { Ok(Value::Ref(disc)) }
+    }),
     ("isPlayListItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "playlist") >= 0))),
     ("isJarFileItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "jar") >= 0))),
     ("isSoundItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "sound") >= 0))),
@@ -256,7 +367,11 @@ const BD_LOCATOR: &[(&str, &str, NativeFn)] = &[
         let tags = component_tags(vm, a.this());
         strings(vm, &tags).map(Value::Ref)
     }),
-    ("getPathSegments", "", |vm, _| strings(vm, &[]).map(Value::Ref)),
+    ("getPathSegments", "", get!("segments")),
+    ("getUrl", "", |vm, a| {
+        let text = Address::of(vm, a.this())?.text();
+        vm.string(&text)
+    }),
 ];
 
 const LOCATOR: &[(&str, &str, NativeFn)] = &[
@@ -589,6 +704,90 @@ fn current_playlist(vm: &mut Vm, r: Ref) -> Outcome {
     locator(vm, place)
 }
 
+/// The one stream a locator names for the item being played.
+struct NamedComponent {
+    /// `None` for the main picture, of which there is one.
+    stream: Option<StreamKind>,
+    number: i32,
+}
+
+fn component(vm: &mut Vm, control: Ref, r: Ref) -> Outcome<NamedComponent> {
+    let id = vm.player_of(control)?;
+    if !vm.is_instance(r, "org/bluray/net/BDLocator") || component_tags(vm, r).len() != 1 {
+        return raise(Exc::InvalidLocator, "not one stream");
+    }
+    let place = Place::of(vm, r);
+    let player = vm.media_player(id)?;
+    let is_current = player.state >= PlayState::Prefetched
+        && player.selected.as_ref().is_some_and(|selected| {
+            let item = player.item.map_or(selected.play_item.unwrap_or(0) as i32, |item| item as i32);
+            place.playlist == selected.number as i32 && (place.item == -1 || place.item == item)
+        });
+    if !is_current {
+        return raise(Exc::InvalidLocator, "not what plays");
+    }
+    let named = [
+        (None, place.video),
+        (Some(StreamKind::PrimaryAudio), place.audio),
+        (Some(StreamKind::SecondaryVideo), place.secondary_video),
+        (Some(StreamKind::SecondaryAudio), place.secondary_audio),
+        (Some(StreamKind::Subtitle), place.subtitle),
+    ];
+    match named.into_iter().find(|(_, number)| *number > 0) {
+        Some((stream, number)) => Ok(NamedComponent { stream, number }),
+        None => raise(Exc::InvalidLocator, "no stream"),
+    }
+}
+
+fn select_component(vm: &mut Vm, control: Ref, r: Ref) -> Outcome {
+    let NamedComponent { stream, number } = component(vm, control, r)?;
+    let Some(stream) = stream else { return Ok(Value::Nothing) };
+    let id = vm.player_of(control)?;
+    if vm.select_component(id, stream, number)? { Ok(Value::Nothing) } else { raise(Exc::InvalidLocator, "no such stream") }
+}
+
+/// The player and the second picture's stream a call names.
+fn second_picture(vm: &mut Vm, a: &[Value]) -> Outcome<(PlayerId, i32)> {
+    let named = component(vm, a.this(), a.at(1))?;
+    if named.stream != Some(StreamKind::SecondaryVideo) {
+        return raise(Exc::InvalidServiceComponent, "not a second picture");
+    }
+    Ok((vm.player_of(a.this())?, named.number))
+}
+
+/// One locator for each stream selected for the playlist.
+fn current_selection(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let id = vm.player_of(a.this())?;
+    let (title, choice) = (i32::from(vm.player.title), vm.player.choice());
+    let player = vm.media_player(id)?;
+    let mut places = Vec::new();
+    if let Some(selected) = &player.selected {
+        // The choice in force is another playlist's until this one is entered.
+        let named = match player.item {
+            Some(_) => NamedStreams {
+                audio: choice.audio,
+                subtitle: choice.subtitle,
+                secondary_audio: choice.secondary_audio,
+                secondary_video: choice.secondary_video,
+            },
+            None => selected.streams,
+        };
+        let part = |number: Option<u32>| number.map_or(-1, |number| number as i32);
+        let place = Place { title, playlist: selected.number as i32, item: part(selected.play_item), mark: part(selected.mark), ..Place::NOWHERE };
+        places.extend(named.audio.map(|_| Place { audio: part(named.audio), ..place }));
+        places.extend(named.secondary_video.map(|_| Place { secondary_video: part(named.secondary_video), ..place }));
+        places.extend(named.secondary_audio.map(|_| Place { secondary_audio: part(named.secondary_audio), ..place }));
+        places.extend(named.subtitle.map(|_| Place { subtitle: part(named.subtitle), ..place }));
+    }
+    let mut locators = Vec::with_capacity(places.len());
+    for place in places {
+        if let Value::Ref(locator) = locator(vm, place)? {
+            locators.push(locator);
+        }
+    }
+    object_array(vm, "javax/tv/locator/Locator", locators).map(Value::Ref)
+}
+
 fn skip_marks(vm: &mut Vm, a: &[Value], forward: bool) -> Outcome {
     const ENTRY: i32 = 1;
     let id = vm.player_of(a.this())?;
@@ -665,8 +864,9 @@ pub(super) const NATIVES: Natives = &[
             ("getInstance", "", |vm, _| vm.single("javax/tv/locator/LocatorFactory")),
             ("createLocator", "", |vm, a| {
                 let text = vm.text(a.at(1))?;
-                match Place::parse(&text) {
-                    Some(place) => locator(vm, place),
+                match Address::parse(&text) {
+                    Some(address) => new_locator(vm, &address, &text),
+                    None if text.starts_with("bd:/") => raise(Exc::MalformedLocator, text),
                     None => vm.make("org/davic/net/Locator", &[("text", a.value(1))]).map(Value::Ref),
                 }
             }),
@@ -746,7 +946,12 @@ pub(super) const NATIVES: Natives = &[
                 if a.at(1).is_null() {
                     return raise(Exc::NullPointer, "");
                 }
-                let (id, place) = (vm.player_of(a.this())?, Place::of(vm, a.at(1)));
+                let id = vm.player_of(a.this())?;
+                let place = if vm.is_instance(a.at(1), "org/bluray/ti/PlayList") {
+                    Place { playlist: vm.field_int(a.at(1), "number"), ..Place::NOWHERE }
+                } else {
+                    Place::of(vm, a.at(1))
+                };
                 let Ok(playlist) = u32::try_from(place.playlist) else { return raise(Exc::InvalidPlayList, "no playlist") };
                 if vm.playlist(playlist)?.is_none() {
                     return raise(Exc::InvalidPlayList, format!("{playlist:05}"));
@@ -857,12 +1062,34 @@ pub(super) const NATIVES: Natives = &[
         &[
             ("addMediaSelectListener", "", |vm, a| watch(vm, a, Watch::MediaSelect, true)),
             ("removeMediaSelectListener", "", |vm, a| watch(vm, a, Watch::MediaSelect, false)),
-            ("getCurrentSelection", "", |vm, a| {
-                let current = match current_playlist(vm, a.this())? {
-                    Value::Ref(locator) if !locator.is_null() => vec![locator],
-                    _ => Vec::new(),
-                };
-                object_array(vm, "javax/tv/locator/Locator", current).map(Value::Ref)
+            ("getCurrentSelection", "", current_selection),
+            ("select", "([", |vm, a| {
+                for locator in elements(vm, a.at(1))? {
+                    select_component(vm, a.this(), locator)?;
+                }
+                Ok(Value::Nothing)
+            }),
+            ("select", "", |vm, a| select_component(vm, a.this(), a.at(1))),
+            ("add", "", |vm, a| {
+                let (id, number) = second_picture(vm, a)?;
+                let stream = StreamKind::SecondaryVideo;
+                if stream.chosen(vm.player.stream(stream)).is_some() {
+                    return raise(Exc::InsufficientResources, "a second picture plays");
+                }
+                vm.select_component(id, stream, number).map(|_| Value::Nothing)
+            }),
+            ("remove", "", |vm, a| {
+                // There is no second picture to stop.
+                let (_, number) = second_picture(vm, a)?;
+                if vm.player.stream(StreamKind::SecondaryVideo) as i32 == number { Ok(Value::Nothing) } else { raise(Exc::InvalidLocator, "not selected") }
+            }),
+            ("replace", "", |vm, a| {
+                let (from, to) = (component(vm, a.this(), a.at(1))?, component(vm, a.this(), a.at(2))?);
+                let in_force = from.stream.map_or(1, |stream| vm.player.stream(stream) as i32);
+                if from.stream != to.stream || from.number != in_force {
+                    return raise(Exc::InvalidLocator, "not selected");
+                }
+                select_component(vm, a.this(), a.at(2))
             }),
         ],
     ),
@@ -944,17 +1171,57 @@ pub(super) const STATICS: Statics = &[
 
 #[cfg(test)]
 mod tests {
-    use super::Place;
+    use super::{Address, Place};
 
     #[test]
     fn locators_are_read_and_written_alike() {
-        let place = Place::parse("bd://1.PLAYLIST:00123.ITEM:2.MARK:3").expect("a locator");
-        assert_eq!((place.title, place.playlist, place.item, place.mark), (1, 123, 2, 3));
-        assert_eq!(place.text(), "bd://1.PLAYLIST:00123.ITEM:2.MARK:3");
+        let address = Address::parse("bd://3e.PLAYLIST:00123.ITEM:2.MARK:3").expect("a locator");
+        let place = address.place;
+        assert_eq!((place.title, place.playlist, place.item, place.mark), (62, 123, 2, 3));
+        assert_eq!(address.text(), "bd://3e.PLAYLIST:00123.ITEM:00002.MARK:00003");
+        let disc = "0123456789abcdef0123456789ABCDEF";
+        for text in [
+            &format!("bd://{disc}.1.PLAYLIST:00001.A1:2&V1:1&P:3"),
+            &format!("bd://{disc}.PLAYLIST:00001"),
+            "bd://ffff.PLAYLIST:00001.MARK:00004",
+            "bd://JAR:00001/a/b.c",
+            "bd://SOUND:1f",
+            "bd://7",
+        ] {
+            assert_eq!(Address::parse(text).map(|address| address.text()).as_deref(), Some(text));
+        }
         assert_eq!(Place::parse("bd://PLAYLIST:00020").map(|place| place.playlist), Some(20));
-        assert_eq!(Place::parse("bd://JAR:00001").map(|place| (place.jar, place.text())), Some((1, "bd://JAR:00001".to_string())));
-        assert_eq!(Place::parse("http://example.invalid/"), None);
-        assert_eq!(Place::parse("bd://zz.PLAYLIST:1"), None);
-        assert_eq!(Place::parse("bd://1.PLAYLIST:99999999999"), None);
+        assert_eq!(Place::parse("bd://1.PLAYLIST:00001&A1:2").map(|place| (place.playlist, place.audio)), Some((1, 2)));
+        assert_eq!(Place::parse("bd://PLAYLIST:00001&A1:2"), None);
+        assert_eq!(Place::parse("bd://1.PLAYLIST:00001.A1:2&MARK:3&P:4").map(|place| (place.mark, place.subtitle)), Some((3, 4)));
+        assert_eq!(Place::parse("bd://1.PLAYLIST:00001.ITEM:1&A1:2").map(|place| (place.item, place.audio)), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_locator_with_a_part_not_known_or_out_of_range_is_none() {
+        for text in [
+            "http://example.invalid/",
+            "bd:/1",
+            "bd://",
+            "bd://1.",
+            "bd://zz.PLAYLIST:1",
+            "bd://3e8",
+            "bd://12345.PLAYLIST:1",
+            "bd://1.PLAYLIST:99999999999",
+            "bd://1.PLAYLIST:02000",
+            "bd://1.PLAYLIST:00001.ITEM:999",
+            "bd://1.PLAYLIST:00001.MARK:999",
+            "bd://1.PLAYLIST:00001.A1:-1",
+            "bd://1.PLAYLIST:00001.LATER:1",
+            "bd://1.PLAYLIST:00001.text",
+            "bd://1.ITEM:1",
+            "bd://1.JAR:00001",
+            "bd://1.SOUND:1",
+            "bd://JAR:0001",
+            "bd://SOUND:80",
+            "bd://SOUND:zz",
+        ] {
+            assert_eq!(Place::parse(text), None, "{text}");
+        }
     }
 }

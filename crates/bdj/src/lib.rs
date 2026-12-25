@@ -78,7 +78,8 @@ pub use limits::{LimitKind, Limits};
 pub use machine::{Machine, Step, run_script};
 pub use player::keys::RemoteKey;
 pub use record::{
-    Detail, DrawSurface, EventKind, MissingMember, PlayListSelection, Rect, Refusal, Register, RunEnd, RunEvent, RunRecord, StreamChoice, StreamKind, Usage,
+    Detail, DiscSelected, DrawSurface, EventKind, KeySelected, MissingMember, PlayListSelection, Rect, Refusal, Register, RunEnd, RunEvent, RunRecord,
+    StreamChoice, StreamKind, Usage,
 };
 pub use walk::{
     KeyLed, KeyWait, Label, Labelled, MenuKey, MenuMap, MenuPath, MenuPlayList, MenuScreen, MenuStep, Played, Untried, WalkFault, WalkFaultKind, WalkLimits,

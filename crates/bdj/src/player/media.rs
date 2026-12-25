@@ -5,7 +5,7 @@
 use super::formats::{PlayList, Still};
 use crate::error::{BdjError, DiscFileKind};
 use crate::record::{EventKind, PlayListSelection, StreamKind};
-use crate::vm::flow::{Exc, Outcome, raise};
+use crate::vm::flow::{Exc, Flow, Outcome, raise};
 use crate::vm::heap::Payload;
 use crate::vm::thread::{AppId, QueueKind};
 use crate::vm::value::{Ref, Value};
@@ -93,6 +93,7 @@ enum Signal {
     Mark(i32),
     PlayItem(i32),
     StreamsSelected,
+    StreamsRefused,
     MaskTable,
     Angle(i32),
     SubtitleAvailable(bool),
@@ -135,6 +136,14 @@ impl Signal {
                 "selectionComplete",
                 "(Ljavax/tv/media/MediaSelectEvent;)V",
                 "javax/tv/media/MediaSelectSucceededEvent",
+                None,
+            ),
+            Signal::StreamsRefused => (
+                Watch::MediaSelect,
+                ControlRole::MediaSelect,
+                "selectionComplete",
+                "(Ljavax/tv/media/MediaSelectEvent;)V",
+                "javax/tv/media/MediaSelectFailedEvent",
                 None,
             ),
             Signal::MaskTable => (
@@ -623,8 +632,8 @@ impl Vm {
             if let Some((playlist, play_item, mark)) = selected
                 && !announced
             {
-                let choice = self.player.choice();
-                self.record.event(now, EventKind::PlayListSelected(PlayListSelection { playlist, play_item, mark, choice }));
+                let (choice, by_disc) = (self.player.choice(), self.player.by_disc());
+                self.record.event(now, EventKind::PlayListSelected(PlayListSelection { playlist, play_item, mark, choice, by_disc }));
             }
         }
         Ok(())
@@ -812,8 +821,18 @@ impl Vm {
             return raise(Exc::StreamNotAvailable, "");
         };
         let shown = self.player.select_stream(stream, number);
-        self.record.event(self.now, EventKind::StreamSelected { stream, number, shown });
+        self.record.event(self.now, EventKind::StreamSelected { stream, number, shown, is_named: true });
         self.signal(id, Signal::StreamsSelected)
+    }
+
+    /// Selects a stream, or tells the listeners that the item has none of the
+    /// number and returns false.
+    pub fn select_component(&mut self, id: PlayerId, stream: StreamKind, number: i32) -> Outcome<bool> {
+        match self.select_stream(id, stream, number) {
+            Ok(()) => Ok(true),
+            Err(Flow::Raise(Exc::StreamNotAvailable, _)) => self.signal(id, Signal::StreamsRefused).map(|()| false),
+            Err(flow) => Err(flow),
+        }
     }
 
     /// Turns subtitles on or off and returns what they were.
@@ -821,7 +840,7 @@ impl Vm {
         let before = self.player.subtitles_shown();
         if before != shown {
             let number = self.player.show_subtitles(shown);
-            self.record.event(self.now, EventKind::StreamSelected { stream: StreamKind::Subtitle, number, shown });
+            self.record.event(self.now, EventKind::StreamSelected { stream: StreamKind::Subtitle, number, shown, is_named: false });
             self.signal(id, Signal::SubtitleShown(shown))?;
         }
         Ok(before)

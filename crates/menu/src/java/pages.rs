@@ -314,7 +314,12 @@ impl Plan {
             let mut plays: Vec<Vec<_>> = page
                 .items
                 .iter()
-                .map(|item| item.plays.iter().map(|play| (play.number, play.item, play.mark, play.at_startup, play.behind_menu)).collect())
+                .map(|item| {
+                    item.plays
+                        .iter()
+                        .map(|play| (play.number, play.item, play.mark, play.audio, play.subtitle, play.angle, play.at_startup, play.behind_menu))
+                        .collect()
+                })
                 .collect();
             plays.sort_unstable();
             let largest = page.screens.first().and_then(|at| screens.largest(*at));
@@ -936,9 +941,13 @@ impl<'m> Screens<'m> {
         // nothing the item is for.
         let lands = to.or(matches!(step.led, KeyLed::Stayed).then_some(screen));
         let behind = lands.and_then(|at| self.screens.get(at)).filter(|screen| !screen.labels.is_empty()).and_then(|screen| screen.playing);
+        let number = |stream: Option<u32>| stream.and_then(|number| u16::try_from(number).ok());
         let plays = step.plays.iter().map(|played| DrawnTarget {
             item: played.play_item,
             mark: played.mark,
+            audio: number(played.selected.audio),
+            subtitle: number(played.selected.subtitle),
+            angle: number(played.selected.angle),
             at_startup: automatic.startup.contains(&played.playlist),
             behind_menu: automatic.background.contains(&played.playlist) || behind == Some(played.playlist),
             ..DrawnTarget::new(DrawnTargetKind::Playlist, Some(played.playlist))

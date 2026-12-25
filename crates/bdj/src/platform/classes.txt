@@ -394,9 +394,12 @@ javax/tv/service/SIRequest
 @javax/tv/service/SIRequestor
 @javax/tv/service/Service
 javax/tv/service/ServiceType
+@javax/tv/service/navigation/ServiceComponent : javax/tv/service/SIElement
 @javax/tv/service/navigation/ServiceIterator
 @javax/tv/service/navigation/ServiceList
 javax/tv/service/selection/AlternativeContentEvent < javax/tv/service/selection/PresentationChangedEvent | reason:I
+javax/tv/service/selection/InsufficientResourcesException < javax/tv/service/selection/ServiceContextException
+javax/tv/service/selection/InvalidServiceComponentException < javax/tv/service/selection/ServiceContextException
 javax/tv/service/selection/NormalContentEvent < javax/tv/service/selection/PresentationChangedEvent | reason:I
 javax/tv/service/selection/PresentationChangedEvent < javax/tv/service/selection/ServiceContextEvent | reason:I
 javax/tv/service/selection/PresentationTerminatedEvent < javax/tv/service/selection/ServiceContextEvent | reason:I
@@ -452,7 +455,7 @@ org/bluray/media/UOMaskTableChangedEvent < java/util/EventObject
 @org/bluray/media/UOMaskTableControl : javax/media/Control
 @org/bluray/media/UOMaskTableListener : java/util/EventListener
 org/bluray/media/UOMaskedEvent < java/util/EventObject | n:I
-org/bluray/net/BDLocator < org/davic/net/Locator | title:I playlist:I item:I mark:I jar:I sound:I audio:I secondaryAudio:I video:I secondaryVideo:I subtitle:I
+org/bluray/net/BDLocator < org/davic/net/Locator | title:I playlist:I item:I mark:I jar:I sound:I audio:I secondaryAudio:I video:I secondaryVideo:I subtitle:I disc:Ljava/lang/String; segments:Ljava/lang/String;
 org/bluray/player/AlarmTask < java/util/TimerTask | timer:Ljavax/tv/util/TVTimer; spec:Ljavax/tv/util/TVTimerSpec;
 org/bluray/player/AlignedSubtitle : org/blurayx/s3d/media/AlignedSubtitleControl
 org/bluray/player/Angle : org/bluray/media/AngleControl
@@ -468,6 +471,8 @@ org/bluray/player/NullOutput < java/io/OutputStream
 org/bluray/player/OffsetSequence : org/blurayx/s3d/media/GraphicsOffsetSequenceControl
 org/bluray/player/Overlay : org/bluray/media/AsynchronousPiPControl
 org/bluray/player/Panning : org/bluray/media/PanningControl
+org/bluray/player/PlayItem : org/bluray/ti/PlayItem | playlist:I item:I
+org/bluray/player/PlayList : org/bluray/ti/PlayList | number:I
 org/bluray/player/PlayListChange : org/bluray/media/PlayListChangeControl
 org/bluray/player/PlayListPlayer : javax/tv/service/selection/ServiceMediaHandler
 org/bluray/player/Playback : org/bluray/media/PlaybackControl
@@ -496,8 +501,8 @@ org/bluray/ti/DiscInsertedEvent < org/bluray/ti/DiscStatusEvent
 org/bluray/ti/DiscManager
 org/bluray/ti/DiscStatusEvent < java/util/EventObject
 @org/bluray/ti/DiscStatusListener : java/util/EventListener
-@org/bluray/ti/PlayItem
-@org/bluray/ti/PlayList
+@org/bluray/ti/PlayItem : javax/tv/service/SIElement
+@org/bluray/ti/PlayList : javax/tv/service/SIElement
 @org/bluray/ti/Title : javax/tv/service/Service
 org/bluray/ti/TitleInformation
 @org/bluray/ti/selection/TitleContext : javax/tv/service/selection/ServiceContext
@@ -540,6 +545,7 @@ org/davic/media/MediaTimePositionChangedEvent < javax/media/ControllerEvent
 org/davic/media/NotAuthorizedException < java/lang/Exception
 org/davic/media/ResourceWithdrawnEvent < javax/media/ControllerEvent
 @org/davic/media/SubtitlingLanguageControl : org/davic/media/LanguageControl
+org/davic/net/InvalidLocatorException < java/lang/Exception
 org/davic/net/Locator : javax/tv/locator/Locator | text:Ljava/lang/String;
 @org/davic/resources/ResourceClient
 @org/davic/resources/ResourceProxy

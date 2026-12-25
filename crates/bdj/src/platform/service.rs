@@ -6,16 +6,18 @@ use super::lang::{byte_array, milliseconds, object_array, strings, value_equals,
 use super::playback::{Place, create_player, locator};
 use super::util::{cursor, items_of};
 use super::{NativeFn, Natives, no, nothing, null, yes};
+use crate::error::BdjError;
 use crate::files::Mount;
 use crate::player::app::{AppStep, NOT_LOADED};
-use crate::player::formats::AppEntry;
+use crate::player::formats::{AppEntry, JavaObject, TitleObject};
 use crate::player::{GENERAL_REGISTERS, PLAYER_REGISTERS, Subscriber, Topic, formats};
 use crate::record::Refusal;
-use crate::vm::flow::{Exc, Outcome, raise};
+use crate::vm::flow::{Exc, Flow, Outcome, raise};
 use crate::vm::heap::CursorSource;
 use crate::vm::thread::{AppId, QueueKind, Role, Work};
 use crate::vm::value::{Arguments, NULL, Ref, Value};
 use crate::vm::{MS, Vm};
+use crate::walk::playlists_of;
 use std::rc::Rc;
 
 /// How long a look-up of an unknown shared object waits, so that the other
@@ -108,6 +110,79 @@ const TITLE_CONTEXT: &[(&str, &str, NativeFn)] = &[
     }),
 ];
 
+/// The Java object of a title; `None` for a title without a readable one.
+fn title_object(vm: &mut Vm, title: Ref) -> Outcome<Option<Rc<JavaObject>>> {
+    let Ok(number) = u16::try_from(vm.field_int(title, "number")) else { return Ok(None) };
+    if number == vm.player.title {
+        return Ok(Some(vm.player.object.clone()));
+    }
+    let index = vm.player.index.clone();
+    let Some(TitleObject::Java(name)) = index.object(number) else { return Ok(None) };
+    match vm.java_object(name) {
+        Ok(object) => Ok(Some(Rc::new(object))),
+        Err(BdjError::MissingFile { .. } | BdjError::MalformedFile { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The playlists a title may play: all of the disc, or those it lists.
+fn title_playlists(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let numbers: Vec<u32> = match title_object(vm, a.this())? {
+        Some(object) if object.every_playlist => playlists_of(&*vm.disc).into_iter().collect(),
+        Some(object) => object.playlists.clone(),
+        None => Vec::new(),
+    };
+    let mut playlists = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        let Ok(number) = i32::try_from(number) else { continue };
+        playlists.push(vm.make("org/bluray/player/PlayList", &[("number", Value::Int(number))])?);
+    }
+    object_array(vm, "org/bluray/ti/PlayList", playlists).map(Value::Ref)
+}
+
+/// The items of a playlist; none when it cannot be read.
+fn play_items(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let number = vm.field_int(a.this(), "number");
+    let list = match u32::try_from(number).map(|number| vm.playlist(number)) {
+        Ok(Ok(list)) => list,
+        Ok(Err(Flow::Fail(error))) if matches!(*error, BdjError::MalformedFile { .. }) => None,
+        Ok(Err(flow)) => return Err(flow),
+        Err(_) => None,
+    };
+    let count = list.map_or(0, |list| list.items.len());
+    let mut items = Vec::with_capacity(count);
+    for (item, _) in (0..).zip(0..count) {
+        items.push(vm.make("org/bluray/player/PlayItem", &[("playlist", Value::Int(number)), ("item", Value::Int(item))])?);
+    }
+    object_array(vm, "org/bluray/ti/PlayItem", items).map(Value::Ref)
+}
+
+const PLAY_LIST: &[(&str, &str, NativeFn)] = &[
+    ("getId", "", get!("number")),
+    ("getFileName", "", |vm, a| {
+        let number = vm.field_int(a.this(), "number");
+        vm.string(&format!("{number:05}"))
+    }),
+    ("getPlayItems", "", play_items),
+    ("getLocator", "", |vm, a| {
+        let place = Place { title: i32::from(vm.player.title), playlist: vm.field_int(a.this(), "number"), ..Place::NOWHERE };
+        locator(vm, place)
+    }),
+    ("getServiceInformationType", "", null),
+    ("getUpdateTime", "", null),
+];
+
+const PLAY_ITEM: &[(&str, &str, NativeFn)] = &[
+    ("getLocator", "", |vm, a| {
+        let (playlist, item) = (vm.field_int(a.this(), "playlist"), vm.field_int(a.this(), "item"));
+        locator(vm, Place { title: i32::from(vm.player.title), playlist, item, ..Place::NOWHERE })
+    }),
+    // The streams of an item are listed by the controls of a player only.
+    ("getComponents", "", |vm, _| object_array(vm, "javax/tv/service/navigation/ServiceComponent", Vec::new()).map(Value::Ref)),
+    ("getServiceInformationType", "", null),
+    ("getUpdateTime", "", null),
+];
+
 const TITLE: &[(&str, &str, NativeFn)] = &[
     ("getName", "", |vm, a| {
         let number = vm.field_int(a.this(), "number");
@@ -121,7 +196,8 @@ const TITLE: &[(&str, &str, NativeFn)] = &[
     ("getServiceType", "", null),
     ("retrieveDetails", "", null),
     ("getTitleInformation", "", null),
-    ("getPlayLists", "", |vm, _| object_array(vm, "org/bluray/ti/PlayList", Vec::new()).map(Value::Ref)),
+    ("getPlayLists", "", title_playlists),
+    ("hasAutoPlayList", "", |vm, a| Ok(Value::of(title_object(vm, a.this())?.is_some_and(|object| object.start_first_playlist)))),
     ("equals", "", value_equals),
     ("hashCode", "", value_hash),
 ];
@@ -534,6 +610,8 @@ pub(super) const NATIVES: Natives = &[
     ("org/bluray/player/ServiceContext", topic!("addListener", "removeListener", Service)),
     ("javax/tv/service/selection/ServiceContextEvent", &[("getServiceContext", "", get!("source")), ("getReason", "", get!("reason"))]),
     ("org/bluray/player/Title", TITLE),
+    ("org/bluray/player/PlayList", PLAY_LIST),
+    ("org/bluray/player/PlayItem", PLAY_ITEM),
     (
         "org/bluray/ti/DiscManager",
         &[

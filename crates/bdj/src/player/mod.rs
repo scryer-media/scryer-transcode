@@ -8,7 +8,7 @@ pub(crate) mod media;
 
 use crate::draw::{Component, Surface};
 use crate::error::BdjError;
-use crate::record::{EventKind, RunEnd, StreamChoice, StreamKind};
+use crate::record::{DiscSelected, EventKind, RunEnd, StreamChoice, StreamKind};
 use crate::vm::flow::Outcome;
 use crate::vm::heap::Payload;
 use crate::vm::thread::{AppId, QueueKind, Work};
@@ -60,6 +60,8 @@ pub(crate) struct Player {
     pub object: Rc<JavaObject>,
     pub apps: Vec<App>,
     registers: Vec<u32>,
+    /// Whose choice the streams in the registers are.
+    by_disc: DiscSelected,
     /// Grows to the highest register written.
     general: Vec<i32>,
     pub screen: Surface,
@@ -106,6 +108,7 @@ impl Player {
             object: Rc::default(),
             apps: Vec::new(),
             registers,
+            by_disc: DiscSelected::default(),
             general: Vec::new(),
             screen: Surface::default(),
             media: Media::default(),
@@ -202,14 +205,22 @@ impl Player {
             languages.iter().position(|language| *language == wanted).map_or(1, |at| at as u32 + 1)
         };
         if !item.audio.is_empty() {
-            let audio = pick(&item.audio, self.register(1), self.register(16));
+            let before = self.register(1);
+            let audio = pick(&item.audio, before, self.register(16));
+            self.by_disc.audio &= audio == before;
             self.set_player_register(1, audio);
         }
         if !item.subtitles.is_empty() {
             let before = self.register(2);
             let subtitle = pick(&item.subtitles, before & 0xfff, self.register(17));
+            self.by_disc.subtitle &= subtitle == before & 0xfff;
             self.set_player_register(2, before & !0xfff | subtitle);
         }
+    }
+
+    /// Which of the streams in force the disc selected.
+    pub fn by_disc(&self) -> DiscSelected {
+        self.by_disc
     }
 
     /// The streams and the angle in force.
@@ -249,8 +260,9 @@ impl Player {
         }
     }
 
-    /// Selects a stream and tells whether it is shown or heard.
+    /// Selects a stream the disc names and tells whether it is shown or heard.
     fn select_stream(&mut self, stream: StreamKind, number: u32) -> bool {
+        self.by_disc.set(stream, true);
         match stream {
             StreamKind::PrimaryAudio => {
                 self.set_player_register(1, number);
