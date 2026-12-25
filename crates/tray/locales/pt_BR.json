@@ -85,6 +85,8 @@
   "pair_title": "Aprove este computador no Scryer",
   "pair_where": "Abra Transcodificação no Scryer e aprove este computador se o mesmo código aparecer lá.",
   "pair_plain": "Esta conexão não é criptografada. Só o código a protege, então compare-o com cuidado.",
+  "search": "Procurar o Scryer",
+  "search_hint": "Procura o Scryer na sua rede local. O sistema pode pedir permissão para encontrar dispositivos nela.",
   "found_here": "Encontrado nesta rede",
   "looking": "Procurando o Scryer nesta rede",
   "look_again": "Procurar novamente",

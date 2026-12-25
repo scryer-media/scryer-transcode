@@ -85,6 +85,8 @@
   "pair_title": "Schvalte tento počítač ve Scryeru",
   "pair_where": "Otevřete ve Scryeru stránku Překódování a schvalte tento počítač, pokud je tam zobrazen stejný kód.",
   "pair_plain": "Toto připojení není šifrované. Chrání ho jen kód, proto ho pečlivě porovnejte.",
+  "search": "Vyhledat Scryer",
+  "search_hint": "Vyhledá Scryer ve vaší místní síti. Systém se může zeptat na povolení hledat v ní zařízení.",
   "found_here": "Nalezeno v této síti",
   "looking": "Hledá se Scryer v této síti",
   "look_again": "Hledat znovu",

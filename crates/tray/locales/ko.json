@@ -85,6 +85,8 @@
   "pair_title": "Scryer에서 이 컴퓨터를 승인하세요",
   "pair_where": "Scryer에서 트랜스코딩 페이지를 열고 같은 코드가 표시되면 이 컴퓨터를 승인하세요.",
   "pair_plain": "이 연결은 암호화되지 않았습니다. 코드만이 연결을 보호하므로 주의 깊게 비교하세요.",
+  "search": "Scryer 찾기",
+  "search_hint": "로컬 네트워크에서 Scryer를 찾습니다. 시스템에서 네트워크의 기기를 찾기 위한 권한을 요청할 수 있습니다.",
   "found_here": "이 네트워크에서 찾음",
   "looking": "이 네트워크에서 Scryer를 찾는 중",
   "look_again": "다시 찾기",

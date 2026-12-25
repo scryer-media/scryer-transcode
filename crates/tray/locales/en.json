@@ -85,6 +85,8 @@
   "pair_title": "Approve this computer in Scryer",
   "pair_where": "Open Transcoding in Scryer and approve this computer if the same code is shown there.",
   "pair_plain": "This connection is not encrypted. Only the code protects it, so compare it carefully.",
+  "search": "Search for Scryer",
+  "search_hint": "Looks for Scryer on your local network. Your system may ask for permission to find devices on it.",
   "found_here": "Found on this network",
   "looking": "Looking for Scryer on this network",
   "look_again": "Look again",

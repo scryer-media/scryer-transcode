@@ -85,6 +85,8 @@
   "pair_title": "Approva questo computer in Scryer",
   "pair_where": "Apri Transcodifica in Scryer e approva questo computer se vi appare lo stesso codice.",
   "pair_plain": "Questa connessione non è cifrata. Solo il codice la protegge, quindi confrontalo con attenzione.",
+  "search": "Cerca Scryer",
+  "search_hint": "Cerca Scryer sulla tua rete locale. Il sistema potrebbe chiedere l’autorizzazione a trovarvi dispositivi.",
   "found_here": "Trovato su questa rete",
   "looking": "Ricerca di Scryer su questa rete",
   "look_again": "Cerca di nuovo",

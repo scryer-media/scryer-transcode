@@ -85,6 +85,8 @@
   "pair_title": "Diesen Computer in Scryer genehmigen",
   "pair_where": "Öffne in Scryer „Transkodierung“ und genehmige diesen Computer, wenn dort derselbe Code steht.",
   "pair_plain": "Diese Verbindung ist nicht verschlüsselt. Nur der Code schützt sie, vergleiche ihn also sorgfältig.",
+  "search": "Nach Scryer suchen",
+  "search_hint": "Sucht in deinem lokalen Netzwerk nach Scryer. Dein System fragt eventuell nach der Erlaubnis, dort Geräte zu finden.",
   "found_here": "In diesem Netzwerk gefunden",
   "looking": "Scryer wird in diesem Netzwerk gesucht",
   "look_again": "Erneut suchen",

@@ -85,6 +85,8 @@
   "pair_title": "Hagyd jóvá ezt a számítógépet a Scryerben",
   "pair_where": "Nyisd meg a Scryerben ezt: Átkódolás, és hagyd jóvá a számítógépet, ha ott ugyanez a kód látható.",
   "pair_plain": "Ez a kapcsolat nincs titkosítva. Csak a kód védi, ezért gondosan hasonlítsd össze.",
+  "search": "Scryer keresése",
+  "search_hint": "Megkeresi a Scryert a helyi hálózatodon. A rendszer engedélyt kérhet az ott lévő eszközök kereséséhez.",
   "found_here": "Ezen a hálózaton található",
   "looking": "Scryer keresése ezen a hálózaton",
   "look_again": "Keresés újra",

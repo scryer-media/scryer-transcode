@@ -85,6 +85,8 @@
   "pair_title": "Godkend denne computer i Scryer",
   "pair_where": "Åbn Transkodning i Scryer, og godkend denne computer, hvis den samme kode vises der.",
   "pair_plain": "Denne forbindelse er ikke krypteret. Kun koden beskytter den, så sammenlign den omhyggeligt.",
+  "search": "Søg efter Scryer",
+  "search_hint": "Leder efter Scryer på dit lokale netværk. Systemet beder måske om tilladelse til at finde enheder på det.",
   "found_here": "Fundet på dette netværk",
   "looking": "Leder efter Scryer på dette netværk",
   "look_again": "Søg igen",

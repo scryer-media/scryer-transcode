@@ -85,6 +85,8 @@
   "pair_title": "Hyväksy tämä tietokone Scryerissä",
   "pair_where": "Avaa Scryerissä Transkoodaus ja hyväksy tämä tietokone, jos siellä näkyy sama koodi.",
   "pair_plain": "Tätä yhteyttä ei ole salattu. Vain koodi suojaa sitä, joten vertaa sitä huolellisesti.",
+  "search": "Etsi Scryeriä",
+  "search_hint": "Etsii Scryeriä lähiverkostasi. Järjestelmä voi pyytää lupaa etsiä siinä olevia laitteita.",
   "found_here": "Löytyi tästä verkosta",
   "looking": "Etsitään Scryeriä tästä verkosta",
   "look_again": "Etsi uudelleen",

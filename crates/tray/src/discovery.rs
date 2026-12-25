@@ -1,5 +1,9 @@
 //! Looks for Scryer on the local network, so its address need not be typed.
 //!
+//! The first word on the network can have the system ask the person for
+//! permission, so nothing is sent and no socket is opened before they ask for
+//! a look ([`Search::asked`], the only place one starts).
+//!
 //! One look lasts [`LOOK`] at most and ends sooner when it is dropped. It
 //! runs on a thread of its own, beside the one of the mDNS library. Nothing
 //! found is connected to or trusted: a result is a name to read and an
@@ -37,9 +41,8 @@ pub struct Found {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Looking,
+    /// Over, also where this computer has no multicast.
     Done,
-    /// This computer has no multicast, or the look did not start.
-    Unavailable,
 }
 
 struct Shared {
@@ -49,23 +52,61 @@ struct Shared {
     daemon: Option<ServiceDaemon>,
 }
 
+/// The look the person asked for, while the window shows where a found
+/// address goes.
+pub struct Search {
+    start: Box<dyn Fn() -> Look>,
+    open: bool,
+    look: Option<Look>,
+}
+
+impl Search {
+    /// `changed` is called from a look's thread.
+    pub fn new(changed: impl Fn() + Clone + Send + 'static) -> Self {
+        Self::with(move || Look::start(look, changed.clone()))
+    }
+
+    fn with(start: impl Fn() -> Look + 'static) -> Self {
+        Self { start: Box::new(start), open: false, look: None }
+    }
+
+    /// Whether the window shows where an address goes. That starts nothing;
+    /// once it does not, a look is over. Says whether one ended.
+    pub fn follow(&mut self, open: bool) -> bool {
+        self.open = open;
+        !open && self.look.take().is_some()
+    }
+
+    /// The person asked for a look. One that is under way goes on instead.
+    pub fn asked(&mut self) {
+        if self.open && self.look.as_ref().is_none_or(|look| look.state() == State::Done) {
+            self.look = Some((self.start)());
+        }
+    }
+
+    /// `None` until one was asked for.
+    pub fn look(&self) -> Option<&Look> {
+        self.look.as_ref()
+    }
+}
+
 /// One look, until it is dropped.
 pub struct Look {
     shared: Arc<Mutex<Shared>>,
 }
 
 impl Look {
-    /// `changed` is called from the look's thread.
-    pub fn start(changed: impl Fn() + Send + 'static) -> Self {
+    /// `run` is the look itself, on a thread of its own, which calls `changed`.
+    fn start<C: Fn() + Send + 'static>(run: impl FnOnce(&Mutex<Shared>, &C) + Send + 'static, changed: C) -> Self {
         let shared = Arc::new(Mutex::new(Shared { state: State::Looking, found: Vec::new(), cancelled: false, daemon: None }));
         let of = shared.clone();
         let thread = std::thread::Builder::new().name("discovery".into()).spawn(move || {
-            let state = if look(&of, &changed) { State::Done } else { State::Unavailable };
-            lock(&of).state = state;
+            run(&of, &changed);
+            lock(&of).state = State::Done;
             changed();
         });
         if thread.is_err() {
-            lock(&shared).state = State::Unavailable;
+            lock(&shared).state = State::Done;
         }
         Self { shared }
     }
@@ -94,20 +135,19 @@ fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether there was a look at all.
-fn look(shared: &Mutex<Shared>, changed: &impl Fn()) -> bool {
+fn look(shared: &Mutex<Shared>, changed: &impl Fn()) {
     // The library does not say when it has no network to speak on.
     let multicast = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED));
     if multicast.is_err() {
-        return false;
+        return;
     }
-    let Ok(daemon) = ServiceDaemon::new() else { return false };
+    let Ok(daemon) = ServiceDaemon::new() else { return };
     let events = daemon.browse(SERVICE);
     {
         let mut shared = lock(shared);
         if shared.cancelled {
             let _ = daemon.shutdown();
-            return true;
+            return;
         }
         shared.daemon = Some(daemon);
     }
@@ -126,7 +166,6 @@ fn look(shared: &Mutex<Shared>, changed: &impl Fn()) -> bool {
     if let Some(daemon) = lock(shared).daemon.take() {
         let _ = daemon.shutdown();
     }
-    events.is_ok()
 }
 
 /// Whether it was new, and there was room.
@@ -227,7 +266,78 @@ fn readable(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Sender, channel};
+
     use super::*;
+
+    /// A search whose looks touch no network: how many were started, and what
+    /// ends the one under way.
+    fn search() -> (Search, Arc<AtomicUsize>, Sender<()>) {
+        let started = Arc::new(AtomicUsize::new(0));
+        let (end, ended) = channel::<()>();
+        let ended = Arc::new(Mutex::new(ended));
+        let count = started.clone();
+        let search = Search::with(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let ended = ended.clone();
+            let run = move |_: &Mutex<Shared>, _: &fn()| {
+                let _ = ended.lock().unwrap().recv();
+            };
+            Look::start(run, (|| {}) as fn())
+        });
+        (search, started, end)
+    }
+
+    #[test]
+    fn only_the_click_starts_a_look_and_only_one() {
+        let (mut search, started, _end) = search();
+        // The window opens, is drawn again and again, closes and opens.
+        for open in [true, true, false, true] {
+            assert!(!search.follow(open));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert!(search.look().is_none());
+        search.asked();
+        search.asked();
+        assert!(!search.follow(true));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(search.look().map(Look::state), Some(State::Looking));
+    }
+
+    #[test]
+    fn closing_the_window_ends_the_look_and_opening_it_starts_none() {
+        let (mut search, started, _end) = search();
+        search.follow(true);
+        search.asked();
+        let shared = search.look().unwrap().shared.clone();
+        assert!(search.follow(false));
+        assert!(lock(&shared).cancelled);
+        // A click that was on its way when the window closed.
+        search.asked();
+        assert!(!search.follow(true));
+        assert!(search.look().is_none());
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_look_that_is_over_can_be_asked_for_again() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let count = started.clone();
+        let (over, done) = channel();
+        let mut search = Search::with(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let over = over.clone();
+            Look::start(|_, _| {}, move || over.send(()).unwrap())
+        });
+        search.follow(true);
+        for times in 1..=2 {
+            search.asked();
+            done.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert_eq!(search.look().map(Look::state), Some(State::Done));
+            assert_eq!(started.load(Ordering::SeqCst), times);
+        }
+    }
 
     fn record() -> Record<'static> {
         Record {

@@ -85,6 +85,8 @@
   "pair_title": "在 Scryer 中批准这台电脑",
   "pair_where": "在 Scryer 中打开“转码”，如果那里显示相同的代码，就批准这台电脑。",
   "pair_plain": "此连接未加密，只有代码在保护它，请仔细核对。",
+  "search": "查找 Scryer",
+  "search_hint": "在你的本地网络中查找 Scryer。系统可能会请求允许查找该网络中的设备。",
   "found_here": "在此网络中找到",
   "looking": "正在此网络中查找 Scryer",
   "look_again": "重新查找",

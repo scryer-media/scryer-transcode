@@ -36,7 +36,7 @@ words! {
     enrolling_already, job_running, not_accepted, not_saved, key_malformed, key_not_taken, key_elsewhere, failed, no_worker,
     // First run.
     step, connect_title, connect_text, scryer_url, points_to, connect, asking, pair_title, pair_where, pair_plain,
-    found_here, looking, look_again, none_here, scryer_here, scratch_title, scratch_text, free, choose_folder, finish,
+    search, search_hint, found_here, looking, look_again, none_here, scryer_here, scratch_title, scratch_text, free, choose_folder, finish,
     // Settings.
     general, name, name_hint, scratch, floor, hardware_only, discs, optical, drives, drives_hint, makemkv, makemkv_hint, registered, found,
     found_version, not_found, get_makemkv, makemkv_unregistered, makemkv_key, save_key, remove_key, key_held, key_unused, about, starts, at_sign_in,

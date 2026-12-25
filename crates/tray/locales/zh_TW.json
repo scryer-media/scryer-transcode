@@ -85,6 +85,8 @@
   "pair_title": "在 Scryer 核准這台電腦",
   "pair_where": "在 Scryer 開啟「轉碼」，如果那裡顯示相同的代碼，就核准這台電腦。",
   "pair_plain": "此連線未加密，只有代碼能保護它，請仔細比對。",
+  "search": "尋找 Scryer",
+  "search_hint": "在您的區域網路尋找 Scryer。系統可能會要求允許尋找網路上的裝置。",
   "found_here": "在此網路找到",
   "looking": "正在此網路尋找 Scryer",
   "look_again": "重新尋找",

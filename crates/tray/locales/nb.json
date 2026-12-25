@@ -85,6 +85,8 @@
   "pair_title": "Godkjenn denne datamaskinen i Scryer",
   "pair_where": "Åpne Omkoding i Scryer, og godkjenn denne datamaskinen hvis den samme koden vises der.",
   "pair_plain": "Denne tilkoblingen er ikke kryptert. Bare koden beskytter den, så sammenlign den nøye.",
+  "search": "Søk etter Scryer",
+  "search_hint": "Leter etter Scryer på det lokale nettverket ditt. Systemet kan be om tillatelse til å finne enheter der.",
   "found_here": "Funnet på dette nettverket",
   "looking": "Leter etter Scryer på dette nettverket",
   "look_again": "Søk på nytt",

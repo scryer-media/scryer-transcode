@@ -41,7 +41,11 @@
     <!-- The reasons macOS shows when it asks for access. The worker runs as
          the app's child, so its requests are the app's. -->
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Scryer Transcode connects to your Scryer server to receive transcode jobs.</string>
+    <string>Scryer Transcode finds Scryer on your network when you click Search for Scryer, and connects to it to receive jobs.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_scryer._tcp</string>
+    </array>
     <key>NSRemovableVolumesUsageDescription</key>
     <string>Scryer Transcode reads discs you ask Scryer to import.</string>
     <key>NSNetworkVolumesUsageDescription</key>

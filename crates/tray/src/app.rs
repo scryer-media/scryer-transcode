@@ -12,7 +12,7 @@ use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, RefusalCode, Wor
 
 use crate::TITLE;
 use crate::detected;
-use crate::discovery::{self, Look};
+use crate::discovery::{self, Search};
 use crate::engine::{Command, Edit, Engine, Outcome, STOP, Shown, Snapshot};
 use crate::page::{CodeView, DetectedView, Fact, FromPage, MakemkvView, NearbyView, PairingView, RoomView, Screen, UpdateView, View, Went};
 use crate::pairing::{self, Address, Ask, Attempt, Refused};
@@ -134,9 +134,8 @@ pub struct Tray {
     /// well.
     reconnecting: Option<u64>,
     pairing: Pairing,
-    /// The look for Scryer on this network, while the window shows where its
-    /// address goes.
-    look: Option<Look>,
+    /// The look for Scryer on this network, once the person asks for one.
+    search: Search,
     /// The first run's folder is being written, when this many changes had
     /// gone well.
     finishing: Option<u64>,
@@ -174,6 +173,10 @@ impl Tray {
         Self {
             now: engine.snapshot(),
             engine,
+            search: Search::new({
+                let waker = waker.clone();
+                move || waker.wake()
+            }),
             waker,
             update: updater.standing(),
             updater,
@@ -185,7 +188,6 @@ impl Tray {
             at_sign_in,
             reconnecting: None,
             pairing: Pairing::Idle,
-            look: None,
             finishing: None,
             picked: None,
             pick: 0,
@@ -301,20 +303,11 @@ impl Tray {
         self.pairing = next;
     }
 
-    /// Look for Scryer once each time the window comes to where its address
-    /// goes, and no longer than it is there. Says whether that began or ended.
-    fn follow_look(&mut self, shell: &Shell<'_>) -> bool {
-        let wanted = self.page_ready && shell.window_shown() && self.screen() == Screen::Connect && !self.quitting;
-        if wanted == self.look.is_some() {
-            return false;
-        }
-        self.look = wanted.then(|| self.start_look());
-        true
-    }
-
-    fn start_look(&self) -> Look {
-        let waker = self.waker.clone();
-        Look::start(move || waker.wake())
+    /// A look for Scryer lasts no longer than the window shows where its
+    /// address goes. Says whether one ended.
+    fn follow_search(&mut self, shell: &Shell<'_>) -> bool {
+        let open = self.page_ready && shell.window_shown() && self.screen() == Screen::Connect && !self.quitting;
+        self.search.follow(open)
     }
 
     fn pairing_view(&self) -> PairingView {
@@ -577,12 +570,7 @@ impl Tray {
                 | Status::Unknown => false,
             },
             pairing: self.pairing_view(),
-            nearby: self.look.as_ref().and_then(|look| match look.state() {
-                discovery::State::Unavailable => None,
-                state @ (discovery::State::Looking | discovery::State::Done) => {
-                    Some(NearbyView { looking: state == discovery::State::Looking, found: look.found() })
-                }
-            }),
+            nearby: self.search.look().map(|look| NearbyView { looking: look.state() == discovery::State::Looking, found: look.found() }),
             scryer_here: self.scryer_here,
             settings: now.settings.as_ref().map(|s| Shown::of(s, self.profile.dir())),
             reading: now.settings_read,
@@ -760,7 +748,7 @@ impl Tray {
                     self.pairing = Pairing::Idle;
                 }
             }
-            FromPage::LookAgain => self.look = Some(self.start_look()),
+            FromPage::Search => self.search.asked(),
             FromPage::Pick { from } => {
                 let chosen = shell.pick_folder(&self.words.scratch_title, Path::new(&from));
                 // A name that is not text could not be written in the file.
@@ -861,7 +849,7 @@ impl App for Tray {
                 }
             }
         }
-        if self.follow_look(shell) {
+        if self.follow_search(shell) {
             self.redraw(shell);
         }
     }

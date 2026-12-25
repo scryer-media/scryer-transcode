@@ -85,6 +85,8 @@
   "pair_title": "Aprobă acest computer în Scryer",
   "pair_where": "Deschide Transcodare în Scryer și aprobă acest computer dacă acolo apare același cod.",
   "pair_plain": "Această conexiune nu este criptată. Doar codul o protejează, așa că compară-l cu atenție.",
+  "search": "Caută Scryer",
+  "search_hint": "Caută Scryer în rețeaua ta locală. Sistemul poate cere permisiunea de a găsi dispozitive în ea.",
   "found_here": "Găsit în această rețea",
   "looking": "Se caută Scryer în această rețea",
   "look_again": "Caută din nou",

@@ -85,6 +85,8 @@
   "pair_title": "Keur deze computer goed in Scryer",
   "pair_where": "Open Transcoderen in Scryer en keur deze computer goed als daar dezelfde code staat.",
   "pair_plain": "Deze verbinding is niet versleuteld. Alleen de code beschermt haar, dus vergelijk die zorgvuldig.",
+  "search": "Zoeken naar Scryer",
+  "search_hint": "Zoekt Scryer op uw lokale netwerk. Uw systeem kan toestemming vragen om daar apparaten te vinden.",
   "found_here": "Gevonden op dit netwerk",
   "looking": "Scryer zoeken op dit netwerk",
   "look_again": "Opnieuw zoeken",

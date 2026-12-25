@@ -85,6 +85,8 @@
   "pair_title": "Bu bilgisayarı Scryer'da onaylayın",
   "pair_where": "Scryer'da Dönüştürme sayfasını açın ve orada aynı kod görünüyorsa bu bilgisayarı onaylayın.",
   "pair_plain": "Bu bağlantı şifreli değil. Onu yalnızca kod korur, bu yüzden kodu dikkatle karşılaştırın.",
+  "search": "Scryer'ı ara",
+  "search_hint": "Yerel ağınızda Scryer'ı arar. Sisteminiz ağdaki cihazları bulmak için izin isteyebilir.",
   "found_here": "Bu ağda bulundu",
   "looking": "Bu ağda Scryer aranıyor",
   "look_again": "Yeniden ara",

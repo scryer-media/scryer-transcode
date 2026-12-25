@@ -162,8 +162,8 @@ footer p { flex: 1; min-width: 12em; margin: 0; }
     </div>
     <div id="nearby" hidden>
       <div class="row">
-        <h2 data-w="found_here"></h2>
-        <button type="button" id="look-again" data-w="look_again"></button>
+        <h2 id="found-here" data-w="found_here" hidden></h2>
+        <button type="button" id="search"></button>
       </div>
       <div id="found"></div>
       <p class="hint" id="nearby-text" aria-live="polite" hidden></p>
@@ -314,15 +314,18 @@ function list(at, facts) {
 
 // Made anew only when it changed, so that a button keeps the focus.
 function nearby(v) {
-  const near = v.nearby, open = !!near && !v.pairing.code && !v.pairing.busy;
+  const near = v.nearby, open = !v.pairing.code && !v.pairing.busy;
   $("nearby").hidden = !open;
   if (!open) return;
-  $("look-again").disabled = near.looking;
-  put($("nearby-text"), near.looking ? words.looking : near.found.length ? "" : words.none_here);
-  const now = JSON.stringify(near.found);
+  $("found-here").hidden = !near;
+  $("search").textContent = near ? words.look_again : words.search;
+  $("search").disabled = !!near && near.looking;
+  const found = near ? near.found : [];
+  put($("nearby-text"), !near ? words.search_hint : near.looking ? words.looking : found.length ? "" : words.none_here);
+  const now = JSON.stringify(found);
   if (now === shown) return;
   shown = now;
-  $("found").replaceChildren(...near.found.map(f => {
+  $("found").replaceChildren(...found.map(f => {
     const button = document.createElement("button"), address = document.createElement("span");
     button.type = "button";
     address.textContent = f.address;
@@ -438,7 +441,7 @@ const pair = () => { if (!$("pair").disabled) send({ do: "pair", address: $("add
 $("address").addEventListener("input", () => { $("pair").disabled = !$("address").value.trim(); });
 $("address").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) pair(); });
 on("pair", pair);
-on("look-again", () => send({ do: "look_again" }));
+on("search", () => send({ do: "search" }));
 on("back", () => send({ do: view.pairing.busy || view.pairing.code ? "cancel_pairing" : "back" }));
 on("reconnect", () => send({ do: "reconnect" }));
 on("again", () => send({ do: "restart" }));

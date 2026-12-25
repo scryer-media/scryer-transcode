@@ -85,6 +85,8 @@
   "pair_title": "Aprueba este equipo en Scryer",
   "pair_where": "Abre Transcodificación en Scryer y aprueba este equipo si allí aparece el mismo código.",
   "pair_plain": "Esta conexión no está cifrada. Solo la protege el código, así que compáralo con cuidado.",
+  "search": "Buscar Scryer",
+  "search_hint": "Busca Scryer en tu red local. Es posible que el sistema pida permiso para encontrar dispositivos en ella.",
   "found_here": "Encontrado en esta red",
   "looking": "Buscando Scryer en esta red",
   "look_again": "Buscar de nuevo",

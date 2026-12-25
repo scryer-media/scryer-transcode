@@ -85,6 +85,8 @@
   "pair_title": "Zatwierdź ten komputer w Scryerze",
   "pair_where": "Otwórz w Scryerze stronę Transkodowanie i zatwierdź ten komputer, jeśli widać tam ten sam kod.",
   "pair_plain": "To połączenie nie jest szyfrowane. Chroni je tylko kod, dlatego porównaj go uważnie.",
+  "search": "Wyszukaj Scryera",
+  "search_hint": "Szuka Scryera w Twojej sieci lokalnej. System może poprosić o zgodę na znajdowanie w niej urządzeń.",
   "found_here": "Znalezione w tej sieci",
   "looking": "Szukanie Scryera w tej sieci",
   "look_again": "Szukaj ponownie",

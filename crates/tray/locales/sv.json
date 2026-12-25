@@ -85,6 +85,8 @@
   "pair_title": "Godkänn den här datorn i Scryer",
   "pair_where": "Öppna Omkodning i Scryer och godkänn den här datorn om samma kod visas där.",
   "pair_plain": "Den här anslutningen är inte krypterad. Bara koden skyddar den, så jämför den noga.",
+  "search": "Sök efter Scryer",
+  "search_hint": "Letar efter Scryer på ditt lokala nätverk. Systemet kan be om tillåtelse att hitta enheter där.",
   "found_here": "Hittat på det här nätverket",
   "looking": "Letar efter Scryer på det här nätverket",
   "look_again": "Sök igen",

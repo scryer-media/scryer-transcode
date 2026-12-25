@@ -85,6 +85,8 @@
   "pair_title": "Approuvez cet ordinateur dans Scryer",
   "pair_where": "Ouvrez Transcodage dans Scryer et approuvez cet ordinateur si le même code y est affiché.",
   "pair_plain": "Cette connexion n’est pas chiffrée. Seul le code la protège : comparez-le avec soin.",
+  "search": "Rechercher Scryer",
+  "search_hint": "Recherche Scryer sur votre réseau local. Votre système peut demander l’autorisation d’y détecter des appareils.",
   "found_here": "Trouvé sur ce réseau",
   "looking": "Recherche de Scryer sur ce réseau",
   "look_again": "Rechercher à nouveau",

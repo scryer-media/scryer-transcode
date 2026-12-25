@@ -32,8 +32,8 @@ pub enum FromPage {
         address: String,
     },
     CancelPairing,
-    /// Look for Scryer on this network again.
-    LookAgain,
+    /// Look for Scryer on this network. Nothing does before this.
+    Search,
     /// Choose a folder, starting where the field points.
     Pick {
         from: String,
@@ -92,7 +92,7 @@ pub struct View<'a> {
     /// Not running, and only started again when asked, or late.
     pub try_again: bool,
     pub pairing: PairingView,
-    /// None where this computer cannot look.
+    /// None until the person asks for a look.
     pub nearby: Option<NearbyView>,
     /// Scryer's own app is on this machine.
     pub scryer_here: bool,
@@ -218,7 +218,7 @@ mod tests {
         assert!(matches!(ask(r#"{"do":"update_mode","mode":"off"}"#), Ok(FromPage::UpdateMode { mode: UpdateMode::Off })));
         assert!(matches!(ask(r#"{"do":"pair","address":"a"}"#), Ok(FromPage::Pair { address }) if address == "a"));
         assert!(matches!(ask(r#"{"do":"cancel_pairing"}"#), Ok(FromPage::CancelPairing)));
-        assert!(matches!(ask(r#"{"do":"look_again"}"#), Ok(FromPage::LookAgain)));
+        assert!(matches!(ask(r#"{"do":"search"}"#), Ok(FromPage::Search)));
         let settings = serde_json::to_string(&Shown::default()).unwrap();
         assert!(matches!(ask(&format!(r#"{{"do":"save","settings":{settings}}}"#)), Ok(FromPage::Save { .. })));
         for strange in [r#"{"do":"run"}"#, r#"{"do":"pair"}"#, r#"{"do":"enrol","text":"t"}"#, r#"{}"#, "ready"] {
