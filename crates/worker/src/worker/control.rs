@@ -22,9 +22,10 @@ use crate::config_error::ConfigError;
 use crate::config_file::{self, WriteError};
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::control::{
-    CONTROL_PROTOCOL, ConfigChange, ConfigSettings, ControlError, CoreFacts, DriveFacts, Frame, FrameReader, LinkCause, MAX_FRAME, MakeMkvFacts, Message,
-    OpticalFacts, Refusal, Reply, Request, SecretText, WorkerState, WorkerStatus, decode_request, encode_reply, request_id,
+    CONTROL_PROTOCOL, ConfigChange, ConfigSettings, ControlError, CoreFacts, DriveFacts, FfmpegFacts, Frame, FrameReader, LinkCause, MAX_FRAME, MakeMkvFacts,
+    Message, OpticalFacts, Refusal, Reply, Request, SecretText, WorkerState, WorkerStatus, decode_request, encode_reply, request_id,
 };
+use scryer_transcode_link::keys::MakeMkvKey;
 use scryer_transcode_link::version::negotiate;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -306,7 +307,17 @@ impl Worker {
 
     /// The status with the health problems last seen.
     fn worker_status(&self) -> WorkerStatus {
-        let optical = self.facts.locked().optical.clone();
+        let (optical, ffmpeg) = {
+            let f = self.facts.locked();
+            let ffmpeg = f.probed.ffmpeg.as_ref().map(|x| FfmpegFacts {
+                found: x.found,
+                version: x.version.clone(),
+                release: x.release,
+                fork: x.fork,
+                source: x.source,
+            });
+            (f.optical.clone(), ffmpeg)
+        };
         let optical = self.drive_status(optical).map(|o| OpticalFacts {
             makemkv: o.readers.into_iter().find(|r| r.kind == scryer_transcode_command::ReaderKind::MakeMkv).map(|r| MakeMkvFacts {
                 version: r.version,
@@ -321,6 +332,7 @@ impl Worker {
         let trialing = self.trialing.load(Ordering::SeqCst);
         let idle = jobs == 0 && !trialing && *self.passes.borrow() == 0;
         let connected = self.links.current().is_some();
+        let makemkv_key = self.makemkv_key_facts();
         let drive_needs_someone = optical
             .as_ref()
             .is_some_and(|o| o.drives.iter().any(|d| matches!(d.state, DriveState::PermissionDenied | DriveState::Unavailable | DriveState::Faulted)));
@@ -355,6 +367,8 @@ impl Worker {
             },
             problems: t.problems.clone(),
             optical,
+            ffmpeg,
+            makemkv_key: Some(makemkv_key),
         }
     }
 }
@@ -524,6 +538,7 @@ impl<W: AsyncWrite + Unpin> Channel<W> {
                 Ok(changed) => Message::ConfigWritten { changed },
                 Err(refusal) => Message::Refused { refusal },
             },
+            Request::MakemkvKey { key } => done_or(self.makemkv_key(key).await),
             Request::Stop => {
                 self.worker.log.info(LOG, "told to stop on this machine");
                 let r = self.reply(Some(id), Message::Done).await;
@@ -576,6 +591,17 @@ impl<W: AsyncWrite + Unpin> Channel<W> {
         }
         let answer = w.control.ask_enrolment(text).ok_or(RefusalCode::EnrolmentUnderWay)?;
         self.enrolling = Some((id, answer));
+        Ok(())
+    }
+
+    /// The key is applied before the answer; it is never told back.
+    async fn makemkv_key(&mut self, text: Option<SecretText>) -> Result<(), Refusal> {
+        let key = match text {
+            Some(text) => Some(MakeMkvKey::parse(text.expose()).ok_or(RefusalCode::MakemkvKeyMalformed)?),
+            None => None,
+        };
+        self.worker.own_makemkv_key(key).await?;
+        self.worker.control.changed();
         Ok(())
     }
 

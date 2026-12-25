@@ -14,9 +14,10 @@
 //! The first request is [`Request::Hello`], with the control protocols the
 //! program speaks. Anything else before it is refused.
 //!
-//! One secret travels here: the enrolment string, in [`Request::Enrol`]. The
-//! buffers of this module that hold it are zeroed when dropped, and no error
-//! carries what was read.
+//! Two secrets travel here: the enrolment string, in [`Request::Enrol`], and
+//! the operator's MakeMKV registration key, in [`Request::MakemkvKey`]. The
+//! buffers of this module that hold them are zeroed when dropped, and no
+//! error carries what was read.
 
 use std::fmt;
 
@@ -24,7 +25,7 @@ use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-use crate::checkin::{DiscFormat, DriveState, IoKind, ProblemCode, ReaderMissing, Registration};
+use crate::checkin::{DiscFormat, DriveState, FfmpegRelease, FfmpegSource, ForkLevel, IoKind, ProblemCode, ReaderMissing, Registration};
 use crate::error::ErrorKind;
 use crate::exit::ExitReason;
 use crate::log::Level;
@@ -215,6 +216,13 @@ pub enum Request {
     /// all of them: one left out goes back to its default. Answered with
     /// [`Message::ConfigWritten`].
     WriteConfig { settings: Box<ConfigSettings> },
+    /// The MakeMKV registration key the worker holds as its own from now on
+    /// and over a restart, kept in its state folder; `None` lets it go. It
+    /// is given to MakeMKV where the worker can, never over a registration
+    /// the operator made ([`MakeMkvFacts::key_unused`]). Answered with
+    /// [`Message::Done`]. A worker before it refuses it with
+    /// [`RefusalCode::UnknownRequest`].
+    MakemkvKey { key: Option<SecretText> },
     /// Stop as on a signal: passes are stopped and reported, within
     /// [`crate::exit::STOP_BOUND`]. Answered with [`Message::Done`]; the
     /// channel closes when the worker has ended.
@@ -235,6 +243,7 @@ pub enum RequestKind {
     Enrol,
     ReadConfig,
     WriteConfig,
+    MakemkvKey,
     Stop,
     #[serde(other)]
     Unknown,
@@ -251,6 +260,7 @@ impl Request {
             Self::Enrol { .. } => RequestKind::Enrol,
             Self::ReadConfig => RequestKind::ReadConfig,
             Self::WriteConfig { .. } => RequestKind::WriteConfig,
+            Self::MakemkvKey { .. } => RequestKind::MakemkvKey,
             Self::Stop => RequestKind::Stop,
             Self::Unknown => RequestKind::Unknown,
         }
@@ -269,6 +279,8 @@ struct RequestOut<'a> {
     enrolment: Option<&'a SecretText>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<&'a ConfigSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a SecretText>,
 }
 
 #[derive(Deserialize)]
@@ -281,23 +293,27 @@ struct RequestIn {
     enrolment: Option<SecretText>,
     #[serde(default)]
     settings: Option<Box<ConfigSettings>>,
+    #[serde(default)]
+    key: Option<SecretText>,
 }
 
-/// Room for a request's own words, beside its enrolment string.
+/// Room for a request's own words, beside the secret it carries.
 const REQUEST_ROOM: usize = 256;
 
 /// `request` as a frame.
 pub fn encode_request(id: u64, request: &Request) -> Result<Zeroizing<Vec<u8>>, ControlError> {
-    let (protocol, enrolment, settings) = match request {
-        Request::Hello { protocol } => (Some(*protocol), None, None),
-        Request::Enrol { enrolment } => (None, Some(enrolment), None),
-        Request::WriteConfig { settings } => (None, None, Some(settings.as_ref())),
-        Request::Status | Request::Pause | Request::Resume | Request::Drain | Request::ReadConfig | Request::Stop | Request::Unknown => (None, None, None),
-    };
-    // Room for the string at its longest in JSON, so the buffer holding it
+    let mut out = RequestOut { id, request: request.kind(), protocol: None, enrolment: None, settings: None, key: None };
+    match request {
+        Request::Hello { protocol } => out.protocol = Some(*protocol),
+        Request::Enrol { enrolment } => out.enrolment = Some(enrolment),
+        Request::WriteConfig { settings } => out.settings = Some(settings),
+        Request::MakemkvKey { key } => out.key = key.as_ref(),
+        Request::Status | Request::Pause | Request::Resume | Request::Drain | Request::ReadConfig | Request::Stop | Request::Unknown => {}
+    }
+    // Room for the secret at its longest in JSON, so the buffer holding it
     // never moves.
-    let room = REQUEST_ROOM + enrolment.map_or(0, |e| e.expose().len().saturating_mul(6));
-    frame(&RequestOut { id, request: request.kind(), protocol, enrolment, settings }, room)
+    let room = REQUEST_ROOM + out.enrolment.or(out.key).map_or(0, |s| s.expose().len().saturating_mul(6));
+    frame(&out, room)
 }
 
 /// The request in a frame's JSON, with its id.
@@ -312,6 +328,7 @@ pub fn decode_request(body: &[u8]) -> Result<(u64, Request), ControlError> {
         RequestKind::Enrol => Request::Enrol { enrolment: r.enrolment.ok_or(ControlError::Malformed)? },
         RequestKind::ReadConfig => Request::ReadConfig,
         RequestKind::WriteConfig => Request::WriteConfig { settings: r.settings.ok_or(ControlError::Malformed)? },
+        RequestKind::MakemkvKey => Request::MakemkvKey { key: r.key },
         RequestKind::Stop => Request::Stop,
         RequestKind::Unknown => Request::Unknown,
     };
@@ -471,6 +488,14 @@ pub struct WorkerStatus {
     /// Absent when disc reading is off, or its drives were not looked at yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical: Option<OpticalFacts>,
+    /// The ffmpeg in use; absent until it was looked at, and from a worker
+    /// before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg: Option<FfmpegFacts>,
+    /// Whether [`Request::MakemkvKey`] is of use here; absent from a worker
+    /// before it, which knows no such request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub makemkv_key: Option<MakeMkvKeyFacts>,
 }
 
 impl WorkerStatus {
@@ -486,6 +511,30 @@ pub struct CoreFacts {
     /// The link protocols the core speaks, once it said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<ProtocolRange>,
+}
+
+/// The worker's ffmpeg ([`crate::checkin::Ffmpeg`]), without what it lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfmpegFacts {
+    pub found: bool,
+    /// Its own version line, for people. Never compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<FfmpegRelease>,
+    /// Scryer's own build, at this fix level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkLevel>,
+    pub source: FfmpegSource,
+}
+
+/// The MakeMKV registration key, without the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakeMkvKeyFacts {
+    /// This platform's worker can give MakeMKV a key.
+    pub taken: bool,
+    /// The worker holds one of its own.
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +617,16 @@ pub enum RefusalCode {
     /// file is as it was.
     #[serde(rename = "CONTROL_CONFIG_NOT_WRITTEN")]
     ConfigNotWritten,
+    /// The text is no MakeMKV registration key.
+    #[serde(rename = "CONTROL_MAKEMKV_KEY_MALFORMED")]
+    MakemkvKeyMalformed,
+    /// On this platform the worker cannot give MakeMKV a key
+    /// ([`MakeMkvKeyFacts::taken`]).
+    #[serde(rename = "CONTROL_MAKEMKV_KEY_NOT_TAKEN")]
+    MakemkvKeyNotTaken,
+    /// The worker was started with a key, which wins.
+    #[serde(rename = "CONTROL_MAKEMKV_KEY_CONFIGURED")]
+    MakemkvKeyConfigured,
     /// A refusal of a newer worker.
     #[serde(other, rename = "CONTROL_UNKNOWN")]
     Unknown,
@@ -590,6 +649,9 @@ impl RefusalCode {
         Self::NoConfigFile,
         Self::ConfigRefused,
         Self::ConfigNotWritten,
+        Self::MakemkvKeyMalformed,
+        Self::MakemkvKeyNotTaken,
+        Self::MakemkvKeyConfigured,
     ];
 }
 
@@ -910,6 +972,8 @@ mod tests {
             Request::Enrol { enrolment: SecretText::new("synthetic enrolment".into()) },
             Request::ReadConfig,
             Request::WriteConfig { settings: Box::new(settings()) },
+            Request::MakemkvKey { key: Some(SecretText::new("synthetic key".into())) },
+            Request::MakemkvKey { key: None },
             Request::Stop,
         ];
         let mut wire = Vec::new();
@@ -983,6 +1047,8 @@ mod tests {
                     key_unused: true,
                 }),
             }),
+            ffmpeg: Some(FfmpegFacts { found: true, version: Some("ffmpeg version 8.0".into()), release: None, fork: None, source: FfmpegSource::Bundled }),
+            makemkv_key: Some(MakeMkvKeyFacts { taken: true, held: false }),
         };
         assert_eq!(status.exit_reason(), Some(ExitReason::Refused));
         let messages = [

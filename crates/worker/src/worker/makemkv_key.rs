@@ -1,6 +1,12 @@
 //! The MakeMKV registration key: the worker's own
-//! (`SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`), or the one
-//! Scryer hands ([`Push::MakeMkvKey`]).
+//! (`SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`, or the one the
+//! program that runs it gave over the control channel), or the one Scryer
+//! hands ([`Push::MakeMkvKey`]).
+//!
+//! A key from the control channel is kept in the worker's state folder
+//! ([`OWN`], owner-only) and read again by a worker started with a control
+//! channel. A key the worker is started with wins over it. Letting it go
+//! empties that file.
 //!
 //! On Linux MakeMKV takes its key from `app_Key` in
 //! `$HOME/.MakeMKV/settings.conf`. A key of the worker's goes into a home of
@@ -16,7 +22,7 @@
 //! `_private_data.tar` and `update.conf`); they are left as they are. Only
 //! `settings.conf` and `settings.tmp` are removed, by those names: when
 //! Scryer withdraws its key, when disc reading is off, and at start-up when
-//! no key of the worker's is configured (a key Scryer handed an earlier
+//! the worker has no key of its own (a key Scryer handed an earlier
 //! process is handed again on the next link).
 //!
 //! On Windows MakeMKV takes its key from the string value `app_Key` under
@@ -43,6 +49,7 @@
 
 use super::*;
 use scryer_transcode_link::checkin::Registration;
+use scryer_transcode_link::control::RefusalCode;
 use scryer_transcode_link::keys::MakeMkvKey;
 use scryer_transcode_optical::reader::makemkv::{KeyRegistry, Registered};
 
@@ -156,6 +163,32 @@ pub(super) fn remove(state: &Path) -> std::io::Result<bool> {
         crate::fsx::sync_parent(&config.join(SETTINGS))?;
     }
     Ok(removed)
+}
+
+/// The key the program that runs the worker gave, in the state folder. A
+/// file that is missing, empty or no key is none.
+const OWN: &str = "makemkv-key";
+/// Bytes read of it: more than any key.
+const MAX_OWN: u64 = 1024;
+
+fn read_own(state: &Path) -> std::io::Result<Option<MakeMkvKey>> {
+    if !checked_state(state)? {
+        return Ok(None);
+    }
+    match std::fs::File::open(state.join(OWN)) {
+        Ok(f) => MakeMkvKey::read(f, MAX_OWN),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Keep `key`, or none; nothing is made to keep none.
+fn save_own(state: &Path, key: Option<&MakeMkvKey>) -> std::io::Result<()> {
+    if key.is_none() && read_own(state)?.is_none() {
+        return Ok(());
+    }
+    ready_state(state)?;
+    crate::fsx::write_private(&state.join(OWN), key.map_or(&[], |k| k.expose().as_bytes()))
 }
 
 /// Where the key MakeMKV takes goes on this platform; each build makes one
@@ -475,10 +508,24 @@ impl Worker {
     /// given the worker's own; otherwise any key an earlier process gave it
     /// is taken back.
     pub(super) async fn settle_makemkv_key(&self) {
-        let own = self.cfg.optical.makemkv_key.clone();
-        if let Some(key) = &own {
+        if self.cfg.control.is_some() && self.cfg.optical.makemkv_key.is_none() {
+            let state = self.cfg.state.clone();
+            match tokio::task::spawn_blocking(move || read_own(&state)).await {
+                Ok(Ok(key)) => *self.makemkv_own.locked() = key,
+                Ok(Err(e)) => self.log.warn("worker::makemkv", format!("the MakeMKV key given on this machine could not be read: {e}")),
+                Err(e) => self.log.error("worker::makemkv", format!("the MakeMKV key given on this machine could not be read: {}", task_end(&e))),
+            }
+        }
+        if let Some(key) = &*self.makemkv_own.locked() {
             self.log.add_secret(key.expose());
         }
+        self.give_own_makemkv_key().await;
+    }
+
+    /// Give MakeMKV the worker's own key where it can, or take back what an
+    /// earlier process gave it.
+    async fn give_own_makemkv_key(&self) {
+        let own = self.makemkv_own.locked().clone();
         let on = self.inventory.is_some();
         let takes = self.cfg.optical.makemkv_takes_key();
         if on && own.is_some() && !takes {
@@ -512,6 +559,57 @@ impl Worker {
             // Nothing was recorded as written: the reader uses no key home.
             Err(e) => self.log.error("worker::makemkv", format!("the MakeMKV key files could not be settled: {}", task_end(&e))),
         }
+    }
+
+    /// The key the program that runs the worker gave, or none any more:
+    /// kept, then given to MakeMKV or taken back. With none of its own the
+    /// worker takes the one Scryer handed, if it did.
+    pub(super) async fn own_makemkv_key(&self, key: Option<MakeMkvKey>) -> Result<(), RefusalCode> {
+        if self.cfg.optical.makemkv_key.is_some() {
+            return Err(RefusalCode::MakemkvKeyConfigured);
+        }
+        if key.is_some() && !self.cfg.optical.makemkv_takes_key() {
+            return Err(RefusalCode::MakemkvKeyNotTaken);
+        }
+        let _one = self.makemkv_settling.lock().await;
+        if let Some(k) = &key {
+            self.log.add_secret(k.expose());
+        }
+        let (state, kept) = (self.cfg.state.clone(), key.clone());
+        let saved = tokio::task::spawn_blocking(move || save_own(&state, kept.as_ref())).await;
+        let failed = match saved {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(task_end(&e).to_string()),
+        };
+        if let Some(why) = failed {
+            self.log.error("worker::makemkv", format!("the MakeMKV key given on this machine could not be kept: {why}"));
+            if let Some(k) = &key {
+                self.log.forget_secret(k.expose());
+            }
+            return Err(RefusalCode::StateUnusable);
+        }
+        let given = key.is_some();
+        self.log.info("worker::makemkv", if given { "a MakeMKV key was given on this machine" } else { "the MakeMKV key given on this machine is let go" });
+        let previous = std::mem::replace(&mut *self.makemkv_own.locked(), key);
+        if !given {
+            self.makemkv_keyed.set(None);
+        }
+        let handed = self.makemkv_handed.locked().clone().filter(|_| !given);
+        match handed {
+            Some(handed) => self.settle_handed_makemkv_key(Some(handed)).await,
+            None => self.give_own_makemkv_key().await,
+        }
+        if let Some(old) = previous {
+            self.log.forget_secret(old.expose());
+        }
+        self.refresh_drives.notify_one();
+        Ok(())
+    }
+
+    /// Whether a key is of use here, and whether the worker holds one.
+    pub(super) fn makemkv_key_facts(&self) -> scryer_transcode_link::control::MakeMkvKeyFacts {
+        scryer_transcode_link::control::MakeMkvKeyFacts { taken: self.cfg.optical.makemkv_takes_key(), held: self.makemkv_own.locked().is_some() }
     }
 
     /// Say that a key held for MakeMKV was not applied, and why.
@@ -553,12 +651,18 @@ impl Worker {
     /// reading on, where a key is taken, and when the worker has none of its
     /// own; or, with none, the one it handed before taken back.
     pub(super) async fn take_makemkv_key(&self, key: Option<MakeMkvKey>) {
+        let _one = self.makemkv_settling.lock().await;
+        self.settle_handed_makemkv_key(key).await;
+    }
+
+    /// [`Worker::take_makemkv_key`], with `makemkv_settling` held.
+    async fn settle_handed_makemkv_key(&self, key: Option<MakeMkvKey>) {
         if self.inventory.is_none() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed while disc reading is off; it is not taken");
         } else if !self.cfg.optical.makemkv_takes_key() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed; on this platform none is taken");
             return;
-        } else if self.cfg.optical.makemkv_key.is_some() {
+        } else if self.makemkv_own.locked().is_some() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed; the worker's own wins and it is not taken");
             return;
         }
@@ -1212,6 +1316,71 @@ mod tests {
                 captured.never_logged("synthetic-fixture");
                 drop((w, stop));
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await
+        .expect("the keys were settled");
+    }
+
+    /// A key given over the control channel: applied at once as the worker's
+    /// own, kept over a restart, and let go again. Never over the operator's
+    /// registration, and only by a worker started with no key and a channel.
+    #[tokio::test]
+    async fn a_key_given_on_this_machine_is_kept_and_let_go() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let dir = crate::testutil::temp("makemkv-key-channel");
+            let start = async |store: &Arc<FakeStore>, own: bool, channel: bool| {
+                let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+                cfg.optical.makemkv_registry_here = Some(store.clone());
+                cfg.optical.enabled = true;
+                cfg.optical.fake = Some(dir.join("slot"));
+                cfg.optical.makemkv_key = own.then(other);
+                cfg.control = channel.then(Default::default);
+                let (log, captured) = Captured::logger();
+                let stop = CancellationToken::new();
+                (Worker::new(cfg, log, stop.clone()).await.unwrap(), stop.drop_guard(), captured)
+            };
+            let kept = dir.join("state").join(OWN);
+            let store = Arc::new(FakeStore::default());
+            let (w, stop, captured) = start(&store, false, true).await;
+            w.own_makemkv_key(None).await.unwrap();
+            assert!(!kept.exists(), "nothing is made to keep none");
+            w.take_makemkv_key(Some(other())).await;
+            w.own_makemkv_key(Some(key())).await.unwrap();
+            assert_eq!(store.text().as_deref(), Some(SYNTHETIC));
+            assert_eq!(w.makemkv_key_facts(), scryer_transcode_link::control::MakeMkvKeyFacts { taken: true, held: true });
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            captured.never_logged(SYNTHETIC);
+            drop((w, stop));
+
+            let (w, stop, _) = start(&store, true, true).await;
+            assert_eq!(store.text().as_deref(), Some(other().expose()), "the key it is started with wins");
+            assert_eq!(w.own_makemkv_key(Some(key())).await, Err(RefusalCode::MakemkvKeyConfigured));
+            drop((w, stop));
+            let (w, stop, _) = start(&store, false, false).await;
+            assert_eq!(store.text(), None, "without a channel the kept key is not used");
+            drop((w, stop));
+
+            let (w, stop, _) = start(&store, false, true).await;
+            assert_eq!(store.text().as_deref(), Some(SYNTHETIC), "kept over a restart");
+            w.own_makemkv_key(None).await.unwrap();
+            assert_eq!((store.text(), w.makemkv_key_facts().held), (None, false));
+            assert_eq!(std::fs::read(&kept).unwrap(), b"");
+            // The one Scryer handed meanwhile takes over.
+            w.take_makemkv_key(Some(other())).await;
+            assert_eq!(store.text().as_deref(), Some(other().expose()));
+            drop((w, stop));
+
+            let theirs = FakeStore::holding(OPERATORS);
+            let (w, stop, _) = start(&theirs, false, true).await;
+            w.own_makemkv_key(Some(key())).await.unwrap();
+            assert_eq!((theirs.text().as_deref(), theirs.changes()), (Some(OPERATORS), 0));
+            assert!(w.makemkv_keyed.registry().unwrap().registered().key_unused);
+            drop((w, stop));
             let _ = std::fs::remove_dir_all(&dir);
         })
         .await

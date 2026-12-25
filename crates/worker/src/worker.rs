@@ -402,6 +402,12 @@ pub struct Worker {
     makemkv_keyed: scryer_transcode_optical::reader::makemkv::KeyHome,
     /// The key in the account's registry, where MakeMKV takes it from there.
     makemkv_registry: Option<Arc<makemkv_key::RegistryKey>>,
+    /// The worker's own MakeMKV key: its configuration's, or the one given
+    /// over the control channel.
+    makemkv_own: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
+    /// Held while a key is given to MakeMKV or taken back: Scryer's and one
+    /// from the control channel may come at the same time.
+    makemkv_settling: tokio::sync::Mutex<()>,
     /// The MakeMKV key Scryer handed, while it is taken.
     makemkv_handed: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
     /// The last MakeMKV key push not yet taken (`Some(None)` a
@@ -668,6 +674,8 @@ impl Worker {
             handed_keys,
             makemkv_keyed,
             makemkv_registry,
+            makemkv_own: Mutex::new(cfg.optical.makemkv_key.clone()),
+            makemkv_settling: tokio::sync::Mutex::default(),
             makemkv_handed: Mutex::new(None),
             makemkv_pending: Mutex::new(None),
             makemkv_key_now: Notify::new(),
