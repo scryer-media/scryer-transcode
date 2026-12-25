@@ -1,0 +1,21 @@
+[package]
+name = "scryer-transcode-tray"
+description = "The desktop app that runs a transcode worker on Windows and macOS."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.97.1"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom = { workspace = true }
+scryer-desktop-shell = { workspace = true }
+scryer-transcode-link = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true, features = ["serde"] }
+zeroize = { workspace = true }
+
+[build-dependencies]
+embed-resource = "3.0.12"

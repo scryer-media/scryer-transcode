@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="LANG">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-NONCE'; script-src 'nonce-NONCE'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<title>Scryer Transcode</title>
+<style nonce="NONCE">
+:root {
+  --ground: #ffffff; --text: #2d3850; --soft: #5a6681; --line: #dce1eb; --field: #f5f7fb;
+  --act: #3a5bd9; --on-act: #ffffff; --good: #1c7f4d; --asks: #a86400; --trouble: #b3261e; --busy: #3a5bd9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #070d1c; --text: #dbe5ff; --soft: #94a3c7; --line: #1d2843; --field: #0e172c;
+    --act: #8aa4ff; --on-act: #070d1c; --good: #5fd39a; --asks: #f2b75c; --trouble: #ff9a8f; --busy: #8aa4ff;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; background: var(--ground); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; cursor: default;
+}
+header { padding: 18px 24px 14px; border-bottom: 1px solid var(--line); }
+#state { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+#dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--soft); }
+#dot.good { background: var(--good); }
+#dot.asks { background: var(--asks); }
+#dot.busy { background: var(--busy); }
+#dot.trouble { background: var(--trouble); }
+#detail { margin: 4px 0 0 19px; color: var(--soft); overflow-wrap: anywhere; }
+#again { margin: 10px 0 0 19px; }
+main { flex: 1; overflow-y: auto; padding: 22px 24px 28px; }
+h1 { margin: 0 0 6px; font-size: 20px; line-height: 1.25; text-wrap: balance; }
+h2 { margin: 30px 0 12px; font-size: 15px; }
+section > h2:first-child { margin-top: 0; }
+p { margin: 0 0 14px; max-width: 62ch; }
+.step, .hint { color: var(--soft); }
+.step { margin: 0 0 4px; font-size: 13px; }
+.hint { margin: 5px 0 0; font-size: 13px; }
+.field { margin: 0 0 18px; }
+.field > label { display: block; margin: 0 0 5px; font-weight: 500; }
+input[type=text], input[type=password], input[type=number], textarea, select {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--field); color: inherit; font: inherit;
+}
+input[type=number] { width: 9em; }
+select { width: auto; min-width: 12em; }
+textarea { min-height: 5.2em; resize: vertical; }
+#string { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; overflow-wrap: anywhere; }
+:is(input, textarea, select, button):focus-visible { outline: 2px solid var(--act); outline-offset: 1px; }
+.tick { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 16px; }
+.tick input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--act); }
+.pair { display: flex; gap: 8px; }
+.pair input { flex: 1; min-width: 0; }
+button {
+  flex: none; padding: 8px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--field);
+  color: inherit; font: inherit; font-weight: 500; white-space: nowrap;
+}
+button:hover:enabled { border-color: var(--act); }
+button.first { border-color: var(--act); background: var(--act); color: var(--on-act); }
+button.first:hover:enabled { filter: brightness(1.08); }
+button.link { padding: 0; border: 0; background: none; color: var(--act); text-decoration: underline; }
+:disabled { opacity: .5; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.failed { margin: 10px 0 0; color: var(--trouble); }
+.points { margin: 8px 0 0; font-weight: 500; overflow-wrap: anywhere; }
+.note { padding: 11px 13px; border: 1px solid var(--line); border-radius: 7px; background: var(--field); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 7px 18px; margin: 0; }
+p.after-list { margin: 20px 0 0; }
+dt { color: var(--soft); }
+dd { margin: 0; overflow-wrap: anywhere; }
+footer { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 24px; border-top: 1px solid var(--line); }
+footer p { flex: 1; min-width: 12em; margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <div id="state" role="status"><span id="dot"></span><span id="said"></span></div>
+  <p id="detail" hidden></p>
+  <button id="again" type="button" data-w="try_again" hidden></button>
+</header>
+<main>
+  <section id="connect" hidden>
+    <p class="step" id="step1"></p>
+    <h1 data-w="connect_title"></h1>
+    <p data-w="connect_text"></p>
+    <p class="note" id="here" data-w="scryer_here" hidden></p>
+    <div class="field">
+      <label for="string" data-w="connection_string"></label>
+      <textarea id="string" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      <p class="points" id="points" aria-live="polite" hidden></p>
+      <p class="failed" id="enrol-failed" role="alert" hidden></p>
+    </div>
+    <div class="row">
+      <button class="first" id="enrol" type="button" disabled></button>
+      <button id="back" type="button" data-w="cancel" hidden></button>
+    </div>
+  </section>
+
+  <section id="folder" hidden>
+    <p class="step" id="step2"></p>
+    <h1 data-w="scratch_title"></h1>
+    <p data-w="scratch_text"></p>
+    <div class="field">
+      <label for="first-scratch" data-w="scratch"></label>
+      <div class="pair">
+        <input type="text" id="first-scratch" spellcheck="false">
+        <button type="button" class="pick" data-w="choose_folder"></button>
+      </div>
+      <p class="hint room"></p>
+      <p class="failed save-failed" role="alert" hidden></p>
+    </div>
+    <button class="first" id="finish" type="button" data-w="finish"></button>
+  </section>
+
+  <section id="settings" hidden>
+    <h2 data-w="general"></h2>
+    <div class="field known">
+      <label for="name" data-w="name"></label>
+      <input type="text" id="name" maxlength="64" spellcheck="false">
+      <p class="hint" data-w="name_hint"></p>
+    </div>
+    <div class="field">
+      <label for="scratch" data-w="scratch"></label>
+      <div class="pair">
+        <input type="text" id="scratch" spellcheck="false">
+        <button type="button" class="pick" data-w="choose_folder"></button>
+      </div>
+      <p class="hint room"></p>
+    </div>
+    <div class="field known">
+      <label for="floor" data-w="floor"></label>
+      <input type="number" id="floor" min="0" max="1000000" step="1" placeholder="10">
+    </div>
+    <label class="tick known"><input type="checkbox" id="hardware"><span data-w="hardware_only"></span></label>
+
+    <h2 class="known" data-w="discs"></h2>
+    <label class="tick known"><input type="checkbox" id="optical"><span data-w="optical"></span></label>
+    <div id="disc-settings">
+      <div class="field">
+        <label for="drives" data-w="drives"></label>
+        <textarea id="drives" spellcheck="false"></textarea>
+        <p class="hint" data-w="drives_hint"></p>
+      </div>
+      <div class="field">
+        <label for="makemkv" data-w="makemkv"></label>
+        <input type="text" id="makemkv" spellcheck="false">
+        <p class="hint" data-w="makemkv_hint"></p>
+        <p class="hint row"><span id="makemkv-state"></span><button class="link" id="get-makemkv" type="button" data-w="get_makemkv"></button></p>
+      </div>
+      <label class="tick"><input type="checkbox" id="registered"><span data-w="registered"></span></label>
+      <div class="field">
+        <label for="key" data-w="makemkv_key"></label>
+        <div class="pair">
+          <input type="password" id="key" autocomplete="off" spellcheck="false">
+          <button type="button" id="save-key" data-w="save_key"></button>
+          <button type="button" id="remove-key" data-w="remove_key" hidden></button>
+        </div>
+        <p class="hint" id="key-state" hidden></p>
+        <p class="failed" id="key-failed" role="alert" hidden></p>
+      </div>
+    </div>
+
+    <h2 data-w="updates"></h2>
+    <div class="field">
+      <select id="update-mode">
+        <option value="off" data-w="update_off"></option>
+        <option value="notify" data-w="update_notify"></option>
+        <option value="automatic" data-w="update_automatic"></option>
+      </select>
+    </div>
+
+    <h2 data-w="about"></h2>
+    <dl id="about"></dl>
+    <p class="after-list"><button type="button" id="reconnect" data-w="reconnect"></button></p>
+  </section>
+</main>
+<footer id="foot" hidden>
+  <p id="foot-text" aria-live="polite"></p>
+  <button type="button" id="restart" data-w="restart" hidden></button>
+  <button type="button" id="cancel" data-w="cancel" hidden></button>
+  <button type="button" class="first" id="save" data-w="save" hidden></button>
+</footer>
+<script nonce="NONCE">
+"use strict";
+const $ = id => document.getElementById(id);
+const all = q => [...document.querySelectorAll(q)];
+const send = message => {
+  const text = JSON.stringify(message);
+  if (window.chrome && chrome.webview) chrome.webview.postMessage(text);
+  else window.webkit.messageHandlers.app.postMessage(text);
+};
+const put = (at, text) => { at.textContent = text || ""; at.hidden = !text; };
+const fill = (text, name, value) => text.split("{{" + name + "}}").join(value);
+
+let words = null, view = null, reading = -1, pick = 0, dirty = false, screen = null;
+
+const ticks = { hardware_only: "hardware", optical: "optical", registered: "registered" };
+const texts = { name: "name", scratch: "scratch", makemkv: "makemkv" };
+
+function show(s) {
+  for (const k in texts) $(texts[k]).value = s[k];
+  for (const k in ticks) $(ticks[k]).checked = s[k];
+  $("floor").value = s.floor_gib === null ? "" : s.floor_gib;
+  $("drives").value = s.drives.join("\n");
+  $("first-scratch").value = s.scratch;
+}
+function read() {
+  const s = { drives: $("drives").value.split("\n"), floor_gib: null };
+  for (const k in texts) s[k] = $(texts[k]).value;
+  for (const k in ticks) s[k] = $(ticks[k]).checked;
+  const floor = Number($("floor").value);
+  if ($("floor").value !== "" && Number.isSafeInteger(floor) && floor >= 0) s.floor_gib = floor;
+  return s;
+}
+
+function draw() {
+  const v = view;
+  $("said").textContent = v.status.text;
+  $("dot").className = v.status.tone;
+  put($("detail"), v.status.detail);
+  $("again").hidden = !v.try_again;
+
+  $("connect").hidden = v.screen !== "connect";
+  $("folder").hidden = v.screen !== "scratch";
+  $("settings").hidden = v.screen !== "settings";
+  if (screen !== v.screen) {
+    screen = v.screen;
+    document.querySelector("main").scrollTop = 0;
+    if (screen === "connect") $("string").focus();
+  }
+
+  put($("step1"), v.first ? fill(words.step, "step", "1") : "");
+  put($("step2"), fill(words.step, "step", "2"));
+  $("here").hidden = !v.scryer_here;
+  put($("points"), v.points_to && $("string").value ? fill(words.points_to, "address", v.points_to) : "");
+  put($("enrol-failed"), v.enrol.failed);
+  $("enrol").textContent = v.enrol.busy ? words.connecting : words.connect;
+  $("enrol").disabled = v.enrol.busy || !v.points_to || !$("string").value;
+  $("string").disabled = v.enrol.busy;
+  $("back").hidden = v.first;
+
+  if (v.settings && v.reading !== reading) {
+    // A folder chosen before the settings were read is kept.
+    const chosen = reading < 0 && dirty ? $("scratch").value : null;
+    if (!dirty || reading < 0) show(v.settings);
+    if (chosen !== null) $("scratch").value = chosen;
+    reading = v.reading;
+  }
+  if (v.picked && v.pick !== pick) {
+    pick = v.pick;
+    $("first-scratch").value = $("scratch").value = v.picked;
+    dirty = true;
+  }
+  const folder = v.screen === "scratch" ? $("first-scratch").value : $("scratch").value;
+  for (const at of all(".room")) at.textContent = v.room && v.room.folder === folder ? v.room.text : "\u00a0";
+  for (const at of all(".save-failed")) put(at, v.save.failed);
+  $("finish").disabled = v.save.busy || !v.settings;
+  // Until the settings are read there is nothing of them to show or change
+  // but the folder, which may be what keeps the worker from starting.
+  for (const at of all(".known")) at.hidden = !v.settings;
+  $("disc-settings").hidden = !v.settings || !$("optical").checked;
+
+  put($("makemkv-state"), v.makemkv && v.makemkv.text);
+  $("get-makemkv").hidden = !!(v.makemkv && v.makemkv.found);
+  $("key").disabled = $("save-key").disabled = !v.key_taken || v.key.busy;
+  $("remove-key").hidden = !v.key_held;
+  put($("key-state"), v.key_taken ? (v.key_held ? words.key_held : "") : words.key_not_taken);
+  put($("key-failed"), v.key.failed);
+
+  $("update-mode").value = v.update_mode;
+  $("about").replaceChildren(...v.about.flatMap(f => {
+    const name = document.createElement("dt"), value = document.createElement("dd");
+    name.textContent = f.name;
+    value.textContent = f.value;
+    return [name, value];
+  }));
+
+  const settings = v.screen === "settings";
+  $("save").hidden = $("cancel").hidden = !settings || !dirty;
+  $("save").disabled = v.save.busy;
+  $("restart").hidden = dirty || !v.restart_needed;
+  const text = dirty ? v.save.failed || "" : v.restart_needed ? words.restart_text : "";
+  $("foot-text").textContent = text;
+  $("foot-text").className = dirty && v.save.failed ? "failed" : "";
+  $("foot").hidden = !settings || (!dirty && !v.restart_needed);
+}
+
+window.receive = v => {
+  if (v.words) {
+    words = v.words;
+    for (const at of all("[data-w]")) at.textContent = words[at.dataset.w];
+    $("update-mode").setAttribute("aria-label", words.updates);
+  }
+  if (!words) return;
+  // What was sent off is saved; what was typed since is not lost, because
+  // the button that sends it is off meanwhile.
+  if (view && view.save.busy && !v.save.busy && v.save.done) dirty = false;
+  view = v;
+  draw();
+};
+if (window.chrome && chrome.webview) chrome.webview.addEventListener("message", e => window.receive(e.data));
+
+const on = (id, f) => $(id).addEventListener("click", f);
+$("string").addEventListener("input", () => send({ do: "look", text: $("string").value }));
+on("enrol", () => {
+  const text = $("string").value;
+  $("string").value = "";
+  send({ do: "enrol", text });
+});
+on("back", () => { $("string").value = ""; send({ do: "back" }); });
+on("reconnect", () => send({ do: "reconnect" }));
+on("again", () => send({ do: "restart" }));
+on("restart", () => send({ do: "restart" }));
+on("finish", () => { dirty = false; send({ do: "finish", scratch: $("first-scratch").value }); });
+on("save", () => send({ do: "save", settings: read() }));
+on("cancel", () => { dirty = false; if (view.settings) show(view.settings); else $("scratch").value = ""; draw(); });
+on("get-makemkv", () => send({ do: "get_makemkv" }));
+on("save-key", () => {
+  const key = $("key").value;
+  $("key").value = "";
+  if (key) send({ do: "save_key", key });
+});
+on("remove-key", () => send({ do: "remove_key" }));
+$("update-mode").addEventListener("change", () => send({ do: "update_mode", mode: $("update-mode").value }));
+for (const at of all(".pick")) at.addEventListener("click", () => {
+  send({ do: "pick", from: screen === "scratch" ? $("first-scratch").value : $("scratch").value });
+});
+$("settings").addEventListener("input", e => {
+  if (e.target.id === "update-mode" || e.target.id === "key") return;
+  dirty = true;
+  draw();
+});
+send({ do: "ready" });
+</script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bdj", "crates/command", "crates/link", "crates/matroska-join", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/run", "crates/worker", "crates/testcore"]
+members = ["crates/bdj", "crates/command", "crates/desktop-shell", "crates/link", "crates/matroska-join", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/run", "crates/tray", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -47,6 +47,7 @@ zeroize = "1.9.2"
 zune-core = "=0.5.4"
 zune-jpeg = "0.5.15"
 
+scryer-desktop-shell = { path = "crates/desktop-shell" }
 scryer-matroska-join = { path = "crates/matroska-join" }
 scryer-transcode-bdj = { path = "crates/bdj" }
 scryer-transcode-command = { path = "crates/command" }
