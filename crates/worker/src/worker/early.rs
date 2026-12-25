@@ -13,6 +13,12 @@
 //! the chunks that differ, usually none. A failure here is logged and costs
 //! the read nothing, and all of it stops when the reader ends.
 //!
+//! A reader that reports each file it is done with has the read take that one
+//! in and send it at once, beside this. The two never send one file at the same
+//! time ([`Turns`]): each would find that the core holds none of it, and all of
+//! it would go up twice. Whoever comes second asks once the first is done, and
+//! then nothing is missing.
+//!
 //! A file kept of an earlier read of the disc went up before this reader
 //! started, and stands whatever this one makes of it ([`super::read`]). The
 //! menu is read over the kept bytes, never over the new copy, and it is not
@@ -26,6 +32,7 @@ use scryer_transcode_command::DiscFile;
 use scryer_transcode_optical::menu::{MenuFiles, Streams, menu_files};
 use scryer_transcode_optical::navigation;
 use scryer_transcode_optical::reader::{Activity, Finished, Watched};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 
 use super::in_tree;
@@ -41,6 +48,49 @@ const LOG: &str = "worker::optical::menu";
 /// went up.
 pub(super) type MenuOrder = Arc<Mutex<Vec<u32>>>;
 
+/// The files being sent now, by listing index: at most one by the read and one
+/// ahead of it.
+#[derive(Clone, Default)]
+pub(super) struct Turns(Arc<watch::Sender<Vec<u32>>>);
+
+/// The turn to send one file, over when this is dropped.
+pub(super) struct Turn {
+    sending: Turns,
+    index: u32,
+}
+
+impl Turns {
+    /// The turn to send file `index`, unless it is being sent.
+    pub fn free(&self, index: u32) -> Option<Turn> {
+        let taken = self.0.send_if_modified(|sending| {
+            let free = !sending.contains(&index);
+            if free {
+                sending.push(index);
+            }
+            free
+        });
+        taken.then(|| Turn { sending: self.clone(), index })
+    }
+
+    /// The turn to send file `index`, once nobody else sends it.
+    pub async fn wait(&self, index: u32) -> Turn {
+        let mut changes = self.0.subscribe();
+        loop {
+            if let Some(turn) = self.free(index) {
+                return turn;
+            }
+            // Never an error: the sender is `self`'s.
+            let _ = changes.wait_for(|sending| !sending.contains(&index)).await;
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.sending.0.send_modify(|sending| sending.retain(|index| *index != self.index));
+    }
+}
+
 /// The menu of the disc being read, as far as its files are there.
 pub(super) struct MenuFirst {
     navigation: Arc<Vec<u8>>,
@@ -54,6 +104,7 @@ pub(super) struct MenuFirst {
     /// A wanted file is whole by its length alone.
     held_back: Option<String>,
     order: MenuOrder,
+    turns: Turns,
     /// The listing indexes of the files kept of an earlier read.
     earlier: HashSet<u32>,
 }
@@ -61,7 +112,18 @@ pub(super) struct MenuFirst {
 impl MenuFirst {
     pub fn new(rule: Finished, navigation: Arc<Vec<u8>>, files: &[DiscFile], tree: PathBuf, kept: PathBuf) -> Self {
         let (files, watched) = (files.to_vec(), Watched::new(rule));
-        Self { navigation, files, tree, kept, watched, open: HashMap::new(), held_back: None, order: MenuOrder::default(), earlier: HashSet::new() }
+        Self {
+            navigation,
+            files,
+            tree,
+            kept,
+            watched,
+            open: HashMap::new(),
+            held_back: None,
+            order: MenuOrder::default(),
+            turns: Turns::default(),
+            earlier: HashSet::new(),
+        }
     }
 
     /// With these files kept of an earlier read, which the core has.
@@ -77,6 +139,10 @@ impl MenuFirst {
 
     pub fn order(&self) -> MenuOrder {
         self.order.clone()
+    }
+
+    pub fn turns(&self) -> Turns {
+        self.turns.clone()
     }
 
     fn index(&self, path: &str) -> Option<usize> {
@@ -215,6 +281,16 @@ impl Worker {
         Some(menu)
     }
 
+    /// The turn to send file `index`, once it is not being sent by the other
+    /// of the two that may.
+    pub(super) async fn turn_to_send(&self, h: &HeldJob, run: u32, turns: &Turns, index: u32) -> Turn {
+        if let Some(turn) = turns.free(index) {
+            return turn;
+        }
+        self.log.job(Level::Debug, LOG, &h.job, Some(run), format!("file {index} is being sent already; what the core lacks of it goes after that"));
+        turns.wait(index).await
+    }
+
     async fn send_early(self: &Arc<Self>, h: &HeldJob, run: u32, menu: &MenuFirst, path: &str, stop: &CancellationToken, tally: &mut Tally) -> Option<()> {
         let index = menu.index(path)?;
         let (file, length) = (menu.open.get(path)?.clone(), menu.files[index].length);
@@ -228,6 +304,7 @@ impl Worker {
                 return None;
             }
         };
+        let _turn = self.turn_to_send(h, run, &menu.turns, index as u32).await;
         let (target, limit) = (Target::Disc { run, index: index as u32 }, self.cfg.timeouts.pass_stall);
         let sent: Result<(), UploadError> = self.links.upload_chunks(&h.job, target, Some(file), Arc::new(map), crc, tally, stop, limit).await;
         if let Err(e) = &sent {
@@ -240,6 +317,24 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_file_is_sent_by_one_at_a_time_and_others_beside_it() {
+        let turns = Turns::default();
+        let first = turns.wait(1).await;
+        let _other = turns.free(2).expect("another file");
+        assert!(turns.free(1).is_none());
+        let waiting = turns.wait(1);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("two send the same file"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(first);
+        let _second = waiting.await;
+        assert!(turns.free(1).is_none());
+    }
 
     /// Of a file kept of an earlier read, the reader's new copy is never
     /// opened, not even when the kept one cannot be; any other file is taken

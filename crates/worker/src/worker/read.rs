@@ -50,7 +50,7 @@ use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::{Copied, DriveTarget, EventReceiver, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
-use super::early::{MenuFirst, MenuOrder};
+use super::early::{MenuFirst, MenuOrder, Turns};
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
 use super::reading::{Ended, KeptUnsent, NotRead, Reading, Unsent};
@@ -103,6 +103,8 @@ struct Copying<'a> {
     /// starts, and which files that made out to be the menu's.
     menu: Option<MenuFirst>,
     menu_order: MenuOrder,
+    /// Whose turn it is to send a file while both may.
+    turns: Turns,
 }
 
 /// An upload that failed while the reader ran.
@@ -425,6 +427,7 @@ impl Worker {
             held_back: None,
             started: false,
             menu_order: menu.as_ref().map(MenuFirst::order).unwrap_or_default(),
+            turns: menu.as_ref().map(MenuFirst::turns).unwrap_or_default(),
             menu,
         };
         let end = self.read_with(h, run, inv, source, target, adapter, fetch, &mut c, report).await;
@@ -815,6 +818,10 @@ impl Worker {
         if reading.accepted().contains_key(&key) || reading.waits(key, file.damage) {
             return Ok(());
         }
+        let _turn = tokio::select! {
+            _ = h.cancel.cancelled() => return Err(Unsent::Cancelled),
+            turn = self.turn_to_send(h, run, &c.turns, key) => turn,
+        };
         self.send_kept(h, Target::Disc { run, index: key }, key, file, c.kind, reading).await?;
         c.uploaded[index] = true;
         report.reader = Some(c.kind);
