@@ -42,6 +42,8 @@ pub enum Status {
     },
     /// Another worker holds its folder; it is tried again.
     ScratchInUse,
+    /// Stopped for the app to be replaced.
+    Updating,
     /// It speaks no control protocol this app does.
     Incompatible,
     /// It says something this app does not know, or nothing any more.
@@ -156,6 +158,7 @@ impl Status {
             Self::Stopped(why) => say(Tone::Trouble, &w.stopped, Some(why.said(w))),
             Self::Restarting { ends } => say(Tone::Trouble, &fill(&w.crashed, "count", &ends.to_string()), None),
             Self::ScratchInUse => say(Tone::Trouble, &w.stopped, Some(w.scratch_in_use.clone())),
+            Self::Updating => say(Tone::Busy, &w.installing, None),
             Self::Incompatible => say(Tone::Trouble, &w.stopped, Some(w.incompatible.clone())),
             Self::Unknown => say(Tone::Trouble, &w.unknown, None),
         }
@@ -330,6 +333,7 @@ pub(crate) mod tests {
             optical: None,
             ffmpeg: None,
             makemkv_key: None,
+            detected: None,
         }
     }
 

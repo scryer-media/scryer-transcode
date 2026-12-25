@@ -14,10 +14,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod detected;
 mod engine;
 mod page;
+mod policy;
 mod profile;
 mod status;
+mod update;
 mod words;
 
 use std::ffi::OsString;
@@ -33,7 +36,8 @@ use scryer_desktop_shell::ui::{self, Glyphs, Look, MenuWords, RunError};
 
 use crate::app::{AUTOSTART, Tray};
 use crate::engine::{Engine, STOP};
-use crate::profile::{Profile, ProfileError};
+use crate::profile::{Profile, ProfileError, UpdateMode};
+use crate::update::Updater;
 use crate::words::Locale;
 
 /// The app's name, the same in every language.
@@ -96,6 +100,16 @@ impl From<std::io::Error> for Failure {
 }
 
 fn main() -> ExitCode {
+    // On Windows an update starts a copy of this program for the installer.
+    match update::run_helper() {
+        Ok(false) => {}
+        Ok(true) => return ExitCode::SUCCESS,
+        // The app reads why from the update's journal.
+        Err(said) => {
+            eprintln!("{said}");
+            return ExitCode::FAILURE;
+        }
+    }
     let parsed = parse(std::env::args_os().skip(1));
     let seen = matches!(parsed, Ok((Mode::Run { .. }, _)));
     match parsed.and_then(|(mode, profile)| act(mode, profile)) {
@@ -186,7 +200,7 @@ fn run(profile: Profile, at_sign_in: bool) -> Result<(), Failure> {
         size: (580, 700),
         least: (440, 420),
         dark: ([0x07, 0x0d, 0x1c], [0xdb, 0xe5, 0xff]),
-        light: ([0xff, 0xff, 0xff], [0x2d, 0x38, 0x50]),
+        light: ([0xf5, 0xf7, 0xfb], [0x16, 0x20, 0x3a]),
         glyphs: Glyphs {
             light: [include_bytes!("../resources/macos/menubar-light.png"), include_bytes!("../resources/macos/menubar-light@2x.png")],
             dark: [include_bytes!("../resources/macos/menubar-dark.png"), include_bytes!("../resources/macos/menubar-dark@2x.png")],
@@ -205,11 +219,18 @@ fn run(profile: Profile, at_sign_in: bool) -> Result<(), Failure> {
         },
         web_data: profile.web_data(),
     };
-    // The engine needs the loop's waker, and the loop starts with the app;
+    // The threads need the loop's waker, and the loop starts with the app;
     // so the app is made there, and why it was not is kept here.
     let mut failed = None;
-    let ran = ui::run(look, identity, |waker| match Engine::start(worker, &profile, move || waker.wake()) {
-        Ok(engine) => Box::new(Tray::new(engine, profile, words, at_sign_in)),
+    let start = |waker: ui::Waker| -> std::io::Result<Tray> {
+        let wake = waker.clone();
+        let looks = profile.desktop().update != UpdateMode::Off;
+        let updater = Updater::start(&profile, looks, move || wake.wake())?;
+        let engine = Engine::start(worker, &profile, move || waker.wake())?;
+        Ok(Tray::new(engine, updater, profile, words, at_sign_in))
+    };
+    let ran = ui::run(look, identity, |waker| match start(waker) {
+        Ok(tray) => Box::new(tray),
         Err(e) => {
             failed = Some(e);
             Box::new(Nothing)

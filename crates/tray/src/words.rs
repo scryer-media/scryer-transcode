@@ -39,11 +39,18 @@ words! {
     general, name, name_hint, scratch, floor, hardware_only, discs, optical, drives, drives_hint, makemkv, makemkv_hint, registered, found,
     found_version, not_found, get_makemkv, makemkv_unregistered, makemkv_key, save_key, remove_key, key_held, key_unused, about, starts, at_sign_in,
     as_service, by_hand, connected_to, worker, bundled, reconnect, save, cancel, restart_text, restart, try_again,
+    // What the worker found on this machine.
+    detected, hardware_encoders, refused_encoders, software_encoders, hardware_decoders, refused_decoders, tone_mapping, text_recognition, disc_menus,
+    can, cannot, not_checked, none_found, bits, hardware_here, no_hardware_here, not_told, discs_off,
+    probe_no_device, probe_not_started, probe_failed, probe_slow, probe_empty, probe_unknown,
     // Questions.
     quit_question, restart_question, webview_question,
     // Updates.
     updates, update_off, update_notify, update_automatic, up_to_date, checking, update_to, available, held, downloading, waiting, installing,
-    update_failed, check_failed, after_job, stop_and_update, only_installed,
+    update_failed, check_failed, after_job, only_installed, move_app, update_elsewhere, no_installer, releases,
+    check_unreachable, check_unsigned, check_strange,
+    update_no_space, update_download, update_mismatch, update_folder, update_swap, update_broken, update_installer, update_not_installed,
+    update_reopen, update_reboot, update_no_worker,
 }
 
 macro_rules! locales {

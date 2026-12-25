@@ -61,6 +61,12 @@ pub enum Command {
     Look(PathBuf),
     /// Start the worker again, or one that is not running.
     Restart,
+    /// Take no new job from now on, for an update.
+    Drain,
+    /// Take jobs again after a drain.
+    TakeJobs,
+    /// Stop the worker and start none until asked to: the app is replaced.
+    MakeWay,
     /// Stop the worker, then end. `within` is the time there is.
     Quit {
         within: Duration,
@@ -303,6 +309,7 @@ enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Next {
     Restart,
+    MakeWay,
     Quit,
 }
 
@@ -536,6 +543,7 @@ impl Runner {
             match next {
                 Next::Quit => self.now.over = true,
                 Next::Restart => self.start(None),
+                Next::MakeWay => self.now.status = Status::Updating,
             }
             return;
         }
@@ -559,10 +567,11 @@ impl Runner {
         let Phase::Running(run) = &mut self.phase else { return };
         let until = Instant::now() + within;
         if let Some((already, then)) = &mut run.stopping {
-            // Quitting wins over a restart, and an earlier end over a later.
+            // Quitting wins over anything after it, and an earlier end over a
+            // later.
             *already = until.min(*already);
-            if next == Next::Quit {
-                *then = Next::Quit;
+            if *then != Next::Quit {
+                *then = next;
             }
             return;
         }
@@ -577,6 +586,18 @@ impl Runner {
     }
 
     fn command(&mut self, command: Command) {
+        if self.now.status == Status::Updating {
+            // These would start a worker, while its program is replaced.
+            let purpose = match &command {
+                Command::Enrol(_) => Some(Purpose::Enrol),
+                Command::Save(_) => Some(Purpose::Write),
+                Command::MakemkvKey(_) => Some(Purpose::Key),
+                Command::Pause(_) | Command::Look(_) | Command::Restart | Command::Drain | Command::TakeJobs | Command::MakeWay | Command::Quit { .. } => None,
+            };
+            if let Some(purpose) = purpose {
+                return self.failed(&purpose, Failure::NoWorker);
+            }
+        }
         match command {
             Command::Enrol(enrolment) => {
                 self.now.enrol = Outcome::Busy;
@@ -610,6 +631,18 @@ impl Runner {
                 Phase::Waiting(_) | Phase::Held => {
                     self.backoff.clear();
                     self.start(None);
+                }
+            },
+            Command::Drain => self.send(Request::Drain, Purpose::Plain),
+            // Resuming would end a pause too, and a paused worker takes no
+            // job either way; the end of its pause ends the drain.
+            Command::TakeJobs if self.now.paused() => {}
+            Command::TakeJobs => self.send(Request::Resume, Purpose::Plain),
+            Command::MakeWay => match self.phase {
+                Phase::Running(_) => self.stop(STOP, Next::MakeWay),
+                Phase::Waiting(_) | Phase::Held => {
+                    self.phase = Phase::Held;
+                    self.now.status = Status::Updating;
                 }
             },
             Command::Quit { within } => match self.phase {
@@ -920,6 +953,21 @@ mod run_tests {
     fn a_worker_that_ends_by_itself_is_started_again() {
         let rig = Rig::new("again", "if [ -e second ]; then exec cat > /dev/null; fi; : > second; exit 1");
         rig.until(|s| s.status == Status::Restarting { ends: 1 });
+        rig.until(|s| s.status == Status::Starting);
+        rig.end();
+    }
+
+    #[test]
+    fn a_worker_that_makes_way_starts_again_only_when_asked() {
+        let rig = Rig::new("way", "echo x >> starts; exec cat > /dev/null");
+        let starts = || std::fs::read_to_string(rig.dir.join("starts")).map_or(0, |s| s.lines().count());
+        assert!(rig.engine.ask(Command::MakeWay));
+        rig.until(|s| s.status == Status::Updating);
+        // Nothing starts it meanwhile.
+        assert!(rig.engine.ask(Command::Save(Edit::Scratch("/elsewhere".into()))));
+        rig.until(|s| s.save == Outcome::Failed(Failure::NoWorker) && s.status == Status::Updating);
+        assert_eq!(starts(), 1);
+        assert!(rig.engine.ask(Command::Restart));
         rig.until(|s| s.status == Status::Starting);
         rig.end();
     }

@@ -55,6 +55,10 @@ pub enum FromPage {
     UpdateMode {
         mode: UpdateMode,
     },
+    /// Look for a new version, or install the one that was found.
+    Update,
+    /// Open the page of this app's releases in the browser.
+    Releases,
     /// Open MakeMKV's own page in the browser.
     GetMakemkv,
 }
@@ -108,7 +112,30 @@ pub struct View<'a> {
     pub key_taken: bool,
     pub key_held: bool,
     pub update_mode: UpdateMode,
+    pub update: UpdateView,
+    pub detected: DetectedView,
+    /// What the hardware encoders found mean for using only those.
+    pub hardware_hint: Option<String>,
     pub about: Vec<Fact>,
+}
+
+/// What the worker found on this machine, or why nothing is listed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectedView {
+    Found(Vec<Fact>),
+    Nothing(String),
+}
+
+/// How the last look for a new version, or its update, stands.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct UpdateView {
+    pub text: Option<String>,
+    pub failed: bool,
+    /// What its button says; none where there is nothing to press.
+    pub button: Option<String>,
+    /// Offer the page of the releases.
+    pub releases: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -159,6 +186,7 @@ mod tests {
     fn what_the_page_asks_is_understood_and_nothing_else_is() {
         let ask = |text: &str| serde_json::from_str::<FromPage>(text);
         assert!(matches!(ask(r#"{"do":"ready"}"#), Ok(FromPage::Ready)));
+        assert!(matches!(ask(r#"{"do":"update"}"#), Ok(FromPage::Update)));
         assert!(matches!(ask(r#"{"do":"update_mode","mode":"off"}"#), Ok(FromPage::UpdateMode { mode: UpdateMode::Off })));
         assert!(matches!(ask(r#"{"do":"enrol","text":"t"}"#), Ok(FromPage::Enrol { text }) if text.expose() == "t"));
         let settings = serde_json::to_string(&Shown::default()).unwrap();

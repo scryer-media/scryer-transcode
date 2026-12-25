@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use scryer_desktop_shell::files;
 use scryer_desktop_shell::instance::Identity;
+use scryer_transcode_link::version::{ProtocolRange, Semver};
 use serde::{Deserialize, Serialize};
 
 const IDENTITY: &str = "media.scryer.transcode";
@@ -111,6 +112,11 @@ impl Profile {
         self.dir.join("webview")
     }
 
+    /// What an update is fetched to and remembered by.
+    pub fn updates(&self) -> PathBuf {
+        self.dir.join("updates")
+    }
+
     /// Two profiles are two programs.
     pub fn identity(&self) -> Identity {
         if self.own {
@@ -173,7 +179,7 @@ impl UpdateMode {
 }
 
 /// The app's own settings, `desktop.toml`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Desktop {
     pub update: UpdateMode,
     /// The first run is over.
@@ -181,6 +187,12 @@ pub struct Desktop {
     /// The start at sign-in was registered once. After that it is the
     /// person's to turn off in the system's settings, and stays off.
     pub sign_in_set: bool,
+    /// The version whose update failed for good: it is not installed again
+    /// without someone asking.
+    pub refused: Option<Semver>,
+    /// The link protocols the Scryer connected to last speaks, for when none
+    /// is reached.
+    pub scryer: Option<ProtocolRange>,
 }
 
 impl Desktop {
@@ -188,16 +200,28 @@ impl Desktop {
     fn read(text: &str) -> Self {
         let Ok(table) = text.parse::<toml::Table>() else { return Self::default() };
         let flag = |name: &str| table.get(name).and_then(toml::Value::as_bool).unwrap_or_default();
+        let number = |name: &str| table.get(name).and_then(toml::Value::as_integer).and_then(|n| u32::try_from(n).ok());
         let update = table.get("update").and_then(toml::Value::as_str);
         Self {
             update: update.and_then(|u| UpdateMode::ALL.into_iter().find(|m| m.code() == u)).unwrap_or_default(),
             set_up: flag("set_up"),
             sign_in_set: flag("sign_in_set"),
+            refused: table.get("update_failed").and_then(toml::Value::as_str).and_then(Semver::parse),
+            scryer: number("scryer_link").zip(number("scryer_link_min")).map(|(current, min)| ProtocolRange { current, min }).filter(|r| r.is_valid()),
         }
     }
 
     fn text(&self) -> String {
-        format!("version = 1\nupdate = \"{}\"\nset_up = {}\nsign_in_set = {}\n", self.update.code(), self.set_up, self.sign_in_set)
+        let mut text = format!("version = 1\nupdate = \"{}\"\nset_up = {}\nsign_in_set = {}\n", self.update.code(), self.set_up, self.sign_in_set);
+        // A version is of letters, digits, dots and dashes. Writing to a
+        // string does not fail.
+        if let Some(version) = &self.refused {
+            let _ = writeln!(text, "update_failed = \"{version}\"");
+        }
+        if let Some(range) = self.scryer {
+            let _ = writeln!(text, "scryer_link = {}\nscryer_link_min = {}", range.current, range.min);
+        }
+        text
     }
 }
 
@@ -246,10 +270,17 @@ mod tests {
 
     #[test]
     fn the_apps_settings_are_read_back_and_a_strange_value_is_the_default() {
-        let desktop = Desktop { update: UpdateMode::Automatic, set_up: true, sign_in_set: true };
+        let desktop = Desktop {
+            update: UpdateMode::Automatic,
+            set_up: true,
+            sign_in_set: true,
+            refused: Semver::parse("1.2.3-rc.1"),
+            scryer: Some(ProtocolRange { current: 4, min: 2 }),
+        };
         assert_eq!(Desktop::read(&desktop.text()), desktop);
         assert_eq!(Desktop::read("update = \"hourly\"\nset_up = true\n"), Desktop { set_up: true, ..Desktop::default() });
         assert_eq!(Desktop::read("not = [toml"), Desktop::default());
+        assert_eq!(Desktop::read("update_failed = \"new\"\nscryer_link = 1\nscryer_link_min = 2\n"), Desktop::default());
         for mode in UpdateMode::ALL {
             assert_eq!(Desktop::read(&Desktop { update: mode, ..Desktop::default() }.text()).update, mode);
         }

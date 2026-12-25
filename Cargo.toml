@@ -19,6 +19,8 @@ repository = "https://github.com/scryer-media/scryer-transcode"
 # crate, so the two resolve to the same releases.
 aes-gcm = "0.11.1"
 anyhow = "1.0.105"
+application-updater = { git = "https://github.com/scryer-media/application-updater.git", tag = "v0.1.6" }
+artifact-trust = { git = "https://github.com/scryer-media/artifact-trust.git", tag = "v0.1.4", default-features = false, features = ["verification"] }
 base64-simd = "0.8.0"
 blake3 = "1.8.8"
 bytes = "1.12.2"
@@ -34,6 +36,8 @@ opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 png = { version = "0.18.1", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false }

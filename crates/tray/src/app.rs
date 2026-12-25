@@ -5,17 +5,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use scryer_desktop_shell::autostart::{self, Autostart};
+use scryer_desktop_shell::relaunch;
 use scryer_desktop_shell::ui::{App, Event, MenuEntry, Question, Shell};
 use scryer_transcode_link::checkin::ReaderMissing;
-use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, SecretText};
+use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, SecretText, WorkerState};
 use scryer_transcode_link::enrol::Enrolment;
 use zeroize::Zeroize;
 
 use crate::TITLE;
+use crate::detected;
 use crate::engine::{Command, Edit, Engine, Outcome, STOP, Shown, Snapshot};
-use crate::page::{Fact, FromPage, MakemkvView, RoomView, Screen, View, Went};
-use crate::profile::{Desktop, Log, Profile};
+use crate::page::{DetectedView, Fact, FromPage, MakemkvView, RoomView, Screen, UpdateView, View, Went};
+use crate::policy::{self, Hands, Step};
+use crate::profile::{Desktop, Log, Profile, UpdateMode};
 use crate::status::Status;
+use crate::update::{self, NotHere, Offer, Order, Standing, Trouble, Unseen, Updater};
 use crate::words::{Words, fill, size};
 
 pub const AUTOSTART: Autostart = Autostart { name: "ScryerMedia.ScryerTranscode", argument: crate::AT_SIGN_IN };
@@ -55,6 +59,12 @@ impl Choice {
 
 pub struct Tray {
     engine: Engine,
+    updater: Updater,
+    update: Standing,
+    /// The person asked for the version that was found.
+    update_asked: bool,
+    /// The step last taken, until another is due.
+    step: Step,
     profile: Profile,
     log: Log,
     words: Words,
@@ -101,10 +111,14 @@ impl StartMode {
 }
 
 impl Tray {
-    pub fn new(engine: Engine, profile: Profile, words: Words, at_sign_in: bool) -> Self {
+    pub fn new(engine: Engine, updater: Updater, profile: Profile, words: Words, at_sign_in: bool) -> Self {
         Self {
             now: engine.snapshot(),
             engine,
+            update: updater.standing(),
+            updater,
+            update_asked: false,
+            step: Step::Nothing,
             log: profile.log(),
             desktop: profile.desktop(),
             words,
@@ -167,8 +181,171 @@ impl Tray {
             self.save_desktop();
             // A job that came in meanwhile is not stopped for it; the window
             // then offers the restart.
-            if self.now.restart_needed && self.now.jobs() == 0 {
+            if self.now.restart_needed && self.now.jobs() == 0 && self.now.status != Status::Updating {
                 self.engine.ask(Command::Restart);
+            }
+        }
+    }
+
+    /// Take in how the update stands, and do what is due.
+    fn follow_update(&mut self, shell: &Shell<'_>) {
+        if let Some(range) = policy::scryer(&self.desktop, &self.now) {
+            self.desktop.scryer = Some(range);
+            self.save_desktop();
+        }
+        let standing = self.updater.standing();
+        if standing != self.update {
+            if let Standing::Failed { version, why, .. } = &standing {
+                self.update_asked = false;
+                if let Some(version) = policy::refused(&self.desktop, version, *why) {
+                    self.desktop.refused = Some(version);
+                    self.save_desktop();
+                }
+            }
+            self.update = standing;
+        }
+        // The new version is good once its worker answers.
+        if matches!(self.update, Standing::Unproven(_)) && self.now.worker_version == Some(update::own_version()) {
+            self.updater.order(Order::Proven);
+        }
+        if self.quitting {
+            return;
+        }
+        let step = Step::next(&self.update, Hands::of(&self.now), &self.desktop, self.update_asked);
+        if step == self.step {
+            return;
+        }
+        let taken = match &step {
+            Step::Nothing => true,
+            Step::Fetch => self.updater.order(Order::Fetch),
+            Step::Install => self.updater.order(Order::Install),
+            Step::Drain => self.engine.ask(Command::Drain),
+            Step::MakeWay => self.engine.ask(Command::MakeWay),
+            Step::TakeJobs => self.engine.ask(Command::TakeJobs),
+            Step::Restart => self.engine.ask(Command::Restart),
+            Step::Relaunch(bundle) => {
+                self.relaunch(bundle, shell);
+                true
+            }
+        };
+        // What was not taken is due again the next time.
+        self.step = if taken { step } else { Step::Nothing };
+    }
+
+    /// Have the new version started once this one ended.
+    fn relaunch(&mut self, bundle: &Path, shell: &Shell<'_>) {
+        let args: &[&str] = if shell.window_shown() { &[] } else { &[crate::AT_SIGN_IN] };
+        match relaunch::after_exit(bundle, args) {
+            Ok(()) => self.quit(shell, false),
+            Err(error) => {
+                // The window says to open the app again; until then the new
+                // worker works for this version of the app.
+                self.log.line(format_args!("the new version was not started: {error}"));
+                self.ask(Command::Restart);
+            }
+        }
+    }
+
+    /// The offer the person may take, where there is one.
+    fn offer(&self) -> Option<&Offer> {
+        let offer = match &self.update {
+            Standing::Found(offer) | Standing::Ready(offer) | Standing::Failed { offer: Some(offer), .. } => offer,
+            Standing::NotHere(_)
+            | Standing::Unknown
+            | Standing::Checking
+            | Standing::CheckFailed(_)
+            | Standing::Newest
+            | Standing::NoInstaller(_)
+            | Standing::Fetching(_)
+            | Standing::Installing(_)
+            | Standing::Swapped(_)
+            | Standing::Unproven(_)
+            | Standing::AfterReboot(_)
+            | Standing::Failed { offer: None, .. } => return None,
+        };
+        offer.fits(self.desktop.scryer).then_some(offer)
+    }
+
+    /// The person pressed the one thing there is to press about updates.
+    fn update_pressed(&mut self, shell: &Shell<'_>) {
+        let order = if self.offer().is_some() {
+            self.update_asked = true;
+            if matches!(self.update, Standing::Failed { .. }) { Some(Order::Fetch) } else { None }
+        } else {
+            Some(Order::Check)
+        };
+        if order.is_some_and(|order| !self.updater.order(order)) {
+            self.log.line(format_args!("a request to the updater was dropped"));
+        }
+        self.follow_update(shell);
+    }
+
+    fn update_view(&self) -> UpdateView {
+        let w = &self.words;
+        let check = Some(w.check_updates.clone());
+        let plain = |text: String| UpdateView { text: Some(text), ..UpdateView::default() };
+        let at = |text: &str, version: &dyn std::fmt::Display| fill(text, "version", &version.to_string());
+        let install = |offer: &Offer| Some(if self.now.jobs() > 0 { w.after_job.clone() } else { at(&w.update_to, &offer.version) });
+        let offered = |offer: &Offer| {
+            if !offer.fits(self.desktop.scryer) {
+                UpdateView { button: check.clone(), ..plain(at(&w.held, &offer.version)) }
+            } else if policy::wanted(offer, &self.desktop, self.update_asked) {
+                plain(w.waiting.clone())
+            } else {
+                UpdateView { button: install(offer), ..plain(at(&w.available, &offer.version)) }
+            }
+        };
+        match &self.update {
+            Standing::NotHere(why) => {
+                let text = match why {
+                    NotHere::NotInstalled => &w.only_installed,
+                    NotHere::Elsewhere => &w.update_elsewhere,
+                    NotHere::Folder => &w.move_app,
+                };
+                UpdateView { releases: *why != NotHere::Elsewhere, ..plain(text.clone()) }
+            }
+            Standing::Unknown => UpdateView { button: check, ..UpdateView::default() },
+            Standing::Checking => plain(w.checking.clone()),
+            Standing::CheckFailed(why) => {
+                let why = match why {
+                    Unseen::Unreachable => &w.check_unreachable,
+                    Unseen::Unsigned => &w.check_unsigned,
+                    Unseen::Strange => &w.check_strange,
+                };
+                UpdateView { failed: true, button: check, ..plain(format!("{} {why}", w.check_failed)) }
+            }
+            Standing::Newest => UpdateView { button: check, ..plain(w.up_to_date.clone()) },
+            Standing::NoInstaller(version) => UpdateView { button: check, releases: true, ..plain(at(&w.no_installer, version)) },
+            Standing::Found(offer) | Standing::Ready(offer) => offered(offer),
+            Standing::Fetching(_) => plain(w.downloading.clone()),
+            Standing::Installing(_) => plain(w.installing.clone()),
+            Standing::Swapped(_) => plain(w.update_reopen.clone()),
+            // Its worker does not come up: the version before it is a
+            // person's to choose, for what this one wrote may be new to it.
+            Standing::Unproven(version) => match self.now.status {
+                Status::Stopped(_) | Status::Restarting { .. } | Status::Incompatible => {
+                    UpdateView { failed: true, releases: true, ..plain(at(&w.update_no_worker, version)) }
+                }
+                _ => UpdateView::default(),
+            },
+            Standing::AfterReboot(version) => plain(at(&w.update_reboot, version)),
+            Standing::Failed { offer, why, .. } => {
+                let said = match why {
+                    Trouble::NoSpace => &w.update_no_space,
+                    Trouble::Download => &w.update_download,
+                    Trouble::Mismatch => &w.update_mismatch,
+                    Trouble::Folder => &w.update_folder,
+                    Trouble::Swap => &w.update_swap,
+                    Trouble::Broken => &w.update_broken,
+                    Trouble::Installer => &w.update_installer,
+                    Trouble::NotInstalled => &w.update_not_installed,
+                };
+                UpdateView {
+                    failed: true,
+                    button: if offer.is_some() { Some(w.try_again.clone()) } else { check },
+                    releases: true,
+                    ..plain(format!("{} {said}", fill(&w.update_failed, "code", why.code())))
+                }
             }
         }
     }
@@ -188,6 +365,13 @@ impl Tray {
         let item = |choice: Choice, text: &str, enabled| MenuEntry::Item { id: choice.id(), text: text.to_string(), enabled };
         let running = self.now.worker.is_some() && !self.quitting;
         let pause = if self.now.paused() { item(Choice::Resume, &w.resume, running) } else { item(Choice::Pause, &w.pause, running) };
+        // While something is under way it says what, and cannot be pressed.
+        let updates = match (&self.update, self.update_view()) {
+            (Standing::NotHere(_), _) => item(Choice::Updates, &w.check_updates, !self.quitting),
+            (_, UpdateView { button: Some(button), .. }) => item(Choice::Updates, &button, !self.quitting),
+            (_, UpdateView { text: Some(text), .. }) => MenuEntry::Text(text),
+            (_, UpdateView { button: None, text: None, .. }) => item(Choice::Updates, &w.check_updates, false),
+        };
         let mut menu = vec![MenuEntry::Text(said.text)];
         menu.extend(said.detail.map(MenuEntry::Text));
         menu.extend([
@@ -195,7 +379,7 @@ impl Tray {
             pause,
             item(Choice::Settings, &w.settings, !self.quitting),
             item(Choice::Logs, &w.open_logs, true),
-            item(Choice::Updates, &w.check_updates, false),
+            updates,
             MenuEntry::Separator,
             item(Choice::Quit, &w.quit, !self.quitting),
         ]);
@@ -240,6 +424,7 @@ impl Tray {
                 | Status::Attention(_)
                 | Status::Refused(_)
                 | Status::Stopping
+                | Status::Updating
                 | Status::Incompatible
                 | Status::Unknown => false,
             },
@@ -261,6 +446,9 @@ impl Tray {
             key_taken: key.is_some_and(|k| k.taken),
             key_held: key.is_some_and(|k| k.held),
             update_mode: self.desktop.update,
+            update: self.update_view(),
+            detected: self.detected(),
+            hardware_hint: now.worker.as_ref().and_then(|s| s.detected.as_ref()).map(|found| detected::hardware_hint(found, w)),
             about: self.about(),
         }
     }
@@ -301,10 +489,38 @@ impl Tray {
         if let Some(version) = &self.now.worker_version {
             fact(&w.worker, version.to_string());
         }
-        if let Some(ffmpeg) = self.now.worker.as_ref().and_then(|s| s.ffmpeg.as_ref()) {
+        facts
+    }
+
+    fn detected(&self) -> DetectedView {
+        let w = &self.words;
+        let Some(worker) = &self.now.worker else {
+            let starting = matches!(self.now.status, Status::Starting);
+            return DetectedView::Nothing(if starting { &w.starting } else { &w.no_worker }.clone());
+        };
+        let Some(found) = &worker.detected else {
+            let looking = matches!(worker.state, WorkerState::Starting | WorkerState::Probing);
+            return DetectedView::Nothing(if looking { &w.probing } else { &w.not_told }.clone());
+        };
+        let mut facts = detected::facts(found, w);
+        let mut fact = |name: &str, value: String| facts.push(Fact { name: name.to_string(), value });
+        if let Some(ffmpeg) = &worker.ffmpeg {
             fact("ffmpeg", self.ffmpeg(ffmpeg));
         }
-        facts
+        match &worker.optical {
+            Some(optical) => {
+                let drives: Vec<&str> = optical.drives.iter().map(|d| d.id.as_str()).collect();
+                fact(&w.drives, if drives.is_empty() { w.none_found.clone() } else { drives.join(", ") });
+                if let Some(makemkv) = &optical.makemkv {
+                    fact("MakeMKV", self.makemkv(makemkv).text);
+                }
+            }
+            None => {
+                let off = self.now.settings.as_ref().is_some_and(|s| s.optical_enabled != Some(true));
+                fact(&w.drives, if off { &w.discs_off } else { &w.not_checked }.clone());
+            }
+        }
+        DetectedView::Found(facts)
     }
 
     fn ffmpeg(&self, facts: &FfmpegFacts) -> String {
@@ -349,7 +565,15 @@ impl Tray {
                     self.log.line(format_args!("the log folder was not opened"));
                 }
             }
-            Choice::Updates => {}
+            Choice::Updates => {
+                // The window is where the answer is read.
+                if self.offer().is_none() {
+                    self.open(shell);
+                }
+                if !matches!(self.update, Standing::NotHere(_)) {
+                    self.update_pressed(shell);
+                }
+            }
             Choice::Quit => self.quit(shell, true),
         }
     }
@@ -401,7 +625,8 @@ impl Tray {
                 self.ask(Command::Save(edit));
             }
             FromPage::Restart => {
-                if self.may_stop(shell, &self.words.restart_question, &self.words.restart) {
+                // The worker stays away while the app is replaced.
+                if self.now.status != Status::Updating && self.may_stop(shell, &self.words.restart_question, &self.words.restart) {
                     self.ask(Command::Restart);
                 }
             }
@@ -418,6 +643,17 @@ impl Tray {
             FromPage::UpdateMode { mode } => {
                 self.desktop.update = mode;
                 self.save_desktop();
+                if mode == UpdateMode::Off {
+                    self.update_asked = false;
+                }
+                if !self.updater.looks_by_itself(mode != UpdateMode::Off) {
+                    self.log.line(format_args!("a request to the updater was dropped"));
+                }
+                self.follow_update(shell);
+            }
+            FromPage::Update => self.update_pressed(shell),
+            FromPage::Releases => {
+                shell.open_address(update::RELEASES);
             }
             FromPage::GetMakemkv => {
                 shell.open_address(MAKEMKV);
@@ -447,6 +683,7 @@ impl App for Tray {
             Event::Page(text) => self.page(&text, shell),
             Event::Woken => {
                 self.follow();
+                self.follow_update(shell);
                 self.redraw(shell);
                 if self.now.over && self.quitting {
                     shell.quit();
