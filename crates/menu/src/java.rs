@@ -43,8 +43,9 @@ use scryer_transcode_bdj::{
 use scryer_transcode_command::menu_text::{MAX_MENU_PICTURES, MenuArea, PictureText, Reel, Rgba};
 use scryer_transcode_link::menu_pages::{
     DrawnButton, DrawnPage, MAX_MENU_TARGETS, MAX_PICTURE_BYTES, MAX_PICTURES_BYTES, MenuPagesError, MenuPagesFacts, MenuPagesFault, MenuPagesKind,
-    MenuPagesPartial, MenuPagesSource, MenuPagesState, MenuReading, PageBackground, PageLinks, ReadingPlace, ReadingResult, encode, text,
+    MenuPagesPartial, MenuPagesSource, MenuPagesState, MenuReading, NoPage, PageBackground, PageLinks, ReadingPlace, ReadingResult, encode, text,
 };
+use scryer_transcode_link::navigation_fault::{IoFault, IoFaultKind, NavigationFault, NavigationFaultKind};
 
 use crate::Picture;
 use crate::disc_pages::PictureKind;
@@ -70,11 +71,11 @@ const MAX_REELS: usize = 16;
 /// What a reel may add to each side of its pictures.
 const REEL_MARGIN: usize = 64;
 /// Why there are no pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// The caller asked for it.
     Stopped,
-    Fault(MenuPagesFault),
+    Fault(NoPage),
 }
 
 /// What [`make`] takes from its caller.
@@ -99,7 +100,11 @@ pub fn walk(disc: Rc<dyn DiscTree>, stop: &dyn Fn() -> bool, late: &dyn Fn() -> 
     if stop() {
         return Err(Ended::Stopped);
     }
-    map.map_err(|error| Ended::Fault(fault_of(&error)))
+    map.map_err(|error| Ended::Fault(no_page(&error)))
+}
+
+fn no_page(error: &BdjError) -> NoPage {
+    NoPage { fault: fault_of(error), file: file_of(error) }
 }
 
 fn fault_of(error: &BdjError) -> MenuPagesFault {
@@ -112,6 +117,19 @@ fn fault_of(error: &BdjError) -> MenuPagesFault {
         BdjError::Limit { .. } => MenuPagesFault::LimitReached,
         BdjError::NoJavaTitle => MenuPagesFault::NoJavaTitle,
     }
+}
+
+/// The disc's file `error` is about.
+fn file_of(error: &BdjError) -> Option<NavigationFault> {
+    let (kind, io, path) = match error {
+        BdjError::MissingFile { path } => (NavigationFaultKind::FileNotOpened, Some(IoFault { kind: IoFaultKind::NotFound, code: None }), path),
+        BdjError::UnreadableFile { path } => (NavigationFaultKind::FileNotRead, None, path),
+        BdjError::MalformedFile { path, .. } => (NavigationFaultKind::FileMalformed, None, path),
+        // Of a class, and in no file of its own.
+        BdjError::MalformedClass { .. } | BdjError::MalformedCode { .. } | BdjError::UnsupportedInstruction { .. } => return None,
+        BdjError::Limit { .. } | BdjError::NoJavaTitle => return None,
+    };
+    Some(NavigationFault { io, ..NavigationFault::new(kind) }.naming(path))
 }
 
 /// The finished pages of a menu.
@@ -207,7 +225,7 @@ pub fn make(map: &MenuMap, disc: &dyn DiscTree, work: Work<'_>) -> Result<Made, 
     studio.reels.flush();
     let kept = plan.only(&is_drawn);
     if kept.pages.is_empty() {
-        return Err(Ended::Fault(if plan.late || cut.is_some() { MenuPagesFault::LimitReached } else { pageless(map) }));
+        return Err(Ended::Fault(if plan.late || cut.is_some() { MenuPagesFault::LimitReached.into() } else { pageless(map) }));
     }
     let Studio { images, encoded, reels, .. } = studio;
     let mut made = Made {
@@ -344,17 +362,18 @@ fn state_of(map: &MenuMap, plan: &Plan, cut: Option<Cut>, unshown: bool) -> Menu
 }
 
 /// Why a walked menu has no page.
-fn pageless(map: &MenuMap) -> MenuPagesFault {
+fn pageless(map: &MenuMap) -> NoPage {
     let ended = map.faults.iter().find_map(|fault| match &fault.kind {
         WalkFaultKind::Ended(end) if fault.keys.is_empty() => Some(end),
         WalkFaultKind::Ended(_) | WalkFaultKind::Strayed { .. } => None,
     });
-    match ended {
-        Some(RunEnd::Failed(error)) => fault_of(error),
+    let fault = match ended {
+        Some(RunEnd::Failed(error)) => return no_page(error),
         Some(RunEnd::UncaughtException { .. } | RunEnd::Finished | RunEnd::LeftJava { .. } | RunEnd::Idle) => MenuPagesFault::ProgramEnded,
         None if map.stopped.is_some() => MenuPagesFault::LimitReached,
         None => MenuPagesFault::NoPage,
-    }
+    };
+    fault.into()
 }
 
 struct Inked {

@@ -5,12 +5,17 @@ use std::collections::HashMap;
 use mediaprobe::{DiscMenu, MenuRect, MenuTarget, MenuTargetKind};
 use scryer_transcode_command::menu_text::MenuArea;
 use scryer_transcode_link::menu_pages::{
-    self, DiscLanguage, DrawnButton, DrawnPage, DrawnTarget, DrawnTargetKind, MenuHasher, MenuPagesError, MenuPagesFacts, MenuPagesKind, MenuPagesPartial,
-    MenuPagesSource, MenuPagesState, MenuReading, PageBackground, PageLinks, ProgramChain, ReadingPlace, ReadingResult,
+    self, DependsOn, DiscLanguage, DrawnButton, DrawnPage, DrawnTarget, DrawnTargetKind, MenuHasher, MenuPagesError, MenuPagesFacts, MenuPagesKind,
+    MenuPagesPartial, MenuPagesSource, MenuPagesState, MenuReading, PageAspect, PageBackground, PageLinks, ProgramChain, ReadingPlace, ReadingResult, WideFit,
 };
 
 use super::{Cut, DiscButton, DiscMenuKind, DiscPage, DiscPages, Encoded, StillFrame, WordsPlace, two_letter};
 
+use crate::dvd_walk::{Aspect, Doubt, Fit, Outcome};
+
+/// How a menu is made into pages. One more whenever the same menu gives other
+/// pages than it did, so that those of an earlier worker are replaced.
+const DRAWING: &[u8] = b"2";
 /// How many bytes of the menu one part of its hash takes.
 const HASHED_AT_ONCE: usize = 64 << 10;
 
@@ -25,11 +30,12 @@ impl From<DiscMenuKind> for MenuPagesKind {
 
 /// What tells `menu` from another, wherever its files came from: everything
 /// the reader made of them, as `write` writes it, which has to be the same
-/// bytes for the same menu. At most 64 KiB of that is held.
+/// bytes for the same menu, and how this build draws one ([`DRAWING`]). At
+/// most 64 KiB of that is held.
 pub fn menu_hash(menu: &DiscMenu, write: impl FnOnce(&DiscMenu, &mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<[u8; 32]> {
     let mut hashed = Hashed { hasher: MenuHasher::new(DiscMenuKind::of(menu).into()), waiting: Vec::with_capacity(HASHED_AT_ONCE) };
     write(menu, &mut hashed)?;
-    hashed.hasher.part("menu", &hashed.waiting);
+    hashed.hasher.part("menu", &hashed.waiting).part("drawing", DRAWING);
     Ok(hashed.hasher.finish())
 }
 
@@ -108,6 +114,16 @@ fn drawn_page(page: &DiscPage, places: &HashMap<u32, u16>) -> DrawnPage {
         id: Some(page.id),
         playlist: page.playlist,
         titles: page.titles.clone(),
+        aspect: page.shape.map(|shape| match shape.aspect {
+            Aspect::Standard => PageAspect::Standard,
+            Aspect::Wide => PageAspect::Wide,
+        }),
+        wide_fit: page.shape.and_then(|shape| shape.fit).map(|fit| match fit {
+            Fit::PanScanOrLetterbox => WideFit::PanScanOrLetterbox,
+            Fit::PanScan => WideFit::PanScan,
+            Fit::Letterbox => WideFit::Letterbox,
+            Fit::Neither => WideFit::Neither,
+        }),
         program_chain: page.chain.map(|chain| ProgramChain { title_set: chain.title_set, number: chain.number }),
         pop_up: page.pop_up,
         language: page.language.as_deref().and_then(two_letter).and_then(|code| DiscLanguage::new(&code)),
@@ -123,7 +139,8 @@ fn drawn_button(button: &DiscButton, places: &HashMap<u32, u16>) -> DrawnButton 
         auto_action: button.auto_action,
         normal: picture(button.normal),
         chosen: picture(button.chosen),
-        targets: button.targets.iter().map(target).collect(),
+        targets: button.targets.iter().map(|said| DrawnTarget { by_running: matches!(button.ran, Some(Outcome::Reached(_))), ..target(said) }).collect(),
+        depends_on: depends_on(button),
         page: lands_on(&button.targets).and_then(|id| places.get(&id).copied()),
         playlist_repeated: false,
         written: None,
@@ -137,6 +154,24 @@ fn drawn_button(button: &DiscButton, places: &HashMap<u32, u16>) -> DrawnButton 
             })
             .collect(),
     }
+}
+
+/// What a button's outcome hangs on. One whose commands name their target
+/// outright has none, whatever ended the walk.
+fn depends_on(button: &DiscButton) -> Option<DependsOn> {
+    let Some(Outcome::Unsure(doubt)) = button.ran else { return None };
+    let open = button.targets.is_empty() || button.targets.iter().any(|target| target.computed);
+    open.then_some(match doubt {
+        Doubt::Resume => DependsOn::Resume,
+        Doubt::Before => DependsOn::Before,
+        Doubt::Random => DependsOn::Random,
+        Doubt::Timer => DependsOn::Timer,
+        Doubt::Selection => DependsOn::Selection,
+        Doubt::Position => DependsOn::Position,
+        Doubt::Unread => DependsOn::Unread,
+        Doubt::Nowhere => DependsOn::Nowhere,
+        Doubt::Limit => DependsOn::Limit,
+    })
 }
 
 /// The page a button leads to when that is all it does: every target of it

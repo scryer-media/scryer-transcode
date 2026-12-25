@@ -11,6 +11,11 @@
 //!
 //! # What is drawn
 //!
+//! - A page's frame is the one the disc reader names. A DVD's video may still
+//!   be fading in there; while the frame is all but one colour, later ones are
+//!   looked at ([`LATER_MS`]), and the page is drawn over the first that shows
+//!   something, or over the one after it when that does too. When none does,
+//!   the page is as plain as that.
 //! - A page's still is its frame with every button's not-chosen graphics over
 //!   it, in the disc's order. It is opaque. A page without a frame
 //!   ([`StillFrame`]) is its graphics alone, on a transparent page.
@@ -28,7 +33,7 @@
 //! [`MAX_BUTTONS`] in all; page and image sides up to
 //! [`IMAGE_SIDE_LIMIT`]; the images of a page within
 //! [`MENU_BYTES`](crate::MENU_BYTES); [`MAX_PICTURES_BYTES`] of kept pictures;
-//! [`DRAWING_BOUND`] of the caller's clock. The caller's stop is asked at
+//! [`MAX_LATER_FRAMES`] later frames; [`DRAWING_BOUND`] of the caller's clock. The caller's stop is asked at
 //! every page and button. Held at once: the last frame and the page drawn
 //! over it, each four bytes a pixel (8 MB for 1920x1080, 64 MB at the side
 //! limit), one button's picture, and the kept pictures.
@@ -48,9 +53,10 @@ use scryer_transcode_command::menu_text::{MAX_MENU_FRAME_MS, PictureText};
 pub use clip::{Clip, Files};
 pub use language::two_letter;
 pub use painted::WordsPlace;
-use painted::{areas, shows_no_words};
+use painted::{areas, is_text, shows_no_words};
 pub use wire::menu_hash;
 
+use crate::dvd_walk::{Outcome, Shape, Walked};
 pub use crate::webp::STILL_QUALITY;
 use crate::webp::webp;
 
@@ -77,6 +83,11 @@ pub const MAX_MENU_TARGETS: usize = 65_536;
 pub const MAX_PICTURE_BYTES: u64 = 16 << 20;
 /// The most bytes of the kept pictures, all together.
 pub const MAX_PICTURES_BYTES: u64 = 128 << 20;
+/// How long after a DVD page's own frame, in milliseconds, later ones are
+/// looked at when it is all but one colour.
+pub const LATER_MS: [u32; 6] = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+/// The most of those for a menu, all pages together.
+pub const MAX_LATER_FRAMES: usize = 64;
 /// How long making the pages may take, the frames' decoding included.
 pub const DRAWING_BOUND: Duration = Duration::from_secs(600);
 
@@ -195,10 +206,10 @@ pub struct Work<'a> {
     pub frames: &'a mut dyn FrameSource,
     pub pictures: &'a mut dyn PictureSink,
     /// Takes each picture whose words are to be read, once, by its number:
-    /// that of a button that leads to a title and whose graphics are not
-    /// blank, while it is not chosen. [`DiscPages::read_picture`] takes the
-    /// answer.
-    pub read: &'a mut dyn FnMut(usize, &Picture),
+    /// that of a button whose graphics are not blank, while it is not chosen;
+    /// and whether the button leads to a title.
+    /// [`DiscPages::read_picture`] takes the answer.
+    pub read: &'a mut dyn FnMut(usize, &Picture, bool),
 }
 
 /// The caller asked for the end.
@@ -263,6 +274,9 @@ pub struct DiscButton {
     pub chosen: Option<usize>,
     /// In the order its commands reach them.
     pub targets: Vec<MenuTarget>,
+    /// What running its commands came to, where they were run
+    /// ([`DiscPages::walked`]). `targets` are then the walk's.
+    pub ran: Option<Outcome>,
     /// Its own picture, or for a button whose graphics carry no words the
     /// areas of the page's frame they may be in, the likeliest first.
     pub readings: Vec<Reading>,
@@ -294,13 +308,18 @@ pub struct DiscPage {
     /// The index titles found to play that playlist.
     pub titles: Vec<u32>,
     pub chain: Option<Chain>,
+    /// The shape a DVD's page is shown in, where the disc says it
+    /// ([`DiscPages::walked`]). The page, its still and its buttons' areas are
+    /// all in the pixels the video is stored in, whatever the shape.
+    pub shape: Option<Shape>,
     pub pop_up: bool,
     /// Every button acts as soon as it is selected, so the page is never
     /// shown for a choice.
     pub passes_on: bool,
     /// As the disc writes it: two letters on a DVD, three on a Blu-ray.
     pub language: Option<String>,
-    /// The disc reader's name for the clip its frame is in, and the time.
+    /// The disc reader's name for the clip its frame is in, and the time of
+    /// the one it is drawn over.
     pub clip: Option<(String, u32)>,
     /// The number of its picture.
     pub still: Option<usize>,
@@ -359,40 +378,63 @@ pub struct DiscPages {
     pub missing: Missing,
 }
 
+/// The areas of a page's frame to read, each once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AreasToRead {
+    /// Those of the buttons themselves.
+    pub own: Vec<MenuRect>,
+    /// Those around them.
+    pub around: Vec<MenuRect>,
+}
+
 impl DiscPages {
-    /// Note what was read of the picture `number`, for every button that
-    /// leads to a title and is shown by it.
+    /// Note what running the menu's commands came to. The pages are of the
+    /// menu that was [amended](Walked::amend) with it.
+    pub fn walked(&mut self, walked: &Walked) {
+        for page in &mut self.pages {
+            page.shape = walked.shapes.get(&page.id).copied();
+            for button in &mut page.buttons {
+                button.ran = walked.buttons.get(&(page.id, button.id)).copied();
+            }
+        }
+    }
+
+    /// Note what was read of the picture `number`, for every button that is
+    /// shown by it.
     pub fn read_picture(&mut self, number: usize, text: &PictureText) {
         for button in self.pages.iter_mut().flat_map(|page| &mut page.buttons) {
-            if button.normal == Some(number) && button.leads_to_title() {
+            if button.normal == Some(number) {
                 button.readings.iter_mut().filter(|reading| reading.place == WordsPlace::Picture).for_each(|reading| reading.text = Some(text.clone()));
             }
         }
     }
 
     /// Note what was read in `area` of the frame of the page at `page`, for
-    /// every button that leads to a title and whose words may be there.
+    /// every button whose words may be there. Around a button there may be
+    /// artwork and no words; what a recogniser makes of that is no text, and
+    /// noted as none.
     pub fn read_area(&mut self, page: usize, area: MenuRect, text: &PictureText) {
         let Some(page) = self.pages.get_mut(page) else { return };
-        for reading in page.buttons.iter_mut().filter(|button| button.leads_to_title()).flat_map(|button| &mut button.readings) {
+        let noise = matches!(text, PictureText::Read { text } if !is_text(text));
+        for reading in page.buttons.iter_mut().flat_map(|button| &mut button.readings) {
             if reading.place != WordsPlace::Picture && reading.area == area {
-                reading.text = Some(text.clone());
+                let around = reading.place != WordsPlace::OnButton;
+                reading.text = Some(if noise && around { PictureText::Empty } else { text.clone() });
             }
         }
     }
 
-    /// The areas of the frame of the page at `page` to read, each once.
-    pub fn areas_to_read(&self, page: usize) -> Vec<MenuRect> {
-        let mut found: Vec<MenuRect> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+    /// The areas of the frame of the page at `page` to read.
+    pub fn areas_to_read(&self, page: usize) -> AreasToRead {
         let buttons = self.pages.get(page).map_or(&[][..], |page| &page.buttons);
-        for reading in buttons.iter().filter(|button| button.leads_to_title()).flat_map(|button| &button.readings) {
-            let MenuRect { x, y, width, height } = reading.area;
-            if reading.place != WordsPlace::Picture && seen.insert((x, y, width, height)) {
-                found.push(reading.area);
-            }
-        }
-        found
+        let mut seen = std::collections::HashSet::new();
+        let mut of = |wanted: fn(WordsPlace) -> bool| -> Vec<MenuRect> {
+            let there = buttons.iter().flat_map(|button| &button.readings).filter(|reading| wanted(reading.place));
+            there.map(|reading| reading.area).filter(|area| seen.insert(*area)).collect()
+        };
+        let own = of(|place| place == WordsPlace::OnButton);
+        let around = of(|place| !matches!(place, WordsPlace::OnButton | WordsPlace::Picture));
+        AreasToRead { own, around }
     }
 
     /// The language most pages are in, or most of those `pages` picks, by
@@ -415,7 +457,8 @@ impl DiscPages {
 pub fn make(menu: &DiscMenu, work: Work<'_>) -> Result<DiscPages, Stopped> {
     let kind = DiscMenuKind::of(menu);
     let late_at = (work.clock)().saturating_add(work.bound.min(DRAWING_BOUND));
-    let mut studio = Studio { work, late_at, known: HashMap::new(), kept: 0, bytes: 0, read: Default::default(), frame: None, missing: Missing::default() };
+    let mut studio =
+        Studio { work, late_at, known: HashMap::new(), kept: 0, bytes: 0, read: Default::default(), frame: None, later: 0, missing: Missing::default() };
     let mut pages = Vec::new();
     let (mut buttons, mut targets) = (0_usize, 0_usize);
     for page in &menu.pages {
@@ -444,12 +487,17 @@ pub fn make(menu: &DiscMenu, work: Work<'_>) -> Result<DiscPages, Stopped> {
 /// BLAKE3 of its pixels.
 type Look = (PictureKind, u16, u16, [u8; 32]);
 
+/// The frame of a page, and its time.
+type Framed = (Rc<Picture>, u32);
+
 /// A frame asked for, and what came of it.
 struct Taken {
     clip: String,
     time_ms: u32,
     size: (u16, u16),
-    frame: Result<Rc<Picture>, FrameFault>,
+    /// Later ones were to be looked at.
+    settles: bool,
+    frame: Result<Framed, FrameFault>,
 }
 
 /// Draws the pages of one menu.
@@ -464,6 +512,8 @@ struct Studio<'a> {
     read: std::collections::HashSet<usize>,
     /// The last frame, which the next page may lie over too.
     frame: Option<Taken>,
+    /// How many later frames were looked at.
+    later: usize,
     missing: Missing,
 }
 
@@ -485,7 +535,7 @@ impl Studio<'_> {
         let whole = MenuRect { x: 0, y: 0, width: page.width, height: page.height };
         let clip = (!page.background.clip.is_empty() && !page.pop_up).then(|| page.background.clip.clone());
         // A time that is no number is the first frame's.
-        let time_ms = (page.background.frame.max(0.0) * 1000.0) as u32;
+        let mut time_ms = (page.background.frame.max(0.0) * 1000.0) as u32;
         let graphics = match self.missing.cut {
             Some(_) => None,
             None => match check_page(page).and_then(|()| looks(page, &mut Budget::default())) {
@@ -501,7 +551,10 @@ impl Studio<'_> {
             None if page.pop_up => (StillFrame::OverTitle, None),
             None => (StillFrame::NoClip, None),
             Some(clip) => match self.frame(page, clip, time_ms) {
-                Ok(frame) => (StillFrame::Shown, Some(frame)),
+                Ok((frame, time)) => {
+                    time_ms = time;
+                    (StillFrame::Shown, Some(frame))
+                }
                 Err(FrameFault::Stopped) => return Err(Stopped),
                 Err(fault) => {
                     self.missing.frames += 1;
@@ -558,14 +611,14 @@ impl Studio<'_> {
             if let (Some(area), Some(still), None, Some(_)) = (area, &still, self.missing.cut, &graphics) {
                 if let Some(picture) = cut(still, area) {
                     normal = self.keep(PictureKind::Button, &picture);
-                    let reads = leads_to_title(&targets) && readings.iter().any(|reading| reading.place == WordsPlace::Picture);
+                    let reads = readings.iter().any(|reading| reading.place == WordsPlace::Picture);
                     if let Some(number) = normal.filter(|number| reads && self.read.insert(*number)) {
-                        (self.work.read)(number, &picture);
+                        (self.work.read)(number, &picture, leads_to_title(&targets));
                     }
                 }
                 chosen = drawn(area, Some(at)).ok().and_then(|picture| self.keep(PictureKind::Button, &picture));
             }
-            buttons.push(DiscButton { id: button.id, auto_action: button.auto_action, area, normal, chosen, targets, readings });
+            buttons.push(DiscButton { id: button.id, auto_action: button.auto_action, area, normal, chosen, targets, ran: None, readings });
         }
         let titles = if page.titles.len() > MAX_PAGE_TITLES {
             self.missing.titles += 1;
@@ -584,6 +637,7 @@ impl Studio<'_> {
             playlist: page.playlist,
             titles,
             chain: page.program_chain.as_ref().map(|chain| Chain { title_set: chain.title_set, number: chain.number }),
+            shape: None,
             pop_up: page.pop_up,
             passes_on: !page.buttons.is_empty() && page.buttons.iter().all(|button| button.auto_action),
             language,
@@ -594,27 +648,67 @@ impl Studio<'_> {
         })
     }
 
-    /// The frame of the page's clip, made opaque.
-    fn frame(&mut self, page: &MenuPage, clip: &str, time_ms: u32) -> Result<Rc<Picture>, FrameFault> {
+    /// The frame of the page's clip, made opaque: the one at `time_ms`, or
+    /// for a DVD's page a later one.
+    fn frame(&mut self, page: &MenuPage, clip: &str, time_ms: u32) -> Result<Framed, FrameFault> {
         let size = (page.width, page.height);
+        // A Blu-ray's is taken well past where its video starts.
+        let settles = page.program_chain.is_some();
         if let Some(taken) = &self.frame
-            && (taken.clip.as_str(), taken.time_ms, taken.size) == (clip, time_ms, size)
+            && (taken.clip.as_str(), taken.time_ms, taken.size, taken.settles) == (clip, time_ms, size, settles)
         {
             return taken.frame.clone();
         }
         // The last one goes before the next is decoded.
         self.frame = None;
+        let frame = match self.frame_at(page, clip, time_ms) {
+            Ok(first) if settles && plain(&first) => self.settled(page, clip, time_ms).map(|later| later.unwrap_or((first, time_ms))),
+            first => first.map(|first| (first, time_ms)),
+        };
+        self.frame = Some(Taken { clip: clip.to_owned(), time_ms, size, settles, frame: frame.clone() });
+        frame
+    }
+
+    /// The frame after the one at `time_ms` that shows something; `None` when
+    /// none does. Where a frame cannot be had, as past the clip's end, there is
+    /// none after it either.
+    fn settled(&mut self, page: &MenuPage, clip: &str, time_ms: u32) -> Result<Option<Framed>, FrameFault> {
+        let mut found = None;
+        for later in LATER_MS {
+            if self.later == MAX_LATER_FRAMES || (self.work.clock)() >= self.late_at {
+                break;
+            }
+            self.later += 1;
+            let time_ms = time_ms.saturating_add(later);
+            let shows = match self.frame_at(page, clip, time_ms) {
+                Ok(frame) => Some(frame).filter(|frame| !plain(frame)),
+                Err(FrameFault::Stopped) => return Err(FrameFault::Stopped),
+                Err(_) => break,
+            };
+            // The first may be halfway through a fade; the next one settles it.
+            let had = found.is_some();
+            if let Some(frame) = shows {
+                found = Some((frame, time_ms));
+            }
+            if had {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// The frame at `time_ms` of the page's clip, made opaque.
+    fn frame_at(&mut self, page: &MenuPage, clip: &str, time_ms: u32) -> Result<Rc<Picture>, FrameFault> {
+        let size = (page.width, page.height);
         let ask = FrameAsk { clip, time_ms, width: size.0, height: size.1, matrix: ColourMatrix::for_page(page) };
         let frame = if time_ms > MAX_MENU_FRAME_MS { Err(FrameFault::TooFarIn) } else { self.work.frames.frame(&ask) };
-        let frame = frame.and_then(|mut frame| {
+        frame.and_then(|mut frame| {
             if (frame.width, frame.height) != size || frame.rgba.len() != usize::from(size.0) * usize::from(size.1) * 4 {
                 return Err(FrameFault::WrongSize);
             }
             frame.rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
             Ok(Rc::new(frame))
-        });
-        self.frame = Some(Taken { clip: clip.to_owned(), time_ms, size, frame: frame.clone() });
-        frame
+        })
     }
 
     /// The number of `picture`, kept unless an equal one is; `None` when it
@@ -645,6 +739,27 @@ impl Studio<'_> {
         self.known.insert(look, number);
         number
     }
+}
+
+/// Whether a frame is all but one colour: 17 of 20 of its pixels are close
+/// to its commonest one. A menu whose artwork has not come up yet is, with its
+/// lettering on it or without.
+fn plain(frame: &Picture) -> bool {
+    /// How far a value of a pixel is from the colour's at most.
+    const CLOSE: u32 = 16;
+    let pixels = frame.rgba.as_chunks::<4>().0;
+    // Each colour by the upper four bits of its three values.
+    let bin = |pixel: &[u8; 4]| usize::from(pixel[0] >> 4) << 8 | usize::from(pixel[1] >> 4) << 4 | usize::from(pixel[2] >> 4);
+    let mut counts = vec![0_u32; 1 << 12];
+    pixels.iter().for_each(|pixel| counts[bin(pixel)] += 1);
+    let Some((most, count)) = counts.iter().enumerate().max_by_key(|(_, count)| **count).filter(|(_, count)| **count > 0) else { return true };
+    let mut sums = [0_u64; 3];
+    for pixel in pixels.iter().filter(|pixel| bin(pixel) == most) {
+        sums.iter_mut().zip(pixel).for_each(|(sum, value)| *sum += u64::from(*value));
+    }
+    let colour = sums.map(|sum| (sum / u64::from(*count)) as u32);
+    let close = |pixel: &&[u8; 4]| colour.iter().zip(pixel.iter()).all(|(colour, value)| colour.abs_diff(u32::from(*value)) <= CLOSE);
+    pixels.iter().filter(close).count() * 20 >= pixels.len() * 17
 }
 
 /// Where a look lies.

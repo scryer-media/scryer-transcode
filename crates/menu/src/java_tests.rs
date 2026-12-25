@@ -116,11 +116,11 @@ fn what_is_missing_is_in_the_state() {
 fn a_menu_without_a_page_says_why() {
     let fault = |map: &MenuMap| made(map).err();
     let mut nothing = map(vec![screen(Vec::new())]);
-    assert_eq!(fault(&nothing), Some(Ended::Fault(MenuPagesFault::NoPage)));
+    assert_eq!(fault(&nothing), Some(Ended::Fault(MenuPagesFault::NoPage.into())));
     nothing.faults.push(WalkFault { keys: Vec::new(), kind: WalkFaultKind::Ended(RunEnd::Finished) });
-    assert_eq!(fault(&nothing), Some(Ended::Fault(MenuPagesFault::ProgramEnded)));
+    assert_eq!(fault(&nothing), Some(Ended::Fault(MenuPagesFault::ProgramEnded.into())));
     nothing.faults[0].kind = WalkFaultKind::Ended(RunEnd::Failed(BdjError::UnsupportedInstruction { class: "A".into(), method: "b".into(), opcode: 1 }));
-    assert_eq!(fault(&nothing), Some(Ended::Fault(MenuPagesFault::CodeUnsupported)));
+    assert_eq!(fault(&nothing), Some(Ended::Fault(MenuPagesFault::CodeUnsupported.into())));
 }
 
 /// The clock passes the bound once the first page is drawn: that page is
@@ -148,7 +148,7 @@ fn a_drawing_that_is_late_keeps_the_pages_it_made() {
     assert_eq!(late.pages().len(), 1);
     assert!(late.pages()[0].buttons.iter().all(|item| item.page != Some(1)));
     late.frame(MenuPagesSource::FinishedRead, [7; 32]).unwrap();
-    assert_eq!(run(1).err(), Some(Ended::Fault(MenuPagesFault::LimitReached)));
+    assert_eq!(run(1).err(), Some(Ended::Fault(MenuPagesFault::LimitReached.into())));
 }
 
 /// The same files are the same menu in whatever order and letter case they

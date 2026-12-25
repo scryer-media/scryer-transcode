@@ -1,7 +1,7 @@
 //! Draws the menu of a Blu-ray or DVD folder, as a worker does.
 //!
 //! `disc_pages <disc folder> <folder for the pictures> [--language xx]`
-//! parses the menu, draws its pages over the frames of the `ffmpeg` on the
+//! parses the menu, runs a DVD's commands, draws its pages over the frames of the `ffmpeg` on the
 //! path, and writes each page's still as `page-<n>.webp`, every picture as
 //! `picture-<n>.webp`, the frame a worker would send as `frame.bin`, and
 //! what each page and button is to `report.txt`. Without an ffmpeg the pages
@@ -17,7 +17,8 @@ use std::time::Instant;
 use mediaprobe::{DiscFolder, DiscFolderEntry, DiscMenuStatus, DiscSelection, ProbeOptions, probe_disc_folder, read_disc_menu, read_disc_menu_in};
 use scryer_transcode_link::menu_pages::MenuPagesSource;
 use scryer_transcode_menu::Picture;
-use scryer_transcode_menu::disc_pages::{Clip, DiscPages, Encoded, Files, FrameAsk, FrameFault, FrameSource, Work, make, menu_hash};
+use scryer_transcode_menu::disc_pages::{Clip, DiscMenuKind, DiscPages, Encoded, Files, FrameAsk, FrameFault, FrameSource, Work, make, menu_hash};
+use scryer_transcode_menu::dvd_walk::walk;
 
 /// A page's frame is given up on after so much of its clip.
 const MAX_CLIP_BYTES: u64 = 256 << 20;
@@ -85,9 +86,13 @@ fn report(pages: &DiscPages) -> String {
         let _ = writeln!(out, "  clip {:?} language {:?}", page.clip, page.language);
         let _ =
             writeln!(out, "  playlist {:?} titles {:?} chain {:?} pop-up {} passes on {}", page.playlist, page.titles, page.chain, page.pop_up, page.passes_on);
+        let _ = writeln!(out, "  shape {:?}", page.shape);
         for button in &page.buttons {
             let pictures = (button.normal, button.chosen);
             let _ = writeln!(out, "  button {} at {:?} auto {} pictures {pictures:?}", button.id, button.area, button.auto_action);
+            if let Some(ran) = &button.ran {
+                let _ = writeln!(out, "    run, it comes to {ran:?}");
+            }
             for target in &button.targets {
                 let _ = writeln!(out, "    leads to {target:?}");
             }
@@ -101,7 +106,7 @@ fn report(pages: &DiscPages) -> String {
 
 fn run(from: PathBuf, into: &Path, language: Option<&str>) -> Result<(), String> {
     let mut disc = Disc(Files::at(from.clone()));
-    let menu = match language {
+    let mut menu = match language {
         Some(language) => read_disc_menu_in(&mut disc, language),
         None => read_disc_menu(&mut disc),
     };
@@ -114,7 +119,16 @@ fn run(from: PathBuf, into: &Path, language: Option<&str>) -> Result<(), String>
         let title = found.titles.iter().find(|title| title.id.parse() == Ok(playlist))?;
         title.stream_tables.iter().flat_map(|table| &table.menus).find_map(|menu| menu.language.clone())
     };
+    let hash = menu_hash(&menu, |menu, into| Ok(serde_json::to_writer(into, menu)?)).map_err(|error| error.to_string())?;
     let started = Instant::now();
+    let walked = match DiscMenuKind::of(&menu) {
+        DiscMenuKind::Dvd => walk(&menu, language, &mut |file, offset, buf| disc.0.read_at(file, offset, buf), &|| false),
+        DiscMenuKind::Hdmv => None,
+    };
+    if let Some(walked) = &walked {
+        walked.amend(&mut menu);
+        println!("{} pages and titles came up in {:?}", walked.visits, started.elapsed());
+    }
     let (mut frames, mut pictures) = (Ffmpeg { files: Files::at(from) }, Encoded::default());
     let work = Work {
         stop: &|| false,
@@ -123,9 +137,12 @@ fn run(from: PathBuf, into: &Path, language: Option<&str>) -> Result<(), String>
         language: &playlist_language,
         frames: &mut frames,
         pictures: &mut pictures,
-        read: &mut |_, _| {},
+        read: &mut |_, _, _| {},
     };
-    let pages = make(&menu, work).map_err(|_| "stopped")?;
+    let mut pages = make(&menu, work).map_err(|_| "stopped")?;
+    if let Some(walked) = &walked {
+        pages.walked(walked);
+    }
     std::fs::create_dir_all(into).map_err(|error| error.to_string())?;
     let write = |name: String, bytes: &[u8]| std::fs::write(into.join(&name), bytes).map_err(|error| format!("{name}: {error}"));
     for (n, picture) in pictures.0.iter().enumerate() {
@@ -137,7 +154,6 @@ fn run(from: PathBuf, into: &Path, language: Option<&str>) -> Result<(), String>
         }
     }
     write("report.txt".into(), report(&pages).as_bytes())?;
-    let hash = menu_hash(&menu, |menu, into| Ok(serde_json::to_writer(into, menu)?)).map_err(|error| error.to_string())?;
     let frame = pages.frame(&pictures, MenuPagesSource::FinishedRead, hash).map_err(|error| error.to_string())?;
     write("frame.bin".into(), &frame)?;
     println!("{} pages, {} pictures, {} bytes to send, in {:?}", pages.pages.len(), pictures.0.len(), frame.len(), started.elapsed());

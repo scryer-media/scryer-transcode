@@ -91,6 +91,32 @@ fn a_picture_with_a_caption_is_given_the_bands_over_and_under_it() {
 }
 
 #[test]
+fn what_is_read_in_artwork_is_no_text() {
+    for text in ["The Long Way", "EPISODE 3", "Up in the Air", "Kapitel 12: Der Anfang", "Play | All", "第一話", "Глава первая", "4", "12 / 24", "Don't Look"]
+    {
+        assert!(is_text(text), "{text}");
+    }
+    for noise in [
+        "",
+        "— .",
+        "— ad . ee pu . <a ~ . * : . ¥ X = . ee >",
+        "im a ee te eh eee te pr - “Yao ~ oe",
+        "pee:",
+        "ec j (a ‘e,é.",
+        "BK PHN be At ap Aa ee ‘",
+        "as = at. > —“ Sa",
+        ":. aay Sacer | So Scat Bek ; ay",
+        "—— le i ee sk",
+        "Hitt, 0 ee On i eR, ete e >.",
+        "3H ity Yi RMR ES 2 ADIN yak Mi ae f aA t ies Ae ¥",
+        "aS ey 5 ee ay he re",
+        "Fis 8 NE i 4 Near My aoe age at ES ee eee >",
+    ] {
+        assert!(!is_text(noise), "{noise}");
+    }
+}
+
+#[test]
 fn every_area_lies_on_the_page_whatever_the_buttons_are() {
     let odd = [
         rect(0, 0, 0, 0),

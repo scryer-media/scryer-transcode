@@ -110,16 +110,14 @@ fn free_beside(own: Edges, row: &[Edges], page: Edges, rightwards: bool) -> Opti
     None
 }
 
-/// `own` a little larger, on each side where that reaches no other button.
+/// `own` a little higher, over and under it where that reaches no other
+/// button: accents and tails stand out of a tight one. Not wider: a button is
+/// as wide as its panel, and past that is the panel's edge, which is read as a
+/// bar before the words.
 fn with_margin(own: Edges, others: &[Edges], page: Edges) -> Edges {
     let margin = own.height() / 8;
     let mut grown = own;
-    for side in [
-        |edges: &mut Edges, by: i32| edges.left -= by,
-        |edges: &mut Edges, by: i32| edges.top -= by,
-        |edges: &mut Edges, by: i32| edges.right += by,
-        |edges: &mut Edges, by: i32| edges.bottom += by,
-    ] {
+    for side in [|edges: &mut Edges, by: i32| edges.top -= by, |edges: &mut Edges, by: i32| edges.bottom += by] {
         let mut wider = grown;
         side(&mut wider, margin);
         if page.holds(wider) && !others.iter().any(|other| other.meets(wider) && !other.meets(own)) {
@@ -182,6 +180,32 @@ pub(super) fn areas(size: (u16, u16), rects: &[MenuRect], index: usize) -> Vec<(
         found.extend(below.map(|bottom| (and_below, Edges { bottom, ..stretch })));
     }
     found.into_iter().filter_map(|(place, edges)| Some((place, edges.rect()?))).collect()
+}
+
+/// Whether what a recogniser made of an area is text, and not what it sees in
+/// artwork: that comes as single letters and marks.
+///
+/// - Three of five of its letters are in words of three letters or more, and
+///   there are four such letters. Letters of a script without capitals always
+///   count: a word of it may be one letter, and need no spaces around it.
+/// - Of its words, one alone or one of five is all marks.
+/// - A number is text by itself.
+pub(super) fn is_text(text: &str) -> bool {
+    let (mut words, mut marks, mut letters, mut in_words, mut digits) = (0_usize, 0_usize, 0_usize, 0_usize, false);
+    let mut uncased = false;
+    for word in text.split_whitespace() {
+        words += 1;
+        let cased = word.chars().filter(|c| c.is_lowercase() || c.is_uppercase()).count();
+        let others = word.chars().filter(|c| c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase()).count();
+        let number = word.chars().any(char::is_numeric);
+        marks += usize::from(cased + others == 0 && !number);
+        letters += cased + others;
+        in_words += others + if cased >= 3 { cased } else { 0 };
+        uncased |= others > 0;
+        digits |= number;
+    }
+    let of_words = if letters == 0 { digits } else { (uncased || in_words >= 4) && in_words * 5 >= letters * 3 };
+    of_words && (marks <= 1 || marks * 5 <= words)
 }
 
 /// Whether an RGBA picture `width` pixels wide shows nothing that could be

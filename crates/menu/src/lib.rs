@@ -61,6 +61,11 @@
 //! Units with 8-bit pixels or 4-byte offsets (`0x83` to `0x86`) are
 //! refused.
 //!
+//! # What a DVD's buttons do
+//!
+//! The reader gives a button's commands unrun. The [`dvd_walk`] module runs
+//! them.
+//!
 //! # Java menus
 //!
 //! A Blu-ray's menu may be a Java program instead. The `java` feature runs
@@ -69,6 +74,7 @@
 
 #[cfg(feature = "java")]
 pub mod disc_pages;
+pub mod dvd_walk;
 #[cfg(feature = "java")]
 pub mod java;
 #[cfg(feature = "java")]
