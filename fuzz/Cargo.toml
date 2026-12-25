@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "navigation"
+path = "fuzz_targets/navigation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "record_open"
 path = "fuzz_targets/record_open.rs"
 test = false
@@ -153,6 +160,13 @@ bench = false
 [[bin]]
 name = "menu_render"
 path = "fuzz_targets/menu_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dvd_walk"
+path = "fuzz_targets/dvd_walk.rs"
 test = false
 doc = false
 bench = false
