@@ -197,8 +197,11 @@ pub enum Notice {
     /// `reader_phase` whether its reader still runs. The notice that it
     /// ended is sent as soon as it did, however it ended and however far it
     /// had read. A read that goes on with another reader is `READER_READING`
-    /// again. Absent from a worker older than the field and from an encode;
-    /// an older core passes it by.
+    /// again. While MakeMKV writes the decrypted image a protected DVD's menu
+    /// is taken from, the phase is `READER_MENU_IMAGE` and the bytes are the
+    /// image's: how much there is of what the menu needs. Absent from a
+    /// worker older than the field and from an encode; an older core passes
+    /// it by.
     PassProgress {
         job: String,
         run: u32,
@@ -242,6 +245,11 @@ pub enum ReaderPhase {
     /// be on its way to the core.
     #[serde(rename = "READER_FINISHED")]
     Finished,
+    /// The protected menu is read from the disc: MakeMKV writes a decrypted
+    /// image of the disc's start until it holds the menu. No reader of the
+    /// pass runs meanwhile. A core that does not know it reads `Unknown`.
+    #[serde(rename = "READER_MENU_IMAGE")]
+    MenuImage,
     /// A phase a newer worker sends that this build does not know.
     #[serde(other)]
     Unknown,
@@ -821,13 +829,22 @@ pub struct PassReport {
     /// out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<ReaderAttempt>,
-    /// With a navigation pass that did not end done, or a disc read or
-    /// title pass that ended before it tried a reader: why. Each reader
-    /// tried carries its own ([`ReaderAttempt::cause`]). `None` when the end
-    /// says all there is, for other passes and from a worker that does not
-    /// report it.
+    /// With a navigation pass or a fetch of menu clips that did not end
+    /// done, or a disc read or title pass that ended before it tried a
+    /// reader: why. Each reader tried carries its own
+    /// ([`ReaderAttempt::cause`]). `None` when the end says all there is,
+    /// for other passes and from a worker that does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cause: Option<ReadCause>,
+    /// With `read_cause` `READ_NAVIGATION_FAILED`,
+    /// `READ_DRIVE_CHECK_FAILED` or `READ_MENU_CLIPS_FAILED`: what failed in
+    /// the look at the disc, with its file and the system's error. With no
+    /// `read_cause` and failed `menu_pages`: the same of the files the menu
+    /// is drawn from, looked for after a read that is not changed by it. It
+    /// says no more of how the pass ended than `end` does. `None` when the
+    /// end says all there is, and from a worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_fault: Option<crate::navigation_fault::NavigationFault>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<Unreadable>,
     /// For people: the guard's reason, the upload error, the tail of
@@ -1153,6 +1170,9 @@ impl PassReport {
         }
         for cause in self.read_cause.iter().chain(self.tried.iter().filter_map(|a| a.cause.as_ref())) {
             cause.validate()?;
+        }
+        if let Some(fault) = &self.navigation_fault {
+            fault.validate()?;
         }
         // Once a file is accepted its producer owns the run. A later
         // attempt cannot be credited with another reader's uploads. Kept
@@ -1804,7 +1824,9 @@ mod tests {
             PassProgress { job: String, run: u32, encoded_us: u64, read_bytes: Option<u64>, total_bytes: Option<u64> },
         }
         let notice = |reader_phase| Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12), reader_phase };
-        for (phase, code) in [(ReaderPhase::Reading, "READER_READING"), (ReaderPhase::Finished, "READER_FINISHED")] {
+        for (phase, code) in
+            [(ReaderPhase::Reading, "READER_READING"), (ReaderPhase::Finished, "READER_FINISHED"), (ReaderPhase::MenuImage, "READER_MENU_IMAGE")]
+        {
             let json = serde_json::to_value(notice(Some(phase))).unwrap();
             assert_eq!(json["reader_phase"], code);
             let mut r = NoticeReader::default();
@@ -1991,6 +2013,7 @@ mod tests {
             reader: None,
             tried: vec![],
             read_cause: None,
+            navigation_fault: None,
             unreadable: vec![],
             detail: detail.into(),
             exit_code: Some(1),
@@ -2018,6 +2041,24 @@ mod tests {
             title: None,
             phases: vec![],
         }
+    }
+
+    /// What failed in a navigation read travels in its own field; a report
+    /// without one is what it was, and one out of its bounds is refused.
+    #[test]
+    fn a_navigation_fault_travels_in_the_report() {
+        use crate::navigation_fault::{NavigationFault, NavigationFaultKind};
+        let mut r = report("");
+        assert!(serde_json::to_value(&r).unwrap().get("navigation_fault").is_none());
+        for &kind in NavigationFaultKind::ALL {
+            r.navigation_fault = Some(NavigationFault::new(kind).naming("VIDEO_TS/VIDEO_TS.IFO"));
+            let sent = r.encode().unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(json["navigation_fault"], serde_json::json!({"kind": kind.code(), "file": "VIDEO_TS/VIDEO_TS.IFO"}));
+            assert_eq!(PassReport::decode(&sent).unwrap(), r);
+        }
+        r.navigation_fault.as_mut().unwrap().file = Some("a\nb".into());
+        assert_eq!(r.encode().unwrap_err().kind(), ErrorKind::TextUnprintable);
     }
 
     /// Why a disc's menu clips did not come travels as its code; a report

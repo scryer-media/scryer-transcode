@@ -118,16 +118,19 @@ fn dvd() -> Menu {
         still: Some(0),
         background: PageBackground::Missing,
         id: Some(0),
+        aspect: Some(PageAspect::Wide),
+        wide_fit: Some(WideFit::Letterbox),
         program_chain: Some(ProgramChain { title_set: 1, number: 2 }),
         language: DiscLanguage::new("fr"),
         buttons: vec![DrawnButton {
             area: area(10, 10, 100, 20),
             id: Some(1),
             targets: vec![
-                DrawnTarget { chapter: Some(4), ..DrawnTarget::new(DrawnTargetKind::Chapter, Some(2)) },
+                DrawnTarget { chapter: Some(4), by_running: true, ..DrawnTarget::new(DrawnTargetKind::Chapter, Some(2)) },
                 DrawnTarget { title_set: Some(1), ..DrawnTarget::new(DrawnTargetKind::Menu, Some(3)) },
             ],
             readings: vec![MenuReading { place: ReadingPlace::Picture, area: None, result: ReadingResult::Failed }],
+            depends_on: Some(DependsOn::Resume),
             ..Default::default()
         }],
         ..Default::default()
@@ -521,12 +524,30 @@ fn every_state_has_its_own_code_and_comes_back_from_it() {
     }
 }
 
+/// Which way a page is shown and what a button hangs on, by the names that
+/// travel.
+#[test]
+fn what_is_said_of_a_dvds_page_has_its_own_names() {
+    let names = |values: Vec<Value>| values.into_iter().map(|value| value.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names([PageAspect::Standard, PageAspect::Wide].iter().map(|aspect| json!(aspect)).collect()), ["standard", "wide"]);
+    let fits = [WideFit::PanScanOrLetterbox, WideFit::PanScan, WideFit::Letterbox, WideFit::Neither];
+    assert_eq!(names(fits.iter().map(|fit| json!(fit)).collect()), ["pan_scan_or_letterbox", "pan_scan", "letterbox", "neither"]);
+    use DependsOn as On;
+    let hangs = [On::Resume, On::Before, On::Random, On::Timer, On::Selection, On::Position, On::Unread, On::Nowhere, On::Limit];
+    let named = names(hangs.iter().map(|on| json!(on)).collect());
+    assert_eq!(named, ["resume", "before", "random", "timer", "selection", "position", "unread", "nowhere", "limit"]);
+    for (on, name) in hangs.iter().zip(named) {
+        assert_eq!(serde_json::from_value::<DependsOn>(json!(name)).unwrap(), *on);
+    }
+}
+
 #[test]
 fn what_a_newer_worker_says_is_unknown_and_its_pages_are_kept() {
     let of = |kind: &str, state: &str| {
         raw(&json!({
             "kind": kind, "state": state, "source": "later", "menu_hash": NO_HASH, "newer": 1, "pictures": [],
-            "pages": [{ "width": 10, "height": 10, "background": "later", "newer": 1, "buttons": [{
+            "pages": [{ "width": 10, "height": 10, "background": "later", "aspect": "later", "wide_fit": "later", "newer": 1, "buttons": [{
+                "depends_on": "later",
                 "targets": [{ "kind": "later", "number": 1 }],
                 "readings": [{ "place": "later", "state": "later", "text": "x" }],
             }] }],
@@ -535,6 +556,8 @@ fn what_a_newer_worker_says_is_unknown_and_its_pages_are_kept() {
     let MenuPagesFacts { state, source, pages, .. } = decode(&of("hdmv", "MENU_PAGES_LATER")).unwrap().facts;
     assert_eq!((state, source), (MenuPagesState::Unknown("MENU_PAGES_LATER".into()), MenuPagesSource::Unknown));
     assert_eq!((pages[0].background, pages[0].buttons[0].targets[0].kind), (PageBackground::Unknown, DrawnTargetKind::Unknown));
+    assert_eq!((pages[0].aspect, pages[0].wide_fit), (Some(PageAspect::Unknown), Some(WideFit::Unknown)));
+    assert_eq!(pages[0].buttons[0].depends_on, Some(DependsOn::Unknown));
     let later = MenuReading { place: ReadingPlace::Unknown, area: None, result: ReadingResult::Unknown };
     assert_eq!(pages[0].buttons[0].readings, [later]);
     assert_eq!(decode(&of("later", "MENU_PAGES_COMPLETE")), Err(MenuPagesError::KindUnknown));

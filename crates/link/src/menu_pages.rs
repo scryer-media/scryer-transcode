@@ -62,6 +62,13 @@
 //!   a list can name one title where the whole names several;
 //! - a kind of target this build does not know ([`DrawnTargetKind::Unknown`])
 //!   makes what its button leads to unknown, not absent;
+//! - a DVD's buttons set registers and leave the choice to the program chain
+//!   they go to. The worker runs those commands, from the disc's start and
+//!   with every page's buttons pressed. A target that came out the same every
+//!   time is [`by_running`](DrawnTarget::by_running), and as certain as one
+//!   the commands name outright; else the button says what its outcome hangs on
+//!   ([`DrawnButton::depends_on`]), beside the targets as read without
+//!   running, which are [`computed`](DrawnTarget::computed);
 //! - on a Java menu, `targets` is every playlist that played once the button
 //!   was chosen. One the disc also plays at its start or behind the menu says
 //!   so, and is no evidence of what the button is for.
@@ -83,8 +90,9 @@
 //! the same menu. It covers what the pages are drawn *by*, never how much of
 //! a file had arrived: a clip fetched ahead is cut short, so clip bytes are
 //! not part of it. For HDMV and DVD it is the menu as parsed (pages, buttons,
-//! images, targets), for Java the program's own files. [`MenuHasher`] makes
-//! it. A receiver that holds a [`MenuPagesState::Complete`] menu of the same
+//! images, targets as read without running) and which way of drawing the
+//! worker has, for Java the program's own files. [`MenuHasher`] makes it. A
+//! receiver that holds a [`MenuPagesState::Complete`] menu of the same
 //! hash and language has nothing to replace.
 //!
 //! # How it travels
@@ -111,6 +119,8 @@ use scryer_transcode_command::menu_text::{MAX_MENU_TEXT, MenuArea, MenuLanguage,
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
+
+use crate::navigation_fault::NavigationFault;
 
 /// The most pages of a menu.
 pub const MAX_PAGES: usize = 256;
@@ -226,6 +236,22 @@ pub enum MenuPagesPartial {
     /// An image of the menu's could not be drawn, or a picture could not be
     /// encoded: every page is there, and something on one is not shown.
     PicturesMissing,
+}
+
+/// [`MenuPagesFault`] with the file it is about. It has no form on the wire:
+/// a report has the two in fields of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoPage {
+    pub fault: MenuPagesFault,
+    /// The disc's file the fault is about, and what is wrong with it, where
+    /// it is about one.
+    pub file: Option<NavigationFault>,
+}
+
+impl From<MenuPagesFault> for NoPage {
+    fn from(fault: MenuPagesFault) -> Self {
+        Self { fault, file: None }
+    }
 }
 
 /// Why a disc's menu gave no page.
@@ -438,6 +464,33 @@ pub enum PageBackground {
     Unknown,
 }
 
+/// The shape a DVD's page is shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageAspect {
+    /// 4:3.
+    Standard,
+    /// 16:9.
+    Wide,
+    /// A shape of a newer worker that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the disc lets a 16:9 page be shown on a 4:3 screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WideFit {
+    PanScanOrLetterbox,
+    PanScan,
+    Letterbox,
+    /// It allows neither.
+    Neither,
+    /// A way of a newer worker that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Which DVD menu program chain a page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProgramChain {
@@ -459,6 +512,17 @@ pub struct DrawnPage {
     /// is none to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<u16>,
+    /// DVD: the shape to show the page in, where the disc says it: the still
+    /// stretched to it, and the buttons' areas with it. The pixels of a DVD
+    /// are not square, so the page's size does not say its shape. `None`
+    /// where they are square, or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<PageAspect>,
+    /// DVD: of a [`PageAspect::Wide`] page, how it may be shown on a 4:3
+    /// screen. The areas are those of the wide picture, never of one so
+    /// shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wide_fit: Option<WideFit>,
     /// Whether the still includes the video frame. [`PageBackground::Included`]
     /// comes only with a still.
     #[serde(default)]
@@ -539,6 +603,10 @@ pub struct DrawnButton {
     /// cut to that.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "at_most::<_, _, MAX_TARGETS>")]
     pub targets: Vec<DrawnTarget>,
+    /// DVD: what its outcome hangs on, when its commands were run and did not
+    /// come to one. `targets` is then no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<DependsOn>,
     /// The page of this menu it lands on, by its place in `pages`, which may
     /// be the one it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,6 +621,33 @@ pub struct DrawnButton {
     /// What OCR read on it and around it, at most [`MAX_READINGS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "at_most::<_, _, MAX_READINGS>")]
     pub readings: Vec<MenuReading>,
+}
+
+/// What the outcome of a DVD's button hangs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependsOn {
+    /// The title that was playing when the menu was called: it goes on there.
+    Resume,
+    /// What was chosen or played before its page came up.
+    Before,
+    /// A random number.
+    Random,
+    /// A running timer.
+    Timer,
+    /// Which button was selected on a page that was left without choosing.
+    Selection,
+    /// How far a title had been played.
+    Position,
+    /// Menu video on the way that could not be read.
+    Unread,
+    /// Nothing: its commands lead nowhere the disc has.
+    Nowhere,
+    /// More than the worker follows.
+    Limit,
+    /// Something of a newer worker that this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What kind of thing a button leads to.
@@ -614,6 +709,11 @@ pub struct DrawnTarget {
     /// disc may never reach it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub computed: bool,
+    /// DVD: found by running the button's commands, which came to it every
+    /// time. It is then the button's one target, and not
+    /// [`computed`](Self::computed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_running: bool,
     /// HDMV: the index title whose movie object the commands went on in on
     /// the way, when they jumped to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -644,6 +744,7 @@ impl DrawnTarget {
             audio: None,
             subtitle: None,
             computed: false,
+            by_running: false,
             title: None,
             sequence: None,
             at_startup: false,

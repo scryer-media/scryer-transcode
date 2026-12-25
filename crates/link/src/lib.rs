@@ -9,7 +9,8 @@
 //! records ([`log`]); what its ffmpeg lists is read by [`listings`]; the
 //! protocol and worker versions are judged with [`version`]. The
 //! operator's own disc key files reach workers through [`keys`]; why a disc
-//! read did not end done is a [`read_cause`]. The files of a disc read can
+//! read did not end done is a [`read_cause`], and what failed in a look at
+//! the disc's navigation a [`navigation_fault`]. The files of a disc read can
 //! go up in chunks that outlive the run and the job ([`chunks`]). A disc's
 //! menu arrives finished, as its pages ([`menu_pages`]), ahead of a read or
 //! at its end; the files it is drawn from stay on the worker's host
@@ -43,6 +44,7 @@ pub mod menu_pages;
 pub mod messages;
 pub mod metrics;
 pub mod navigation;
+pub mod navigation_fault;
 pub mod park;
 pub mod pass;
 pub mod read_cause;
