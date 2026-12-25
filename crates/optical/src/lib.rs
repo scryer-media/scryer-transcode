@@ -25,6 +25,7 @@ pub use menu_clips::{FakeDisc, FakeMenuClips};
 mod decrypt;
 #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod device_folder;
+pub mod dvd_sectors;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -34,7 +35,7 @@ mod macos;
 pub mod java_files;
 pub mod menu;
 pub mod menu_clips;
-#[cfg(any(test, feature = "optical-fake"))]
+#[cfg(any(test, feature = "fixtures"))]
 pub mod menu_fixture;
 pub mod navigation;
 pub mod reader;

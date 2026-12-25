@@ -13,13 +13,23 @@
 //! them are accepted. When some are missing it reads the whole disc again, and
 //! the files kept are compared with what it then reads ([`super::read`]).
 //!
+//! The title video of a DVD is not sent before its sectors were looked at
+//! ([`super::read`]), and not while a failed check of it waits for the one more
+//! read that may mend it: the core takes one version of a file from a pass.
+//!
 //! A read that stays with this worker ([`Resume::hold`]) goes the same way but
 //! that nothing is sent: a file counts as accepted once it is kept, every
 //! chunk of one kept earlier is checked here first, the report says which files
 //! are held, and the read is never delivered. Jobs made of it are in
 //! [`super::kept_source`].
 use super::*;
+use std::collections::BTreeSet;
+
+use scryer_transcode_link::checkin::DiscFormat;
 use scryer_transcode_link::chunks::{AcceptedFile, KeptUse, ReadId, Resume};
+use scryer_transcode_link::evidence::{DiscEvidence, Reread};
+use scryer_transcode_optical::dvd_sectors::is_title_video;
+use scryer_transcode_optical::reader::format_of;
 
 use super::kept::{Compared, Damage, KeptCopy, KeptError, KeptFile, NotTaken, Standing, take_in};
 use super::why::{Fault, Why};
@@ -80,6 +90,9 @@ pub(super) struct Reading {
     menu_first: bool,
     /// The read stays here: nothing of it is sent.
     hold: bool,
+    /// Of a DVD read whole: the listed files its titles play. Empty for any
+    /// other read.
+    title_video: BTreeSet<u32>,
 }
 
 impl Reading {
@@ -127,8 +140,62 @@ impl Reading {
     /// The core has all this pass is to deliver, and no other read is to
     /// confirm any of it.
     pub fn complete(&self) -> bool {
-        let unconfirmed = |c: &KeptCopy| c.files().values().any(|f| f.standing == Standing::Unconfirmed);
-        self.accepted.len() == self.of && !self.copy.as_ref().is_some_and(unconfirmed)
+        let open = |c: &KeptCopy| c.files().values().any(|f| f.standing.open());
+        self.accepted.len() == self.of && !self.copy.as_ref().is_some_and(open)
+    }
+
+    /// File `index`, with this known of its damage, waits for the look at the
+    /// sectors: titles play it, or its reader could not tell of it and that
+    /// look may.
+    pub fn waits(&self, index: u32, damage: Damage) -> bool {
+        if self.title_video.is_empty() {
+            return false;
+        }
+        let doubted = self.copy.as_ref().and_then(|c| c.files().get(&index)).is_some_and(|f| f.standing == Standing::Doubted);
+        doubted || self.evidence().is_none() && (damage == Damage::Unplaced || self.title_video.contains(&index))
+    }
+
+    /// A failed check waits for the disc to be read once more.
+    pub fn doubted(&self) -> bool {
+        self.copy.as_ref().is_some_and(|c| c.files().values().any(|f| f.standing == Standing::Doubted))
+    }
+
+    /// What the look at the sectors of the files kept found.
+    pub fn evidence(&self) -> Option<&DiscEvidence> {
+        self.copy.as_ref().and_then(KeptCopy::evidence)
+    }
+
+    /// What came of reading the disc once more, when it was.
+    pub fn reread(&self) -> Option<Reread> {
+        self.copy.as_ref().and_then(KeptCopy::reread)
+    }
+
+    /// The files kept are to be looked at anew. On the disk with the next
+    /// write.
+    pub fn unwalk(&mut self) {
+        if let Some(copy) = self.copy.as_mut() {
+            copy.unwalk();
+        }
+    }
+
+    /// The disc was read once more. On the disk with the next write.
+    pub fn read_again(&mut self, came: Reread) {
+        if let Some(copy) = self.copy.as_mut() {
+            copy.read_again(came);
+        }
+    }
+
+    pub async fn walked(&mut self, evidence: DiscEvidence, doubted: BTreeSet<u32>) -> Result<(), Ended> {
+        KeptCopy::off(&mut self.copy, move |c| c.walked(evidence, &doubted)).await.map_err(unusable)?;
+        for index in self.accepted.keys().copied().collect::<Vec<_>>() {
+            self.told(index);
+        }
+        Ok(())
+    }
+
+    /// The disc is not read once more after all.
+    pub async fn stand(&mut self, why: Reread) -> Result<(), Ended> {
+        KeptCopy::off(&mut self.copy, move |c| c.stand(why)).await.map_err(unusable)
     }
 
     /// What a second read of kept file `index` gave. On the disk with the
@@ -265,6 +332,12 @@ impl Worker {
             (None, None) => false,
         };
         let unfit: Vec<u32> = copy.files().iter().filter(|(i, f)| !usable || !fits(**i, f.size)).map(|(i, _)| *i).collect();
+        let title_video = match &spec.disc_read {
+            Some(read) if format_of(read.files.iter().map(|f| f.path.as_str())) == DiscFormat::Dvd => {
+                (0..).zip(&read.files).filter(|(_, f)| is_title_video(&f.path)).map(|(index, _)| index).collect()
+            }
+            Some(_) | None => BTreeSet::new(),
+        };
         let (dir, lost) = (copy.dir().to_path_buf(), copy.lost());
         if !unfit.is_empty() {
             let cleaned = tokio::task::spawn_blocking(move || copy.forget(&unfit).map(|()| copy)).await;
@@ -283,6 +356,7 @@ impl Worker {
             one_by_one: spec.title_read.is_some(),
             menu_first: resume.menu_first,
             hold: resume.hold,
+            title_video,
         });
         Ok(())
     }
@@ -363,7 +437,8 @@ impl Worker {
         }
     }
 
-    /// Send everything kept from earlier passes. Files found damaged are
+    /// Send everything kept and not accepted yet, but for what waits for the
+    /// look at the sectors ([`Reading::waits`]). Files found damaged are
     /// forgotten and left to the reader; any other failure ends the pass, as
     /// this. The report gets the reader that made what was accepted.
     pub(super) async fn send_kept_first(
@@ -376,6 +451,9 @@ impl Worker {
         let mut damaged = Vec::new();
         for (index, file) in reading.files() {
             let Some(by) = reading.reader() else { return Err((PassEnd::PassWorkerError, None)) };
+            if reading.accepted.contains_key(&index) || reading.waits(index, file.damage) {
+                continue;
+            }
             if reading.hold {
                 let (dir, map, stop) = (reading.dir.clone(), file.map.clone(), h.cancel.clone());
                 let whole = tokio::task::spawn_blocking(move || KeptCopy::still_whole(&dir, index, &map, &stop)).await;

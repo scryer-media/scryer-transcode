@@ -7,6 +7,7 @@ use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKin
 use scryer_transcode_link::api::{Target, UPLOAD_BLOCK};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::error::ErrorKind;
+use scryer_transcode_link::evidence::{Reread, TitleVerdict};
 use scryer_transcode_link::log::Record;
 use scryer_transcode_link::messages::{DriveSource, EjectReason, EjectRefusal, Notice, PassEnd, PassReport, Push, ReaderAttempt, ReaderPhase, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind, UploadFault, UploadFaultKind, UploadStage};
@@ -14,6 +15,7 @@ use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_testcore::standin::disc_ffmpeg;
 use scryer_transcode_worker::cache::spill_key;
+use scryer_transcode_worker::config::menu_fixture::{DvdTitle, dvd_title_video, dvd_titles_disc};
 use scryer_transcode_worker::config::{FakeGate, FakeReader, KeyHome, MakeMkv, WorkerConfig};
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
@@ -768,6 +770,49 @@ async fn a_dvd_falls_back_to_makemkv() {
             assert_eq!(ends, [(ReaderKind::FreeMkv, PassEnd::PassReaderKeysMissing), (ReaderKind::MakeMkv, PassEnd::PassReaderRegistrationRequired)]);
         }
         bench.finish().await;
+    }
+}
+
+/// A core that asks for nothing to be kept: every reader's DVD is looked at
+/// before any of it goes up, and a bad one is told as it is, read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_is_looked_at_whoever_read_it_and_without_a_kept_read() {
+    let disc = dvd_titles_disc(&[DvdTitle { cells: &[(0, 199)], still: false }], &dvd_title_video(&[100; 2]), &[200]);
+    let files: Vec<(&str, &[u8])> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+    let video = "VIDEO_TS/VTS_01_1.VOB";
+    for kind in [ReaderKind::FreeMkv, ReaderKind::MakeMkv] {
+        for spoiled in [false, true] {
+            let mut reader = FakeReader::new(kind);
+            // FreeMKV says it read all of it, and MakeMKV cannot tell.
+            reader.faults.unknown_damage = kind == ReaderKind::MakeMkv;
+            reader.faults.spoiled = spoiled.then(|| (video.into(), 20 * 2048..30 * 2048));
+            let runs = reader.runs.clone();
+            let bench = Bench::start(&format!("dvd-walked-{kind:?}-{spoiled}"), &files, |cfg| cfg.optical.fake_readers = Some(vec![reader])).await;
+            let read = DiscRead { readers: vec![kind], files: vec![DiscFile { path: video.into(), length: 200 * 2048 }] };
+            let source = bench.fingerprinted().await;
+            bench.core.push(&job("read", source), &[]).await.unwrap();
+            bench.core.wait_taken(LIMIT, "read").await.expect("the job is held");
+            bench.core.push(&pass("read", Some(read)), &[]).await.unwrap();
+            let report = bench
+                .core
+                .wait_for(LIMIT, |e| match e {
+                    Event::Report { job, run: 1, report } if job == "read" => Some(report),
+                    _ => None,
+                })
+                .await
+                .expect("the read's report");
+            let evidence = report.evidence.expect("the evidence");
+            let (end, verdict, reread, unreadable) = if spoiled {
+                let unreadable = vec![Unreadable { index: 0, bytes: Some(10 * 2048) }];
+                (PassEnd::PassDiscUnreadable, TitleVerdict::Damaged, Some(Reread::NotKept), unreadable)
+            } else {
+                (PassEnd::PassDone, TitleVerdict::Vouched, None, vec![])
+            };
+            assert_eq!((report.end, evidence.reread, report.unreadable), (end, reread, unreadable), "{kind:?}: {}", report.detail);
+            assert_eq!(evidence.titles.iter().map(|t| t.verdict).collect::<Vec<_>>(), [verdict]);
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+            bench.finish().await;
+        }
     }
 }
 

@@ -14,6 +14,7 @@ use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
 use scryer_transcode_link::error::ErrorKind;
+use scryer_transcode_link::evidence::{DiscEvidence, FaultFound, FileFinding, Reread, SectorAt, SectorFault, TitleVerdict};
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::menu_clips::{MenuClipsFault, MenuClipsReason};
 use scryer_transcode_link::menu_pages::{
@@ -160,7 +161,12 @@ impl Rig {
         assert_eq!(report.end, PassEnd::PassDone);
         let nav = scryer_transcode_link::navigation::decode(&uploads[0].1).unwrap();
         rig.source.fingerprint = Some(nav.fingerprint);
-        let files = nav.entries.into_iter().filter(|e| e.path.starts_with("BDMV/STREAM/")).map(|e| DiscFile { path: e.path, length: e.length }).collect();
+        let files = nav
+            .entries
+            .into_iter()
+            .filter(|e| e.path.starts_with("BDMV/STREAM/") || e.path.ends_with(".VOB"))
+            .map(|e| DiscFile { path: e.path, length: e.length })
+            .collect();
         rig.spec = spec(PassKind::DiscRead, Some(DiscRead { readers: kinds, files }));
         rig
     }
@@ -723,6 +729,130 @@ async fn a_worse_read_of_a_kept_file_leaves_it_as_good_as_it_was() {
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     assert_eq!(report.accepted, [good(0, &first_data()), good(1, SECOND_DATA), good(2, THIRD_DATA)]);
     rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+const SECTOR: usize = 2048;
+
+/// A DVD of two titles: the first plays sectors 0 to 199, the second 200 to
+/// 299, and none the last 100. Its first video file ends at sector 250.
+fn dvd() -> Vec<(String, Vec<u8>)> {
+    let titles = [&[(0, 99), (100, 199)][..], &[(200, 299)]].map(|cells| menu_fixture::DvdTitle { cells, still: false });
+    menu_fixture::dvd_titles_disc(&titles, &menu_fixture::dvd_title_video(&[100; 4]), &[250, 150])
+}
+
+/// A worker with that DVD and a reader that, as MakeMKV, cannot tell whether
+/// it read a file whole, and leaves these `spoiled` sectors of a file zeroed
+/// in its copies, one entry a copy.
+async fn dvd_rig(tag: &str, spoiled: &[Option<(usize, std::ops::Range<usize>)>], refuse: Option<PassEnd>) -> Rig {
+    let untold = FakeFaults { unknown_damage: true, no_file_events: true, refuse, ..FakeFaults::default() };
+    let mut reader = FakeReader::new(ReaderKind::MakeMkv);
+    let copy = |spoiled: &Option<(usize, std::ops::Range<usize>)>| {
+        let spoiled = spoiled.clone().map(|(n, s)| (format!("VIDEO_TS/VTS_01_{n}.VOB"), (s.start * SECTOR) as u64..(s.end * SECTOR) as u64));
+        FakeFaults { spoiled, refuse: None, ..untold.clone() }
+    };
+    reader.script = spoiled.iter().map(copy).collect();
+    reader.faults = untold;
+    let disc = dvd();
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    Rig::disc(tag, vec![reader], &files, None).await
+}
+
+/// What is said of the DVD's video files, read by that reader, each with this
+/// many unreadable bytes.
+fn dvd_said(unreadable: [Option<u64>; 2]) -> Vec<AcceptedFile> {
+    let video = dvd().into_iter().filter(|(path, _)| path.ends_with(".VOB"));
+    (0..)
+        .zip(video.zip(unreadable))
+        .map(|(index, ((_, bytes), missed))| AcceptedFile {
+            reader: ReaderKind::MakeMkv,
+            unreadable: missed.map(|bytes| FileDamage { bytes: Some(bytes) }),
+            ..good(index, &bytes)
+        })
+        .collect()
+}
+
+fn verdicts(evidence: &DiscEvidence) -> Vec<TitleVerdict> {
+    evidence.titles.iter().map(|t| t.verdict).collect()
+}
+
+/// A DVD's read is vouched for by a look at its sectors, whatever its reader
+/// cannot tell; bad sectors no title plays are no reason against it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_whose_sectors_are_good_is_done() {
+    for (tag, spoiled) in [("dvd-good", vec![]), ("dvd-unplayed", vec![Some((2, 100..110))])] {
+        let rig = dvd_rig(tag, &spoiled, None).await;
+        let (report, _) = rig.run("one", DAY).await;
+        assert_eq!((report.end, rig.reads()), (PassEnd::PassDone, 1), "{}", report.detail);
+        let evidence = report.evidence.as_ref().expect("the evidence");
+        assert_eq!((verdicts(evidence), evidence.reread), (vec![TitleVerdict::Vouched; 2], None));
+        assert_eq!(evidence.files.iter().map(|f| f.finding).collect::<Vec<_>>(), [FileFinding::Vouched; 2]);
+        assert!(report.unreadable.is_empty() && report.accepted.iter().all(|f| f.unreadable.is_none()), "{:?}", report.accepted);
+        rig.end().await;
+    }
+}
+
+/// A failed check has the disc read once more in the same pass, and the new
+/// bytes take the bad ones' place before the core has any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_whose_check_fails_is_mended_by_one_more_read() {
+    let rig = dvd_rig("dvd-mended", &[Some((1, 20..30))], None).await;
+    let (report, _) = rig.run("one", DAY).await;
+    assert_eq!((report.end, rig.reads()), (PassEnd::PassDone, 2), "{}", report.detail);
+    let evidence = report.evidence.as_ref().expect("the evidence");
+    assert_eq!((verdicts(evidence), evidence.reread), (vec![TitleVerdict::Vouched; 2], Some(Reread::Replaced)));
+    assert_eq!(report.tried.iter().map(|t| t.end).collect::<Vec<_>>(), [PassEnd::PassDone]);
+    assert_eq!(report.accepted, dvd_said([None; 2]));
+    assert_eq!(rig.said(2), dvd_said([None; 2]).into_iter().map(Some).collect::<Vec<_>>());
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// The one more read comes out the same, or cannot be done: what the check
+/// found stands, the files go up as they are, and there is no third read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_that_stays_bad_is_told_where_and_read_no_third_time() {
+    let bad = Some((1, 20..30));
+    let cases = [
+        ("dvd-same", vec![bad.clone(), bad.clone()], None, Reread::Same),
+        ("dvd-not-again", vec![bad], Some(PassEnd::PassReaderReadError), Reread::ReaderFailed),
+    ];
+    for (tag, spoiled, refuse, came) in cases {
+        let rig = dvd_rig(tag, &spoiled, refuse).await;
+        let (report, _) = rig.run("one", DAY).await;
+        assert_eq!((report.end, rig.reads()), (PassEnd::PassDiscUnreadable, 2), "{tag}: {}", report.detail);
+        let evidence = report.evidence.as_ref().expect("the evidence");
+        assert_eq!((verdicts(evidence), evidence.reread), (vec![TitleVerdict::Damaged, TitleVerdict::Vouched], Some(came)), "{tag}");
+        assert_eq!(evidence.titles[0].faults, [FaultFound { kind: SectorFault::ZeroFilled, sectors: 10, first: SectorAt { file: 0, sector: 20 } }]);
+        assert_eq!(report.unreadable, [Unreadable { index: 0, bytes: Some(10 * SECTOR as u64) }]);
+        let damage: Vec<_> = report.accepted.iter().map(|f| f.unreadable).collect();
+        assert_eq!(damage, [Some(FileDamage { bytes: Some(10 * SECTOR as u64) }), None]);
+        rig.end().await;
+    }
+}
+
+/// The disc's one more read is owed by the next pass when this one could not
+/// do it, and that is not asked for twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_cancelled_in_the_one_more_read_leaves_it_to_the_next() {
+    let gate = FakeGate { path: "VIDEO_TS/VTS_01_1.VOB".into(), reached: Arc::default(), open: Arc::default() };
+    let bad = ("VIDEO_TS/VTS_01_1.VOB".to_owned(), 20 * SECTOR as u64..30 * SECTOR as u64);
+    let untold = FakeFaults { unknown_damage: true, no_file_events: true, ..FakeFaults::default() };
+    let mut reader = FakeReader::new(ReaderKind::MakeMkv);
+    let spoiled = FakeFaults { spoiled: Some(bad), ..untold.clone() };
+    reader.script = vec![spoiled.clone(), FakeFaults { gate: Some(gate.clone()), ..untold.clone() }, spoiled];
+    reader.faults = untold;
+    let disc = dvd();
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    let rig = Rig::disc("dvd-owed", vec![reader], &files, None).await;
+    rig.push("one", DAY).await;
+    tokio::time::timeout(LIMIT, gate.reached.notified()).await.expect("the disc is read once more");
+    rig.core.push(&Push::Cancel { job: "one".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "one").await.expect("the drive is free");
+    // The good file goes up at once, the bad one with what the read found.
+    let (report, _) = rig.run("two", DAY).await;
+    assert_eq!((report.end, rig.reads()), (PassEnd::PassDiscUnreadable, 3), "{}", report.detail);
+    assert_eq!(report.evidence.as_ref().and_then(|e| e.reread), Some(Reread::Same));
     rig.end().await;
 }
 

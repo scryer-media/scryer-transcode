@@ -325,13 +325,11 @@ mod fetching {
     use crate::DiscFolder;
     use crate::decrypt::{Decrypting, Decryptor, DriveFault, OpenFault, RangeFault, UNIT};
     use crate::device_folder::Folder;
+    use crate::dvd_sectors::{SECTOR, is_scrambled, navigation_pack};
     use crate::menu::{MenuFiles, Streams, menu_files};
     use crate::navigation;
     use crate::reader::format_of;
     use crate::reader::image::Span;
-
-    /// A DVD's sector, and the pack that fills one.
-    const SECTOR: usize = 2048;
 
     /// The most sectors a drive may refuse while a DVD's menu is looked for:
     /// 128 MiB of cells that show no button. [`super::super::FETCH_STEP_BOUND`]
@@ -386,25 +384,6 @@ mod fetching {
             };
             Ok(self.at)
         }
-    }
-
-    /// Whether any pack of a DVD's `sectors` is scrambled: a packet of video,
-    /// sound or subpictures whose scrambling bits are set. The navigation
-    /// packs of a scrambled file are clear.
-    fn scrambled(sectors: &[u8]) -> bool {
-        sectors.as_chunks::<SECTOR>().0.iter().any(|pack| {
-            let kind = pack[17];
-            pack[..4] == [0, 0, 1, 0xba] && pack[14..17] == [0, 0, 1] && (kind == 0xbd || (0xc0..=0xef).contains(&kind)) && pack[20] & 0x30 != 0
-        })
-    }
-
-    /// The presentation control data of `sector`, a DVD's navigation pack in
-    /// the one form a disc has it.
-    fn navigation_pack(sector: &[u8]) -> Option<&[u8]> {
-        // The pack, its system header and the packet the data is in.
-        let at = |from: usize, bytes: &[u8]| sector.get(from..from + bytes.len()) == Some(bytes);
-        let pack = at(0, &[0, 0, 1, 0xba]) && sector.get(4).is_some_and(|b| b >> 6 == 1) && sector.get(13).is_some_and(|b| b & 7 == 0);
-        (pack && at(14, &[0, 0, 1, 0xbb, 0, 18]) && at(0x26, &[0, 0, 1, 0xbf, 0x03, 0xd4, 0])).then(|| sector.get(0x2d..)).flatten()
     }
 
     /// Whether a navigation pack's `data` highlights buttons. The menu's
@@ -826,7 +805,7 @@ mod fetching {
                 while to.length < wanted {
                     let (at, n) = (to.length, usize::try_from(wanted - to.length).unwrap_or(usize::MAX).min(piece.len()));
                     self.disc.read(path, at, &mut piece[..n]).map_err(|fault| self.failed(path, fault))?;
-                    if scrambled(&piece[..n]) {
+                    if piece[..n].as_chunks().0.iter().any(is_scrambled) {
                         let io = IoFault { kind: IoFaultKind::CopyProtected, code: None };
                         self.tell_of(path, NavigationFaultKind::FileNotRead, Some(at), Some(io));
                         return Err(MenuClipsFault::Scrambled);

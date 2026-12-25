@@ -972,6 +972,13 @@ pub struct PassReport {
     /// checks ([`crate::kept_title::TitleUse::phases`]), in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<crate::kept_title::PhaseFound>,
+    /// With a whole-disc read of a DVD whose reader ended done: what the
+    /// sectors the disc's titles play were found to be. It is already in
+    /// `unreadable`, which no longer lists a file found good whose reader could
+    /// not tell. `None` for other passes, and for a read kept by a worker that
+    /// did not look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::evidence::DiscEvidence>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -1259,6 +1266,9 @@ impl PassReport {
         }
         if let Some(title) = &self.title {
             title.validate()?;
+        }
+        if let Some(evidence) = &self.evidence {
+            evidence.validate()?;
         }
         if self.phases.len() > crate::kept_title::MAX_TITLE_TRACKS {
             return bad("too many audio phases".into());
@@ -2040,6 +2050,7 @@ mod tests {
             menu_pages: None,
             title: None,
             phases: vec![],
+            evidence: None,
         }
     }
 

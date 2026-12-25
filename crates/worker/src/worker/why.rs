@@ -189,6 +189,9 @@ pub(super) enum Why {
     /// Another read of the disc gave other bytes for `count` of `of` files,
     /// the first of them `index`.
     ReadsDisagree { index: u32, count: usize, of: usize },
+    /// Sectors a title plays failed their check in `count` of `of` files, the
+    /// first of them `index`; the disc is to be read once more.
+    SectorsBad { index: u32, count: usize, of: usize },
     /// The disc is not the job's any more; the reader had ended `before`.
     Disc { before: PassEnd },
     /// The title's MKV is, or by MakeMKV's estimate would be, over the cap.
@@ -234,6 +237,9 @@ impl fmt::Display for Why {
             Self::Unvouched { count } => write!(f, "every file was sent; MakeMKV cannot vouch for {count} of them"),
             Self::ReadsDisagree { index, count, of } => {
                 write!(f, "every file was sent; two reads of the disc gave other bytes for {count} of {of} files, first listed file {index}")
+            }
+            Self::SectorsBad { index, count, of } => {
+                write!(f, "sectors its titles play failed their check in {count} of {of} files, first listed file {index}; the disc is to be read once more")
             }
             Self::Disc { before } => write!(f, "the disc is no longer the one this job reads; the reader had ended {}", before.code()),
             Self::TooLarge { bytes, max, estimate: true } => write!(f, "MakeMKV estimates {bytes} bytes and at most {max} were asked for"),
@@ -300,6 +306,9 @@ impl Why {
             Self::Unvouched { count } => ReadCause { count: Some(counted(*count)), ..of(ReadCauseKind::Damaged) },
             Self::ReadsDisagree { index, count, of: all } => {
                 ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::ReadsDisagree) }
+            }
+            Self::SectorsBad { index, count, of: all } => {
+                ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::Damaged) }
             }
             Self::Disc { before } => ReadCause { before: Some(*before), ..of(ReadCauseKind::DiscNotHeld) },
             Self::TooLarge { bytes, max, estimate } => {
@@ -601,6 +610,7 @@ mod tests {
             (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
             (Why::Unvouched { count: 2 }, ReadCause { count: Some(2), ..of(ReadCauseKind::Damaged) }),
+            (Why::SectorsBad { index: 3, count: 1, of: 4 }, ReadCause { file: Some(3), count: Some(1), of: Some(4), ..of(ReadCauseKind::Damaged) }),
             (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
             (
                 Why::TooLarge { bytes: 9, max: 8, estimate: true },

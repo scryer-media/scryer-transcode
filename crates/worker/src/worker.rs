@@ -255,6 +255,7 @@ fn unfinished(end: PassEnd) -> PassReport {
         menu_pages: None,
         title: None,
         phases: vec![],
+        evidence: None,
     }
 }
 
@@ -1992,6 +1993,7 @@ impl Worker {
                 menu_pages: None,
                 title: None,
                 phases: vec![],
+                evidence: None,
             },
         };
         let stuck = h.stuck.locked().take();
@@ -2185,6 +2187,7 @@ impl Worker {
             menu_pages: None,
             title: None,
             phases: vec![],
+            evidence: None,
         }
     }
 

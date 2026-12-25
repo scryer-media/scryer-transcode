@@ -846,6 +846,7 @@ dependencies = [
  "scryer-matroska-join",
  "scryer-transcode-link",
  "scryer-transcode-menu",
+ "scryer-transcode-optical",
  "scryer-transcode-worker",
  "serde_json",
  "tokio",

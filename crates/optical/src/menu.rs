@@ -95,6 +95,25 @@ pub fn menu_files(navigation: &Navigation<'_>, streams: &mut dyn Streams, langua
     }
 }
 
+/// No stream file is here.
+struct NoStreams;
+
+impl Streams for NoStreams {
+    fn ready(&mut self, _: &str) -> bool {
+        false
+    }
+    fn read_at(&mut self, _: &str, _: u64, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+}
+
+/// The disc's titles as its `navigation` alone tells them, whatever its
+/// stream files hold. `None` when it is no disc mediaprobe knows.
+pub(crate) fn probe_navigation(navigation: &Navigation<'_>) -> Option<mediaprobe::DiscMetadata> {
+    let mut disc = Disc { navigation, streams: &mut NoStreams, opened: BTreeSet::new(), needs: BTreeSet::new() };
+    mediaprobe::probe_disc_folder(&mut disc, mediaprobe::DiscSelection::default(), &mediaprobe::ProbeOptions::default()).disc
+}
+
 fn stream(path: &str) -> bool {
     scryer_transcode_command::disc_stream_file(path)
 }

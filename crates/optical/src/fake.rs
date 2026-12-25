@@ -3,7 +3,8 @@
 //! Poll only the root's identity, never the disc's contents.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -229,6 +230,8 @@ pub struct FakeFaults {
     pub rewritten: Option<String>,
     /// Write this file with its first byte wrong and say nothing of it.
     pub altered: Option<String>,
+    /// Leave zeroes in this range of this file and say nothing of it.
+    pub spoiled: Option<(String, Range<u64>)>,
     /// Write every file name in lower case, as MakeMKV does, its folders
     /// as they are, and name the files so in its events and results.
     pub lower_case: bool,
@@ -349,6 +352,7 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
             }
         }
         let altered = faults.altered.as_deref() == Some(path.as_str());
+        let spoiled = faults.spoiled.clone().filter(|(p, _)| *p == path).map(|(_, range)| range);
         if damaged > 0 {
             events.send(ReaderEvent::Suspect(Suspect::File(written.clone())));
         }
@@ -363,6 +367,9 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
             })?;
             if wrong || altered {
                 first_byte(&source, &target, |b| !b).map_err(|_| PassEnd::PassReaderFailed)?;
+            }
+            if let Some(range) = spoiled {
+                zeroes(&target, range).map_err(|_| PassEnd::PassReaderFailed)?;
             }
             if short {
                 let file = std::fs::OpenOptions::new().write(true).open(&target).map_err(|_| PassEnd::PassReaderFailed)?;
@@ -416,6 +423,13 @@ fn first_byte(source: &Path, target: &Path, change: impl Fn(u8) -> u8) -> std::i
     let mut byte = [0];
     fs::File::open(source)?.read_exact(&mut byte)?;
     fs::OpenOptions::new().write(true).open(target)?.write_all(&[change(byte[0])])
+}
+
+/// Fill `range` of `target` with zeroes.
+fn zeroes(target: &Path, range: Range<u64>) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(target)?;
+    file.seek(SeekFrom::Start(range.start))?;
+    std::io::copy(&mut std::io::repeat(0).take(range.end.saturating_sub(range.start)), &mut file).map(|_| ())
 }
 
 /// Copy as FreeMKV does: into `<name>.partial`, renamed when complete.

@@ -12,7 +12,10 @@ repository.workspace = true
 [features]
 # Synthetic directories are only available in explicit test builds. An
 # optimized build with this feature does not compile.
-optical-fake = []
+optical-fake = ["fixtures"]
+# The synthetic discs alone, which are bytes and touch no drive: a fuzz target
+# is an optimized build.
+fixtures = []
 
 [dependencies]
 blake3 = { workspace = true }
