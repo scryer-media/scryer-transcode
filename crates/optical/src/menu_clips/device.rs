@@ -1,6 +1,6 @@
 //! What the helper needs of the system it runs on: the drive opened to be
-//! read, the disc's navigation as the worker took it, and a file of its own
-//! to write.
+//! read, the disc's navigation as the worker took it, and files of its own
+//! to write and read again.
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -125,7 +125,7 @@ mod linux {
 
     /// A new file only this user may read.
     pub(in super::super) fn create(path: &Path) -> io::Result<File> {
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+        OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)
     }
 }
 
@@ -188,10 +188,10 @@ mod windows {
         Mounted { volume: Tree { root: PathBuf::from(root) }, disc }
     }
 
-    /// A new file nobody else opens while it is written. It lies in the
+    /// A new file nobody else opens while it is open here. It lies in the
     /// run's folder, whose access it has.
     pub(in super::super) fn create(path: &Path) -> io::Result<File> {
-        OpenOptions::new().write(true).create_new(true).share_mode(0).open(path)
+        OpenOptions::new().read(true).write(true).create_new(true).share_mode(0).open(path)
     }
 }
 

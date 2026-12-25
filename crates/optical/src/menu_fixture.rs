@@ -110,6 +110,11 @@ fn segment(kind: u8, body: &[u8]) -> Vec<u8> {
 
 /// The menu's clip, its one button at `x`.
 pub fn menu_clip(x: u16) -> Vec<u8> {
+    long_menu_clip(x, 1)
+}
+
+/// [`menu_clip`], going on for `units` of 6144 bytes.
+pub fn long_menu_clip(x: u16, units: usize) -> Vec<u8> {
     let mut button = Vec::new();
     button.extend([0, 1, 0, 0, 0]);
     button.extend(x.to_be_bytes());
@@ -140,7 +145,7 @@ pub fn menu_clip(x: u16) -> Vec<u8> {
     let mut object = vec![0, 1, 0, 0xc0];
     object.extend(&(picture.len() as u32 - 3).to_be_bytes()[1..]);
     object.extend(&picture[3..]);
-    clip(&[segment(0x18, &composition), segment(0x14, &[0, 0, 1, 235, 128, 128, 255]), segment(0x15, &object), segment(0x80, &[])], 1)
+    clip(&[segment(0x18, &composition), segment(0x14, &[0, 0, 1, 235, 128, 128, 255]), segment(0x15, &object), segment(0x80, &[])], units)
 }
 
 /// A clip of whole units, at least `units`: sixteen null packets, each
@@ -222,6 +227,17 @@ pub fn dvd_menu(x: u16) -> Vec<u8> {
     picture.extend(&unit[2..]);
     let mut bytes = dvd_navigation(Some(x));
     bytes.extend(dvd_pack(&[(0xbd, picture)]));
+    bytes
+}
+
+/// `clear` as a protected DVD has it: past its first 128 bytes, every pack of
+/// the picture is scrambled. Navigation packs never are.
+pub fn scrambled(clear: &[u8]) -> Vec<u8> {
+    let mut bytes = clear.to_vec();
+    for pack in bytes.as_chunks_mut::<SECTOR>().0.iter_mut().filter(|pack| pack[17] == 0xbd) {
+        pack[20] |= 0x10;
+        pack[128..].iter_mut().for_each(|b| *b ^= 0x5a);
+    }
     bytes
 }
 

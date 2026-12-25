@@ -52,9 +52,10 @@ use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing, Registra
 use scryer_transcode_link::menu_clips::MenuClipsFault;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::titles::TitleOutcome;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::menu_clips::FetchEnd;
+use crate::menu_clips::{FetchEnd, ImageExit};
 
 use super::child::{Ran, Recording, reader_command, run};
 use super::image::{self, ImageFault, Stopped};
@@ -357,34 +358,75 @@ impl MakeMkv {
 /// written.
 const IMAGE_LOOK: Duration = Duration::from_millis(250);
 
+/// Why an image that is being written is waited for no more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Enough,
+    TimedOut,
+    Stalled,
+}
+
+/// Wait until what `length` tells is `reach`: for `bound` at most, and no
+/// longer than `stall` without a byte more. `written` hears each length.
+async fn grown<L: Future<Output = u64>>(
+    length: impl Fn() -> L,
+    reach: u64,
+    (bound, stall): (Duration, Duration),
+    written: &(dyn Fn(u64) + Send + Sync),
+) -> Waited {
+    let started = Instant::now();
+    let (mut most, mut since) = (0, started);
+    loop {
+        let bytes = length().await;
+        written(bytes);
+        let now = Instant::now();
+        if bytes > most {
+            (most, since) = (bytes, now);
+        }
+        if bytes >= reach {
+            return Waited::Enough;
+        } else if now - started >= bound {
+            return Waited::TimedOut;
+        } else if now - since >= stall {
+            return Waited::Stalled;
+        }
+        tokio::time::sleep(IMAGE_LOOK).await;
+    }
+}
+
 impl MakeMkv {
     /// The start of a DVD's decrypted image at `to`, at least `reach` bytes
     /// of it: the backup a read makes, stopped once it holds them. Its bytes
-    /// lie where the disc has them and are written in order. The end of its
-    /// standard error comes with the result.
+    /// lie where the disc has them and are written in order. It is stopped
+    /// after the first of `bounds`, and once it did not grow for the second.
+    /// `written` hears how long the image is, each [`IMAGE_LOOK`].
     pub(crate) async fn start_of_image(
         &self,
         drive: &DriveTarget,
         to: &Path,
         reach: u64,
-        bound: Duration,
+        bounds: (Duration, Duration),
+        written: &(dyn Fn(u64) + Send + Sync),
         cancel: &CancellationToken,
-    ) -> (Result<(), FetchEnd>, String) {
+    ) -> ImageRun {
         let (home, source) = self.registration();
         if source == Registration::None {
-            return (Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)), String::new());
+            return ImageRun { result: Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)), exit: ImageExit::NotStarted, said: String::new() };
         }
         let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
         let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
         let listing_cmd = reader_command(&self.executable, &listing_args, &env, false);
         let index = match drive_index(listing_cmd, Recording::of(to, &drive.drive), cancel, drive.device.as_os_str(), LISTING_BOUND).await {
             Ok(index) => index,
-            Err(ended) if cancel.is_cancelled() => return (Err(FetchEnd::Pass(PassEnd::PassCancelled)), ended.said),
-            Err(ended) => return (Err(FetchEnd::Fault(MenuClipsFault::OpenFailed)), ended.said),
+            Err(ended) if cancel.is_cancelled() => {
+                return ImageRun { result: Err(FetchEnd::Pass(PassEnd::PassCancelled)), exit: ImageExit::Cancelled, said: ended.said };
+            }
+            Err(ended) => return ImageRun { result: Err(FetchEnd::Fault(MenuClipsFault::OpenFailed)), exit: ImageExit::NoDrive, said: ended.said },
         };
-        let held = || async { tokio::fs::metadata(to).await.is_ok_and(|image| image.is_file() && image.len() >= reach) };
+        let length = || async { tokio::fs::metadata(to).await.ok().filter(|image| image.is_file()).map_or(0, |image| image.len()) };
         let mut said = Said::default();
         let stop = cancel.child_token();
+        let mut waited = None;
         let (ran, stderr) = {
             let backup = run(reader_command(&self.executable, &backup_args(index, to), &env, false), Recording::of(to, &drive.drive), &stop, |line| {
                 if !line.starts_with("PRG") {
@@ -392,32 +434,47 @@ impl MakeMkv {
                 }
             });
             tokio::pin!(backup);
-            let enough = async {
-                while !held().await {
-                    tokio::time::sleep(IMAGE_LOOK).await;
-                }
-            };
             tokio::select! {
                 ran = &mut backup => ran,
-                _ = tokio::time::timeout(bound, enough) => {
+                over = grown(length, reach, bounds, written) => {
+                    waited = Some(over);
                     stop.cancel();
                     backup.await
                 }
             }
         };
-        let result = if cancel.is_cancelled() {
-            Err(FetchEnd::Pass(PassEnd::PassCancelled))
-        } else if held().await {
-            Ok(())
+        let (result, exit) = if cancel.is_cancelled() {
+            (Err(FetchEnd::Pass(PassEnd::PassCancelled)), ImageExit::Cancelled)
+        } else if length().await >= reach {
+            (Ok(()), ImageExit::Enough)
         } else {
-            Err(FetchEnd::Fault(match (ran, said.end) {
+            let stalled = waited == Some(Waited::Stalled);
+            let exit = match &ran {
+                Ran::Exited(status) => ImageExit::Exited(status.and_then(|status| status.code())),
+                Ran::Cancelled if stalled => ImageExit::Stalled,
+                Ran::Cancelled => ImageExit::TimedOut,
+                Ran::NotStarted => ImageExit::NotStarted,
+                Ran::Overlong => ImageExit::Overlong,
+            };
+            let fault = match (ran, said.end) {
                 (_, Some(PassEnd::PassReaderCannotOpen)) => MenuClipsFault::OpenFailed,
+                (Ran::Cancelled, _) if stalled => MenuClipsFault::Stalled,
                 (Ran::Cancelled, _) => MenuClipsFault::TimedOut,
                 (Ran::Exited(_) | Ran::Overlong | Ran::NotStarted, _) => MenuClipsFault::DecryptFailed,
-            }))
+            };
+            (Err(FetchEnd::Fault(fault)), exit)
         };
-        (result, stderr)
+        ImageRun { result, exit, said: stderr }
     }
+}
+
+/// How an image's writing went.
+pub(crate) struct ImageRun {
+    /// Whether it holds enough.
+    pub(crate) result: Result<(), FetchEnd>,
+    pub(crate) exit: ImageExit,
+    /// The end of MakeMKV's standard error.
+    pub(crate) said: String,
 }
 
 /// How long a title scan may take once the drive is named: it opens the
@@ -1068,6 +1125,55 @@ fn tree(into: &Path) -> Option<Vec<FileResult>> {
 mod tests {
     use super::*;
     use crate::reader::test_support::{stand_in, target};
+
+    /// By the runtime's own clock, which runs only while all wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_image_is_waited_for_while_it_grows() {
+        use crate::menu_clips::IMAGE_STALL;
+        const HOUR: Duration = Duration::from_secs(3600);
+        const MINUTE: Duration = Duration::from_secs(60);
+        // A byte a second, but none between two times.
+        let wait = async |reach: u64, bound: Duration, (from, to): (Duration, Duration)| {
+            let started = Instant::now();
+            let length = || {
+                let at = started.elapsed();
+                std::future::ready((if at < from { at } else { from + at.saturating_sub(to) }).as_secs())
+            };
+            let heard = std::sync::atomic::AtomicU64::new(0);
+            let over = grown(length, reach, (bound, IMAGE_STALL), &|bytes| heard.store(bytes, std::sync::atomic::Ordering::Relaxed)).await;
+            (over, started.elapsed().as_secs(), heard.into_inner())
+        };
+        let never = (HOUR * 9, HOUR * 9);
+        assert_eq!(wait(4000, HOUR * 2, never).await, (Waited::Enough, 4000, 4000), "over an hour, all of it growing");
+        assert_eq!(wait(4000, HOUR, never).await, (Waited::TimedOut, 3600, 3600));
+        // Nine minutes at bad sectors, then on.
+        assert_eq!(wait(4000, HOUR * 2, (MINUTE * 5, MINUTE * 14)).await, (Waited::Enough, 4540, 4000));
+        // At the next look past ten minutes after its last byte.
+        assert_eq!(wait(4000, HOUR * 2, (MINUTE * 5, HOUR * 9)).await, (Waited::Stalled, 900, 300));
+        // It never began.
+        assert_eq!(wait(4000, HOUR * 2, (Duration::ZERO, HOUR * 9)).await, (Waited::Stalled, 600, 0));
+    }
+
+    /// MakeMKV that writes no more is stopped, and that is told apart from
+    /// time that ran out.
+    #[tokio::test]
+    async fn an_image_that_does_not_grow_is_stopped() {
+        const LONG: Duration = Duration::from_secs(100_000);
+        const SHORT: Duration = Duration::from_millis(1);
+        let listing = "echo 'DRV:0,2,999,12,\"DRIVE\",\"DISC\",\"/dev/sr-synthetic-fixture\"'";
+        let script = format!("case \"$*\" in *disc:9999*) {listing}\nexit 0;; esac\nfor into; do :; done\nprintf part > \"$into\"\nexec sleep 100000\n");
+        for (name, bounds, fault, exit) in [
+            ("image-stalled", (LONG, SHORT), MenuClipsFault::Stalled, ImageExit::Stalled),
+            ("image-late", (SHORT, LONG), MenuClipsFault::TimedOut, ImageExit::TimedOut),
+        ] {
+            let (dir, exe) = stand_in(name, &script);
+            let (makemkv, drive, image, cancel) = (titles_adapter(&dir, &exe), target(), dir.join("image"), CancellationToken::new());
+            let ran = makemkv.start_of_image(&drive, &image, 4096, bounds, &|_| {}, &cancel);
+            let ran = tokio::time::timeout(Duration::from_secs(120), ran).await.expect("it is stopped");
+            assert_eq!((ran.result, ran.exit), (Err(FetchEnd::Fault(fault)), exit), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     fn registered_home(dir: &Path) -> PathBuf {
         let home = dir.join("home");

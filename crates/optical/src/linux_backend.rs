@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mediaprobe::DiscReader;
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
 use scryer_transcode_link::messages::{EjectRefusal, PassEnd};
+use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind as Fault};
 use tokio::sync::watch;
 
 use crate::device_folder::Folder;
 use crate::linux::{self, Access, DriveOps, Media, Tray};
 use crate::reader::DriveTarget;
-use crate::{DiscFolder, DriveBackend, Inventory};
+use crate::{DiscFolder, DriveBackend, Inventory, Unread};
 
 struct Linux {
     allowed: HashSet<PathBuf>,
@@ -105,13 +106,14 @@ fn describe(id: String, media: Option<Media>) -> Drive {
     drive
 }
 
-fn read_error(error: io::Error) -> PassEnd {
-    match error.kind() {
+fn read_error(kind: Fault, error: &io::Error) -> Unread {
+    let end = match error.kind() {
         io::ErrorKind::FileTooLarge => PassEnd::PassDiscTooLarge,
         io::ErrorKind::PermissionDenied => PassEnd::PassReaderUnavailable,
         io::ErrorKind::NotFound => PassEnd::PassDiscRemoved,
         _ => PassEnd::PassDiscUnreadable,
-    }
+    };
+    Unread::new(end, kind).by(error)
 }
 
 impl Linux {
@@ -157,38 +159,42 @@ impl DriveBackend for Linux {
         self.changes.subscribe()
     }
 
-    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, PassEnd> {
-        let device = self.devices().find(|d| d.id == drive).ok_or(PassEnd::PassDiscRemoved)?;
-        let current = describe(device.id.clone(), Some(self.media(&device).map_err(read_error)?));
+    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, Unread> {
+        let device = self.devices().find(|d| d.id == drive).ok_or_else(crate::gone)?;
+        let current = describe(device.id.clone(), Some(self.media(&device).map_err(|e| read_error(Fault::MediaNotRead, &e))?));
         if current.state == DriveState::Empty {
-            return Err(PassEnd::PassDiscRemoved);
+            return Err(Unread::new(PassEnd::PassDiscRemoved, Fault::NoDisc));
         }
         if current.generation != generation {
-            return Err(PassEnd::PassDiscChanged);
+            return Err(Unread::new(PassEnd::PassDiscChanged, Fault::OtherDisc));
         }
         if current.state != DriveState::Ready {
-            return Err(PassEnd::PassReaderUnavailable);
+            let fault = NavigationFault { state: Some(current.state), ..NavigationFault::new(Fault::DriveNotReady) };
+            return Err(Unread { end: PassEnd::PassReaderUnavailable, fault: Some(fault) });
         }
-        let file = File::open(&device.device).map_err(read_error)?;
-        if !file.metadata().map_err(read_error)?.file_type().is_block_device() {
-            return Err(PassEnd::PassReaderUnavailable);
+        let not_opened = |e: io::Error| read_error(Fault::DeviceNotOpened, &e);
+        let file = File::open(&device.device).map_err(not_opened)?;
+        if !file.metadata().map_err(not_opened)?.file_type().is_block_device() {
+            return Err(Unread::new(PassEnd::PassReaderUnavailable, Fault::NotABlockDevice));
         }
-        let reader = DiscReader::open(file, 0);
+        let reader = DiscReader::open(file, 0).map_err(|e| read_error(Fault::FileSystemNotRead, &e));
         // A swap during filesystem traversal can look like a parse failure.
-        let after = self.media(&device).map_err(read_error)?;
+        // The end is then the swap's, and what is told is what failed.
+        let failed = || reader.as_ref().err().and_then(|unread| unread.fault.clone());
+        let after = self.media(&device).map_err(|e| read_error(Fault::MediaNotRead, &e).after(failed()))?;
         if after.present == Some(false) {
-            return Err(PassEnd::PassDiscRemoved);
+            return Err(Unread::new(PassEnd::PassDiscRemoved, Fault::NoDisc).after(failed()));
         }
         if after.generation != generation {
-            return Err(PassEnd::PassDiscChanged);
+            return Err(Unread::new(PassEnd::PassDiscChanged, Fault::OtherDisc).after(failed()));
         }
-        Ok(Box::new(Folder(Rc::new(RefCell::new(reader.map_err(read_error)?)))))
+        Ok(Box::new(Folder(Rc::new(RefCell::new(reader?)))))
     }
 
-    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
-        let device = self.devices().find(|d| d.id == drive).ok_or(PassEnd::PassDiscRemoved)?;
-        let current = describe(device.id.clone(), Some(self.media(&device).map_err(read_error)?));
-        crate::disc_end(&current, generation)?;
+    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, Unread> {
+        let device = self.devices().find(|d| d.id == drive).ok_or_else(crate::gone)?;
+        let current = describe(device.id.clone(), Some(self.media(&device).map_err(|e| read_error(Fault::MediaNotRead, &e))?));
+        crate::disc_end(&current, generation, None)?;
         Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic, listed_bytes: 0, listed: Vec::new() })
     }
 
@@ -303,9 +309,9 @@ mod tests {
         let bytes = crate::iso_fixture::iso(&[(index, b"INDX0200".to_vec()), (stream, vec![7; 4096]), (unrelated, vec![1])]);
         let disc = DiscReader::open(io::Cursor::new(bytes), 0).unwrap();
         let folder = Folder(Rc::new(RefCell::new(disc)));
-        assert_eq!(folder.list(&|| true), Err(PassEnd::PassCancelled));
+        assert_eq!(folder.list(&|| true), Err(PassEnd::PassCancelled.into()));
         for path in [stream, unrelated, "../BDMV/INDEX.BDMV"] {
-            assert!(matches!(folder.read(path), Err(PassEnd::PassRefused)));
+            assert_eq!(folder.read(path).err(), Some(Unread::new(PassEnd::PassRefused, Fault::FileNotNavigation).at(path)));
         }
         let mut first = folder.read(index).unwrap();
         let mut prefix = [0; 4];
@@ -321,7 +327,22 @@ mod tests {
         first.read_exact(&mut prefix).unwrap();
         assert_eq!(&prefix, b"0200");
         assert_eq!(first.read(&mut prefix).unwrap(), 0);
-        assert_eq!(crate::navigation::encode(&folder, Some([0; 32]), &|| false), Err(PassEnd::PassDiscChanged));
+        assert_eq!(crate::navigation::encode(&folder, Some([0; 32]), &|| false), Err(Unread::new(PassEnd::PassDiscChanged, Fault::FingerprintDiffers)));
+    }
+
+    #[test]
+    fn a_device_error_keeps_its_end_and_says_what_failed() {
+        use scryer_transcode_link::navigation_fault::IoFaultKind;
+        for (code, end, kind) in [
+            (libc::EACCES, PassEnd::PassReaderUnavailable, IoFaultKind::PermissionDenied),
+            (libc::ENOENT, PassEnd::PassDiscRemoved, IoFaultKind::NotFound),
+            (libc::EIO, PassEnd::PassDiscUnreadable, IoFaultKind::DeviceError),
+        ] {
+            let unread = read_error(Fault::DeviceNotOpened, &io::Error::from_raw_os_error(code));
+            let fault = unread.fault.unwrap();
+            assert_eq!((unread.end, fault.kind), (end, Fault::DeviceNotOpened));
+            assert_eq!(fault.io.map(|io| (io.kind, io.code)), Some((kind, Some(code))));
+        }
     }
 
     #[test]

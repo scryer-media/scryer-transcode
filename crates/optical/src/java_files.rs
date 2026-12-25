@@ -13,7 +13,10 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use mediaprobe::DiscReader;
-use scryer_transcode_link::menu_pages::MenuPagesFault;
+use scryer_transcode_link::menu_pages::{MenuPagesFault, NoPage};
+use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind};
+
+use crate::unread::io_fault;
 
 /// The longest one.
 const MAX_FILE_BYTES: u64 = 64 << 20;
@@ -68,6 +71,12 @@ fn fits(count: usize, lengths: impl Iterator<Item = u64>) -> bool {
     })
 }
 
+/// The file at `path`, `length` long, could not be read; `at` how far it was.
+fn unread(path: &str, length: u64, at: Option<u64>, error: &io::Error) -> NoPage {
+    let fault = NavigationFault { length: Some(length), offset: at, io: Some(io_fault(error)), ..NavigationFault::new(NavigationFaultKind::FileNotRead) };
+    NoPage { fault: MenuPagesFault::FileUnreadable, file: Some(fault.naming(path)) }
+}
+
 /// The files of `disc` to copy, from its list alone; `None` when it has no
 /// Java menu. More or longer ones than are taken are refused before any is
 /// read.
@@ -89,7 +98,7 @@ pub(crate) fn listed<R: Read + Seek>(disc: &RefCell<DiscReader<R>>) -> Option<Re
     not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
     allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
 )]
-pub(crate) fn copy<R: Read + Seek>(disc: &RefCell<DiscReader<R>>, files: &[(String, u64)], out: &mut impl Write) -> Result<(), MenuPagesFault> {
+pub(crate) fn copy<R: Read + Seek>(disc: &RefCell<DiscReader<R>>, files: &[(String, u64)], out: &mut impl Write) -> Result<(), NoPage> {
     let unwritten = |_| MenuPagesFault::Other;
     let mut disc = disc.borrow_mut();
     let mut piece = vec![0; PIECE];
@@ -103,13 +112,15 @@ pub(crate) fn copy<R: Read + Seek>(disc: &RefCell<DiscReader<R>>, files: &[(Stri
         while at < *length {
             let wanted = usize::try_from(length - at).unwrap_or(usize::MAX).min(PIECE);
             let into = piece.get_mut(..wanted).ok_or(MenuPagesFault::Other)?;
-            let read = disc.read_at(path, at, into).map_err(|_| MenuPagesFault::FileUnreadable)?;
-            let read = into.get(..read).filter(|read| !read.is_empty()).ok_or(MenuPagesFault::FileUnreadable)?;
+            let read = disc.read_at(path, at, into).map_err(|error| unread(path, *length, Some(at), &error))?;
+            let read = into.get(..read).filter(|read| !read.is_empty());
+            let read = read.ok_or_else(|| unread(path, *length, Some(at), &io::ErrorKind::UnexpectedEof.into()))?;
             out.write_all(read).map_err(unwritten)?;
             at += read.len() as u64;
         }
     }
-    out.flush().map_err(unwritten)
+    out.flush().map_err(unwritten)?;
+    Ok(())
 }
 
 /// The files of the disc in `root` that its Java menu may ask for: each one's
@@ -156,29 +167,33 @@ impl JavaFiles {
 
     /// The files in `root`, the folder that holds `BDMV`; `None` when it has
     /// no Java menu. Links are not followed. It blocks on the filesystem.
-    pub fn in_folder(root: &Path) -> Option<Result<Self, MenuPagesFault>> {
+    pub fn in_folder(root: &Path) -> Option<Result<Self, NoPage>> {
         match wanted_in(root) {
             Ok(found) => Self::of(found),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) if e.kind() == io::ErrorKind::QuotaExceeded => Some(Err(MenuPagesFault::LimitReached)),
-            Err(_) => Some(Err(MenuPagesFault::FileUnreadable)),
+            Err(e) if e.kind() == io::ErrorKind::QuotaExceeded => Some(Err(MenuPagesFault::LimitReached.into())),
+            Err(_) => Some(Err(MenuPagesFault::FileUnreadable.into())),
         }
     }
 
-    fn of(found: Vec<(String, PathBuf, u64)>) -> Option<Result<Self, MenuPagesFault>> {
+    fn of(found: Vec<(String, PathBuf, u64)>) -> Option<Result<Self, NoPage>> {
         if !found.iter().any(|(path, ..)| is_program(path)) {
             return None;
         }
         if !fits(found.len(), found.iter().map(|(.., length)| *length)) {
-            return Some(Err(MenuPagesFault::LimitReached));
+            return Some(Err(MenuPagesFault::LimitReached.into()));
         }
         let read = |(path, at, length): (String, PathBuf, u64)| {
             let mut bytes = Vec::new();
-            std::fs::File::open(at)?.take(length).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 == length { Ok((path, bytes)) } else { Err(io::Error::from(io::ErrorKind::UnexpectedEof)) }
+            let whole = std::fs::File::open(at).and_then(|file| file.take(length).read_to_end(&mut bytes));
+            match whole {
+                Ok(read) if read as u64 == length => Ok((path, bytes)),
+                Ok(_) => Err(unread(&path, length, None, &io::ErrorKind::UnexpectedEof.into())),
+                Err(error) => Err(unread(&path, length, None, &error)),
+            }
         };
-        let files: io::Result<Vec<_>> = found.into_iter().map(read).collect();
-        Some(files.map(Self).map_err(|_| MenuPagesFault::FileUnreadable))
+        let files: Result<Vec<_>, NoPage> = found.into_iter().map(read).collect();
+        Some(files.map(Self))
     }
 
     /// What [`copy`] wrote.
@@ -265,7 +280,7 @@ mod tests {
         let expected = [("BDMV/BDJO/00001.bdjo", "object"), ("BDMV/JAR/00001.jar", "program"), ("BDMV/index.bdmv", "index")];
         assert_eq!(files, expected.map(|(path, bytes)| (path.to_owned(), bytes.as_bytes().to_vec())));
         std::fs::File::create(folder.join("BDMV/JAR/00002.jar")).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
-        assert_eq!(JavaFiles::in_folder(&folder).unwrap().unwrap_err(), MenuPagesFault::LimitReached);
+        assert_eq!(JavaFiles::in_folder(&folder).unwrap().unwrap_err(), MenuPagesFault::LimitReached.into());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
