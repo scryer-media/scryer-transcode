@@ -18,7 +18,9 @@
 //! ([`menu_clips`]).
 //!
 //! A program on the worker's own machine that started the worker speaks to
-//! it over another channel, with messages of its own ([`control`]).
+//! it over another channel, with messages of its own ([`control`]). How a
+//! worker with no enrolment asks a core for one by a short code, outside the
+//! link, is in [`pairing`].
 //!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
@@ -51,6 +53,7 @@ pub mod messages;
 pub mod metrics;
 pub mod navigation;
 pub mod navigation_fault;
+pub mod pairing;
 pub mod park;
 pub mod pass;
 pub mod read_cause;

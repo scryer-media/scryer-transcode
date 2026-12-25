@@ -18,11 +18,12 @@ use scryer_transcode_link::control::{
     CONTROL_PROTOCOL, ConfigCause, ConfigChange, ConfigKey, ConfigSettings, Frame, FrameReader, LinkCause, MAX_FRAME, Message, Refusal, RefusalCode, Request,
     SecretText, TakesEffect, WorkerState, WorkerStatus, decode_reply, encode_request,
 };
-use scryer_transcode_link::crc64;
+use scryer_transcode_link::crypto::unhex;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::messages::{Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_link::version::ProtocolRange;
+use scryer_transcode_link::{Identity, crc64};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -331,6 +332,36 @@ async fn a_worker_waits_for_its_enrolment_and_enrols_over_the_channel() {
         let held = std::fs::read(file.unwrap().path()).unwrap_or_default();
         assert!(!held.windows(good.token.len()).any(|w| w == good.token.as_bytes()), "a token in the state folder");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The key of the worker, as its own file has it.
+fn saved_key(dir: &Path) -> String {
+    let seed = std::fs::read_to_string(dir.join("state/worker.key")).unwrap();
+    Identity::from_seed(unhex(seed.trim()).unwrap().try_into().unwrap()).fingerprint()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_tells_its_key_at_once_and_keeps_it() {
+    let dir = temp("control-identity");
+    fake_ffmpeg(&dir);
+    // Asked right after the hello: its probes may still run and nothing was
+    // dialled yet.
+    let mut tray = Tray::greeted(&dir, &[]).await;
+    let first = tray.ask(Request::Identity).await;
+    assert_eq!(first, Message::Identity { key: saved_key(&dir) });
+    tray.until(WorkerState::NotEnrolled).await;
+    assert_eq!(tray.ask(Request::Identity).await, first);
+    let core = TestCore::start().await.unwrap();
+    assert_eq!(tray.ask(enrol(core.enrolment())).await, Message::Done);
+    tray.until(WorkerState::Ready).await;
+    tray.stop().await;
+
+    let mut tray = Tray::greeted(&dir, &[]).await;
+    assert_eq!(tray.ask(Request::Identity).await, first);
+    assert_eq!(first, Message::Identity { key: saved_key(&dir) });
+    tray.until(WorkerState::Ready).await;
+    tray.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

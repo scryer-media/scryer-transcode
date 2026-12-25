@@ -4,9 +4,9 @@
 //! It starts `scryer-transcode-worker` from beside itself as its child, with
 //! `--config FILE --control-stdio`, and is no more than a view of it: every
 //! setting of the worker is in the worker's file, written by the worker, and
-//! the app keeps only its own few ([`profile::Desktop`]). The connection
-//! string and a MakeMKV key go to the worker over that private pipe and
-//! nowhere else.
+//! the app keeps only its own few ([`profile::Desktop`]). It asks a Scryer to
+//! take the worker ([`pairing`]), and what that gives, like a MakeMKV key, goes
+//! to the worker over that private pipe and nowhere else.
 //!
 //! Modes that show nothing, for the installer: `--shutdown` ends the running
 //! app and its worker, `--uninstall-cleanup` takes back the start at sign-in
@@ -15,8 +15,10 @@
 
 mod app;
 mod detected;
+mod discovery;
 mod engine;
 mod page;
+mod pairing;
 mod policy;
 mod profile;
 mod status;
@@ -223,11 +225,11 @@ fn run(profile: Profile, at_sign_in: bool) -> Result<(), Failure> {
     // so the app is made there, and why it was not is kept here.
     let mut failed = None;
     let start = |waker: ui::Waker| -> std::io::Result<Tray> {
-        let wake = waker.clone();
+        let (wake, window) = (waker.clone(), waker.clone());
         let looks = profile.desktop().update != UpdateMode::Off;
         let updater = Updater::start(&profile, looks, move || wake.wake())?;
         let engine = Engine::start(worker, &profile, move || waker.wake())?;
-        Ok(Tray::new(engine, updater, profile, words, at_sign_in))
+        Ok(Tray::new(engine, updater, window, profile, words, at_sign_in))
     };
     let ran = ui::run(look, identity, |waker| match start(waker) {
         Ok(tray) => Box::new(tray),

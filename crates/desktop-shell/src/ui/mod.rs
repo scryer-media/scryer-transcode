@@ -56,6 +56,8 @@ pub enum Event {
     Page(Zeroizing<String>),
     /// [`Waker::wake`] was called since the last one.
     Woken,
+    /// The person closed the window; the program runs on.
+    Closed,
     /// The person asked to quit by the keyboard.
     QuitAsked,
     /// The program is told to end, by the system or by a `shut_down` of
@@ -69,7 +71,7 @@ impl Event {
     /// Whether a second one says nothing the first did not.
     fn once(&self) -> bool {
         match self {
-            Self::Started { .. } | Self::Opened | Self::Woken | Self::QuitAsked | Self::MustEnd | Self::WindowFailed => true,
+            Self::Started { .. } | Self::Opened | Self::Woken | Self::Closed | Self::QuitAsked | Self::MustEnd | Self::WindowFailed => true,
             Self::Chosen(_) | Self::Page(_) => false,
         }
     }

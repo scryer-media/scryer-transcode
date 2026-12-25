@@ -1,0 +1,533 @@
+//! Asks a Scryer to take this computer as a worker: the person types its
+//! address, both sides show a code, and an administrator who sees the same
+//! code there approves it.
+//!
+//! One thread per [`Attempt`] runs the exchange to its end over Scryer's
+//! ordinary web address; dropping the attempt ends it at its next step, with
+//! whatever call is open. The window is woken for every new [`Standing`].
+//! What Scryer sends is not trusted before the code was compared: the code
+//! is worked out here ([`scryer_transcode_link::pairing`]) over the key
+//! Scryer named, and the enrolment string that comes with the approval has
+//! to name that same key.
+//!
+//! The nonce, the poll secret and the enrolment string are zeroed when
+//! dropped here; the HTTP client keeps buffers of its own.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use reqwest::{Client, Url};
+use scryer_transcode_link::control::SecretText;
+use scryer_transcode_link::crypto::{hex, unhex};
+use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::pairing::{Code, PAIRING_PROTOCOL, code, commitment};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep, sleep_until};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::update::{ASKER, on_network};
+use crate::words::{Words, fill};
+
+/// The longest address taken from the field.
+const MAX_ADDRESS: usize = 512;
+/// The longest name sent, in characters and in bytes.
+const MAX_NAME: usize = 64;
+/// The most read of one answer.
+const MAX_ANSWER: usize = 4 << 10;
+const MAX_ID: usize = 128;
+const MAX_POLL: usize = 256;
+/// A code lives this long at most, whatever the answer says.
+const MAX_LIFE: u64 = 3600;
+const CONNECT: Duration = Duration::from_secs(10);
+const ANSWER: Duration = Duration::from_secs(30);
+/// Scryer holds this call for up to 25 seconds.
+const WAIT: Duration = Duration::from_secs(40);
+/// The longest a busy Scryer is waited for before it is asked again.
+const MAX_PAUSE: u64 = 60;
+/// Codes in a row that Scryer forgot long before their time. One is a
+/// restart of Scryer; this many is something that does not mend.
+const MAX_FORGOTTEN: u32 = 3;
+
+/// Where a Scryer is, as the person typed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Address {
+    /// Tried in this order: one where a scheme was typed, or HTTPS and then
+    /// HTTP.
+    bases: Vec<Url>,
+}
+
+impl Address {
+    /// `host`, `host:port` or `http(s)://host[:port][/base]`, and nothing
+    /// else an address may hold.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_ADDRESS || text.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#' | '@')) {
+            return None;
+        }
+        let (schemes, rest): (&[&str], &str) = match text.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (&["https"], rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (&["http"], rest),
+            Some(_) => return None,
+            None => (&["https", "http"], text),
+        };
+        // The parser would pass over slashes here and take what follows.
+        if rest.starts_with('/') || schemes.len() == 2 && ["http:", "https:"].iter().any(|s| rest.get(..s.len()).is_some_and(|r| r.eq_ignore_ascii_case(s))) {
+            return None;
+        }
+        // Parsed anew for each: a scheme's own port is left out of a URL.
+        let base = |scheme: &&str| Url::parse(&format!("{scheme}://{rest}")).ok().filter(|url| url.has_host());
+        let bases = schemes.iter().map(base).collect::<Option<Vec<_>>>()?;
+        Some(Self { bases })
+    }
+
+    /// The first address tried, whole.
+    pub fn shown(&self) -> Option<String> {
+        self.bases.first().map(shown)
+    }
+}
+
+fn shown(base: &Url) -> String {
+    base.as_str().trim_end_matches('/').to_string()
+}
+
+/// The address of one call. `None` for an address without a path to add to,
+/// which [`Address::parse`] lets none through.
+fn endpoint(base: &Url, last: &[&str]) -> Option<Url> {
+    let mut url = base.clone();
+    url.path_segments_mut().ok()?.pop_if_empty().extend(["api", "transcode", "pairing"]).extend(last);
+    Some(url)
+}
+
+/// Why this computer was not paired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Unreachable,
+    /// Something answered, and not as a Scryer that can pair does.
+    NotScryer,
+    Disabled,
+    Busy,
+    RateLimited {
+        retry_after_s: u64,
+    },
+    /// Scryer speaks another version of the exchange.
+    Protocol,
+    Malformed,
+    NotFound,
+    CommitmentMismatch,
+    /// A refusal this app does not know.
+    Unknown,
+    Denied,
+    /// The approval names another Scryer than the one the code was for.
+    KeyMismatch,
+    /// This system gave no random numbers, or no thread.
+    System,
+}
+
+impl Refused {
+    pub fn said(self, w: &Words) -> String {
+        let text = match self {
+            Self::Unreachable => &w.unreachable,
+            Self::NotScryer => &w.not_scryer,
+            Self::Disabled => &w.pair_disabled,
+            Self::Busy => &w.pair_busy,
+            Self::RateLimited { retry_after_s } => return fill(&w.pair_limited, "seconds", &retry_after_s.to_string()),
+            Self::Protocol => &w.app_too_old,
+            Self::Malformed => return fill(&w.pair_failed, "code", "MALFORMED"),
+            Self::NotFound => return fill(&w.pair_failed, "code", "NOT_FOUND"),
+            Self::CommitmentMismatch => return fill(&w.pair_failed, "code", "COMMITMENT_MISMATCH"),
+            Self::Unknown => return fill(&w.pair_failed, "code", "UNKNOWN"),
+            Self::Denied => &w.pair_denied,
+            Self::KeyMismatch => &w.pair_mismatch,
+            Self::System => &w.failed,
+        };
+        text.clone()
+    }
+}
+
+/// How an attempt stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// There is no code yet, or the last one ran out and a new one is asked
+    /// for.
+    Asking,
+    Code {
+        code: Code,
+        /// The Scryer that answered, with the scheme it answered on.
+        address: String,
+        /// Over HTTP.
+        plain: bool,
+    },
+    /// Approved: the enrolment string can be taken.
+    Approved,
+    Ended(Refused),
+}
+
+/// What is asked, and for whom.
+pub struct Ask {
+    pub address: Address,
+    /// The fingerprint of the worker's key.
+    pub worker_key: [u8; 32],
+    /// Empty where the person gave the worker none.
+    pub name: String,
+}
+
+/// How long the exchange rests between its calls.
+#[derive(Clone, Copy)]
+struct Rests {
+    /// Between two waits, counted from their starts: one is held by Scryer,
+    /// and one that is not must not become a flood.
+    waits: Duration,
+    /// As that, between two starts.
+    starts: Duration,
+    /// After a wait that failed on its way.
+    failure: Duration,
+}
+
+const RESTS: Rests = Rests { waits: Duration::from_secs(1), starts: Duration::from_secs(10), failure: Duration::from_secs(3) };
+
+struct Shared {
+    standing: Standing,
+    enrolment: Option<SecretText>,
+}
+
+/// One attempt, until it is dropped.
+pub struct Attempt {
+    shared: Arc<Mutex<Shared>>,
+    /// Dropped with the attempt, which is how the thread hears of it.
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Attempt {
+    /// `changed` is called from the attempt's thread.
+    pub fn start(ask: Ask, changed: impl Fn() + Send + 'static) -> Self {
+        Self::run(ask, RESTS, changed)
+    }
+
+    fn run(ask: Ask, rests: Rests, changed: impl Fn() + Send + 'static) -> Self {
+        let shared = Arc::new(Mutex::new(Shared { standing: Standing::Asking, enrolment: None }));
+        let (cancel, cancelled) = oneshot::channel();
+        let board = Board { shared: shared.clone(), changed: Box::new(changed) };
+        let thread = std::thread::Builder::new().name("pairing".into()).spawn(move || {
+            let ended = on_network(async {
+                tokio::select! {
+                    _ = cancelled => None,
+                    ended = pair(&ask, rests, &board) => Some(ended),
+                }
+            });
+            match ended {
+                Ok(None) => {}
+                Ok(Some(Ok(enrolment))) => board.approved(enrolment),
+                Ok(Some(Err(why))) => board.put(Standing::Ended(why)),
+                Err(_) => board.put(Standing::Ended(Refused::System)),
+            }
+        });
+        if thread.is_err() {
+            shared.lock().unwrap_or_else(PoisonError::into_inner).standing = Standing::Ended(Refused::System);
+        }
+        Self { shared, _cancel: cancel }
+    }
+
+    pub fn standing(&self) -> Standing {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).standing.clone()
+    }
+
+    /// The enrolment string, once, after [`Standing::Approved`].
+    pub fn take_enrolment(&self) -> Option<SecretText> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).enrolment.take()
+    }
+}
+
+/// Where the thread says how it stands.
+struct Board {
+    shared: Arc<Mutex<Shared>>,
+    changed: Box<dyn Fn() + Send>,
+}
+
+impl Board {
+    fn put(&self, standing: Standing) {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).standing = standing;
+        (self.changed)();
+    }
+
+    fn approved(&self, enrolment: SecretText) {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).enrolment = Some(enrolment);
+        self.put(Standing::Approved);
+    }
+}
+
+#[derive(Serialize)]
+struct StartOut<'a> {
+    protocol: u32,
+    name: &'a str,
+    platform: Platform,
+    version: &'a str,
+    worker_key: String,
+    commitment: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Platform {
+    Windows,
+    Macos,
+    Linux,
+}
+
+const PLATFORM: Platform = if cfg!(windows) {
+    Platform::Windows
+} else if cfg!(target_os = "macos") {
+    Platform::Macos
+} else {
+    Platform::Linux
+};
+
+#[derive(Deserialize)]
+struct StartIn {
+    pairing: String,
+    poll: SecretText,
+    core_key: String,
+    core_nonce: String,
+    expires_in_s: u64,
+}
+
+#[derive(Serialize)]
+struct RevealOut<'a> {
+    poll: &'a SecretText,
+    worker_nonce: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RevealIn {}
+
+#[derive(Serialize)]
+struct WaitOut<'a> {
+    poll: &'a SecretText,
+}
+
+#[derive(Deserialize)]
+struct WaitIn {
+    state: PairingState,
+    #[serde(default)]
+    enrolment: Option<SecretText>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum PairingState {
+    Waiting,
+    Approved,
+    Denied,
+    Expired,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct ErrorIn {
+    code: ErrorCode,
+    #[serde(default)]
+    retry_after_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+enum ErrorCode {
+    #[serde(rename = "TRANSCODE_PAIRING_DISABLED")]
+    Disabled,
+    #[serde(rename = "TRANSCODE_PAIRING_BUSY")]
+    Busy,
+    #[serde(rename = "TRANSCODE_PAIRING_RATE_LIMITED")]
+    RateLimited,
+    #[serde(rename = "TRANSCODE_PAIRING_UNSUPPORTED_PROTOCOL")]
+    UnsupportedProtocol,
+    #[serde(rename = "TRANSCODE_PAIRING_MALFORMED")]
+    Malformed,
+    #[serde(rename = "TRANSCODE_PAIRING_NOT_FOUND")]
+    NotFound,
+    #[serde(rename = "TRANSCODE_PAIRING_COMMITMENT_MISMATCH")]
+    CommitmentMismatch,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ErrorIn {
+    fn refused(&self) -> Refused {
+        match self.code {
+            ErrorCode::Disabled => Refused::Disabled,
+            ErrorCode::Busy => Refused::Busy,
+            ErrorCode::RateLimited => Refused::RateLimited { retry_after_s: self.retry_after_s.unwrap_or(MAX_PAUSE).clamp(1, MAX_LIFE) },
+            ErrorCode::UnsupportedProtocol => Refused::Protocol,
+            ErrorCode::Malformed => Refused::Malformed,
+            ErrorCode::NotFound => Refused::NotFound,
+            ErrorCode::CommitmentMismatch => Refused::CommitmentMismatch,
+            ErrorCode::Unknown => Refused::Unknown,
+        }
+    }
+}
+
+/// Why a call brought no answer to go on with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// No connection was made, or none that is encrypted.
+    NoConnection,
+    /// Cut off, too late, or a server in between that is not well.
+    Lost,
+    /// An answer that is none of this exchange.
+    Strange,
+    Refused(Refused),
+}
+
+impl From<Miss> for Refused {
+    fn from(miss: Miss) -> Self {
+        match miss {
+            Miss::NoConnection | Miss::Lost => Self::Unreachable,
+            Miss::Strange => Self::NotScryer,
+            Miss::Refused(why) => why,
+        }
+    }
+}
+
+/// The updater's client takes HTTPS only and follows redirects. This one
+/// takes both schemes and follows none: the address is the person's to give.
+fn client() -> Result<Client, Refused> {
+    Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT).user_agent(ASKER).build().map_err(|_| Refused::System)
+}
+
+async fn call<T: DeserializeOwned>(client: &Client, url: Url, body: &impl Serialize, within: Duration) -> Result<T, Miss> {
+    let body = serde_json::to_vec(body).map_err(|_| Miss::Strange)?;
+    let sent = client.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).timeout(within).send().await;
+    let mut answer = sent.map_err(|e| if e.is_connect() { Miss::NoConnection } else { Miss::Lost })?;
+    let status = answer.status();
+    // At its full size from the start, so a secret in it is never moved.
+    let mut held = Zeroizing::new(Vec::with_capacity(MAX_ANSWER));
+    while let Some(piece) = answer.chunk().await.map_err(|_| Miss::Lost)? {
+        if held.len().saturating_add(piece.len()) > MAX_ANSWER {
+            return Err(if status.is_server_error() { Miss::Lost } else { Miss::Strange });
+        }
+        held.extend_from_slice(&piece);
+    }
+    if status.is_success() {
+        return serde_json::from_slice(&held).map_err(|_| Miss::Strange);
+    }
+    match serde_json::from_slice::<ErrorIn>(&held) {
+        Ok(refusal) => Err(Miss::Refused(refusal.refused())),
+        Err(_) if status.is_server_error() => Err(Miss::Lost),
+        Err(_) => Err(Miss::Strange),
+    }
+}
+
+/// 32 bytes in hex, and nothing that only reads as such.
+pub fn key_of(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    unhex(text)?.try_into().ok()
+}
+
+/// How one code ended without an answer to give.
+enum Round {
+    Approved(SecretText),
+    /// Its time was over.
+    Expired,
+    /// Scryer did not know it any more before that.
+    Forgotten,
+}
+
+/// One code after another until someone decides or it cannot go on. There
+/// is no bound on the codes: the window shows each and has a way to stop.
+async fn pair(ask: &Ask, rests: Rests, board: &Board) -> Result<SecretText, Refused> {
+    let client = client()?;
+    let mut bases = ask.address.bases.clone();
+    let mut forgotten = 0;
+    loop {
+        let started = Instant::now();
+        match round(ask, &mut bases, &client, rests, board).await? {
+            Round::Approved(enrolment) => return Ok(enrolment),
+            Round::Expired => forgotten = 0,
+            Round::Forgotten => {
+                forgotten += 1;
+                if forgotten >= MAX_FORGOTTEN {
+                    return Err(Refused::NotFound);
+                }
+            }
+        }
+        board.put(Standing::Asking);
+        sleep_until(started + rests.starts).await;
+    }
+}
+
+async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, board: &Board) -> Result<Round, Refused> {
+    let mut nonce = Zeroizing::new([0u8; 32]);
+    getrandom::fill(nonce.as_mut_slice()).map_err(|_| Refused::System)?;
+    let start = StartOut {
+        protocol: PAIRING_PROTOCOL,
+        name: short(&ask.name),
+        platform: PLATFORM,
+        version: env!("CARGO_PKG_VERSION"),
+        worker_key: hex(&ask.worker_key),
+        commitment: hex(&commitment(&ask.worker_key, &nonce)),
+    };
+    let mut answer = Err(Miss::NoConnection);
+    let mut on = None;
+    for base in bases.iter() {
+        answer = call::<StartIn>(client, endpoint(base, &[]).ok_or(Refused::NotScryer)?, &start, ANSWER).await;
+        on = Some(base.clone());
+        // Only where nothing took the connection is the other scheme tried.
+        if !matches!(answer, Err(Miss::NoConnection)) {
+            break;
+        }
+    }
+    let (answer, base) = (answer?, on.ok_or(Refused::NotScryer)?);
+    // Where it answered once it stays: a later code never goes elsewhere.
+    *bases = vec![base.clone()];
+    let id_fits = (1..=MAX_ID).contains(&answer.pairing.len()) && answer.pairing.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let fits = id_fits && (1..=MAX_POLL).contains(&answer.poll.expose().len()) && (1..=MAX_LIFE).contains(&answer.expires_in_s);
+    let (Some(core_key), Some(core_nonce), true) = (key_of(&answer.core_key), key_of(&answer.core_nonce), fits) else { return Err(Refused::NotScryer) };
+    let life = Duration::from_secs(answer.expires_in_s);
+    let started = Instant::now();
+
+    let shown_nonce = Zeroizing::new(hex(nonce.as_slice()));
+    let reveal = RevealOut { poll: &answer.poll, worker_nonce: &shown_nonce };
+    call::<RevealIn>(client, endpoint(&base, &[&answer.pairing, "reveal"]).ok_or(Refused::NotScryer)?, &reveal, ANSWER).await?;
+    board.put(Standing::Code { code: code(&ask.worker_key, &core_key, &nonce, &core_nonce), address: shown(&base), plain: base.scheme() == "http" });
+
+    let wait = endpoint(&base, &[&answer.pairing, "wait"]).ok_or(Refused::NotScryer)?;
+    while started.elapsed() < life {
+        let asked = Instant::now();
+        match call::<WaitIn>(client, wait.clone(), &WaitOut { poll: &answer.poll }, WAIT).await {
+            Ok(WaitIn { state: PairingState::Waiting, .. }) => sleep_until(asked + rests.waits).await,
+            Ok(WaitIn { state: PairingState::Approved, enrolment: Some(enrolment) }) => {
+                return if names(&enrolment, &core_key) { Ok(Round::Approved(enrolment)) } else { Err(Refused::KeyMismatch) };
+            }
+            Ok(WaitIn { state: PairingState::Denied, .. }) => return Err(Refused::Denied),
+            Ok(WaitIn { state: PairingState::Expired, .. }) => return Ok(Round::Expired),
+            Ok(WaitIn { state: PairingState::Approved | PairingState::Unknown, .. }) => return Err(Refused::NotScryer),
+            Err(Miss::Refused(Refused::NotFound)) => return Ok(if started.elapsed() * 2 < life { Round::Forgotten } else { Round::Expired }),
+            Err(Miss::Refused(Refused::RateLimited { retry_after_s })) => sleep(Duration::from_secs(retry_after_s.min(MAX_PAUSE))).await,
+            // A Scryer that starts again, or a network that went away.
+            Err(Miss::NoConnection | Miss::Lost | Miss::Refused(Refused::Busy)) => sleep(rests.failure).await,
+            Err(miss @ (Miss::Strange | Miss::Refused(_))) => return Err(miss.into()),
+        }
+    }
+    Ok(Round::Expired)
+}
+
+/// Whether the enrolment string is for the Scryer with this key.
+fn names(enrolment: &SecretText, core_key: &[u8; 32]) -> bool {
+    let Some(mut enrolment) = Enrolment::parse(enrolment.expose()) else { return false };
+    enrolment.token.zeroize();
+    key_of(&enrolment.fingerprint).as_ref() == Some(core_key)
+}
+
+/// As much of the name as may be sent.
+fn short(name: &str) -> &str {
+    let mut end = name.len().min(MAX_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.get(..end).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests;

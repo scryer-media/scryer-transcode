@@ -289,8 +289,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 SetWindowPos(window, ptr::null_mut(), to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
-        (WM_KEYDOWN, _) if wparam as u32 == KEY_W && control_is_down() => hide(window),
-        (WM_CLOSE, _) => hide(window),
+        (WM_KEYDOWN, desk) if wparam as u32 == KEY_W && control_is_down() => close(window, desk),
+        (WM_CLOSE, desk) => close(window, desk),
         // SAFETY: the system's own handling, with what it sent.
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
@@ -708,6 +708,14 @@ fn show(window: HWND) {
     unsafe {
         ShowWindow(window, if IsIconic(window) != 0 { SW_RESTORE } else { SW_SHOW });
         SetForegroundWindow(window);
+    }
+}
+
+/// The person closed the window: it is only hidden.
+fn close(window: HWND, desk: Option<&Desk>) {
+    hide(window);
+    if let Some(desk) = desk {
+        desk.hand(Event::Closed);
     }
 }
 

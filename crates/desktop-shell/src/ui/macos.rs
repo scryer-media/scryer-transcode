@@ -252,6 +252,7 @@ define_class!(
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
             sender.orderOut(None);
+            self.hand(Event::Closed);
             false
         }
     }

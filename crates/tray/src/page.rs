@@ -7,6 +7,7 @@
 use scryer_transcode_link::control::SecretText;
 use serde::{Deserialize, Serialize};
 
+use crate::discovery::Found;
 use crate::engine::Shown;
 use crate::profile::UpdateMode;
 use crate::status::Said;
@@ -26,13 +27,13 @@ pub fn document(nonce: &str, locale: Locale) -> String {
 pub enum FromPage {
     /// The page is loaded and shows nothing yet.
     Ready,
-    /// The text in the connection string's field changed.
-    Look {
-        text: SecretText,
+    /// Ask the Scryer at the address in the field to take this computer.
+    Pair {
+        address: String,
     },
-    Enrol {
-        text: SecretText,
-    },
+    CancelPairing,
+    /// Look for Scryer on this network again.
+    LookAgain,
     /// Choose a folder, starting where the field points.
     Pick {
         from: String,
@@ -90,9 +91,9 @@ pub struct View<'a> {
     pub status: Said,
     /// Not running, and only started again when asked, or late.
     pub try_again: bool,
-    /// The Scryer the text in the field points to.
-    pub points_to: Option<String>,
-    pub enrol: Went,
+    pub pairing: PairingView,
+    /// None where this computer cannot look.
+    pub nearby: Option<NearbyView>,
     /// Scryer's own app is on this machine.
     pub scryer_here: bool,
     /// The settings as last read, and which reading it is: the fields are
@@ -117,6 +118,33 @@ pub struct View<'a> {
     /// What the hardware encoders found mean for using only those.
     pub hardware_hint: Option<String>,
     pub about: Vec<Fact>,
+}
+
+/// How connecting to a Scryer stands.
+#[derive(Debug, Default, Serialize)]
+pub struct PairingView {
+    /// What is waited for, while there is no code.
+    pub busy: Option<String>,
+    pub code: Option<CodeView>,
+    /// It can be called off.
+    pub stops: bool,
+    pub failed: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CodeView {
+    pub digits: String,
+    /// The Scryer that answered.
+    pub address: String,
+    pub plain: bool,
+}
+
+/// The Scryers on this network. Their names are anyone's to choose: the page
+/// puts them in as text.
+#[derive(Debug, Serialize)]
+pub struct NearbyView {
+    pub looking: bool,
+    pub found: Vec<Found>,
 }
 
 /// What the worker found on this machine, or why nothing is listed.
@@ -188,10 +216,12 @@ mod tests {
         assert!(matches!(ask(r#"{"do":"ready"}"#), Ok(FromPage::Ready)));
         assert!(matches!(ask(r#"{"do":"update"}"#), Ok(FromPage::Update)));
         assert!(matches!(ask(r#"{"do":"update_mode","mode":"off"}"#), Ok(FromPage::UpdateMode { mode: UpdateMode::Off })));
-        assert!(matches!(ask(r#"{"do":"enrol","text":"t"}"#), Ok(FromPage::Enrol { text }) if text.expose() == "t"));
+        assert!(matches!(ask(r#"{"do":"pair","address":"a"}"#), Ok(FromPage::Pair { address }) if address == "a"));
+        assert!(matches!(ask(r#"{"do":"cancel_pairing"}"#), Ok(FromPage::CancelPairing)));
+        assert!(matches!(ask(r#"{"do":"look_again"}"#), Ok(FromPage::LookAgain)));
         let settings = serde_json::to_string(&Shown::default()).unwrap();
         assert!(matches!(ask(&format!(r#"{{"do":"save","settings":{settings}}}"#)), Ok(FromPage::Save { .. })));
-        for strange in [r#"{"do":"run"}"#, r#"{"do":"enrol"}"#, r#"{}"#, "ready"] {
+        for strange in [r#"{"do":"run"}"#, r#"{"do":"pair"}"#, r#"{"do":"enrol","text":"t"}"#, r#"{}"#, "ready"] {
             assert!(ask(strange).is_err(), "{strange}");
         }
     }

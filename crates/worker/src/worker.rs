@@ -887,17 +887,9 @@ impl Worker {
             self.refresh_inventory(inv).await;
         }
         self.start_loops();
-        let saved = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
-        let (id, mut core, saved_mac) = match saved {
-            Some(s) => (s.id, s.core, s.enrol_mac),
-            None => {
-                let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
-                (id, None, None)
-            }
-        };
+        let state::Saved { id, mut core, enrol_mac: saved_mac } = state::load_or_make(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // A fixed start command can name the enrolment file on every start:
         // the string this worker enrolled with is recognised by its keyed
         // hash and ignored, and a different one is a new enrolment. A new
@@ -1086,14 +1078,7 @@ impl Worker {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         self.start_loops();
-        let id = match state::load(&self.cfg.state).context(StartFailure::StateUnusable)? {
-            Some(saved) => saved.id,
-            None => {
-                let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
-                id
-            }
-        };
+        let id = state::load_or_make(&self.cfg.state).context(StartFailure::StateUnusable)?.id;
         let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Presents::Started).await;
         self.shutdown.cancel();
         self.stopping().await;

@@ -86,7 +86,15 @@ select {
 }
 option { background: var(--solid); color: var(--text); }
 textarea { min-height: 5.2em; resize: vertical; }
-#string { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; overflow-wrap: anywhere; }
+#plain { margin-top: 12px; }
+#code { margin: 4px 0 14px; font-size: 44px; line-height: 1.15; font-weight: 600; letter-spacing: .04em; font-variant-numeric: tabular-nums; -webkit-user-select: text; user-select: text; }
+#nearby { margin: 22px 0 0; padding: 16px 0 0; border-top: 1px solid var(--line); }
+#nearby h2 { margin: 0; }
+#nearby .row { justify-content: space-between; }
+#nearby .hint { margin-top: 8px; }
+#found { display: grid; gap: 8px; margin: 10px 0 0; }
+#found button { display: block; width: 100%; padding: 9px 14px; border-radius: 10px; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+#found span { display: block; color: var(--soft); font-size: 13px; font-weight: 400; }
 :is(input, textarea, select, button):focus-visible { outline: 2px solid var(--act-text); outline-offset: 2px; }
 .tick { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 16px; }
 .tick input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--act); }
@@ -131,18 +139,34 @@ footer p { flex: 1; min-width: 12em; margin: 0; }
 <main>
   <section class="pane" id="connect" hidden>
     <p class="step" id="step1"></p>
-    <h1 data-w="connect_title"></h1>
-    <p data-w="connect_text"></p>
-    <p class="note" id="here" data-w="scryer_here" hidden></p>
-    <div class="field">
-      <label for="string" data-w="connection_string"></label>
-      <textarea id="string" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
-      <p class="points" id="points" aria-live="polite" hidden></p>
-      <p class="failed" id="enrol-failed" role="alert" hidden></p>
+    <div id="ask">
+      <h1 data-w="connect_title"></h1>
+      <p data-w="connect_text"></p>
+      <p class="note" id="here" data-w="scryer_here" hidden></p>
+      <div class="field">
+        <label for="address" data-w="scryer_url"></label>
+        <input type="text" id="address" inputmode="url" maxlength="512" placeholder="scryer.local:8080" spellcheck="false" autocomplete="off" autocapitalize="off">
+        <p class="failed" id="pair-failed" role="alert" hidden></p>
+      </div>
+    </div>
+    <div id="approve" hidden>
+      <h1 data-w="pair_title"></h1>
+      <p data-w="pair_where"></p>
+      <p id="code" role="status"></p>
+      <p class="points" id="points"></p>
+      <p class="note" id="plain" data-w="pair_plain" hidden></p>
     </div>
     <div class="row">
-      <button class="first" id="enrol" type="button" disabled></button>
+      <button class="first" id="pair" type="button"></button>
       <button id="back" type="button" data-w="cancel" hidden></button>
+    </div>
+    <div id="nearby" hidden>
+      <div class="row">
+        <h2 data-w="found_here"></h2>
+        <button type="button" id="look-again" data-w="look_again"></button>
+      </div>
+      <div id="found"></div>
+      <p class="hint" id="nearby-text" aria-live="polite" hidden></p>
     </div>
   </section>
 
@@ -258,7 +282,7 @@ const send = message => {
 const put = (at, text) => { at.textContent = text || ""; at.hidden = !text; };
 const fill = (text, name, value) => text.split("{{" + name + "}}").join(value);
 
-let words = null, view = null, reading = -1, pick = 0, dirty = false, screen = null;
+let words = null, view = null, reading = -1, pick = 0, dirty = false, screen = null, shown = "[]";
 
 const ticks = { hardware_only: "hardware", optical: "optical", registered: "registered" };
 const texts = { name: "name", scratch: "scratch", makemkv: "makemkv" };
@@ -288,6 +312,26 @@ function list(at, facts) {
   }));
 }
 
+// Made anew only when it changed, so that a button keeps the focus.
+function nearby(v) {
+  const near = v.nearby, open = !!near && !v.pairing.code && !v.pairing.busy;
+  $("nearby").hidden = !open;
+  if (!open) return;
+  $("look-again").disabled = near.looking;
+  put($("nearby-text"), near.looking ? words.looking : near.found.length ? "" : words.none_here);
+  const now = JSON.stringify(near.found);
+  if (now === shown) return;
+  shown = now;
+  $("found").replaceChildren(...near.found.map(f => {
+    const button = document.createElement("button"), address = document.createElement("span");
+    button.type = "button";
+    address.textContent = f.address;
+    button.append(f.name, address);
+    button.addEventListener("click", () => { $("address").value = f.address; $("pair").disabled = false; $("pair").focus(); });
+    return button;
+  }));
+}
+
 function draw() {
   const v = view;
   $("said").textContent = v.status.text;
@@ -301,18 +345,27 @@ function draw() {
   if (screen !== v.screen) {
     screen = v.screen;
     document.querySelector("main").scrollTop = 0;
-    if (screen === "connect") $("string").focus();
+    if (screen === "connect") $("address").focus();
   }
 
   put($("step1"), v.first ? fill(words.step, "step", "1") : "");
   put($("step2"), fill(words.step, "step", "2"));
   $("here").hidden = !v.scryer_here;
-  put($("points"), v.points_to && $("string").value ? fill(words.points_to, "address", v.points_to) : "");
-  put($("enrol-failed"), v.enrol.failed);
-  $("enrol").textContent = v.enrol.busy ? words.connecting : words.connect;
-  $("enrol").disabled = v.enrol.busy || !v.points_to || !$("string").value;
-  $("string").disabled = v.enrol.busy;
-  $("back").hidden = v.first;
+  const { busy, code, failed } = v.pairing;
+  $("ask").hidden = !!code;
+  $("approve").hidden = !code;
+  if (code) {
+    if ($("code").textContent !== code.digits) $("code").textContent = code.digits;
+    $("points").textContent = fill(words.points_to, "address", code.address);
+    $("plain").hidden = !code.plain;
+  }
+  put($("pair-failed"), failed);
+  $("pair").hidden = !!code;
+  $("pair").textContent = busy || words.connect;
+  $("pair").disabled = !!busy || !$("address").value.trim();
+  $("address").disabled = !!busy;
+  $("back").hidden = busy || code ? !v.pairing.stops : v.first;
+  nearby(v);
 
   if (v.settings && v.reading !== reading) {
     // A folder chosen before the settings were read is kept.
@@ -381,13 +434,12 @@ window.receive = v => {
 if (window.chrome && chrome.webview) chrome.webview.addEventListener("message", e => window.receive(e.data));
 
 const on = (id, f) => $(id).addEventListener("click", f);
-$("string").addEventListener("input", () => send({ do: "look", text: $("string").value }));
-on("enrol", () => {
-  const text = $("string").value;
-  $("string").value = "";
-  send({ do: "enrol", text });
-});
-on("back", () => { $("string").value = ""; send({ do: "back" }); });
+const pair = () => { if (!$("pair").disabled) send({ do: "pair", address: $("address").value }); };
+$("address").addEventListener("input", () => { $("pair").disabled = !$("address").value.trim(); });
+$("address").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) pair(); });
+on("pair", pair);
+on("look-again", () => send({ do: "look_again" }));
+on("back", () => send({ do: view.pairing.busy || view.pairing.code ? "cancel_pairing" : "back" }));
 on("reconnect", () => send({ do: "reconnect" }));
 on("again", () => send({ do: "restart" }));
 on("restart", () => send({ do: "restart" }));

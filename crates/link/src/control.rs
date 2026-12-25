@@ -231,6 +231,10 @@ pub enum Request {
     /// [`Message::Done`]. A worker before it refuses it with
     /// [`RefusalCode::UnknownRequest`].
     MakemkvKey { key: Option<SecretText> },
+    /// Which key the worker shows to a core, made now if it has none yet.
+    /// Answered with [`Message::Identity`]. A worker before it refuses it
+    /// with [`RefusalCode::UnknownRequest`].
+    Identity,
     /// Stop as on a signal: passes are stopped and reported, within
     /// [`crate::exit::STOP_BOUND`]. Answered with [`Message::Done`]; the
     /// channel closes when the worker has ended.
@@ -252,6 +256,7 @@ pub enum RequestKind {
     ReadConfig,
     WriteConfig,
     MakemkvKey,
+    Identity,
     Stop,
     #[serde(other)]
     Unknown,
@@ -269,6 +274,7 @@ impl Request {
             Self::ReadConfig => RequestKind::ReadConfig,
             Self::WriteConfig { .. } => RequestKind::WriteConfig,
             Self::MakemkvKey { .. } => RequestKind::MakemkvKey,
+            Self::Identity => RequestKind::Identity,
             Self::Stop => RequestKind::Stop,
             Self::Unknown => RequestKind::Unknown,
         }
@@ -316,7 +322,7 @@ pub fn encode_request(id: u64, request: &Request) -> Result<Zeroizing<Vec<u8>>, 
         Request::Enrol { enrolment } => out.enrolment = Some(enrolment),
         Request::WriteConfig { settings } => out.settings = Some(settings),
         Request::MakemkvKey { key } => out.key = key.as_ref(),
-        Request::Status | Request::Pause | Request::Resume | Request::Drain | Request::ReadConfig | Request::Stop | Request::Unknown => {}
+        Request::Status | Request::Pause | Request::Resume | Request::Drain | Request::ReadConfig | Request::Identity | Request::Stop | Request::Unknown => {}
     }
     // Room for the secret at its longest in JSON, so the buffer holding it
     // never moves.
@@ -337,6 +343,7 @@ pub fn decode_request(body: &[u8]) -> Result<(u64, Request), ControlError> {
         RequestKind::ReadConfig => Request::ReadConfig,
         RequestKind::WriteConfig => Request::WriteConfig { settings: r.settings.ok_or(ControlError::Malformed)? },
         RequestKind::MakemkvKey => Request::MakemkvKey { key: r.key },
+        RequestKind::Identity => Request::Identity,
         RequestKind::Stop => Request::Stop,
         RequestKind::Unknown => Request::Unknown,
     };
@@ -385,6 +392,12 @@ pub enum Message {
     /// the file already held these settings; it is then not written.
     ConfigWritten {
         changed: Vec<ConfigChange>,
+    },
+    /// The answer to [`Request::Identity`].
+    Identity {
+        /// The fingerprint of the worker's public key
+        /// ([`crate::crypto::worker_id`]): its id at a core.
+        key: String,
     },
     Refused {
         refusal: Refusal,
@@ -1137,6 +1150,7 @@ mod tests {
             Request::WriteConfig { settings: Box::new(settings()) },
             Request::MakemkvKey { key: Some(SecretText::new("synthetic key".into())) },
             Request::MakemkvKey { key: None },
+            Request::Identity,
             Request::Stop,
         ];
         let mut wire = Vec::new();
@@ -1309,6 +1323,7 @@ mod tests {
             Message::Hello { protocol: CONTROL_PROTOCOL, speaks: 1, worker_version: Semver::this_build() },
             Message::Status { status: Box::new(status) },
             Message::Done,
+            Message::Identity { key: "0f".repeat(32) },
             Message::Config { settings: Box::new(settings()) },
             Message::ConfigWritten { changed: vec![ConfigChange { key: ConfigKey::ScratchPath, takes_effect: TakesEffect::NextStart }] },
             Message::Refused { refusal: Refusal { link: Some(LinkCause::Known(ErrorKind::Io)), ..RefusalCode::EnrolmentFailed.into() } },

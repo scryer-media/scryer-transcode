@@ -305,6 +305,17 @@ impl Worker {
         }
     }
 
+    /// The fingerprint of the worker's key, made if there is none yet: the
+    /// run loop needs it only after the probes.
+    async fn own_key(&self) -> Result<String, Refusal> {
+        let dir = self.cfg.state.clone();
+        let made = tokio::task::spawn_blocking(move || state::load_or_make(&dir).map(|saved| saved.id.fingerprint())).await;
+        made.unwrap_or_else(|e| Err(e.into())).map_err(|e| {
+            self.log.error(LOG, format!("the worker's key could not be read or made: {e:#}"));
+            RefusalCode::StateUnusable.into()
+        })
+    }
+
     /// The status with the health problems last seen.
     fn worker_status(&self) -> WorkerStatus {
         let (optical, ffmpeg, detected) = {
@@ -542,6 +553,10 @@ impl<W: AsyncWrite + Unpin> Channel<W> {
                 Err(refusal) => Message::Refused { refusal },
             },
             Request::MakemkvKey { key } => done_or(self.makemkv_key(key).await),
+            Request::Identity => match self.worker.own_key().await {
+                Ok(key) => Message::Identity { key },
+                Err(refusal) => Message::Refused { refusal },
+            },
             Request::Stop => {
                 self.worker.log.info(LOG, "told to stop on this machine");
                 let r = self.reply(Some(id), Message::Done).await;

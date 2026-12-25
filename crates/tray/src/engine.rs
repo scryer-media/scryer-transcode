@@ -25,6 +25,7 @@ use scryer_transcode_link::version::Semver;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::pairing::key_of;
 use crate::profile::{Log, Profile, WORKER_FILE};
 use crate::status::{Ending, Failure, Follow, Status};
 
@@ -55,6 +56,8 @@ pub enum Command {
     Pause(bool),
     /// Write these into the worker's settings file.
     Save(Edit),
+    /// Say which key the worker shows to a Scryer.
+    Identity,
     /// Keep a MakeMKV key, or let it go.
     MakemkvKey(Option<SecretText>),
     /// Say how much is free where this folder is or would be.
@@ -169,6 +172,12 @@ pub struct Snapshot {
     pub enrol: Outcome,
     /// Enrolments that went well since the start.
     pub enrolled: u64,
+    /// Enrolments that did not.
+    pub not_enrolled: u64,
+    /// The fingerprint of the worker's key as last asked for, and how often
+    /// that was answered.
+    pub identity: Option<Result<[u8; 32], Failure>>,
+    pub identified: u64,
     pub save: Outcome,
     /// Changes of the settings that went well since the start.
     pub saved: u64,
@@ -190,6 +199,9 @@ impl Snapshot {
             settings_read: 0,
             enrol: Outcome::None,
             enrolled: 0,
+            not_enrolled: 0,
+            identity: None,
+            identified: 0,
             save: Outcome::None,
             saved: 0,
             key: Outcome::None,
@@ -290,6 +302,7 @@ impl Engine {
 enum Purpose {
     Hello,
     Enrol,
+    Identity,
     Read,
     ReadFor(Edit),
     Write,
@@ -590,6 +603,7 @@ impl Runner {
             // These would start a worker, while its program is replaced.
             let purpose = match &command {
                 Command::Enrol(_) => Some(Purpose::Enrol),
+                Command::Identity => Some(Purpose::Identity),
                 Command::Save(_) => Some(Purpose::Write),
                 Command::MakemkvKey(_) => Some(Purpose::Key),
                 Command::Pause(_) | Command::Look(_) | Command::Restart | Command::Drain | Command::TakeJobs | Command::MakeWay | Command::Quit { .. } => None,
@@ -603,6 +617,10 @@ impl Runner {
                 self.now.enrol = Outcome::Busy;
                 self.have_worker();
                 self.send(Request::Enrol { enrolment }, Purpose::Enrol);
+            }
+            Command::Identity => {
+                self.have_worker();
+                self.send(Request::Identity, Purpose::Identity);
             }
             Command::Pause(pause) => {
                 self.pause = pause;
@@ -683,11 +701,20 @@ impl Runner {
 
     fn failed(&mut self, purpose: &Purpose, why: Failure) {
         match purpose {
-            Purpose::Enrol => self.now.enrol = Outcome::Failed(why),
+            Purpose::Enrol => {
+                self.now.enrol = Outcome::Failed(why);
+                self.now.not_enrolled += 1;
+            }
+            Purpose::Identity => self.identified(Err(why)),
             Purpose::ReadFor(_) | Purpose::Write => self.now.save = Outcome::Failed(why),
             Purpose::Key => self.now.key = Outcome::Failed(why),
             Purpose::Hello | Purpose::Read | Purpose::Plain => {}
         }
+    }
+
+    fn identified(&mut self, key: Result<[u8; 32], Failure>) {
+        self.now.identity = Some(key);
+        self.now.identified += 1;
     }
 
     fn reply(&mut self, number: u64, reply: Reply) {
@@ -743,6 +770,7 @@ impl Runner {
                 self.now.enrol = Outcome::Done;
                 self.now.enrolled += 1;
             }
+            (Message::Identity { key }, Some(Purpose::Identity)) => self.identified(key_of(&key).ok_or(Failure::Unexpected)),
             (Message::Done, Some(Purpose::Key)) => self.now.key = Outcome::Done,
             (Message::Refused { refusal }, Some(Purpose::Hello)) => {
                 let fits = !matches!(refusal.code, RefusalCode::ProtocolUnsupported | RefusalCode::UnknownRequest | RefusalCode::Malformed);
@@ -760,8 +788,9 @@ impl Runner {
                     self.failed(&purpose, Failure::Refused(Box::new(refusal)));
                 }
             }
-            (Message::Done, _) => {}
-            (Message::Hello { .. } | Message::Unknown, purpose) => {
+            (Message::Done, None | Some(Purpose::Hello | Purpose::Read | Purpose::ReadFor(_) | Purpose::Write | Purpose::Plain)) => {}
+            (Message::Done, Some(Purpose::Identity)) => self.identified(Err(Failure::Unexpected)),
+            (Message::Hello { .. } | Message::Identity { .. } | Message::Unknown, purpose) => {
                 if let Some(purpose) = purpose {
                     self.failed(&purpose, Failure::Unexpected);
                 }
@@ -969,6 +998,27 @@ mod run_tests {
         assert_eq!(starts(), 1);
         assert!(rig.engine.ask(Command::Restart));
         rig.until(|s| s.status == Status::Starting);
+        rig.end();
+    }
+
+    #[test]
+    fn a_worker_that_does_not_know_a_request_says_so() {
+        use scryer_transcode_link::control::{encode_reply, encode_request};
+        let length = |id, request: Request| encode_request(id, &request).unwrap().len();
+        // Read exactly what is asked, then answer.
+        let answer = |read: usize, id, message| {
+            let reply = encode_reply(&Reply { id: Some(id), message }).unwrap();
+            let octal: String = reply.iter().map(|b| format!("\\{b:03o}")).collect();
+            format!("dd bs=1 count={read} > /dev/null 2>&1; printf '{octal}'")
+        };
+        let hello = Message::Hello { protocol: CONTROL_PROTOCOL, speaks: 1, worker_version: Semver::this_build() };
+        let first = length(1, Request::Hello { protocol: CONTROL_PROTOCOL });
+        let asked = length(2, Request::ReadConfig) + length(3, Request::Identity);
+        let refused = Message::Refused { refusal: RefusalCode::UnknownRequest.into() };
+        let rig = Rig::new("older", &format!("{}; {}; exec cat > /dev/null", answer(first, 1, hello), answer(asked, 3, refused)));
+        assert!(rig.engine.ask(Command::Identity));
+        let now = rig.until(|s| s.identified == 1);
+        assert!(matches!(now.identity, Some(Err(Failure::Refused(refusal))) if refusal.code == RefusalCode::UnknownRequest));
         rig.end();
     }
 

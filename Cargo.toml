@@ -30,6 +30,7 @@ gif = { version = "0.14.1", default-features = false, features = ["std"] }
 h2 = "0.4.21"
 http = "1.5.0"
 libc = "0.2.191"
+mdns-sd = { version = "0.21.0", default-features = false }
 mediaprobe = "0.1.0"
 miniz_oxide = "0.9.1"
 opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }

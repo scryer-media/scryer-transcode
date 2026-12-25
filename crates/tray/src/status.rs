@@ -16,7 +16,7 @@ pub enum Status {
     Starting,
     /// It looks at what this machine can encode.
     Probing,
-    /// It has no connection string.
+    /// No Scryer has approved it.
     NotConnected,
     Connecting {
         address: Option<String>,
@@ -31,7 +31,7 @@ pub enum Status {
     Draining,
     Drained,
     Attention(Attention),
-    /// Scryer decided against it; it needs a new connection string.
+    /// Scryer decided against it; it has to be approved again.
     Refused(Option<LinkCause>),
     Stopping,
     /// It ended and is not started again by itself.
@@ -227,9 +227,7 @@ pub fn link(cause: LinkCause, w: &Words) -> String {
         LinkCause::Unknown => return w.unreachable.clone(),
     };
     let text = match kind {
-        ErrorKind::TokenUsed => &w.string_used,
-        ErrorKind::TokenExpired => &w.string_expired,
-        ErrorKind::TokenUnknown => &w.string_unknown,
+        ErrorKind::TokenUsed | ErrorKind::TokenExpired | ErrorKind::TokenUnknown => &w.approval_lapsed,
         ErrorKind::WorkerRevoked | ErrorKind::WorkerUnknown => &w.removed,
         ErrorKind::CoreFingerprint | ErrorKind::CoreKeyChanged | ErrorKind::Signature => &w.not_expected,
         ErrorKind::ProtocolTooOld => &w.app_too_old,
@@ -260,7 +258,7 @@ impl Failure {
             Self::Unexpected => return w.incompatible.clone(),
         };
         let text = match refusal.code {
-            RefusalCode::EnrolmentMalformed => &w.not_a_string,
+            RefusalCode::EnrolmentMalformed => &w.approval_lapsed,
             RefusalCode::EnrolmentFailed => return refusal.link.map_or_else(|| w.unreachable.clone(), |e| link(e, w)),
             RefusalCode::EnrolmentUnderWay => &w.enrolling_already,
             RefusalCode::JobsHeld => &w.job_running,

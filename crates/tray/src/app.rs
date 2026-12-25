@@ -6,19 +6,19 @@ use std::time::Duration;
 
 use scryer_desktop_shell::autostart::{self, Autostart};
 use scryer_desktop_shell::relaunch;
-use scryer_desktop_shell::ui::{App, Event, MenuEntry, Question, Shell};
+use scryer_desktop_shell::ui::{App, Event, MenuEntry, Question, Shell, Waker};
 use scryer_transcode_link::checkin::ReaderMissing;
-use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, SecretText, WorkerState};
-use scryer_transcode_link::enrol::Enrolment;
-use zeroize::Zeroize;
+use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, RefusalCode, WorkerState};
 
 use crate::TITLE;
 use crate::detected;
+use crate::discovery::{self, Look};
 use crate::engine::{Command, Edit, Engine, Outcome, STOP, Shown, Snapshot};
-use crate::page::{DetectedView, Fact, FromPage, MakemkvView, RoomView, Screen, UpdateView, View, Went};
+use crate::page::{CodeView, DetectedView, Fact, FromPage, MakemkvView, NearbyView, PairingView, RoomView, Screen, UpdateView, View, Went};
+use crate::pairing::{self, Address, Ask, Attempt, Refused};
 use crate::policy::{self, Hands, Step};
 use crate::profile::{Desktop, Log, Profile, UpdateMode};
-use crate::status::Status;
+use crate::status::{Failure, Status};
 use crate::update::{self, NotHere, Offer, Order, Standing, Trouble, Unseen, Updater};
 use crate::words::{Words, fill, size};
 
@@ -57,8 +57,66 @@ impl Choice {
     }
 }
 
+/// How far connecting to a Scryer is.
+enum Pairing {
+    /// Nothing is under way.
+    Idle,
+    /// The worker was asked for its key, when it had told it this many times.
+    Key {
+        address: Address,
+        told: u64,
+    },
+    Asking(Attempt),
+    /// The worker was given the enrolment, when this many had gone well and
+    /// this many had not.
+    Enrolling {
+        well: u64,
+        not: u64,
+    },
+    Failed(NotPaired),
+}
+
+impl Pairing {
+    fn under_way(&self) -> bool {
+        match self {
+            Self::Key { .. } | Self::Asking(_) | Self::Enrolling { .. } => true,
+            Self::Idle | Self::Failed(_) => false,
+        }
+    }
+}
+
+/// Why this computer was not connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotPaired {
+    NotAnAddress,
+    /// The worker cannot say which key it has.
+    WorkerTooOld,
+    Refused(Refused),
+    Worker(Failure),
+}
+
+impl NotPaired {
+    /// Why the worker did not tell its key.
+    fn key(why: Failure) -> Self {
+        match why {
+            Failure::Refused(refusal) if refusal.code == RefusalCode::UnknownRequest => Self::WorkerTooOld,
+            Failure::Refused(_) | Failure::NoWorker | Failure::Unexpected => Self::Worker(why),
+        }
+    }
+
+    fn said(&self, w: &Words) -> String {
+        match self {
+            Self::NotAnAddress => w.not_an_address.clone(),
+            Self::WorkerTooOld => w.worker_too_old.clone(),
+            Self::Refused(why) => why.said(w),
+            Self::Worker(why) => why.said(w),
+        }
+    }
+}
+
 pub struct Tray {
     engine: Engine,
+    waker: Waker,
     updater: Updater,
     update: Standing,
     /// The person asked for the version that was found.
@@ -75,12 +133,13 @@ pub struct Tray {
     /// The person asked to connect again, when this many enrolments had gone
     /// well.
     reconnecting: Option<u64>,
-    /// An enrolment was asked for on this screen, so how it went is shown.
-    enrol_asked: bool,
+    pairing: Pairing,
+    /// The look for Scryer on this network, while the window shows where its
+    /// address goes.
+    look: Option<Look>,
     /// The first run's folder is being written, when this many changes had
     /// gone well.
     finishing: Option<u64>,
-    points_to: Option<String>,
     picked: Option<String>,
     pick: u64,
     scryer_here: bool,
@@ -111,10 +170,11 @@ impl StartMode {
 }
 
 impl Tray {
-    pub fn new(engine: Engine, updater: Updater, profile: Profile, words: Words, at_sign_in: bool) -> Self {
+    pub fn new(engine: Engine, updater: Updater, waker: Waker, profile: Profile, words: Words, at_sign_in: bool) -> Self {
         Self {
             now: engine.snapshot(),
             engine,
+            waker,
             update: updater.standing(),
             updater,
             update_asked: false,
@@ -124,9 +184,9 @@ impl Tray {
             words,
             at_sign_in,
             reconnecting: None,
-            enrol_asked: false,
+            pairing: Pairing::Idle,
+            look: None,
             finishing: None,
-            points_to: None,
             picked: None,
             pick: 0,
             scryer_here: scryer_is_here(),
@@ -160,7 +220,7 @@ impl Tray {
     }
 
     fn screen(&self) -> Screen {
-        if self.reconnecting.is_some() || (!self.desktop.set_up && !self.now.connected_once()) {
+        if self.reconnecting.is_some() || self.pairing.under_way() || (!self.desktop.set_up && !self.now.connected_once()) {
             Screen::Connect
         } else if self.desktop.set_up {
             Screen::Settings
@@ -175,6 +235,7 @@ impl Tray {
         if self.reconnecting.is_some_and(|before| self.now.enrolled > before) {
             self.reconnecting = None;
         }
+        self.follow_pairing();
         if self.finishing.is_some_and(|before| self.now.saved > before) {
             self.finishing = None;
             self.desktop.set_up = true;
@@ -184,6 +245,93 @@ impl Tray {
             if self.now.restart_needed && self.now.jobs() == 0 && self.now.status != Status::Updating {
                 self.engine.ask(Command::Restart);
             }
+        }
+    }
+
+    /// Ask the Scryer at the address `text` to take this computer.
+    fn pair(&mut self, text: &str) {
+        if self.pairing.under_way() || self.quitting {
+            return;
+        }
+        self.pairing = match Address::parse(text) {
+            None => Pairing::Failed(NotPaired::NotAnAddress),
+            // The worker would not take the enrolment at the end.
+            Some(_) if self.now.jobs() > 0 => Pairing::Failed(NotPaired::Worker(Failure::Refused(Box::new(RefusalCode::JobsHeld.into())))),
+            Some(address) => {
+                let told = self.now.identified;
+                if self.engine.ask(Command::Identity) { Pairing::Key { address, told } } else { Pairing::Failed(NotPaired::Worker(Failure::NoWorker)) }
+            }
+        };
+    }
+
+    /// Take the next step of pairing, where one is due.
+    fn follow_pairing(&mut self) {
+        let next = match &self.pairing {
+            Pairing::Idle | Pairing::Failed(_) => return,
+            Pairing::Key { told, .. } if self.now.identified == *told => return,
+            Pairing::Key { address, .. } => match &self.now.identity {
+                Some(Ok(worker_key)) => {
+                    let name = self.now.settings.as_ref().and_then(|s| s.name.clone()).unwrap_or_default();
+                    let waker = self.waker.clone();
+                    let ask = Ask { address: address.clone(), worker_key: *worker_key, name };
+                    Pairing::Asking(Attempt::start(ask, move || waker.wake()))
+                }
+                Some(Err(why)) => Pairing::Failed(NotPaired::key(why.clone())),
+                None => return,
+            },
+            Pairing::Asking(attempt) => match attempt.standing() {
+                pairing::Standing::Asking | pairing::Standing::Code { .. } => return,
+                pairing::Standing::Ended(why) => Pairing::Failed(NotPaired::Refused(why)),
+                pairing::Standing::Approved => {
+                    let next = Pairing::Enrolling { well: self.now.enrolled, not: self.now.not_enrolled };
+                    let given = attempt.take_enrolment().is_some_and(|enrolment| self.engine.ask(Command::Enrol(enrolment)));
+                    if given { next } else { Pairing::Failed(NotPaired::Worker(Failure::NoWorker)) }
+                }
+            },
+            Pairing::Enrolling { well, .. } if self.now.enrolled > *well => Pairing::Idle,
+            Pairing::Enrolling { not, .. } if self.now.not_enrolled > *not => match &self.now.enrol {
+                Outcome::Failed(why) => Pairing::Failed(NotPaired::Worker(why.clone())),
+                Outcome::None | Outcome::Busy | Outcome::Done => Pairing::Failed(NotPaired::Worker(Failure::Unexpected)),
+            },
+            Pairing::Enrolling { .. } => return,
+        };
+        if let Pairing::Failed(why) = &next {
+            self.log.line(format_args!("this computer was not connected: {why:?}"));
+        }
+        self.pairing = next;
+    }
+
+    /// Look for Scryer once each time the window comes to where its address
+    /// goes, and no longer than it is there. Says whether that began or ended.
+    fn follow_look(&mut self, shell: &Shell<'_>) -> bool {
+        let wanted = self.page_ready && shell.window_shown() && self.screen() == Screen::Connect && !self.quitting;
+        if wanted == self.look.is_some() {
+            return false;
+        }
+        self.look = wanted.then(|| self.start_look());
+        true
+    }
+
+    fn start_look(&self) -> Look {
+        let waker = self.waker.clone();
+        Look::start(move || waker.wake())
+    }
+
+    fn pairing_view(&self) -> PairingView {
+        let w = &self.words;
+        let busy = |text: &str, stops| PairingView { busy: Some(text.to_string()), stops, ..PairingView::default() };
+        match &self.pairing {
+            Pairing::Idle => PairingView::default(),
+            Pairing::Key { .. } => busy(&w.asking, true),
+            Pairing::Asking(attempt) => match attempt.standing() {
+                pairing::Standing::Code { code, address, plain } => {
+                    PairingView { code: Some(CodeView { digits: code.to_string(), address, plain }), stops: true, ..PairingView::default() }
+                }
+                pairing::Standing::Approved => busy(&w.connecting, true),
+                pairing::Standing::Asking | pairing::Standing::Ended(_) => busy(&w.asking, true),
+            },
+            Pairing::Enrolling { .. } => busy(&w.connecting, false),
+            Pairing::Failed(why) => PairingView { failed: Some(why.said(w)), ..PairingView::default() },
         }
     }
 
@@ -428,8 +576,13 @@ impl Tray {
                 | Status::Incompatible
                 | Status::Unknown => false,
             },
-            points_to: self.points_to.clone(),
-            enrol: if self.enrol_asked { went(&now.enrol) } else { Went::default() },
+            pairing: self.pairing_view(),
+            nearby: self.look.as_ref().and_then(|look| match look.state() {
+                discovery::State::Unavailable => None,
+                state @ (discovery::State::Looking | discovery::State::Done) => {
+                    Some(NearbyView { looking: state == discovery::State::Looking, found: look.found() })
+                }
+            }),
             scryer_here: self.scryer_here,
             settings: now.settings.as_ref().map(|s| Shown::of(s, self.profile.dir())),
             reading: now.settings_read,
@@ -552,6 +705,7 @@ impl Tray {
             return;
         }
         self.quitting = true;
+        self.pairing = Pairing::Idle;
         self.ask(Command::Quit { within: STOP });
     }
 
@@ -599,12 +753,14 @@ impl Tray {
                 self.show(shell, true);
                 return;
             }
-            FromPage::Look { text } => self.points_to = address_of(&text),
-            FromPage::Enrol { text } => {
-                self.points_to = None;
-                self.enrol_asked = true;
-                self.ask(Command::Enrol(text));
+            FromPage::Pair { address } => self.pair(&address),
+            // An enrolment the worker has already is its to finish.
+            FromPage::CancelPairing => {
+                if !matches!(self.pairing, Pairing::Enrolling { .. }) {
+                    self.pairing = Pairing::Idle;
+                }
             }
+            FromPage::LookAgain => self.look = Some(self.start_look()),
             FromPage::Pick { from } => {
                 let chosen = shell.pick_folder(&self.words.scratch_title, Path::new(&from));
                 // A name that is not text could not be written in the file.
@@ -632,11 +788,11 @@ impl Tray {
             }
             FromPage::Reconnect => {
                 self.reconnecting = Some(self.now.enrolled);
-                self.enrol_asked = false;
+                self.pairing = Pairing::Idle;
             }
             FromPage::Back => {
                 self.reconnecting = None;
-                self.points_to = None;
+                self.pairing = Pairing::Idle;
             }
             FromPage::SaveKey { key } => self.ask(Command::MakemkvKey(Some(key))),
             FromPage::RemoveKey => self.ask(Command::MakemkvKey(None)),
@@ -689,6 +845,8 @@ impl App for Tray {
                     shell.quit();
                 }
             }
+            // What is waited for goes on; the look ends below.
+            Event::Closed => {}
             Event::QuitAsked => {
                 self.quit(shell, true);
                 self.redraw(shell);
@@ -703,20 +861,15 @@ impl App for Tray {
                 }
             }
         }
+        if self.follow_look(shell) {
+            self.redraw(shell);
+        }
     }
 
     fn end_now(&mut self, limit: Duration) {
         self.quitting = true;
         self.engine.end(limit.saturating_sub(Duration::from_secs(1)));
     }
-}
-
-/// The address in a connection string, for the person to see before the
-/// string is used.
-fn address_of(text: &SecretText) -> Option<String> {
-    let mut enrolment = Enrolment::parse(text.expose())?;
-    enrolment.token.zeroize();
-    Some(enrolment.address)
 }
 
 /// Scryer's own app, which brings and runs its own worker.
@@ -750,9 +903,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_whole_connection_string_points_somewhere() {
-        let string = Enrolment { address: "scryer.example:4500".into(), fingerprint: "ab".repeat(32), token: "t0".into() }.encode();
-        assert_eq!(address_of(&SecretText::new(string.clone())).as_deref(), Some("scryer.example:4500"));
-        assert_eq!(address_of(&SecretText::new(string.replace("scryer-tx1", "other"))), None);
+    fn a_worker_that_does_not_know_the_question_is_too_old() {
+        let words = crate::words::Locale::En.words().unwrap();
+        let refused = |code: RefusalCode| NotPaired::key(Failure::Refused(Box::new(code.into())));
+        assert_eq!(refused(RefusalCode::UnknownRequest), NotPaired::WorkerTooOld);
+        assert_eq!(refused(RefusalCode::UnknownRequest).said(&words), words.worker_too_old);
+        assert_eq!(refused(RefusalCode::StateUnusable).said(&words), words.data_folder);
+        assert_eq!(NotPaired::key(Failure::NoWorker).said(&words), words.no_worker);
     }
 }

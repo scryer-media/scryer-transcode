@@ -62,7 +62,7 @@ pub const PRODUCT: ProductDescriptor = ProductDescriptor {
 pub const RELEASES: &str = "https://github.com/scryer-media/scryer-transcode/releases";
 const LATEST: &str = "https://api.github.com/repos/scryer-media/scryer-transcode/releases/latest";
 /// What GitHub is told asks. It answers nobody without a name.
-const ASKER: &str = concat!("scryer-transcode/", env!("CARGO_PKG_VERSION"));
+pub const ASKER: &str = concat!("scryer-transcode/", env!("CARGO_PKG_VERSION"));
 /// The largest answer about a release that is read.
 const MAX_RELEASE: usize = 256 << 10;
 /// An answer about a release takes no longer; a download has the hour of
@@ -749,7 +749,7 @@ fn read_manifest(raw: &[u8], tag: &str, version: &Semver, place: Place) -> Resul
 }
 
 /// Run `work` to its end on this thread.
-fn on_network<T>(work: impl Future<Output = T>) -> std::io::Result<T> {
+pub fn on_network<T>(work: impl Future<Output = T>) -> std::io::Result<T> {
     // Nothing else in this program sets it, and a second time changes
     // nothing.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

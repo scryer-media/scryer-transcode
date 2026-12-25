@@ -5,7 +5,8 @@
 //! derived from the worker's seed, kept so a later start can tell the
 //! string it enrolled with from a new one.
 //!
-//! `worker.key` is written first and alone, before the first dial, so a
+//! `worker.key` is written first and alone, before the first dial or when
+//! the control channel first asks which key it is ([`load_or_make`]), so a
 //! Welcome lost after the core burned the token is retried with the same
 //! key. The enrolment's three values are one file, `core.json`, replaced
 //! atomically with one rename, so a crash leaves either the whole old
@@ -22,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{anyhow, bail};
 use scryer_transcode_link::Identity;
@@ -122,6 +124,20 @@ pub fn save_key(dir: &Path, id: &Identity) -> anyhow::Result<()> {
     private_dir(dir)?;
     write_private(&dir.join("worker.key"), hex(id.seed()).as_bytes())?;
     Ok(())
+}
+
+/// The saved state, with a key made and saved first if there is none. The
+/// run loop and the control channel may both be the first to need the key:
+/// one after the other, so both see the same.
+pub fn load_or_make(dir: &Path) -> anyhow::Result<Saved> {
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _one = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(saved) = load(dir)? {
+        return Ok(saved);
+    }
+    let id = Identity::generate();
+    save_key(dir, &id)?;
+    Ok(Saved { id, core: None, enrol_mac: None })
 }
 
 pub fn save_core(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &str) -> anyhow::Result<()> {
