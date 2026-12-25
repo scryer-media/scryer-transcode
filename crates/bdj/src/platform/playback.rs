@@ -2,10 +2,10 @@
 //! choose and play a playlist.
 
 use super::awt::{boxed_rect, dimension, get, set, set_all};
-use super::lang::{int_array, object_array, strings, value_equals, value_hash};
+use super::lang::{elements, int_array, object_array, strings, value_equals, value_hash};
 use super::net::url_text;
 use super::{NativeFn, Natives, Statics, no, nothing, null, yes};
-use crate::player::media::{ControlRole, PlayState, PlayerId, Watch};
+use crate::player::media::{ControlRole, NamedStreams, PlayState, PlayerId, Watch};
 use crate::record::{Rect, StreamKind};
 use crate::vm::flow::{Exc, Outcome, raise};
 use crate::vm::heap::Payload;
@@ -34,10 +34,46 @@ pub(super) struct Place {
     pub mark: i32,
     pub jar: i32,
     pub sound: i32,
+    pub audio: i32,
+    pub secondary_audio: i32,
+    pub video: i32,
+    pub secondary_video: i32,
+    pub subtitle: i32,
 }
 
 impl Place {
-    pub const NOWHERE: Place = Place { title: -1, playlist: -1, item: -1, mark: -1, jar: -1, sound: -1 };
+    pub const NOWHERE: Place =
+        Place { title: -1, playlist: -1, item: -1, mark: -1, jar: -1, sound: -1, audio: -1, secondary_audio: -1, video: -1, secondary_video: -1, subtitle: -1 };
+
+    /// The part a stream's tag names, `None` for any other tag.
+    fn tagged(&mut self, tag: &str) -> Option<&mut i32> {
+        match tag {
+            "A1" => Some(&mut self.audio),
+            "A2" => Some(&mut self.secondary_audio),
+            "V1" => Some(&mut self.video),
+            "V2" => Some(&mut self.secondary_video),
+            "P" => Some(&mut self.subtitle),
+            _ => None,
+        }
+    }
+
+    /// The tags of the streams named, in the order given.
+    fn tags(&self, order: [&'static str; 5]) -> Vec<String> {
+        let mut place = *self;
+        order.iter().filter_map(|tag| place.tagged(tag).filter(|number| **number > 0).map(|number| format!("{tag}:{number}"))).collect()
+    }
+
+    /// The streams to select with the playlist. There is one main picture,
+    /// so its number changes nothing.
+    fn streams(&self) -> NamedStreams {
+        let named = |number: i32| u32::try_from(number).ok().filter(|number| *number > 0);
+        NamedStreams {
+            audio: named(self.audio),
+            subtitle: named(self.subtitle),
+            secondary_audio: named(self.secondary_audio),
+            secondary_video: named(self.secondary_video),
+        }
+    }
 
     /// Reads `bd://<title>.PLAYLIST:<n>.ITEM:<n>.MARK:<n>` and its kin.
     pub fn parse(text: &str) -> Option<Place> {
@@ -56,8 +92,13 @@ impl Place {
                 "MARK" => &mut place.mark,
                 "JAR" => &mut place.jar,
                 "SOUND" => &mut place.sound,
-                // Stream choices and other additions.
-                _ => continue,
+                _ => {
+                    // Other additions are passed over.
+                    if let Some(slot) = place.tagged(name) {
+                        *slot = number.parse().ok().filter(|number| *number >= 0)?;
+                    }
+                    continue;
+                }
             };
             *slot = number.parse().ok()?;
         }
@@ -82,10 +123,14 @@ impl Place {
                 add(format!("{name}:{value:0digits$}"));
             }
         }
+        let tags = if self.playlist >= 0 { self.tags(["A1", "A2", "V1", "V2", "P"]) } else { Vec::new() };
+        if !tags.is_empty() {
+            add(tags.join("&"));
+        }
         text
     }
 
-    fn fields(&self) -> [(&'static str, Value); 6] {
+    fn fields(&self) -> [(&'static str, Value); 11] {
         [
             ("title", Value::Int(self.title)),
             ("playlist", Value::Int(self.playlist)),
@@ -93,13 +138,30 @@ impl Place {
             ("mark", Value::Int(self.mark)),
             ("jar", Value::Int(self.jar)),
             ("sound", Value::Int(self.sound)),
+            ("audio", Value::Int(self.audio)),
+            ("secondaryAudio", Value::Int(self.secondary_audio)),
+            ("video", Value::Int(self.video)),
+            ("secondaryVideo", Value::Int(self.secondary_video)),
+            ("subtitle", Value::Int(self.subtitle)),
         ]
     }
 
     /// The place of a `BDLocator`.
     pub fn of(vm: &Vm, r: Ref) -> Place {
         let part = |name| vm.field_int(r, name);
-        Place { title: part("title"), playlist: part("playlist"), item: part("item"), mark: part("mark"), jar: part("jar"), sound: part("sound") }
+        Place {
+            title: part("title"),
+            playlist: part("playlist"),
+            item: part("item"),
+            mark: part("mark"),
+            jar: part("jar"),
+            sound: part("sound"),
+            audio: part("audio"),
+            secondary_audio: part("secondaryAudio"),
+            video: part("video"),
+            secondary_video: part("secondaryVideo"),
+            subtitle: part("subtitle"),
+        }
     }
 }
 
@@ -122,11 +184,39 @@ fn set_locator(vm: &mut Vm, r: Ref, place: Place, text: &str) -> Outcome {
 /// Part of a place given by number: anything out of range is refused.
 fn numbered(vm: &mut Vm, a: &[Value]) -> Outcome {
     let part = |at: usize| if at < a.len() { a.int(at) } else { -1 };
-    let place = Place { title: part(2), playlist: part(3), item: part(4), mark: part(5), ..Place::NOWHERE };
+    let mut place = Place { title: part(2), playlist: part(3), item: part(4), mark: part(5), ..Place::NOWHERE };
     if place.playlist > 99_999 {
         return raise(Exc::InvalidLocator, "playlist");
     }
+    if a.len() > 6 && !a.at(6).is_null() {
+        for tag in elements(vm, a.at(6))? {
+            let text = vm.text(tag)?;
+            let named = text.split_once(':').and_then(|(name, number)| Some((place.tagged(name)?, number.parse().ok()?)));
+            let Some((slot, number)) = named else { return raise(Exc::InvalidLocator, text) };
+            *slot = number;
+        }
+    }
     set_locator(vm, a.this(), place, &place.text())
+}
+
+/// Changes one number of a locator, and its text with it.
+macro_rules! renumber {
+    ($field:literal) => {
+        |vm: &mut Vm, a: &[Value]| {
+            if a.int(1) >= 0 && a.int(1) != vm.field_int(a.this(), $field) {
+                vm.set_field(a.this(), $field, a.value(1));
+                let text = vm.string(&Place::of(vm, a.this()).text())?;
+                vm.set_field(a.this(), "text", text);
+            }
+            Ok(Value::Nothing)
+        }
+    };
+}
+
+/// The tags of a playlist's locator.
+fn component_tags(vm: &Vm, r: Ref) -> Vec<String> {
+    let place = Place::of(vm, r);
+    if place.playlist >= 0 { place.tags(["V1", "A1", "V2", "A2", "P"]) } else { Vec::new() }
 }
 
 const BD_LOCATOR: &[(&str, &str, NativeFn)] = &[
@@ -148,7 +238,24 @@ const BD_LOCATOR: &[(&str, &str, NativeFn)] = &[
     ("isPlayListItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "playlist") >= 0))),
     ("isJarFileItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "jar") >= 0))),
     ("isSoundItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "sound") >= 0))),
-    ("getComponentTags", "", |vm, _| strings(vm, &[]).map(Value::Ref)),
+    ("getPrimaryAudioStreamNumber", "", get!("audio")),
+    ("getSecondaryAudioStreamNumber", "", get!("secondaryAudio")),
+    ("getPrimaryVideoStreamNumber", "", get!("video")),
+    ("getSecondaryVideoStreamNumber", "", get!("secondaryVideo")),
+    ("getPGTextStreamNumber", "", get!("subtitle")),
+    ("setPlayListId", "", renumber!("playlist")),
+    ("setPlayItemId", "", renumber!("item")),
+    ("setMarkId", "", renumber!("mark")),
+    ("setPrimaryAudioStreamNumber", "", renumber!("audio")),
+    ("setSecondaryAudioStreamNumber", "", renumber!("secondaryAudio")),
+    ("setPrimaryVideoStreamNumber", "", renumber!("video")),
+    ("setSecondaryVideoStreamNumber", "", renumber!("secondaryVideo")),
+    ("setPGTextStreamNumber", "", renumber!("subtitle")),
+    ("getComponentTagsCount", "", |vm, a| Ok(Value::Int(component_tags(vm, a.this()).len() as i32))),
+    ("getComponentTags", "", |vm, a| {
+        let tags = component_tags(vm, a.this());
+        strings(vm, &tags).map(Value::Ref)
+    }),
     ("getPathSegments", "", |vm, _| strings(vm, &[]).map(Value::Ref)),
 ];
 
@@ -188,7 +295,7 @@ pub(super) fn create_player(vm: &mut Vm, source: Ref) -> Outcome<PlayerId> {
         return raise(Exc::NoPlayer, text);
     }
     let id = vm.create_player(app, true)?;
-    vm.select_playlist(id, playlist, u32::try_from(place.item).ok(), u32::try_from(place.mark).ok())?;
+    vm.select_playlist(id, playlist, u32::try_from(place.item).ok(), u32::try_from(place.mark).ok(), place.streams())?;
     Ok(id)
 }
 
@@ -644,7 +751,7 @@ pub(super) const NATIVES: Natives = &[
                 if vm.playlist(playlist)?.is_none() {
                     return raise(Exc::InvalidPlayList, format!("{playlist:05}"));
                 }
-                vm.select_playlist(id, playlist, u32::try_from(place.item).ok(), u32::try_from(place.mark).ok())?;
+                vm.select_playlist(id, playlist, u32::try_from(place.item).ok(), u32::try_from(place.mark).ok(), place.streams())?;
                 Ok(Value::Nothing)
             }),
         ],

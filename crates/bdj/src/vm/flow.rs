@@ -17,6 +17,7 @@ pub(crate) enum Exc {
     CloneNotSupported,
     ClockStarted,
     EmptyStack,
+    Error,
     Eof,
     FileNotFound,
     FontNotAvailable,
@@ -58,7 +59,7 @@ pub(crate) enum Exc {
 
 impl Exc {
     #[cfg(test)]
-    pub const ALL: [Exc; 46] = [
+    pub const ALL: [Exc; 47] = [
         Exc::AlreadyBound,
         Exc::Arithmetic,
         Exc::ArrayIndex,
@@ -68,6 +69,7 @@ impl Exc {
         Exc::CloneNotSupported,
         Exc::ClockStarted,
         Exc::EmptyStack,
+        Exc::Error,
         Exc::Eof,
         Exc::FileNotFound,
         Exc::FontNotAvailable,
@@ -118,6 +120,7 @@ impl Exc {
             Exc::CloneNotSupported => "java/lang/CloneNotSupportedException",
             Exc::ClockStarted => "javax/media/ClockStartedError",
             Exc::EmptyStack => "java/util/EmptyStackException",
+            Exc::Error => "java/lang/Error",
             Exc::Eof => "java/io/EOFException",
             Exc::FileNotFound => "java/io/FileNotFoundException",
             Exc::FontNotAvailable => "org/dvb/ui/FontNotAvailableException",

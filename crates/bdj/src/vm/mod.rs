@@ -21,7 +21,7 @@ use crate::limits::{LimitKind, Limits};
 use crate::player::Player;
 use crate::record::Recorder;
 use class::{Class, ClassId, InitState, Loader, LoaderId, Origin, Target};
-use flow::{Exc, Flow, Outcome, Then, raise};
+use flow::{Exc, Flow, Invocation, Outcome, Then, raise};
 use heap::{Heap, Object, Payload};
 use names::{Name, Names};
 use std::collections::BTreeMap;
@@ -170,6 +170,12 @@ impl Vm {
 
     pub fn grow(&mut self, bytes: usize) -> Outcome<()> {
         Ok(self.heap.grow(bytes as u64, &self.limits)?)
+    }
+
+    /// Whether an object is of the platform class itself and not of one
+    /// below it.
+    pub fn is_exactly(&self, r: Ref, class: &str) -> bool {
+        self.heap.get(r).is_some_and(|object| &*self.class(object.class).text == class)
     }
 
     pub fn is_instance(&self, r: Ref, class: &str) -> bool {
@@ -330,11 +336,40 @@ impl Vm {
     pub fn call(&mut self, receiver: Ref, name: &str, descriptor: &str, arguments: &[Value]) -> Outcome {
         let class = self.object(receiver)?.class;
         let (name, descriptor) = (self.names.intern(name), self.names.intern(descriptor));
-        let target = self.find_method(class, name, descriptor)?;
+        let mut target = self.find_method(class, name, descriptor)?;
         let mut all = Vec::with_capacity(arguments.len() + 1);
         all.push(Value::Ref(receiver));
         all.extend_from_slice(arguments);
-        self.run_target(target, &all)
+        let mut given = None;
+        loop {
+            match self.run_target(target, &all) {
+                // A platform method that hands over to another one.
+                Err(Flow::Invoke(invocation)) => {
+                    let Invocation { target: next, arguments, then } = *invocation;
+                    if let Then::Give(value) = then {
+                        given = given.or(Some(value));
+                    }
+                    (target, all) = (next, arguments);
+                }
+                result => return result.map(|value| given.unwrap_or(value)),
+            }
+        }
+    }
+
+    /// Calls a method without a result on each object in turn, from a
+    /// platform call that does nothing else. The last one runs in place of
+    /// that call and may wait; those before it cannot.
+    pub fn call_each(&mut self, receivers: &[Ref], name: &str, descriptor: &str, argument: Value) -> Outcome {
+        let Some((last, before)) = receivers.split_last() else { return Ok(Value::Nothing) };
+        // The whole call runs again when a synchronized method must wait for
+        // its monitor, so that is found out before the first one runs.
+        for receiver in receivers {
+            self.await_monitor(*receiver, name, descriptor)?;
+        }
+        for receiver in before {
+            self.call(*receiver, name, descriptor, &[argument])?;
+        }
+        Err(self.tail_call(*last, name, descriptor, &[argument], Then::Push))
     }
 
     pub fn run_target(&mut self, target: Target, arguments: &[Value]) -> Outcome {

@@ -3,12 +3,14 @@
 //! the instructions run and jumps to the next thing due when no thread can
 //! run, so a run never depends on the host's speed.
 
-use super::class::InitState;
+use super::class::{ClassId, InitState, Origin, Target};
 use super::flow::{Exc, Flow, Outcome, Then, raise};
+use super::heap::Payload;
 use super::interp::Exit;
-use super::thread::{AppId, Job, QueueKind, Role, State, Thread, ThreadId, TimerEntry, Work};
+use super::thread::{AppId, Job, QueueKind, Role, State, Thread, ThreadId, Thrown, Ticket, TimerEntry, Work};
 use super::value::{Ref, Value};
 use super::{MS, Monitor, Vm};
+use crate::classfile::ACC_SYNCHRONIZED;
 use crate::error::BdjError;
 use crate::limits::LimitKind;
 
@@ -109,7 +111,7 @@ impl Vm {
         if self.nested > 0 {
             return raise(exception, message);
         }
-        self.current.pending = Some(exception);
+        self.current.pending = Some(Thrown::New(exception));
         self.current.state = State::Sleeping(self.now.saturating_add(time));
         Err(Flow::Block)
     }
@@ -169,10 +171,62 @@ impl Vm {
         Err(Flow::Block)
     }
 
+    /// Runs an object's `run` on a queue of the application, after what is
+    /// queued there already, and waits until it is done. What it throws comes
+    /// out of the call inside an `InvocationTargetException`.
+    pub fn hand_over(&mut self, kind: QueueKind, task: Ref) -> Outcome {
+        if self.nested > 0 {
+            // A platform callback cannot wait for another thread, so the work
+            // is done here.
+            return match self.call(task, "run", "()V", &[]) {
+                Err(Flow::Throw(cause)) => Err(Flow::Throw(self.wrapped(cause)?)),
+                Err(Flow::Raise(exception, message)) => {
+                    let cause = self.throwable(exception, &message)?;
+                    Err(Flow::Throw(self.wrapped(cause)?))
+                }
+                result => result.map(|_| Value::Nothing),
+            };
+        }
+        if std::mem::take(&mut self.current.interrupted) {
+            return raise(Exc::Interrupted, "invokeAndWait");
+        }
+        let app = self.current.app;
+        let queue = self.queue(app, kind)?;
+        self.next_wait += 1;
+        let ticket = Ticket(self.next_wait);
+        self.post(app, kind, 0, Work::Handed { task, ticket })?;
+        self.current.state = State::Handing { queue, ticket };
+        Err(Flow::Block)
+    }
+
+    fn wrapped(&mut self, cause: Ref) -> Outcome<Ref> {
+        let exception = self.make("java/lang/reflect/InvocationTargetException", &[])?;
+        if let Payload::Throwable { cause: place, .. } = self.payload_mut(exception)? {
+            *place = cause;
+        }
+        Ok(exception)
+    }
+
+    /// Wakes the thread that waits for the work that just ended. It may have
+    /// been interrupted and gone on.
+    fn hand_back(&mut self, ticket: Ticket, thrown: Option<Ref>) -> Outcome<()> {
+        let waits = |thread: &Thread| matches!(thread.state, State::Handing { ticket: other, .. } if other == ticket);
+        let Some(id) = self.threads.values().find(|thread| waits(thread)).map(|thread| thread.id) else { return Ok(()) };
+        let exception = match thrown {
+            Some(cause) => Some(self.wrapped(cause)?),
+            None => None,
+        };
+        if let Some(thread) = self.threads.get_mut(&id) {
+            thread.state = State::Runnable;
+            thread.pending = exception.map(Thrown::Made);
+        }
+        Ok(())
+    }
+
     pub fn interrupt(&mut self, id: ThreadId) {
         let Some(thread) = self.thread_mut(id) else { return };
         let state = match thread.state {
-            State::Sleeping(_) | State::Joining { .. } => State::Runnable,
+            State::Sleeping(_) | State::Joining { .. } | State::Handing { .. } => State::Runnable,
             State::Waiting { object, holds, .. } => State::Regaining { object, holds },
             State::Runnable | State::Entering(_) | State::Regaining { .. } | State::Initializing(_) => {
                 thread.interrupted = true;
@@ -180,10 +234,28 @@ impl Vm {
             }
         };
         thread.state = state;
-        thread.pending = thread.pending.or(Some(Exc::Interrupted));
+        thread.pending = thread.pending.or(Some(Thrown::New(Exc::Interrupted)));
     }
 
     // ----- the clock and the turns -----
+
+    /// Parks the thread while a method that is about to be called is
+    /// synchronized on a monitor another thread holds.
+    pub fn await_monitor(&mut self, receiver: Ref, name: &str, descriptor: &str) -> Outcome<()> {
+        let Some(Target::Java { class, method }) = self.disc_method(receiver, name, descriptor)? else { return Ok(()) };
+        if self.nested > 0 || self.is_free(receiver, self.current.id) || !self.is_synchronized(class, method) {
+            return Ok(());
+        }
+        self.current.state = State::Entering(receiver);
+        Err(Flow::Park)
+    }
+
+    fn is_synchronized(&self, class: ClassId, method: u32) -> bool {
+        match &self.class(class).origin {
+            Origin::Disc(disc) => disc.file.methods.get(method as usize).is_some_and(|method| method.access & ACC_SYNCHRONIZED != 0),
+            Origin::Platform(_) | Origin::Unknown | Origin::Array(_) | Origin::Primitive => false,
+        }
+    }
 
     fn is_free(&self, object: Ref, thread: ThreadId) -> bool {
         self.monitors.get(&object).is_none_or(|monitor| monitor.owner == thread)
@@ -210,6 +282,8 @@ impl Vm {
                     Some(0)
                 }
             }
+            // The work was dropped with its queue.
+            State::Handing { queue, .. } => when(!self.is_alive(queue)),
             State::Initializing(class) => when(!matches!(self.class(class).init, InitState::Running(_))),
         }
     }
@@ -283,7 +357,7 @@ impl Vm {
                 }
                 self.monitors.insert(object, Monitor { owner: me, count: holds });
             }
-            State::Runnable | State::Sleeping(_) | State::Entering(_) | State::Joining { .. } | State::Initializing(_) => {}
+            State::Runnable | State::Sleeping(_) | State::Entering(_) | State::Joining { .. } | State::Handing { .. } | State::Initializing(_) => {}
         }
         if self.current.frames.is_empty() {
             self.current.pending = None;
@@ -299,7 +373,10 @@ impl Vm {
             if let Some(frame) = self.current.frames.last_mut() {
                 frame.pc = frame.pc.saturating_sub(1);
             }
-            let exception = self.throwable(exception, "").map_err(|flow| self.fail(flow))?;
+            let exception = match exception {
+                Thrown::New(exception) => self.throwable(exception, "").map_err(|flow| self.fail(flow))?,
+                Thrown::Made(exception) => exception,
+            };
             if let Some(exception) = self.unwind(exception, 0)? {
                 return self.job_done(Some(exception));
             }
@@ -314,6 +391,8 @@ impl Vm {
     fn job_done(&mut self, exception: Option<Ref>) -> Result<bool, BdjError> {
         if let Some(step) = self.current.step.take() {
             self.app_step_done(self.current.app, step, exception).map_err(|flow| self.fail(flow))?;
+        } else if let Some(ticket) = self.current.handed.take() {
+            self.hand_back(ticket, exception).map_err(|flow| self.fail(flow))?;
         } else if let Some(exception) = exception {
             self.record_exception(exception);
         }
@@ -354,25 +433,44 @@ impl Vm {
                 (Work::Call { receiver: entry.task, name: "run", descriptor: "()V", arguments: Vec::new() }, Some(entry))
             }
         };
-        let started = match &work {
-            Work::Call { receiver, name, descriptor, arguments } => self.start_call(*receiver, name, descriptor, arguments),
-            Work::App(step) => {
-                let step = *step;
-                match self.app_step(self.current.app, step) {
-                    Ok(started) => {
-                        self.current.step = Some(step);
-                        if started { Ok(true) } else { self.job_done(None).map(|_| false).map_err(Flow::from) }
+        let started = 'started: {
+            match &work {
+                Work::Call { receiver, name, descriptor, arguments } => self.start_call(*receiver, name, descriptor, arguments),
+                Work::Handed { task, ticket } => {
+                    let ticket = *ticket;
+                    let ended = match self.start_call(*task, "run", "()V", &[]) {
+                        Ok(true) => {
+                            self.current.handed = Some(ticket);
+                            None
+                        }
+                        Ok(false) => Some(None),
+                        Err(Flow::Throw(exception)) => Some(Some(exception)),
+                        Err(Flow::Raise(kind, message)) => Some(Some(self.throwable(kind, &message).map_err(|flow| self.fail(flow))?)),
+                        Err(flow @ (Flow::Block | Flow::Park | Flow::Retry | Flow::Invoke(_) | Flow::Fault(_) | Flow::Fail(_))) => break 'started Err(flow),
+                    };
+                    match ended {
+                        None => Ok(true),
+                        Some(exception) => self.hand_back(ticket, exception).map(|()| false),
                     }
-                    Err(Flow::Throw(exception)) => {
-                        self.current.step = Some(step);
-                        self.job_done(Some(exception)).map(|_| false).map_err(Flow::from)
+                }
+                Work::App(step) => {
+                    let step = *step;
+                    match self.app_step(self.current.app, step) {
+                        Ok(started) => {
+                            self.current.step = Some(step);
+                            if started { Ok(true) } else { self.job_done(None).map(|_| false).map_err(Flow::from) }
+                        }
+                        Err(Flow::Throw(exception)) => {
+                            self.current.step = Some(step);
+                            self.job_done(Some(exception)).map(|_| false).map_err(Flow::from)
+                        }
+                        Err(Flow::Raise(kind, message)) => {
+                            let exception = self.throwable(kind, &message).map_err(|flow| self.fail(flow))?;
+                            self.current.step = Some(step);
+                            self.job_done(Some(exception)).map(|_| false).map_err(Flow::from)
+                        }
+                        Err(flow) => Err(flow),
                     }
-                    Err(Flow::Raise(kind, message)) => {
-                        let exception = self.throwable(kind, &message).map_err(|flow| self.fail(flow))?;
-                        self.current.step = Some(step);
-                        self.job_done(Some(exception)).map(|_| false).map_err(Flow::from)
-                    }
-                    Err(flow) => Err(flow),
                 }
             }
         };
@@ -409,16 +507,21 @@ impl Vm {
     pub fn start_call(&mut self, receiver: Ref, name: &str, descriptor: &str, arguments: &[Value]) -> Outcome<bool> {
         let class = self.object(receiver)?.class;
         let (name, descriptor) = (self.names.intern(name), self.names.intern(descriptor));
-        let target = self.find_method(class, name, descriptor)?;
+        let mut target = self.find_method(class, name, descriptor)?;
         let mut all = Vec::with_capacity(arguments.len() + 1);
         all.push(Value::Ref(receiver));
         all.extend_from_slice(arguments);
-        if let super::class::Target::Java { class, method } = target {
-            self.push_frame(class, method, &all, Then::Push)?;
-            return Ok(true);
+        loop {
+            if let Target::Java { class, method } = target {
+                self.push_frame(class, method, &all, Then::Push)?;
+                return Ok(true);
+            }
+            match self.run_target(target, &all) {
+                // A platform method that hands over to another one.
+                Err(Flow::Invoke(invocation)) => (target, all) = (invocation.target, invocation.arguments),
+                result => return result.map(|_| false),
+            }
         }
-        self.run_target(target, &all)?;
-        Ok(false)
     }
 
     /// Starts a `java.lang.Thread`: its own `run`, or its target's.

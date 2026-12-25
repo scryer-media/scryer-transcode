@@ -5,7 +5,7 @@ use super::{MAIN, lifecycle};
 use crate::disc::MemoryDisc;
 use crate::limits::Limits;
 use crate::player::keys::RemoteKey::{self, Down, Enter, Left, Right, TopMenu, Up};
-use crate::record::Rect;
+use crate::record::{Rect, StreamChoice};
 use crate::walk::{KeyLed, KeyWait, Label, Labelled, MenuMap, MenuPath, MenuStep, Untried, WalkLimits, WalkStop, walk_menu, walk_menu_until};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -27,11 +27,13 @@ struct Parts<'a> {
     first: &'a dyn Fn(&mut Code),
     /// Instead of the texts. Item `ILOAD 2` is 100 pixels below the last.
     paint: Option<&'a dyn Fn(&mut Code)>,
+    /// Instead of playing the item's own playlist.
+    play: Option<&'a dyn Fn(&mut Code)>,
     /// After enter started a playlist.
     after: &'a dyn Fn(&mut Code),
 }
 
-const PLAIN: Parts = Parts { asleep: 0, deaf: 0, first: &|_| {}, paint: None, after: &|_| {} };
+const PLAIN: Parts = Parts { asleep: 0, deaf: 0, first: &|_| {}, paint: None, play: None, after: &|_| {} };
 
 /// Plays the locator that is on top of the stack.
 fn play(code: &mut Code) {
@@ -97,8 +99,16 @@ fn show_halves(code: &mut Code, halves: i32) {
     code.call(op::VIRTUAL, "java/awt/Graphics2D", "setComposite", "(Ljava/awt/Composite;)V");
 }
 
+/// Leaves `text` and the number of the chosen item on the stack.
+fn ending_in_chosen(code: &mut Code, text: &str) {
+    code.class(op::NEW, "java/lang/StringBuffer").op(op::DUP).text(text);
+    code.call(op::SPECIAL, "java/lang/StringBuffer", "<init>", "(Ljava/lang/String;)V");
+    code.op(op::ALOAD_0).field(op::GETFIELD, MAIN, "chosen", "I").call(op::VIRTUAL, "java/lang/StringBuffer", "append", "(I)Ljava/lang/StringBuffer;");
+    code.call(op::VIRTUAL, "java/lang/StringBuffer", "toString", "()Ljava/lang/String;");
+}
+
 fn menu_of(parts: Parts) -> MemoryDisc {
-    let Parts { asleep, deaf, first, paint, after } = parts;
+    let Parts { asleep, deaf, first, paint, play: own, after } = parts;
     let mut class = ClassBuilder::new(MAIN, "java/awt/Component");
     class.implements("javax/tv/xlet/Xlet").implements("java/awt/event/KeyListener").constructor();
     class.field(0, "chosen", "I").field(0, "keys", "I").field(0, "started", "J");
@@ -152,11 +162,12 @@ fn menu_of(parts: Parts) -> MemoryDisc {
         code.op(op::IREM).field(op::PUTFIELD, MAIN, "chosen", "I").op(op::ALOAD_0).call(op::VIRTUAL, MAIN, "repaint", "()V").op(op::RETURN);
         code.here(not_left).local(op::ILOAD, 2).int(10).jump(op::IF_ICMPNE, end);
         code.op(op::ALOAD_0).int(0).call(op::VIRTUAL, MAIN, "setVisible", "(Z)V");
-        code.class(op::NEW, "java/lang/StringBuffer").op(op::DUP).text("bd://0.PLAYLIST:0010");
-        code.call(op::SPECIAL, "java/lang/StringBuffer", "<init>", "(Ljava/lang/String;)V");
-        code.op(op::ALOAD_0).field(op::GETFIELD, MAIN, "chosen", "I").call(op::VIRTUAL, "java/lang/StringBuffer", "append", "(I)Ljava/lang/StringBuffer;");
-        code.call(op::VIRTUAL, "java/lang/StringBuffer", "toString", "()Ljava/lang/String;");
-        play(code);
+        if let Some(own) = own {
+            own(code);
+        } else {
+            ending_in_chosen(code, "bd://0.PLAYLIST:0010");
+            play(code);
+        }
         after(code);
         code.here(end).op(op::RETURN);
     });
@@ -426,6 +437,44 @@ fn a_long_text_is_cut_and_still_tells_screens_apart() {
     assert_eq!(texts[..3].iter().map(|text| &**text).collect::<Vec<_>>(), ["chos", "item", "item"]);
     // One text is held once.
     assert!(texts.iter().all(|text| texts.iter().all(|other| (text == other) == Rc::ptr_eq(text, other))));
+}
+
+/// What each item of the menu, from the first on, plays with.
+fn choices(play: &dyn Fn(&mut Code)) -> Vec<(u32, StreamChoice)> {
+    let map = walk(menu_of(Parts { play: Some(play), ..PLAIN }), WalkLimits::default());
+    let enters = map.screens[..3].iter().map(|screen| screen.steps.iter().find(|step| step.key == Enter).expect("enter was pressed"));
+    enters.flat_map(|step| step.plays.iter().map(|played| (played.playlist, played.choice))).collect()
+}
+
+#[test]
+fn items_that_differ_only_in_language_play_with_different_streams() {
+    let found = choices(&|code| {
+        ending_in_chosen(code, "bd://0.PLAYLIST:00100.P:3&A1:1");
+        play(code);
+    });
+    let with = |audio| (100, StreamChoice { audio: Some(audio), subtitle: Some(3), ..StreamChoice::default() });
+    // The walk finds the last item, to the left, after the second.
+    let mut audio: Vec<_> = found;
+    audio.sort_by_key(|(_, choice)| choice.audio);
+    assert_eq!(audio, [with(10), with(11), with(12)]);
+}
+
+#[test]
+fn a_choice_made_while_the_playlist_plays_is_kept() {
+    let found = choices(&|code| {
+        code.class(op::NEW, "javax/media/MediaLocator").op(op::DUP).text("bd://0.PLAYLIST:00100");
+        code.call(op::SPECIAL, "javax/media/MediaLocator", "<init>", "(Ljava/lang/String;)V");
+        code.call(op::STATIC, "javax/media/Manager", "createPlayer", "(Ljavax/media/MediaLocator;)Ljavax/media/Player;").local(op::ASTORE, 4);
+        code.local(op::ALOAD, 4).interface("javax/media/Player", "start", "()V", 1);
+        sleep(code, 1_000);
+        code.local(op::ALOAD, 4).text("org.bluray.media.AngleControl");
+        code.interface("javax/media/Controller", "getControl", "(Ljava/lang/String;)Ljavax/media/Control;", 2);
+        code.op(op::ALOAD_0).field(op::GETFIELD, MAIN, "chosen", "I").int(1).op(op::IADD);
+        code.interface("org/bluray/media/AngleControl", "selectAngle", "(I)V", 2);
+    });
+    let mut angles: Vec<_> = found.into_iter().map(|(_, choice)| choice.angle).collect();
+    angles.sort_unstable();
+    assert_eq!(angles, [1, 2, 3]);
 }
 
 /// Goes on to playlist 300 three seconds after an item's own.

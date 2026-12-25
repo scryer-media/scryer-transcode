@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use scryer_transcode_bdj::{
-    KeyLed, KeyWait, Label, Labelled, MenuMap, MenuScreen, MenuStep, Played, Rect, RemoteKey, RunEnd, Untried, Usage, WalkFault, WalkFaultKind, WalkStop,
+    KeyLed, KeyWait, Label, Labelled, MenuMap, MenuScreen, MenuStep, Played, Rect, RemoteKey, RunEnd, StreamChoice, Untried, Usage, WalkFault, WalkFaultKind,
+    WalkStop,
 };
 
 /// The keys a walk presses.
@@ -140,6 +141,8 @@ fn play(text: &str) -> Option<Played> {
         title: parts.next()?.parse().ok()?,
         play_item: optional(parts.next()?)?,
         mark: optional(parts.next()?)?,
+        // Kept maps are for the pages, which do not use it.
+        choice: StreamChoice::default(),
     })
 }
 

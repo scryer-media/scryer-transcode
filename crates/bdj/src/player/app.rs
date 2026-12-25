@@ -3,7 +3,7 @@
 
 use super::Topic;
 use super::formats::{AppEntry, Control, JavaObject, TitleObject};
-use super::media::PlayerId;
+use super::media::{NamedStreams, PlayerId};
 use crate::draw::Component;
 use crate::error::{BdjError, DiscFileKind};
 use crate::files::{BINDING_ROOT, Mount, PERSISTENT_ROOT};
@@ -190,7 +190,7 @@ impl Vm {
             && self.playlist(first)?.is_some()
         {
             let id: PlayerId = self.service_player()?;
-            self.select_playlist(id, first, None, None)?;
+            self.select_playlist(id, first, None, None, NamedStreams::default())?;
             self.start_media(id)?;
         }
         for row in 0..object.apps.len() {

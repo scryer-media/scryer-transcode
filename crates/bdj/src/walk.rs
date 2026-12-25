@@ -23,7 +23,7 @@ use crate::error::BdjError;
 use crate::limits::Limits;
 use crate::machine::Machine;
 use crate::player::keys::RemoteKey;
-use crate::record::{Detail, EventKind, MissingMember, Rect, Refusal, RunEnd, Usage};
+use crate::record::{Detail, EventKind, MissingMember, Rect, Refusal, RunEnd, StreamChoice, Usage};
 use crate::vm::MS;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -123,6 +123,9 @@ pub struct Played {
     pub title: u16,
     pub play_item: Option<u32>,
     pub mark: Option<u32>,
+    /// What it played with, as far as the disc had chosen when it came to
+    /// rest. Two items of a menu may differ in nothing else.
+    pub choice: StreamChoice,
 }
 
 /// When a key is pressed.
@@ -371,6 +374,9 @@ struct Seen {
     title: u16,
     play_item: Option<u32>,
     mark: Option<u32>,
+    choice: StreamChoice,
+    /// Whether it still plays, so that a choice made now is for it.
+    plays_on: bool,
     /// It filled the screen for a while.
     watched: bool,
     /// Something was shown over it for a while.
@@ -465,6 +471,8 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
                         title,
                         play_item: selection.play_item,
                         mark: selection.mark,
+                        choice: selection.choice,
+                        plays_on: true,
                         watched: false,
                         covered: false,
                         rested: false,
@@ -473,9 +481,22 @@ fn settle(machine: &mut Machine, after: Option<RemoteKey>, stop: Stop) -> Settle
                     shown_since = None;
                     changed = now;
                 }
-                EventKind::PlayListEnded { .. }
-                | EventKind::StreamSelected { .. }
-                | EventKind::RegisterWritten { .. }
+                EventKind::PlayListEnded { .. } => {
+                    if let Some(last) = seen.last_mut() {
+                        last.plays_on = false;
+                    }
+                }
+                EventKind::StreamSelected { stream, number, shown } => {
+                    if let Some(last) = seen.last_mut().filter(|last| last.plays_on) {
+                        last.choice.select(*stream, *number, *shown);
+                    }
+                }
+                EventKind::AngleSelected { angle } => {
+                    if let Some(last) = seen.last_mut().filter(|last| last.plays_on) {
+                        last.choice.angle = *angle;
+                    }
+                }
+                EventKind::RegisterWritten { .. }
                 | EventKind::KeyPressed { .. }
                 | EventKind::TextDrawn { .. }
                 | EventKind::ImageDrawn { .. }
@@ -982,7 +1003,7 @@ impl<'a> Walk<'a> {
                 list.more_paths += 1;
             }
             if is_kept {
-                plays.push(Played { playlist: seen.playlist, title: seen.title, play_item: seen.play_item, mark: seen.mark });
+                plays.push(Played { playlist: seen.playlist, title: seen.title, play_item: seen.play_item, mark: seen.mark, choice: seen.choice });
             } else {
                 more_plays += 1;
             }

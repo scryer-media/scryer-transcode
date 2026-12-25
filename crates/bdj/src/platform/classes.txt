@@ -7,6 +7,7 @@ com/aacsla/bluray/online/MediaAttribute
 com/macrovision/bdplus/MVComm
 java/awt/AWTError < java/lang/Error
 java/awt/AWTEvent < java/util/EventObject | id:I
+java/awt/AWTEventMulticaster : java/awt/event/ActionListener java/awt/event/ComponentListener java/awt/event/FocusListener java/awt/event/KeyListener java/awt/event/MouseListener java/awt/event/MouseMotionListener java/awt/event/WindowListener | a:Ljava/util/EventListener; b:Ljava/util/EventListener;
 java/awt/AWTException < java/lang/Exception
 java/awt/AlphaComposite : java/awt/Composite | rule:I alpha:F
 java/awt/BorderLayout : java/awt/LayoutManager
@@ -451,7 +452,7 @@ org/bluray/media/UOMaskTableChangedEvent < java/util/EventObject
 @org/bluray/media/UOMaskTableControl : javax/media/Control
 @org/bluray/media/UOMaskTableListener : java/util/EventListener
 org/bluray/media/UOMaskedEvent < java/util/EventObject | n:I
-org/bluray/net/BDLocator < org/davic/net/Locator | title:I playlist:I item:I mark:I jar:I sound:I
+org/bluray/net/BDLocator < org/davic/net/Locator | title:I playlist:I item:I mark:I jar:I sound:I audio:I secondaryAudio:I video:I secondaryVideo:I subtitle:I
 org/bluray/player/AlarmTask < java/util/TimerTask | timer:Ljavax/tv/util/TVTimer; spec:Ljavax/tv/util/TVTimerSpec;
 org/bluray/player/AlignedSubtitle : org/blurayx/s3d/media/AlignedSubtitleControl
 org/bluray/player/Angle : org/bluray/media/AngleControl

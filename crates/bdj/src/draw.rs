@@ -482,6 +482,8 @@ pub(crate) struct Component {
     pub parent: Ref,
     pub children: Vec<Ref>,
     pub listeners: Vec<(ListenerKind, Ref)>,
+    /// The kinds of event it asked for without a listener, as a mask.
+    pub wanted_events: i64,
     pub font: Ref,
     pub foreground: Ref,
     pub background: Ref,
@@ -498,6 +500,7 @@ impl Component {
             parent: Ref::NULL,
             children: Vec::new(),
             listeners: Vec::new(),
+            wanted_events: 0,
             font: Ref::NULL,
             foreground: Ref::NULL,
             background: Ref::NULL,

@@ -35,6 +35,9 @@ pub enum EventKind {
         /// Whether the stream is shown; always true for primary audio.
         shown: bool,
     },
+    AngleSelected {
+        angle: u32,
+    },
     RegisterWritten {
         register: Register,
         value: i32,
@@ -68,6 +71,43 @@ pub struct PlayListSelection {
     pub playlist: u32,
     pub play_item: Option<u32>,
     pub mark: Option<u32>,
+    pub choice: StreamChoice,
+}
+
+/// The streams and the angle a playlist plays with. Numbers count from 1;
+/// `None` when the player has no number for that stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StreamChoice {
+    pub audio: Option<u32>,
+    /// The subtitle stream chosen, shown or not.
+    pub subtitle: Option<u32>,
+    pub subtitles_shown: bool,
+    pub secondary_audio: Option<u32>,
+    pub secondary_video: Option<u32>,
+    pub angle: u32,
+}
+
+impl Default for StreamChoice {
+    /// Nothing chosen: the first angle and no stream number.
+    fn default() -> StreamChoice {
+        StreamChoice { audio: None, subtitle: None, subtitles_shown: false, secondary_audio: None, secondary_video: None, angle: 1 }
+    }
+}
+
+impl StreamChoice {
+    /// Takes over a stream selected while the playlist plays.
+    pub(crate) fn select(&mut self, stream: StreamKind, number: u32, shown: bool) {
+        let place = match stream {
+            StreamKind::PrimaryAudio => &mut self.audio,
+            StreamKind::Subtitle => {
+                self.subtitles_shown = shown;
+                &mut self.subtitle
+            }
+            StreamKind::SecondaryAudio => &mut self.secondary_audio,
+            StreamKind::SecondaryVideo => &mut self.secondary_video,
+        };
+        *place = stream.chosen(number);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,6 +116,18 @@ pub enum StreamKind {
     Subtitle,
     SecondaryAudio,
     SecondaryVideo,
+}
+
+impl StreamKind {
+    /// A stream number from its register, `None` for the values that stand
+    /// for no stream.
+    pub(crate) fn chosen(self, number: u32) -> Option<u32> {
+        let none = match self {
+            StreamKind::PrimaryAudio | StreamKind::SecondaryAudio | StreamKind::SecondaryVideo => 0xff,
+            StreamKind::Subtitle => 0xfff,
+        };
+        (number != 0 && number != none).then_some(number)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -194,6 +246,7 @@ impl Recorder {
                 | EventKind::PlayListSelected(_)
                 | EventKind::PlayListEnded { .. }
                 | EventKind::StreamSelected { .. }
+                | EventKind::AngleSelected { .. }
                 | EventKind::KeyPressed { .. }
                 | EventKind::UncaughtException { .. },
                 Detail::Selections,

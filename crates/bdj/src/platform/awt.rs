@@ -8,7 +8,6 @@ use crate::record::Rect;
 use crate::vm::Vm;
 use crate::vm::flow::{Exc, Outcome, raise};
 use crate::vm::heap::Payload;
-use crate::vm::thread::QueueKind;
 use crate::vm::value::{Arguments, Ref, Value};
 
 const DEFAULT_FONT_SIZE: i32 = 12;
@@ -252,6 +251,20 @@ fn is_indexed(vm: &mut Vm, name: &str, style: i32) -> Outcome<bool> {
     }))
 }
 
+/// The name of the indexed font whose identifier, the first five characters
+/// of its file's name, is `id`.
+fn name_of_id(vm: &mut Vm, id: &str) -> Outcome<Option<String>> {
+    let Some(data) = vm.read_disc("BDMV/AUXDATA/dvb.fontindex")? else { return Ok(None) };
+    vm.charge(data.len() / 4);
+    let text = String::from_utf8_lossy(&data);
+    let holds = |font: &str, tag: &str| Some(font.split_once(&format!("<{tag}>"))?.1.split('<').next()?.trim().to_string());
+    // A later font takes the place of an earlier one with its identifier.
+    Ok(text.split("<font>").skip(1).fold(None, |found, font| {
+        let is_wanted = holds(font, "filename").is_some_and(|file| file.chars().take(5).eq(id.chars()));
+        if is_wanted { holds(font, "name").or(found) } else { found }
+    }))
+}
+
 const FONT_FACTORY: &[(&str, &str, NativeFn)] = &[
     ("<init>", "()", nothing),
     ("<init>", "", |vm, a| {
@@ -259,6 +272,17 @@ const FONT_FACTORY: &[(&str, &str, NativeFn)] = &[
         super::net::read_url(vm, &text)?;
         *vm.payload_mut(a.this())? = Payload::Path(text.into());
         Ok(Value::Nothing)
+    }),
+    // The font with an identifier, plain and in the default size.
+    ("createFont", "(Ljava/lang/String;)", |vm, a| {
+        if a.at(1).is_null() {
+            return Ok(Value::Ref(Ref::NULL));
+        }
+        let id = vm.text(a.at(1))?;
+        match name_of_id(vm, &id)? {
+            Some(name) => font(vm, &name, 0, DEFAULT_FONT_SIZE).map(Value::Ref),
+            None => Ok(Value::Ref(Ref::NULL)),
+        }
     }),
     ("createFont", "", |vm, a| {
         if a.at(1).is_null() || a.int(2) & !3 != 0 || a.int(3) <= 0 {
@@ -330,40 +354,15 @@ pub(super) fn request_focus(vm: &mut Vm, r: Ref) -> Outcome<()> {
         return Ok(());
     }
     if !before.is_null() {
-        for listener in vm.component(before)?.listening(ListenerKind::Focus) {
-            let event = component_event(vm, "java/awt/event/FocusEvent", before, FOCUS_LOST)?;
-            vm.notify_listener(listener, QueueKind::Awt, 0, "focusLost", "(Ljava/awt/event/FocusEvent;)V", event)?;
-        }
+        let event = component_event(vm, "java/awt/event/FocusEvent", before, FOCUS_LOST)?;
+        vm.hand_out(before, event, 0)?;
     }
-    for listener in vm.component(r)?.listening(ListenerKind::Focus) {
-        let event = component_event(vm, "java/awt/event/FocusEvent", r, FOCUS_GAINED)?;
-        vm.notify_listener(listener, QueueKind::Awt, 0, "focusGained", "(Ljava/awt/event/FocusEvent;)V", event)?;
-    }
-    Ok(())
+    let event = component_event(vm, "java/awt/event/FocusEvent", r, FOCUS_GAINED)?;
+    vm.hand_out(r, event, 0)
 }
 
 pub(super) fn focus_owner(vm: &Vm, r: Ref) -> Ref {
     vm.app(vm.app_of(r)).map(|app| app.focus).unwrap_or(Ref::NULL)
-}
-
-/// Hands an event disc code made to the listeners of its component.
-fn dispatch(vm: &mut Vm, event: Ref) -> Outcome {
-    if event.is_null() {
-        return raise(Exc::NullPointer, "");
-    }
-    let source = vm.field_ref(event, "source");
-    if !vm.is_instance(event, "java/awt/event/KeyEvent") || !matches!(vm.payload(source), Ok(Payload::Component(_))) {
-        return Ok(Value::Nothing);
-    }
-    let name = match vm.field_int(event, "id") {
-        crate::player::KEY_PRESSED => "keyPressed",
-        crate::player::KEY_RELEASED => "keyReleased",
-        _ => "keyTyped",
-    };
-    for listener in vm.component(source)?.listening(ListenerKind::Key) {
-        vm.notify_listener(listener, QueueKind::Awt, 0, name, "(Ljava/awt/event/KeyEvent;)V", event)?;
-    }
-    Ok(Value::Nothing)
 }
 
 /// The rows to add and remove one kind of listener.
@@ -528,9 +527,7 @@ const COMPONENT: &[(&str, &str, NativeFn)] = &[
     ("setFocusable", "", nothing),
     ("setFocusTraversalKeysEnabled", "", nothing),
     ("transferFocus", "", nothing),
-    ("dispatchEvent", "", |vm, a| dispatch(vm, a.at(1))),
-    ("enableEvents", "", nothing),
-    ("disableEvents", "", nothing),
+    ("dispatchEvent", "", |vm, a| super::events::dispatch(vm, a.at(1))),
     ("enableInputMethods", "", nothing),
     ("validate", "", nothing),
     ("invalidate", "", nothing),
@@ -652,6 +649,9 @@ const CONTAINER: &[(&str, &str, NativeFn)] = &[
     ("getLayout", "", null),
     ("paintComponents", "", nothing),
 ];
+
+/// Constructors that take a place.
+const PLACED: &[(&str, &str, NativeFn)] = &[("<init>", "()", nothing), ("<init>", "(IIII)", |vm, a| set_bounds(vm, a.this(), rect(a, 1)))];
 
 const WINDOW: &[(&str, &str, NativeFn)] = &[
     ("<init>", "", nothing),
@@ -782,6 +782,8 @@ pub(super) const NATIVES: Natives = &[
     ("java/awt/Component", listeners!("addMouseListener", "removeMouseListener", Mouse)),
     ("java/awt/Component", listeners!("addMouseMotionListener", "removeMouseMotionListener", Mouse)),
     ("java/awt/Container", CONTAINER),
+    ("org/havi/ui/HComponent", PLACED),
+    ("org/havi/ui/HContainer", PLACED),
     ("java/awt/Window", WINDOW),
     ("java/awt/Window", listeners!("addWindowListener", "removeWindowListener", Window)),
     ("java/awt/Rectangle", RECTANGLE),
@@ -828,19 +830,6 @@ pub(super) const NATIVES: Natives = &[
     ("java/awt/Cursor", &[("<init>", "", set!("kind")), ("getType", "", get!("kind")), ("getDefaultCursor", "", |vm, _| vm.single("java/awt/Cursor"))]),
     ("java/awt/BorderLayout", &[("<init>", "", nothing)]),
     ("java/awt/FlowLayout", &[("<init>", "", nothing)]),
-    (
-        "java/awt/EventQueue",
-        &[
-            ("postEvent", "", |vm, a| dispatch(vm, a.at(1))),
-            ("isDispatchThread", "", |vm, _| Ok(Value::of(vm.current.role == crate::vm::thread::Role::Queue(QueueKind::Awt)))),
-            ("invokeLater", "", |vm, a| {
-                let app = vm.current.app;
-                let work = crate::vm::thread::Work::Call { receiver: a.at(0), name: "run", descriptor: "()V", arguments: Vec::new() };
-                vm.post(app, QueueKind::Awt, 0, work)?;
-                Ok(Value::Nothing)
-            }),
-        ],
-    ),
     (
         "java/awt/GraphicsEnvironment",
         &[

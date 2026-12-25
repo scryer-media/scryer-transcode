@@ -609,11 +609,14 @@ impl Vm {
     }
 
     /// Asks for a method of an object to run in place of the platform call.
-    pub fn tail_call(&mut self, receiver: Ref, name: &str, descriptor: &str, then: Then) -> Flow {
+    pub fn tail_call(&mut self, receiver: Ref, name: &str, descriptor: &str, arguments: &[Value], then: Then) -> Flow {
         let Some(class) = self.heap.get(receiver).map(|object| object.class) else { return Flow::Raise(Exc::NullPointer, String::new()) };
         let (name, descriptor) = (self.names.intern(name), self.names.intern(descriptor));
         match self.find_method(class, name, descriptor) {
-            Ok(target) => Flow::Invoke(Box::new(Invocation { target, arguments: vec![Value::Ref(receiver)], then })),
+            Ok(target) => {
+                let arguments = std::iter::once(Value::Ref(receiver)).chain(arguments.iter().copied()).collect();
+                Flow::Invoke(Box::new(Invocation { target, arguments, then }))
+            }
             Err(flow) => flow,
         }
     }

@@ -195,6 +195,16 @@ pub(crate) struct Selected {
     pub list: Rc<PlayList>,
     pub play_item: Option<u32>,
     pub mark: Option<u32>,
+    pub streams: NamedStreams,
+}
+
+/// The streams a locator names, by number; `None` leaves a choice as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NamedStreams {
+    pub audio: Option<u32>,
+    pub subtitle: Option<u32>,
+    pub secondary_audio: Option<u32>,
+    pub secondary_video: Option<u32>,
 }
 
 /// The still picture at the end of an item.
@@ -501,7 +511,7 @@ impl Vm {
     // ----- selection -----
 
     /// Opens a playlist on a player, at a mark or play item if one is given.
-    pub fn select_playlist(&mut self, id: PlayerId, number: u32, play_item: Option<u32>, mark: Option<u32>) -> Outcome<()> {
+    pub fn select_playlist(&mut self, id: PlayerId, number: u32, play_item: Option<u32>, mark: Option<u32>, streams: NamedStreams) -> Outcome<()> {
         if self.media_player(id)?.state == PlayState::Started {
             return raise(Exc::ClockStarted, "");
         }
@@ -521,7 +531,7 @@ impl Vm {
             None => at_item,
         };
         let player = self.media_player(id)?;
-        player.selected = Some(Selected { number, list, play_item, mark });
+        player.selected = Some(Selected { number, list, play_item, mark, streams });
         player.announced = false;
         player.base = at;
         player.passed = at;
@@ -529,6 +539,10 @@ impl Vm {
         player.hold = None;
         player.released = None;
         player.stop_at = None;
+        let is_prefetched = player.state == PlayState::Prefetched;
+        if is_prefetched {
+            self.player.select_named(streams);
+        }
         Ok(())
     }
 
@@ -545,7 +559,12 @@ impl Vm {
         let state = self.media_player(id)?.state;
         for (step, event) in [(PlayState::Realized, "javax/media/RealizeCompleteEvent"), (PlayState::Prefetched, "javax/media/PrefetchCompleteEvent")] {
             if state < step && step <= wanted {
-                self.media_player(id)?.state = step;
+                let player = self.media_player(id)?;
+                player.state = step;
+                let streams = player.selected.as_ref().map(|selected| selected.streams).unwrap_or_default();
+                if step == PlayState::Prefetched {
+                    self.player.select_named(streams);
+                }
                 self.controller_event(id, "javax/media/TransitionEvent", &[])?;
                 self.controller_event(id, event, &[])?;
             }
@@ -590,20 +609,23 @@ impl Vm {
         player.since = now;
         let plays_lists = player.plays_lists;
         let announced = std::mem::replace(&mut player.announced, true);
-        let selected =
-            player.selected.as_ref().map(|selected| PlayListSelection { playlist: selected.number, play_item: selected.play_item, mark: selected.mark });
+        let selected = player.selected.as_ref().map(|selected| (selected.number, selected.play_item, selected.mark));
         self.player.media.active.push(id);
         self.controller_event(id, "javax/media/StartEvent", &[])?;
         if plays_lists {
             self.player.media.holder = Some(id);
-            if let Some(selection) = selected {
-                self.player.set_player_register(6, selection.playlist);
-                if !announced {
-                    self.record.event(now, EventKind::PlayListSelected(selection));
-                }
+            if let Some((playlist, ..)) = selected {
+                self.player.set_player_register(6, playlist);
             }
             self.controller_event(id, "org/davic/media/MediaPresentedEvent", &[])?;
+            // Entering the item settles which streams play.
             self.settle_item(id)?;
+            if let Some((playlist, play_item, mark)) = selected
+                && !announced
+            {
+                let choice = self.player.choice();
+                self.record.event(now, EventKind::PlayListSelected(PlayListSelection { playlist, play_item, mark, choice }));
+            }
         }
         Ok(())
     }
@@ -806,7 +828,9 @@ impl Vm {
     }
 
     pub fn select_angle(&mut self, id: PlayerId, angle: i32) -> Outcome<()> {
-        self.player.set_player_register(3, angle.max(1) as u32);
+        let number = angle.max(1) as u32;
+        self.player.set_player_register(3, number);
+        self.record.event(self.now, EventKind::AngleSelected { angle: number });
         self.signal(id, Signal::Angle(angle))
     }
 

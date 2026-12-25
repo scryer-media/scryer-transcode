@@ -6,9 +6,9 @@ pub(crate) mod formats;
 pub(crate) mod keys;
 pub(crate) mod media;
 
-use crate::draw::{Component, ListenerKind, Surface};
+use crate::draw::{Component, Surface};
 use crate::error::BdjError;
-use crate::record::{EventKind, RunEnd, StreamKind};
+use crate::record::{EventKind, RunEnd, StreamChoice, StreamKind};
 use crate::vm::flow::Outcome;
 use crate::vm::heap::Payload;
 use crate::vm::thread::{AppId, QueueKind, Work};
@@ -17,7 +17,7 @@ use crate::vm::{MS, Vm};
 use app::{App, Pending};
 use formats::{Index, JavaObject, PlayItem};
 use keys::RemoteKey;
-use media::Media;
+use media::{Media, NamedStreams};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -212,6 +212,34 @@ impl Player {
         }
     }
 
+    /// The streams and the angle in force.
+    pub fn choice(&self) -> StreamChoice {
+        let chosen = |stream: StreamKind| stream.chosen(self.stream(stream));
+        StreamChoice {
+            audio: chosen(StreamKind::PrimaryAudio),
+            subtitle: chosen(StreamKind::Subtitle),
+            subtitles_shown: self.subtitles_shown(),
+            secondary_audio: chosen(StreamKind::SecondaryAudio),
+            secondary_video: chosen(StreamKind::SecondaryVideo),
+            angle: self.register(3),
+        }
+    }
+
+    /// Selects the streams a locator names, before the item is entered.
+    /// Whether subtitles are shown stays as it is.
+    fn select_named(&mut self, streams: NamedStreams) {
+        for (stream, number) in [
+            (StreamKind::PrimaryAudio, streams.audio),
+            (StreamKind::Subtitle, streams.subtitle),
+            (StreamKind::SecondaryVideo, streams.secondary_video),
+            (StreamKind::SecondaryAudio, streams.secondary_audio),
+        ] {
+            if let Some(number) = number {
+                self.select_stream(stream, number);
+            }
+        }
+    }
+
     pub fn stream(&self, stream: StreamKind) -> u32 {
         match stream {
             StreamKind::PrimaryAudio => self.register(1),
@@ -386,14 +414,7 @@ impl Vm {
                     ("character", Value::Int(character)),
                 ],
             )?;
-            let method = match kind {
-                KEY_PRESSED => "keyPressed",
-                KEY_TYPED => "keyTyped",
-                _ => "keyReleased",
-            };
-            for listener in self.component(target)?.listening(ListenerKind::Key) {
-                self.notify_listener(listener, QueueKind::Awt, delay, method, "(Ljava/awt/event/KeyEvent;)V", event)?;
-            }
+            self.hand_out(target, event, delay)?;
         }
         let listeners: Vec<Ref> = match alone {
             Some((listener, _)) => vec![listener],
@@ -435,23 +456,23 @@ impl Vm {
     }
 
     /// The component that gets the keys: the one focused, or else the first
-    /// one in a scene that listens for keys.
-    fn key_target(&self) -> Option<Ref> {
-        let listens = |r: Ref| self.component(r).is_ok_and(|component| !component.listening(ListenerKind::Key).is_empty());
+    /// one in a scene that takes keys.
+    fn key_target(&mut self) -> Option<Ref> {
         let mut apps: Vec<&App> = self.player.apps.iter().filter(|app| !app.scene.is_null()).collect();
         apps.sort_by_key(|app| app.id != self.player.focused);
-        for app in &apps {
-            if listens(app.focus) {
-                return Some(app.focus);
+        let places: Vec<(Ref, Ref)> = apps.iter().map(|app| (app.focus, app.scene)).collect();
+        for (focus, _) in &places {
+            if self.takes_keys(*focus) {
+                return Some(*focus);
             }
         }
-        for app in &apps {
-            let mut waiting = std::collections::VecDeque::from([app.scene]);
+        for (_, scene) in places {
+            let mut waiting = std::collections::VecDeque::from([scene]);
             // A component is in one container, but disc code may still make
             // a ring; the count ends it.
             let mut budget = 10_000;
             while let Some(r) = waiting.pop_front() {
-                if listens(r) {
+                if self.takes_keys(r) {
                     return Some(r);
                 }
                 budget -= 1;

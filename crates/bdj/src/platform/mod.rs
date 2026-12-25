@@ -6,6 +6,7 @@
 
 mod awt;
 mod draw;
+mod events;
 mod havi;
 mod io;
 mod lang;
@@ -92,7 +93,7 @@ const PAYLOADS: [(&str, fn() -> Payload); 15] = [
     ("java/awt/Component", || Payload::Component(Box::new(Component::new()))),
 ];
 
-const NATIVES: [Natives; 12] = [
+const NATIVES: [Natives; 13] = [
     lang::NATIVES,
     text::NATIVES,
     math::NATIVES,
@@ -102,6 +103,7 @@ const NATIVES: [Natives; 12] = [
     net::NATIVES,
     draw::NATIVES,
     awt::NATIVES,
+    events::NATIVES,
     havi::NATIVES,
     playback::NATIVES,
     service::NATIVES,

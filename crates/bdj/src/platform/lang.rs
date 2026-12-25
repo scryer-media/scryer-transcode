@@ -688,6 +688,7 @@ pub(super) const NATIVES: Natives = &[
             ("setStackTrace", "", nothing),
         ],
     ),
+    ("java/lang/reflect/InvocationTargetException", &[("getTargetException", "", |vm, a| vm.call(a.this(), "getCause", "()Ljava/lang/Throwable;", &[]))]),
     ("java/lang/ClassNotFoundException", &[("getException", "", |vm, a| vm.call(a.this(), "getCause", "()Ljava/lang/Throwable;", &[]))]),
     (
         "java/lang/Class",

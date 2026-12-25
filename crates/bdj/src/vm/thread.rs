@@ -56,8 +56,24 @@ pub(crate) enum State {
         thread: ThreadId,
         until: Option<u64>,
     },
+    /// Waits for work it gave a queue.
+    Handing {
+        queue: ThreadId,
+        ticket: Ticket,
+    },
     /// Another thread runs the static initializer of the class.
     Initializing(ClassId),
+}
+
+/// Tells one piece of work a thread waits for from the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ticket(pub u64);
+
+/// What a thread throws when it next runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Thrown {
+    New(Exc),
+    Made(Ref),
 }
 
 /// What a thread is for.
@@ -91,8 +107,18 @@ pub(crate) struct Job {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Work {
-    Call { receiver: Ref, name: &'static str, descriptor: &'static str, arguments: Vec<Value> },
+    Call {
+        receiver: Ref,
+        name: &'static str,
+        descriptor: &'static str,
+        arguments: Vec<Value>,
+    },
     App(AppStep),
+    /// The `run` of an object, for a thread that waits for its end.
+    Handed {
+        task: Ref,
+        ticket: Ticket,
+    },
 }
 
 /// A scheduled `java.util.TimerTask`.
@@ -115,13 +141,15 @@ pub(crate) struct Thread {
     pub state: State,
     pub interrupted: bool,
     /// Thrown when the thread next runs.
-    pub pending: Option<Exc>,
+    pub pending: Option<Thrown>,
     /// Grows with events the application has not handled yet; bounded with
     /// the heap, as every job holds an event object.
     pub jobs: VecDeque<Job>,
     pub timers: Vec<TimerEntry>,
     /// The application step the running job belongs to.
     pub step: Option<AppStep>,
+    /// The waiting thread's ticket, when the running job was handed over.
+    pub handed: Option<Ticket>,
 }
 
 impl Thread {
@@ -136,13 +164,20 @@ impl Thread {
         }
         match self.state {
             State::Entering(object) | State::Waiting { object, .. } | State::Regaining { object, .. } => visit.push(object),
-            State::Runnable | State::Sleeping(_) | State::Joining { .. } | State::Initializing(_) => {}
+            State::Runnable | State::Sleeping(_) | State::Joining { .. } | State::Handing { .. } | State::Initializing(_) => {}
         }
         for job in &self.jobs {
-            if let Work::Call { receiver, arguments, .. } = &job.work {
-                visit.push(*receiver);
-                visit.extend(arguments.iter().filter_map(|value| if let Value::Ref(r) = value { Some(*r) } else { None }));
+            match &job.work {
+                Work::Call { receiver, arguments, .. } => {
+                    visit.push(*receiver);
+                    visit.extend(arguments.iter().filter_map(|value| if let Value::Ref(r) = value { Some(*r) } else { None }));
+                }
+                Work::Handed { task, .. } => visit.push(*task),
+                Work::App(_) => {}
             }
+        }
+        if let Some(Thrown::Made(exception)) = self.pending {
+            visit.push(exception);
         }
         visit.extend(self.timers.iter().map(|timer| timer.task));
     }

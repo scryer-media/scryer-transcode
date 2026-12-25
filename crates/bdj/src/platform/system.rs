@@ -243,7 +243,7 @@ const THREAD: &[(&str, &str, NativeFn)] = &[
     ("run", "", |vm, a| match vm.payload(a.this())? {
         Payload::Thread { target, .. } if !target.is_null() => {
             let target = *target;
-            Err(vm.tail_call(target, "run", "()V", Then::Push))
+            Err(vm.tail_call(target, "run", "()V", &[], Then::Push))
         }
         _ => Ok(Value::Nothing),
     }),

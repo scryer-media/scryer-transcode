@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use scryer_transcode_bdj::{MemoryDisc, Played, Untried};
+use scryer_transcode_bdj::{MemoryDisc, Played, StreamChoice, Untried};
 
 use super::super::draw::paint;
 use super::super::images::Images;
@@ -116,7 +116,7 @@ fn plays_are_the_walks_with_what_runs_without_the_item_marked() {
         screen.playing = Some(77);
     }
     // It comes back to its own screen, behind which 77 runs.
-    let played = |playlist| Played { playlist, title: 1, play_item: Some(2), mark: Some(3) };
+    let played = |playlist| Played { playlist, title: 1, play_item: Some(2), mark: Some(3), choice: StreamChoice::default() };
     enter(&mut screens[0]).plays = [5, 10, 6, 77, 10].map(played).to_vec();
     let mut map = map(screens);
     map.startup = vec![5];

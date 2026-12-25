@@ -129,7 +129,9 @@ fn print_screen(number: usize, screen: &MenuScreen, most: usize) {
         let mut leads: Vec<String> = step
             .plays
             .iter()
-            .map(|Played { playlist, title, play_item, mark }| format!("plays {playlist:05} (title {title}, item {play_item:?}, mark {mark:?})"))
+            .map(|Played { playlist, title, play_item, mark, choice }| {
+                format!("plays {playlist:05} (title {title}, item {play_item:?}, mark {mark:?}, {choice:?})")
+            })
             .collect();
         if step.more_plays > 0 {
             leads.push(format!("plays {} more", step.more_plays));
