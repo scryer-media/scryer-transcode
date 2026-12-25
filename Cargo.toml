@@ -121,7 +121,5 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# webp-turbo is not published yet: pinned to one revision of its repository.
 [workspace.dependencies.webp-turbo]
-git = "https://github.com/scryer-media/webp-turbo"
-rev = "90556a701c64d883af0c474486beb0db629c34eb"
+version = "0.1.0"

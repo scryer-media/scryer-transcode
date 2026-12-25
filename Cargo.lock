@@ -2064,8 +2064,9 @@ dependencies = [
 
 [[package]]
 name = "webp-turbo"
-version = "0.3.0"
-source = "git+https://github.com/scryer-media/webp-turbo?rev=90556a701c64d883af0c474486beb0db629c34eb#90556a701c64d883af0c474486beb0db629c34eb"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dae73c5a3c56fed0eaa4b95c8f7054baee47468fbeab56efac5ef0b504ca78b7"
 
 [[package]]
 name = "webpki-roots"
