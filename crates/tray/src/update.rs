@@ -811,7 +811,12 @@ mod tests {
         let raw = manifest(r#","link":{"current":4,"min":3}"#);
         let place = if cfg!(windows) { Place::Msi } else { Place::MacApp };
         let new = version("9.1.0");
-        if cfg!(any(windows, target_os = "macos")) {
+        // The fixture's installers: both macOS architectures, Windows on x86_64 only.
+        let offered = cfg!(target_os = "macos") || cfg!(all(windows, target_arch = "x86_64"));
+        if cfg!(all(windows, not(target_arch = "x86_64"))) {
+            assert!(matches!(read_manifest(&raw, "v9.1.0", &new, place).unwrap(), Newest::NothingHere(_)));
+        }
+        if offered {
             let link_of = |raw: &[u8]| match read_manifest(raw, "v9.1.0", &new, place).unwrap() {
                 Newest::Found(found) => found.offer.link,
                 Newest::None | Newest::NothingHere(_) => panic!("nothing was found"),
