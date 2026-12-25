@@ -572,8 +572,11 @@ async fn a_core_whose_store_fails_mid_read_does_not_cost_the_read() {
         assert_eq!(cause.upload.unwrap().reason, Some(reason));
         assert_eq!(fs::metadata(rig.kept().join("f1")).unwrap().len(), SECOND_DATA.len() as u64);
 
+        // Chunks of the first run that were on their way when it gave the file
+        // up may still be with the core: the store works again after them.
+        tokio::time::timeout(LIMIT, rig.core.chunks_settled()).await.expect("the first run's chunks are done with");
         rig.core.fail_store(None);
-        rig.core.take_chunks_seen();
+        assert!(rig.core.take_chunks_seen().iter().all(|chunk| chunk.stored.is_none()));
         let (report, uploads) = rig.run("two", DAY).await;
         assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
         assert_eq!(uploads, whole());
@@ -1327,6 +1330,38 @@ async fn a_core_that_did_not_ask_for_the_menu_first_gets_each_file_once() {
     rig.end().await;
 }
 
+/// The reader says that the menu's file is done, and the menu's own sender
+/// finds it, while neither has sent it: one sends it and the other waits for
+/// that, so no chunk is on its way twice and the file is accepted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_menu_file_is_sent_once_when_the_reader_reports_it_too() {
+    let mut told = reader();
+    let episode_gate = gate(EPISODE_CLIP);
+    told.faults.gate = Some(episode_gate.clone());
+    let rig = Rig::menu("menu-told", told).await;
+    rig.core.hold_chunks(true);
+    rig.push("read", MENU_FIRST).await;
+    reached(&episode_gate).await;
+    let held = |e| matches!(e, Event::ChunkHeld { target: MENU, .. }).then_some(());
+    rig.core.wait_for(LIMIT, held).await.expect("the menu's file is on its way");
+    // What the reader does next has the other look for the file.
+    episode_gate.open.notify_one();
+    let waits = || rig.core.logs().0.into_iter().any(|r| r.record.message.contains("is being sent already"));
+    let other = |e| {
+        assert!(!matches!(e, Event::ChunkHeld { .. }), "the chunk is on its way twice");
+        waits().then_some(())
+    };
+    if !waits() {
+        rig.core.wait_for(LIMIT, other).await.expect("the other waits");
+    }
+    rig.core.hold_chunks(false);
+    let (report, uploads) = rig.report("read").await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(uploads, [(MENU, menu_clip(100)), (EPISODE, episode())]);
+    assert_eq!(sent(&rig.core.take_chunks_seen()), [(0, 0, Some(Stored::Written)), (1, 0, Some(Stored::Written))]);
+    rig.end().await;
+}
+
 /// A core that refuses the menu's file while the reader runs costs the read
 /// nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -1702,6 +1737,7 @@ async fn a_finished_reads_menu_is_drawn_from_its_files() {
         let rig = Rig::menu(tag, reader()).await;
         let (report, uploads) = rig.run("read", resume).await;
         assert_eq!((report.end, uploads.len()), (PassEnd::PassDone, 2), "{tag}: {}", report.detail);
+        assert_eq!(sent(&rig.core.take_chunks_seen()), [(0, 0, Some(Stored::Written)), (1, 0, Some(Stored::Written))], "{tag}");
         assert_menu(&rig.menu_drawn().expect("the menu's pages"), &report.menu_pages, MenuPagesSource::FinishedRead);
         rig.end().await;
     }
