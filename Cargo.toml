@@ -8,7 +8,7 @@ edition = "2024"
 # The floor of the crates that keep it: command, link and run. The join, menu
 # and optical crates and the worker declare 1.97.1 (mediaprobe), the test
 # core 1.98.
-rust-version = "1.89"
+rust-version = "1.94"
 version = "0.2.5"
 publish = false
 license = "GPL-3.0-or-later"
@@ -49,8 +49,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 zeroize = "1.9.2"
 # Scryer's own forks, patched below; the versions keep them from being
 # replaced by a published one.
-zune-core = "=0.5.4"
-zune-jpeg = "0.5.15"
+jpeg-turbo = "0.1.0"
 
 scryer-desktop-shell = { path = "crates/desktop-shell" }
 scryer-matroska-join = { path = "crates/matroska-join" }
@@ -70,10 +69,6 @@ scryer-transcode-worker = { path = "crates/worker" }
 [patch.crates-io]
 freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", rev = "4ad0f41a2ef3823875609458ac8b8fb3340b42ba" }
 libfreemkv = { git = "https://github.com/freemkv/libfreemkv", rev = "6ee5b5f08b1840db16027378fe93565fa55940ab" }
-# The JPEG decoder a Java menu's images are read with: Scryer's own fork of
-# zune-jpeg, at the revision Scryer itself builds with.
-zune-core = { git = "https://github.com/scryer-media/scryer-image-forks", rev = "717aca46696fc2b7ba195cc2c175277711a83df1" }
-zune-jpeg = { git = "https://github.com/scryer-media/scryer-image-forks", rev = "717aca46696fc2b7ba195cc2c175277711a83df1" }
 
 # Every byte a worker sends or takes is sealed, hashed and checksummed.
 # Unoptimized, that path moves a few megabytes a second, so a debug worker

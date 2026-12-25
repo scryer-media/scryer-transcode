@@ -7,11 +7,8 @@ use std::io::Cursor;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use jpeg_turbo::{ColorSpace, DecoderOptions, JpegDecoder, ZCursor};
 use scryer_transcode_bdj::{DiscTree, Limits, image_resource};
-use zune_core::bytestream::ZCursor;
-use zune_core::colorspace::ColorSpace;
-use zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
 
 use crate::{IMAGE_SIDE_LIMIT, Picture};
 

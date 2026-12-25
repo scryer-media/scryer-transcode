@@ -540,6 +540,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-turbo"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fc97f1d52b4789e9fe7d0ba0ae12a77f26cedd0ed606b67776e5f5698b32408"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -910,6 +916,7 @@ name = "scryer-transcode-menu"
 version = "0.2.5"
 dependencies = [
  "gif",
+ "jpeg-turbo",
  "mediaprobe",
  "png",
  "scryer-transcode-bdj",
@@ -917,8 +924,6 @@ dependencies = [
  "scryer-transcode-link",
  "serde",
  "webp-turbo",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -1451,16 +1456,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zune-core"
-version = "0.5.4+scryer.1"
-source = "git+https://github.com/scryer-media/scryer-image-forks?rev=717aca46696fc2b7ba195cc2c175277711a83df1#717aca46696fc2b7ba195cc2c175277711a83df1"
-
-[[package]]
-name = "zune-jpeg"
-version = "0.5.15+scryer.3"
-source = "git+https://github.com/scryer-media/scryer-image-forks?rev=717aca46696fc2b7ba195cc2c175277711a83df1#717aca46696fc2b7ba195cc2c175277711a83df1"
-dependencies = [
- "zune-core",
-]
