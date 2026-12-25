@@ -8,12 +8,12 @@ refuses to start where one is. It checks:
 
 - a silent install refuses any STARTMODE but user or service, and refuses
   service in a build that does not offer it;
-- the installed files are the staged ones, with the shortcut and the recorded
-  start mode;
+- the installed files are the staged ones, with the shortcut, the recorded
+  start mode and the MSI recorded as the owner of the installation;
 - an upgrade keeps the recorded start mode, a mode on the command line wins
   over it, and a build without service mode falls back to user;
-- an uninstall removes the programs, the shortcut and the recorded mode, and
-  leaves files it did not install and the user's folders alone; it asks the
+- an uninstall removes the programs, the shortcut and both recorded values,
+  and leaves files it did not install and the user's folders alone; it asks the
   tray to take back its start at sign-in, an upgrade does not, and a missing
   tray does not fail it.
 
@@ -73,6 +73,23 @@ function Assert-StartMode([string]$Expected) {
   if ($value -cne $Expected) { throw "The recorded start mode is '$value', not '$Expected'." }
 }
 
+# The tray's updater reads this value, as a string, in the 64-bit registry.
+function Assert-Owner {
+  $view = [Microsoft.Win32.RegistryKey]::OpenBaseKey("LocalMachine", "Registry64")
+  $opened = $view.OpenSubKey("Software\Scryer Media\Scryer Transcode")
+  if (-not $opened) { throw "The installation's registry key is missing." }
+  try {
+    $owner = $opened.GetValue("DistributionOwner")
+    if ($owner -cne "msi") { throw "The recorded owner is '$owner', not 'msi'." }
+    $kind = $opened.GetValueKind("DistributionOwner")
+    if ($kind -ne "String") { throw "The recorded owner is a $kind value, not a String." }
+  }
+  finally {
+    $opened.Dispose()
+    $view.Dispose()
+  }
+}
+
 function Assert-Installed {
   $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force)
   foreach ($file in $files) {
@@ -84,6 +101,7 @@ function Assert-Installed {
   $count = @(Get-ChildItem -LiteralPath $installed -Recurse -File -Force).Count
   if ($count -ne $files.Count) { throw "$count files are installed, $($files.Count) were staged." }
   if (-not (Test-Path -LiteralPath $shortcut)) { throw "The start-menu shortcut is missing." }
+  Assert-Owner
 }
 
 function Assert-NotInstalled {
@@ -135,7 +153,7 @@ foreach ($file in $neighbour, $settings) {
 }
 if (@(Get-ChildItem -LiteralPath $installed -Recurse -File -Force).Count -ne 0) { throw "The uninstall left installed files." }
 if ((Test-Path -LiteralPath $shortcut) -or (Test-Path -LiteralPath $key)) {
-  throw "The uninstall left the shortcut or the recorded start mode."
+  throw "The uninstall left the shortcut or the recorded values."
 }
 Get-ChildItem -LiteralPath $installed -Recurse -Directory -Force |
   Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { Remove-Item -LiteralPath $_.FullName }

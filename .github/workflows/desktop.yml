@@ -483,6 +483,8 @@ jobs:
     needs: stage
     runs-on: macos-26
     timeout-minutes: 15
+    outputs:
+      version: ${{ needs.stage.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -539,6 +541,26 @@ jobs:
             --identity developer-id --notarize
       - name: Pack
         run: COPYFILE_DISABLE=1 tar -cf app.tar "Scryer Transcode.app"
+      # The same app as the tray's updater gets it. The updater checks the
+      # unpacked app with codesign the same way before it replaces anything.
+      - name: Pack it for updates, and check what comes out
+        shell: bash
+        env:
+          VERSION: ${{ needs.macos-app.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="scryer-transcode-$VERSION-macos-universal.tar.gz"
+          mkdir dist unpacked
+          python3 -B packaging/upgrade.py archive --app "Scryer Transcode.app" --output "dist/$archive"
+          tar -xzf "dist/$archive" -C unpacked
+          codesign --verify --deep --strict "unpacked/Scryer Transcode.app"
+          xcrun stapler validate "unpacked/Scryer Transcode.app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-update-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-signed-app

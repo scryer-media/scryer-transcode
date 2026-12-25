@@ -54,8 +54,8 @@
             WorkingDirectory="INSTALLFOLDER"
             Icon="ProductIcon"
             IconIndex="0" />
-        <!-- The one registry value this package writes. An upgrade reads it
-             back, and an uninstall removes it. -->
+        <!-- The two registry values this package writes, which an uninstall
+             removes. An upgrade reads StartMode back. -->
         <RegistryValue
             Root="HKLM"
             Key="$(var.RegistryKey)"
@@ -63,6 +63,14 @@
             Type="string"
             Value="[STARTMODE]"
             KeyPath="yes" />
+        <!-- Tells the tray's updater that this package installed it, so an
+             update is this package's next version. -->
+        <RegistryValue
+            Root="HKLM"
+            Key="$(var.RegistryKey)"
+            Name="DistributionOwner"
+            Type="string"
+            Value="msi" />
       </Component>
     </StandardDirectory>
 
@@ -268,7 +276,8 @@
     </InstallExecuteSequence>
 
     <!-- An uninstall removes the installed files, the shortcut, the StartMode
-         value and, through the tray, its start at sign-in, and nothing else. Settings, logs, state and working
-         folders are not this package's and stay. -->
+         and DistributionOwner values and, through the tray, its start at
+         sign-in, and nothing else. Settings, logs, state and working folders
+         are not this package's and stay. -->
   </Package>
 </Wix>
