@@ -5,6 +5,10 @@
 //! for a file that goes up meanwhile. A notice can be lost with its link, and
 //! nothing follows the one of the end: it is sent again on the next link
 //! while the run lasts.
+//!
+//! Before a menu can be drawn ahead of any read, MakeMKV may have to write a
+//! decrypted image of the disc's start. That has no reader, and is told as a
+//! phase of its own ([`ReaderPhase::MenuImage`]) with the image's bytes.
 use super::*;
 use scryer_transcode_link::messages::ReaderPhase;
 
@@ -30,6 +34,8 @@ pub(super) struct ReaderProgress {
     log: Logger,
     /// Held while a notice is queued, so the core sees them in order.
     told: Mutex<Option<Told>>,
+    /// The image being written for the disc's menu.
+    image: Mutex<Option<ImageTold>>,
     /// How many readers have begun: the next one's number.
     begun: AtomicU64,
 }
@@ -50,9 +56,19 @@ struct Told {
     notice: Option<(u64, Instant)>,
 }
 
+/// The image a menu is taken from, as it was last told.
+#[derive(Clone, Copy)]
+struct ImageTold {
+    run: u32,
+    /// How much there is, of `need`.
+    bytes: u64,
+    need: u64,
+    at: Instant,
+}
+
 impl ReaderProgress {
     pub(super) fn new(job: String, queue: NoticeQueue, log: Logger) -> Self {
-        Self { job, queue, log, told: Mutex::new(None), begun: AtomicU64::new(0) }
+        Self { job, queue, log, told: Mutex::new(None), image: Mutex::new(None), begun: AtomicU64::new(0) }
     }
 
     /// A reader of `run` starts, to read `total` bytes. The core is told at
@@ -98,6 +114,41 @@ impl ReaderProgress {
         }
     }
 
+    /// The image the menu of `run` is taken from has `bytes` of the `need`
+    /// it has to have: told at once when it begins, and then at most every
+    /// [`PROGRESS_NOTICE_EVERY_SECS`].
+    pub(super) fn image(&self, run: u32, bytes: u64, need: u64) {
+        let mut image = self.image.locked();
+        let bytes = bytes.min(need);
+        let same = image.as_ref().filter(|told| told.run == run && told.need == need);
+        let due = same.is_none_or(|told| told.at.elapsed() >= Duration::from_secs(PROGRESS_NOTICE_EVERY_SECS));
+        let at = same.filter(|_| !due).map_or_else(Instant::now, |told| told.at);
+        let now = image.insert(ImageTold { run, bytes, need, at });
+        if due {
+            self.send_image(now);
+        }
+    }
+
+    /// The image is over, with `bytes`: told once, and nothing after it is
+    /// told as the image.
+    pub(super) fn image_over(&self, bytes: u64) {
+        if let Some(told) = self.image.locked().take() {
+            self.send_image(&ImageTold { bytes: bytes.min(told.need), ..told });
+        }
+    }
+
+    fn send_image(&self, told: &ImageTold) {
+        let notice = Notice::PassProgress {
+            job: self.job.clone(),
+            run: told.run,
+            encoded_us: 0,
+            read_bytes: Some(told.bytes),
+            total_bytes: Some(told.need),
+            reader_phase: Some(ReaderPhase::MenuImage),
+        };
+        send_notice(&self.queue, &self.log, &notice);
+    }
+
     /// The current reader has ended, however it did.
     pub(super) fn finished(&self) {
         let mut told = self.told.locked();
@@ -115,12 +166,16 @@ impl ReaderProgress {
         }
     }
 
-    /// Work of `run` with no reader goes on, a disc's menu being drawn: the
-    /// core is told that the pass runs, with what the run's reader last had
-    /// read. Nothing is told while no session is up.
+    /// Work of `run` with no reader goes on, a disc's menu being fetched or
+    /// drawn: the core is told that the pass runs, with how far the menu's
+    /// image is while one is written, and else with what the run's reader
+    /// last had read. Nothing is told while no session is up.
     pub(super) fn working(&self, run: u32) {
         if self.queue.locked().is_none() {
             return;
+        }
+        if let Some(told) = self.image.locked().as_ref().filter(|told| told.run == run) {
+            return self.send_image(told);
         }
         let told = self.told.locked();
         if let Some(t) = told.as_ref().filter(|t| t.run == run) {
@@ -236,6 +291,27 @@ mod tests {
         *p.queue.locked() = None;
         p.working(1);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The bytes of a menu's image are told as its own phase, bounded in
+    /// rate and by what is needed, until it is over.
+    #[test]
+    fn a_menus_image_is_told_as_a_phase_of_its_own() {
+        use ReaderPhase::*;
+        let (p, mut rx) = rig();
+        p.image(1, 0, 100);
+        // Not due for a notice of its own.
+        p.image(1, 40, 100);
+        assert_eq!(said(&mut rx), [(0, 100, MenuImage)]);
+        p.working(1);
+        assert_eq!(said(&mut rx), [(40, 100, MenuImage)]);
+        p.image_over(130);
+        p.image_over(130);
+        assert_eq!(said(&mut rx), [(100, 100, MenuImage)]);
+        // A reader of the run is told as one again.
+        p.begin(1, 50);
+        p.working(1);
+        assert_eq!(said(&mut rx), [(0, 50, Reading)]);
     }
 
     /// The end that was told to no link is told to the next one, for the run

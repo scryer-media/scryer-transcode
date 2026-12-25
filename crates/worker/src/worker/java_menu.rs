@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use scryer_transcode_command::menu_text::{MenuLanguage, Reel};
-use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesSource};
+use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesSource, NoPage};
 use scryer_transcode_menu::java::{DRAWING_BOUND, DiscFiles, Ended as MenuEnded, Made, Work as Drawing, make, walk};
 use scryer_transcode_optical::java_files::JavaFiles;
 
@@ -57,7 +57,7 @@ impl Worker {
         files: JavaFiles,
         source: MenuPagesSource,
         time: MenuTime,
-    ) -> Result<Result<MenuPagesMade, MenuPagesFault>, PassEnd> {
+    ) -> Result<Result<MenuPagesMade, NoPage>, PassEnd> {
         // The menu's program and the drawing look at their stop all along;
         // each look counts as progress.
         let steps = Arc::new(AtomicU64::new(0));
@@ -73,10 +73,10 @@ impl Worker {
         let Drawn { mut made, menu_hash, reels, unwritten, screens } = match ended {
             Ok(Ok(drawn)) => drawn,
             Ok(Err(MenuEnded::Stopped)) => return Err(PassEnd::PassCancelled),
-            Ok(Err(MenuEnded::Fault(fault))) => return Ok(Err(fault)),
+            Ok(Err(MenuEnded::Fault(why))) => return Ok(Err(why)),
             // The disc's read is none the worse for it, unless it still runs.
             Err(end) if end == PassEnd::PassCancelled || h.stuck.locked().is_some() => return Err(end),
-            Err(_) => return Ok(Err(MenuPagesFault::Other)),
+            Err(_) => return Ok(Err(MenuPagesFault::Other.into())),
         };
         let (pages, pictures) = (made.pages().len(), made.pictures().len());
         self.log.job(Level::Info, LOG, &h.job, Some(run), format!("the disc's Java menu has {screens} screens: {pages} pages, {pictures} pictures"));
@@ -95,7 +95,7 @@ impl Worker {
         let frame = tokio::task::spawn_blocking(move || made.frame(source, menu_hash)).await.map_err(|_| PassEnd::PassWorkerError)?;
         Ok(frame.map(|(state, frame)| MenuPagesMade { state, frame }).map_err(|error| {
             self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's Java menu does not fit a frame: {error}"));
-            MenuPagesFault::Other
+            MenuPagesFault::Other.into()
         }))
     }
 }

@@ -3,8 +3,10 @@
 //!
 //! The menu is parsed and drawn on a blocking thread
 //! ([`scryer_transcode_menu::disc_pages`]), over frames the worker's own
-//! ffmpeg decodes; then the words of what leads to a title are read by that
-//! ffmpeg, off the buttons' pictures and off the frames. The drive is not
+//! ffmpeg decodes. A DVD's commands are run in between
+//! ([`scryer_transcode_menu::dvd_walk`]): only that says what its buttons lead
+//! to. Then every button's words are read by that ffmpeg, off the buttons'
+//! pictures and off the frames. Each phase logs how long it took. The drive is not
 //! used: the files are those of the menu fetched ahead, those a read still
 //! going on has here already, or a finished read's ([`Files`]).
 //!
@@ -20,18 +22,20 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use mediaprobe::{
-    DiscFolder, DiscFolderEntry, DiscMenu, DiscMenuStatus, DiscMetadata, DiscSelection, ProbeOptions, probe_disc_folder, read_disc_menu, read_disc_menu_in,
-};
+use mediaprobe::{DiscFolder, DiscFolderEntry, DiscMenu, DiscMenuStatus, DiscMetadata, DiscSelection, ProbeOptions, probe_disc_folder};
 use scryer_transcode_command::menu_frames::{FrameMatrix, MenuFrameRead, translate_menu_frame};
 use scryer_transcode_command::menu_text::{MAX_MENU_FRAME_MS, MAX_MENU_FRAMES, MAX_MENU_PICTURES, MenuArea, MenuFrame, MenuLanguage, MenuText, Reel, Rgba};
 use scryer_transcode_command::{Source, Tonemap, TonemapSource};
 use scryer_transcode_link::checkin::ProbeFailure;
-use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesSource, MenuPagesState};
+use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesSource, MenuPagesState, NoPage};
+use scryer_transcode_link::navigation_fault::{IoFault, IoFaultKind, NavigationFault, NavigationFaultKind};
 use scryer_transcode_menu::disc_pages::{
-    Clip, DRAWING_BOUND, DiscPages, Encoded, Files, FrameAsk, FrameFault, FrameSource, Stopped, Work as Drawing, make, menu_hash,
+    AreasToRead, Clip, DRAWING_BOUND, DiscMenuKind, DiscPages, Encoded, Files, FrameAsk, FrameFault, FrameSource, Stopped, Work as Drawing, make, menu_hash,
 };
+use scryer_transcode_menu::dvd_walk::{Bound, Outcome, Walked, walk};
 use scryer_transcode_menu::{ColourMatrix, MenuRect, Picture};
+use scryer_transcode_optical::io_fault;
+use scryer_transcode_optical::menu::read_menu;
 
 use super::*;
 
@@ -93,11 +97,11 @@ pub(super) struct MenuPagesMade {
 }
 
 /// Why there are none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NoMenuPages {
     /// The menu is a Java program: that is [`Worker::java_pages`]'s.
     Java,
-    Fault(MenuPagesFault),
+    Fault(NoPage),
 }
 
 /// The worker's ffmpeg, as its probes found it.
@@ -178,6 +182,8 @@ impl Tools {
 struct Parsed<'a> {
     files: &'a mut Files,
     stop: &'a dyn Fn() -> bool,
+    /// The first file that is there and could not be read.
+    unread: Option<NavigationFault>,
 }
 
 impl Parsed<'_> {
@@ -195,7 +201,15 @@ impl DiscFolder for Parsed<'_> {
 
     fn read_at(&mut self, file: &str, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         self.go_on()?;
-        self.files.read_at(file, offset, buf)
+        let read = self.files.read_at(file, offset, buf);
+        if let Err(error) = &read
+            && error.kind() != std::io::ErrorKind::NotFound
+            && self.unread.is_none()
+        {
+            let fault = NavigationFault { offset: Some(offset), io: Some(io_fault(error)), ..NavigationFault::new(NavigationFaultKind::FileNotRead) };
+            self.unread = Some(fault.naming(file));
+        }
+        read
     }
 }
 
@@ -261,6 +275,8 @@ struct Decoder<'a> {
     stop: &'a dyn Fn() -> bool,
     /// What is left of [`FRAMES_BOUND`].
     left: Duration,
+    /// How many were asked for.
+    asked: usize,
 }
 
 impl Decoder<'_> {
@@ -297,6 +313,7 @@ impl FrameSource for Decoder<'_> {
         if self.left.is_zero() {
             return Err(FrameFault::TimedOut);
         }
+        self.asked += 1;
         let started = Instant::now();
         let clip = Clip::of(ask.clip).ok_or(FrameFault::ClipName)?;
         let file = ClipFile::of(self.files, &clip, ask.time_ms, self.dir.join("menu-clip"), self.stop)?;
@@ -332,7 +349,8 @@ struct Reels {
     waiting: Vec<(usize, Picture)>,
     pixels: usize,
     reels: Vec<Waiting>,
-    /// Pictures that were taken, at most [`MAX_MENU_PICTURES`].
+    /// Pictures that were taken, at most [`MAX_MENU_PICTURES`], and half as
+    /// many of buttons that lead to no title.
     taken: usize,
     /// Pictures past that, or that the folder did not take.
     unread: usize,
@@ -343,8 +361,8 @@ impl Reels {
         Self { dir: dir.to_path_buf(), waiting: Vec::new(), pixels: 0, reels: Vec::new(), taken: 0, unread: 0 }
     }
 
-    fn take(&mut self, number: usize, picture: &Picture) {
-        if self.taken == MAX_MENU_PICTURES {
+    fn take(&mut self, number: usize, picture: &Picture, of_title: bool) {
+        if self.taken >= if of_title { MAX_MENU_PICTURES } else { MAX_MENU_PICTURES / 2 } {
             self.unread += 1;
             return;
         }
@@ -381,6 +399,55 @@ struct Drawn {
     reels: Vec<Waiting>,
     unread: usize,
     files: Files,
+    took: Took,
+}
+
+/// How long the phases of a drawing took, and on what.
+struct Took {
+    parsing: Duration,
+    /// Running a DVD's commands; `None` for the walk of a disc whose titles
+    /// could not be read.
+    walk: Option<(Duration, Option<Walked>)>,
+    frames: (usize, Duration),
+    /// The rest of the drawing: the pages, and their pictures as WebP.
+    pictures: Duration,
+}
+
+impl Took {
+    /// A line for each bound that ended the running of its commands.
+    fn cuts(&self) -> Vec<String> {
+        let Some((_, Some(walked))) = &self.walk else { return vec![] };
+        let line = |(bound, unsettled): (&Bound, &usize)| {
+            let bound = match bound {
+                Bound::Visits => "the most pages and titles it looks at",
+                Bound::Ways => "the most ways between pages it looks at",
+                Bound::Steps => "the most commands it runs",
+                Bound::RunSteps => "the most commands it runs for one button",
+                Bound::Reading => "the most it reads of the disc",
+                Bound::Stopped => "its time, or a cancel",
+            };
+            format!("running the menu's commands met a bound: {bound}; {unsettled} of {} buttons have no outcome for it", walked.buttons.len())
+        };
+        walked.cuts.iter().map(line).collect()
+    }
+
+    /// A line for each phase.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("the disc's menu was parsed in {:.1?}", self.parsing)];
+        match &self.walk {
+            Some((took, Some(walked))) => {
+                let settled = walked.buttons.values().filter(|outcome| matches!(outcome, Outcome::Reached(_))).count();
+                let (buttons, visits) = (walked.buttons.len(), walked.visits);
+                lines.push(format!("its commands were run in {took:.1?}: {visits} pages and titles came up; {settled} of {buttons} buttons have one outcome"));
+            }
+            Some((took, None)) => lines.push(format!("its commands were not run: the disc's titles could not be read, in {took:.1?}")),
+            None => {}
+        }
+        let (count, took) = self.frames;
+        lines.push(format!("{count} frames were asked of its video in {took:.1?}"));
+        lines.push(format!("its pictures were drawn and encoded in {:.1?}", self.pictures));
+        lines
+    }
 }
 
 /// The menu's pages can not be drawn, or the pass was stopped.
@@ -415,28 +482,51 @@ fn drawn(
     };
     let by = asked.time.followed_by();
     let late = || Instant::now() >= by;
-    let (menu, disc) = parsed(&mut Parsed { files: &mut files, stop: &|| stop() || late() }, asked.language.as_deref());
+    let halt = || stop() || late();
+    let parsing = Instant::now();
+    let mut folder = Parsed { files: &mut files, stop: &halt, unread: None };
+    let (mut menu, disc) = parsed(&mut folder, asked.language.as_deref());
+    let (unread, parsing) = (folder.unread, parsing.elapsed());
     if stop() {
         return Err(Undrawn::Stopped);
     }
-    let fault = |fault| Err(Undrawn::None(NoMenuPages::Fault(fault)));
+    let fault = |fault: MenuPagesFault| Err(Undrawn::None(NoMenuPages::Fault(fault.into())));
+    let of_file = |fault, file| Err(Undrawn::None(NoMenuPages::Fault(NoPage { fault, file: Some(file) })));
     match menu.status {
         DiscMenuStatus::Unreadable if late() => return fault(MenuPagesFault::LimitReached),
         DiscMenuStatus::Available if menu.pages.is_empty() => return fault(MenuPagesFault::NoPage),
         DiscMenuStatus::Available => {}
         DiscMenuStatus::None => return fault(MenuPagesFault::NoMenu),
         DiscMenuStatus::Java => return Err(Undrawn::None(NoMenuPages::Java)),
-        DiscMenuStatus::Unreadable if !files.missed().is_empty() => return fault(MenuPagesFault::FileMissing),
-        DiscMenuStatus::Unreadable => return fault(MenuPagesFault::MenuMalformed),
+        DiscMenuStatus::Unreadable => {
+            // The first it asked for ended the parse.
+            if let Some(path) = files.missed().first() {
+                let io = Some(IoFault { kind: IoFaultKind::NotFound, code: None });
+                return of_file(MenuPagesFault::FileMissing, NavigationFault { io, ..NavigationFault::new(NavigationFaultKind::FileNotOpened) }.naming(path));
+            }
+            return unread.map_or_else(|| fault(MenuPagesFault::MenuMalformed), |file| of_file(MenuPagesFault::FileUnreadable, file));
+        }
     }
     let hash = menu_hash(&menu, |menu, into| Ok(serde_json::to_writer(into, menu)?));
     let Ok(menu_hash) = hash else { return fault(MenuPagesFault::Other) };
+    // The hash is of the menu as it was read: a walk may end early.
+    let walk = (DiscMenuKind::of(&menu) == DiscMenuKind::Dvd).then(|| {
+        let started = Instant::now();
+        let mut folder = Parsed { files: &mut files, stop: &halt, unread: None };
+        let walked = walk(&menu, asked.language.as_deref(), &mut |file, offset, buf| folder.read_at(file, offset, buf), &halt);
+        (started.elapsed(), walked)
+    });
+    let walked = walk.as_ref().and_then(|(_, walked)| walked.as_ref());
+    if let Some(walked) = walked {
+        walked.amend(&mut menu);
+    }
     let languages = playlist_languages(disc.as_ref());
     let uhd = disc.is_some_and(|disc| disc.disc_type == "uhd_bluray");
     let (mut pictures, mut reels) = (Encoded::default(), Reels::new(&asked.dir));
     let started = Instant::now();
-    let mut frames = Decoder { tools, files: &mut files, dir: &asked.dir, uhd, tonemaps: HashMap::new(), runtime, token, stop: &stop, left: FRAMES_BOUND };
-    let pages = make(
+    let mut frames =
+        Decoder { tools, files: &mut files, dir: &asked.dir, uhd, tonemaps: HashMap::new(), runtime, token, stop: &stop, left: FRAMES_BOUND, asked: 0 };
+    let mut pages = make(
         &menu,
         Drawing {
             stop: &stop,
@@ -445,10 +535,14 @@ fn drawn(
             language: &|playlist| languages.get(&playlist).cloned(),
             frames: &mut frames,
             pictures: &mut pictures,
-            read: &mut |number, picture| reels.take(number, picture),
+            read: &mut |number, picture, of_title| reels.take(number, picture, of_title),
         },
     )
     .map_err(|Stopped| Undrawn::Stopped)?;
+    let (frames, drawing) = ((frames.asked, FRAMES_BOUND.saturating_sub(frames.left)), started.elapsed());
+    if let Some(walked) = walked {
+        pages.walked(walked);
+    }
     reels.flush();
     if pages.pages.is_empty() {
         return fault(MenuPagesFault::NoPage);
@@ -456,15 +550,13 @@ fn drawn(
     let language =
         pages.language(|page| page.buttons.iter().any(|button| button.leads_to_title())).map_or(MenuLanguage::default(), |code| MenuLanguage::from_code(&code));
     reels.reels.iter_mut().for_each(|reel| reel.text.language = language);
-    Ok(Drawn { pages, pictures, menu_hash, reels: reels.reels, unread: reels.unread, files })
+    let took = Took { parsing, walk, frames, pictures: drawing.saturating_sub(frames.1) };
+    Ok(Drawn { pages, pictures, menu_hash, reels: reels.reels, unread: reels.unread, files, took })
 }
 
 /// The disc's menu, and what the disc says of its titles.
 fn parsed(folder: &mut Parsed<'_>, language: Option<&str>) -> (DiscMenu, Option<DiscMetadata>) {
-    let menu = match language {
-        Some(language) => read_disc_menu_in(folder, language),
-        None => read_disc_menu(folder),
-    };
+    let menu = read_menu(folder, language);
     let disc = match menu.status {
         DiscMenuStatus::Available => probe_disc_folder(folder, DiscSelection::default(), &ProbeOptions::default()).disc,
         DiscMenuStatus::None | DiscMenuStatus::Java | DiscMenuStatus::Unreadable => None,
@@ -488,20 +580,31 @@ struct FrameWords {
 }
 
 /// The frames to read once `taken` pictures are: at most [`MAX_MENU_FRAMES`],
-/// and [`MAX_MENU_PICTURES`] pictures and areas together. A page is read
-/// whole or not at all: what one button's areas say is told from the others'.
+/// and [`MAX_MENU_PICTURES`] pictures and areas together. Those of the buttons
+/// themselves go first, and of these the pages' with a button that leads to a
+/// title. What is around a page's buttons is read whole or not at all: what
+/// one button's areas say is told from the others'.
 fn frames_to_read(pages: &DiscPages, taken: usize) -> Vec<FrameWords> {
     let mut left = MAX_MENU_PICTURES.saturating_sub(taken);
+    let framed = pages.pages.iter().enumerate().filter(|(_, page)| page.clip.is_some());
+    let (first, then): (Vec<_>, Vec<_>) = framed.partition(|(_, page)| page.buttons.iter().any(|button| button.leads_to_title()));
     let mut found = Vec::new();
-    for (at, page) in pages.pages.iter().enumerate() {
-        let areas = if page.clip.is_some() { pages.areas_to_read(at) } else { Vec::new() };
-        if areas.is_empty() || areas.len() > left || found.len() == MAX_MENU_FRAMES {
-            continue;
+    for (page, _) in first.into_iter().chain(then) {
+        let AreasToRead { own: mut areas, around } = pages.areas_to_read(page);
+        areas.truncate(left);
+        if !areas.is_empty() && found.len() < MAX_MENU_FRAMES {
+            left -= areas.len();
+            found.push((FrameWords { page, areas }, around));
         }
-        left -= areas.len();
-        found.push(FrameWords { page: at, areas });
     }
-    found
+    let with_around = |(mut words, around): (FrameWords, Vec<MenuRect>)| {
+        if around.len() <= left {
+            left -= around.len();
+            words.areas.extend(around);
+        }
+        words
+    };
+    found.into_iter().map(with_around).collect()
 }
 
 impl Worker {
@@ -544,32 +647,41 @@ impl Worker {
         let asked = Asked { dir: dir.to_path_buf(), language, time };
         let work = Work::blocking(move |stop| drawn(files, &asked, &with, runtime, stop, &counted));
         let ended = self.supervise_work(h, "the disc's menu", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await;
-        let Drawn { mut pages, pictures, menu_hash, reels, unread, files } = match ended {
+        let Drawn { mut pages, pictures, menu_hash, reels, unread, files, took } = match ended {
             Ok(Ok(drawn)) => drawn,
             Ok(Err(Undrawn::Stopped)) => return Err(PassEnd::PassCancelled),
             Ok(Err(Undrawn::None(why))) => return Ok(Err(why)),
             // The disc's read is none the worse for it, unless it still runs.
             Err(end) if end == PassEnd::PassCancelled || h.stuck.locked().is_some() => return Err(end),
-            Err(_) => return Ok(Err(NoMenuPages::Fault(MenuPagesFault::Other))),
+            Err(_) => return Ok(Err(NoMenuPages::Fault(MenuPagesFault::Other.into()))),
         };
+        let phase = |line: String| self.log.job(Level::Debug, LOG, &h.job, Some(run), line);
+        took.lines().into_iter().for_each(phase);
+        took.cuts().into_iter().for_each(|line| self.log.job(Level::Warn, LOG, &h.job, Some(run), line));
         let count = pages.pages.len();
         self.log.job(Level::Info, LOG, &h.job, Some(run), format!("the disc's menu has {count} pages, {} pictures", pictures.0.len()));
         if !pages.missing.is_nothing() || unread > 0 {
             let detail = format!("{:?}; {unread} pictures not kept to be read", pages.missing);
             self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's menu is missing something: {detail}"));
         }
+        let started = Instant::now();
         // Every picture and area is read within the bound of one text pass.
         let deadline = time.read_by(self.cfg.timeouts.menu_text);
         let taken = reels.iter().map(|reel| reel.numbers.len()).sum();
         self.read_menu_reels(h, run, &tools, reels, deadline, |number, text| pages.read_picture(number, &text)).await?;
         self.read_menu_areas(h, run, &tools, dir, files, taken, deadline, &mut pages).await?;
+        phase(format!("the words of the disc's menu were read in {:.1?}", started.elapsed()));
+        let started = Instant::now();
         let state = pages.state();
         let frame = tokio::task::spawn_blocking(move || pages.frame(&pictures, source, menu_hash)).await.map_err(|_| PassEnd::PassWorkerError)?;
         Ok(match frame {
-            Ok(frame) => Ok(MenuPagesMade { state, frame }),
+            Ok(frame) => {
+                phase(format!("the pages of the disc's menu were put together in {:.1?}: {} bytes", started.elapsed(), frame.len()));
+                Ok(MenuPagesMade { state, frame })
+            }
             Err(error) => {
                 self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's menu does not fit a frame: {error}"));
-                Err(NoMenuPages::Fault(MenuPagesFault::Other))
+                Err(NoMenuPages::Fault(MenuPagesFault::Other.into()))
             }
         })
     }
@@ -596,7 +708,7 @@ impl Worker {
     }
 
     /// Read the areas of the pages' frames that may hold the words of
-    /// buttons whose pictures have none.
+    /// buttons whose own pictures have none.
     #[allow(clippy::too_many_arguments)]
     async fn read_menu_areas(
         &self,
@@ -665,7 +777,9 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use scryer_transcode_menu::disc_pages::StillFrame;
+    use scryer_transcode_menu::disc_pages::{Chain, DiscButton, DiscPage, Missing, Reading, StillFrame, WordsPlace};
+    use scryer_transcode_menu::dvd_walk::{Aspect, Shape};
+    use scryer_transcode_menu::{MenuTarget, disc_pages};
     use scryer_transcode_optical::menu_fixture::{DVD_MENU, MENU_CLIP, dvd_menu_disc, menu_disc};
 
     use super::*;
@@ -725,6 +839,11 @@ mod tests {
                 assert!(matches!(page.frame, StillFrame::Failed(FrameFault::NotDecoded)), "{name}: {:?}", page.frame);
                 assert!(page.still.is_some(), "{name}");
             }
+            // A DVD's commands are run, and its pages have a shape.
+            let shape = (name == "dvd").then_some(Shape { aspect: Aspect::Standard, fit: None });
+            assert!(drawn.pages.pages.iter().all(|page| page.shape == shape), "{name}");
+            assert_eq!(drawn.took.lines().len(), if name == "dvd" { 4 } else { 3 }, "{name}");
+            assert_eq!(drawn.took.cuts(), [""; 0], "{name}");
             assert_eq!(drawn.pages.missing.graphics, 0, "{name}");
             let led = drawn.pages.pages.iter().flat_map(|page| &page.buttons).any(|button| button.leads_to_title());
             assert!(led, "{name}");
@@ -737,7 +856,8 @@ mod tests {
     async fn a_menu_whose_clip_has_not_arrived_is_missing_a_file() {
         let folder = Folder::with("arriving", &menu_disc(40, 1));
         let undrawn = draw(&folder, Files::arriving(folder.disc(), []), CancellationToken::new()).await.err();
-        assert_eq!(undrawn, Some(Undrawn::None(NoMenuPages::Fault(MenuPagesFault::FileMissing))));
+        let Some(Undrawn::None(NoMenuPages::Fault(NoPage { fault: MenuPagesFault::FileMissing, file: Some(file) }))) = undrawn else { panic!("{undrawn:?}") };
+        assert_eq!((file.kind, file.file.as_deref()), (NavigationFaultKind::FileNotOpened, Some(MENU_CLIP)));
         let here = Files::arriving(folder.disc(), [MENU_CLIP.to_ascii_lowercase()]);
         assert!(draw(&folder, here, CancellationToken::new()).await.is_ok());
         let stopped = CancellationToken::new();
@@ -768,12 +888,60 @@ mod tests {
         let picture = Picture { width: 32, height: 16, rgba: lettering };
         let blank = Picture { rgba: vec![0; 32 * 16 * 4], ..picture.clone() };
         let mut reels = Reels::new(&folder.0);
-        reels.take(7, &blank);
-        (0..MAX_MENU_PICTURES).for_each(|number| reels.take(10 + number, &picture));
+        reels.take(7, &blank, true);
+        (0..MAX_MENU_PICTURES).for_each(|number| reels.take(10 + number, &picture, true));
         reels.flush();
         assert_eq!(reels.unread, 1);
         let numbers: Vec<usize> = reels.reels.iter().flat_map(|reel| reel.numbers.clone()).collect();
         assert_eq!((numbers.first(), numbers.len()), (Some(&10), MAX_MENU_PICTURES - 1), "not the blank one");
         assert!(reels.reels.iter().all(|reel| reel.file.exists()));
+        // Buttons that lead to no title leave room for those that do.
+        let mut reels = Reels::new(&folder.0);
+        (0..MAX_MENU_PICTURES).for_each(|number| reels.take(number, &picture, false));
+        assert_eq!((reels.taken, reels.unread), (MAX_MENU_PICTURES / 2, MAX_MENU_PICTURES / 2));
+        reels.take(0, &picture, true);
+        assert_eq!(reels.taken, MAX_MENU_PICTURES / 2 + 1);
+    }
+
+    /// Every button's own place is read before anything around one, those of
+    /// pages that lead to titles first.
+    #[test]
+    fn buttons_are_read_before_what_is_around_them() {
+        let area = |at: usize| MenuRect { x: at as u16, y: 1, width: 1, height: 1 };
+        // Each button has its own area and two beside it.
+        let page = |id: u8, count: usize, kind| {
+            let button = |at: usize| {
+                let places = [WordsPlace::OnButton, WordsPlace::Left, WordsPlace::Right];
+                let readings = places.into_iter().zip([0, 1000, 2000]).map(|(place, from)| Reading { place, area: area(from + at), text: None }).collect();
+                let targets = vec![MenuTarget { kind, number: Some(1), ..MenuTarget::default() }];
+                DiscButton { id: at as u16, auto_action: false, area: Some(area(at)), normal: None, chosen: None, targets, ran: None, readings }
+            };
+            DiscPage {
+                id,
+                width: 720,
+                height: 480,
+                playlist: None,
+                titles: vec![],
+                chain: Some(Chain { title_set: 1, number: id.into() }),
+                shape: None,
+                pop_up: false,
+                passes_on: false,
+                language: None,
+                clip: Some((format!("{DVD_MENU}#0-1"), 0)),
+                still: None,
+                frame: StillFrame::Shown,
+                buttons: (0..count).map(button).collect(),
+            }
+        };
+        let (to_page, to_title) = (mediaprobe::MenuTargetKind::Page, mediaprobe::MenuTargetKind::Title);
+        let pages = |pages| DiscPages { kind: disc_pages::DiscMenuKind::Dvd, pages, missing: Missing::default() };
+        let read = |pages: &DiscPages, taken| frames_to_read(pages, taken).into_iter().map(|words| (words.page, words.areas.len())).collect::<Vec<_>>();
+        let few = pages(vec![page(0, 2, to_page), page(1, 3, to_title)]);
+        assert_eq!(read(&few, 0), [(1, 9), (0, 6)], "all there is, a button of either kind");
+        assert_eq!(read(&few, MAX_MENU_PICTURES - 9), [(1, 3), (0, 6)], "what is around the first has no room");
+        assert_eq!(read(&few, MAX_MENU_PICTURES - 4), [(1, 3), (0, 1)]);
+        assert!(read(&few, MAX_MENU_PICTURES).is_empty());
+        let many = pages((0..=MAX_MENU_FRAMES as u8).map(|id| page(id, 1, to_page)).collect());
+        assert_eq!(read(&many, 0).len(), MAX_MENU_FRAMES);
     }
 }

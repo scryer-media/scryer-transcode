@@ -40,6 +40,7 @@ use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
+use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::{Copied, DriveTarget, EventReceiver, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
 use super::early::{MenuFirst, MenuOrder};
@@ -242,21 +243,28 @@ impl Worker {
     ) -> Result<(DriveTarget, Vec<u8>), PassEnd> {
         let (inv, source, files) = (inv.clone(), source.clone(), files.to_vec());
         let steps = Arc::new(AtomicU64::new(0));
-        let counted = steps.clone();
+        let (counted, noted) = (steps.clone(), self.navigation_noted(h, run, "worker::optical::read"));
         let work = Work::blocking(move |stop| {
-            inv.prepare_read(&source, &files, || {
+            let looked = || {
                 counted.fetch_add(1, Ordering::Relaxed);
                 stop.is_cancelled()
-            })
+            };
+            inv.prepare_read(&source, &files, looked, noted)
         });
         self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
             .await
+            .map_err(Unread::from)
             .flatten()
-            .inspect_err(|end| self.ended_without_reader(h, run, "worker::optical::read", *end, Why::DriveCheck { end: *end }, report))
+            .map_err(|unread| {
+                let end = unread.end;
+                self.ended_without_reader(h, run, "worker::optical::read", end, Why::DriveCheck(unread), report);
+                end
+            })
     }
 
     /// The pass ended `end` before any reader: say why, in the log, the
-    /// report's detail and its cause. Not for a cancel or a refused pass,
+    /// report's detail, its cause and what failed in the look at the disc.
+    /// Not for a cancel or a refused pass,
     /// whose end says it all.
     pub(super) fn ended_without_reader(&self, h: &HeldJob, run: u32, target: &'static str, end: PassEnd, why: Why, report: &mut PassReport) {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused) {
@@ -264,6 +272,7 @@ impl Worker {
         }
         self.log_why(h, run, target, why.level(), why.to_string(), report);
         report.read_cause = Some(why.cause());
+        report.navigation_fault = why.navigation_fault().cloned();
     }
 
     /// One reader from an empty tree to its end: how it ended, why it is not

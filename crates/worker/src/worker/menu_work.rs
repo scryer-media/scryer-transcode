@@ -8,29 +8,43 @@
 //! here is fetched
 //! from the disc ([`MenuClipFetcher`](scryer_transcode_optical::menu_clips::MenuClipFetcher)),
 //! ahead of any read or for a read that left none of them here: one that is
-//! not kept, or one of chosen titles.
+//! not kept, or one of chosen titles. The fetched files stay where the
+//! fetcher streamed them, in the run's folder, are read there and go with it.
 //!
 //! The drive is given up before the menu is drawn, for another job to take:
 //! the job is then held under a key of its own ([`Worker::let_drive_go`]).
+//!
+//! A protected DVD's menu can take more than an hour to fetch, while
+//! MakeMKV writes a decrypted image of the disc's start. When that begins,
+//! how far it is every [`IMAGE_LINE_EVERY`] and how it ended is in the log,
+//! and the core is told of its bytes.
 //!
 //! Drawing takes minutes and is bounded as a whole ([`MenuTime`]). The core
 //! is told every [`NOTICE_EVERY`] that the pass goes on. In a read none of
 //! it changes how the read ended: what became of the menu is the report's
 //! `menu_pages` alone, and it has pages only when they were sent.
-use scryer_transcode_link::menu_clips::{self, MenuClipsFault, MenuClipsReason};
-use scryer_transcode_link::menu_pages::{DiscLanguage, MenuPagesFault, MenuPagesSource, MenuPagesState};
+use scryer_transcode_link::menu_clips::{MenuClipsFault, MenuClipsReason};
+use scryer_transcode_link::menu_pages::{DiscLanguage, MenuPagesFault, MenuPagesSource, MenuPagesState, NoPage};
+use scryer_transcode_link::navigation_fault::NavigationFault;
 use scryer_transcode_menu::disc_pages::Files;
+use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::java_files::JavaFiles;
-use scryer_transcode_optical::menu_clips::{FetchEnd, Fetched};
+use scryer_transcode_optical::menu_clips::{ClipFile, FETCH_BOUND, FetchEnd, Fetched, FetchedClip, ImageStep, Scratch, Wanted};
 use scryer_transcode_optical::navigation;
-use scryer_transcode_optical::reader::PRE_COPY_STALL;
 
 use super::menu_pages::{LOG, MenuPagesMade, MenuTime, NoMenuPages};
-use super::why::Why;
+use super::why::{Clipless, Why, no_page_line};
 use super::*;
 
 /// How often the core is told that a pass still works on the menu.
 const NOTICE_EVERY: Duration = Duration::from_secs(10);
+
+/// How often the log says how far the image of a protected menu is.
+const IMAGE_LINE_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a fetch that is out of time may take to end by itself, before it
+/// is taken for stalled.
+const FETCH_ENDS: Duration = Duration::from_secs(300);
 
 /// Files of a disc on this host: each one's path on the disc, where it is
 /// and its length there.
@@ -40,7 +54,7 @@ type Listed = Vec<(String, PathBuf, u64)>;
 struct MenuFiles {
     files: Files,
     /// The files a Java menu is run from; `None` when there are none.
-    java: Option<Result<JavaFiles, MenuPagesFault>>,
+    java: Option<Result<JavaFiles, NoPage>>,
     source: MenuPagesSource,
 }
 
@@ -48,7 +62,7 @@ struct MenuFiles {
 struct FetchedMenu {
     menu: MenuFiles,
     /// Why the clips did not come. A Java menu may do without them.
-    clipless: Option<MenuClipsFault>,
+    clipless: Option<Clipless>,
 }
 
 /// The fetch, and so what it is for, ended so; and why, where the end does
@@ -64,9 +78,9 @@ fn without_clips(fault: MenuClipsFault) -> MenuPagesFault {
             MenuPagesFault::Scrambled
         }
         MenuClipsFault::NotSupported | MenuClipsFault::ClipNotFound => MenuPagesFault::FileMissing,
-        MenuClipsFault::OpenFailed | MenuClipsFault::DiscUnreadable | MenuClipsFault::DriveBusy => MenuPagesFault::FileUnreadable,
+        MenuClipsFault::OpenFailed | MenuClipsFault::DiscUnreadable | MenuClipsFault::DriveBusy | MenuClipsFault::Stalled => MenuPagesFault::FileUnreadable,
         MenuClipsFault::TooLarge => MenuPagesFault::LimitReached,
-        MenuClipsFault::TimedOut | MenuClipsFault::HelperFailed => MenuPagesFault::Other,
+        MenuClipsFault::NoRoom | MenuClipsFault::TimedOut | MenuClipsFault::HelperFailed => MenuPagesFault::Other,
     }
 }
 
@@ -74,6 +88,14 @@ fn without_clips(fault: MenuClipsFault) -> MenuPagesFault {
 /// has no menu.
 fn pageless(fault: MenuPagesFault) -> Option<MenuPagesState> {
     (fault != MenuPagesFault::NoMenu).then_some(MenuPagesState::Failed(fault))
+}
+
+/// Say in `report` what kept a menu's files from being read, after a read
+/// that has nothing of its own to say there.
+fn tell_beside(report: &mut PassReport, unread: Option<NavigationFault>) {
+    if report.read_cause.is_none() && report.navigation_fault.is_none() {
+        report.navigation_fault = unread;
+    }
 }
 
 /// Whether the disc of `navigation` lists the start of a Java program: its
@@ -87,34 +109,77 @@ fn lists_program(navigation: &[u8]) -> bool {
     })
 }
 
-/// Write what was fetched of the disc below `root`, each file at its path on
-/// the disc, for ffmpeg to read; and list the whole disc, as its navigation
-/// does. The files of `read` are where they are. A file that did not come is
-/// listed and not there.
-fn laid_out(root: &Path, navigation: &[u8], clips: Option<&[u8]>, read: Listed) -> std::io::Result<Files> {
+/// Write the disc's navigation files below `root`, each at its path on the
+/// disc, and list the whole disc, as its navigation does. The files of
+/// `clips` and of `read` are read where they are, a clip as long as it came:
+/// one the menu has no page in is empty. A file that did not come is listed
+/// and not there.
+fn laid_out(root: &Path, navigation: &[u8], clips: Vec<ClipFile>, read: Listed) -> std::io::Result<Files> {
     let bad = |_| std::io::Error::from(std::io::ErrorKind::InvalidData);
-    let put = |path: &str, bytes: &[u8]| {
-        let at = root.join(path);
-        at.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-        std::fs::write(at, bytes)
-    };
     let navigation = navigation::decode(navigation).map_err(bad)?;
     // As the disc spells them, whatever letter case a clip came under.
     let spelled: HashMap<String, &str> = navigation.entries.iter().map(|entry| (entry.path.to_ascii_uppercase(), entry.path.as_str())).collect();
     for (index, entry) in navigation.entries.iter().enumerate() {
         if let Some(bytes) = navigation.contents(index) {
-            put(&entry.path, bytes)?;
+            let at = root.join(&entry.path);
+            at.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+            std::fs::write(at, bytes)?;
         }
     }
-    let mut came: Vec<String> = read.iter().map(|(path, ..)| path.clone()).collect();
-    if let Some(clips) = clips {
-        for (entry, bytes) in menu_clips::decode(clips).map_err(bad)?.iter() {
-            put(spelled.get(&entry.path.to_ascii_uppercase()).copied().unwrap_or(&entry.path), bytes)?;
-            came.push(entry.path.clone());
+    let mut here: Listed = clips
+        .into_iter()
+        .map(|ClipFile { clip, at }| (spelled.get(&clip.path.to_ascii_uppercase()).map_or(clip.path, |path| (*path).to_owned()), at, clip.length))
+        .collect();
+    here.extend(read);
+    let came: Vec<String> = here.iter().map(|(path, ..)| path.clone()).collect();
+    // A file read from its twin is as long as that.
+    let listed = navigation
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.path.clone(), root.join(&entry.path), navigation.length(index).unwrap_or(entry.length)));
+    Ok(Files::arriving(root.to_path_buf(), came).with_kept(listed).with_kept(here))
+}
+
+/// The most folders of fetched menus kept in one.
+const MAX_KEPT_MENUS: u32 = 1000;
+
+/// Copy the disc's navigation files and `clips` into a new folder of `into`,
+/// each at its path on the disc, and give that folder's name. Nothing that is
+/// there is written over. A clip no page is in is left out. `stop` is asked
+/// before each file.
+fn kept_menu(into: &Path, navigation: &[u8], clips: &[ClipFile], stop: impl Fn() -> bool) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let navigation = navigation::decode(navigation).map_err(|_| Error::from(ErrorKind::InvalidData))?;
+    std::fs::create_dir_all(into)?;
+    let mut names = (1..=MAX_KEPT_MENUS).map(|n| format!("menu-{n}"));
+    let (name, root) = loop {
+        let name = names.next().ok_or(ErrorKind::AlreadyExists)?;
+        let root = into.join(&name);
+        match std::fs::create_dir(&root) {
+            Ok(()) => break (name, root),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let place = |path: &str| -> std::io::Result<PathBuf> {
+        if stop() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let plain = Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        let at = plain.then(|| root.join(path)).ok_or(ErrorKind::InvalidData)?;
+        at.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+        Ok(at)
+    };
+    for (index, entry) in navigation.entries.iter().enumerate() {
+        if let Some(bytes) = navigation.contents(index) {
+            std::fs::write(place(&entry.path)?, bytes)?;
         }
     }
-    let listed = navigation.entries.iter().map(|entry| (entry.path.clone(), root.join(&entry.path), entry.length));
-    Ok(Files::arriving(root.to_path_buf(), came).with_kept(listed).with_kept(read))
+    for ClipFile { clip, at } in clips.iter().filter(|file| file.clip.length > 0) {
+        std::fs::copy(at, place(&clip.path)?)?;
+    }
+    Ok(name)
 }
 
 /// The files of `read`, when every one of them is `kept` in `folder`, whole.
@@ -152,7 +217,7 @@ impl Worker {
         dir: &Path,
         report: &mut PassReport,
     ) -> PassEnd {
-        let FetchedMenu { menu, clipless } = match self.fetch_menu(h, run, source, dir).await {
+        let FetchedMenu { menu, clipless } = match self.fetch_menu(h, run, source, dir, language).await {
             Ok(fetched) => fetched,
             Err((end, why)) => {
                 if let Some(why) = why {
@@ -161,43 +226,56 @@ impl Worker {
                 return end;
             }
         };
-        report.menu_clips = clipless.map(MenuClipsReason::Known);
+        report.menu_clips = clipless.as_ref().map(|clipless| MenuClipsReason::Known(clipless.fault));
         self.let_drive_go(h);
         let missing = match self.menu_made(h, run, dir, menu, language).await {
             Err(end) => return end,
             Ok(Ok(MenuPagesMade { state, frame })) => {
+                let (length, started) = (frame.len(), Instant::now());
                 let end = self.send_frame(h, run, LOG, Target::MenuPages { run }, Bytes::from(frame), Why::MenuPagesUpload, report).await;
+                if end == PassEnd::PassDone {
+                    self.pages_sent(h, run, length, started);
+                }
                 report.menu_pages = Some(if end == PassEnd::PassDone { state } else { MenuPagesState::Failed(MenuPagesFault::Other) });
                 if end != PassEnd::PassDone {
                     return end;
                 }
                 None
             }
-            Ok(Err(fault)) => Some(fault),
+            Ok(Err(why)) => Some(why),
         };
         if h.stuck.locked().is_none() {
             self.take_drive_back(h);
         }
-        let Some(fault) = missing else {
-            if let Some(fault) = clipless {
-                self.log.job(Level::Info, LOG, &h.job, Some(run), format!("the disc's menu clips were not fetched: {}", fault.code()));
+        let Some(why) = missing else {
+            if let Some(clipless) = clipless {
+                self.log.job(Level::Info, LOG, &h.job, Some(run), clipless.to_string());
             }
             return PassEnd::PassDone;
         };
         // Without the clips, theirs is the fault, unless a Java menu that
         // does without them has its own.
-        let fault = clipless.filter(|_| fault == MenuPagesFault::FileMissing).map_or(fault, without_clips);
+        let of_clips = clipless.as_ref().filter(|_| why.fault == MenuPagesFault::FileMissing);
+        let why = of_clips.map_or(why, |clipless| without_clips(clipless.fault).into());
+        let fault = why.fault;
         report.menu_pages = pageless(fault);
-        self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's menu gave no page: {}", MenuPagesState::Failed(fault).code()));
+        self.log.job(Level::Warn, LOG, &h.job, Some(run), no_page_line(&why));
         // Files that came and show no menu: a clip pass is for a disc that
         // has one.
-        match clipless.or((fault == MenuPagesFault::NoMenu).then_some(MenuClipsFault::NoMenu)) {
-            Some(fault) => {
+        match clipless.or_else(|| (fault == MenuPagesFault::NoMenu).then(|| Clipless::new(MenuClipsFault::NoMenu))) {
+            Some(clipless) => {
+                let fault = clipless.fault;
                 report.menu_clips = Some(MenuClipsReason::Known(fault));
-                self.log_why(h, run, LOG, Level::Warn, format!("the disc's menu clips were not fetched: {}", fault.code()), report);
+                let why = Why::MenuClips(clipless);
+                self.log_why(h, run, LOG, why.level(), why.to_string(), report);
+                report.read_cause = Some(why.cause());
+                report.navigation_fault = why.navigation_fault().cloned();
                 fault.end()
             }
-            None => PassEnd::PassDone,
+            None => {
+                tell_beside(report, why.file);
+                PassEnd::PassDone
+            }
         }
     }
 
@@ -220,11 +298,12 @@ impl Worker {
         if !draws || !brought_all(reading, report) || h.cancel.is_cancelled() {
             return;
         }
-        let no_page = |fault: MenuPagesFault| {
-            if let Some(state) = pageless(fault) {
-                self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the disc's menu gave no page: {}", state.code()));
+        let no_page = |why: &NoPage| {
+            let state = pageless(why.fault);
+            if state.is_some() {
+                self.log.job(Level::Warn, LOG, &h.job, Some(run), no_page_line(why));
             }
-            pageless(fault)
+            state
         };
         let listed = match (&spec.disc_read, reading) {
             (Some(read), Some(reading)) => {
@@ -234,38 +313,60 @@ impl Worker {
             }
             _ => None,
         };
-        let menu = match self.menu_read(h, run, source, dir, listed).await {
-            Ok(FetchedMenu { menu: MenuFiles { java: None, .. }, clipless: Some(fault) }) => {
-                report.menu_pages = no_page(without_clips(fault));
+        let menu = match self.menu_read(h, run, source, dir, listed, language).await {
+            Ok(FetchedMenu { menu: MenuFiles { java: None, .. }, clipless: Some(clipless) }) => {
+                report.menu_pages = no_page(&without_clips(clipless.fault).into());
+                // A disc without a menu is no trouble.
+                if report.menu_pages.is_some() {
+                    self.log.job(Level::Warn, LOG, &h.job, Some(run), clipless.to_string());
+                    tell_beside(report, clipless.unread);
+                }
                 return;
             }
             Ok(fetched) => fetched.menu,
             Err((PassEnd::PassCancelled, _)) => return,
             Err((end, why)) => {
-                let why = why.map_or_else(|| end.code().to_owned(), |why| why.to_string());
-                self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the files of the disc's menu were not fetched: {why}"));
-                report.menu_pages = no_page(MenuPagesFault::FileUnreadable);
+                let line = why.as_ref().map_or_else(|| end.code().to_owned(), Why::to_string);
+                self.log.job(Level::Warn, LOG, &h.job, Some(run), format!("the files of the disc's menu were not fetched: {line}"));
+                report.menu_pages = no_page(&MenuPagesFault::FileUnreadable.into());
+                tell_beside(report, why.and_then(|why| why.navigation_fault().cloned()));
                 return;
             }
         };
         self.let_drive_go(h);
         let made = self.menu_made(h, run, dir, menu, language).await;
         report.menu_pages = match made {
-            Ok(Ok(MenuPagesMade { state, frame })) => match self.upload_bytes(h, Target::MenuPages { run }, Bytes::from(frame)).await {
-                Ok(()) => Some(state),
-                Err(_) if h.cancel.is_cancelled() => None,
-                Err(error) => {
-                    self.log.job(Level::Warn, LOG, &h.job, Some(run), Why::MenuPagesUpload(error).to_string());
-                    no_page(MenuPagesFault::Other)
+            Ok(Ok(MenuPagesMade { state, frame })) => {
+                let (length, started) = (frame.len(), Instant::now());
+                match self.upload_bytes(h, Target::MenuPages { run }, Bytes::from(frame)).await {
+                    Ok(()) => {
+                        self.pages_sent(h, run, length, started);
+                        Some(state)
+                    }
+                    Err(_) if h.cancel.is_cancelled() => None,
+                    Err(error) => {
+                        self.log.job(Level::Warn, LOG, &h.job, Some(run), Why::MenuPagesUpload(error).to_string());
+                        no_page(&MenuPagesFault::Other.into())
+                    }
                 }
-            },
-            Ok(Err(fault)) => no_page(fault),
+            }
+            Ok(Err(why)) => {
+                let state = no_page(&why);
+                if state.is_some() {
+                    tell_beside(report, why.file);
+                }
+                state
+            }
             Err(PassEnd::PassCancelled) => None,
-            Err(_) => no_page(MenuPagesFault::Other),
+            Err(_) => no_page(&MenuPagesFault::Other.into()),
         };
         if h.stuck.locked().is_none() {
             self.take_drive_back(h);
         }
+    }
+
+    fn pages_sent(&self, h: &HeldJob, run: u32, length: usize, started: Instant) {
+        self.log.job(Level::Debug, LOG, &h.job, Some(run), format!("the pages of the disc's menu were sent in {:.1?}: {length} bytes", started.elapsed()));
     }
 
     /// The finished pages of the menu in `menu`, whatever kind it is, or why
@@ -278,14 +379,18 @@ impl Worker {
         dir: &Path,
         menu: MenuFiles,
         language: Option<DiscLanguage>,
-    ) -> Result<Result<MenuPagesMade, MenuPagesFault>, PassEnd> {
-        let work = self.menu_drawn(h, run, dir.join("menu"), menu, language);
+    ) -> Result<Result<MenuPagesMade, NoPage>, PassEnd> {
+        self.said_to_go_on(h, run, self.menu_drawn(h, run, dir.join("menu"), menu, language)).await
+    }
+
+    /// Do `work`, telling the core meanwhile that the pass goes on.
+    async fn said_to_go_on<T>(&self, h: &HeldJob, run: u32, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
         let mut notices = tokio::time::interval(NOTICE_EVERY);
         notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                made = &mut work => return made,
+                done = &mut work => return done,
                 _ = notices.tick() => h.reader.working(run),
             }
         }
@@ -298,7 +403,7 @@ impl Worker {
         folder: PathBuf,
         menu: MenuFiles,
         language: Option<DiscLanguage>,
-    ) -> Result<Result<MenuPagesMade, MenuPagesFault>, PassEnd> {
+    ) -> Result<Result<MenuPagesMade, NoPage>, PassEnd> {
         #[cfg(any(test, feature = "fault-injection"))]
         if let Some(started) = crate::fault::held_menu(&h.job) {
             started.notify_one();
@@ -310,68 +415,77 @@ impl Worker {
         let made = tokio::task::spawn_blocking(move || private_dir(&made)).await;
         if !matches!(made, Ok(Ok(()))) {
             self.log.job(Level::Warn, LOG, &h.job, Some(run), "the folder the disc's menu is drawn in could not be made");
-            return Ok(Err(MenuPagesFault::Other));
+            return Ok(Err(MenuPagesFault::Other.into()));
         }
         match self.menu_pages(h, run, &folder, files, source, language.map(String::from), time).await? {
             Ok(made) => return Ok(Ok(made)),
-            Err(NoMenuPages::Fault(fault)) => return Ok(Err(fault)),
+            Err(NoMenuPages::Fault(why)) => return Ok(Err(why)),
             Err(NoMenuPages::Java) => {}
         }
         match java {
             Some(Ok(files)) => self.java_pages(h, run, &folder, files, source, time).await,
-            Some(Err(fault)) => Ok(Err(fault)),
-            None => Ok(Err(MenuPagesFault::FileMissing)),
+            Some(Err(why)) => Ok(Err(why)),
+            None => Ok(Err(MenuPagesFault::FileMissing.into())),
         }
     }
 
     /// The files the menu of a disc that was read is drawn from: `listed`,
     /// all of the read's, when they are here, and else what a fetch brings.
-    async fn menu_read(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path, listed: Option<Listed>) -> Result<FetchedMenu, Unfetched> {
-        let navigation = self.fetch_navigation(h, source, dir).await?;
+    async fn menu_read(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        source: &DriveSource,
+        dir: &Path,
+        listed: Option<Listed>,
+        language: Option<DiscLanguage>,
+    ) -> Result<FetchedMenu, Unfetched> {
+        let navigation = self.fetch_navigation(h, run, source, dir).await?;
         let fetches = self.inventory.as_ref().and_then(Inventory::menu_clips).is_some();
         let Some(listed) = listed else {
             if fetches {
-                return self.fetch_clips(h, run, source, dir, navigation).await;
+                return self.fetch_clips(h, run, source, dir, navigation, language).await;
             }
-            let menu = self.menu_files(dir, navigation, None, vec![], None, MenuPagesSource::FetchedAhead).await?;
-            return Ok(FetchedMenu { menu, clipless: Some(MenuClipsFault::NotSupported) });
+            let menu = self.menu_files(dir, navigation, vec![], vec![], None, MenuPagesSource::FetchedAhead).await?;
+            return Ok(FetchedMenu { menu, clipless: Some(Clipless::new(MenuClipsFault::NotSupported)) });
         };
         let java = if lists_program(&navigation) {
             let tree = dir.join(super::read::TREE);
             let left = tokio::task::spawn_blocking(move || JavaFiles::in_folder(&tree)).await.ok().flatten();
             if fetches && !matches!(left, Some(Ok(_))) {
-                return self.fetch_clips(h, run, source, dir, navigation).await;
+                return self.fetch_clips(h, run, source, dir, navigation, language).await;
             }
             left
         } else {
             None
         };
-        let menu = self.menu_files(dir, navigation, None, listed, java, MenuPagesSource::FinishedRead).await?;
+        let menu = self.menu_files(dir, navigation, vec![], listed, java, MenuPagesSource::FinishedRead).await?;
         Ok(FetchedMenu { menu, clipless: None })
     }
 
     /// Bring the files the disc's menu is drawn from into the run's folder:
     /// its navigation, and by the fetcher its clips and the files of a Java
     /// menu.
-    async fn fetch_menu(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path) -> Result<FetchedMenu, Unfetched> {
-        let navigation = self.fetch_navigation(h, source, dir).await?;
-        self.fetch_clips(h, run, source, dir, navigation).await
+    async fn fetch_menu(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path, language: Option<DiscLanguage>) -> Result<FetchedMenu, Unfetched> {
+        let navigation = self.fetch_navigation(h, run, source, dir).await?;
+        self.fetch_clips(h, run, source, dir, navigation, language).await
     }
 
     /// The disc's navigation frame; and the run's folder is made.
-    async fn fetch_navigation(&self, h: &HeldJob, source: &DriveSource, dir: &Path) -> Result<Vec<u8>, Unfetched> {
+    async fn fetch_navigation(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path) -> Result<Vec<u8>, Unfetched> {
         let inv = self.inventory.clone().ok_or((PassEnd::PassReaderUnavailable, None))?;
         // Each look at the stop counts as progress.
         let steps = Arc::new(AtomicU64::new(0));
-        let (of, counted) = (source.clone(), steps.clone());
+        let (of, counted, noted) = (source.clone(), steps.clone(), self.navigation_noted(h, run, LOG));
         let work = Work::blocking(move |stop| {
-            inv.navigation(&of, || {
+            let looked = || {
                 counted.fetch_add(1, Ordering::Relaxed);
                 stop.is_cancelled()
-            })
+            };
+            inv.navigation_noting(&of, looked, noted)
         });
         let read = self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await;
-        let navigation = read.flatten().map_err(|end| (end, Some(Why::Navigation { end })))?;
+        let navigation = read.map_err(Unread::from).flatten().map_err(|unread| (unread.end, Some(Why::Navigation(unread))))?;
         let folder = dir.to_path_buf();
         match tokio::task::spawn_blocking(move || private_dir(&folder)).await {
             Ok(Ok(())) => Ok(navigation),
@@ -380,42 +494,129 @@ impl Worker {
         }
     }
 
+    /// Says how MakeMKV's image for the menu of `run` comes along: to the log
+    /// as it begins, every [`IMAGE_LINE_EVERY`] and as it ends, and its bytes
+    /// to the core.
+    fn image_told(&self, h: &HeldJob, run: u32) -> Arc<dyn Fn(ImageStep) + Send + Sync> {
+        let (log, job, progress) = (self.log.clone(), h.job.clone(), h.reader.clone());
+        let last = Mutex::new(Instant::now());
+        Arc::new(move |step| {
+            let line = match step {
+                ImageStep::Started { need, file } => {
+                    progress.image(run, 0, need);
+                    *last.locked() = Instant::now();
+                    let file = file.map_or_else(String::new, |file| format!(" for {file}"));
+                    format!("the disc's menu is protected: MakeMKV starts on an image of the disc's first {need} bytes{file}")
+                }
+                ImageStep::Written { bytes, need } => {
+                    progress.image(run, bytes, need);
+                    let mut last = last.locked();
+                    if last.elapsed() < IMAGE_LINE_EVERY {
+                        return;
+                    }
+                    *last = Instant::now();
+                    format!("MakeMKV's image for the disc's menu has {bytes} of {need} bytes")
+                }
+                ImageStep::Ended { bytes, need, took, exit } => {
+                    progress.image_over(bytes);
+                    format!("MakeMKV's image for the disc's menu is over with {bytes} of {need} bytes after {} s: {exit}", took.as_secs())
+                }
+            };
+            log.job(Level::Info, LOG, &job, Some(run), line);
+        })
+    }
+
     /// What the fetcher brings, beside the disc's navigation.
-    async fn fetch_clips(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path, navigation: Vec<u8>) -> Result<FetchedMenu, Unfetched> {
+    async fn fetch_clips(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        source: &DriveSource,
+        dir: &Path,
+        navigation: Vec<u8>,
+        language: Option<DiscLanguage>,
+    ) -> Result<FetchedMenu, Unfetched> {
         let inv = self.inventory.clone().ok_or((PassEnd::PassReaderUnavailable, None))?;
         let (Some(fetcher), Some(fingerprint)) = (inv.menu_clips(), source.fingerprint) else { return Err((PassEnd::PassRefused, None)) };
         let of = source.clone();
         let work = Work::blocking(move |_| inv.prepare_menu_clips(&of));
         let ready = self.supervise_work(h, "the drive's check before its menu clips", work, &CancellationToken::new(), None, || [0, 0]).await;
-        let target = ready.flatten().map_err(|end| (end, Some(Why::DriveCheck { end })))?;
-        // The helper's frame and its record are written in the run's folder.
-        // The fetch has a bound of its own, far below this one.
-        let work = Work::task(|stop| fetcher.fetch(&target, fingerprint, dir, stop));
-        let fetched = self.supervise_work(h, "the fetch of the disc's menu clips", work, &CancellationToken::new(), Some(PRE_COPY_STALL), || [0, 0]).await;
-        let Fetched { result, java, said } = fetched.map_err(|end| (end, None))?;
+        let target = ready.map_err(Unread::from).flatten().map_err(|unread| (unread.end, Some(Why::DriveCheck(unread))))?;
+        // Its files, MakeMKV's image and its record are written in the run's
+        // folder, and leave the scratch its floor.
+        let (scratch, floor) = (dir.to_path_buf(), self.cfg.scratch_floor_bytes);
+        let free = tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await.map_err(|_| (PassEnd::PassWorkerError, None))?;
+        let (_, free) = free.ok_or((PassEnd::PassScratchLow, Some(Why::Room { need: floor, free: None })))?;
+        let wanted = Wanted { fingerprint, language, image: self.image_told(h, run) };
+        let scratch = Scratch { dir: dir.to_path_buf(), room: free.saturating_sub(floor) };
+        let work = Work::task(|stop| fetcher.fetch(&target, wanted, scratch, stop));
+        // The fetch has a bound of its own, below this one.
+        let (abort, quiet) = (CancellationToken::new(), Some(FETCH_BOUND + FETCH_ENDS));
+        let fetch = self.supervise_work(h, "the fetch of the disc's menu clips", work, &abort, quiet, || [0, 0]);
+        let fetched = self.said_to_go_on(h, run, fetch).await;
+        let Fetched { result, java, told, said } = fetched.map_err(|end| (end, None))?;
         for line in super::read::said_lines(&said) {
             self.log.job(Level::Info, LOG, &h.job, Some(run), line);
         }
+        if self.log.enabled(Level::Debug) {
+            for FetchedClip { path, listed, length, from_image, millis, .. } in &told.clips {
+                let line = if *length == 0 {
+                    format!("{path}, {listed} bytes, shows no page and was not fetched")
+                } else {
+                    format!("fetched {path}, {length} bytes in {millis} ms, {from_image} of them from the decrypted image")
+                };
+                self.log.job(Level::Debug, LOG, &h.job, Some(run), line);
+            }
+        }
         let (clips, clipless) = match result {
-            Ok(frame) => (Some(frame), None),
+            Ok(files) => (files, None),
             Err(FetchEnd::Pass(end)) => return Err((end, None)),
-            Err(FetchEnd::Fault(fault)) => (None, Some(fault)),
+            Err(FetchEnd::Fault(fault)) => {
+                // Told beside the fault, which stays the end: a drive may
+                // count one insertion more with nobody at it.
+                let (inv, source) = (self.inventory.clone(), source.clone());
+                let looked = tokio::task::spawn_blocking(move || inv.map(|inv| inv.check_disc(&source))).await;
+                let changed = matches!(looked, Ok(Some(Err(PassEnd::PassDiscChanged))));
+                (vec![], Some(Clipless { unread: told.fault, exit: told.exit, room: told.room, ..Clipless::new(fault) }.reinserted(changed)))
+            }
+        };
+        let (navigation, clips) = match &self.cfg.optical.keep_menu {
+            Some(into) if clipless.is_none() => self.keep_menu(h, run, into.clone(), navigation, clips).await?,
+            _ => (navigation, clips),
         };
         let menu = self.menu_files(dir, navigation, clips, vec![], java, MenuPagesSource::FetchedAhead).await?;
         Ok(FetchedMenu { menu, clipless })
+    }
+
+    /// Copy what was fetched into the folder `--optical-keep-menu` names. How
+    /// that goes changes nothing for the menu.
+    async fn keep_menu(&self, h: &HeldJob, run: u32, into: PathBuf, navigation: Vec<u8>, clips: Vec<ClipFile>) -> Result<(Vec<u8>, Vec<ClipFile>), Unfetched> {
+        let cancel = h.cancel.clone();
+        let copy = tokio::task::spawn_blocking(move || {
+            let kept = kept_menu(&into, &navigation, &clips, || cancel.is_cancelled());
+            (navigation, clips, kept)
+        });
+        let Ok((navigation, clips, kept)) = self.said_to_go_on(h, run, copy).await else { return Err((PassEnd::PassWorkerError, None)) };
+        // The log goes to the core, which is not told the folder's path.
+        let line = match kept {
+            Ok(name) => format!("--optical-keep-menu is set, a development aid: the disc's menu files were also copied to {name} in its folder"),
+            Err(e) => format!("--optical-keep-menu is set, a development aid: the disc's menu files could not be copied to its folder: {:?}", e.kind()),
+        };
+        self.log.job(Level::Warn, LOG, &h.job, Some(run), line);
+        Ok((navigation, clips))
     }
 
     async fn menu_files(
         &self,
         dir: &Path,
         navigation: Vec<u8>,
-        clips: Option<Vec<u8>>,
+        clips: Vec<ClipFile>,
         read: Listed,
-        java: Option<Result<JavaFiles, MenuPagesFault>>,
+        java: Option<Result<JavaFiles, NoPage>>,
         source: MenuPagesSource,
     ) -> Result<MenuFiles, Unfetched> {
         let root = dir.join("disc");
-        match tokio::task::spawn_blocking(move || laid_out(&root, &navigation, clips.as_deref(), read)).await {
+        match tokio::task::spawn_blocking(move || laid_out(&root, &navigation, clips, read)).await {
             Ok(Ok(files)) => Ok(MenuFiles { files, java, source }),
             Ok(Err(e)) => Err((PassEnd::PassScratchLow, Some(Why::Folder(e.kind())))),
             Err(_) => Err((PassEnd::PassWorkerError, None)),

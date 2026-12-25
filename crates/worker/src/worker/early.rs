@@ -123,7 +123,7 @@ impl MenuFirst {
     fn read(&mut self) -> MenuFiles {
         let frame = self.navigation.clone();
         let Ok(navigation) = navigation::decode(&frame) else { return MenuFiles::Unreadable };
-        let found = menu_files(&navigation, self);
+        let found = menu_files(&navigation, self, None);
         let (MenuFiles::Found { clips: named, .. } | MenuFiles::Needs(named)) = &found else { return found };
         let mut order = self.order.locked();
         for index in named.iter().filter_map(|path| self.index(path)).map(|index| index as u32) {

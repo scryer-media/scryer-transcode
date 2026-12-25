@@ -28,6 +28,7 @@ use super::*;
 use scryer_transcode_command::{ReaderKind, TitleRead};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
 use scryer_transcode_link::titles::{self, TitleOutcome, TitleResult};
+use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
@@ -179,18 +180,24 @@ impl Worker {
         let inv = self.inventory.clone().ok_or(PassEnd::PassReaderUnavailable)?;
         let (checked, held) = (inv.clone(), source.clone());
         let steps = Arc::new(AtomicU64::new(0));
-        let counted = steps.clone();
+        let (counted, noted) = (steps.clone(), self.navigation_noted(h, run, LOG));
         let work = Work::blocking(move |stop| {
-            checked.prepare_titles(&held, || {
+            let looked = || {
                 counted.fetch_add(1, Ordering::Relaxed);
                 stop.is_cancelled()
-            })
+            };
+            checked.prepare_titles(&held, looked, noted)
         });
         let (target, format) = self
             .supervise_work(h, "the drive's check before its title read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
             .await
+            .map_err(Unread::from)
             .flatten()
-            .inspect_err(|end| self.ended_without_reader(h, run, LOG, *end, Why::DriveCheck { end: *end }, report))?;
+            .map_err(|unread| {
+                let end = unread.end;
+                self.ended_without_reader(h, run, LOG, end, Why::DriveCheck(unread), report);
+                end
+            })?;
         let reader = inv.title_reader().filter(|r| r.reads(format));
         let Some(reader) = reader else {
             // A DVD, a disc of unknown format, or no MakeMKV: never another

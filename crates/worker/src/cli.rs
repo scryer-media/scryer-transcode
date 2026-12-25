@@ -38,7 +38,8 @@ pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DI
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--image]
   [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]
-    [--makemkv-key-file FILE|-]]
+    [--makemkv-key-file FILE|-] [--optical-keep-menu DIR]]
+  --optical-keep-menu is a development aid: the files fetched for a disc's menu are also copied to a new folder in DIR
   environment: SCRYER_TRANSCODE_MAKEMKV_KEY, the MakeMKV registration key (or --makemkv-key-file)
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
   scryer-transcode-worker --version";
@@ -147,6 +148,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             "--makemkv" => optical.makemkv = Some(path(&mut it)?),
             "--makemkv-registered" => optical.makemkv_registered = true,
             "--makemkv-key-file" => key_file = Some(value(&mut it)?),
+            "--optical-keep-menu" => optical.keep_menu = Some(path(&mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
             "--optical-fake" => optical.fake = Some(path(&mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
@@ -373,7 +375,10 @@ mod tests {
         assert_eq!(c.optical.keydb, [PathBuf::from("keys/keydb.cfg"), PathBuf::from("keys/more.cfg")]);
         assert_eq!(c.optical.makemkv, Some(PathBuf::from("bin/makemkvcon")));
         assert!(c.optical.makemkv_registered);
-        for missing in ["--keydb", "--makemkv"] {
+        assert_eq!(c.optical.keep_menu, None);
+        let (c, _, _) = parse_(args("--state s --scratch t --optical --optical-keep-menu kept")).unwrap().unwrap();
+        assert_eq!(c.optical.keep_menu, Some(PathBuf::from("kept")));
+        for missing in ["--keydb", "--makemkv", "--optical-keep-menu"] {
             assert!(parse_(args(&format!("--state s --scratch t --optical {missing}"))).is_err(), "{missing}");
         }
         // Room is kept for every key file Scryer may hand.

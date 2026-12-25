@@ -491,7 +491,11 @@ async fn run(case: Case, gate: Arc<Barrier>) {
             Case::Changed | Case::Reordered => {
                 assert_eq!(report.end, PassEnd::PassDiscChanged);
                 assert!(uploaded.is_empty() && report.tried.is_empty());
-                assert_eq!(report.detail, "the drive's check ended PASS_DISC_CHANGED: no reader was started");
+                let why = match case {
+                    Case::Changed => "the disc's fingerprint is another (NAV_FINGERPRINT_DIFFERS)",
+                    _ => "the stream files are not the ones listed (NAV_STREAMS_DIFFER)",
+                };
+                assert_eq!(report.detail, format!("the drive's check ended PASS_DISC_CHANGED: no reader was started; {why}"));
                 assert_eq!(pass_ended(&core, "read").await.message, format!("pass ended: {}", report.detail));
             }
             Case::Cancel => unreachable!(),
@@ -690,7 +694,10 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
     let stale = DriveSource { generation: bench.source.generation + 1, ..bench.source.clone() };
     let report = bench.failed("stale", stale, pass("stale", None)).await;
     assert_eq!((report.end, report.read_cause), (PassEnd::PassDiscChanged, Some(of(ReadCauseKind::NavigationFailed))));
-    assert_eq!(report.detail, "the drive's navigation read ended PASS_DISC_CHANGED");
+    assert_eq!(
+        report.detail,
+        "the drive's navigation read ended PASS_DISC_CHANGED: the disc is not the one inserted then (NAV_OTHER_DISC)"
+    );
     bench.release("stale").await;
 
     bench.core.corrupt_next_digest();

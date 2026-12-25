@@ -121,7 +121,7 @@ pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::java_files::JavaFiles;
 #[cfg(any(test, feature = "optical-fake"))]
-pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeMenuClips, FakeReader};
+pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeReader};
 
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {
@@ -146,6 +146,11 @@ pub struct OpticalConfig {
     /// registration in MakeMKV's own settings and over a key Scryer hands.
     /// Its `Debug` shows no key.
     pub makemkv_key: Option<scryer_transcode_link::keys::MakeMkvKey>,
+    /// `--optical-keep-menu`: a development aid, off without it. The files
+    /// fetched for each disc's menu are also copied into a new folder of this
+    /// one, `menu-1` and on, to draw the menu again without the disc. Nothing
+    /// there is changed or removed, and nothing else reads it.
+    pub keep_menu: Option<PathBuf>,
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake: Option<PathBuf>,
     /// The fake readers of the synthetic drive, in place of its default
