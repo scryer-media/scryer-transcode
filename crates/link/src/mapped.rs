@@ -351,7 +351,16 @@ mod tests {
         digest[0] = 1;
         digest[31] = 255;
         let mapped = MappedSource { path: "/mnt/media/a b/-x:y.mkv".into(), size_bytes: 9, sample_bytes: 9, sample_blake3: digest };
-        let p = Push::Pass { menu_language: None, title: None, job: "j".into(), run: 1, spec: Box::new(spec.clone()), keep_from: None, mapped: Some(mapped.clone()), resume: None };
+        let p = Push::Pass {
+            menu_language: None,
+            title: None,
+            job: "j".into(),
+            run: 1,
+            spec: Box::new(spec.clone()),
+            keep_from: None,
+            mapped: Some(mapped.clone()),
+            resume: None,
+        };
         let json = serde_json::to_string(&p).unwrap();
         let bytes = format!("[1{}{}]", ",0".repeat(30), ",255");
         assert!(json.contains(&format!(r#""mapped":{{"path":"/mnt/media/a b/-x:y.mkv","size_bytes":9,"sample_bytes":9,"sample_blake3":{bytes}}}"#)), "{json}");

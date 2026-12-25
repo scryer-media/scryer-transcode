@@ -283,10 +283,8 @@ fn finished(page: &Page, item: &Item, drawn: InkedItem, targets: &mut usize, pic
     };
     let playlist = only(item);
     let size = |side: i64| u16::try_from(side).ok();
-    let area = item
-        .zone
-        .ok()
-        .and_then(|zone| Some(MenuArea { x: size(zone.left)?, y: size(zone.top)?, width: size(zone.width())?, height: size(zone.height())? }));
+    let area =
+        item.zone.ok().and_then(|zone| Some(MenuArea { x: size(zone.left)?, y: size(zone.top)?, width: size(zone.width())?, height: size(zone.height())? }));
     *targets += item.plays.len();
     DrawnButton {
         area,

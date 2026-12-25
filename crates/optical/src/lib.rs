@@ -26,13 +26,13 @@ mod decrypt;
 #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod device_folder;
 pub mod dvd_sectors;
+pub mod java_files;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_backend;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
-pub mod java_files;
 pub mod menu;
 pub mod menu_clips;
 #[cfg(any(test, feature = "fixtures"))]
@@ -196,7 +196,13 @@ impl Inventory {
     /// generation and fingerprint, and its stream files are `files` in
     /// order. Returns the device the reader is given, and the disc's
     /// navigation frame. `noted` is as for [`Inventory::navigation_noting`].
-    pub fn prepare_read(&self, source: &DriveSource, files: &[DiscFile], cancelled: impl Fn() -> bool, noted: impl Fn(Noted<'_>)) -> Result<(reader::DriveTarget, Vec<u8>), Unread> {
+    pub fn prepare_read(
+        &self,
+        source: &DriveSource,
+        files: &[DiscFile],
+        cancelled: impl Fn() -> bool,
+        noted: impl Fn(Noted<'_>),
+    ) -> Result<(reader::DriveTarget, Vec<u8>), Unread> {
         if source.fingerprint.is_none() || files.is_empty() {
             return Err(PassEnd::PassRefused.into());
         }
@@ -220,7 +226,12 @@ impl Inventory {
     /// names, by generation and fingerprint. Returns the device the reader
     /// is given and the disc's format, from its stream listing. `noted` is as
     /// for [`Inventory::navigation_noting`].
-    pub fn prepare_titles(&self, source: &DriveSource, cancelled: impl Fn() -> bool, noted: impl Fn(Noted<'_>)) -> Result<(reader::DriveTarget, DiscFormat), Unread> {
+    pub fn prepare_titles(
+        &self,
+        source: &DriveSource,
+        cancelled: impl Fn() -> bool,
+        noted: impl Fn(Noted<'_>),
+    ) -> Result<(reader::DriveTarget, DiscFormat), Unread> {
         if source.fingerprint.is_none() {
             return Err(PassEnd::PassRefused.into());
         }

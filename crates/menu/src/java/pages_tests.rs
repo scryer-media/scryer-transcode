@@ -123,7 +123,13 @@ fn plays_are_the_walks_with_what_runs_without_the_item_marked() {
     map.background = vec![6];
     let plan = plan(&map);
     let item = plan.pages[0].items.iter().find(|item| item.screen == 0).unwrap();
-    let play = |playlist, at_startup, behind_menu| DrawnTarget { item: Some(2), mark: Some(3), at_startup, behind_menu, ..DrawnTarget::new(DrawnTargetKind::Playlist, Some(playlist)) };
+    let play = |playlist, at_startup, behind_menu| DrawnTarget {
+        item: Some(2),
+        mark: Some(3),
+        at_startup,
+        behind_menu,
+        ..DrawnTarget::new(DrawnTargetKind::Playlist, Some(playlist))
+    };
     assert_eq!(item.plays, [play(5, true, false), play(10, false, false), play(6, false, true), play(77, false, true), play(10, false, false)]);
     assert_eq!(item.page, Some(0));
     // The same where the key left the screen as it was.

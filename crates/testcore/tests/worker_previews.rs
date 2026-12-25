@@ -69,7 +69,9 @@ async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSp
     let job = job.as_str();
     self::job(core, job, source, Some("preview"), data).await;
     core.wait_taken(LIMIT, job).await.expect("the preview job is held");
-    core.push(&Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[]).await.unwrap();
+    core.push(&Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[])
+        .await
+        .unwrap();
     let mut uploads = Vec::new();
     let report = core
         .wait_for(LIMIT, |e| match e {

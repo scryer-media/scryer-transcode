@@ -191,9 +191,12 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
         core.hold_job("job-1");
         let (job, att) = job_push("src-1", &data);
         core.push(&job, &att).await.unwrap();
-        core.push(&Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 1, spec: Box::new(c.spec), keep_from: None, mapped: None, resume: None }, &[])
-            .await
-            .unwrap();
+        core.push(
+            &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 1, spec: Box::new(c.spec), keep_from: None, mapped: None, resume: None },
+            &[],
+        )
+        .await
+        .unwrap();
         core.wait_for(LIMIT, |e| matches!(e, Event::BlockHeld { job, .. } if job == "job-1").then_some(())).await.expect("encode uploading");
 
         let payload = vec![0x2a; scryer_transcode_link::api::UPLOAD_BLOCK + 1];
@@ -365,9 +368,21 @@ async fn a_composed_pass_runs_end_to_end() {
         slice_units: None,
     };
     core.push(&other, &[]).await.unwrap();
-    core.push(&Push::Pass { menu_language: None, title: None, job: "job-2".into(), run: 7, spec: Box::new(c.spec.clone()), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass {
+            menu_language: None,
+            title: None,
+            job: "job-2".into(),
+            run: 7,
+            spec: Box::new(c.spec.clone()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
+        &[],
+    )
+    .await
+    .unwrap();
     // The refusal and the report travel on different streams; either may come first.
     let (mut refusal, mut stray) = (None, None);
     core.wait_for(LIMIT, |e| {

@@ -1605,7 +1605,16 @@ mod tests {
         use crate::messages::{Push, PushReader, encode_push};
         let spec: PassSpec = serde_json::from_str(json).unwrap();
         spec.validate().unwrap();
-        let push = Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None, menu_language: None };
+        let push = Push::Pass {
+            title: None,
+            job: "job-1".into(),
+            run: 0,
+            spec: Box::new(spec.clone()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+            menu_language: None,
+        };
         let mut r = PushReader::default();
         r.feed(&encode_push(&push, &[]).unwrap());
         assert_eq!(r.next_push().unwrap(), Some((push, Bytes::new())));

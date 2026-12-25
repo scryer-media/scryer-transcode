@@ -9,9 +9,7 @@
 
 use crate::menu_text::MAX_MENU_FRAME_MS;
 use crate::translate::tonemap_chain;
-use crate::{
-    Codecs, Command, Input, PassContext, Refusal, SHOWN_SOURCE, STILL_MUXERS, STILL_PART_ENCODER, Source, Tonemap, TonemapSource, Written, codes,
-};
+use crate::{Codecs, Command, Input, PassContext, Refusal, SHOWN_SOURCE, STILL_MUXERS, STILL_PART_ENCODER, Source, Tonemap, TonemapSource, Written, codes};
 
 /// The largest side of a menu frame, as a menu page's.
 pub const MAX_MENU_FRAME_SIDE: u16 = 4096;

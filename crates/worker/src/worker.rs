@@ -3912,7 +3912,16 @@ mod tests {
                 worker.take_job(resource, job.into(), None, None, job.into(), 1, &[], None, &Bytes::new()).await;
                 let started = Arc::new(Notify::new());
                 crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-                let pass = Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
+                let pass = Push::Pass {
+                    menu_language: None,
+                    title: None,
+                    job: job.into(),
+                    run,
+                    spec: Box::new(spec.clone()),
+                    keep_from: None,
+                    mapped: None,
+                    resume: None,
+                };
                 worker.on_job_push(pass, Bytes::new()).await;
                 started.notified().await;
                 let run_dir = worker.job_dir(job).join(format!("run-{run}"));
@@ -3989,7 +3998,16 @@ mod tests {
             worker.take_job(ENCODER, "encode".into(), None, None, "first".into(), 1, &[], None, &Bytes::new()).await;
             let started = Arc::new(Notify::new());
             crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-            let pass = Push::Pass { menu_language: None, title: None, job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
+            let pass = Push::Pass {
+                menu_language: None,
+                title: None,
+                job: "encode".into(),
+                run: 1,
+                spec: Box::new(spec),
+                keep_from: None,
+                mapped: None,
+                resume: None,
+            };
             worker.on_job_push(pass, Bytes::new()).await;
             started.notified().await;
             let first = worker.held.locked().job("encode").unwrap();

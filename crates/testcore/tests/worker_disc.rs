@@ -696,10 +696,7 @@ async fn a_pass_without_a_reader_says_why_it_ended() {
     let stale = DriveSource { generation: bench.source.generation + 1, ..bench.source.clone() };
     let report = bench.failed("stale", stale, pass("stale", None)).await;
     assert_eq!((report.end, report.read_cause), (PassEnd::PassDiscChanged, Some(of(ReadCauseKind::NavigationFailed))));
-    assert_eq!(
-        report.detail,
-        "the drive's navigation read ended PASS_DISC_CHANGED: the disc is not the one inserted then (NAV_OTHER_DISC)"
-    );
+    assert_eq!(report.detail, "the drive's navigation read ended PASS_DISC_CHANGED: the disc is not the one inserted then (NAV_OTHER_DISC)");
     bench.release("stale").await;
 
     bench.core.corrupt_next_digest();

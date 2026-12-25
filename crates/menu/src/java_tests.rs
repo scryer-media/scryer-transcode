@@ -9,7 +9,8 @@ const DOWN: (RemoteKey, RemoteKey) = (RemoteKey::Down, RemoteKey::Up);
 /// The pages, and the numbers of each reel's pictures.
 fn made(map: &MenuMap) -> Result<(Made, Vec<Vec<usize>>), Ended> {
     let mut reels = Vec::new();
-    let made = make(map, &MemoryDisc::new(), Work { stop: &|| false, clock: &|| Duration::ZERO, bound: Duration::MAX, reel: &mut |_, numbers| reels.push(numbers) })?;
+    let made =
+        make(map, &MemoryDisc::new(), Work { stop: &|| false, clock: &|| Duration::ZERO, bound: Duration::MAX, reel: &mut |_, numbers| reels.push(numbers) })?;
     Ok((made, reels))
 }
 

@@ -1798,7 +1798,16 @@ mod tests {
             serde_json::from_str(r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"playlist","number":1},"clips":[1],"max_bytes":1}]}}"#)
                 .unwrap();
         assert!(spec.validate().is_ok());
-        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None, title: None, menu_language: None };
+        let pass = |keep_from| Push::Pass {
+            job: "j".into(),
+            run: 0,
+            spec: Box::new(spec.clone()),
+            keep_from,
+            mapped: None,
+            resume: None,
+            title: None,
+            menu_language: None,
+        };
         assert!(validate_push(&pass(None), &[]).is_ok());
         assert!(validate_push(&pass(Some(1)), &[]).is_err());
         assert!(validate_push(&pass(None), &[1]).is_err());
@@ -2276,7 +2285,16 @@ mod tests {
         }
         let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
         let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read})).unwrap();
-        let pass = |resume| Push::Pass { title: None, job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume, menu_language: None };
+        let pass = |resume| Push::Pass {
+            title: None,
+            job: "j".into(),
+            run: 2,
+            spec: Box::new(spec.clone()),
+            keep_from: None,
+            mapped: None,
+            resume,
+            menu_language: None,
+        };
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));

@@ -147,9 +147,12 @@ async fn compare_with(dir: &Path, ffmpeg: PathBuf) -> (Box<PassReport>, Vec<(Tar
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &[],
+    )
+    .await
+    .unwrap();
     let mut uploads = Vec::new();
     let report = core
         .wait_for(LIMIT, |e| match e {

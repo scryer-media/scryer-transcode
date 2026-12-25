@@ -337,10 +337,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     assert_eq!(report.end, PassEnd::PassDiscChanged);
     assert!(report.tried.is_empty());
     assert_eq!(report.read_cause, Some(of(ReadCauseKind::DriveCheckFailed)));
-    assert_eq!(
-        report.detail,
-        "the drive's check ended PASS_DISC_CHANGED: no reader was started; the disc's fingerprint is another (NAV_FINGERPRINT_DIFFERS)"
-    );
+    assert_eq!(report.detail, "the drive's check ended PASS_DISC_CHANGED: no reader was started; the disc's fingerprint is another (NAV_FINGERPRINT_DIFFERS)");
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join("BDMV/STREAM/00001.m2ts")).unwrap(), b"first stream");
 

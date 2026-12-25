@@ -168,9 +168,12 @@ async fn the_worker_lists_a_linked_title_s_streams() {
         slice_units: Some(SLICE_UNITS),
     };
     core.push(&job, &head).await.unwrap();
-    core.push(&Push::Pass { menu_language: None, title: None, job: "dvd".into(), run: 0, spec: Box::new(remux()), keep_from: Some(0), mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass { menu_language: None, title: None, job: "dvd".into(), run: 0, spec: Box::new(remux()), keep_from: Some(0), mapped: None, resume: None },
+        &[],
+    )
+    .await
+    .unwrap();
     let report = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "dvd" => Some(report),

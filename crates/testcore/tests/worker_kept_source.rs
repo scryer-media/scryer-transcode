@@ -153,7 +153,10 @@ impl Rig {
         self.core.set_retain(vec![job.clone()]);
         self.core.push(&push, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, &job).await.expect("the job is held");
-        self.core.push(&Push::Pass { menu_language: None, title: None, job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[]).await.unwrap();
+        self.core
+            .push(&Push::Pass { menu_language: None, title: None, job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[])
+            .await
+            .unwrap();
     }
 
     /// A drive job with the rig's drive pass, to its report.
@@ -450,7 +453,10 @@ impl Rig {
 
     /// One pass of a job that stays held.
     async fn run(&self, job: &str, run: u32, spec: PassSpec, title: Option<TitleUse>) -> Answer {
-        self.core.push(&Push::Pass { menu_language: None, title, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }, &[]).await.unwrap();
+        self.core
+            .push(&Push::Pass { menu_language: None, title, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }, &[])
+            .await
+            .unwrap();
         let mut uploads = Vec::new();
         let report = self
             .core
