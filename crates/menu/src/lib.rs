@@ -83,7 +83,7 @@ mod webp;
 use std::borrow::Cow;
 use std::fmt;
 
-pub use mediaprobe::{DiscMenu, MenuButton, MenuColours, MenuHighlight, MenuImage, MenuPage, MenuRect, MenuSubpicture, MenuTarget};
+pub use mediaprobe::{DiscMenu, MenuButton, MenuColours, MenuHighlight, MenuImage, MenuPage, MenuProgramChain, MenuRect, MenuSubpicture, MenuTarget};
 use serde::Serialize;
 
 /// The largest width or height of a page or an image, as the reader's.

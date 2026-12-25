@@ -485,3 +485,46 @@ fn a_damaged_disc_is_walked_without_a_panic() {
         }
     }
 }
+
+/// What the `dvd_walk` fuzz target makes of no bytes: tables of nothing but
+/// zeros, no menu video, and pages that name no program chain.
+#[test]
+fn an_empty_disc_and_pages_without_a_chain_end_at_once() {
+    let empty = |signature: &[u8; 12]| {
+        let mut bytes = vec![0; 6 * 2048];
+        bytes[..12].copy_from_slice(signature);
+        for (sector, pointer) in (1_u32..).zip([0xc4, 0xc8, 0xcc, 0xd0]) {
+            bytes[pointer..pointer + 4].copy_from_slice(&sector.to_be_bytes());
+        }
+        bytes[0x84..0x88].copy_from_slice(&(5 * 2048_u32).to_be_bytes());
+        bytes
+    };
+    let (told, walked) = std::sync::mpsc::channel();
+    // On a thread of its own: a loop that neither reads nor asks to stop
+    // leaves nothing to count.
+    std::thread::spawn(move || {
+        let files = [("VIDEO_TS/VIDEO_TS.IFO", empty(b"DVDVIDEO-VMG")), ("VIDEO_TS/VTS_01_0.IFO", empty(b"DVDVIDEO-VTS"))];
+        let (reads, asks) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let mut read = |path: &str, at: u64, into: &mut [u8]| {
+            reads.set(reads.get() + 1);
+            let (_, bytes) = files.iter().find(|(name, _)| *name == path).ok_or(std::io::ErrorKind::NotFound)?;
+            let rest = bytes.get(at as usize..).unwrap_or_default();
+            let count = rest.len().min(into.len());
+            into[..count].copy_from_slice(&rest[..count]);
+            Ok(count)
+        };
+        // Never told to stop: it ends by itself.
+        let stop = || {
+            asks.set(asks.get() + 1);
+            false
+        };
+        let button = |id| MenuButton { id, ..Default::default() };
+        let page = |id| MenuPage { id, buttons: (1..=4).map(button).collect(), ..Default::default() };
+        let menu = DiscMenu { pages: (0..4).map(page).collect(), ..Default::default() };
+        let walked = walk(&menu, None, &mut read, &stop);
+        let _ = told.send((walked.map(|walked| (walked.buttons.len(), walked.visits)), reads.get(), asks.get()));
+    });
+    let (walked, reads, asks) = walked.recv_timeout(std::time::Duration::from_secs(120)).expect("the walk did not end");
+    assert_eq!(walked, Some((0, 0)));
+    assert!(reads <= 64 && asks <= 64, "{reads} reads, {asks} asks");
+}
