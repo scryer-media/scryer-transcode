@@ -21,7 +21,7 @@ fixtures = []
 blake3 = { workspace = true }
 # The disc filesystem reader, and the menu reader Scryer draws a menu with:
 # which clips a menu opens is learned by reading it.
-mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
 # The FreeMKV helper's event format only; the helper links the library.

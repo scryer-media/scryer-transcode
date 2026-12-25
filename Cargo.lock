@@ -912,9 +912,9 @@ dependencies = [
 
 [[package]]
 name = "mediaprobe"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10f2d4763348b5644ac80752ac696df9f3eef262911828449277b4d9c23234fe"
+checksum = "2ec6f0880fbf56c436f0d802fc2efd06d5e5c2e52ae0163cf44b87adbce7b0d9"
 dependencies = [
  "isolang",
  "mp4parse",
@@ -1342,7 +1342,7 @@ dependencies = [
  "blake3",
  "crc-turbo",
  "flate2",
- "mediaprobe 0.5.0",
+ "mediaprobe 0.6.0",
 ]
 
 [[package]]
@@ -1396,7 +1396,7 @@ name = "scryer-transcode-menu"
 version = "0.2.5"
 dependencies = [
  "gif",
- "mediaprobe 0.5.0",
+ "mediaprobe 0.6.0",
  "png",
  "scryer-transcode-bdj",
  "scryer-transcode-command",
@@ -1414,7 +1414,7 @@ version = "0.2.5"
 dependencies = [
  "blake3",
  "libc",
- "mediaprobe 0.5.0",
+ "mediaprobe 0.6.0",
  "scryer-optical-freemkv",
  "scryer-transcode-command",
  "scryer-transcode-link",
@@ -1470,7 +1470,7 @@ dependencies = [
  "h2",
  "http",
  "libc",
- "mediaprobe 0.5.0",
+ "mediaprobe 0.6.0",
  "scryer-matroska-join",
  "scryer-transcode-command",
  "scryer-transcode-link",

@@ -20,7 +20,7 @@ crc-turbo = { workspace = true }
 # Tracks and headers a muxer wrote compressed.
 flate2 = "1"
 # The MP4 packet reader.
-mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 
 [[example]]
 name = "join_bench"

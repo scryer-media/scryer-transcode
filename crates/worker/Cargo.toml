@@ -21,7 +21,7 @@ crc-turbo = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 # What a title made here is, in the words the core reads of any other file.
-mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 scryer-matroska-join = { workspace = true }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }

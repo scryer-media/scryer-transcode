@@ -17,7 +17,7 @@ java = ["dep:gif", "dep:scryer-transcode-bdj", "dep:scryer-transcode-command", "
 gif = { workspace = true, optional = true }
 # The menu's data types only: they need no mediaprobe feature, so linking
 # this crate does not turn on the parser where only the disc reader is used.
-mediaprobe = { version = "0.5.0", default-features = false }
+mediaprobe = { version = "0.6.0", default-features = false }
 png = { workspace = true }
 scryer-transcode-bdj = { workspace = true, optional = true }
 scryer-transcode-command = { workspace = true, optional = true }
@@ -29,7 +29,7 @@ zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The parser, for the example that draws a disc folder.
-mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 serde_json = { workspace = true }
 
 [[example]]
