@@ -117,8 +117,7 @@ CI builds and tests Linux x86_64 and aarch64, macOS arm64, Windows x86_64 and ar
 - Dependency versions follow the lock file of the application that pulls in the link crate, so both resolve to the same releases. Do not move one here without checking the other side.
 - A new dependency earns its place: stated reason, licence checked, maintained. No `path` or `git` dependency on a crate outside the repository, and no `[patch]`, on `main`.
 - **One exception: FreeMKV.** `libfreemkv`, `freemkv-unlock` and `freemkv-keysources` are not published to crates.io, so the FreeMKV helper takes them as `git` dependencies, each pinned by the full revision of a release tag, with the `[patch.crates-io]` entries that make them resolve to one copy. Move them together, to tagged revisions only.
-- **Second exception: the image forks.** `zune-core` and `zune-jpeg` come from `scryer-media/scryer-image-forks` through `[patch.crates-io]`, both pinned to the same full revision, the one Scryer builds with. Move them together, and only to the revision Scryer has moved to.
-- **Third exception: the updater.** `application-updater` and `artifact-trust` are not published to crates.io, so the tray app takes them as `git` dependencies from `scryer-media`, each pinned by a release tag, the same tags Scryer builds with. Only the tray app uses them. Nothing else uses these exceptions.
+- **Second exception: the updater.** `application-updater` and `artifact-trust` are not published to crates.io, so the tray app takes them as `git` dependencies from `scryer-media`, each pinned by a release tag, the same tags Scryer builds with. Only the tray app uses them. Nothing else uses these exceptions.
 - `unsafe` carries a written safety argument at the block.
 - Always pass `--locked` to Cargo. The lock file is not changed as a side effect.
 
