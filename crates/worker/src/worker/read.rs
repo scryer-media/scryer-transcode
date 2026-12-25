@@ -27,7 +27,8 @@
 //! made good is in the attempt's cause whatever the reader then ended with.
 //!
 //! Before a DVD's read is called done, the sectors its titles play are looked
-//! at, whichever reader wrote them ([`walked`]). A failed check of a kept read
+//! at, whichever reader wrote them ([`walked`]), and the core is told how far
+//! that is. A failed check of a kept read
 //! has the disc read once more by the same reader in the same pass.
 //!
 //! Room for the whole disc, beside what is kept of it, is made sure of for each
@@ -543,7 +544,7 @@ impl Worker {
         // What is kept now went up before this reader started.
         let earlier = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
         let menu = c.menu.take().map(|menu| (menu.beside(earlier), received.activity()));
-        let (begun, newest) = (h.reader.begin(run, target.listed_bytes), received.newest());
+        let (begun, newest) = (h.reader.begin(run, c.kind, target.listed_bytes), received.newest());
         c.started = true;
         let work = Work::task(|stop| {
             let (copy, reader) = (adapter.copy(&target, &tree, events, stop), h.reader.clone());

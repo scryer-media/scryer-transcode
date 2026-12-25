@@ -2149,6 +2149,11 @@ impl Worker {
         if h.source.cache().is_some() {
             fields.push(("read_bytes".into(), report.cache.read_bytes.to_string()));
         }
+        // Several causes share an end: a disc's damage, and a read sent whole
+        // that nobody vouches for.
+        if let Some(cause) = why::cause_of(&report) {
+            fields.push(("cause".into(), cause.kind.code().to_string()));
+        }
         let level = if done || why::only_unvouched(&report) { Level::Info } else { Level::Warn };
         self.log.record(scryer_transcode_link::log::Record {
             time_ms: crate::logging::now_ms(),
@@ -3058,7 +3063,7 @@ impl Worker {
                     };
                     if let Some(at) = encoded.due(at, Instant::now()) {
                         let (encoded_us, read_bytes) = if total_bytes.is_some() { (0, Some(at)) } else { (at, None) };
-                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us, read_bytes, total_bytes, reader_phase: None });
+                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us, read_bytes, total_bytes, reader_phase: None, reader: None });
                     }
                     std::future::ready(())
                 },

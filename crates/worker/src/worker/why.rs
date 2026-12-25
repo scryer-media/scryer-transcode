@@ -303,7 +303,7 @@ impl Why {
             Self::Upload { index, error } => ReadCause { file: Some(*index), upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
             Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
-            Self::Unvouched { count } => ReadCause { count: Some(counted(*count)), ..of(ReadCauseKind::Damaged) },
+            Self::Unvouched { count } => ReadCause { count: Some(counted(*count)), ..of(ReadCauseKind::Unvouched) },
             Self::ReadsDisagree { index, count, of: all } => {
                 ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::ReadsDisagree) }
             }
@@ -466,14 +466,16 @@ pub(super) fn reader_line(reader: ReaderKind, end: PassEnd, why: Option<&Why>, r
     line
 }
 
+/// Why the disc read of `report` is not done: the pass's own cause, or its
+/// last reader's.
+pub(super) fn cause_of(report: &PassReport) -> Option<&ReadCause> {
+    report.read_cause.as_ref().or_else(|| report.tried.last().and_then(|tried| tried.cause.as_ref()))
+}
+
 /// Whether the pass of `report` sent every file and is not done only for
 /// MakeMKV, which vouches for none it copied ([`Why::Unvouched`]).
 pub(super) fn only_unvouched(report: &PassReport) -> bool {
-    let cause = report.read_cause.as_ref().or_else(|| report.tried.last().and_then(|tried| tried.cause.as_ref()));
-    report.end == PassEnd::PassDiscUnreadable
-        && report.reader == Some(ReaderKind::MakeMkv)
-        && cause.is_some_and(|cause| cause.kind == ReadCauseKind::Damaged)
-        && report.unreadable.iter().all(|file| file.bytes.is_none())
+    report.end == PassEnd::PassDiscUnreadable && cause_of(report).is_some_and(|cause| cause.kind == ReadCauseKind::Unvouched)
 }
 
 /// The titles not sent: the first, why, and how many of how many.
@@ -609,7 +611,7 @@ mod tests {
             (Why::Upload { index: 2, error: refused }, ReadCause { file: Some(2), upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),
             (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
-            (Why::Unvouched { count: 2 }, ReadCause { count: Some(2), ..of(ReadCauseKind::Damaged) }),
+            (Why::Unvouched { count: 2 }, ReadCause { count: Some(2), ..of(ReadCauseKind::Unvouched) }),
             (Why::SectorsBad { index: 3, count: 1, of: 4 }, ReadCause { file: Some(3), count: Some(1), of: Some(4), ..of(ReadCauseKind::Damaged) }),
             (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
             (

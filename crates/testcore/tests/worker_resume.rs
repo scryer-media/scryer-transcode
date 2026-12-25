@@ -252,6 +252,12 @@ impl Rig {
             })
             .await
             .expect("a report");
+        self.let_go(job).await;
+        (report, uploads)
+    }
+
+    /// Let `job`, whose pass has reported, go, and wait for its drive.
+    async fn let_go(&self, job: &str) {
         self.core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
         self.core
             .wait_for(LIMIT, |e| match e {
@@ -260,7 +266,6 @@ impl Rig {
             })
             .await
             .expect("the drive is free");
-        (report, uploads)
     }
 
     /// A read whose every finish is refused once its reader has ended, so its
@@ -797,7 +802,31 @@ async fn a_dvd_whose_sectors_are_good_is_done() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dvd_whose_check_fails_is_mended_by_one_more_read() {
     let rig = dvd_rig("dvd-mended", &[Some((1, 20..30))], None).await;
-    let (report, _) = rig.run("one", DAY).await;
+    rig.push("one", DAY).await;
+    // The notices and the report come on streams of their own.
+    let (mut said, mut report) = (Vec::new(), None);
+    let two_checks =
+        |said: &[ReaderPhase]| said.last() == Some(&ReaderPhase::Finished) && said.iter().filter(|phase| **phase == ReaderPhase::Checking).count() == 2;
+    rig.core
+        .wait_for(LIMIT, |e| {
+            match e {
+                Event::Notice(Notice::PassProgress { job, reader_phase: Some(phase), reader, .. }) if job == "one" => {
+                    assert_eq!(reader, Some(ReaderKind::MakeMkv));
+                    if said.last() != Some(&phase) {
+                        said.push(phase);
+                    }
+                }
+                Event::Report { job, report: told, .. } if job == "one" => report = Some(told),
+                _ => {}
+            }
+            (report.is_some() && two_checks(&said)).then_some(())
+        })
+        .await
+        .expect("the report, and both checks told as over");
+    rig.let_go("one").await;
+    let report = report.unwrap();
+    use ReaderPhase::{Checking, Finished, Reading};
+    assert!(said.ends_with(&[Finished, Checking, Finished, Reading, Finished, Checking, Finished]), "each read is checked: {said:?}");
     assert_eq!((report.end, rig.reads()), (PassEnd::PassDone, 2), "{}", report.detail);
     let evidence = report.evidence.as_ref().expect("the evidence");
     assert_eq!((verdicts(evidence), evidence.reread), (vec![TitleVerdict::Vouched; 2], Some(Reread::Replaced)));

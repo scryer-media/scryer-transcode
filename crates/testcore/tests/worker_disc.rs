@@ -793,14 +793,36 @@ async fn a_dvd_is_looked_at_whoever_read_it_and_without_a_kept_read() {
             bench.core.push(&job("read", source), &[]).await.unwrap();
             bench.core.wait_taken(LIMIT, "read").await.expect("the job is held");
             bench.core.push(&pass("read", Some(read)), &[]).await.unwrap();
-            let report = bench
+            // The notices and the report come on streams of their own.
+            let (mut said, mut report, mut sent) = (Vec::new(), None, false);
+            let mut checks = None;
+            bench
                 .core
-                .wait_for(LIMIT, |e| match e {
-                    Event::Report { job, run: 1, report } if job == "read" => Some(report),
-                    _ => None,
+                .wait_for(LIMIT, |e| {
+                    match e {
+                        Event::Notice(Notice::PassProgress { job, run: 1, read_bytes, total_bytes, reader_phase, reader, .. }) if job == "read" => {
+                            assert_eq!(reader, Some(kind), "every notice names the reader");
+                            if reader_phase == Some(ReaderPhase::Checking) {
+                                checks = Some((read_bytes.unwrap(), total_bytes.unwrap()));
+                            }
+                            if said.last() != reader_phase.as_ref() {
+                                said.extend(reader_phase);
+                            }
+                        }
+                        Event::Uploaded { job, .. } if job == "read" => sent = true,
+                        Event::Report { job, run: 1, report: told } if job == "read" => report = Some(told),
+                        _ => {}
+                    }
+                    (report.is_some() && said.ends_with(&[ReaderPhase::Checking, ReaderPhase::Finished])).then_some(())
                 })
                 .await
-                .expect("the read's report");
+                .expect("the read's report, and its check told as over");
+            // Read, then checked, all the titles play, then sent.
+            assert!(sent);
+            assert_eq!(said.iter().filter(|phase| **phase == ReaderPhase::Checking).count(), 1, "{said:?}");
+            assert!(said.ends_with(&[ReaderPhase::Finished, ReaderPhase::Checking, ReaderPhase::Finished]), "{said:?}");
+            assert_eq!(checks, Some((200 * 2048, 200 * 2048)));
+            let report = report.unwrap();
             let evidence = report.evidence.expect("the evidence");
             let (end, verdict, reread, unreadable) = if spoiled {
                 let unreadable = vec![Unreadable { index: 0, bytes: Some(10 * 2048) }];
@@ -818,7 +840,8 @@ async fn a_dvd_is_looked_at_whoever_read_it_and_without_a_kept_read() {
 
 /// FreeMKV ends short of the disc's bytes and MakeMKV reads it after it:
 /// each is told as finished when it ended, the last while its first file
-/// still goes up, and MakeMKV as reading again between them.
+/// still goes up, and MakeMKV as reading again between them. Every notice names
+/// the reader it is of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_is_told_as_finished_when_it_ends_however_far_it_read() {
     let mut free = FakeReader::new(ReaderKind::FreeMkv);
@@ -834,10 +857,11 @@ async fn a_reader_is_told_as_finished_when_it_ends_however_far_it_read() {
     let files = [(FIRST, 12), (SECOND, 13)].map(|(path, length)| DiscFile { path: path.into(), length }).to_vec();
     core.push(&pass("read", Some(DiscRead { readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv], files })), &[]).await.unwrap();
 
-    let mut said = Vec::new();
+    let (mut said, mut named) = (Vec::new(), Vec::new());
     core.wait_for(LIMIT, |e| {
         match e {
-            Event::Notice(Notice::PassProgress { job, run: 1, read_bytes, total_bytes, reader_phase, .. }) if job == "read" => {
+            Event::Notice(Notice::PassProgress { job, run: 1, read_bytes, total_bytes, reader_phase, reader, .. }) if job == "read" => {
+                named.push(reader);
                 said.push((read_bytes.unwrap(), total_bytes.unwrap(), reader_phase.expect("a disc read names its reader's phase")));
             }
             Event::Uploaded { job, .. } | Event::Report { job, .. } if job == "read" => panic!("the first file's upload is held"),
@@ -851,6 +875,9 @@ async fn a_reader_is_told_as_finished_when_it_ends_however_far_it_read() {
     // The navigation and the first stream, of those and the second.
     assert_eq!(said[first], (22, 35, ReaderPhase::Finished), "FreeMKV ended short: {said:?}");
     assert_eq!(said[first + 1].2, ReaderPhase::Reading, "{said:?}");
+    let (free, make) = named.split_at(first + 1);
+    assert!(free.iter().all(|reader| *reader == Some(ReaderKind::FreeMkv)), "{named:?}");
+    assert!(make.iter().all(|reader| *reader == Some(ReaderKind::MakeMkv)), "{named:?}");
 
     core.hold_blocks(false);
     let end = core

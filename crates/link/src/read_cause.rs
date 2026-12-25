@@ -122,6 +122,13 @@ pub enum ReadCauseKind {
     /// Everything was sent, `count` files with damage; the report's
     /// `unreadable` lists them.
     Damaged,
+    /// Everything was sent and no damage is known, but the reader cannot say
+    /// that `count` files or titles were read whole, as MakeMKV cannot of
+    /// anything it copies; the report's `unreadable` lists them without a
+    /// byte count. The end is [`PassEnd::PassDiscUnreadable`] all the same,
+    /// which older cores take a read sent whole by: tell the two apart by
+    /// this cause.
+    Unvouched,
     /// Two reads of the disc gave other bytes for the same file: the first
     /// such `file`, `count` of `of`. Neither read is to be trusted for it;
     /// the report's `accepted` marks each.
@@ -185,6 +192,7 @@ impl ReadCauseKind {
         Self::FileKept,
         Self::KeptInUse,
         Self::Damaged,
+        Self::Unvouched,
         Self::ReadsDisagree,
         Self::DiscNotHeld,
         Self::TitleNotSent,
@@ -232,6 +240,7 @@ impl ReadCauseKind {
             Self::FileKept => "READ_FILE_KEPT",
             Self::KeptInUse => "READ_KEPT_IN_USE",
             Self::Damaged => "READ_DAMAGED",
+            Self::Unvouched => "READ_UNVOUCHED",
             Self::ReadsDisagree => "READ_READS_DISAGREE",
             Self::DiscNotHeld => "READ_DISC_NOT_HELD",
             Self::TitleNotSent => "READ_TITLE_NOT_SENT",

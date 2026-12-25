@@ -15,7 +15,9 @@
 //!
 //! The title video of a DVD is not sent before its sectors were looked at
 //! ([`super::read`]), and not while a failed check of it waits for the one more
-//! read that may mend it: the core takes one version of a file from a pass.
+//! read that may mend it: the core takes one version of a file from a pass. So
+//! nothing of it arrives there while the disc is read, and the look is told as
+//! it goes ([`super::reader_progress`]).
 //!
 //! A read that stays with this worker ([`Resume::hold`]) goes the same way but
 //! that nothing is sent: a file counts as accepted once it is kept, every

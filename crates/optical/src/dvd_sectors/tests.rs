@@ -50,7 +50,7 @@ impl Bench {
         video.zip(0..).map(|((path, bytes), index)| ListedVideo { index, path: path.clone(), length: bytes.len() as u64, said: self.said }).collect()
     }
 
-    fn walk_until(&mut self, go: &mut dyn FnMut(u64) -> Go) -> Result<DiscEvidence, Stopped> {
+    fn walk_until(&mut self, go: &mut dyn FnMut(Looked) -> Go) -> Result<DiscEvidence, Stopped> {
         let frame = navigation_frame(&self.disc).unwrap();
         let listed = self.listed();
         let evidence = walk(&decode(&frame).unwrap(), &listed, &mut self.read, &self.settings, go)?;
@@ -264,8 +264,10 @@ fn a_walk_ends_when_told_and_vouches_for_nothing_it_did_not_reach() {
     assert_eq!(evidence.titles.iter().map(|t| (t.verdict, t.why)).collect::<Vec<_>>(), [(TitleVerdict::Inconclusive, Some(Undecided::OutOfTime)); 2]);
     let mut read = 0;
     Bench::new()
-        .walk_until(&mut |bytes| {
-            read += bytes;
+        .walk_until(&mut |looked| {
+            // It says from the first how much there is.
+            assert_eq!(looked.of, 1000 * SECTOR as u64);
+            read += looked.read;
             Go::On
         })
         .unwrap();

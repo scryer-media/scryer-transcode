@@ -374,7 +374,8 @@ async fn the_reader_is_told_as_finished_after_its_last_title() {
                 first_sent = true;
                 None
             }
-            Event::Notice(Notice::PassProgress { job, read_bytes, total_bytes, reader_phase: Some(ReaderPhase::Finished), .. }) if job == "read" => {
+            Event::Notice(Notice::PassProgress { job, read_bytes, total_bytes, reader_phase: Some(ReaderPhase::Finished), reader, .. }) if job == "read" => {
+                assert_eq!(reader, Some(ReaderKind::MakeMkv));
                 assert!(first_sent, "MakeMKV has a title left to read");
                 Some((read_bytes.unwrap(), total_bytes.unwrap()))
             }
@@ -440,6 +441,10 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
             // All of it was sent: neither the operator nor the log is told
             // of a disc that cannot be read.
             assert!(report.detail.contains("every file was sent") && !report.detail.contains("PASS_DISC_UNREADABLE"), "{job}: {}", report.detail);
+            // The end is the one an older core takes such a read by; the cause
+            // says that it is no damage.
+            let cause = report.read_cause.or_else(|| report.tried.last()?.cause).expect("why it is not done");
+            assert_eq!((cause.kind, cause.count), (ReadCauseKind::Unvouched, Some(2)), "{job}");
             sent_whole.push((job, report.detail.clone()));
             let results: Vec<_> = report.titles.iter().map(|t| (t.index, t.outcome, t.bytes, t.makemkv_title)).collect();
             let done = |index, data: &[u8]| (index, TitleOutcome::Done, Some(data.len() as u64), Some(index));
@@ -461,6 +466,7 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
             Some(record) => record,
             None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
         };
+        assert!(record.fields.contains(&("cause".into(), "READ_UNVOUCHED".into())), "{job}: {:?}", record.fields);
         assert_eq!((record.level, record.message), (Level::Info, format!("pass ended: {detail}")), "{job}");
     }
     stop.cancel();

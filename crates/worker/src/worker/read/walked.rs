@@ -10,6 +10,10 @@
 //! a restart asks for a third read. Without one, nothing is kept to compare a
 //! second read with, and the first is said as it is.
 //!
+//! The core is told how far the look is, as a phase of its own
+//! ([`ReaderPhase::Checking`](scryer_transcode_link::messages::ReaderPhase)):
+//! until it is over no video goes up.
+//!
 //! The look has a bound of its own by the bytes there are. Past it nothing is
 //! vouched for that was not reached, and the pass goes on.
 use std::collections::BTreeSet;
@@ -17,7 +21,7 @@ use std::fs::File;
 use std::io;
 
 use scryer_transcode_link::evidence::{DiscEvidence, FileFinding, Reread, TitleVerdict, Undecided};
-use scryer_transcode_optical::dvd_sectors::{Go, ListedVideo, Settings, Stopped, VideoFiles, walk};
+use scryer_transcode_optical::dvd_sectors::{Go, ListedVideo, Looked, Settings, Stopped, VideoFiles, walk};
 use scryer_transcode_optical::navigation;
 
 use super::super::kept::{Standing, data_name};
@@ -120,13 +124,15 @@ pub(super) fn not_again(end: PassEnd) -> Option<Reread> {
 
 impl Worker {
     /// Look at the sectors of the video among the listed `files`, there under
-    /// these `names` in `folder`, each with what its reader `said` of it.
+    /// these `names` in `folder`, each with what its `reader` `said` of it.
+    #[allow(clippy::too_many_arguments)]
     async fn walk_sectors(
         &self,
         h: &HeldJob,
         run: u32,
         frame: &Arc<Vec<u8>>,
         files: &[DiscFile],
+        reader: Option<ReaderKind>,
         said: &BTreeMap<u32, Damage>,
         (folder, names): (PathBuf, BTreeMap<u32, String>),
     ) -> Result<DiscEvidence, PassEnd> {
@@ -137,25 +143,24 @@ impl Worker {
         let bytes = listed.iter().fold(0, |n: u64, file| n.saturating_add(file.length));
         self.log.job(Level::Info, LOG, &h.job, Some(run), format!("looking at the sectors the disc's titles play, in {} files of {bytes} bytes", listed.len()));
         let (begun, seen, frame) = (Instant::now(), Arc::new(AtomicU64::new(0)), frame.clone());
-        let counted = seen.clone();
+        let (counted, progress) = (seen.clone(), h.reader.clone());
         let work = Work::blocking(move |stop| {
             let Ok(navigation) = navigation::decode(&frame) else { return Ok(DiscEvidence::nothing(Undecided::NavigationUnread)) };
             let mut files = InFolder { folder, names, open: None };
-            let mut go = |read| {
-                counted.fetch_add(read, Ordering::Relaxed);
+            let mut go = |Looked { read, of }| {
+                let looked = counted.fetch_add(read, Ordering::Relaxed).saturating_add(read);
                 if stop.is_cancelled() {
-                    Go::Stop
-                } else if begun.elapsed() > bound(bytes) {
-                    Go::OutOfTime
-                } else {
-                    Go::On
+                    return Go::Stop;
                 }
+                progress.checking(run, reader, looked, of);
+                if begun.elapsed() > bound(bytes) { Go::OutOfTime } else { Go::On }
             };
             walk(&navigation, &listed, &mut files, &Settings::default(), &mut go)
         });
         let walked =
-            self.supervise_work(h, "the look at the disc's sectors", work, &CancellationToken::new(), None, || [seen.load(Ordering::Relaxed), 0]).await?;
-        let evidence = walked.map_err(|Stopped| PassEnd::PassCancelled)?;
+            self.supervise_work(h, "the look at the disc's sectors", work, &CancellationToken::new(), None, || [seen.load(Ordering::Relaxed), 0]).await;
+        h.reader.checked(run);
+        let evidence = walked?.map_err(|Stopped| PassEnd::PassCancelled)?;
         let of = |verdict: fn(TitleVerdict) -> bool| evidence.titles.iter().filter(|t| verdict(t.verdict)).count();
         let (vouched, failed) = (of(|v| v == TitleVerdict::Vouched), of(TitleVerdict::failed));
         let line = format!(
@@ -175,7 +180,8 @@ impl Worker {
         let kept: BTreeMap<u32, KeptFile> = reading.files().into_iter().collect();
         let names = kept.keys().map(|&index| (index, data_name(index))).collect();
         let said = kept.iter().map(|(&index, file)| (index, file.damage)).collect();
-        let evidence = self.walk_sectors(h, run, frame, files, &said, (reading.dir().to_path_buf(), names)).await.map_err(|end| (end, None))?;
+        let evidence =
+            self.walk_sectors(h, run, frame, files, reading.reader(), &said, (reading.dir().to_path_buf(), names)).await.map_err(|end| (end, None))?;
         // One the core has cannot be sent anew by this pass, and one that two
         // reads disagree on had its second.
         let mendable = |index: &u32| !reading.accepted().contains_key(index) && kept.get(index).is_some_and(|f| f.standing != Standing::Disagrees);
@@ -198,7 +204,7 @@ impl Worker {
         c: &mut Copying<'_>,
     ) -> Result<DiscEvidence, PassEnd> {
         let said = (0..).zip(c.files).map(|(index, _)| (index, c.damage(index))).collect();
-        let mut evidence = self.walk_sectors(h, run, frame, c.files, &said, (c.tree.clone(), found)).await?;
+        let mut evidence = self.walk_sectors(h, run, frame, c.files, Some(c.kind), &said, (c.tree.clone(), found)).await?;
         if evidence.failed() {
             evidence.reread = Some(Reread::NotKept);
         }

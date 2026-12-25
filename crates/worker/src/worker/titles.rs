@@ -291,7 +291,7 @@ impl Worker {
             .map(|(_, index)| index)
             .last();
         if progress.last.is_some() {
-            let _ = h.reader.begin(run, progress.total);
+            let _ = h.reader.begin(run, p.reader.kind(), progress.total);
         }
         let mut stopped: Option<PassEnd> = None;
         for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {

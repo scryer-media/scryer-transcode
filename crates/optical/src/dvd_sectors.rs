@@ -156,19 +156,29 @@ pub enum Go {
     Stop,
 }
 
+/// How a walk goes on, each time it asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Looked {
+    /// Bytes read since it asked last.
+    pub read: u64,
+    /// Bytes of the listed files that the titles play, each once: all there
+    /// are to look at. What is not there is never read, so a walk may end
+    /// short of them.
+    pub of: u64,
+}
+
 /// The walk was told to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stopped;
 
 /// Look at every sector of `files` that a title of the disc plays, as its
-/// `navigation` says. `go` is asked after each piece with the bytes read since
-/// it was asked last.
+/// `navigation` says. `go` is asked after each piece.
 pub fn walk(
     navigation: &Navigation<'_>,
     listed: &[ListedVideo],
     files: &mut dyn VideoFiles,
     settings: &Settings,
-    go: &mut dyn FnMut(u64) -> Go,
+    go: &mut dyn FnMut(Looked) -> Go,
 ) -> Result<DiscEvidence, Stopped> {
     let Some(titles) = titles(navigation).filter(|titles| !titles.is_empty()) else {
         return Ok(DiscEvidence::nothing(Undecided::NavigationUnread));
@@ -179,21 +189,27 @@ pub fn walk(
     // A title whose cells are not known may play anything.
     let mut unknown = false;
     let sets: BTreeSet<u8> = titles.iter().filter_map(|t| t.set).collect();
-    let mut on = true;
+    let mut to_walk = Vec::new();
     for set in sets {
         let of_set: Vec<&Title> = titles.iter().filter(|t| t.set == Some(set)).collect();
-        let mut walker = Walker::new(video_files(set, listed, files), settings);
+        let walker = Walker::new(video_files(set, listed, files), settings);
         let cells: BTreeSet<Cell> = of_set.iter().flat_map(|t| t.cells.iter().copied()).collect();
         if cells.len() > MAX_SET_CELLS {
             unknown = true;
             evidence.extend(of_set.iter().map(|t| t.undecided(Undecided::TooManyCells)));
             continue;
         }
-        let mut pieces = pieces(&cells);
-        let mut buffer = vec![0; CHUNK * SECTOR];
+        to_walk.push((of_set, walker, pieces(&cells)));
+    }
+    let sectors = to_walk.iter().map(|(_, walker, pieces)| walker.listed(pieces)).fold(0, u64::saturating_add);
+    let of = sectors.saturating_mul(SECTOR as u64);
+    let mut go = |read| go(Looked { read, of });
+    let mut on = true;
+    let mut buffer = vec![0; CHUNK * SECTOR];
+    for (of_set, mut walker, mut pieces) in to_walk {
         for piece in &mut pieces {
             if on {
-                on = walker.walk(piece, files, &mut buffer, go)?;
+                on = walker.walk(piece, files, &mut buffer, &mut go)?;
             }
         }
         for title in of_set {
@@ -383,6 +399,11 @@ struct Walker<'a> {
 impl<'a> Walker<'a> {
     fn new(videos: Vec<Video>, settings: &'a Settings) -> Self {
         Self { videos, settings, unit: Unit::Due, before: None, run: Run::default(), proven: false, gap: Gap::default(), bad: BTreeMap::new() }
+    }
+
+    /// Sectors of the set's listed files in `pieces`.
+    fn listed(&self, pieces: &[Piece]) -> u64 {
+        self.videos.iter().flat_map(|video| pieces.iter().map(|piece| overlap(&video.sectors(), piece))).fold(0, u64::saturating_add)
     }
 
     /// Look at `piece`. `false` when it is out of time.
