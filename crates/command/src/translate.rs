@@ -1298,7 +1298,8 @@ pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&
 /// most [`crate::menu_text::AREAS_PER_RUN`] to a run. Each picture is
 /// doubled and read as one block of text, printed for
 /// [`crate::menu_text::MenuTextRun::read`] under a timestamp that is its
-/// place among the pass's texts. A block and not a single line: told it
+/// place among the pass's texts, with how sure of each word Tesseract is. A
+/// block and not a single line: told it
 /// holds a line, Tesseract invents letters for an empty picture. The
 /// character whitelist is emptied, since the filter's own allows ASCII
 /// alone.
@@ -1340,10 +1341,7 @@ pub fn translate_menu_text(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[
         out.all(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
         out.opt("-frames:v", frames.to_string());
         // The colons of `pipe:1` are escaped as in `translate_field_scan`.
-        chain.extend([
-            format!("ocr=language={}:whitelist=:psm=6", text.language.tesseract()),
-            "metadata=mode=print:key=lavfi.ocr.text:file=pipe\\\\:1".to_string(),
-        ]);
+        chain.extend([format!("ocr=language={}:whitelist=:psm=6", text.language.tesseract()), "metadata=mode=print:file=pipe\\\\:1".to_string()]);
         out.chain("-vf", &chain);
         out.opt("-c:v", FIELD_SCAN_ENCODER);
         out.opt("-f", FIELD_SCAN_MUXER);
