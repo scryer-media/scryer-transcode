@@ -1,0 +1,88 @@
+name: desktop signing test
+
+# Tries the signing settings of the desktop installers without a release.
+# `credentials` only logs in; `full` builds, signs and notarizes both
+# installers. A platform that is not set up is skipped with a notice.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Test depth
+        type: choice
+        options: [credentials, full]
+        default: credentials
+
+permissions:
+  contents: read
+
+jobs:
+  windows-credentials:
+    name: Windows credentials
+    if: >-
+      inputs.mode == 'credentials' && vars.RELEASE_OWNER_ID != '' &&
+      github.actor_id == vars.RELEASE_OWNER_ID && github.triggering_actor == github.actor
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+      READY: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != '' && vars.SIGNING_PROFILE != '' }}
+    steps:
+      - name: Not set up
+        if: env.READY != 'true'
+        run: echo "::notice::The Windows signing settings are missing; nothing was tested."
+      - name: Log in through GitHub OIDC
+        if: env.READY == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          audience: api://AzureADTokenExchange
+
+  macos-credentials:
+    name: macOS credentials
+    if: >-
+      inputs.mode == 'credentials' && vars.RELEASE_OWNER_ID != '' &&
+      github.actor_id == vars.RELEASE_OWNER_ID && github.triggering_actor == github.actor
+    runs-on: macos-26
+    timeout-minutes: 15
+    environment: macos-signing-test
+    env:
+      READY: >-
+        ${{ secrets.RELEASE_APPLE_SIGNING_CERT_P12 != '' && secrets.RELEASE_APPLE_SIGNING_CERT_PASSWORD != '' &&
+        secrets.RELEASE_APPLE_NOTARY_KEY != '' && secrets.APPLE_NOTARY_KEY_ID != '' &&
+        secrets.APPLE_NOTARY_ISSUER != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - name: Not set up
+        if: env.READY != 'true'
+        run: echo "::notice::The macOS signing settings are missing; nothing was tested."
+      - name: Check the certificate and the notary key
+        if: env.READY == 'true'
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.RELEASE_APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.RELEASE_APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.RELEASE_APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: python3 -B packaging/macos/sign-macos.py credentials
+
+  full:
+    if: >-
+      inputs.mode == 'full' && vars.RELEASE_OWNER_ID != '' &&
+      github.actor_id == vars.RELEASE_OWNER_ID && github.triggering_actor == github.actor
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/desktop.yml
+    with:
+      sign: true
+    secrets: inherit

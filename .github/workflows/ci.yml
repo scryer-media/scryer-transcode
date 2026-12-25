@@ -103,6 +103,14 @@ jobs:
       - name: What a release archive holds, and what is never packed
         if: runner.os == 'Linux'
         run: sh container/archive-test.sh
+      - name: What the desktop installers hold, their notices, and the macOS signing policy
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          python3 -B packaging/test_files.py
+          python3 -B packaging/test_third_party_notices.py
+          python3 -B packaging/macos/test_slices.py
+          python3 -B packaging/macos/test_sign_macos.py
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:

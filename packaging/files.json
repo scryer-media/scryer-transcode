@@ -1,0 +1,23 @@
+{
+  "ffmpeg_builds": {
+    "macos": "macos-aarch64",
+    "windows": "windows-x86_64"
+  },
+  "programs": [
+    "scryer-transcode-tray",
+    "scryer-transcode-worker",
+    "scryer-optical-freemkv",
+    "ffmpeg/ffmpeg"
+  ],
+  "texts": [
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.txt",
+    "ffmpeg/COPYING.GPLv3",
+    "ffmpeg/SOURCE.txt",
+    "ffmpeg/version.txt",
+    "ffmpeg/scryer-configure.txt"
+  ],
+  "text_folders": [
+    "ffmpeg/licenses"
+  ]
+}
