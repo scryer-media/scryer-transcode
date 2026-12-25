@@ -9,7 +9,7 @@ edition = "2024"
 # and optical crates and the worker declare 1.97.1 (mediaprobe), the test
 # core 1.98.
 rust-version = "1.89"
-version = "0.2.4"
+version = "0.2.5"
 publish = false
 license = "GPL-3.0-or-later"
 repository = "https://github.com/scryer-media/scryer-transcode"

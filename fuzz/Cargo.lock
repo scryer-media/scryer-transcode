@@ -840,7 +840,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "scryer-matroska-join"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "blake3",
  "crc-turbo",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-optical-freemkv"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -858,14 +858,14 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-bdj"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
 
 [[package]]
 name = "scryer-transcode-command"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
 ]
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-link"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aes-gcm",
  "base64-simd",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-menu"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "gif",
  "mediaprobe",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-optical"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "blake3",
  "libc",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-run"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "crc-turbo",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-worker"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "blake3",
