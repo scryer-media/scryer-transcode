@@ -1,6 +1,6 @@
 {
   "ffmpeg_builds": {
-    "macos": "macos-aarch64",
+    "macos": "macos-universal",
     "windows": "windows-x86_64"
   },
   "programs": [

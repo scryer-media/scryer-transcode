@@ -8,7 +8,8 @@
 # VERSION defaults to the one container/ffmpeg-version names; the release is
 # tag n<VERSION> of scryer-media/scryer-ffmpeg on GitHub. --arch names one of
 # the image's architectures, by default the machine's; --target one of the
-# release's builds instead: linux-x86_64, linux-aarch64, macos-aarch64 or
+# release's builds instead: linux-x86_64, linux-aarch64, macos-aarch64,
+# macos-x86_64, macos-universal or
 # windows-x86_64. Writes the release archive's files (ffmpeg, or ffmpeg.exe
 # for Windows, its licences and source notes) to DIR, which must be new or
 # empty; it defaults to container/ffmpeg/<arch>, and must be given with
@@ -59,7 +60,7 @@ if [ -n "$target" ]; then
     [ -z "$arch" ] || { echo "--arch and --target exclude each other" >&2; exit 2; }
     [ -n "$out" ] || { echo "--target needs --out" >&2; exit 2; }
     case "$target" in
-        linux-x86_64|linux-aarch64|macos-aarch64) ;;
+        linux-x86_64|linux-aarch64|macos-aarch64|macos-x86_64|macos-universal) ;;
         windows-x86_64) program=ffmpeg.exe ;;
         *) echo "unsupported target: $target" >&2; exit 2 ;;
     esac
