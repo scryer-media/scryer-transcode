@@ -252,6 +252,21 @@ async fn idle(core: &TestCore) {
     .expect("an idle heartbeat");
 }
 
+/// Waits until the core has the log's line for the field scan of `job`; the
+/// line, told once and at info.
+async fn fields_line(core: &TestCore, job: &str) -> String {
+    let said = || {
+        let mut lines = core.logs().0.into_iter().map(|r| r.record).filter(|r| r.target == "worker::fields" && r.job.as_deref() == Some(job));
+        let line = lines.next()?;
+        assert_eq!((line.level, lines.count()), (Level::Info, 0));
+        Some(line.message)
+    };
+    match said() {
+        Some(line) => line,
+        None => core.wait_for(LIMIT, |_| said()).await.expect("the scan's line"),
+    }
+}
+
 /// A soft telecine goes to film's rate when its pass asks and every frame
 /// fits; it keeps its own times, and the pass is done, when the pass does
 /// not ask, when a frame does not fit, and when the read of its frames runs
@@ -285,7 +300,14 @@ async fn a_soft_telecine_goes_to_films_rate_when_asked_and_every_frame_fits() {
         ("gap", &gap, 40_000_000, true, LIMIT, Some(late)),
         ("no-time", &soft, 60_000_000, true, Duration::ZERO, Some(FilmRateOutcome::kept(KeptTimes::OutOfTime))),
     ];
-    for (name, src, duration_us, film_rate, bound, want) in cases {
+    // How the log tells each, with the frames read for it where that is sure.
+    let logged = [
+        ("film's rate applied;", Some(1_440)),
+        ("film's rate not asked for;", Some(0)),
+        ("film's rate not given, its own times kept (uneven_step, at frame 1300);", Some(1_301)),
+        ("film's rate not given, its own times kept (out_of_time);", None),
+    ];
+    for ((name, src, duration_us, film_rate, bound, want), (outcome, read)) in cases.into_iter().zip(logged) {
         let home = dir.join(name);
         std::fs::create_dir_all(&home).unwrap();
         let core = TestCore::start().await.unwrap();
@@ -298,6 +320,9 @@ async fn a_soft_telecine_goes_to_films_rate_when_asked_and_every_frame_fits() {
         let argv = &report.ran.as_ref().expect("what ran").argv;
         assert_eq!(argv.iter().any(|a| a.contains("fps=fps=24000/1001")), want == Some(FilmRateOutcome::Applied), "{name}: {argv:?}");
         assert_eq!(frames(&home, &uploads), 1_440, "{name}: every frame, once");
+        let line = fields_line(&core, name).await;
+        assert!(line.starts_with(&format!("the source's fields are soft_telecine, {outcome}")), "{name}: {line}");
+        assert!(read.is_none_or(|n| line.contains(&format!(" and {n} read for the rate, in "))), "{name}: {line}");
         stop.cancel();
         let _ = tokio::time::timeout(LIMIT, task).await.expect("the worker stops");
     }

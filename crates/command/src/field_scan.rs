@@ -151,6 +151,18 @@ pub enum FieldClass {
 }
 
 impl FieldClass {
+    /// Its name on the wire, for a log.
+    pub fn code(self) -> &'static str {
+        match self {
+            FieldClass::Progressive => "progressive",
+            FieldClass::SoftTelecine => "soft_telecine",
+            FieldClass::HardTelecine => "hard_telecine",
+            FieldClass::Interlaced => "interlaced",
+            FieldClass::Mixed => "mixed",
+            FieldClass::Unknown => "unknown",
+        }
+    }
+
     /// What a pass does with a source of this class. A hard telecine
     /// whose first frame's time is not known is deinterlaced. A soft
     /// telecine's class alone keeps its times: film's rate also takes every
@@ -251,6 +263,22 @@ pub enum KeptTimes {
     Unknown,
 }
 
+impl KeptTimes {
+    /// Its name on the wire, for a log.
+    pub fn code(self) -> &'static str {
+        match self {
+            KeptTimes::NoFirstFrame => "no_first_frame",
+            KeptTimes::NoTime => "no_time",
+            KeptTimes::UnevenStep => "uneven_step",
+            KeptTimes::OffRate => "off_rate",
+            KeptTimes::Unread => "unread",
+            KeptTimes::OutOfTime => "out_of_time",
+            KeptTimes::Comparison => "comparison",
+            KeptTimes::Unknown => "unknown",
+        }
+    }
+}
+
 impl FilmRateOutcome {
     /// Kept, by no one frame.
     pub fn kept(why: KeptTimes) -> FilmRateOutcome {
@@ -301,6 +329,14 @@ impl FilmTimes {
             }
         }
         if self.kept.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+
+    /// How many frames were read, the one that did not fit among them.
+    pub fn frames(&self) -> u64 {
+        match self.kept {
+            Some(FilmRateOutcome::Kept { frame: Some(at), .. }) => at.saturating_add(1),
+            _ => self.frames,
+        }
     }
 
     /// The outcome, once the whole print was pushed.
@@ -839,6 +875,28 @@ mod tests {
         }
         assert_eq!(split.finish(), whole);
         whole
+    }
+
+    /// The frame that did not fit was read too.
+    #[test]
+    fn the_frames_read_are_counted_to_the_one_that_did_not_fit() {
+        for (held, want) in [(None, 50), (Some(20), 22)] {
+            let mut read = FilmTimes::new(0);
+            let _ = read.push(times(0, 50, |i| if held == Some(i) { 5 } else { cadence(i) }).as_bytes());
+            assert_eq!(read.frames(), want);
+        }
+    }
+
+    #[test]
+    fn a_log_names_classes_and_reasons_as_the_wire_does() {
+        use FieldClass::{HardTelecine, Interlaced, Mixed, Progressive, SoftTelecine};
+        use KeptTimes::{Comparison, NoFirstFrame, NoTime, OffRate, OutOfTime, UnevenStep, Unread};
+        for class in [Progressive, SoftTelecine, HardTelecine, Interlaced, Mixed, FieldClass::Unknown] {
+            assert_eq!(serde_json::to_value(class).unwrap(), class.code());
+        }
+        for why in [NoFirstFrame, NoTime, UnevenStep, OffRate, Unread, OutOfTime, Comparison, KeptTimes::Unknown] {
+            assert_eq!(serde_json::to_value(why).unwrap(), why.code());
+        }
     }
 
     fn cadence(i: usize) -> i64 {

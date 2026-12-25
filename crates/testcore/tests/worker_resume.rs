@@ -14,7 +14,7 @@ use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
 use scryer_transcode_link::error::ErrorKind;
-use scryer_transcode_link::evidence::{DiscEvidence, FaultFound, FileFinding, Reread, SectorAt, SectorFault, TitleVerdict};
+use scryer_transcode_link::evidence::{DiscEvidence, FaultFound, FileFinding, ReaderWord, Reread, SectorAt, SectorFault, TitleVerdict, Undecided};
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::menu_clips::{MenuClipsFault, MenuClipsReason};
 use scryer_transcode_link::menu_pages::{
@@ -750,6 +750,11 @@ fn dvd() -> Vec<(String, Vec<u8>)> {
 /// it read a file whole, and leaves these `spoiled` sectors of a file zeroed
 /// in its copies, one entry a copy.
 async fn dvd_rig(tag: &str, spoiled: &[Option<(usize, std::ops::Range<usize>)>], refuse: Option<PassEnd>) -> Rig {
+    dvd_rig_of(tag, &dvd(), spoiled, refuse).await
+}
+
+/// [`dvd_rig`] with a `disc` of its own.
+async fn dvd_rig_of(tag: &str, disc: &[(String, Vec<u8>)], spoiled: &[Option<(usize, std::ops::Range<usize>)>], refuse: Option<PassEnd>) -> Rig {
     let untold = FakeFaults { unknown_damage: true, no_file_events: true, refuse, ..FakeFaults::default() };
     let mut reader = FakeReader::new(ReaderKind::MakeMkv);
     let copy = |spoiled: &Option<(usize, std::ops::Range<usize>)>| {
@@ -758,7 +763,6 @@ async fn dvd_rig(tag: &str, spoiled: &[Option<(usize, std::ops::Range<usize>)>],
     };
     reader.script = spoiled.iter().map(copy).collect();
     reader.faults = untold;
-    let disc = dvd();
     let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
     Rig::disc(tag, vec![reader], &files, None).await
 }
@@ -793,6 +797,32 @@ async fn a_dvd_whose_sectors_are_good_is_done() {
         assert_eq!((verdicts(evidence), evidence.reread), (vec![TitleVerdict::Vouched; 2], None));
         assert_eq!(evidence.files.iter().map(|f| f.finding).collect::<Vec<_>>(), [FileFinding::Vouched; 2]);
         assert!(report.unreadable.is_empty() && report.accepted.iter().all(|f| f.unreadable.is_none()), "{:?}", report.accepted);
+        rig.end().await;
+    }
+}
+
+/// A title that plays past the files its disc lists cannot be judged. No title
+/// is found bad, so the read is done, and its evidence says which title that
+/// is and why; with a read that is kept and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_with_a_title_that_cannot_be_told_is_done() {
+    for (tag, resume) in [("dvd-untold-kept", DAY), ("dvd-untold-not-kept", None)] {
+        let mut disc = dvd();
+        disc.retain(|(path, _)| !path.ends_with("VTS_01_2.VOB"));
+        let rig = dvd_rig_of(tag, &disc, &[], None).await;
+        let (report, _) = rig.run("one", resume).await;
+        assert_eq!((report.end, report.read_cause.as_ref(), rig.reads()), (PassEnd::PassDone, None, 1), "{tag}: {}", report.detail);
+        let evidence = report.evidence.as_ref().expect("the evidence");
+        let told: Vec<_> = evidence.titles.iter().map(|t| (t.verdict, t.why)).collect();
+        assert_eq!(told, [(TitleVerdict::Vouched, None), (TitleVerdict::Inconclusive, Some(Undecided::CellsUnknown))], "{tag}");
+        // A done report lists no unreadable file. What the reader cannot tell
+        // is in the evidence, and in the record of each file it kept.
+        assert!(report.unreadable.is_empty(), "{tag}: {:?}", report.unreadable);
+        assert_eq!(evidence.files.iter().map(|f| (f.said, f.finding)).collect::<Vec<_>>(), [(ReaderWord::CannotTell, FileFinding::Undecided)], "{tag}");
+        let kept = if resume.is_some() { vec![Some(FileDamage { bytes: None })] } else { vec![] };
+        assert_eq!(report.accepted.iter().map(|f| f.unreadable).collect::<Vec<_>>(), kept, "{tag}");
+        let tried: Vec<_> = report.tried.iter().map(|t| (t.end, t.cause.is_none())).collect();
+        assert_eq!(tried, [(PassEnd::PassDone, true)], "{tag}");
         rig.end().await;
     }
 }
@@ -854,6 +884,8 @@ async fn a_dvd_that_stays_bad_is_told_where_and_read_no_third_time() {
         assert_eq!((verdicts(evidence), evidence.reread), (vec![TitleVerdict::Damaged, TitleVerdict::Vouched], Some(came)), "{tag}");
         assert_eq!(evidence.titles[0].faults, [FaultFound { kind: SectorFault::ZeroFilled, sectors: 10, first: SectorAt { file: 0, sector: 20 } }]);
         assert_eq!(report.unreadable, [Unreadable { index: 0, bytes: Some(10 * SECTOR as u64) }]);
+        let causes: Vec<_> = report.tried.iter().filter_map(|t| t.cause.as_ref()).chain(&report.read_cause).map(|c| c.kind).collect();
+        assert!(causes.contains(&ReadCauseKind::Damaged) && !causes.contains(&ReadCauseKind::Unvouched), "{tag}: {causes:?}");
         let damage: Vec<_> = report.accepted.iter().map(|f| f.unreadable).collect();
         assert_eq!(damage, [Some(FileDamage { bytes: Some(10 * SECTOR as u64) }), None]);
         rig.end().await;
@@ -927,6 +959,9 @@ async fn of_a_reader_that_writes_in_place_the_last_file_is_never_kept() {
     // This reader cannot say what it could not read.
     let told = |f| AcceptedFile { unreadable: Some(FileDamage { bytes: None }), ..by(f) };
     assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+    // Nobody looked at a Blu-ray's sectors.
+    assert!(report.evidence.is_none());
+    assert_eq!(report.tried.last().and_then(|t| t.cause.as_ref()).map(|c| c.kind), Some(ReadCauseKind::Unvouched));
     assert_eq!(report.accepted, [told(good(0, &first_data())), told(good(1, SECOND_DATA)), told(good(2, THIRD_DATA))]);
     assert_eq!(sent(&rig.core.take_chunks_seen()), [(1, 0, Some(Stored::Written)), (2, 0, Some(Stored::Written))]);
     rig.end().await;

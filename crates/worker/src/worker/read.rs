@@ -29,7 +29,9 @@
 //! Before a DVD's read is called done, the sectors its titles play are looked
 //! at, whichever reader wrote them ([`walked`]), and the core is told how far
 //! that is. A failed check of a kept read
-//! has the disc read once more by the same reader in the same pass.
+//! has the disc read once more by the same reader in the same pass. A read
+//! whose titles were looked at and none found bad is done, whatever its reader
+//! cannot tell and unless it counted bytes it missed: the evidence says of which titles the look cannot either.
 //!
 //! Room for the whole disc, beside what is kept of it, is made sure of for each
 //! reader, once what the one before it left in its tree is gone.
@@ -55,7 +57,7 @@ use super::reading::{Ended, KeptUnsent, NotRead, Reading, Unsent};
 use super::why::{AtFault, Fault, Read, Why, reader_line};
 use crate::client::UploadError;
 use again::{Fetch, Finishing, Missing, Verdict, disagreement};
-use scryer_transcode_link::evidence::Reread;
+use scryer_transcode_link::evidence::{DiscEvidence, Reread};
 use scryer_transcode_optical::dvd_sectors::is_title_video;
 use walked::not_again;
 
@@ -727,7 +729,7 @@ impl Worker {
             }
         }
         report.unreadable = c.unreadable.iter().map(|(&index, &bytes)| Unreadable { index, bytes }).collect();
-        match damage(&report.unreadable, Some(c.kind)) {
+        match judged(report, None, Some(c.kind)) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),
             None => PassEnd::PassDone,
         }
@@ -753,7 +755,7 @@ impl Worker {
         }
         report.unreadable = unreadable(reading);
         report.evidence = reading.evidence().cloned();
-        let Some(why) = disagreement(reading).or_else(|| damage(&report.unreadable, reading.reader())) else { return Some(PassEnd::PassDone) };
+        let Some(why) = judged(report, disagreement(reading), reading.reader()) else { return Some(PassEnd::PassDone) };
         self.ended_without_reader(h, run, LOG, PassEnd::PassDiscUnreadable, why, report);
         Some(PassEnd::PassDiscUnreadable)
     }
@@ -879,7 +881,8 @@ impl Worker {
         c.held_back = None;
         report.unreadable = c.reading.as_ref().map(|r| unreadable(r)).unwrap_or_default();
         report.evidence = c.reading.as_ref().and_then(|r| r.evidence()).cloned();
-        match c.reading.as_ref().and_then(|r| disagreement(r)).or_else(|| damage(&report.unreadable, Some(c.kind))) {
+        let differs = c.reading.as_ref().and_then(|r| disagreement(r));
+        match judged(report, differs, Some(c.kind)) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),
             None => PassEnd::PassDone,
         }
@@ -950,15 +953,34 @@ pub(super) fn unreadable(reading: &Reading) -> Vec<Unreadable> {
     reading.accepted().iter().filter_map(|(&index, damage)| damage.listed().map(|bytes| Unreadable { index, bytes })).collect()
 }
 
-/// Why a read whose files were all sent is not done, when `reader` left some
-/// damaged or, as MakeMKV, not vouched for.
-fn damage(unreadable: &[Unreadable], reader: Option<ReaderKind>) -> Option<Why> {
-    let known = unreadable.iter().filter(|u| u.bytes.is_some()).count();
-    if known == 0 && !unreadable.is_empty() && reader == Some(ReaderKind::MakeMkv) {
-        return Some(Why::Unvouched { count: unreadable.len() });
+/// Why the read of `report`, whose files were all sent, is not done: its two
+/// reads `differ`, or [`not_done`]. A done report names no unreadable file,
+/// which the link refuses: that its reader cannot tell of one is then in the
+/// evidence and in the file's own record.
+fn judged(report: &mut PassReport, differ: Option<Why>, reader: Option<ReaderKind>) -> Option<Why> {
+    let why = differ.or_else(|| not_done(report.evidence.as_ref(), &report.unreadable, reader));
+    if why.is_none() {
+        report.unreadable.clear();
     }
+    why
+}
+
+/// Why a read whose files were all sent is not done. Where its titles were
+/// looked at, that decides: one found bad is damage, and with none the read is
+/// done, `evidence` saying of which titles it cannot be told. Bytes its
+/// `reader` counted as missed, and the look did not clear, are damage all the
+/// same. Where no title was looked at, the reader's word decides: it left
+/// files damaged or, as MakeMKV, not vouched for.
+fn not_done(evidence: Option<&DiscEvidence>, unreadable: &[Unreadable], reader: Option<ReaderKind>) -> Option<Why> {
+    let known = unreadable.iter().filter(|u| u.bytes.is_some()).count();
     let bytes = unreadable.iter().filter_map(|u| u.bytes).fold(0, u64::saturating_add);
-    (!unreadable.is_empty()).then_some(Why::Damage { known, bytes, unknown: unreadable.len() - known })
+    let damage = Why::Damage { known, bytes, unknown: unreadable.len().saturating_sub(known) };
+    match evidence.filter(|e| !e.titles.is_empty()) {
+        Some(looked) => (looked.failed() || known > 0).then_some(damage),
+        None if unreadable.is_empty() => None,
+        None if known == 0 && reader == Some(ReaderKind::MakeMkv) => Some(Why::Unvouched { count: unreadable.len() }),
+        None => Some(damage),
+    }
 }
 
 /// The name each of `files`, by its listing index, has in `tree`, when
@@ -1012,6 +1034,57 @@ pub(super) fn said_lines(said: &str) -> impl Iterator<Item = &str> {
     let lines: Vec<&str> = said.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
     let skip = lines.len().saturating_sub(SAID_LINES);
     lines.into_iter().skip(skip)
+}
+
+#[cfg(test)]
+mod not_done_tests {
+    use super::*;
+    use scryer_transcode_link::evidence::{DescrambleTests, TitleEvidence, TitleVerdict, Undecided};
+
+    fn looked(verdicts: &[TitleVerdict]) -> DiscEvidence {
+        let titles = (1..).zip(verdicts).map(|(title, &verdict)| TitleEvidence {
+            title,
+            aliases: vec![],
+            verdict,
+            why: None,
+            checks: vec![],
+            expected_sectors: 10,
+            walked_sectors: 10,
+            bad_sectors: 0,
+            faults: vec![],
+            descramble: DescrambleTests::default(),
+        });
+        DiscEvidence { why: None, titles: titles.collect(), files: vec![], reread: None }
+    }
+
+    #[test]
+    fn a_look_at_the_titles_decides_and_without_one_the_readers_word() {
+        use TitleVerdict::{Damaged, Incomplete, Inconclusive, NotDescrambled, Unknown, Vouched};
+        let untold = [Unreadable { index: 0, bytes: None }, Unreadable { index: 1, bytes: None }];
+        let counted = [Unreadable { index: 0, bytes: Some(4096) }, Unreadable { index: 1, bytes: None }];
+        let (make, free) = (Some(ReaderKind::MakeMkv), Some(ReaderKind::FreeMkv));
+        // No title bad: done, whatever cannot be told.
+        for verdicts in [&[Vouched, Vouched][..], &[Vouched, Inconclusive], &[Inconclusive], &[Unknown]] {
+            for unreadable in [&[][..], &untold] {
+                assert_eq!(not_done(Some(&looked(verdicts)), unreadable, make), None, "{verdicts:?}");
+            }
+            // But for bytes the reader itself missed.
+            assert_eq!(not_done(Some(&looked(verdicts)), &counted, free), Some(Why::Damage { known: 1, bytes: 4096, unknown: 1 }), "{verdicts:?}");
+        }
+        // One bad: damage, never only not vouched for.
+        for bad in [Damaged, NotDescrambled, Incomplete] {
+            let evidence = looked(&[Vouched, Inconclusive, bad]);
+            assert_eq!(not_done(Some(&evidence), &counted, make), Some(Why::Damage { known: 1, bytes: 4096, unknown: 1 }), "{bad:?}");
+            assert_eq!(not_done(Some(&evidence), &untold, make), Some(Why::Damage { known: 0, bytes: 0, unknown: 2 }), "{bad:?}");
+        }
+        // Nobody looked, or nothing could be looked at.
+        for evidence in [None, Some(DiscEvidence::nothing(Undecided::NavigationUnread))] {
+            assert_eq!(not_done(evidence.as_ref(), &untold, make), Some(Why::Unvouched { count: 2 }));
+            assert_eq!(not_done(evidence.as_ref(), &untold, free), Some(Why::Damage { known: 0, bytes: 0, unknown: 2 }));
+            assert_eq!(not_done(evidence.as_ref(), &counted, make), Some(Why::Damage { known: 1, bytes: 4096, unknown: 1 }));
+            assert_eq!(not_done(evidence.as_ref(), &[], make), None);
+        }
+    }
 }
 
 #[cfg(test)]

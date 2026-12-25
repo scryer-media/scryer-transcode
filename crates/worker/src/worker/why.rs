@@ -182,8 +182,8 @@ pub(super) enum Why {
     /// Every file went up, `known` of them with this many unreadable bytes
     /// in all, `unknown` with damage the reader cannot rule out or place.
     Damage { known: usize, bytes: u64, unknown: usize },
-    /// Every file went up and MakeMKV said no more of `count` of them: it
-    /// never vouches for a file it copied. Not a fault of the disc's, which
+    /// Every file went up, no title was looked at, and MakeMKV said no more
+    /// of `count` of them: it never vouches for a file it copied. Not a fault of the disc's, which
     /// the pass's end alone cannot say.
     Unvouched { count: usize },
     /// Another read of the disc gave other bytes for `count` of `of` files,
