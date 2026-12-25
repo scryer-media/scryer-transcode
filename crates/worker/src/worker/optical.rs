@@ -512,7 +512,9 @@ mod tests {
         std::fs::create_dir_all(&video).unwrap();
         std::fs::write(video.join("VIDEO_TS.IFO"), b"ifo").unwrap();
         std::fs::write(video.join("VTS_01_1.VOB"), b"movie").unwrap();
-        let refused = video.join("bad:name");
+        // Windows makes a name like this only at a verbatim path, which its
+        // canonical ones are; a colon would name a stream of another file.
+        let refused = std::fs::canonicalize(&video).unwrap().join("bad.");
         std::fs::write(&refused, b"").unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         cfg.optical.enabled = true;
@@ -536,11 +538,11 @@ mod tests {
             let mut report = unfinished(PassEnd::PassCancelled);
             let end = worker.navigate(&h, source.clone(), 1, &mut report).await;
             assert_eq!(end, PassEnd::PassDiscUnreadable);
-            let line = "the drive's navigation read ended PASS_DISC_UNREADABLE: a name is refused, VIDEO_TS/bad:name (NAV_NAME_REFUSED)";
+            let line = "the drive's navigation read ended PASS_DISC_UNREADABLE: a name is refused, VIDEO_TS/bad. (NAV_NAME_REFUSED)";
             assert_eq!(lines().into_iter().filter(|(level, _)| *level == Level::Warn).collect::<Vec<_>>(), [(Level::Warn, line.to_owned())]);
             assert_eq!(report.detail, line);
             assert_eq!(report.read_cause, Some(ReadCause::new(ReadCauseKind::NavigationFailed)));
-            assert_eq!(report.navigation_fault, Some(NavigationFault::new(NavigationFaultKind::NameRefused).naming("VIDEO_TS/bad:name")));
+            assert_eq!(report.navigation_fault, Some(NavigationFault::new(NavigationFaultKind::NameRefused).naming("VIDEO_TS/bad.")));
 
             std::fs::remove_file(refused).unwrap();
             let noted = worker.navigation_noted(&h, 1, "worker::optical::navigation");
