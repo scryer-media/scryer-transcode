@@ -22,8 +22,8 @@ use crate::config_error::ConfigError;
 use crate::config_file::{self, WriteError};
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::control::{
-    CONTROL_PROTOCOL, ConfigChange, ConfigSettings, ControlError, CoreFacts, DriveFacts, FfmpegFacts, Frame, FrameReader, LinkCause, MAX_FRAME, MakeMkvFacts,
-    Message, OpticalFacts, Refusal, Reply, Request, SecretText, WorkerState, WorkerStatus, decode_request, encode_reply, request_id,
+    CONTROL_PROTOCOL, ConfigChange, ConfigSettings, ControlError, CoreFacts, Detected, DriveFacts, FfmpegFacts, Frame, FrameReader, LinkCause, MAX_FRAME,
+    MakeMkvFacts, Message, OpticalFacts, Refusal, Reply, Request, SecretText, WorkerState, WorkerStatus, decode_request, encode_reply, request_id,
 };
 use scryer_transcode_link::keys::MakeMkvKey;
 use scryer_transcode_link::version::negotiate;
@@ -307,7 +307,7 @@ impl Worker {
 
     /// The status with the health problems last seen.
     fn worker_status(&self) -> WorkerStatus {
-        let (optical, ffmpeg) = {
+        let (optical, ffmpeg, detected) = {
             let f = self.facts.locked();
             let ffmpeg = f.probed.ffmpeg.as_ref().map(|x| FfmpegFacts {
                 found: x.found,
@@ -316,7 +316,9 @@ impl Worker {
                 fork: x.fork,
                 source: x.source,
             });
-            (f.optical.clone(), ffmpeg)
+            // One that was not looked at yet has found nothing to tell.
+            let detected = f.probed.ffmpeg.as_ref().filter(|_| f.probed_at.is_some()).map(|x| Detected::of(x, &f.probed.hardware));
+            (f.optical.clone(), ffmpeg, detected)
         };
         let optical = self.drive_status(optical).map(|o| OpticalFacts {
             makemkv: o.readers.into_iter().find(|r| r.kind == scryer_transcode_command::ReaderKind::MakeMkv).map(|r| MakeMkvFacts {
@@ -369,6 +371,7 @@ impl Worker {
             optical,
             ffmpeg,
             makemkv_key: Some(makemkv_key),
+            detected,
         }
     }
 }

@@ -25,10 +25,18 @@ use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
-use crate::checkin::{DiscFormat, DriveState, FfmpegRelease, FfmpegSource, ForkLevel, IoKind, ProblemCode, ReaderMissing, Registration};
+use scryer_transcode_command::MENU_TEXT_FILTERS;
+use scryer_transcode_command::menu_frames::MENU_FRAME_TONEMAP_FILTERS;
+
+use crate::capabilities::Listing;
+use crate::checkin::{
+    DiscFormat, DriveState, Ffmpeg, FfmpegRelease, FfmpegSource, ForkLevel, GpuVendor, Hardware, HwProbe, IoKind, MAX_ENCODERS, MAX_PROBES, ProbeFailure,
+    ProbeKind, ProblemCode, ReaderMissing, Registration,
+};
 use crate::error::ErrorKind;
 use crate::exit::ExitReason;
 use crate::log::Level;
+use crate::messages::HwFamily;
 use crate::version::{ProtocolRange, Semver};
 
 /// The control protocols this build speaks.
@@ -496,6 +504,10 @@ pub struct WorkerStatus {
     /// before it, which knows no such request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub makemkv_key: Option<MakeMkvKeyFacts>,
+    /// What the worker's probes found, as the core is told it at check-in;
+    /// absent until they ended, and from a worker before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected: Option<Detected>,
 }
 
 impl WorkerStatus {
@@ -526,6 +538,156 @@ pub struct FfmpegFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkLevel>,
     pub source: FfmpegSource,
+}
+
+/// What this machine can encode and decode with, and what the worker's ffmpeg
+/// does beyond that. Built from the check-in's own facts, never from a second
+/// probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detected {
+    /// Every hardware probe, passed or not; at most [`MAX_PROBES`].
+    #[serde(default)]
+    pub hardware: Vec<HardwareFacts>,
+    /// The software encoders the worker uses, by ffmpeg's names; at most
+    /// [`MAX_ENCODERS`].
+    #[serde(default)]
+    pub software_encoders: Vec<String>,
+    /// One entry for each [`Feature`] the worker knows.
+    #[serde(default)]
+    pub features: Vec<FeatureFacts>,
+}
+
+/// One hardware encoder or decoder, tried on one device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareFacts {
+    pub kind: ProbeKind,
+    pub codec: DetectedCodec,
+    /// ffmpeg's name for the encoder, or for the codec decoded.
+    pub name: String,
+    pub family: HwFamily,
+    /// The worker's id of the device (`gpu0`), for families tried on each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub vendor: GpuVendor,
+    /// The depths it encoded; empty for a decoder and for what was refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bit_depths: Vec<u8>,
+    /// Why it was refused; absent when it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ProbeFailure>,
+    /// Why an encoder that passed was refused at 10 bits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ten_bit_failure: Option<ProbeFailure>,
+}
+
+/// The codecs the worker tries hardware with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectedCodec {
+    Av1,
+    Hevc,
+    H264,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DetectedCodec {
+    /// Of a probe's name: an encoder's (`hevc_vaapi`) or a codec's (`hevc`).
+    fn of(name: &str) -> Self {
+        match name.split('_').next() {
+            Some("av1") => Self::Av1,
+            Some("hevc") => Self::Hevc,
+            Some("h264") => Self::H264,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What a job may need of ffmpeg beyond an encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feature {
+    /// HDR pictures made SDR.
+    ToneMapping,
+    /// The words painted into a disc's menus read.
+    TextRecognition,
+    /// Discs read, and their menus drawn: only Scryer's own ffmpeg does.
+    DiscMenus,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureState {
+    Available,
+    Missing,
+    /// ffmpeg's listing of it could not be read; also a state a newer worker
+    /// knows.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureFacts {
+    pub feature: Feature,
+    pub state: FeatureState,
+}
+
+impl Detected {
+    pub fn of(ffmpeg: &Ffmpeg, hardware: &Hardware) -> Self {
+        let listed = &ffmpeg.capabilities;
+        let filters = |needed: &[&str]| {
+            if !ffmpeg.found {
+                FeatureState::Missing
+            } else if listed.unavailable.contains(&Listing::Filters) {
+                FeatureState::Unknown
+            } else if needed.iter().all(|f| listed.filters.iter().any(|l| l == f)) {
+                FeatureState::Available
+            } else {
+                FeatureState::Missing
+            }
+        };
+        let disc = if ffmpeg.does_disc_and_menu_work() { FeatureState::Available } else { FeatureState::Missing };
+        Self {
+            hardware: hardware.probes.iter().take(MAX_PROBES).map(|p| HardwareFacts::of(p, hardware)).collect(),
+            software_encoders: ffmpeg.encoders.iter().take(MAX_ENCODERS).cloned().collect(),
+            features: vec![
+                FeatureFacts { feature: Feature::ToneMapping, state: filters(&MENU_FRAME_TONEMAP_FILTERS) },
+                FeatureFacts { feature: Feature::TextRecognition, state: filters(&MENU_TEXT_FILTERS) },
+                FeatureFacts { feature: Feature::DiscMenus, state: disc },
+            ],
+        }
+    }
+}
+
+impl HardwareFacts {
+    fn of(probe: &HwProbe, hardware: &Hardware) -> Self {
+        // A family tried with no device is listed on the one it belongs to.
+        let on = hardware.devices.iter().find(|d| match &probe.device {
+            Some(id) => &d.id == id,
+            None => d.families.contains(&probe.family),
+        });
+        let depths = (probe.kind == ProbeKind::Encode)
+            .then(|| hardware.encoder_depths.iter().find(|d| d.encoder == probe.name && d.family == probe.family && d.device == probe.device))
+            .flatten();
+        Self {
+            kind: probe.kind,
+            codec: DetectedCodec::of(&probe.name),
+            name: probe.name.clone(),
+            family: probe.family,
+            device: probe.device.clone(),
+            vendor: on.map_or(GpuVendor::Unknown, |d| d.vendor),
+            bit_depths: depths.map(|d| d.bit_depths.clone()).unwrap_or_default(),
+            failure: probe.failure,
+            ten_bit_failure: depths.and_then(|d| d.ten_bit_failure),
+        }
+    }
+
+    pub fn passed(&self) -> bool {
+        self.failure.is_none()
+    }
 }
 
 /// The MakeMKV registration key, without the key.
@@ -922,6 +1084,7 @@ pub enum ConfigCause {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkin::{EncoderDepths, GpuDevice};
 
     fn read_all(bytes: &[u8], step: usize) -> Vec<Frame> {
         let (mut reader, mut out) = (FrameReader::default(), Vec::new());
@@ -1023,6 +1186,96 @@ mod tests {
         assert_eq!(serde_json::from_str::<ConfigCause>("\"WORKER_CONFIG_LATER\"").unwrap(), ConfigCause::Unknown);
     }
 
+    fn listed(filters: &[&str]) -> Ffmpeg {
+        let mut ffmpeg = Ffmpeg { found: true, encoders: vec!["libsvtav1".into()], ..Ffmpeg::missing(FfmpegSource::Path) };
+        ffmpeg.capabilities.filters = filters.iter().map(|f| f.to_string()).collect();
+        ffmpeg
+    }
+
+    /// Two devices of one family, and one family tried with none.
+    fn hardware() -> Hardware {
+        let probe =
+            |kind, name: &str, family, device: Option<&str>, failure| HwProbe { kind, name: name.into(), family, device: device.map(Into::into), failure };
+        let device = |id: &str, vendor, family| {
+            let mut d = GpuDevice::new(id);
+            (d.vendor, d.families) = (vendor, vec![family]);
+            d
+        };
+        let depths = |encoder: &str, family, device: Option<&str>, bit_depths, ten_bit_failure| EncoderDepths {
+            encoder: encoder.into(),
+            family,
+            device: device.map(Into::into),
+            bit_depths,
+            ten_bit_failure,
+            constant_quality: false,
+            quality_failure: None,
+        };
+        Hardware {
+            devices: vec![device("gpu0", GpuVendor::Intel, HwFamily::Vaapi), device("gpu1", GpuVendor::Nvidia, HwFamily::Nvenc)],
+            probes: vec![
+                probe(ProbeKind::Encode, "hevc_vaapi", HwFamily::Vaapi, Some("gpu0"), None),
+                probe(ProbeKind::Encode, "hevc_vaapi", HwFamily::Vaapi, Some("gpu1"), Some(ProbeFailure::ExitedNonZero)),
+                probe(ProbeKind::Encode, "h264_nvenc", HwFamily::Nvenc, None, None),
+                probe(ProbeKind::Decode, "av1", HwFamily::Nvenc, None, None),
+            ],
+            hwaccels: vec![],
+            encoder_depths: vec![
+                depths("hevc_vaapi", HwFamily::Vaapi, Some("gpu0"), vec![8, 10], None),
+                depths("h264_nvenc", HwFamily::Nvenc, None, vec![8], Some(ProbeFailure::Timeout)),
+            ],
+        }
+    }
+
+    #[test]
+    fn what_the_probes_found_is_told_by_codec_and_device() {
+        let told = Detected::of(&listed(&[]), &hardware()).hardware;
+        let short: Vec<_> = told.iter().map(|h| (h.codec, h.vendor, h.bit_depths.as_slice(), h.failure, h.ten_bit_failure)).collect();
+        assert_eq!(
+            short,
+            [
+                (DetectedCodec::Hevc, GpuVendor::Intel, &[8, 10][..], None, None),
+                (DetectedCodec::Hevc, GpuVendor::Nvidia, &[], Some(ProbeFailure::ExitedNonZero), None),
+                (DetectedCodec::H264, GpuVendor::Nvidia, &[8], None, Some(ProbeFailure::Timeout)),
+                (DetectedCodec::Av1, GpuVendor::Nvidia, &[], None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_feature_is_there_when_ffmpeg_lists_all_it_takes() {
+        let states = |ffmpeg: &Ffmpeg| Detected::of(ffmpeg, &Hardware::default()).features.iter().map(|f| f.state).collect::<Vec<_>>();
+        use FeatureState::{Available, Missing, Unknown};
+        assert_eq!(states(&listed(&["tonemap", "zscale", "sidedata", "ocr"])), [Available, Missing, Missing]);
+        assert_eq!(states(&listed(&["scale", "setpts", "ocr", "metadata"])), [Missing, Available, Missing]);
+        let mut unread = listed(&[]);
+        unread.capabilities.unavailable = vec![Listing::Filters];
+        unread.fork = Some(ForkLevel::DISC_AND_MENU_WORK);
+        assert_eq!(states(&unread), [Unknown, Unknown, Available]);
+        assert_eq!(states(&Ffmpeg::missing(FfmpegSource::Path)), [Missing, Missing, Missing]);
+    }
+
+    #[test]
+    fn a_status_with_all_a_probe_may_find_fits_a_frame() {
+        let mut hardware = hardware();
+        let long = HwProbe { name: "n".repeat(64), device: Some("d".repeat(64)), ..hardware.probes[1].clone() };
+        hardware.probes = vec![long; MAX_PROBES + 1];
+        let ffmpeg = Ffmpeg { encoders: vec!["e".repeat(64); MAX_ENCODERS + 1], ..listed(&[]) };
+        let detected = Detected::of(&ffmpeg, &hardware);
+        assert_eq!((detected.hardware.len(), detected.software_encoders.len()), (MAX_PROBES, MAX_ENCODERS));
+        assert!(serde_json::to_vec(&detected).unwrap().len() < MAX_FRAME / 2);
+    }
+
+    #[test]
+    fn a_worker_before_or_after_this_one_is_understood() {
+        let old = r#"{"state":"ready","jobs":0,"paused":false,"draining":false,"connected":true,"worker_version":"0.1.0","link":{"current":1,"min":1}}"#;
+        assert_eq!(serde_json::from_str::<WorkerStatus>(old).unwrap().detected, None);
+        let newer = r#"{"hardware":[{"kind":"later","codec":"later","name":"x","family":"later","vendor":"later","failure":"later","more":1}],
+            "features":[{"feature":"later","state":"later"}],"more":1}"#;
+        let read: Detected = serde_json::from_str(newer).unwrap();
+        assert_eq!((read.hardware[0].codec, read.hardware[0].failure), (DetectedCodec::Unknown, Some(ProbeFailure::Unknown)));
+        assert_eq!(read.features, [FeatureFacts { feature: Feature::Unknown, state: FeatureState::Unknown }]);
+    }
+
     #[test]
     fn a_reply_round_trips() {
         let status = WorkerStatus {
@@ -1049,6 +1302,7 @@ mod tests {
             }),
             ffmpeg: Some(FfmpegFacts { found: true, version: Some("ffmpeg version 8.0".into()), release: None, fork: None, source: FfmpegSource::Bundled }),
             makemkv_key: Some(MakeMkvKeyFacts { taken: true, held: false }),
+            detected: Some(Detected::of(&listed(&["zscale", "tonemap", "sidedata"]), &hardware())),
         };
         assert_eq!(status.exit_reason(), Some(ExitReason::Refused));
         let messages = [

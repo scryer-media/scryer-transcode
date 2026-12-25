@@ -295,6 +295,9 @@ async fn a_worker_waits_for_its_enrolment_and_enrols_over_the_channel() {
     let status = tray.until(WorkerState::NotEnrolled).await;
     assert!(!status.connected && status.core.is_none() && status.link_error.is_none());
     assert_eq!(status.link, ProtocolRange::OURS);
+    let detected = status.detected.expect("the probes ended before");
+    assert_eq!(detected.software_encoders, ["libsvtav1", "libx265"]);
+    assert!(detected.hardware.is_empty() && !detected.features.is_empty(), "{detected:?}");
 
     assert_eq!(tray.refused(enrol("synthetic-not-an-enrolment".into())).await, plain(RefusalCode::EnrolmentMalformed));
     let good = Enrolment::parse(&core.enrolment()).unwrap();
