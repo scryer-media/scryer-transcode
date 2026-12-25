@@ -19,6 +19,13 @@ use crate::cache::CACHE_UNITS;
 /// slow worker reading over the link more than ten times that.
 pub const FIELD_SCAN_BOUND: Duration = Duration::from_secs(300);
 
+/// Default bound on the read of every frame's time of a soft telecine whose
+/// pass asks for film's rate ([`Timeouts::film_times`]): a software decode
+/// of the whole source and nothing else. Two hours of DVD film decode in a
+/// minute or two; an hour leaves a slow worker reading over the link far
+/// more than that.
+pub const FILM_TIMES_BOUND: Duration = Duration::from_secs(3600);
+
 /// Default bound on a menu text pass ([`Timeouts::menu_text`]): at most
 /// `MAX_MENU_PICTURES` (512) small pictures, about 20 ms each on a desktop
 /// core.
@@ -48,6 +55,11 @@ pub struct Timeouts {
     /// finished by then ends its pass `PASS_FIELD_SCAN_TIMED_OUT`: a source
     /// too slow to sample is a fault, not evidence of a class.
     pub field_scan: Duration,
+    /// The read of every frame's time that follows a scan which found a
+    /// soft telecine, for a pass that asks for film's rate. One that has
+    /// not finished by then leaves the source's own times and says so in
+    /// the report; the pass runs.
+    pub film_times: Duration,
     /// A menu text pass's one read of its pictures. One that has not
     /// finished by then ends `PASS_MENU_TEXT_TIMED_OUT`.
     pub menu_text: Duration,
@@ -68,6 +80,7 @@ impl Default for Timeouts {
             stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
             stopping: scryer_transcode_link::exit::STOP_BOUND,
             field_scan: FIELD_SCAN_BOUND,
+            film_times: FILM_TIMES_BOUND,
             menu_text: MENU_TEXT_BOUND,
             data_wait: Duration::from_secs(120),
             request: Duration::from_secs(60),

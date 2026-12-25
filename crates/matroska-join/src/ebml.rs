@@ -87,6 +87,8 @@ pub(crate) mod id {
     pub const CHAPTER_ATOM: u32 = 0xB6;
     pub const CHAPTER_UID: u32 = 0x73C4;
     pub const CHAPTER_TIME_START: u32 = 0x91;
+    pub const CHAPTER_TIME_END: u32 = 0x92;
+    pub const CHAPTER_SEGMENT_UID: u32 = 0x6E67;
     pub const CHAPTER_DISPLAY: u32 = 0x80;
     pub const CHAP_STRING: u32 = 0x85;
     pub const LANGUAGE_BCP47: u32 = 0x22_B59D;
@@ -352,6 +354,88 @@ pub(crate) fn without_crc32(b: &[u8]) -> Vec<u8> {
         rest = &rest[end..];
     }
     out
+}
+
+/// A master of a Chapters payload being read by [`clamp_chapter_ends`].
+struct ChapterMaster {
+    from: usize,
+    pos: usize,
+    end: usize,
+    /// Its CRC-32 element, its first child, ends here.
+    crc_end: Option<usize>,
+    start_ns: u64,
+    /// Where the payload of its ChapterTimeEnd is.
+    end_at: Option<(usize, usize)>,
+    /// It is a chapter of another file, which its times are of.
+    elsewhere: bool,
+    changed: bool,
+}
+
+/// Bring every ChapterTimeEnd in `b`, a Chapters payload without its own
+/// CRC-32, that is past `duration_ns` back to it, or to the chapter's own
+/// start when that is later: no chapter ends before it starts. A linked
+/// chapter's times are another file's and stay. The element keeps its size,
+/// so nothing else moves, and the CRC-32 of an edition or chapter that
+/// holds a changed one is made again. Reading stops at bytes that are not
+/// well formed, which stay as they are. Returns whether anything changed.
+pub(crate) fn clamp_chapter_ends(b: &mut [u8], duration_ns: u64) -> bool {
+    let master = |from, end| ChapterMaster { from, pos: from, end, crc_end: None, start_ns: 0, end_at: None, elsewhere: false, changed: false };
+    let mut open = vec![master(0, b.len())];
+    let mut any = false;
+    while let Some(m) = open.last_mut() {
+        if m.pos < m.end {
+            let parsed = (|| {
+                let rest = b.get(m.pos..m.end)?;
+                let (eid, il) = parse_id(rest)?;
+                let (size, sl) = parse_size(rest.get(il..)?)?;
+                let from = m.pos.checked_add(il + sl)?;
+                let to = from.checked_add(usize::try_from(size).ok()?)?;
+                (to <= m.end).then_some((eid, from, to))
+            })();
+            let Some((eid, from, to)) = parsed else {
+                m.pos = m.end;
+                continue;
+            };
+            let first = m.pos == m.from;
+            m.pos = to;
+            match eid {
+                id::EDITION_ENTRY | id::CHAPTER_ATOM => open.push(master(from, to)),
+                id::CRC32 if first && to == m.from + CRC32_ELEMENT_LEN => m.crc_end = Some(to),
+                id::CHAPTER_TIME_START => m.start_ns = b.get(from..to).and_then(parse_uint).unwrap_or(0),
+                id::CHAPTER_TIME_END => m.end_at = Some((from, to)),
+                id::CHAPTER_SEGMENT_UID => m.elsewhere = true,
+                _ => {}
+            }
+            continue;
+        }
+        let Some(mut m) = open.pop() else { break };
+        if let Some(payload) = m.end_at.filter(|_| !m.elsewhere).and_then(|(from, to)| b.get_mut(from..to))
+            && let Some(end_ns) = parse_uint(payload)
+        {
+            let to_ns = duration_ns.max(m.start_ns);
+            if end_ns > to_ns {
+                // Smaller than what is there, so it fits.
+                for (at, byte) in payload.iter_mut().rev().zip(to_ns.to_le_bytes()) {
+                    *at = byte;
+                }
+                m.changed = true;
+            }
+        }
+        if !m.changed {
+            continue;
+        }
+        any = true;
+        if let Some(parent) = open.last_mut() {
+            parent.changed = true;
+        }
+        if let Some(crc_end) = m.crc_end {
+            let crc = b.get(crc_end..m.end).map(|covered| crc32_element(crc32(covered)));
+            if let (Some(crc), Some(at)) = (crc, b.get_mut(crc_end - CRC32_ELEMENT_LEN..crc_end)) {
+                at.copy_from_slice(&crc);
+            }
+        }
+    }
+    any
 }
 
 /// A Void element of exactly `n` bytes (`n` >= 2).

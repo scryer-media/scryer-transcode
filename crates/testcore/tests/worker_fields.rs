@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use scryer_transcode_command::field_scan::FieldClass;
+use scryer_transcode_command::field_scan::{FieldClass, FilmRateOutcome, KeptTimes};
 use scryer_transcode_command::{BitDepth, Decode, Fields, PassSpec, Source, SourceFormat, VideoEncode, VideoEncoder};
 use scryer_transcode_link::api::{Target, UNIT};
 use scryer_transcode_link::crc64;
@@ -22,7 +22,7 @@ use scryer_transcode_link::log::Level;
 use scryer_transcode_link::messages::{PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_link::metrics::MetricsSnapshot;
 use scryer_transcode_testcore::fixture::{
-    ffmpeg_under_test, mkv_blocks, moving_picture, mpeg2_fields, quality, require, run_fixture, temp, video_encoder_under_test,
+    Stretch, ffmpeg_under_test, mkv_blocks, moving_picture, mpeg2_fields, quality, require, run_fixture, soft_telecine, temp, video_encoder_under_test,
 };
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_worker::config::WorkerConfig;
@@ -66,6 +66,10 @@ fn video(encoder: VideoEncoder, fields: Option<Fields>) -> VideoEncode {
 }
 
 fn measuring(encoder: VideoEncoder, duration_us: u64) -> PassSpec {
+    asking(encoder, duration_us, false)
+}
+
+fn asking(encoder: VideoEncoder, duration_us: u64, film_rate: bool) -> PassSpec {
     PassSpec {
         threads: None,
         source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
@@ -74,7 +78,7 @@ fn measuring(encoder: VideoEncoder, duration_us: u64) -> PassSpec {
         stills: None,
         preview_clip: None,
         menu_text: None,
-        video: Some(video(encoder, Some(Fields::Measure { duration_us }))),
+        video: Some(video(encoder, Some(Fields::Measure { duration_us, film_rate }))),
         tracks: vec![],
         attachments: false,
         covers: false,
@@ -85,7 +89,13 @@ fn measuring(encoder: VideoEncoder, duration_us: u64) -> PassSpec {
     }
 }
 
-async fn start(core: &TestCore, dir: &Path, ffmpeg: PathBuf, field_scan: Duration) -> (Arc<Worker>, CancellationToken, tokio::task::JoinHandle<()>) {
+type Running = (Arc<Worker>, CancellationToken, tokio::task::JoinHandle<()>);
+
+async fn start(core: &TestCore, dir: &Path, ffmpeg: PathBuf, field_scan: Duration) -> Running {
+    start_bounded(core, dir, ffmpeg, field_scan, LIMIT).await
+}
+
+async fn start_bounded(core: &TestCore, dir: &Path, ffmpeg: PathBuf, field_scan: Duration, film_times: Duration) -> Running {
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
     cfg.core = Some(core.addr.to_string());
@@ -94,6 +104,7 @@ async fn start(core: &TestCore, dir: &Path, ffmpeg: PathBuf, field_scan: Duratio
     cfg.nice = false;
     cfg.intervals.heartbeat = Duration::from_millis(200);
     cfg.timeouts.field_scan = field_scan;
+    cfg.timeouts.film_times = film_times;
     let stop = CancellationToken::new();
     let w = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.expect("worker");
     let r = w.clone();
@@ -202,8 +213,6 @@ async fn a_measured_pass_treats_each_class_of_source_by_its_samples() {
         ("interlaced", "60000/1001", 3600, "tinterlace=mode=interleave_top,setfield=tff", false, FieldClass::Interlaced, 1800, 3600),
         ("progressive", "30000/1001", 1800, "", true, FieldClass::Progressive, 1800, 1800),
         // Film at film rate in even steps: progressive, left at its rate.
-        // (A soft telecine's uneven 3:2 steps are covered by the scan's own
-        // tests; no encoder here writes pulldown flags.)
         ("film", "24000/1001", 1440, "", true, FieldClass::Progressive, 1440, 1440),
     ];
     let core = TestCore::start().await.unwrap();
@@ -226,15 +235,72 @@ async fn a_measured_pass_treats_each_class_of_source_by_its_samples() {
             _ => assert!(!has("bwdif") && !has("fieldmatch") && !has("idet"), "{name}: {argv:?}"),
         }
         assert_eq!(frames(&dir, &uploads), want, "{name}: the encode's frames");
-        core.wait_for(LIMIT, |e| match e {
-            Event::Heartbeat(h) if h.status.job == scryer_transcode_link::checkin::JobState::Idle => Some(()),
-            _ => None,
-        })
-        .await
-        .expect("an idle heartbeat");
+        idle(&core).await;
     }
     stop.cancel();
     let _ = tokio::time::timeout(LIMIT, task).await.expect("the worker stops");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until the worker says it has no job.
+async fn idle(core: &TestCore) {
+    core.wait_for(LIMIT, |e| match e {
+        Event::Heartbeat(h) if h.status.job == scryer_transcode_link::checkin::JobState::Idle => Some(()),
+        _ => None,
+    })
+    .await
+    .expect("an idle heartbeat");
+}
+
+/// A soft telecine goes to film's rate when its pass asks and every frame
+/// fits; it keeps its own times, and the pass is done, when the pass does
+/// not ask, when a frame does not fit, and when the read of its frames runs
+/// out of time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(all(
+        fixture_has = "mpeg2video",
+        under_test_video,
+        under_test_filter = "idet",
+        under_test_filter = "metadata",
+        under_test_filter = "settb",
+        under_test_filter = "setpts",
+        under_test_filter = "fps",
+        under_test_filter = "trim"
+    )),
+    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and a video encoder, idet, metadata, settb, setpts, fps and trim in the ffmpeg under test"
+)]
+async fn a_soft_telecine_goes_to_films_rate_when_asked_and_every_frame_fits() {
+    require(&["mpeg2video"], &[]);
+    let dir = temp("worker-fields-soft");
+    let encoder = video_encoder_under_test();
+    let film = Stretch::film;
+    let soft = soft_telecine(&dir, "soft", &[film(1_440)]);
+    // One frame 5 fields late, past every span of a source said to be 40 s.
+    let gap = soft_telecine(&dir, "gap", &[film(1_300), film(140).after(5)]);
+    let late = FilmRateOutcome::Kept { why: KeptTimes::UnevenStep, frame: Some(1_300) };
+    let cases = [
+        ("asked", &soft, 60_000_000, true, LIMIT, Some(FilmRateOutcome::Applied)),
+        ("not-asked", &soft, 60_000_000, false, LIMIT, None),
+        ("gap", &gap, 40_000_000, true, LIMIT, Some(late)),
+        ("no-time", &soft, 60_000_000, true, Duration::ZERO, Some(FilmRateOutcome::kept(KeptTimes::OutOfTime))),
+    ];
+    for (name, src, duration_us, film_rate, bound, want) in cases {
+        let home = dir.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        let core = TestCore::start().await.unwrap();
+        let (_w, stop, task) = start_bounded(&core, &home, ffmpeg_under_test().unwrap(), Duration::from_secs(600), bound).await;
+        push_pass(&core, name, &Bytes::from(std::fs::read(src).unwrap()), asking(encoder, duration_us, film_rate)).await;
+        let (report, uploads) = report_of(&core, name).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{name}: {}", report.detail);
+        let scan = report.fields.as_ref().expect("the samples are reported");
+        assert_eq!((scan.class, scan.film_rate), (FieldClass::SoftTelecine, want), "{name}: {:?}", scan.spans);
+        let argv = &report.ran.as_ref().expect("what ran").argv;
+        assert_eq!(argv.iter().any(|a| a.contains("fps=fps=24000/1001")), want == Some(FilmRateOutcome::Applied), "{name}: {argv:?}");
+        assert_eq!(frames(&home, &uploads), 1_440, "{name}: every frame, once");
+        stop.cancel();
+        let _ = tokio::time::timeout(LIMIT, task).await.expect("the worker stops");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

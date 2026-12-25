@@ -803,8 +803,10 @@ pub fn translate_compare(
     // The encode reads the copy from its first frame: the same frames the
     // copy shows, with the pass's own video settings. The copy's timeline
     // starts again at zero, so an inverse telecine counts its film frames
-    // from there.
+    // from there. A film rate moves no picture, only its time, and a
+    // comparison is of pictures: the copy's own times stay.
     let fields = match v.fields {
+        Some(Fields::FilmRate { .. }) => None,
         Some(Fields::InverseTelecine { .. }) => Some(Fields::InverseTelecine { first_frame_us: 0 }),
         Some(Fields::Measure { .. }) => return no(codes::SPEC, "a comparison's fields are measured before it is translated"),
         other => other,
@@ -1228,10 +1230,15 @@ pub const FIELD_SCAN_MUXER: &str = "null";
 /// `rawvideo` is in every build and copies the frame, which costs less
 /// than the decode.
 pub const FIELD_SCAN_ENCODER: &str = "rawvideo";
+/// The key each frame is given for its time to be printed under
+/// ([`FieldRead::EveryTime`]): `metadata` prints only frames that carry one.
+const FRAME_KEY: &str = "scryer.frame";
 /// The filters each field treatment runs ([`crate::Fields`]).
 pub const DEINTERLACE_FILTERS: [&str; 1] = ["bwdif"];
 /// See [`DEINTERLACE_FILTERS`].
 pub const INVERSE_TELECINE_FILTERS: [&str; 6] = ["fieldmatch", "yadif", "decimate", "settb", "setpts", "trim"];
+/// See [`DEINTERLACE_FILTERS`].
+pub const FILM_RATE_FILTERS: [&str; 4] = ["settb", "setpts", "trim", "fps"];
 
 /// What one read of [`translate_field_scan`] takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1241,6 +1248,10 @@ pub enum FieldRead {
     FirstFrame,
     /// [`crate::field_scan::SPAN_FRAMES`] frames from `start_us`.
     Span { start_us: u64 },
+    /// The time of every frame of the source, unseeked, for
+    /// [`crate::field_scan::FilmTimes`]: a decode of the whole source, with
+    /// no `idet`.
+    EveryTime,
 }
 
 /// The command that reads a pass's video for its fields
@@ -1248,7 +1259,9 @@ pub enum FieldRead {
 /// prints to standard output; the frames go to the null muxer. Input
 /// options and timestamps are the pass's own (`-copyts`), so the first
 /// frame's time is the one the pass sees. Read with
-/// [`crate::field_scan::read_span`]. Only for a pass that asks to measure.
+/// [`crate::field_scan::read_span`], or for [`FieldRead::EveryTime`], whose
+/// frames `idet` does not judge, with [`crate::field_scan::FilmTimes`].
+/// Only for a pass that asks to measure.
 pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&[String]>, read: FieldRead) -> Result<Command, Refusal> {
     spec.validate()?;
     let Some(v) = spec.video.as_ref().filter(|v| matches!(v.fields, Some(Fields::Measure { .. }))) else {
@@ -1279,13 +1292,20 @@ pub fn translate_field_scan(spec: &PassSpec, ctx: &PassContext, muxers: Option<&
     out.opt("-map", video_map(v));
     out.all(["-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
     let frames = match read {
-        FieldRead::FirstFrame => 1,
-        FieldRead::Span { .. } => crate::field_scan::SPAN_FRAMES,
+        FieldRead::FirstFrame => Some(1),
+        FieldRead::Span { .. } => Some(crate::field_scan::SPAN_FRAMES),
+        FieldRead::EveryTime => None,
     };
-    out.opt("-frames:v", frames.to_string());
+    if let Some(frames) = frames {
+        out.opt("-frames:v", frames.to_string());
+    }
     // `pipe\:1`: the colon escaped once for the option and once for the
     // filter list.
-    out.chain("-vf", &["idet".to_string(), "metadata=mode=print:file=pipe\\\\:1".to_string()]);
+    const PRINT: &str = "metadata=mode=print:file=pipe\\\\:1";
+    match read {
+        FieldRead::FirstFrame | FieldRead::Span { .. } => out.chain("-vf", &["idet".to_string(), PRINT.to_string()]),
+        FieldRead::EveryTime => out.chain("-vf", &[format!("metadata=mode=add:key={FRAME_KEY}:value=1"), format!("{PRINT}:key={FRAME_KEY}")]),
+    }
     // The null muxer takes any encoder's packets.
     out.opt("-c:v", FIELD_SCAN_ENCODER);
     out.opt("-f", FIELD_SCAN_MUXER);
@@ -1907,10 +1927,17 @@ fn video_output(out: &mut Out, v: &VideoEncode, dialect: &Dialect, to: VideoOut)
     }
 }
 
-/// The output time base of an inverse telecine: a film frame (1001/24000
-/// s) is [`FILM_FRAME_TICKS`] of it, so every output time is exact.
+/// The time base film frames are timed in: one (1001/24000 s) is
+/// [`FILM_FRAME_TICKS`] of it, so every output time is exact.
 const FILM_TIME_BASE: &str = "1/240000";
 const FILM_FRAME_TICKS: u64 = 10_010;
+/// Film's frame rate, as the `fps` filter takes it.
+const FILM_RATE: &str = "24000/1001";
+
+/// A time in [`FILM_TIME_BASE`], rounded.
+fn film_ticks(us: u64) -> u128 {
+    (us as u128 * 6 + 12) / 25
+}
 
 /// The start of the chain: the field treatment, then the pass's trim.
 ///
@@ -1939,6 +1966,22 @@ const FILM_FRAME_TICKS: u64 = 10_010;
 ///   keeps frames from the cycle before the trim's ([`telecine_resume`]),
 ///   counts its output frames on from that cycle's first, and trims at the
 ///   end.
+/// - Film rate, for a soft telecine: the decoder already gives the film
+///   frames, 2 and 3 fields apart. Each goes to the nearest film frame time
+///   counted from the source's first frame, which depends on its own time
+///   alone, so a run that starts part way gives it the same one. The trim
+///   follows, on those times. The rate is then stated by `fps`: `-r` is
+///   refused beside `-fps_mode passthrough`, and `setpts` alone leaves the
+///   source's 30000/1001 on the stream. `fps` counts slots from zero and
+///   fills one with no frame, so it is given each frame on the slot after
+///   the last, counted from the first kept (the check that chose the
+///   treatment found every slot with its one frame), and the first frame's
+///   time is put back after it. That count also gives `fps` its end: a last
+///   frame shown for longer is not repeated.
+///
+/// A pass that names no treatment and does not ask to measure, or whose
+/// measure did not ask for the film rate, keeps a soft telecine's own times
+/// and its 30000/1001.
 fn field_chain(v: &VideoEncode) -> Vec<String> {
     let trim = |t: u64| filter("trim", &[("start", micros(t))]);
     match v.fields {
@@ -1955,11 +1998,22 @@ fn field_chain(v: &VideoEncode) -> Vec<String> {
             chain.push(filter("yadif", &[("mode", "send_frame".into()), ("parity", "auto".into()), ("deint", "interlaced".into())]));
             chain.push("decimate".to_string());
             chain.push(filter("settb", &[("expr", FILM_TIME_BASE.into())]));
-            // The first frame's time in the film time base, rounded.
-            let first = (first_frame_us as u128 * 6 + 12) / 25;
+            let first = film_ticks(first_frame_us);
             let from = resume.map_or(0, |r| r.output_frame);
             chain.push(filter("setpts", &[("expr", format!("{first}+(N+{from})*{FILM_FRAME_TICKS}"))]));
             chain.extend(v.trim_us.map(trim));
+            chain
+        }
+        Some(Fields::FilmRate { first_frame_us }) => {
+            let first = film_ticks(first_frame_us);
+            let base = || filter("settb", &[("expr", FILM_TIME_BASE.into())]);
+            let times = |expr: String| filter("setpts", &[("expr", expr)]);
+            let mut chain = vec![base(), times(format!("{first}+round((PTS-{first})/{FILM_FRAME_TICKS})*{FILM_FRAME_TICKS}"))];
+            chain.extend(v.trim_us.map(trim));
+            chain.push(times(format!("if(N,PREV_OUTPTS+{FILM_FRAME_TICKS},PTS-{first})")));
+            chain.push(filter("fps", &[("fps", FILM_RATE.into())]));
+            chain.push(base());
+            chain.push(times(format!("PTS+{first}")));
             chain
         }
     }
@@ -2208,6 +2262,14 @@ fn svt_level_of_parallelism(cores: u16) -> u8 {
     }
 }
 
+/// The side stream's options, after the video's.
+///
+/// A pass that sets no track's disposition still writes one that changes
+/// nothing (`+0` on the first track). ffmpeg otherwise flags the first
+/// track of each kind default when the source flags none of it
+/// (`set_dispositions` in its `ffmpeg_mux_init.c`), and one disposition set
+/// by hand turns that off for the whole output: the flags are the source's
+/// and the pass's, never ffmpeg's guess.
 fn side(out: &mut Out, spec: &PassSpec) {
     let (tracks, attachments, covers, remux) = (&spec.tracks[..], spec.attachments, spec.covers, spec.kind == PassKind::Remux);
     for t in tracks {
@@ -2240,6 +2302,7 @@ fn side(out: &mut Out, spec: &PassSpec) {
         out.opt("-map", "0:disp:attached_pic?");
         out.opt("-c:v", "copy");
     }
+    let mut disposition_set = spec.audio_arguments.iter().any(|a| a == "-disposition" || a.starts_with("-disposition:"));
     // A TrueHD track's map gives two output streams (see
     // `PassSpec::track_outputs`), so each track's options name its own
     // first output stream.
@@ -2304,6 +2367,7 @@ fn side(out: &mut Out, spec: &PassSpec) {
                 let core = i + 1;
                 out.opt(&format!("-c:{core}"), "copy");
                 out.opt(&format!("-disposition:{core}"), "0");
+                disposition_set = true;
             }
             SideTrack::Unknown => {}
         }
@@ -2314,11 +2378,16 @@ fn side(out: &mut Out, spec: &PassSpec) {
             Title::Keep | Title::Unknown => {}
         }
         // Relative: only the default flag changes, forced and the others stay.
-        match default {
-            DefaultFlag::Off => out.opt(&format!("-disposition:{i}"), "-default"),
-            DefaultFlag::On => out.opt(&format!("-disposition:{i}"), "+default"),
-            DefaultFlag::Keep | DefaultFlag::Unknown => {}
-        }
+        let flag = match default {
+            DefaultFlag::Off => "-default",
+            DefaultFlag::On => "+default",
+            DefaultFlag::Keep | DefaultFlag::Unknown => continue,
+        };
+        out.opt(&format!("-disposition:{i}"), flag);
+        disposition_set = true;
+    }
+    if !disposition_set && !tracks.is_empty() {
+        out.opt("-disposition:0", "+0");
     }
     out.all(["-strict", "experimental", "-avoid_negative_ts", "disabled"]);
     out.opt("-max_interleave_delta", SIDE_INTERLEAVE_DELTA_US.to_string());

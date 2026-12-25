@@ -458,6 +458,71 @@ fn crc32_is_the_ieee_crc_as_ffmpeg_and_libebml_store_it() {
     }
 }
 
+/// A chapter: its uid, start and, when it names one, its end, in ns.
+fn chapter(uid: u64, start: u64, end: Option<u64>) -> Vec<u8> {
+    let mut a = vec![];
+    ebml::put_uint(&mut a, id::CHAPTER_UID, uid);
+    ebml::put_uint(&mut a, id::CHAPTER_TIME_START, start);
+    if let Some(end) = end {
+        ebml::put_uint(&mut a, id::CHAPTER_TIME_END, end);
+    }
+    a
+}
+
+/// A chapter's end past the file's own is the file's; one past which the
+/// chapter starts is the chapter's start; every other byte stays, and the
+/// CRC-32 of each master that holds a changed end covers it.
+#[test]
+fn no_chapter_ends_after_the_file_does() {
+    const FAR: u64 = 3_600_000_000_000;
+    let sealed = |payload: &[u8]| [&ebml::crc32_element(ebml::crc32(payload)), payload].concat();
+    // The last chapters of an edition, given the times its ends should have.
+    let edition = |last: u64, beyond: u64| {
+        let mut ed = vec![];
+        for a in [chapter(1, 0, Some(2_000_000_000)), chapter(2, 1_000_000_000, None)] {
+            ebml::put_elem(&mut ed, id::CHAPTER_ATOM, &a);
+        }
+        // One chapter in another, each with a CRC-32 of its own.
+        let mut outer = vec![];
+        ebml::put_uint(&mut outer, id::CHAPTER_UID, 3);
+        ebml::put_uint(&mut outer, id::CHAPTER_TIME_START, 2_000_000_000);
+        // As wide as the source's end, which was larger.
+        ebml::put_elem(&mut outer, id::CHAPTER_TIME_END, &last.to_be_bytes()[2..]);
+        let mut inner = vec![];
+        ebml::put_uint(&mut inner, id::CHAPTER_UID, 4);
+        ebml::put_uint(&mut inner, id::CHAPTER_TIME_START, 3_000_000_000);
+        ebml::put_elem(&mut inner, id::CHAPTER_TIME_END, &last.to_be_bytes()[2..]);
+        ebml::put_elem(&mut outer, id::CHAPTER_ATOM, &sealed(&inner));
+        ebml::put_elem(&mut ed, id::CHAPTER_ATOM, &sealed(&outer));
+        let mut tail = vec![];
+        ebml::put_uint(&mut tail, id::CHAPTER_UID, 5);
+        ebml::put_uint(&mut tail, id::CHAPTER_TIME_START, 60_000_000_000);
+        ebml::put_elem(&mut tail, id::CHAPTER_TIME_END, &beyond.to_be_bytes()[2..]);
+        ebml::put_elem(&mut ed, id::CHAPTER_ATOM, &tail);
+        // A chapter of another file: its times are not this one's.
+        let mut linked = chapter(6, 0, Some(FAR));
+        ebml::put_elem(&mut linked, id::CHAPTER_SEGMENT_UID, &[7; 16]);
+        ebml::put_elem(&mut ed, id::CHAPTER_ATOM, &linked);
+        let mut out = vec![];
+        ebml::put_elem(&mut out, id::EDITION_ENTRY, &sealed(&ed));
+        out
+    };
+    let (mut job, _, side) = plain_job();
+    let mut f = side_file();
+    f.chapters = Some(edition(FAR, FAR));
+    job.side[0].source = f.to_bytes(&side);
+    let (out, _) = run(&job).unwrap();
+
+    // Every level-1 master's CRC-32 holds, and the SeekHead still finds
+    // each: the chapters kept their size.
+    let l = layout_of(&out, true);
+    let find = |want: u32| &l.level1.iter().find(|e| e.0 == want).unwrap().2;
+    let ticks = ebml::parse_float(&child(find(id::INFO), id::DURATION)).unwrap();
+    let duration = (ticks * uint(find(id::INFO), id::TIMESTAMP_SCALE) as f64) as u64;
+    assert!((3_000_000_000..5_000_000_000).contains(&duration), "{duration}");
+    assert_eq!(&find(id::CHAPTERS)[6..], edition(duration, 60_000_000_000));
+}
+
 #[test]
 fn every_level1_master_carries_a_crc32_that_detects_a_flipped_byte() {
     // An input whose Chapters already carry a CRC-32, as FFmpeg writes it.

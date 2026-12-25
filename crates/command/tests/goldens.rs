@@ -42,6 +42,7 @@ const EVERY_FILTER: &[&str] = &[
     "decimate",
     "settb",
     "setpts",
+    "fps",
 ];
 
 fn listing(without: &[&str]) -> Vec<String> {
@@ -882,9 +883,17 @@ fn expected(name: char) -> Vec<String> {
         let side = ["-strict", "experimental", "-avoid_negative_ts", "disabled", "-max_interleave_delta", "10000000", "-f", "matroska", "pipe:1"];
         assert!(v.ends_with(&side.map(String::from)));
         v.truncate(v.len() - side.len());
+    } else {
+        // No track's flags are named: the side output says so itself, or
+        // ffmpeg would flag the first track of a kind default.
+        let at = v.iter().rposition(|a| a == "-strict").unwrap();
+        v.splice(at..at, KEEP_FLAGS.map(String::from));
     }
     v
 }
+
+/// What a side output that names no track's flags says instead.
+const KEEP_FLAGS: [&str; 2] = ["-disposition:0", "+0"];
 
 #[test]
 fn every_pass_matches_the_old_composer_on_every_release_and_os() {
@@ -2103,6 +2112,8 @@ fn a_vulkan_pass_at_ten_bits_opens_one_device_for_decode_and_upload() {
         "0:1",
         "-c:0",
         "copy",
+        "-disposition:0",
+        "+0",
         "-strict",
         "experimental",
         "-avoid_negative_ts",
@@ -2903,6 +2914,7 @@ fn a_remux_pass_copies_every_stream_by_id_into_matroska() {
     for i in 0..6 {
         want.extend([format!("-c:{i}"), "copy".into()]);
     }
+    want.extend(KEEP_FLAGS.map(String::from));
     want.extend(REMUX_TAIL.map(String::from));
     for release in RELEASES {
         for os in OSES {
@@ -2952,6 +2964,7 @@ fn a_remux_pass_turns_lpcm_into_flac_and_copies_the_rest() {
         ]
         .map(String::from),
     );
+    want.extend(KEEP_FLAGS.map(String::from));
     want.extend(REMUX_TAIL.map(String::from));
     assert_eq!(c.argv, want);
     assert!(!c.argv.iter().any(|a| a.starts_with("-filter")), "no filter: ffmpeg converts the sample format itself");
@@ -2997,6 +3010,7 @@ fn a_remux_pass_reads_dvd_video_objects_as_a_program_stream() {
     for (i, codec) in ["copy", "copy", "flac", "copy", "copy"].into_iter().enumerate() {
         want.extend([format!("-c:{i}"), codec.into()]);
     }
+    want.extend(KEEP_FLAGS.map(String::from));
     want.extend(REMUX_TAIL.map(String::from));
     assert_eq!(c.argv, want);
     // The Blu-ray decoder is not the one it needs.
@@ -4126,6 +4140,34 @@ fn a_field_treatment_leads_the_video_filters() {
     assert_eq!(video_filter(&with(first, Some(2_834_667), 100)), format!("trim=start=2.651150,{ivtc},setpts=expr=360000+(N+28)*10010,trim=start=2.834667"));
     let spec = with(Fields::Deinterlace, None, 0);
     assert!(spec.fields_used().contains(&fields::FIELDS), "{:?}", spec.fields_used());
+    // Film's rate: every frame to its film frame's time, the trim on those
+    // times, then the rate stated, counted from the first frame kept.
+    let film = Fields::FilmRate { first_frame_us: 1_500_000 };
+    let snap = "settb=expr=1/240000,setpts=expr=360000+round((PTS-360000)/10010)*10010";
+    let rate = "setpts=expr=if(N\\,PREV_OUTPTS+10010\\,PTS-360000),fps=fps=24000/1001,settb=expr=1/240000,setpts=expr=PTS+360000";
+    assert_eq!(video_filter(&with(film, None, 0)), format!("{snap},{rate}"));
+    assert_eq!(video_filter(&with(film, Some(61_500_000), 5_900)), format!("{snap},trim=start=61.500000,{rate}"));
+    // Its field, and a measure's that asks for it, are a newer worker's to
+    // read; a measure that does not ask needs only the older one.
+    let named = |f: Fields| with(f, None, 0).fields_used();
+    assert_eq!(named(film), [fields::FIELDS, fields::FILM_RATE]);
+    assert_eq!(named(Fields::Measure { duration_us: 9, film_rate: true }), [fields::FIELDS, fields::FILM_RATE]);
+    assert_eq!(named(Fields::Measure { duration_us: 9, film_rate: false }), [fields::FIELDS]);
+}
+
+/// The read of every frame's time: the whole source, unseeked, each frame
+/// printed under a key of its own with nothing judged.
+#[test]
+fn the_read_of_every_frames_time_decodes_the_whole_source() {
+    let video = VideoEncode { fields: Some(Fields::Measure { duration_us: 60_000_000, film_rate: true }), ..video(VideoEncoder::X265) };
+    let spec = pass(SourceFormat::Matroska, 0, Some(video), vec![]);
+    let d = devices();
+    let ctx =
+        PassContext { input: Input::Link(URL), devices: &d, filters: Filters::Unknown, decoders: Default::default(), encoders: Default::default(), fork: None };
+    let c = translate_field_scan(&spec, &ctx, None, FieldRead::EveryTime).unwrap();
+    assert!(!c.argv.iter().any(|a| a == "-ss" || a == "-frames:v"), "{:?}", c.argv);
+    let vf = c.argv.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].as_str());
+    assert_eq!(vf, Some("metadata=mode=add:key=scryer.frame:value=1,metadata=mode=print:file=pipe\\\\:1:key=scryer.frame"));
 }
 
 /// A comparison's encode treats the copy's fields as the job's encode
@@ -4154,7 +4196,10 @@ fn a_comparison_treats_the_copys_fields() {
     assert!(!ivtc.copy.argv.iter().any(|a| a == "-vf"));
     let deinterlaced = compare_on(&with(Fields::Deinterlace), RELEASES[1], Os::Linux).unwrap();
     assert!(vf(&deinterlaced).starts_with("bwdif=mode=send_field:parity=auto:deint=all,"), "{}", vf(&deinterlaced));
-    let measure = with(Fields::Measure { duration_us: 600_000_000 });
+    // Film's rate changes no picture: the copy's own times stay.
+    let film = compare_on(&with(Fields::FilmRate { first_frame_us: 1_500_000 }), RELEASES[1], Os::Linux).unwrap();
+    assert!(!film.encode.argv.iter().any(|a| a.contains("setpts") || a.contains("fps=")), "{:?}", film.encode.argv);
+    let measure = with(Fields::Measure { duration_us: 600_000_000, film_rate: false });
     measure.validate().unwrap();
     assert_eq!(compare_on(&measure, RELEASES[1], Os::Linux).unwrap_err().code, codes::SPEC);
 }
@@ -4166,6 +4211,8 @@ fn a_field_treatment_refuses_what_it_cannot_do() {
         pass(SourceFormat::Matroska, seek_cs, Some(VideoEncode { fields: Some(fields), trim_us, ..video(VideoEncoder::X265) }), vec![])
     };
     let first = Fields::InverseTelecine { first_frame_us: 1_500_000 };
+    let film = Fields::FilmRate { first_frame_us: 1_500_000 };
+    linux(&with(film, Some(3_500_000), 197)).unwrap();
     let mut hardware = with(Fields::Deinterlace, None, 0);
     hardware.video.as_mut().unwrap().decode = hw(None);
     let cases: Vec<(PassSpec, &str)> = vec![
@@ -4177,15 +4224,22 @@ fn a_field_treatment_refuses_what_it_cannot_do() {
         // trim: 1.5 s + 1.83 s is after 2.65115 s.
         (with(first, Some(2_834_667), 183), codes::BOUNDS),
         (with(Fields::Unknown, None, 0), codes::SPEC),
+        // Film's rate: a seek without a trim, and one that may start past
+        // the frame its trim starts at.
+        (with(film, None, 100), codes::SPEC),
+        (with(film, Some(3_500_000), 198), codes::BOUNDS),
     ];
     for (i, (spec, code)) in cases.iter().enumerate() {
         assert_eq!(linux(spec).unwrap_err().code, *code, "case {i}: {spec:?}");
     }
     assert_ne!(linux(&hardware).unwrap_err().code, "", "a field treatment decodes in software");
     // A measure is resolved by the worker before the encode is written.
-    assert_eq!(linux(&with(Fields::Measure { duration_us: 60_000_000 }, None, 0)).unwrap_err().code, codes::SPEC);
+    assert_eq!(linux(&with(Fields::Measure { duration_us: 60_000_000, film_rate: false }, None, 0)).unwrap_err().code, codes::SPEC);
     // A build without the treatment's filters refuses it by name.
     let without = listing(&["fieldmatch"]);
     let r = run_with(&with(first, None, 0), RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
     assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("fieldmatch")));
+    let without = listing(&["fps"]);
+    let r = run_with(&with(film, None, 0), RELEASES[1], Os::Linux, Filters::Listed(&without)).unwrap_err();
+    assert_eq!((r.code, r.filter.as_deref()), (codes::FILTER, Some("fps")));
 }

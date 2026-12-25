@@ -15,6 +15,7 @@
 //! `Push::Recheck`; never per heartbeat.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -154,21 +155,14 @@ pub enum FieldReadStop {
 /// otherwise have none.
 const FIELD_READ_REAP: Duration = Duration::from_secs(10);
 
+/// How much of a field read's output is taken at a time.
+const FIELD_READ_PART: usize = 16 * 1024;
+
 /// The `metadata` print of one `scryer_transcode_command::translate_field_scan`
 /// or `scryer_transcode_command::translate_menu_text` command run to its
 /// end; at most `keep` bytes are kept and the rest dropped so ffmpeg never stalls on a full pipe. A read that
 /// ends early (the source ends) is kept: its counts say how far it got.
-///
-/// The read races `cancel` and `deadline`, checked first and in that
-/// order. Either ends ffmpeg: it is killed and waited for (within
-/// [`FIELD_READ_REAP`]) before this returns, so no read outlives its pass.
-/// Every branch of the race is cancel-safe: the token and the timer hold
-/// nothing, and the read's output is thrown away whenever it loses, since
-/// only a whole read is a sample.
-///
-/// A source served over the loopback answers only the ffmpeg its `route`
-/// names: this read's, from its start until the next read or the pass's
-/// ffmpeg takes the route over.
+/// It ends as [`field_read_to`] does.
 pub async fn field_read(
     ffmpeg: &Path,
     args: &[String],
@@ -177,6 +171,37 @@ pub async fn field_read(
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, FieldReadStop> {
+    let mut out = Vec::new();
+    field_read_to(ffmpeg, args, route, cancel, deadline, |print| {
+        out.extend_from_slice(&print[..print.len().min(keep.saturating_sub(out.len()))]);
+        ControlFlow::Continue(())
+    })
+    .await?;
+    Ok(out)
+}
+
+/// The output of one field read's command, given to `take` as it arrives,
+/// to its end or until `take` breaks: ffmpeg is then ended and the read is
+/// done.
+///
+/// The read races `cancel` and `deadline`, checked first and in that
+/// order. Either ends ffmpeg: it is killed and waited for (within
+/// [`FIELD_READ_REAP`]) before this returns, so no read outlives its pass.
+/// Every branch of the race is cancel-safe: the token and the timer hold
+/// nothing, and what `take` was given is thrown away whenever it loses,
+/// since only a whole read is a sample.
+///
+/// A source served over the loopback answers only the ffmpeg its `route`
+/// names: this read's, from its start until the next read or the pass's
+/// ffmpeg takes the route over.
+pub async fn field_read_to(
+    ffmpeg: &Path,
+    args: &[String],
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    mut take: impl FnMut(&[u8]) -> ControlFlow<()>,
+) -> Result<(), FieldReadStop> {
     if let Some(route) = route {
         route.starting();
     }
@@ -189,13 +214,16 @@ pub async fn field_read(
     let mut pipe = child.stdout.take();
     let ended = {
         let finish = async {
-            let mut out = Vec::new();
             if let Some(pipe) = pipe.as_mut() {
-                (&mut *pipe).take(keep as u64).read_to_end(&mut out).await?;
-                tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
+                let mut part = Vec::with_capacity(FIELD_READ_PART);
+                while pipe.read_buf(&mut part).await? > 0 {
+                    if take(&part).is_break() {
+                        return Ok(None);
+                    }
+                    part.clear();
+                }
             }
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>((status, out))
+            Ok::<_, std::io::Error>(Some(child.wait().await?))
         };
         tokio::select! {
             biased;
@@ -205,17 +233,18 @@ pub async fn field_read(
                 // A read that failed is no evidence of no frames.
                 // A source that stopped short made the read end early.
                 Ok(_) if route.is_some_and(|r| r.source_failed()) => Err(FieldReadStop::Failed(ProbeFailure::NoOutput)),
-                Ok((status, out)) if status.success() => Ok(out),
-                Ok(_) => Err(FieldReadStop::Failed(ProbeFailure::ExitedNonZero)),
+                Ok(None) => Ok(None),
+                Ok(Some(status)) if status.success() => Ok(Some(status)),
+                Ok(Some(_)) => Err(FieldReadStop::Failed(ProbeFailure::ExitedNonZero)),
                 Err(_) => Err(FieldReadStop::Failed(ProbeFailure::SpawnFailed)),
             },
         }
     };
-    if ended.is_err() {
+    if !matches!(ended, Ok(Some(_))) {
         let _ = child.start_kill();
         let _ = tokio::time::timeout(FIELD_READ_REAP, child.wait()).await;
     }
-    ended
+    ended.map(|_| ())
 }
 
 fn strings(v: &[&str]) -> Vec<String> {

@@ -108,7 +108,10 @@
 //!   it is missing, zero or repeated.
 //! - Title, Chapters and Attachments, from the first side piece (or the
 //!   first segment when there is no side stream, or the side piece has
-//!   none). Attachment data is streamed, not held.
+//!   none). Attachment data is streamed, not held. A chapter end past the
+//!   file's own Duration is brought back to it, or to that chapter's start
+//!   when the start is later; an end within the file, and a chapter that
+//!   names none, stay as they are. No chapter is dropped.
 //! - Tags from the first segment and first side piece, with track targets
 //!   moved to the output uids; per-run statistics on track tags (DURATION,
 //!   BPS, NUMBER_OF_FRAMES, NUMBER_OF_BYTES, `_STATISTICS_*`) are dropped
@@ -126,8 +129,8 @@
 //!   its own, over the bytes it writes (see the audit below). A CRC-32 in
 //!   an input's Chapters, Tags or Attachments is dropped, never copied
 //!   beside the new one; one inside a nested master that is copied whole
-//!   (a chapter atom, say) stays, and still matches the unchanged bytes it
-//!   covers.
+//!   (a chapter atom, say) stays, and still matches the bytes it covers:
+//!   it is made again where a chapter end in it was brought back.
 //! - The inputs' Cues and SeekHead (rebuilt).
 //! - Audio blocks are never indexed: an output without video and without
 //!   subtitles has no Cues.
@@ -172,7 +175,7 @@
 //! | Lacing | never (FlagLacing 0) | `LACING_AUTO` for tracks that allow it | lace bits and laced frames copied unparsed; the ledger counts blocks |
 //! | Cues | `mkv_write_packet_internal` and `mkv_add_cuepoint`: video key frames, subtitle blocks with CueDuration, audio only without video (one per cluster); `mkv_assemble_cues`: CueTime, CueTrack, CueClusterPosition, CueRelativePosition, CueDuration, same-time entries in one CuePoint; after the clusters | `add_to_cues_maybe` with `CUE_STRATEGY_IFRAMES` for video and subtitles, `CUE_STRATEGY_SPARSE` (0.5 s) for audio without video; `cues_c::postprocess_cues` sets CueRelativePosition and, for subtitles (`wants_cue_duration`), CueDuration; after the clusters | video key frames and subtitle blocks with CueDuration, the same fields, same-time entries in one CuePoint, after the clusters. Audio is never indexed: a transcode always has video |
 //! | Tags | `mkv_write_tags`: stream metadata plus a DURATION per track, reserved and patched | `set_track_statistics_tags`: BPS, DURATION, NUMBER_OF_FRAMES, NUMBER_OF_BYTES and `_STATISTICS_*` per track | the inputs' tags with targets moved; their per-run statistics dropped and one measured DURATION per track written (FFmpeg's set) |
-//! | Chapters, Attachments | before the clusters (`mkv_write_chapters`, `mkv_write_attachments`) | Attachments before the clusters; Chapters in a placeholder Void | both before the clusters, copied from the first side piece |
+//! | Chapters, Attachments | before the clusters (`mkv_write_chapters`, `mkv_write_attachments`) | Attachments before the clusters; Chapters in a placeholder Void | both before the clusters, copied from the first side piece; Chapters written again at the end when a chapter end was past the Duration |
 //! | CRC-32 | in every level-1 master (`start_ebml_master_crc32` reserves 6 bytes as the first child; `end_ebml_master_crc32` stores `av_crc(AV_CRC_32_IEEE_LE, UINT32_MAX, ...) ^ UINT32_MAX` over every payload byte after it, little-endian with `AV_WL32`); option `write_crc32`, on by default, off for WebM. The demuxer skips CRC-32 elements without checking them (`ebml_parse`) | none by default (libebml `bChecksumUsedByDefault` is false); when used, `EbmlMaster::RenderData` puts it first and `EbmlCrc32::FillCRC32` covers the rest of the payload with the same IEEE CRC (`CRC32_NEGL` start and final XOR), and `EbmlMaster::VerifyChecksum` checks it on request | FFmpeg's: first child of SeekHead, Info, Tracks, Chapters, Attachments, every Cluster, Cues and Tags, the same CRC (crc-turbo's CRC-32/ISO-HDLC) over the same bytes, stored little-endian. Clusters and Attachments are streamed: the CRC runs over the bytes as they are written and is patched with the size; an AttachedFile's head, patched after its data, joins the running CRC by CRC combination. Info is rewritten whole when its Duration is known. Input CRC-32s are not verified, as neither reference does by default |
 //! | Size widths | minimal (elements built in dynamic buffers) | minimal (libebml `CodedSizeLength`) | minimal, except Segment, Cluster, Attachments and AttachedFile sizes: 8 bytes, patched after the payload is written, so nothing is buffered |
 //! | Live or pipe output | unknown-size Segment and Clusters, no Cues, 32 KiB and 1 s clusters | seekable output only | seekable output only (`Write + Seek`) |

@@ -10,18 +10,21 @@
 //! ([`translate_field_scan`], [`next_spans`]) and classified; the treated
 //! encodes are counted; and an inverse telecine resumed part way makes the
 //! same frames, at the same times, as one run from the start.
+//!
+//! Soft telecines ([`soft_telecine`]) have every frame's time read too, and
+//! go to film's rate or keep their own times.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use scryer_transcode_command::field_scan::{FieldClass, FieldScan, SpanVerdict, next_spans, read_span};
+use scryer_transcode_command::field_scan::{FieldClass, FieldScan, FilmRateOutcome, FilmTimes, KeptTimes, SpanVerdict, next_spans, read_span};
 use scryer_transcode_command::{
     BitDepth, Decode, FieldRead, Fields, Filters, Input, PassContext, PassSpec, Refusal, Source, SourceFormat, VideoEncode, telecine_resume,
     translate_field_scan,
 };
 use scryer_transcode_testcore::fixture::{
-    ffmpeg_under_test, filters, local_argv, mkv_blocks, moving_picture, mpeg2_fields, quality, require, run_fixture, run_under_test, temp,
-    video_encoder_under_test,
+    Stretch, ffmpeg_under_test, filters, local_argv, mkv_blocks, moving_picture, mpeg2_fields, quality, require, run_fixture, run_under_test, soft_telecine,
+    temp, video_encoder_under_test,
 };
 
 const SIZE: &str = "320x240";
@@ -150,9 +153,10 @@ fn field_read(src: &Path, spec: &PassSpec, read: FieldRead) -> Result<Vec<u8>, R
     Ok(out.stdout)
 }
 
-/// The samples of a source as the worker reads them.
+/// The samples of a source as the worker reads them for a pass that asks
+/// for film's rate.
 fn measure(src: &Path, duration_us: u64) -> FieldScan {
-    let spec = pass(0, video(Some(Fields::Measure { duration_us })));
+    let spec = pass(0, video(Some(Fields::Measure { duration_us, film_rate: true })));
     let first = read_span(0, &field_read(src, &spec, FieldRead::FirstFrame).unwrap()).first_frame_us;
     let mut spans = Vec::new();
     loop {
@@ -164,7 +168,13 @@ fn measure(src: &Path, duration_us: u64) -> FieldScan {
             spans.push(read_span(start_us, &field_read(src, &spec, FieldRead::Span { start_us }).unwrap()));
         }
     }
-    FieldScan::of(first, spans)
+    let mut scan = FieldScan::of(first, spans);
+    if scan.class == FieldClass::SoftTelecine {
+        let mut times = FilmTimes::new(first.expect("a first frame"));
+        let _ = times.push(&field_read(src, &spec, FieldRead::EveryTime).unwrap());
+        scan.film_rate = Some(times.finish());
+    }
+    scan
 }
 
 /// The decoded pictures of a source, one hash each, by the fixture ffmpeg.
@@ -232,6 +242,8 @@ fn sources_are_classified_by_their_samples() {
         let scan = measure(&src, 120_000_000);
         assert_eq!(scan.class, want, "{name}: {:?}", scan.spans);
         assert_eq!(scan.first_frame_us, Some(0), "{name}");
+        // Asking for film's rate changes nothing for any of them.
+        assert_eq!((scan.film_rate, scan.treatment()), (None, want.treatment(Some(0))), "{name}");
         match name {
             // The still stretch reads as no evidence, not as progressive.
             "telecine-still" | "interlaced-still" => {
@@ -382,6 +394,113 @@ fn a_resumed_treatment_makes_the_frames_of_an_unbroken_one() {
             let first_ms = times[0];
             assert!(first_ms as u64 * 1000 + 1000 >= trim_us, "{name} resumed at {trim_us} µs starts at {first_ms} ms");
         }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Film's rate only where every frame of the source allows it: the samples
+/// of all but one of these say soft telecine, and the frames between the
+/// samples decide.
+#[test]
+#[cfg_attr(
+    not(all(fixture_has = "mpeg2video", under_test_filter = "idet", under_test_filter = "metadata")),
+    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and idet and metadata in the ffmpeg under test"
+)]
+fn a_soft_telecine_goes_to_films_rate_when_every_frame_fits() {
+    require(&["mpeg2video"], &[]);
+    let dir = temp("fields-soft");
+    let film = Stretch::film;
+    let kept = |why, frame| Some(FilmRateOutcome::Kept { why, frame: Some(frame) });
+    let soft = FieldClass::SoftTelecine;
+    // About 100 s each, sampled as if 60 s long: no span reads past 67 s,
+    // and the odd ones break at 75.
+    let cases = [
+        ("throughout", vec![film(2_400)], soft, Some(FilmRateOutcome::Applied)),
+        // The cadence starts again at a join: 3 fields twice running.
+        ("join", vec![film(1_801), film(599)], soft, Some(FilmRateOutcome::Applied)),
+        // A second of 30000/1001 video: its third frame on is too early.
+        ("video-between", vec![film(1_800), Stretch::video(30), film(570)], soft, kept(KeptTimes::OffRate, 1_803)),
+        // A frame 5 fields late after a cut.
+        ("gap", vec![film(1_800), film(600).after(5)], soft, kept(KeptTimes::UnevenStep, 1_800)),
+        // Half film, half video: not a soft telecine at all.
+        ("hybrid", vec![film(1_200), Stretch::video(1_500)], FieldClass::Progressive, None),
+    ];
+    for (name, stretches, class, film_rate) in cases {
+        let src = soft_telecine(&dir, name, &stretches);
+        let scan = measure(&src, 60_000_000);
+        assert_eq!(scan.class, class, "{name}: {:?}", scan.spans);
+        assert_eq!(scan.film_rate, film_rate, "{name}");
+        let want = (film_rate == Some(FilmRateOutcome::Applied)).then_some(Fields::FilmRate { first_frame_us: 1_500_000 });
+        assert_eq!(scan.treatment(), want, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Film's rate gives every frame once, one film frame apart, and the file
+/// says so; a run resumed part way gives the same frames the same times.
+#[test]
+#[cfg_attr(
+    not(all(
+        fixture_has = "mpeg2video",
+        under_test_video,
+        under_test_filter = "settb",
+        under_test_filter = "setpts",
+        under_test_filter = "fps",
+        under_test_filter = "trim",
+        under_test_muxer = "framemd5"
+    )),
+    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and a video encoder, settb, setpts, fps, trim and the framemd5 muxer in the ffmpeg under test"
+)]
+fn films_rate_keeps_every_frame_in_even_steps_and_resumes_the_same() {
+    require(&["mpeg2video"], &[]);
+    let dir = temp("fields-film-rate");
+    let first_us = 1_500_000;
+    let make = || video(Some(Fields::FilmRate { first_frame_us: first_us }));
+    let film = Stretch::film;
+    let joined = soft_telecine(&dir, "joined", &[film(301), film(419)]);
+    // The same with its last frame shown for 3 s.
+    let held = dir.join("held.mkv");
+    let hold = "setts=pts=PTS:dts=DTS:duration='if(eq(N,719),3/TB,DURATION)'";
+    run_fixture(&s(&["-copyts", "-i", &joined.display().to_string(), "-c", "copy", "-bsf:v", hold, &held.display().to_string()]));
+
+    for src in [&joined, &held] {
+        let t = encode(src, &pass(0, make()), "fields-film");
+        assert_eq!(t.len(), 720);
+        for (n, ms) in t.iter().enumerate() {
+            let want = (first_us + n as u64 * FILM_NUM / FILM_DEN + 500) / 1000;
+            assert!((*ms - want as i64).abs() <= 1, "frame {n} at {ms} ms, want {want}");
+        }
+    }
+
+    // The rate the encode states: DefaultDuration, in ns. Untreated, the
+    // source's own is stated.
+    let stated = |fields: Option<Fields>| {
+        let out = temp("fields-film-stated");
+        run_under_test(&local_argv(&pass(0, video(fields)), &joined, &out, &out.join("side.mkv")));
+        let segment = std::fs::read(out.join("v0000.mkv")).unwrap();
+        let _ = std::fs::remove_dir_all(&out);
+        let at = segment.windows(4).position(|w| w == [0x23, 0xE3, 0x83, 0x84]).expect("a DefaultDuration") + 4;
+        u32::from_be_bytes(segment[at..at + 4].try_into().unwrap())
+    };
+    assert_eq!(stated(Some(Fields::FilmRate { first_frame_us: first_us })), 41_708_333);
+    assert_eq!(stated(None), 33_366_666);
+
+    let whole = graph_frames(&joined, &pass(0, make()));
+    let whole_times = encode(&joined, &pass(0, make()), "fields-film-whole");
+    assert_eq!(whole.len(), 720);
+    // On a film frame's time, between two, near the start, across the join
+    // and near the end.
+    for trim_us in [first_us + 240 * FILM_NUM / FILM_DEN, first_us + 10_123_457, first_us + 40_000, first_us + 12_560_000, first_us + 29_500_000] {
+        let mut v = make();
+        v.trim_us = Some(trim_us);
+        let resumed = pass(seek_before(first_us, trim_us), v);
+        let part = graph_frames(&joined, &resumed);
+        assert!(!part.is_empty(), "resumed at {trim_us} µs made nothing");
+        assert_eq!(part[..], whole[whole.len() - part.len()..], "resumed at {trim_us} µs");
+        let times = encode(&joined, &resumed, "fields-film-part");
+        assert_eq!(times[..], whole_times[whole_times.len() - times.len()..], "resumed at {trim_us} µs");
+        assert!(times[0] as u64 * 1000 + 1000 >= trim_us, "resumed at {trim_us} µs starts at {} ms", times[0]);
+        assert!((times[0] as u64 * 1000) < trim_us + FILM_NUM / FILM_DEN + 1000, "resumed at {trim_us} µs starts at {} ms", times[0]);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

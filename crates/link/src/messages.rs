@@ -910,7 +910,8 @@ pub struct PassReport {
     pub carried: Option<Vec<u32>>,
     /// With a pass that measured its source's fields before it ran
     /// (`Fields::Measure`): what the samples showed, and so the treatment
-    /// the pass took. `None` for other passes and for a pass that ended
+    /// the pass took; its `film_rate` says whether a soft telecine went to
+    /// film's rate, for a pass that asked. `None` for other passes and for a pass that ended
     /// before the samples were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,

@@ -184,6 +184,123 @@ pub fn mpeg2_fields(progressive: bool) -> Vec<String> {
     args.into_iter().map(str::to_string).collect()
 }
 
+/// How a stretch of a soft telecine's frames is paced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// Film: 3 and 2 fields in turn, 3 first.
+    Film,
+    /// 30000/1001 video: 2 fields each.
+    Video,
+}
+
+/// A stretch of [`soft_telecine`].
+#[derive(Debug, Clone, Copy)]
+pub struct Stretch {
+    pub frames: usize,
+    pub pace: Pace,
+    /// Fields of nothing before its first frame.
+    pub gap: usize,
+}
+
+impl Stretch {
+    pub fn film(frames: usize) -> Stretch {
+        Stretch { frames, pace: Pace::Film, gap: 0 }
+    }
+
+    pub fn video(frames: usize) -> Stretch {
+        Stretch { frames, pace: Pace::Video, gap: 0 }
+    }
+
+    pub fn after(self, gap: usize) -> Stretch {
+        Stretch { gap, ..self }
+    }
+
+    fn fields(&self, i: usize) -> usize {
+        if self.pace == Pace::Film && i.is_multiple_of(2) { 3 } else { 2 }
+    }
+}
+
+/// A soft telecine as MPEG-2 in Matroska, its first frame at 1.5 s:
+/// progressive pictures coded as a 30000/1001 stream, each shown for the 2
+/// or 3 fields its `repeat_first_field` flag says, and timed so. No encoder
+/// here writes the flags, so they are set in the coded stream: its sequence
+/// at 30000/1001 and not progressive only, and each picture's
+/// `top_field_first` and `repeat_first_field`. No B-pictures, so coded order
+/// is shown order. 256 lines: a sequence that is not progressive only codes
+/// its height in 32s.
+pub fn soft_telecine(dir: &Path, name: &str, stretches: &[Stretch]) -> PathBuf {
+    let frames: usize = stretches.iter().map(|s| s.frames).sum();
+    let plain = dir.join(format!("{name}.plain.m2v"));
+    let flagged = dir.join(format!("{name}.m2v"));
+    let out = dir.join(format!("{name}.mkv"));
+    let graph = format!("{},trim=end_frame={frames},format=yuv420p", moving_picture("320x256", "24000/1001"));
+    let mut args: Vec<String> = ["-f", "lavfi", "-i", &graph].map(String::from).to_vec();
+    args.extend(mpeg2_fields(true));
+    args.extend(["-bf", "0", "-f", "mpeg2video", &plain.display().to_string()].map(String::from));
+    run_fixture(&args);
+
+    let mut coded = std::fs::read(&plain).unwrap();
+    let mut top = true;
+    let mut flags = stretches.iter().flat_map(|s| (0..s.frames).map(|i| s.fields(i) == 3)).map(|repeat| {
+        let first = top;
+        top ^= repeat;
+        (first, repeat)
+    });
+    let mut pictures = 0;
+    let mut at = 0;
+    while let Some(i) = coded[at..].windows(3).position(|w| w == [0, 0, 1]).map(|i| at + i + 3) {
+        match (coded[i], coded[i + 1] >> 4) {
+            // The sequence header's frame_rate_code: 30000/1001.
+            (0xB3, _) => coded[i + 4] = (coded[i + 4] & 0xF0) | 4,
+            // The sequence extension's progressive_sequence.
+            (0xB5, 1) => coded[i + 2] &= !0x08,
+            // The picture coding extension's top_field_first and
+            // repeat_first_field.
+            (0xB5, 8) => {
+                let (first, repeat) = flags.next().expect("a flag for each picture");
+                coded[i + 4] = (coded[i + 4] & !0x82) | if first { 0x80 } else { 0 } | if repeat { 0x02 } else { 0 };
+                pictures += 1;
+            }
+            _ => {}
+        }
+        at = i;
+    }
+    assert_eq!(pictures, frames, "every picture has its flags");
+    std::fs::write(&flagged, coded).unwrap();
+
+    // Each frame's time in fields, by its number.
+    let (mut before, mut fields) = (0, 0);
+    let mut time = String::new();
+    for s in stretches {
+        fields += s.gap;
+        let i = format!("(N-{before})");
+        let own = match s.pace {
+            Pace::Film => format!("floor((5*{i}+1)/2)"),
+            Pace::Video => format!("2*{i}"),
+        };
+        time += &format!("+gte(N,{before})*lt(N,{})*({fields}+{own})", before + s.frames);
+        before += s.frames;
+        fields += (0..s.frames).map(|i| s.fields(i)).sum::<usize>();
+    }
+    run_fixture(
+        &[
+            "-f",
+            "mpegvideo",
+            "-framerate",
+            "30000/1001",
+            "-i",
+            &flagged.display().to_string(),
+            "-c",
+            "copy",
+            "-bsf:v",
+            &format!("setts=ts='(90000+1001*(0{time}))/60000/TB'"),
+            &out.display().to_string(),
+        ]
+        .map(String::from),
+    );
+    out
+}
+
 /// Run the fixture ffmpeg; panics with its log on failure.
 pub fn run_fixture(args: &[String]) {
     run_with(fixture_ffmpeg(), "fixture", args)

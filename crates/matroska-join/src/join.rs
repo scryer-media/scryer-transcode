@@ -413,6 +413,7 @@ fn join_keeping<S: InputSource, W: Write + Seek, K: Kept>(
     let mut buf = vec![];
     ebml::put_master_crc(&mut buf, id::TRACKS, &tracks_payload);
     w.put(&buf)?;
+    let chapters_at = w.pos;
     if let Some(c) = chapters {
         seeks.push((id::CHAPTERS, w.pos - seg0_at));
         let mut buf = vec![];
@@ -618,6 +619,16 @@ fn join_keeping<S: InputSource, W: Write + Seek, K: Kept>(
     let mut buf = vec![];
     ebml::put_master_crc(&mut buf, id::INFO, &info);
     w.patch(info_at, &buf)?;
+    // A source's last chapter may end after its last packet does; readers
+    // would report a chapter longer than the file.
+    if let Some(mut c) = chapters.cloned()
+        && duration_ticks > 0.0
+        && ebml::clamp_chapter_ends(&mut c, (duration_ticks * scale as f64) as u64)
+    {
+        let mut buf = vec![];
+        ebml::put_master_crc(&mut buf, id::CHAPTERS, &c);
+        w.patch(chapters_at, &buf)?;
+    }
     w.patch(seg0_at, &seek_head(&seeks))?;
     w.w.flush().map_err(out_err)?;
 

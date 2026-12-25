@@ -2573,12 +2573,14 @@ impl Worker {
         // runs with the treatment they show.
         let measured;
         let spec = match spec.video.as_ref().and_then(|v| v.fields) {
-            Some(scryer_transcode_command::Fields::Measure { duration_us }) => {
+            Some(scryer_transcode_command::Fields::Measure { duration_us, film_rate }) => {
                 let route = match &source {
                     PassSource::Link { route, .. } => Some(route),
                     PassSource::Mapped(_) => None,
                 };
-                let scan = measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan);
+                let film_times = film_rate.then_some(self.cfg.timeouts.film_times);
+                let scan =
+                    measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan, film_times);
                 let scan = match h.source.cache() {
                     Some(cache) => cache.confirming_nothing(scan).await,
                     None => scan.await,
@@ -2618,6 +2620,7 @@ impl Worker {
             | Some(
                 scryer_transcode_command::Fields::Deinterlace
                 | scryer_transcode_command::Fields::InverseTelecine { .. }
+                | scryer_transcode_command::Fields::FilmRate { .. }
                 | scryer_transcode_command::Fields::Unknown,
             ) => spec,
         };
@@ -3433,6 +3436,10 @@ async fn read_menu_text(
 /// them within `bound` together. A cancel of `cancel` (the job's token, a
 /// child of the worker's shutdown) ends the running read's ffmpeg and the
 /// scan at once ([`probe::field_read`]).
+///
+/// With `film_times`, a pass that asks for film's rate: a source its samples
+/// show to be a soft telecine then has every frame's time read
+/// ([`film_rate`]), within that bound.
 #[allow(clippy::too_many_arguments)]
 async fn measure_fields(
     ffmpeg: &Path,
@@ -3443,9 +3450,10 @@ async fn measure_fields(
     route: Option<&crate::loopback::RouteHandle>,
     cancel: &CancellationToken,
     bound: Duration,
+    film_times: Option<Duration>,
 ) -> Result<scryer_transcode_command::field_scan::FieldScan, Measured> {
     use scryer_transcode_command::FieldRead;
-    use scryer_transcode_command::field_scan::{FieldScan, next_spans, read_span};
+    use scryer_transcode_command::field_scan::{FieldClass, FieldScan, next_spans, read_span};
     let deadline = tokio::time::Instant::now() + bound;
     let run = |read: FieldRead| async move {
         let c = scryer_transcode_command::translate_field_scan(spec, ctx, muxers, read).map_err(Measured::Refused)?;
@@ -3462,7 +3470,45 @@ async fn measure_fields(
             spans.push(read_span(start_us, &run(FieldRead::Span { start_us }).await?));
         }
     }
-    Ok(FieldScan::of(first_frame_us, spans))
+    let mut scan = FieldScan::of(first_frame_us, spans);
+    if let (Some(bound), FieldClass::SoftTelecine) = (film_times, scan.class) {
+        scan.film_rate = Some(film_rate(ffmpeg, spec, ctx, muxers, first_frame_us, route, cancel, bound).await?);
+    }
+    Ok(scan)
+}
+
+/// Whether a soft telecine goes to film's rate: one read of every frame's
+/// time, ended at the first that does not fit
+/// ([`scryer_transcode_command::field_scan::FilmTimes`]). A read that does
+/// not finish within `bound` keeps the source's times, as a frame that does
+/// not fit does; one that fails, fails the pass as a sample's does. A
+/// comparison is not read: it keeps its copy's times.
+#[allow(clippy::too_many_arguments)]
+async fn film_rate(
+    ffmpeg: &Path,
+    spec: &guard::PassSpec,
+    ctx: &PassContext<'_>,
+    muxers: Option<&[String]>,
+    first_frame_us: Option<u64>,
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    bound: Duration,
+) -> Result<scryer_transcode_command::field_scan::FilmRateOutcome, Measured> {
+    use scryer_transcode_command::field_scan::{FilmRateOutcome, FilmTimes, KeptTimes};
+    if spec.kind == PassKind::Compare {
+        return Ok(FilmRateOutcome::kept(KeptTimes::Comparison));
+    }
+    let Some(first_frame_us) = first_frame_us else {
+        return Ok(FilmRateOutcome::kept(KeptTimes::NoFirstFrame));
+    };
+    let c = scryer_transcode_command::translate_field_scan(spec, ctx, muxers, scryer_transcode_command::FieldRead::EveryTime).map_err(Measured::Refused)?;
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut times = FilmTimes::new(first_frame_us);
+    match probe::field_read_to(ffmpeg, &c.argv, route, cancel, deadline, |print| times.push(print)).await {
+        Ok(()) => Ok(times.finish()),
+        Err(probe::FieldReadStop::OutOfTime) => Ok(FilmRateOutcome::kept(KeptTimes::OutOfTime)),
+        Err(stop) => Err(stop.into()),
+    }
 }
 
 #[cfg(test)]
