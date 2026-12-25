@@ -343,7 +343,7 @@ async fn the_first_key_is_kept_and_a_worker_with_another_is_refused() {
     let refused = tokio::time::timeout(LIMIT, core.serve_stream(io)).await.expect("the handshake ends").expect_err("another key is refused");
     assert_eq!(refused.kind(), scryer_transcode_link::ErrorKind::WorkerUnknown);
     let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the refused worker ends").unwrap();
-    assert_eq!(status.code(), Some(exit::FAILURE.into()), "a refused worker says it failed");
+    assert_eq!(status.code(), Some(exit::REFUSED.into()), "a refused worker says so");
 
     // The first key is still taken.
     let mut child = start(&core, &dir, &ffmpeg);

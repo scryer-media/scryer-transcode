@@ -87,16 +87,36 @@ pub enum StartFailure {
     StateUnusable,
     ScratchUnusable,
     ScratchLocked,
+    /// No enrolment is saved and none was given.
+    NotEnrolled,
+    /// The core refused this worker, and dialling again changes nothing.
+    Refused,
+    /// The core is not the one this worker is enrolled with.
+    CoreNotTrusted,
 }
 
 impl StartFailure {
     /// The exit code for it.
     pub fn exit_code(self) -> u8 {
-        use scryer_transcode_link::exit;
+        use scryer_transcode_link::exit::ExitReason;
         match self {
-            Self::StateUnusable => exit::STATE_UNUSABLE,
-            Self::ScratchUnusable => exit::SCRATCH_UNUSABLE,
-            Self::ScratchLocked => exit::SCRATCH_LOCKED,
+            Self::StateUnusable => ExitReason::StateUnusable,
+            Self::ScratchUnusable => ExitReason::ScratchUnusable,
+            Self::ScratchLocked => ExitReason::ScratchLocked,
+            Self::NotEnrolled => ExitReason::NotEnrolled,
+            Self::Refused => ExitReason::Refused,
+            Self::CoreNotTrusted => ExitReason::CoreNotTrusted,
+        }
+        .code()
+    }
+
+    /// `e`, marked with how it ends the worker when the link says dialling
+    /// again changes nothing.
+    fn mark_final(e: anyhow::Error) -> anyhow::Error {
+        match e.downcast_ref::<LinkError>().map(LinkError::kind).filter(|k| k.is_final()) {
+            Some(k) if k.is_refusal_code() => e.context(Self::Refused),
+            Some(_) => e.context(Self::CoreNotTrusted),
+            None => e,
         }
     }
 
@@ -112,6 +132,9 @@ impl std::fmt::Display for StartFailure {
             Self::StateUnusable => "state folder",
             Self::ScratchUnusable => "scratch folder",
             Self::ScratchLocked => "the scratch folder is in use by another worker process",
+            Self::NotEnrolled => "not enrolled: give the enrolment string from the core",
+            Self::Refused => "the core refused this worker",
+            Self::CoreNotTrusted => "the core is not the one this worker is enrolled with",
         })
     }
 }
@@ -168,7 +191,7 @@ mod kept;
 mod kept_source;
 mod kept_title;
 mod keys;
-mod makemkv_key;
+pub(crate) mod makemkv_key;
 mod menu_pages;
 mod menu_work;
 mod optical;
@@ -371,9 +394,11 @@ pub struct Worker {
     key_set: Mutex<Option<keys::KeySet>>,
     /// The names of the key files verified in this process.
     key_verified: Mutex<HashSet<String>>,
-    /// The worker's MakeMKV home holding a key it wrote, given to the
-    /// MakeMKV reader.
+    /// The worker's MakeMKV home holding a key it wrote, or the registry
+    /// that does, given to the MakeMKV reader.
     makemkv_keyed: scryer_transcode_optical::reader::makemkv::KeyHome,
+    /// The key in the account's registry, where MakeMKV takes it from there.
+    makemkv_registry: Option<Arc<makemkv_key::RegistryKey>>,
     /// The MakeMKV key Scryer handed, while it is taken.
     makemkv_handed: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
     /// The last MakeMKV key push not yet taken (`Some(None)` a
@@ -618,11 +643,19 @@ impl Worker {
             write_at: now,
         };
         let handed_keys = scryer_transcode_optical::reader::freemkv::HandedKeys::default();
-        let makemkv_keyed = scryer_transcode_optical::reader::makemkv::KeyHome::default();
+        let makemkv_registry = match cfg.optical.makemkv_key_place() {
+            makemkv_key::KeyPlace::Registry(store) => Some(Arc::new(makemkv_key::RegistryKey::new(cfg.state.clone(), store))),
+            makemkv_key::KeyPlace::Home | makemkv_key::KeyPlace::Nowhere => None,
+        };
+        let makemkv_keyed = match &makemkv_registry {
+            Some(registry) => scryer_transcode_optical::reader::makemkv::KeyHome::in_registry(registry.clone()),
+            None => scryer_transcode_optical::reader::makemkv::KeyHome::default(),
+        };
         let me = Arc::new(Self {
             inventory: optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed),
             handed_keys,
             makemkv_keyed,
+            makemkv_registry,
             makemkv_handed: Mutex::new(None),
             makemkv_pending: Mutex::new(None),
             makemkv_key_now: Notify::new(),
@@ -838,7 +871,7 @@ impl Worker {
         // worker with the saved enrolment left as it was.
         let given = self.cfg.enrol.as_ref().map(|s| (s, state::enrol_mac(&id, s)));
         let mut pending = match (&core, given) {
-            (None, None) => bail!("not enrolled: give the enrolment string from the core"),
+            (None, None) => return Err(StartFailure::NotEnrolled.into()),
             (Some(_), None) => None,
             (Some(_), Some((_, mac))) if saved_mac.as_deref().is_none_or(|m| scryer_transcode_link::crypto::secret_eq(m.as_bytes(), mac.as_bytes())) => {
                 self.log.info("worker::link", "already enrolled with this enrolment string: it is ignored");
@@ -876,7 +909,7 @@ impl Worker {
                     let addr = self.cfg.core.clone().unwrap_or_else(|| addr.clone());
                     self.dial(&addr, &id, &CorePin::Key(public.clone()), None).await
                 }
-                (None, None) => unreachable!("checked above"),
+                (None, None) => return Err(StartFailure::NotEnrolled.into()),
             };
             if let Some((_, mac)) = &pending
                 && let Some(s) = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?
@@ -913,7 +946,7 @@ impl Worker {
                         Some(le) if le.is_final() => {
                             self.log.with(Level::Error, "worker::link", format!("the core refused this worker: {}", le.detail()), fields);
                             self.stopping().await;
-                            return Err(e);
+                            return Err(StartFailure::mark_final(e));
                         }
                         Some(le) if matches!(le.kind(), ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew) => {
                             wait = self.cfg.intervals.refused_retry;
@@ -983,7 +1016,7 @@ impl Worker {
         let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Some(""), None).await;
         self.shutdown.cancel();
         self.stopping().await;
-        r.map(|_| ())
+        r.map(|_| ()).map_err(StartFailure::mark_final)
     }
 
     /// At shutdown with no connection up: let the passes end (each reports

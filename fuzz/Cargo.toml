@@ -185,3 +185,10 @@ path = "fuzz_targets/dvd_sectors.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "worker_config"
+path = "fuzz_targets/worker_config.rs"
+test = false
+doc = false
+bench = false

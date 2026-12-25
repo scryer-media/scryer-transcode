@@ -2,6 +2,7 @@
 //! here, with its default; nothing is read from test-only environment
 //! variables.
 
+use crate::worker::makemkv_key::KeyPlace;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -110,6 +111,9 @@ impl Default for Intervals {
     }
 }
 
+/// The synthetic drive's readers, for tests that configure them.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::java_files::JavaFiles;
 /// A synthetic disc with a menu, for tests that read one.
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::menu_fixture;
@@ -117,9 +121,6 @@ pub use scryer_transcode_optical::menu_fixture;
 /// configure it.
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
-/// The synthetic drive's readers, for tests that configure them.
-#[cfg(any(test, feature = "optical-fake"))]
-pub use scryer_transcode_optical::java_files::JavaFiles;
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeReader};
 
@@ -139,11 +140,13 @@ pub struct OpticalConfig {
     /// ([`crate::discover::makemkv`]).
     pub makemkv: Option<PathBuf>,
     /// `--makemkv-registered`: the operator states a MakeMKV registration is
-    /// present, where the worker cannot detect one (macOS and Windows).
+    /// present, where the worker finds none it can tell (macOS, and Windows
+    /// with no key in the registry).
     pub makemkv_registered: bool,
     /// `SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`: the
-    /// operator's MakeMKV registration key, checked. Wins over the
-    /// registration in MakeMKV's own settings and over a key Scryer hands.
+    /// operator's MakeMKV registration key, checked. Wins over a key Scryer
+    /// hands, and on Linux over the registration in MakeMKV's own settings;
+    /// on Windows it replaces no registration the operator made.
     /// Its `Debug` shows no key.
     pub makemkv_key: Option<scryer_transcode_link::keys::MakeMkvKey>,
     /// `--optical-keep-menu`: a development aid, off without it. The files
@@ -173,17 +176,43 @@ pub struct OpticalConfig {
     /// in place of the platform's answer ([`OpticalConfig::makemkv_takes_key`]).
     #[cfg(test)]
     pub makemkv_takes_key_here: Option<bool>,
+    /// Test control: a stand-in for the Windows registry.
+    #[cfg(test)]
+    pub(crate) makemkv_registry_here: Option<std::sync::Arc<dyn crate::worker::makemkv_key::KeyStore>>,
 }
 
 impl OpticalConfig {
-    /// Whether MakeMKV on this platform takes its key from a settings file
-    /// the worker can write: Linux only.
+    /// Whether the worker can give MakeMKV a key on this platform: Linux
+    /// and Windows. Where MakeMKV keeps it on macOS is not known.
     pub fn makemkv_takes_key(&self) -> bool {
+        match self.makemkv_key_place() {
+            KeyPlace::Home | KeyPlace::Registry(_) => true,
+            KeyPlace::Nowhere => false,
+        }
+    }
+
+    /// Where the worker puts the key MakeMKV takes.
+    pub(crate) fn makemkv_key_place(&self) -> KeyPlace {
+        #[cfg(test)]
+        if let Some(store) = &self.makemkv_registry_here {
+            return KeyPlace::Registry(store.clone());
+        }
         #[cfg(test)]
         if let Some(here) = self.makemkv_takes_key_here {
-            return here;
+            return if here { KeyPlace::Home } else { KeyPlace::Nowhere };
         }
-        cfg!(target_os = "linux")
+        // A test's synthetic drive never reaches the account's registry.
+        #[cfg(all(windows, any(test, feature = "optical-fake")))]
+        if self.fake.is_some() {
+            return KeyPlace::Nowhere;
+        }
+        #[cfg(windows)]
+        let place = KeyPlace::Registry(std::sync::Arc::new(crate::worker::makemkv_key::AccountRegistry));
+        #[cfg(target_os = "linux")]
+        let place = KeyPlace::Home;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let place = KeyPlace::Nowhere;
+        place
     }
 }
 
@@ -220,6 +249,9 @@ pub struct WorkerConfig {
     pub nice: bool,
     /// Level of the worker's own local log.
     pub local_log_level: Level,
+    /// `--log-file`: the local log goes to a file of this name in the state
+    /// folder ([`crate::log_file`]) instead of to standard error.
+    pub log_file: Option<String>,
     pub timeouts: Timeouts,
     pub intervals: Intervals,
 }
@@ -246,6 +278,7 @@ impl WorkerConfig {
             hardware_only: false,
             nice: true,
             local_log_level: Level::Info,
+            log_file: None,
             timeouts: Timeouts::default(),
             intervals: Intervals::default(),
         }

@@ -1,5 +1,6 @@
 //! The worker's log: every record is cleaned at the source, written to the
-//! worker's own local log (standard error), and kept in a bounded ring for
+//! worker's own local log (standard error, or a file of the worker's own:
+//! [`crate::log_file`]), and kept in a bounded ring for
 //! the core. Logging never blocks: a full ring drops its oldest records and
 //! counts them, and the local log is written by one thread of its own from
 //! a bounded queue, which drops (and counts) the newest lines while it is
@@ -9,7 +10,7 @@ use crate::{LockExt, RwLockExt};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use scryer_transcode_link::log::{Batch, Level, Record, Redactor, Ring, Source};
@@ -77,7 +78,7 @@ impl Local {
             let (lines, dropped) = {
                 let mut q = self.queue.locked();
                 while q.lines.is_empty() && q.dropped == 0 && !q.closed {
-                    q = self.work.wait(q).unwrap();
+                    q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
                 }
                 if q.lines.is_empty() && q.dropped == 0 && q.closed {
                     return;
@@ -86,7 +87,8 @@ impl Local {
             };
             if dropped > 0 {
                 crate::metrics::m::local_log_dropped().add(dropped);
-                let _ = writeln!(sink, "{} Warn worker::logging: {dropped} local log lines dropped: the log output was full", now_ms());
+                let line = format!("{} Warn worker::logging: {dropped} local log lines dropped: the log output was full\n", now_ms());
+                let _ = sink.write_all(line.as_bytes());
             }
             for l in &lines {
                 let _ = sink.write_all(l.as_bytes());
@@ -101,7 +103,7 @@ impl Local {
     fn flush(&self, limit: Duration) -> bool {
         let q = self.queue.locked();
         let target = q.queued;
-        let (q, _) = self.done.wait_timeout_while(q, limit, |q| q.written < target && !q.closed).unwrap();
+        let (q, _) = self.done.wait_timeout_while(q, limit, |q| q.written < target && !q.closed).unwrap_or_else(PoisonError::into_inner);
         q.written >= target
     }
 
@@ -165,6 +167,11 @@ impl Logger {
     /// Local log on standard error.
     pub fn stderr(local_level: Level) -> Self {
         Self::new(local_level, Some(Box::new(std::io::stderr())))
+    }
+
+    /// Local log in a file.
+    pub fn file(local_level: Level, file: crate::log_file::LogFile) -> Self {
+        Self::new(local_level, Some(Box::new(file)))
     }
 
     /// No local log (tests).

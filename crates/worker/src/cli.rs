@@ -17,28 +17,38 @@
 //! not `-` with `--link-stdio`, whose standard input is the link), and
 //! checked ([`MakeMkvKey`]) before anything else starts. It wins over a
 //! key Scryer hands. No child process is given the worker's environment.
+//!
+//! `--config FILE` names a file holding the settings that are no secret
+//! ([`crate::config_file`]); without it no file is read. A flag wins over
+//! it. A switch can only be turned the way its flag says, so what a file
+//! turns on stays on. Every refusal, of a flag or of the file, is a
+//! [`ConfigError`].
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::config::{OpticalConfig, WorkerConfig};
+use crate::config_error::{ConfigError, Conflict, Flag, KeySource, Origin, Secret};
+use crate::config_file::{self, Settings};
 use crate::discover;
+use crate::log_file::LogFile;
 use crate::logging::Logger;
 use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::checkin::FfmpegSource;
 use scryer_transcode_link::exit;
-use scryer_transcode_link::keys::{MAX_MAKEMKV_KEY, MIN_MAKEMKV_KEY, MakeMkvKey};
-use scryer_transcode_link::log::Level;
+use scryer_transcode_link::keys::MakeMkvKey;
 use scryer_transcode_optical::menu_clips::helper;
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
-  [--log-level error|warn|info|debug|trace] [--image]
+  [--log-level error|warn|info|debug|trace] [--log-file NAME] [--image] [--config FILE]
   [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]
     [--makemkv-key-file FILE|-] [--optical-keep-menu DIR]]
+  --config reads the settings from a TOML file; a flag wins over it, and it may hold --state and --scratch
+  --log-file writes the log to that file in the state folder's logs folder instead of to standard error
   --optical-keep-menu is a development aid: the files fetched for a disc's menu are also copied to a new folder in DIR
   environment: SCRYER_TRANSCODE_MAKEMKV_KEY, the MakeMKV registration key (or --makemkv-key-file)
   scryer-transcode-worker --link-stdio --core-fingerprint FP --scratch DIR [--state DIR] [--ffmpeg PATH] [...]
@@ -47,12 +57,11 @@ pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DI
 /// `--optical-fake-damage PATH=BYTES`: a disc path of the synthetic disc and
 /// how many of its leading bytes the fake reader cannot read.
 #[cfg(any(test, feature = "optical-fake"))]
-fn fake_damage_of(text: &str) -> Result<(String, u64), String> {
-    let wrong = || "--optical-fake-damage takes DISC_PATH=BYTES, bytes from 1".to_string();
-    let (path, bytes) = text.rsplit_once('=').ok_or_else(wrong)?;
-    match bytes.parse::<u64>() {
-        Ok(bytes) if bytes > 0 && !path.is_empty() => Ok((path.to_string(), bytes)),
-        _ => Err(wrong()),
+fn fake_damage_of(text: &str) -> Result<(String, u64), ConfigError> {
+    let wrong = ConfigError::OutOfRange { origin: Origin::Flag(Flag::OpticalFakeDamage), takes: crate::config_error::Takes::FakeDamage };
+    match text.rsplit_once('=').map(|(path, bytes)| (path, bytes.parse::<u64>())) {
+        Some((path, Ok(bytes))) if bytes > 0 && !path.is_empty() => Ok((path.to_string(), bytes)),
+        _ => Err(wrong),
     }
 }
 
@@ -91,8 +100,6 @@ const STDIO_STATE_DIR: &str = "scryer-transcode-state";
 /// standard input that never returns does not hold the process.
 const RUNTIME_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Largest RAM cap one job's cache may be given: 64 GiB.
-const MAX_CACHE_MIB: u64 = 64 << 10;
 /// Longest wait for the local log lines at exit.
 const LOCAL_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
 /// Largest enrolment file read.
@@ -113,158 +120,173 @@ enum Mode {
     Stdio { core: String },
 }
 
-/// The configuration, whether ffmpeg is still to be found (no `--ffmpeg`;
-/// its path is empty until then), and how the core is reached.
-/// Paths are taken as the OS gives them; every other argument and value is
-/// text. `env_key` is [`MAKEMKV_KEY_ENV`] as the process was given it.
-fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
+/// The value after `flag`, as the OS gives it.
+fn path_after(flag: Flag, it: &mut std::vec::IntoIter<OsString>) -> Result<PathBuf, ConfigError> {
+    it.next().map(PathBuf::from).ok_or(ConfigError::FlagValueMissing(flag))
+}
+
+/// The value after `flag`, which is text.
+fn text_after(flag: Flag, it: &mut std::vec::IntoIter<OsString>) -> Result<String, ConfigError> {
+    it.next().ok_or(ConfigError::FlagValueMissing(flag))?.into_string().map_err(|_| ConfigError::FlagNotText(flag))
+}
+
+/// The refusal of argument `at`. Only what looks like a flag is shown, and
+/// of `--flag=value` only the flag: anything else may be a secret.
+fn unknown_flag(at: usize, arg: &str) -> ConfigError {
+    let name = arg.starts_with("--").then(|| arg.split('=').next().unwrap_or_default().to_string());
+    ConfigError::UnknownFlag { at, name }
+}
+
+/// The configuration, whether ffmpeg is still to be found (none given; its
+/// path is empty until then), and how the core is reached. `None` for
+/// `--version`. Paths are taken as the OS gives them; every other argument
+/// and value is text. `env_key` is [`MAKEMKV_KEY_ENV`] as the process was
+/// given it. Reads the files the arguments name, the configuration file
+/// first and the secrets last.
+fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, ConfigError> {
+    let given = args.len();
     let mut it = args.into_iter();
-    let (mut state, mut scratch, mut ffmpeg) = (None, None, None);
-    let mut optical = OpticalConfig::default();
+    let mut flags = Settings::default();
+    let mut config = None;
+    let (mut core, mut enrol_file, mut image, mut keep_menu) = (None, None, false, None);
     let (mut stdio, mut core_fingerprint) = (false, None);
     let mut key_file: Option<String> = None;
     #[cfg(any(test, feature = "optical-fake"))]
-    let (mut fake_makemkv, mut fake_damage) = (false, Vec::new());
-    let mut rest: Vec<(String, Option<String>)> = Vec::new();
-    while let Some(a) = it.next() {
-        let a = a.into_string().map_err(|a| format!("unknown argument {a:?}"))?;
-        let path = |it: &mut std::vec::IntoIter<OsString>| it.next().map(PathBuf::from).ok_or_else(|| format!("{a} needs a value"));
-        let value =
-            |it: &mut std::vec::IntoIter<OsString>| it.next().ok_or_else(|| format!("{a} needs a value"))?.into_string().map_err(|_| format!("{a} takes text"));
-        match a.as_str() {
-            "--version" => return Ok(None),
-            "--state" => state = Some(path(&mut it)?),
-            "--scratch" => scratch = Some(path(&mut it)?),
-            "--ffmpeg" => ffmpeg = Some(path(&mut it)?),
-            "--optical" => optical.enabled = true,
-            "--optical-drive" => optical.drives.push(path(&mut it)?),
-            "--keydb" => {
+    let (mut fake, mut fake_makemkv, mut fake_damage) = (None, false, Vec::new());
+    while let Some(arg) = it.next() {
+        let at = given - it.len();
+        let arg = arg.into_string().map_err(|_| ConfigError::UnknownFlag { at, name: None })?;
+        let flag = Flag::of(&arg).ok_or_else(|| unknown_flag(at, &arg))?;
+        let origin = Origin::Flag(flag);
+        match flag {
+            Flag::Version => return Ok(None),
+            Flag::Config => config = Some(path_after(flag, &mut it)?),
+            Flag::State => flags.state = Some(path_after(flag, &mut it)?),
+            Flag::Scratch => flags.scratch = Some(path_after(flag, &mut it)?),
+            Flag::ScratchLabel => flags.scratch_label = Some(config_file::short_name(&text_after(flag, &mut it)?, origin)?),
+            Flag::ScratchFloorGib => flags.scratch_floor_bytes = Some(config_file::floor_bytes(text_after(flag, &mut it)?.parse().ok(), origin)?),
+            Flag::CacheMib => flags.cache_units = Some(config_file::cache_units(text_after(flag, &mut it)?.parse().ok(), origin)?),
+            Flag::Ffmpeg => flags.ffmpeg = Some(path_after(flag, &mut it)?),
+            Flag::EnrolFile => enrol_file = Some(text_after(flag, &mut it)?),
+            Flag::Core => core = Some(text_after(flag, &mut it)?),
+            Flag::Name => flags.name = Some(config_file::short_name(&text_after(flag, &mut it)?, origin)?),
+            Flag::HardwareOnly => flags.hardware_only = Some(true),
+            Flag::NoNice => flags.nice = Some(false),
+            Flag::LogLevel => flags.log_level = Some(config_file::log_level(&text_after(flag, &mut it)?, origin)?),
+            Flag::LogFile => flags.log_file = Some(config_file::file_name(&text_after(flag, &mut it)?, origin)?),
+            Flag::Image => image = true,
+            Flag::LinkStdio => stdio = true,
+            Flag::CoreFingerprint => core_fingerprint = Some(text_after(flag, &mut it)?),
+            Flag::Optical => flags.optical = Some(true),
+            Flag::OpticalDrive => flags.drives.get_or_insert_default().push(path_after(flag, &mut it)?),
+            Flag::Keydb => {
+                let files = flags.key_files.get_or_insert_default();
                 // The FreeMKV helper takes so many in all, Scryer's included.
-                if optical.keydb.len() == MAX_OWN_KEY_FILES {
-                    return Err(format!("--keydb is given at most {MAX_OWN_KEY_FILES} times"));
+                if files.len() == MAX_OWN_KEY_FILES {
+                    return Err(ConfigError::TooMany { origin, most: MAX_OWN_KEY_FILES });
                 }
-                optical.keydb.push(path(&mut it)?);
+                files.push(path_after(flag, &mut it)?);
             }
-            "--makemkv" => optical.makemkv = Some(path(&mut it)?),
-            "--makemkv-registered" => optical.makemkv_registered = true,
-            "--makemkv-key-file" => key_file = Some(value(&mut it)?),
-            "--optical-keep-menu" => optical.keep_menu = Some(path(&mut it)?),
+            Flag::Makemkv => flags.makemkv = Some(path_after(flag, &mut it)?),
+            Flag::MakemkvRegistered => flags.makemkv_registered = Some(true),
+            Flag::MakemkvKeyFile => key_file = Some(text_after(flag, &mut it)?),
+            Flag::OpticalKeepMenu => keep_menu = Some(path_after(flag, &mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
-            "--optical-fake" => optical.fake = Some(path(&mut it)?),
+            Flag::OpticalFake => fake = Some(path_after(flag, &mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
-            "--optical-fake-makemkv" => fake_makemkv = true,
+            Flag::OpticalFakeMakemkv => fake_makemkv = true,
             #[cfg(any(test, feature = "optical-fake"))]
-            "--optical-fake-damage" => fake_damage.push(fake_damage_of(&value(&mut it)?)?),
-            "--link-stdio" => stdio = true,
-            "--core-fingerprint" => core_fingerprint = Some(value(&mut it)?),
-            "--hardware-only" | "--no-nice" | "--image" => rest.push((a, None)),
-            "--enrol-file" | "--core" | "--name" | "--scratch-label" | "--scratch-floor-gib" | "--cache-mib" | "--log-level" => {
-                let v = value(&mut it)?;
-                rest.push((a, Some(v)));
-            }
-            _ => return Err(format!("unknown argument {a:?}")),
+            Flag::OpticalFakeDamage => fake_damage.push(fake_damage_of(&text_after(flag, &mut it)?)?),
         }
     }
-    #[cfg(any(test, feature = "optical-fake"))]
-    {
-        optical.fake_readers = fake_readers(fake_makemkv, fake_damage);
-    }
+    let refused = |c| Err(ConfigError::Conflict(c));
     let mode = match (stdio, core_fingerprint) {
-        (true, Some(core)) if !core.trim().is_empty() => {
-            if rest.iter().any(|(k, _)| k == "--enrol-file" || k == "--core") {
-                return Err("--link-stdio takes no --enrol-file or --core".into());
+        (true, _) if config.is_some() => return refused(Conflict::StdioWithConfig),
+        (true, Some(fingerprint)) if !fingerprint.trim().is_empty() => {
+            if enrol_file.is_some() || core.is_some() {
+                return refused(Conflict::StdioWithEnrolment);
             }
-            Mode::Stdio { core: core.trim().to_string() }
+            Mode::Stdio { core: fingerprint.trim().to_string() }
         }
-        (true, _) => return Err("--link-stdio needs --core-fingerprint".into()),
-        (false, Some(_)) => return Err("--core-fingerprint is for --link-stdio".into()),
+        (true, _) => return refused(Conflict::StdioWithoutFingerprint),
+        (false, Some(_)) => return refused(Conflict::FingerprintWithoutStdio),
         (false, None) => Mode::Dial,
     };
+    let s = match config {
+        Some(file) => flags.over(config_file::read(&file)?),
+        None => flags,
+    };
     // Read once the mode is known: a stdio worker's standard input is the link.
+    let mut makemkv_key = None;
     if let Some(file) = key_file {
         if file == "-" && matches!(mode, Mode::Stdio { .. }) {
-            return Err("--link-stdio takes no --makemkv-key-file -: standard input carries the link".into());
+            return refused(Conflict::StdioKeyFromStdin);
         }
-        optical.makemkv_key = Some(read_makemkv_key(&file)?);
+        makemkv_key = Some(read_makemkv_key(&file)?);
     }
-    let state = match (state, &scratch, &mode) {
+    let state = match (s.state, &s.scratch, &mode) {
         (Some(state), _, _) => Some(state),
         (None, Some(scratch), Mode::Stdio { .. }) => Some(scratch.join(STDIO_STATE_DIR)),
         (None, _, _) => None,
     };
-    let (Some(state), Some(scratch)) = (state, scratch) else { return Err("--state and --scratch are required".into()) };
+    let (Some(state), Some(scratch)) = (state, s.scratch) else { return Err(ConfigError::FolderMissing) };
     // The variable's text is zeroed once read ([`MakeMkvKey::take`]),
     // taken or not. Text that is not UTF-8 is no key and is dropped as is.
     match env_key.map(OsString::into_string) {
-        Some(text) if optical.makemkv_key.is_some() => {
+        Some(text) if makemkv_key.is_some() => {
             drop(text.map(MakeMkvKey::take));
-            return Err(format!("the MakeMKV key is given both in {MAKEMKV_KEY_ENV} and by --makemkv-key-file"));
+            return refused(Conflict::KeyGivenTwice);
         }
         // An empty variable, as a compose file leaves an unset one, is none.
         Some(Ok(text)) if text.is_empty() => {}
-        Some(Ok(text)) => optical.makemkv_key = Some(MakeMkvKey::take(text).ok_or_else(|| not_a_key(MAKEMKV_KEY_ENV))?),
-        Some(Err(_)) => return Err(not_a_key(MAKEMKV_KEY_ENV)),
+        Some(Ok(text)) => makemkv_key = Some(MakeMkvKey::take(text).ok_or(ConfigError::KeyInvalid(KeySource::Environment))?),
+        Some(Err(_)) => return Err(ConfigError::KeyInvalid(KeySource::Environment)),
         None => {}
     }
-    let search = ffmpeg.is_none();
-    let mut cfg = WorkerConfig::new(state, scratch, ffmpeg.unwrap_or_default());
-    cfg.optical = optical;
-    for (k, v) in rest {
-        let v = v.unwrap_or_default();
-        let num = |v: &str| v.parse::<u64>().map_err(|_| format!("{k} takes a whole number"));
-        match k.as_str() {
-            "--hardware-only" => cfg.hardware_only = true,
-            "--no-nice" => cfg.nice = false,
-            "--image" => cfg = cfg.image(),
-            "--core" => cfg.core = Some(v),
-            "--name" => cfg.name = Some(short_name(&v, "--name")?),
-            "--scratch-label" => cfg.scratch_label = Some(short_name(&v, "--scratch-label")?),
-            "--scratch-floor-gib" => cfg.scratch_floor_bytes = num(&v)?.checked_mul(1 << 30).ok_or("--scratch-floor-gib is too large")?,
-            "--cache-mib" => {
-                let mib = num(&v)?;
-                if mib == 0 || mib > MAX_CACHE_MIB {
-                    return Err(format!("--cache-mib takes 1 to {MAX_CACHE_MIB}"));
-                }
-                cfg.cache_units = (mib * 16) as usize;
-            }
-            "--log-level" => {
-                cfg.local_log_level = match v.as_str() {
-                    "error" => Level::Error,
-                    "warn" => Level::Warn,
-                    "info" => Level::Info,
-                    "debug" => Level::Debug,
-                    "trace" => Level::Trace,
-                    _ => return Err("--log-level takes error, warn, info, debug or trace".into()),
-                }
-            }
-            "--enrol-file" => cfg.enrol = Some(read_enrolment(&v)?),
-            _ => unreachable!("listed above"),
-        }
+    let search = s.ffmpeg.is_none();
+    let mut cfg = WorkerConfig::new(state, scratch, s.ffmpeg.unwrap_or_default());
+    if image {
+        cfg = cfg.image();
     }
+    cfg.optical = OpticalConfig {
+        enabled: s.optical.unwrap_or(false),
+        drives: s.drives.unwrap_or_default(),
+        keydb: s.key_files.unwrap_or_default(),
+        makemkv: s.makemkv,
+        makemkv_registered: s.makemkv_registered.unwrap_or(false),
+        makemkv_key,
+        keep_menu,
+        ..OpticalConfig::default()
+    };
+    #[cfg(any(test, feature = "optical-fake"))]
+    {
+        cfg.optical.fake = fake;
+        cfg.optical.fake_readers = fake_readers(fake_makemkv, fake_damage);
+    }
+    cfg.core = core;
+    cfg.name = s.name;
+    cfg.scratch_label = s.scratch_label;
+    cfg.scratch_floor_bytes = s.scratch_floor_bytes.unwrap_or(cfg.scratch_floor_bytes);
+    cfg.cache_units = s.cache_units.unwrap_or(cfg.cache_units);
+    cfg.hardware_only = s.hardware_only.unwrap_or(cfg.hardware_only);
+    cfg.nice = s.nice.unwrap_or(cfg.nice);
+    cfg.local_log_level = s.log_level.unwrap_or(cfg.local_log_level);
+    cfg.log_file = s.log_file;
+    cfg.enrol = enrol_file.map(|f| read_enrolment(&f)).transpose()?;
     Ok(Some((cfg, search, mode)))
 }
 
-fn short_name(v: &str, what: &str) -> Result<String, String> {
-    let ok = !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-    if ok { Ok(v.to_string()) } else { Err(format!("{what} takes up to 64 letters, digits, '.', '-' or '_'")) }
-}
-
-/// The refusal of a MakeMKV key out of bounds. Never quotes the value.
-fn not_a_key(source: &str) -> String {
-    format!("{source} does not hold a MakeMKV key: {MIN_MAKEMKV_KEY} to {MAX_MAKEMKV_KEY} letters, digits, '-', '_', '@', '.', '+', '/' or '='")
-}
-
 /// The MakeMKV key in the file at `path`, or on standard input for `-`.
-fn read_makemkv_key(path: &str) -> Result<MakeMkvKey, String> {
+fn read_makemkv_key(path: &str) -> Result<MakeMkvKey, ConfigError> {
     let r = if path == "-" {
         MakeMkvKey::read(std::io::stdin(), MAX_MAKEMKV_KEY_FILE)
     } else {
         std::fs::File::open(path).and_then(|f| MakeMkvKey::read(f, MAX_MAKEMKV_KEY_FILE))
     };
-    r.map_err(|e| format!("could not read the MakeMKV key file: {:?}", e.kind()))?.ok_or_else(|| not_a_key("--makemkv-key-file"))
+    r.map_err(|e| ConfigError::SecretUnreadable { secret: Secret::MakemkvKey, kind: e.kind() })?.ok_or(ConfigError::KeyInvalid(KeySource::File))
 }
 
-fn read_enrolment(path: &str) -> Result<String, String> {
+fn read_enrolment(path: &str) -> Result<String, ConfigError> {
     use std::io::Read;
     let mut s = String::new();
     let r = if path == "-" {
@@ -272,7 +294,7 @@ fn read_enrolment(path: &str) -> Result<String, String> {
     } else {
         std::fs::File::open(path).and_then(|f| f.take(MAX_ENROL_FILE).read_to_string(&mut s))
     };
-    r.map_err(|e| format!("could not read the enrolment string: {:?}", e.kind()))?;
+    r.map_err(|e| ConfigError::SecretUnreadable { secret: Secret::Enrolment, kind: e.kind() })?;
     Ok(s.trim().to_string())
 }
 
@@ -300,8 +322,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("{e}\n{USAGE}");
+            eprintln!("{}: {e}\n{USAGE}", e.code());
             return ExitCode::from(exit::USAGE);
+        }
+    };
+    // Opened before anything is logged; a file that cannot be is said on
+    // standard error, the one place left.
+    let log = match cfg.log_file.as_deref().map(|name| LogFile::open(&cfg.state, name)) {
+        None => Logger::stderr(cfg.local_log_level),
+        Some(Ok(file)) => Logger::file(cfg.local_log_level, file),
+        Some(Err(e)) => {
+            eprintln!("could not open the log file in the state folder: {:?}", e.kind());
+            return ExitCode::from(StartFailure::StateUnusable.exit_code());
         }
     };
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -312,7 +344,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
     let code = rt.block_on(async move {
-        let log = Logger::stderr(cfg.local_log_level);
         let shutdown = CancellationToken::new();
         cancel_on_signal(shutdown.clone());
         if search {
@@ -350,8 +381,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_error::Takes;
 
-    fn parse_(a: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, String> {
+    fn parse_(a: Vec<OsString>) -> Result<Option<(WorkerConfig, bool, Mode)>, ConfigError> {
         parse(a, None)
     }
 
@@ -387,7 +419,7 @@ mod tests {
         assert_eq!(c.optical.keydb.len(), MAX_OWN_KEY_FILES);
         assert_eq!(
             parse_(args(&format!("--state s --scratch t --optical{}", keys(MAX_OWN_KEY_FILES + 1)))).err(),
-            Some(format!("--keydb is given at most {MAX_OWN_KEY_FILES} times"))
+            Some(ConfigError::TooMany { origin: Origin::Flag(Flag::Keydb), most: MAX_OWN_KEY_FILES })
         );
         let (c, _, _) = parse_(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
         assert!(!c.optical.enabled);
@@ -481,11 +513,15 @@ mod tests {
         // A key out of bounds is refused, and the refusal does not quote it.
         let bad = "T-synthetic fixture";
         let e = parse(args(base), Some(bad.into())).unwrap_err();
+        assert_eq!(e, ConfigError::KeyInvalid(KeySource::Environment));
+        let e = e.to_string();
         assert!(e.contains(MAKEMKV_KEY_ENV) && !e.contains("synthetic"), "{e}");
         std::fs::write(&file, "T-synthetic\"fixture").unwrap();
         let mut a = args(&format!("{base} --makemkv-key-file"));
         a.push(file.clone().into());
         let e = parse(a, None).unwrap_err();
+        assert_eq!(e, ConfigError::KeyInvalid(KeySource::File));
+        let e = e.to_string();
         assert!(e.contains("--makemkv-key-file") && !e.contains("synthetic"), "{e}");
         std::fs::write(&file, "T".repeat(MAX_MAKEMKV_KEY_FILE as usize + 10)).unwrap();
         let mut a = args(&format!("{base} --makemkv-key-file"));
@@ -501,13 +537,119 @@ mod tests {
         let mut a = args(&format!("{base} --makemkv-key-file"));
         a.push(file.into());
         let e = parse(a, None).unwrap_err();
-        assert!(e.contains("FileTooLarge") && !e.contains("synthetic"), "{e}");
+        assert_eq!(e, ConfigError::SecretUnreadable { secret: Secret::MakemkvKey, kind: std::io::ErrorKind::FileTooLarge });
         assert!(parse_(args(&format!("{base} --makemkv-key {KEY}"))).is_err(), "the key is never an argument");
         // A stdio worker's standard input is the link: refused before any read.
         let e = parse_(args("--link-stdio --core-fingerprint abc --scratch t --optical --makemkv-key-file -")).unwrap_err();
-        assert!(e.contains("--link-stdio") && e.contains("--makemkv-key-file"), "{e}");
+        assert_eq!(e, ConfigError::Conflict(Conflict::StdioKeyFromStdin));
         assert!(parse_(args(&format!("{base} --makemkv-key-file"))).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A folder with a configuration file holding `text`, and the arguments
+    /// that name it.
+    fn with_file(tag: &str, text: &str) -> (PathBuf, Vec<OsString>) {
+        let dir = crate::testutil::temp(tag);
+        let file = dir.join("worker.toml");
+        std::fs::write(&file, text).unwrap();
+        (dir, vec!["--config".into(), file.into()])
+    }
+
+    /// Every key gives what its flag gives, and is not the default.
+    #[test]
+    fn every_key_of_the_file_is_its_flag() {
+        for (flag, key) in [
+            ("--name box-1", "name = 'box-1'"),
+            ("--state elsewhere", "state = 'elsewhere'"),
+            ("--scratch elsewhere", "scratch.path = 'elsewhere'"),
+            ("--scratch-label fast", "scratch.label = 'fast'"),
+            ("--scratch-floor-gib 7", "scratch.floor_gib = 7"),
+            ("--cache-mib 64", "cache_mib = 64"),
+            ("--ffmpeg /opt/ff/ffmpeg", "ffmpeg = '/opt/ff/ffmpeg'"),
+            ("--hardware-only", "hardware_only = true"),
+            ("--no-nice", "nice = false"),
+            ("--log-level error", "log_level = 'error'"),
+            ("--log-level warn", "log_level = 'warn'"),
+            ("--log-level debug", "log_level = 'debug'"),
+            ("--log-level trace", "log_level = 'trace'"),
+            ("--log-file worker.log", "log_file = 'worker.log'"),
+            ("--optical", "optical.enabled = true"),
+            ("--optical-drive a --optical-drive b", "optical.drives = ['a', 'b']"),
+            ("--keydb a.cfg --keydb b.cfg", "optical.key_files = ['a.cfg', 'b.cfg']"),
+            ("--makemkv bin/makemkvcon", "optical.makemkv = 'bin/makemkvcon'"),
+            ("--makemkv-registered", "optical.makemkv_registered = true"),
+        ] {
+            // The two required folders, unless they are what is tested.
+            let folders = |skip: &str| ["--state s", "--scratch t"].into_iter().filter(|f| f.split(' ').next() != Some(skip)).collect::<Vec<_>>().join(" ");
+            let base = folders(flag.split(' ').next().unwrap());
+            let by_flag = parse_(args(&format!("{base} {flag}"))).unwrap().unwrap();
+            let (dir, mut a) = with_file("cli-config-key", &format!("version = 1\n{key}\n"));
+            a.extend(args(&base));
+            let by_file = parse_(a).unwrap().unwrap();
+            assert_eq!(format!("{by_file:?}"), format!("{by_flag:?}"), "{flag}");
+            let default = parse_(args("--state s --scratch t")).unwrap().unwrap();
+            assert_ne!(format!("{by_file:?}"), format!("{default:?}"), "{flag}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_flag_wins_over_the_file_and_the_file_over_the_default() {
+        let text = "version = 1
+name = 'from-file'
+cache_mib = 32
+state = 's'
+log_level = 'debug'
+[scratch]
+path = 't'
+label = 'kept'
+[optical]
+drives = ['a', 'b']
+key_files = ['a.cfg', 'b.cfg']
+";
+        let (dir, mut a) = with_file("cli-config-order", text);
+        let (c, search, mode) = parse_(a.clone()).unwrap().unwrap();
+        assert!(search && mode == Mode::Dial, "the file alone starts a worker");
+        assert_eq!((c.state, c.scratch), (PathBuf::from("s"), PathBuf::from("t")));
+        assert_eq!((c.name.as_deref(), c.cache_units), (Some("from-file"), 512));
+        assert!(c.nice && !c.optical.enabled, "what the file does not say is the default");
+        // Wherever on the line the file is named.
+        a.splice(0..0, args("--name by-flag --optical-drive c"));
+        a.extend(args("--cache-mib 1 --keydb c.cfg --scratch u"));
+        let (c, _, _) = parse_(a).unwrap().unwrap();
+        assert_eq!((c.name.as_deref(), c.cache_units, c.scratch), (Some("by-flag"), 16, PathBuf::from("u")));
+        assert_eq!(c.optical.drives, [PathBuf::from("c")], "a repeated flag replaces the list");
+        assert_eq!(c.optical.keydb, [PathBuf::from("c.cfg")]);
+        assert_eq!((c.scratch_label.as_deref(), c.local_log_level), (Some("kept"), scryer_transcode_link::log::Level::Debug));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stdio_worker_reads_no_configuration_file() {
+        // Refused before the file is looked at: there is none.
+        let e = parse_(args("--link-stdio --core-fingerprint abc --scratch t --config nowhere.toml")).unwrap_err();
+        assert_eq!(e, ConfigError::Conflict(Conflict::StdioWithConfig));
+        assert_eq!(parse_(args("--config nowhere-synthetic.toml")).unwrap_err(), ConfigError::Unreadable(std::io::ErrorKind::NotFound));
+        assert_eq!(parse_(args("--config")).unwrap_err(), ConfigError::FlagValueMissing(Flag::Config));
+        let (dir, a) = with_file("cli-config-empty", "version = 1\n");
+        assert_eq!(parse_(a).unwrap_err(), ConfigError::FolderMissing);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_argument_is_typed_and_quotes_no_value() {
+        let base = "--state s --scratch t";
+        let refused = |more: &str| parse_(args(&format!("{base} {more}"))).unwrap_err();
+        assert_eq!(refused("--nmae"), ConfigError::UnknownFlag { at: 5, name: Some("--nmae".into()) });
+        assert_eq!(refused("--makemkv-key=synthetic"), ConfigError::UnknownFlag { at: 5, name: Some("--makemkv-key".into()) });
+        assert_eq!(refused("--optical synthetic"), ConfigError::UnknownFlag { at: 6, name: None });
+        let e = refused("--name synthetic/value");
+        assert_eq!(e, ConfigError::OutOfRange { origin: Origin::Flag(Flag::Name), takes: Takes::ShortName });
+        assert!(!format!("{e} {e:?}").contains("synthetic"));
+        assert_eq!(refused("--cache-mib many"), ConfigError::OutOfRange { origin: Origin::Flag(Flag::CacheMib), takes: Takes::Whole(1, 65536) });
+        assert_eq!(refused("--log-file ../x").code(), "WORKER_CONFIG_OUT_OF_RANGE");
+        assert_eq!(parse_(args("--state s")).unwrap_err(), ConfigError::FolderMissing);
+        assert_eq!(parse_(args("--link-stdio --scratch t")).unwrap_err(), ConfigError::Conflict(Conflict::StdioWithoutFingerprint));
     }
 
     #[cfg(unix)]

@@ -780,7 +780,7 @@ pub struct Reader {
     /// For a reader that needs a registration (MakeMKV): where the one it
     /// uses comes from. Sent only by a worker that can take a key on its
     /// platform; absent for a reader that needs none, from a worker that
-    /// cannot take a key (MakeMKV outside Linux), and from workers built
+    /// cannot take a key (MakeMKV on macOS), and from workers built
     /// before it was sent. A core hands its MakeMKV key
     /// (`Push::MakeMkvKey`) only to a worker whose MakeMKV reader sends
     /// [`Registration::None`].
@@ -791,6 +791,15 @@ pub struct Reader {
     /// before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_read: bool,
+    /// The operator's own registration is in use, and the key the worker
+    /// holds, its own or the core's, was not applied: the worker replaces
+    /// no registration it did not write. `registration` is then
+    /// [`Registration::Worker`]. Sent where the reader keeps one
+    /// registration for all its callers (MakeMKV on Windows). Absent, so
+    /// false, from workers built before it; a core built before it ignores
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_unused: bool,
 }
 
 /// Where a reader's registration comes from.
@@ -1167,6 +1176,7 @@ pub(crate) mod tests {
                     missing: ReaderMissing::None,
                     registration: None,
                     title_read: false,
+                    key_unused: false,
                 },
                 Reader {
                     kind: ReaderKind::MakeMkv,
@@ -1175,6 +1185,7 @@ pub(crate) mod tests {
                     missing: ReaderMissing::Registration,
                     registration: Some(Registration::None),
                     title_read: false,
+                    key_unused: false,
                 },
             ],
             drives: vec![Drive {
@@ -1327,13 +1338,27 @@ pub(crate) mod tests {
 
     #[test]
     fn a_readers_registration_source_travels_and_older_peers_still_decode() {
-        let reader =
-            |registration| Reader { kind: ReaderKind::MakeMkv, version: None, ready: true, missing: ReaderMissing::None, registration, title_read: false };
+        let reader = |registration| Reader {
+            kind: ReaderKind::MakeMkv,
+            version: None,
+            ready: true,
+            missing: ReaderMissing::None,
+            registration,
+            title_read: false,
+            key_unused: false,
+        };
         for (source, wire) in [(Registration::None, "none"), (Registration::Worker, "worker"), (Registration::Core, "core")] {
             let json = serde_json::to_value(reader(Some(source))).unwrap();
             assert_eq!(json["registration"], wire);
             assert_eq!(serde_json::from_value::<Reader>(json).unwrap(), reader(Some(source)));
         }
+        // A held key the operator's own registration kept out: said only
+        // when so, and false from a worker that does not say.
+        assert!(serde_json::to_value(reader(Some(Registration::Worker))).unwrap().get("key_unused").is_none());
+        let unused = Reader { key_unused: true, ..reader(Some(Registration::Worker)) };
+        let json = serde_json::to_value(&unused).unwrap();
+        assert_eq!((&json["registration"], &json["key_unused"]), (&"worker".into(), &true.into()));
+        assert_eq!(serde_json::from_value::<Reader>(json).unwrap(), unused);
         // A reader that needs none sends no field.
         assert!(serde_json::to_value(reader(None)).unwrap().get("registration").is_none());
         // A worker from before the field, and a newer worker's source.

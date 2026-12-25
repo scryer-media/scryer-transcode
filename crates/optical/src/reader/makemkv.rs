@@ -12,9 +12,14 @@
 //! worker's own key, written by the worker into a home of its own
 //! ([`KeyHome`]); a non-empty `app_Key` in the settings of the home the
 //! operator gave it; the key Scryer handed, written into the worker's own
-//! home. A key is never written into the operator's settings. Elsewhere
-//! MakeMKV keeps its registration where no file here can tell, so only the
-//! operator's statement counts (`stated_registered`), no key is taken, and
+//! home. A key is never written into the operator's settings.
+//!
+//! On Windows it reads the key from the registry of the account it runs as,
+//! one for every caller. The worker says what is there ([`KeyRegistry`]):
+//! its own key, or a registration of the operator's, which it never
+//! replaces; the operator's statement (`stated_registered`) counts where
+//! neither is found. Elsewhere (macOS) where MakeMKV keeps its registration
+//! is not known here, so only that statement counts, no key is taken, and
 //! the check-in sends no `registration`.
 //!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
@@ -155,7 +160,8 @@ pub struct MakeMkv {
     /// `--makemkv-registered`: where the settings file cannot tell (macOS,
     /// Windows), the operator's statement that it is registered.
     pub stated_registered: bool,
-    /// The home of the worker's own holding a key it wrote, if any.
+    /// The home of the worker's own holding a key it wrote, if any, or the
+    /// registry that holds one.
     pub keyed: KeyHome,
 }
 
@@ -165,15 +171,44 @@ pub struct MakeMkv {
 /// The worker sets it after writing the file and clears it before removing
 /// the file; a read takes it as it is when the read starts.
 #[derive(Debug, Clone, Default)]
-pub struct KeyHome(Arc<Mutex<Option<(PathBuf, Registration)>>>);
+pub struct KeyHome {
+    home: Arc<Mutex<Option<(PathBuf, Registration)>>>,
+    registry: Option<Arc<dyn KeyRegistry>>,
+}
+
+/// Where MakeMKV's registration is one for the whole account, in no file
+/// (Windows): what the worker finds there. Asked for each check and read.
+pub trait KeyRegistry: std::fmt::Debug + Send + Sync {
+    fn registered(&self) -> Registered;
+}
+
+/// What a [`KeyRegistry`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registered {
+    /// [`Registration::Worker`] for the worker's own key or a registration
+    /// of the operator's, [`Registration::Core`] for a key Scryer handed,
+    /// [`Registration::None`] for none that can be told.
+    pub source: Registration,
+    /// [`Reader::key_unused`].
+    pub key_unused: bool,
+}
 
 impl KeyHome {
+    /// One whose key is in `registry`, never in a home.
+    pub fn in_registry(registry: Arc<dyn KeyRegistry>) -> Self {
+        Self { home: Arc::default(), registry: Some(registry) }
+    }
+
+    pub fn registry(&self) -> Option<&Arc<dyn KeyRegistry>> {
+        self.registry.as_ref()
+    }
+
     pub fn set(&self, home: Option<(PathBuf, Registration)>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = home;
+        *self.home.lock().unwrap_or_else(|e| e.into_inner()) = home;
     }
 
     pub fn get(&self) -> Option<(PathBuf, Registration)> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.home.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -187,6 +222,9 @@ impl MakeMkv {
 
     /// [`MakeMkv::registration`], on Linux or elsewhere.
     fn registration_on(&self, linux: bool) -> (Option<PathBuf>, Registration) {
+        if let Some(registry) = self.keyed.registry() {
+            return (self.home.clone(), self.in_registry(registry.registered()).source);
+        }
         if !linux {
             let source = if self.stated_registered { Registration::Worker } else { Registration::None };
             return (self.home.clone(), source);
@@ -201,11 +239,21 @@ impl MakeMkv {
         }
     }
 
+    /// `found`, or the operator's statement where the registry holds none.
+    fn in_registry(&self, found: Registered) -> Registered {
+        match found.source {
+            Registration::None if self.stated_registered => Registered { source: Registration::Worker, ..found },
+            Registration::None | Registration::Worker | Registration::Core | Registration::Unknown => found,
+        }
+    }
+
     /// [`ReaderAdapter::check`], on Linux or elsewhere. `registration` is
-    /// sent only where the worker can take a key (Linux); elsewhere it is
-    /// absent, so a core never hands one there.
+    /// sent only where the worker can take a key (Linux, and Windows with
+    /// its registry); elsewhere it is absent, so a core never hands one
+    /// there.
     fn check_on(&self, linux: bool) -> Reader {
-        let source = self.registration_on(linux).1;
+        let registry = self.keyed.registry().map(|r| self.in_registry(r.registered()));
+        let source = registry.map_or_else(|| self.registration_on(linux).1, |r| r.source);
         let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
             ReaderMissing::Executable
         } else if source == Registration::None {
@@ -218,8 +266,9 @@ impl MakeMkv {
             version: None,
             ready: missing == ReaderMissing::None,
             missing,
-            registration: linux.then_some(source),
+            registration: (linux || registry.is_some()).then_some(source),
             title_read: false,
+            key_unused: registry.is_some_and(|r| r.key_unused),
         }
     }
 
@@ -1404,6 +1453,37 @@ TCOUNT:0
         // Elsewhere only the operator's statement counts, and no key home is used.
         assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), true).registration_on(false), (Some(bare.clone()), Registration::Worker));
         assert_eq!(adapter(&operator, Some((own, Registration::Worker)), false).registration_on(false), (Some(operator), Registration::None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With a registry, what it holds counts and is sent, then the
+    /// operator's statement; no key home is looked at.
+    #[test]
+    fn the_registry_says_where_a_registration_comes_from() {
+        #[derive(Debug)]
+        struct Holds(Registered);
+        impl KeyRegistry for Holds {
+            fn registered(&self) -> Registered {
+                self.0
+            }
+        }
+        let (dir, exe) = stand_in_makemkv("makemkv-registry", 0);
+        let own = home_with(&dir, "own", "app_Key = \"T-synthetic-fixture\"\n");
+        for (source, key_unused, stated, expected) in [
+            (Registration::Worker, false, false, Registration::Worker),
+            (Registration::Worker, true, false, Registration::Worker),
+            (Registration::Core, false, true, Registration::Core),
+            (Registration::None, false, true, Registration::Worker),
+            (Registration::None, false, false, Registration::None),
+        ] {
+            let keyed = KeyHome::in_registry(Arc::new(Holds(Registered { source, key_unused })));
+            keyed.set(Some((own.clone(), Registration::Core)));
+            let adapter = MakeMkv { executable: exe.clone(), home: None, stated_registered: stated, keyed };
+            assert_eq!(adapter.registration(), (None, expected));
+            let check = adapter.check();
+            assert_eq!((check.registration, check.key_unused), (Some(expected), key_unused));
+            assert_eq!(check.missing == ReaderMissing::Registration, expected == Registration::None);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
