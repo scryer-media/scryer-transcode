@@ -334,7 +334,7 @@ mod fetching {
     const SECTOR: usize = 2048;
 
     /// The most sectors a drive may refuse while a DVD's menu is looked for:
-    /// 128 MiB of cells that show no button. [`super::super::FETCH_FLOOR`]
+    /// 128 MiB of cells that show no button. [`super::super::FETCH_STEP_BOUND`]
     /// bounds the time.
     const MAX_REFUSED: u32 = 64 << 10;
 

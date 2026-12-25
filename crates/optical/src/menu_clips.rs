@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scryer_transcode_link::checkin::Registration;
-use scryer_transcode_link::menu_clips::{MAX_CLIPS, MAX_MENU_FILES_BYTES, MenuClipsFault};
+use scryer_transcode_link::menu_clips::{FETCH_BOUND, FETCH_STEP_BOUND, MAX_CLIPS, MAX_MENU_FILES_BYTES, MenuClipsFault, SLOWEST_DRIVE};
 use scryer_transcode_link::menu_pages::{DiscLanguage, MenuPagesFault, NoPage};
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::navigation_fault::NavigationFault;
@@ -68,21 +68,6 @@ pub mod helper;
 
 /// Whether the helper runs on this system.
 const SUPPORTED: bool = cfg!(any(target_os = "linux", all(windows, target_pointer_width = "64")));
-
-/// How long each step of a fetch may take beside the bytes it reads. Nearly
-/// all of it is MakeMKV opening the disc, which took under half a minute
-/// where it was measured.
-const FETCH_FLOOR: Duration = Duration::from_secs(180);
-
-/// The slowest a drive is given time for: a DVD at its single speed, 11 Mbit
-/// a second, in bytes.
-const SLOW_DRIVE: u64 = 1_375_000;
-
-/// How long a whole fetch may take, whatever it has to read: the time of a
-/// full disc of two layers in a slow drive, and what each of its three steps
-/// has beside: a look at the disc, an image of its start, and the files out of
-/// that. An hour and 53 minutes.
-pub const FETCH_BOUND: Duration = Duration::from_secs(3 * FETCH_FLOOR.as_secs() + MAX_IMAGE / SLOW_DRIVE);
 
 /// How long an image may stay as long as it is before it is given up. A drive
 /// tries a bad sector for up to a minute or so, and MakeMKV asks for it again
@@ -131,7 +116,7 @@ impl FetchTime {
 
     /// When a step that began at `from` and reads `bytes` has to be done.
     fn until(self, from: Instant, bytes: u64) -> Instant {
-        (from + self.floor + Duration::from_secs(bytes.min(MAX_IMAGE) / SLOW_DRIVE)).min(self.by)
+        (from + self.floor + Duration::from_secs(bytes.min(MAX_IMAGE) / SLOWEST_DRIVE)).min(self.by)
     }
 }
 
@@ -311,7 +296,7 @@ pub struct LibraryFetcher {
 
 impl MenuClipFetcher for LibraryFetcher {
     fn fetch(&self, drive: &DriveTarget, wanted: Wanted, scratch: Scratch, cancel: CancellationToken) -> Fetch {
-        self.fetch_on(SUPPORTED, FETCH_FLOOR, drive, wanted, scratch, cancel)
+        self.fetch_on(SUPPORTED, FETCH_STEP_BOUND, drive, wanted, scratch, cancel)
     }
 }
 
@@ -1017,14 +1002,14 @@ mod tests {
     /// A floor, and the bytes at a slow drive's rate, within the whole.
     #[tokio::test]
     async fn a_step_of_a_fetch_has_time_for_its_bytes() {
-        let time = FetchTime::start(FETCH_FLOOR);
+        let time = FetchTime::start(FETCH_STEP_BOUND);
         let from = time.by - FETCH_BOUND;
         let secs = |bytes| (time.until(from, bytes) - from).as_secs();
-        assert_eq!([0, SLOW_DRIVE * 100, 256 << 20].map(secs), [180, 280, 375]);
+        assert_eq!([0, SLOWEST_DRIVE * 100, 256 << 20].map(secs), [180, 280, 375]);
         // Most of a disc of two layers, more than an hour; a full one.
         assert_eq!([5_451_659_264, MAX_IMAGE, u64::MAX].map(secs), [4144, 6427, 6427]);
         // The three steps of a full disc end within the whole.
-        assert_eq!(FETCH_BOUND, FETCH_FLOOR * 2 + (time.until(from, MAX_IMAGE) - from));
+        assert_eq!(FETCH_BOUND, FETCH_STEP_BOUND * 2 + (time.until(from, MAX_IMAGE) - from));
         let late = time.by - Duration::from_secs(60);
         assert_eq!(time.until(late, MAX_IMAGE), time.by);
         assert_eq!(time.until(time.by, 0), time.by, "no step has time after the last");

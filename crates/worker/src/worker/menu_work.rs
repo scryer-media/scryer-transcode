@@ -23,13 +23,13 @@
 //! is told every [`NOTICE_EVERY`] that the pass goes on. In a read none of
 //! it changes how the read ended: what became of the menu is the report's
 //! `menu_pages` alone, and it has pages only when they were sent.
-use scryer_transcode_link::menu_clips::{MenuClipsFault, MenuClipsReason};
+use scryer_transcode_link::menu_clips::{FETCH_BOUND, FETCH_ENDS_BOUND, MenuClipsFault, MenuClipsReason};
 use scryer_transcode_link::menu_pages::{DiscLanguage, MenuPagesFault, MenuPagesSource, MenuPagesState, NoPage};
 use scryer_transcode_link::navigation_fault::NavigationFault;
 use scryer_transcode_menu::disc_pages::Files;
 use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::java_files::JavaFiles;
-use scryer_transcode_optical::menu_clips::{ClipFile, FETCH_BOUND, FetchEnd, Fetched, FetchedClip, ImageStep, Scratch, Wanted};
+use scryer_transcode_optical::menu_clips::{ClipFile, FetchEnd, Fetched, FetchedClip, ImageStep, Scratch, Wanted};
 use scryer_transcode_optical::navigation;
 
 use super::menu_pages::{LOG, MenuPagesMade, MenuTime, NoMenuPages};
@@ -41,10 +41,6 @@ const NOTICE_EVERY: Duration = Duration::from_secs(10);
 
 /// How often the log says how far the image of a protected menu is.
 const IMAGE_LINE_EVERY: Duration = Duration::from_secs(30);
-
-/// How long a fetch that is out of time may take to end by itself, before it
-/// is taken for stalled.
-const FETCH_ENDS: Duration = Duration::from_secs(300);
 
 /// Files of a disc on this host: each one's path on the disc, where it is
 /// and its length there.
@@ -551,7 +547,7 @@ impl Worker {
         let scratch = Scratch { dir: dir.to_path_buf(), room: free.saturating_sub(floor) };
         let work = Work::task(|stop| fetcher.fetch(&target, wanted, scratch, stop));
         // The fetch has a bound of its own, below this one.
-        let (abort, quiet) = (CancellationToken::new(), Some(FETCH_BOUND + FETCH_ENDS));
+        let (abort, quiet) = (CancellationToken::new(), Some(FETCH_BOUND + FETCH_ENDS_BOUND));
         let fetch = self.supervise_work(h, "the fetch of the disc's menu clips", work, &abort, quiet, || [0, 0]);
         let fetched = self.said_to_go_on(h, run, fetch).await;
         let Fetched { result, java, told, said } = fetched.map_err(|end| (end, None))?;

@@ -18,6 +18,8 @@
 //! [`PassReport::menu_clips`](crate::messages::PassReport::menu_clips).
 //! Nothing about a read depends on any of it.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::messages::PassEnd;
@@ -33,6 +35,33 @@ pub const MAX_MENU_FILE_BYTES: u64 = 2 << 30;
 /// The most a disc's menu files may come to, all together: more than a DVD
 /// of two layers holds. They are streamed into scratch and never in memory.
 pub const MAX_MENU_FILES_BYTES: u64 = 8 << 30;
+
+/// How long each step of a fetch may take beside the bytes it reads. Nearly
+/// all of it is MakeMKV opening the disc, which took under half a minute
+/// where it was measured.
+pub const FETCH_STEP_BOUND: Duration = Duration::from_secs(180);
+/// The steps of a fetch: a look at the disc, an image of its start, and the
+/// files out of that.
+pub const FETCH_STEPS: u64 = 3;
+/// The slowest a drive is given time for: a DVD at its single speed, 11 Mbit
+/// a second, in bytes a second.
+pub const SLOWEST_DRIVE: u64 = 1_375_000;
+/// How long a whole fetch may take, whatever it has to read: the time of a
+/// full disc of two layers in a slow drive, and what each of its steps has
+/// beside. An hour and 53 minutes. The fetch ends itself by then.
+pub const FETCH_BOUND: Duration = Duration::from_secs(FETCH_STEPS * FETCH_STEP_BOUND.as_secs() + MAX_MENU_FILES_BYTES / SLOWEST_DRIVE);
+/// How long a fetch that is out of time may take to end by itself, before the
+/// worker takes it for stalled.
+pub const FETCH_ENDS_BOUND: Duration = Duration::from_secs(300);
+/// How long the work on a menu whose files came may take in all: following
+/// it, drawing it and reading its words. What a worker has by then is what it
+/// sends.
+pub const MENU_WORK_BOUND: Duration = Duration::from_secs(30 * 60);
+/// The longest a worker takes to fetch a disc's menu and draw it: the three
+/// bounds above, 2 hours and 28 minutes. A core that waits for one gives it
+/// more: the read of the disc's navigation and the check of the drive before
+/// it, and the upload of the pages after it, are not in this.
+pub const MENU_BOUND: Duration = Duration::from_secs(FETCH_BOUND.as_secs() + FETCH_ENDS_BOUND.as_secs() + MENU_WORK_BOUND.as_secs());
 
 /// Whether `path` is a Blu-ray stream file.
 fn is_clip(path: &str) -> bool {
@@ -196,6 +225,12 @@ impl From<MenuClipsReason> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A core sizes its deadline by these.
+    #[test]
+    fn the_longest_a_menu_takes_is_all_its_bounds() {
+        assert_eq!([FETCH_BOUND, FETCH_ENDS_BOUND, MENU_WORK_BOUND, MENU_BOUND].map(|bound| bound.as_secs()), [6787, 300, 1800, 8887]);
+    }
 
     /// A DVD's menu files, and none of its titles', come whole; of a
     /// Blu-ray's clips the start.

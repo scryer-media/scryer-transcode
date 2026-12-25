@@ -27,6 +27,7 @@ use scryer_transcode_command::menu_frames::{FrameMatrix, MenuFrameRead, translat
 use scryer_transcode_command::menu_text::{MAX_MENU_FRAME_MS, MAX_MENU_FRAMES, MAX_MENU_PICTURES, MenuArea, MenuFrame, MenuLanguage, MenuText, Reel, Rgba};
 use scryer_transcode_command::{Source, Tonemap, TonemapSource};
 use scryer_transcode_link::checkin::ProbeFailure;
+use scryer_transcode_link::menu_clips::MENU_WORK_BOUND;
 use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesSource, MenuPagesState, NoPage};
 use scryer_transcode_link::navigation_fault::{IoFault, IoFaultKind, NavigationFault, NavigationFaultKind};
 use scryer_transcode_menu::disc_pages::{
@@ -40,9 +41,6 @@ use scryer_transcode_optical::menu::read_menu;
 use super::*;
 
 pub(super) const LOG: &str = "worker::optical::menu_pages";
-/// How long the menu work of one pass may take in all: following the menu,
-/// drawing it and reading its words. What it has by then is what is sent.
-const MENU_WORK_BOUND: Duration = Duration::from_secs(30 * 60);
 /// How long one page's frame may take.
 const FRAME_BOUND: Duration = Duration::from_secs(30);
 /// How long all the pages' frames may take. What is past it is not decoded,
