@@ -16,6 +16,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # AWS-LC is built from its own source with its assembly, as Scryer builds
+  # it: never a system copy, the small C build, or ready-made objects.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  AWS_LC_SYS_STATIC: "1"
+  AWS_LC_SYS_SMALL: "0"
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  AWS_LC_SYS_PREBUILT_NASM: "0"
 
 jobs:
   fmt:
@@ -116,6 +123,7 @@ jobs:
           python3 -B packaging/test_third_party_notices.py
           python3 -B packaging/macos/test_slices.py
           python3 -B packaging/macos/test_sign_macos.py
+      - uses: ./.github/actions/nasm
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:
