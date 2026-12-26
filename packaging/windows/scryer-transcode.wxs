@@ -110,6 +110,9 @@
     <?if $(var.SERVICEMODE_AVAILABLE) != "1" ?>
     <Launch Condition="REMOVE~=&quot;ALL&quot; OR STARTMODE&lt;&gt;&quot;service&quot;"
             Message="This version cannot run as a system service. Install it with STARTMODE=user." />
+    <!-- The greyed option's group needs a property that exists; its value is
+         no button's, so nothing in the group is picked. -->
+    <Property Id="SERVICEMODEUNAVAILABLE" Value="none" />
     <?endif ?>
 
     <!-- The dialog has a property of its own, so that a mode given on the
