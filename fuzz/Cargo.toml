@@ -14,9 +14,9 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4.10"
-scryer-matroska-join = { path = "../crates/matroska-join", features = ["test-support"] }
-scryer-transcode-link = { path = "../crates/link" }
+scryer-transcode-link = { path = "../crates/link", features = ["test-support"] }
 scryer-transcode-menu = { path = "../crates/menu" }
+scryer-transcode-optical = { path = "../crates/optical", features = ["fixtures"] }
 scryer-transcode-worker = { path = "../crates/worker" }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "rt", "time", "test-util"] }
@@ -48,6 +48,13 @@ bench = false
 [[bin]]
 name = "menu_clips"
 path = "fuzz_targets/menu_clips.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "navigation"
+path = "fuzz_targets/navigation.rs"
 test = false
 doc = false
 bench = false
@@ -158,8 +165,36 @@ doc = false
 bench = false
 
 [[bin]]
+name = "dvd_walk"
+path = "fuzz_targets/dvd_walk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "join_input"
 path = "fuzz_targets/join_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dvd_sectors"
+path = "fuzz_targets/dvd_sectors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_config"
+path = "fuzz_targets/worker_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_frames"
+path = "fuzz_targets/control_frames.rs"
 test = false
 doc = false
 bench = false

@@ -2,8 +2,7 @@
 //! it is needed and by its own published interface. It is never linked,
 //! shipped or changed. It runs only in a process of its own
 //! ([`crate::menu_clips::helper`]), on that process's main thread.
-use std::ffi::{CString, c_char, c_int, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -48,26 +47,74 @@ extern "C" fn hear(heard: *mut c_void, number: u32, _: *const c_char, _: *const 
     }
 }
 
+/// The library, loaded. It stays loaded until the process ends.
+struct Loaded(NonNull<c_void>);
+
+#[cfg(unix)]
+impl Loaded {
+    fn load(path: &Path) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a NUL-terminated name. Loading runs the library's
+        // initialisers: it is MakeMKV's own, from the folder of the
+        // executable the operator installed or the system's library path,
+        // and this process exists only to run it.
+        NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) }).map(Self)
+    }
+
+    fn find(&self, name: &CStr) -> Option<NonNull<c_void>> {
+        // SAFETY: a library loaded and never closed, and a NUL-terminated
+        // name.
+        NonNull::new(unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) })
+    }
+}
+
+#[cfg(windows)]
+impl Loaded {
+    /// Only from a full path: any other would be searched for.
+    fn load(path: &Path) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW, SetDllDirectoryW};
+        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if !path.is_absolute() || name.contains(&0) {
+            return None;
+        }
+        name.push(0);
+        // SAFETY: a NUL-terminated empty name, which takes the current
+        // directory out of where this process looks for libraries.
+        if unsafe { SetDllDirectoryW([0].as_ptr()) } == 0 {
+            return None;
+        }
+        // SAFETY: a NUL-terminated full path and no file handle. What the
+        // library needs is looked for in its own folder first. Loading runs
+        // its initialisers: it is MakeMKV's own, from the folder of the
+        // executable the operator installed, and this process exists only
+        // to run it.
+        NonNull::new(unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }).map(Self)
+    }
+
+    fn find(&self, name: &CStr) -> Option<NonNull<c_void>> {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: a library loaded and never freed, and a NUL-terminated
+        // name.
+        let function = unsafe { GetProcAddress(self.0.as_ptr(), name.as_ptr().cast()) }?;
+        NonNull::new(function as *mut c_void)
+    }
+}
+
 impl Functions {
-    /// From the first of `candidates` that loads and has all of them. The
-    /// library stays loaded until the process ends.
+    /// From the first of `candidates` that loads and has all of them.
     fn load(candidates: &[PathBuf]) -> Option<Self> {
         candidates.iter().find_map(|path| {
-            let name = CString::new(path.as_os_str().as_bytes()).ok()?;
-            // SAFETY: a NUL-terminated name. Loading runs the library's
-            // initialisers: it is MakeMKV's own, from the folder of the
-            // executable the operator installed or the system's library
-            // path, and this process exists only to run it.
-            let library = NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) })?;
-            // SAFETY: a library just loaded and never closed, and
-            // NUL-terminated names.
-            let find = |name: &std::ffi::CStr| NonNull::new(unsafe { libc::dlsym(library.as_ptr(), name.as_ptr()) });
+            let library = Loaded::load(path)?;
+            let find = |name| library.find(name);
             let (create, open) = (find(c"mmbd_create_context")?, find(c"mmbd_open")?);
             let (decrypt, destroy) = (find(c"mmbd_decrypt_unit")?, find(c"mmbd_destroy_context")?);
             // SAFETY: each address is a function the library exports under
             // the name its header declares with exactly this signature, and
             // stays valid because the library is never unloaded. A function
-            // pointer is as wide as a data pointer on every Unix.
+            // pointer is as wide as a data pointer on every Unix and on
+            // Windows.
             Some(unsafe {
                 Self {
                     create: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*mut c_void, Output, *const *const c_char) -> *mut c_void>(create),
@@ -86,30 +133,36 @@ pub(crate) struct Mmbd {
     context: NonNull<c_void>,
     /// What [`hear`] writes to while the context exists.
     heard: Arc<Heard>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
     watch: super::started::Watch,
 }
 
 impl Mmbd {
     /// Open the disc in `device`. Blocks for as long as the library does.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "called by the helper, on Linux"))]
+    #[cfg_attr(
+        not(any(target_os = "linux", all(windows, target_pointer_width = "64"))),
+        allow(dead_code, reason = "called by the helper, on Linux and Windows")
+    )]
     pub(crate) fn open(candidates: &[PathBuf], device: &Path) -> Result<Self, OpenFault> {
         Self::open_with(Functions::load(candidates).ok_or(OpenFault::LibraryMissing)?, device)
     }
 
     fn open_with(functions: Functions, device: &Path) -> Result<Self, OpenFault> {
-        let device = CString::new(device.as_os_str().as_bytes()).map_err(|_| OpenFault::NotOpened(None))?;
+        let device = CString::new(device.as_os_str().as_encoded_bytes()).map_err(|_| OpenFault::NotOpened(None))?;
         let heard = Arc::<Heard>::default();
         // SAFETY: the callback's pointer is to a value on the heap that the
         // `Mmbd` below keeps until after the context is destroyed, and is
         // only shared; the library takes null for no further arguments.
         let context = unsafe { (functions.create)(Arc::as_ptr(&heard).cast_mut().cast(), hear, std::ptr::null()) };
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut, reason = "the watch is set on Linux"))]
+        #[cfg_attr(
+            not(any(target_os = "linux", all(windows, target_pointer_width = "64"))),
+            allow(unused_mut, reason = "the watch is set on Linux and Windows")
+        )]
         let mut disc = Self {
             functions,
             context: NonNull::new(context).ok_or(OpenFault::NotOpened(None))?,
             heard,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
             watch: super::started::Watch::begin(),
         };
         // SAFETY: a context made above and not yet destroyed, and a
@@ -118,7 +171,7 @@ impl Mmbd {
             let cause = *disc.heard.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             return Err(OpenFault::NotOpened(cause));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
         {
             disc.watch = super::started::Watch::begin();
         }
@@ -134,13 +187,13 @@ impl Decryptor for Mmbd {
         unsafe { (self.functions.decrypt)(self.context.as_ptr(), clip, offset, unit.as_mut_ptr()) == 0 }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
     fn alive(&mut self) -> bool {
         self.watch.alive()
     }
 
     /// The library starts nothing elsewhere: it is not run there.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
     fn alive(&mut self) -> bool {
         true
     }
@@ -158,7 +211,6 @@ impl Drop for Mmbd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::CStr;
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
     /// What the stand-in library was asked, in its context.
@@ -221,7 +273,13 @@ mod tests {
 
     #[test]
     fn a_library_that_is_absent_or_another_one_is_missing() {
-        let system = if cfg!(target_os = "macos") { "/usr/lib/libSystem.B.dylib" } else { "libc.so.6" };
+        let system = if cfg!(target_os = "macos") {
+            "/usr/lib/libSystem.B.dylib"
+        } else if cfg!(windows) {
+            r"C:\Windows\System32\kernel32.dll"
+        } else {
+            "libc.so.6"
+        };
         for candidates in [vec![], vec![PathBuf::from("/synthetic/libmmbd.so.0")], vec![PathBuf::from(system)]] {
             assert_eq!(Mmbd::open(&candidates, Path::new("/dev/sr-synthetic-fixture")).err(), Some(OpenFault::LibraryMissing));
         }

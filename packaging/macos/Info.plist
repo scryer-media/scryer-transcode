@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for Scryer Transcode.app. `@VERSION@` is substituted by build-app.sh. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>media.scryer.transcode</string>
+    <key>CFBundleName</key>
+    <string>Scryer Transcode</string>
+    <key>CFBundleDisplayName</key>
+    <string>Scryer Transcode</string>
+    <key>CFBundleExecutable</key>
+    <string>scryer-transcode-tray</string>
+    <key>CFBundleIconFile</key>
+    <string>scryer-transcode.icns</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <!-- slices.py holds every program's slices to these versions. -->
+    <key>LSMinimumSystemVersionByArchitecture</key>
+    <dict>
+        <key>arm64</key>
+        <string>26.0</string>
+        <key>x86_64</key>
+        <string>13.0</string>
+    </dict>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <!-- A menu-bar app: no Dock icon and no application menu. -->
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- The reasons macOS shows when it asks for access. The worker runs as
+         the app's child, so its requests are the app's. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Scryer Transcode finds Scryer on your network when you click Search for Scryer, and connects to it to receive jobs.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_scryer._tcp</string>
+    </array>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Scryer Transcode reads discs you ask Scryer to import.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>Scryer Transcode uses this location if you choose it as the working folder.</string>
+</dict>
+</plist>

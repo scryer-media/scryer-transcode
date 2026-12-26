@@ -32,6 +32,11 @@ pub const MAX_MENU_TEXT: usize = 200;
 /// The most of ffmpeg's output read: past any [`MAX_MENU_PICTURES`]
 /// pictures of [`MAX_MENU_TEXT`] characters.
 pub const MAX_MENU_TEXT_OUTPUT: usize = 2 << 20;
+/// How sure of a word Tesseract must be, of 100, for the word to vouch for the
+/// reading it is in. Shown letters it has no language data for, it answers
+/// with words of those it has, at 30 to 45. A menu's own words in artwork come
+/// at 65 and more, though not each of them.
+pub const SURE_WORD: u8 = 60;
 /// The largest [`Reel`], in bytes of picture.
 pub const MAX_REEL_BYTES: usize = 64 << 20;
 /// The largest picture a [`Reel`] takes once its transparent edges are cut
@@ -239,11 +244,12 @@ impl MenuTextRun {
     /// Put what the run printed into `texts`, the pass's own. A frame's
     /// entry is a `frame:N pts:P ...` line, where `P` is the text's place,
     /// then `lavfi.ocr.text=` and the text, which may run over several
-    /// lines. A frame line that names one of the run's texts already found
+    /// lines, up to `lavfi.ocr.confidence=` and a number from 0 to 100 for
+    /// each word. Without that line the text is taken as it is. A frame line that names one of the run's texts already found
     /// is text itself; one that names no text of the run ends the last.
     pub fn read(&self, out: &[u8], texts: &mut [PictureText]) {
         let out = String::from_utf8_lossy(&out[..out.len().min(MAX_MENU_TEXT_OUTPUT)]);
-        let mut found: Vec<Option<String>> = vec![None; self.count.min(MAX_MENU_PICTURES)];
+        let mut found: Vec<Option<Reading>> = vec![None; self.count.min(MAX_MENU_PICTURES)];
         let mut current: Option<usize> = None;
         for line in out.lines() {
             if let Some(at) = frame_line(line) {
@@ -254,19 +260,56 @@ impl MenuTextRun {
                 }
             }
             let Some(slot) = current.and_then(|n| found.get_mut(n)) else { continue };
-            match (slot.as_mut(), line.strip_prefix("lavfi.ocr.text=")) {
-                (None, Some(first)) => *slot = Some(first.to_string()),
-                (None, None) => {}
-                (Some(text), _) => {
-                    text.push(' ');
-                    text.push_str(line);
-                }
+            match slot {
+                None => *slot = line.strip_prefix("lavfi.ocr.text=").map(|first| Reading { text: first.to_string(), sure: None }),
+                // What comes after the numbers is no part of the text.
+                Some(Reading { sure: Some(_), .. }) => {}
+                Some(Reading { text, sure }) => match line.strip_prefix("lavfi.ocr.confidence=") {
+                    Some(numbers) => *sure = Some(numbers.split_whitespace().filter_map(|number| number.parse().ok()).collect()),
+                    None => {
+                        text.push(' ');
+                        text.push_str(line);
+                    }
+                },
             }
         }
         for (slot, text) in texts.iter_mut().skip(self.first).zip(found) {
-            *slot = text.map_or(PictureText::Failed, |t| PictureText::of(&t));
+            *slot = text.map_or(PictureText::Failed, |reading| PictureText::of(&reading));
         }
     }
+}
+
+/// What a recogniser said of one picture.
+#[derive(Debug, Clone)]
+struct Reading {
+    text: String,
+    /// How sure of each word it is, of 100, when it says so.
+    sure: Option<Vec<u8>>,
+}
+
+impl Reading {
+    /// Whether there is a word in it that it is sure enough of. A word of one
+    /// or two letters is found in any artwork, and says something only in a
+    /// script without capitals, or when there is no longer one.
+    fn is_sure(&self) -> bool {
+        let Some(sure) = self.sure.as_deref().filter(|sure| !sure.is_empty()) else { return true };
+        let words: Vec<&str> = self.text.split_whitespace().collect();
+        let mean = sure.iter().map(|of| u32::from(*of)).sum::<u32>() / u32::try_from(sure.len()).unwrap_or(u32::MAX);
+        // They are of other words than these: only their mean says anything.
+        let of = |at: usize| if words.len() == sure.len() { sure.get(at).map_or(0, |of| u32::from(*of)) } else { mean };
+        let vouches = |word: &str| {
+            let letters = || word.chars().filter(|c| c.is_alphanumeric());
+            letters().count() >= 3 || letters().any(|c| c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase())
+        };
+        let any = !words.iter().any(|word| vouches(word));
+        words.iter().enumerate().any(|(at, word)| (any || vouches(word)) && of(at) >= u32::from(SURE_WORD))
+    }
+}
+
+/// Whether a word is only the lines a recogniser sees in a box's edge or an
+/// arrow.
+fn is_line(word: &str) -> bool {
+    word.chars().all(|c| matches!(c, '|' | '¦' | '_' | '~' | '-' | '–' | '—' | '\\'))
 }
 
 /// What was read of one picture.
@@ -275,7 +318,8 @@ impl MenuTextRun {
 pub enum PictureText {
     /// Its text on one line, at most [`MAX_MENU_TEXT`] characters.
     Read { text: String },
-    /// No text was found in it.
+    /// No text was found in it, or none the recogniser was sure of
+    /// ([`SURE_WORD`]).
     Empty,
     /// It was not read: ffmpeg gave no answer for it.
     Failed,
@@ -285,10 +329,16 @@ pub enum PictureText {
 }
 
 impl PictureText {
-    /// `text` on one line without control characters, cut to
-    /// [`MAX_MENU_TEXT`].
-    fn of(text: &str) -> Self {
-        let line = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    /// The text of `reading` on one line without control characters or the
+    /// lines beside it, cut to [`MAX_MENU_TEXT`].
+    fn of(reading: &Reading) -> Self {
+        if !reading.is_sure() {
+            return Self::Empty;
+        }
+        let words: Vec<&str> = reading.text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
+        let first = words.iter().position(|word| !is_line(word)).unwrap_or(words.len());
+        let last = words.iter().rposition(|word| !is_line(word)).map_or(first, |last| last + 1);
+        let line = words.get(first..last).unwrap_or_default().join(" ");
         let text: String = line.chars().take(MAX_MENU_TEXT).collect();
         if text.is_empty() { Self::Empty } else { Self::Read { text } }
     }
@@ -471,6 +521,33 @@ mod tests {
         // line inside a text is text.
         let odd = "frame:0 pts:0 pts_time:0\nlavfi.ocr.text=a\nframe:0 pts:0 pts_time:0\nframe:x\nframe:1 pts:1 pts_time:1\nlavfi.ocr.text=b\n";
         assert_eq!(read_run(odd, 0, 1), [read("a frame:0 pts:0 pts_time:0 frame:x")]);
+    }
+
+    #[test]
+    fn a_reading_nothing_vouches_for_is_none() {
+        let of = |text: &str, sure: &str| read_run(&format!("frame:0 pts:0 pts_time:0\nlavfi.ocr.text={text}\nlavfi.ocr.confidence={sure}\n"), 0, 1).remove(0);
+        // Letters of a script it was not given, at any length.
+        for (text, sure) in [("Fre PS", "38 77"), ("ea}", "33"), ("ing", "42"), ("Oh", "41"), ("wer oe ALA", "45 90 12"), ("one two", "50 59")] {
+            assert_eq!(of(text, sure), PictureText::Empty, "{text}");
+        }
+        // One word it is sure of is enough, and a short text has only short ones.
+        for (text, sure) in [("MAIN MENU", "72 54"), ("Play ALL", "20 96"), ("5.1", "96"), ("Up", "60"), ("第 話 a", "61 20 10"), ("PLAY", "")] {
+            assert_eq!(of(text, sure), read(text), "{text}");
+        }
+        // Numbers for other words than these say what they do together.
+        assert_eq!((of("LANGUAGES", "70 80"), of("LANGUAGES", "10 80")), (read("LANGUAGES"), PictureText::Empty));
+        // What is printed after them is not the text's.
+        let more =
+            "frame:0 pts:0 pts_time:0\nlavfi.ocr.text=a b\n c\nlavfi.ocr.confidence=90 90 90 \nlavfi.other=x\nframe:1 pts:1 pts_time:1\nlavfi.ocr.text=d\n";
+        assert_eq!(read_run(more, 0, 2), [read("a b c"), read("d")]);
+    }
+
+    #[test]
+    fn the_edge_of_a_box_is_no_word() {
+        let of = |text: &str| read_run(&format!("frame:0 pts:0 pts_time:0\nlavfi.ocr.text={text}\n"), 0, 1).remove(0);
+        assert_eq!(of("| — PLAY ALL _ |"), read("PLAY ALL"));
+        assert_eq!(of("Part 1 - The End"), read("Part 1 - The End"));
+        assert_eq!(of("| |"), PictureText::Empty);
     }
 
     /// Areas are read side by side: their entries come in any order, and

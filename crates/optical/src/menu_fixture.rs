@@ -110,6 +110,11 @@ fn segment(kind: u8, body: &[u8]) -> Vec<u8> {
 
 /// The menu's clip, its one button at `x`.
 pub fn menu_clip(x: u16) -> Vec<u8> {
+    long_menu_clip(x, 1)
+}
+
+/// [`menu_clip`], going on for `units` of 6144 bytes.
+pub fn long_menu_clip(x: u16, units: usize) -> Vec<u8> {
     let mut button = Vec::new();
     button.extend([0, 1, 0, 0, 0]);
     button.extend(x.to_be_bytes());
@@ -120,7 +125,9 @@ pub fn menu_clip(x: u16) -> Vec<u8> {
     button.extend([0, 1, 0, 1, 0, 0xff]);
     button.extend([0xff; 4]);
     button.extend(1_u16.to_be_bytes());
-    button.extend(play(10));
+    // Jump to movie object 1, which plays playlist 10: a button's commands
+    // name no playlist that is not in the menu's own.
+    button.extend([0x21, 0x80, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     let mut pages = vec![0x80, 0, 0, 0, 1];
     pages.extend([0, 0]);
     pages.extend([0; 12]);
@@ -138,7 +145,7 @@ pub fn menu_clip(x: u16) -> Vec<u8> {
     let mut object = vec![0, 1, 0, 0xc0];
     object.extend(&(picture.len() as u32 - 3).to_be_bytes()[1..]);
     object.extend(&picture[3..]);
-    clip(&[segment(0x18, &composition), segment(0x14, &[0, 0, 1, 235, 128, 128, 255]), segment(0x15, &object), segment(0x80, &[])], 1)
+    clip(&[segment(0x18, &composition), segment(0x14, &[0, 0, 1, 235, 128, 128, 255]), segment(0x15, &object), segment(0x80, &[])], units)
 }
 
 /// A clip of whole units, at least `units`: sixteen null packets, each
@@ -199,7 +206,8 @@ const SECTOR: usize = 2048;
 
 /// A synthetic DVD of one title, `episode` sectors long: its title set's
 /// menu is one page with one button, at `x`, that plays the title's first
-/// chapter; the disc's own menu file shows nothing to choose from.
+/// chapter; the disc's own menu file shows nothing to choose from. The menu
+/// is there in English and in French, and looks the same in both.
 pub fn dvd_menu_disc(x: u16, episode: usize) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("VIDEO_TS/VIDEO_TS.IFO", dvd_information(b"DVDVIDEO-VMG", 0xc8, 0x82, 0)),
@@ -213,12 +221,23 @@ pub fn dvd_menu_disc(x: u16, episode: usize) -> Vec<(&'static str, Vec<u8>)> {
 /// The bytes of [`DVD_MENU`]: the page's navigation pack and its picture's.
 pub fn dvd_menu(x: u16) -> Vec<u8> {
     // One control sequence over four bytes of run-length data.
-    let unit = [0, 30, 0, 8, 0x45, 0xbc, 0, 0, 0, 0, 0, 8, 0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05, 0, 0, 3, 0, 0, 1, 0x06, 0, 4, 0, 5, 0x01, 0xff];
+    let unit = [0, 30, 0, 8, 0x45, 0xbb, 0, 0, 0, 0, 0, 8, 0x03, 0x32, 0x10, 0x04, 0xff, 0xf0, 0x05, 0, 0, 3, 0, 0, 1, 0x06, 0, 4, 0, 5, 0x01, 0xff];
     let mut picture = vec![0x80, 0, 0, 0x20];
     picture.extend((unit.len() as u16).to_be_bytes());
     picture.extend(&unit[2..]);
     let mut bytes = dvd_navigation(Some(x));
     bytes.extend(dvd_pack(&[(0xbd, picture)]));
+    bytes
+}
+
+/// `clear` as a protected DVD has it: past its first 128 bytes, every pack of
+/// the picture is scrambled. Navigation packs never are.
+pub fn scrambled(clear: &[u8]) -> Vec<u8> {
+    let mut bytes = clear.to_vec();
+    for pack in bytes.as_chunks_mut::<SECTOR>().0.iter_mut().filter(|pack| pack[17] == 0xbd) {
+        pack[20] |= 0x10;
+        pack[128..].iter_mut().for_each(|b| *b ^= 0x5a);
+    }
     bytes
 }
 
@@ -257,8 +276,8 @@ fn dvd_navigation(button: Option<u16>) -> Vec<u8> {
 }
 
 /// An information file: its header sector, the disc's title table when it
-/// is the video manager's, and at `pointer` a table of one menu, `entry`,
-/// from the file's first sector to its `last`.
+/// is the video manager's, and at `pointer` a table of one menu, `entry`, in
+/// English and in French, from the file's first sector to its `last`.
 fn dvd_information(signature: &[u8; 12], pointer: usize, entry: u8, last: u32) -> Vec<u8> {
     let mut chain = vec![0; 260];
     chain[3] = 1;
@@ -268,7 +287,8 @@ fn dvd_information(signature: &[u8; 12], pointer: usize, entry: u8, last: u32) -
     unit.extend(&chain);
     let end = unit.len() as u32 - 1;
     unit[4..8].copy_from_slice(&end.to_be_bytes());
-    let mut menus = vec![0, 1, 0, 0, 0, 0, 0, 0, b'e', b'n', 0, 0, 0, 0, 0, 16];
+    // Both languages show the one unit.
+    let mut menus = vec![0, 2, 0, 0, 0, 0, 0, 0, b'e', b'n', 0, 0, 0, 0, 0, 24, b'f', b'r', 0, 0, 0, 0, 0, 24];
     menus.extend(unit);
     let end = menus.len() as u32 - 1;
     menus[4..8].copy_from_slice(&end.to_be_bytes());
@@ -284,6 +304,179 @@ fn dvd_information(signature: &[u8; 12], pointer: usize, entry: u8, last: u32) -
         bytes[pointer..pointer + 4].copy_from_slice(&sector.to_be_bytes());
         table.resize(table.len().next_multiple_of(SECTOR), 0);
         bytes.extend(table);
+    }
+    bytes
+}
+
+/// A title of [`dvd_titles_disc`]: the first and last sector of each of its
+/// cells. A `still` one stops on its last cell until the viewer goes on.
+pub struct DvdTitle<'a> {
+    pub cells: &'a [(u32, u32)],
+    pub still: bool,
+}
+
+/// A synthetic DVD of one title set with these `titles`, and with `video` in
+/// files of these `sectors` each.
+pub fn dvd_titles_disc(titles: &[DvdTitle<'_>], video: &[u8], sectors: &[usize]) -> Vec<(String, Vec<u8>)> {
+    let word = |n: usize| (n as u32).to_be_bytes();
+    let short = |n: usize| (n as u16).to_be_bytes();
+    let table = |count: usize, mut body: Vec<u8>, from: usize| {
+        let mut table = short(count).to_vec();
+        table.extend([0, 0]);
+        table.extend(word(from + body.len() - 1));
+        table.append(&mut body);
+        table
+    };
+    let file = |signature: &[u8; 12], tables: Vec<(usize, Vec<u8>)>| {
+        let mut bytes = vec![0; SECTOR];
+        bytes[..12].copy_from_slice(signature);
+        for (pointer, table) in tables {
+            let sector = word(bytes.len() / SECTOR);
+            bytes[pointer..pointer + 4].copy_from_slice(&sector);
+            bytes.extend(table);
+            bytes.resize(bytes.len().next_multiple_of(SECTOR), 0);
+        }
+        bytes
+    };
+    let (mut disc, mut parts, mut part_entries, mut chains, mut chain_bytes) = (vec![], vec![], vec![], vec![], vec![]);
+    for (n, title) in titles.iter().enumerate() {
+        disc.extend([0, 1]);
+        disc.extend(short(title.cells.len()));
+        disc.extend([0, 0, 1, n as u8 + 1, 0, 0, 0, 0]);
+        parts.extend(word(8 + 4 * titles.len() + part_entries.len()));
+        for cell in 1..=title.cells.len() {
+            part_entries.extend(short(n + 1));
+            part_entries.extend(short(cell));
+        }
+        chains.extend([0x81 + n as u8, 0, 0, 0]);
+        chains.extend(word(8 + 8 * titles.len() + chain_bytes.len()));
+        let count = title.cells.len();
+        let map = count.next_multiple_of(4);
+        let mut chain = vec![0; 236];
+        (chain[2], chain[3]) = (count as u8, count as u8);
+        (chain[6], chain[7]) = (count as u8, 0x40);
+        chain[230..232].copy_from_slice(&short(236));
+        chain[232..234].copy_from_slice(&short(236 + map));
+        chain.extend((1..=count as u8).chain(std::iter::repeat(0)).take(map));
+        for (at, (first, last)) in title.cells.iter().enumerate() {
+            let navigation = |sector: &u32| video.get(*sector as usize * SECTOR + 14..).is_some_and(|b| b.starts_with(&[0, 0, 1, 0xbb]));
+            let unit = (*first..=*last).rev().find(navigation).unwrap_or(*first);
+            chain.extend([0, 0, if title.still && at + 1 == count { 0xff } else { 0 }, 0, 0, 0, 1, 0x40]);
+            chain.extend([*first, 0, unit, *last].iter().flat_map(|sector| sector.to_be_bytes()));
+        }
+        chain_bytes.append(&mut chain);
+    }
+    parts.append(&mut part_entries);
+    chains.append(&mut chain_bytes);
+    let mut files = vec![
+        ("VIDEO_TS/VIDEO_TS.IFO".to_owned(), file(b"DVDVIDEO-VMG", vec![(0xc4, table(titles.len(), disc, 8))])),
+        ("VIDEO_TS/VTS_01_0.IFO".to_owned(), file(b"DVDVIDEO-VTS", vec![(0xc8, table(titles.len(), parts, 8)), (0xcc, table(titles.len(), chains, 8))])),
+    ];
+    let mut rest = video;
+    for (n, sectors) in sectors.iter().enumerate() {
+        let (file, after) = rest.split_at((sectors * SECTOR).min(rest.len()));
+        files.push((format!("VIDEO_TS/VTS_01_{}.VOB", n + 1), file.to_vec()));
+        rest = after;
+    }
+    files
+}
+
+/// The navigation frame of a disc of these `files`. `None` when they are no
+/// disc's.
+pub fn navigation_frame(files: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+    struct Memory<'a>(&'a [(String, Vec<u8>)]);
+    impl crate::DiscFolder for Memory<'_> {
+        fn list(&self, _: &dyn Fn() -> bool) -> Result<Vec<scryer_transcode_command::DiscFile>, crate::Unread> {
+            Ok(self.0.iter().map(|(path, bytes)| scryer_transcode_command::DiscFile { path: path.clone(), length: bytes.len() as u64 }).collect())
+        }
+        fn read(&self, path: &str) -> Result<Box<dyn std::io::Read>, crate::Unread> {
+            let found = self.0.iter().find(|(p, _)| p == path).ok_or(scryer_transcode_link::messages::PassEnd::PassDiscUnreadable)?;
+            Ok(Box::new(std::io::Cursor::new(found.1.clone())))
+        }
+    }
+    crate::navigation::encode_noting(&Memory(files), None, &|| false, &|_| {}).ok()
+}
+
+/// Bytes that look random and are the same each time.
+struct Noise(u64);
+
+impl Noise {
+    fn byte(&mut self) -> u8 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 32) as u8
+    }
+}
+
+/// The video of a title set: units of `units` sectors each, every one a
+/// navigation pack and then sound in each eighth pack and video in the rest,
+/// with a picture row's start code in every third.
+pub fn dvd_title_video(units: &[u32]) -> Vec<u8> {
+    let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+    let mut bytes = Vec::new();
+    for length in units {
+        let first = (bytes.len() / SECTOR) as u32;
+        for sector in first..first + length {
+            bytes.extend(if sector == first { title_navigation(sector, length - 1) } else { title_media(sector, &mut noise) });
+        }
+    }
+    bytes
+}
+
+/// The header of the pack that is `sector`, its clock in step.
+fn title_pack(sector: u32) -> [u8; 14] {
+    let clock = u64::from(sector) * 100 + 1000;
+    let bits = |shift: u32, mask: u64| ((clock >> shift) & mask) as u8;
+    let (high, middle, low) = (0x44 | bits(27, 0x38) | bits(28, 3), bits(12, 0xf8) | 4 | bits(13, 3), ((clock << 3) & 0xf8) as u8 | 4);
+    [0, 0, 1, 0xba, high, bits(20, 0xff), middle, bits(5, 0xff), low, 1, 1, 0x89, 0xc3, 0xf8]
+}
+
+fn title_navigation(sector: u32, end: u32) -> Vec<u8> {
+    let mut presentation = vec![0; 980];
+    presentation[1..5].copy_from_slice(&sector.to_be_bytes());
+    let mut search = vec![0; 1018];
+    search[0] = 1;
+    search[5..9].copy_from_slice(&sector.to_be_bytes());
+    search[9..13].copy_from_slice(&end.to_be_bytes());
+    let mut pack = dvd_pack(&[(0xbb, vec![0; 18]), (0xbf, presentation), (0xbf, search)]);
+    pack[..14].copy_from_slice(&title_pack(sector));
+    pack
+}
+
+fn title_media(sector: u32, noise: &mut Noise) -> Vec<u8> {
+    // No byte of it is zero, so it holds no start code but those put there.
+    let mut noise = |bytes: usize| std::iter::from_fn(|| Some(noise.byte() | 1)).take(bytes).collect::<Vec<u8>>();
+    let mut pack = if sector.is_multiple_of(8) {
+        // Three bytes of header, and four that say where the frame starts.
+        let mut sound = vec![0x81, 0, 0, 0x80, 1, 2, 1];
+        sound.extend(noise(1493));
+        // Counted from the pointer's last byte.
+        sound[6 + 0x201..6 + 0x203].copy_from_slice(&[0x0b, 0x77]);
+        let padding = SECTOR - 14 - 6 - sound.len() - 6;
+        dvd_pack(&[(0xbd, sound), (0xbe, vec![0xff; padding])])
+    } else {
+        let mut video = vec![0x81, 0, 0];
+        video.extend(noise(SECTOR - 14 - 6 - 3));
+        if sector.is_multiple_of(3) {
+            let row = (sector % 30) as u8 + 1;
+            video[900..904].copy_from_slice(&[0, 0, 1, row]);
+        }
+        dvd_pack(&[(0xe0, video)])
+    };
+    pack[..14].copy_from_slice(&title_pack(sector));
+    pack
+}
+
+/// What `video` is scrambled with one key and then descrambled with another:
+/// past the first 128 bytes, every pack that is no navigation pack is as good
+/// as random. `marked`: as it is before it is descrambled, still saying so.
+pub fn wrongly_descrambled(video: &[u8], marked: bool) -> Vec<u8> {
+    let mut noise = Noise(0x2545_f491_4f6c_dd1d);
+    let mut bytes = video.to_vec();
+    for pack in bytes.as_chunks_mut::<SECTOR>().0.iter_mut().filter(|pack| pack[17] != 0xbb) {
+        pack[20] |= if marked { 0x10 } else { 0 };
+        pack[128..].iter_mut().for_each(|b| *b ^= noise.byte());
     }
     bytes
 }

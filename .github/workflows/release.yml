@@ -7,13 +7,30 @@ name: release
 #
 # Each archive holds the worker, its FreeMKV helper `scryer-optical-freemkv`
 # (built with the `library` feature), LICENSE and THIRD-PARTY-NOTICES.txt,
-# the licences of the crates the helper links for that target. The manifest
+# the licences of the crates the helper links for that target, and Scryer's
+# ffmpeg for the platform in `ffmpeg/`, with its licences and where its source
+# is. That ffmpeg is the release container/ffmpeg-version names, the image's
+# too, verified before it is packed (container/archive.sh). Windows on Arm has
+# no Scryer ffmpeg build, so its archive has none. The manifest
 # `scryer-transcode-worker.json` names every archive with its size, BLAKE3
-# and SHA-256, and the worker's and the helper's size and BLAKE3; it is
+# and SHA-256, and the worker's, the helper's and the ffmpeg's size and
+# BLAKE3; it is
 # signed with Sigstore as this workflow at the tag, in
 # `scryer-transcode-worker.json.sigstore.json`. Scryer installs a worker by
 # verifying that bundle against this repository, this workflow file and the
 # tag's ref, then an archive's BLAKE3 against the manifest.
+#
+# With the repository variable DESKTOP_INSTALLERS set to 1, a release also has
+# the installers of Scryer Transcode, the same worker with a tray, which
+# desktop.yml builds and signs: `scryer-transcode-<version>-windows-x64.msi`
+# and `scryer-transcode-<version>-macos-universal.dmg`. They are in the checksums
+# and the provenance, each with an SPDX list, and not in the worker's manifest.
+# The tray updates itself from `scryer-transcode-upgrade-manifest.v2.json`,
+# signed like the worker's: it names the MSI and
+# `scryer-transcode-<version>-macos-universal.tar.gz`, the app of the disk image
+# as an archive, whose SPDX list is the disk image's (packaging/upgrade.py). Such
+# a release stops when an installer cannot be signed. Without the variable a
+# release has no installers.
 
 on:
   push:
@@ -29,6 +46,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # AWS-LC is built from its own source with its assembly, as Scryer builds
+  # it: never a system copy, the small C build, or ready-made objects.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  AWS_LC_SYS_STATIC: "1"
+  AWS_LC_SYS_SMALL: "0"
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  AWS_LC_SYS_PREBUILT_NASM: "0"
 
 jobs:
   trust:
@@ -57,7 +81,7 @@ jobs:
           git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" verify-tag "$tag"
           test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
           test "$(git for-each-ref --format='%(tag)' "refs/tags/$tag")" = "$tag"
-      - name: Check that the image gets the latest Scryer ffmpeg
+      - name: Check that the archives and the image get the latest Scryer ffmpeg
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,7 +136,7 @@ jobs:
           if-no-files-found: error
 
   binaries:
-    needs: [trust, notices]
+    needs: trust
     name: binary (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -136,6 +160,7 @@ jobs:
       - name: musl toolchain
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: ./.github/actions/nasm
       - run: rustup target add ${{ matrix.target }}
       # Two builds, so the worker's crates are resolved without the helper's
       # library feature.
@@ -145,6 +170,58 @@ jobs:
           set -eu
           cargo build --locked --release -p scryer-transcode-worker --target "${{ matrix.target }}"
           cargo build --locked --release -p scryer-optical-freemkv --features library --target "${{ matrix.target }}"
+      - name: Keep the two programs
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          exe=
+          if [ "${RUNNER_OS}" = "Windows" ]; then exe=.exe; fi
+          mkdir built
+          cp "target/${TARGET}/release/scryer-transcode-worker$exe" "target/${TARGET}/release/scryer-optical-freemkv$exe" built/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-${{ matrix.target }}
+          path: built/*
+          if-no-files-found: error
+
+  # Every target is packed on Linux by one script, which gets Scryer's ffmpeg
+  # for it and checks its signature and checksums first.
+  package:
+    needs: [binaries, notices]
+    name: archive (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+          - target: aarch64-apple-darwin
+          - target: x86_64-pc-windows-msvc
+            exe: .exe
+          - target: aarch64-pc-windows-msvc
+            exe: .exe
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Packing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd jq
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.3
+      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+        with:
+          tool: b3sum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: built-${{ matrix.target }}
+          path: built
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
@@ -153,32 +230,47 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
         run: |
-          set -eu
-          version="${GITHUB_REF_NAME#v}"
-          name="scryer-transcode-worker-${version}-${TARGET}"
-          mkdir -p "dist/$name"
-          cp LICENSE "dist/$name/"
-          cp "notices/${TARGET}/THIRD-PARTY-NOTICES.txt" "dist/$name/"
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp "target/${TARGET}/release/scryer-transcode-worker.exe" "target/${TARGET}/release/scryer-optical-freemkv.exe" "dist/$name/"
-          else
-            cp "target/${TARGET}/release/scryer-transcode-worker" "target/${TARGET}/release/scryer-optical-freemkv" "dist/$name/"
-          fi
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          rm -rf "dist/$name"
+          set -euo pipefail
+          sh container/archive.sh --version "${GITHUB_REF_NAME#v}" --target "$TARGET" \
+            --worker "built/scryer-transcode-worker$EXE" --helper "built/scryer-optical-freemkv$EXE" \
+            --notices "notices/$TARGET/THIRD-PARTY-NOTICES.txt" --out dist | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: worker-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
+  # Always called, so that nothing the jobs below need is ever skipped; with
+  # `skip` it only says that there are no installers.
+  desktop:
+    needs: trust
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/desktop.yml
+    with:
+      release: true
+      sign: true
+      skip: ${{ vars.DESKTOP_INSTALLERS != '1' }}
+    secrets: inherit
+
   prepare:
-    needs: binaries
+    needs: [package, desktop]
     runs-on: ubuntu-26.04
     outputs:
       subjects: ${{ steps.subjects.outputs.hashes }}
+      installers: ${{ needs.desktop.outputs.installers }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            container/ffmpeg-version
+            packaging/upgrade.py
+            crates/link/src/version.rs
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: worker-*-*
@@ -199,6 +291,7 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           prefix="scryer-transcode-worker-$version"
+          ffmpeg_version=$(cat ../container/ffmpeg-version)
           entries="$RUNNER_TEMP/workers.jsonl"
           targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl
                    aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
@@ -218,6 +311,19 @@ jobs:
               tar -xOzf "$archive" "$name/$file" > "$RUNNER_TEMP/$file"
             done
             for file in "$binary" "$helper" "$notices"; do test -s "$RUNNER_TEMP/$file"; done
+            # The ffmpeg the archive ships; only Windows on Arm has none.
+            ffmpeg='{}'
+            if [[ $target != aarch64-pc-windows-msvc ]]; then
+              shipped=ffmpeg/ffmpeg
+              if [[ $target == *-windows-* ]]; then shipped+=.exe; fi
+              tar -xOzf "$archive" "$name/$shipped" > "$RUNNER_TEMP/shipped-ffmpeg"
+              test -s "$RUNNER_TEMP/shipped-ffmpeg"
+              ffmpeg=$(jq -n --arg ffmpeg "$name/$shipped" --arg version "$ffmpeg_version" \
+                --argjson size "$(stat -c %s "$RUNNER_TEMP/shipped-ffmpeg")" \
+                --arg blake3 "$(b3sum --no-names "$RUNNER_TEMP/shipped-ffmpeg")" \
+                '{ffmpeg: $ffmpeg, ffmpeg_version: $version, ffmpeg_size: $size, ffmpeg_blake3: $blake3}')
+              rm -f "$RUNNER_TEMP/shipped-ffmpeg"
+            fi
             "$SYFT" "file:$RUNNER_TEMP/$binary" -o "spdx-json=$name.spdx.json"
             jq -n --arg target "$target" --arg archive "$archive" --arg binary "$name/$binary" \
               --argjson size "$(stat -c %s "$archive")" --arg blake3 "$(b3sum --no-names "$archive")" \
@@ -227,25 +333,85 @@ jobs:
               --arg helper "$name/$helper" \
               --argjson helper_size "$(stat -c %s "$RUNNER_TEMP/$helper")" \
               --arg helper_blake3 "$(b3sum --no-names "$RUNNER_TEMP/$helper")" \
-              --arg notices "$name/$notices" \
+              --arg notices "$name/$notices" --argjson ffmpeg "$ffmpeg" \
               '{target: $target, archive: $archive, size: $size, blake3: $blake3, sha256: $sha256,
                 binary: $binary, binary_size: $binary_size, binary_blake3: $binary_blake3,
                 helper: $helper, helper_size: $helper_size, helper_blake3: $helper_blake3,
-                notices: $notices}' >> "$entries"
+                notices: $notices} + $ffmpeg' >> "$entries"
             rm -f "$RUNNER_TEMP/$binary" "$RUNNER_TEMP/$helper" "$RUNNER_TEMP/$notices"
           done
           jq -s --arg version "$version" --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
             '{schema: "scryer.transcode.worker.release.v1", version: $version, tag: $tag,
               commit: $commit, artifacts: .}' "$entries" > scryer-transcode-worker.json
           b3sum -- *.tar.gz > "$prefix.b3sums"
+      - name: The signed installers
+        if: needs.desktop.outputs.installers == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-installer-*
+          merge-multiple: true
+          path: dist
+      - name: What the MSI installs
+        if: needs.desktop.outputs.installers == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-signed-files-windows
+          path: desktop/windows
+      - name: The app in the disk image
+        if: needs.desktop.outputs.installers == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-signed-app
+          path: desktop/macos
+      - name: The app's archive for updates
+        if: needs.desktop.outputs.installers == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-update-macos
+          path: dist
+      - name: Inventory what each installer installs
+        if: needs.desktop.outputs.installers == 'true'
+        shell: bash
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          msi="scryer-transcode-$version-windows-x64"
+          dmg="scryer-transcode-$version-macos-universal"
+          test -s "dist/$msi.msi"
+          test -s "dist/$dmg.dmg"
+          test -s "dist/$dmg.tar.gz"
+          mkdir desktop/windows/files desktop/macos/files desktop/macos/update
+          tar -xf desktop/windows/stage.tar -C desktop/windows/files
+          tar -xf desktop/macos/app.tar -C desktop/macos/files
+          # The archive for updates is the disk image's app.
+          tar -xzf "dist/$dmg.tar.gz" -C desktop/macos/update
+          diff -r desktop/macos/files desktop/macos/update
+          "$SYFT" "dir:desktop/windows/files" --source-name "$msi" --source-version "$version" -o "spdx-json=dist/$msi.spdx.json"
+          "$SYFT" "dir:desktop/macos/files" --source-name "$dmg" --source-version "$version" -o "spdx-json=dist/$dmg.spdx.json"
+          cd dist
+          b3sum -- "$msi.msi" "$dmg.dmg" "$dmg.tar.gz" >> "scryer-transcode-worker-$version.b3sums"
+      - name: Write the updater's manifest
+        if: needs.desktop.outputs.installers == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          python3 -B packaging/upgrade.py manifest --version "$version" --repository "$GITHUB_REPOSITORY" \
+            --app "dist/scryer-transcode-$version-macos-universal.tar.gz" \
+            --msi "dist/scryer-transcode-$version-windows-x64.msi" \
+            --link crates/link/src/version.rs --output dist/scryer-transcode-upgrade-manifest.v2.json
       - name: Record SHA-256 subjects
         id: subjects
         working-directory: dist
         shell: bash
+        env:
+          EXPECTED: ${{ needs.desktop.outputs.installers == 'true' && 18 || 12 }}
         run: |
           set -euo pipefail
           files=(*)
-          test "${#files[@]}" -eq 12
+          test "${#files[@]}" -eq "$EXPECTED"
           for file in "${files[@]}"; do test -s "$file"; done
           sha256sum -- "${files[@]}" > scryer-transcode-worker-checksums.txt
           sha256sum -- * > "$RUNNER_TEMP/subjects"
@@ -297,10 +463,11 @@ jobs:
         shell: bash
         env:
           SUBJECTS: ${{ needs.prepare.outputs.subjects }}
+          EXPECTED: ${{ needs.prepare.outputs.installers == 'true' && 19 || 13 }}
         run: |
           set -euo pipefail
           files=(*)
-          test "${#files[@]}" -eq 13
+          test "${#files[@]}" -eq "$EXPECTED"
           sha256sum -- "${files[@]}" | diff -u <(base64 -d <<< "$SUBJECTS") -
           sha256sum --strict -c scryer-transcode-worker-checksums.txt
           slsa-verifier verify-artifact "${files[@]}" \
@@ -311,6 +478,13 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+      - name: Attest the installers
+        if: needs.prepare.outputs.installers == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.msi
+            dist/*.dmg
       - name: Sign and verify the manifest and checksums
         working-directory: dist
         shell: bash
@@ -321,20 +495,44 @@ jobs:
             cosign verify-blob --bundle "$file.sigstore.json" \
               --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" "$file"
           done
+      # The updater reads one Sigstore v0.3 bundle with one Rekor v1 entry and
+      # its inclusion promise; a release with anything else could not be
+      # installed as an update.
+      - name: Sign and verify the updater's manifest
+        if: needs.prepare.outputs.installers == 'true'
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=scryer-transcode-upgrade-manifest.v2.json
+          cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"
+          cosign verify-blob --bundle "$file.sigstore.json" \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" "$file"
+          jq -e '.mediaType == "application/vnd.dev.sigstore.bundle.v0.3+json"
+                 and (.verificationMaterial.tlogEntries | length == 1)
+                 and (.verificationMaterial.tlogEntries[0]
+                      | .kindVersion == {"kind": "hashedrekord", "version": "0.0.1"}
+                        and (.inclusionPromise.signedEntryTimestamp // "") != "")' \
+            "$file.sigstore.json" > /dev/null
       - name: Create GitHub release for the verified tag
         env:
           GH_TOKEN: ${{ github.token }}
+          INSTALLERS: ${{ needs.prepare.outputs.installers }}
         run: |
+          notes='Download the archive for your worker platform and extract it; it holds the worker, its FreeMKV disc reader and Scryer ffmpeg (GPL-3.0-or-later, licences and source notes in its ffmpeg folder), which the worker finds beside itself. Keep the folder together. The Linux ffmpeg needs glibc 2.28 or later, libva.so.2 and libva-drm.so.2. The Windows on Arm archive ships without ffmpeg: Scryer ffmpeg has no build for it. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode. scryer-transcode-worker.json names each archive with its BLAKE3 and SHA-256 and is signed with Sigstore by this workflow at this tag (scryer-transcode-worker.json.sigstore.json).'
+          if [ "$INSTALLERS" = true ]; then
+            notes="$notes For a desktop computer, the .msi (Windows x64) and the .dmg (Apple silicon with macOS 26 or later, Intel with macOS 13 or later) install Scryer Transcode, the same worker with a tray and Scryer ffmpeg. The macos-universal.tar.gz is for the app's own updates."
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Scryer transcode worker ${GITHUB_REF_NAME#v}" \
             --generate-notes \
-            --notes 'Download the archive for your worker platform and extract it; it holds the worker and its FreeMKV disc reader. Install FFmpeg separately. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode. scryer-transcode-worker.json names each archive with its BLAKE3 and SHA-256 and is signed with Sigstore by this workflow at this tag (scryer-transcode-worker.json.sigstore.json).' \
+            --notes "$notes" \
             dist/* provenance/scryer-transcode-worker-provenance.intoto.jsonl
 
   # Each architecture is built on a runner of its own and pushed by digest
   # alone. No release tag names the image before verify-image has passed.
   image-build:
-    needs: binaries
+    needs: package
     name: image (${{ matrix.arch }})
     strategy:
       matrix:

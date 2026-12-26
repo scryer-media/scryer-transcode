@@ -147,13 +147,16 @@ fuzz_target!(|data: &[u8]| {
         if !admit && !wrong_pin && name.len() <= MAX_NAME {
             assert_eq!(c.as_ref().err().map(|e| e.kind()), Some(ErrorKind::Busy), "a hello the core did not admit is a retryable refusal");
         }
-        if admit && !enrolling && !wrong_pin && matches!(record, Record::Unavailable) {
+        // A name too long for the wire never leaves the worker, so the core's
+        // answer about a known worker is only seen for one that fits.
+        let known_asked = admit && !enrolling && !wrong_pin && name.len() <= MAX_NAME;
+        if known_asked && matches!(record, Record::Unavailable) {
             assert_eq!(c.as_ref().err().map(|e| e.kind()), Some(ErrorKind::Busy), "a store that cannot answer is a retryable refusal");
         }
-        if admit && !enrolling && !wrong_pin && matches!(record, Record::Revoked) {
+        if known_asked && matches!(record, Record::Revoked) {
             assert_eq!(c.as_ref().err().map(|e| e.kind()), Some(ErrorKind::WorkerRevoked));
         }
-        if admit && !enrolling && !wrong_pin && matches!(record, Record::Unknown | Record::OtherKey) {
+        if known_asked && matches!(record, Record::Unknown | Record::OtherKey) {
             assert_eq!(c.as_ref().err().map(|e| e.kind()), Some(ErrorKind::WorkerUnknown), "an unknown key and a bad signature look the same");
         }
     }

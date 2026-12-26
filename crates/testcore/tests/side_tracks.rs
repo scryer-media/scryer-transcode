@@ -234,6 +234,44 @@ fn titles_and_default_flags_keep_the_other_flags() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A source whose tracks are none of them default stays so: ffmpeg does not
+/// flag the first track of each kind. A default or forced flag the source
+/// has stays on its own track.
+#[test]
+#[cfg_attr(not(all(fixture_has = "aac", under_test_found)), ignore = "needs the fixture ffmpeg's aac encoder and an ffmpeg under test")]
+fn copied_tracks_keep_the_sources_flags_and_gain_none() {
+    require(&["aac"], &[]);
+    let dir = temp("flags-kept");
+    let srt = dir.join("s.srt");
+    std::fs::write(&srt, "1\n00:00:00,100 --> 00:00:00,900\nSynthetic\n").unwrap();
+    let srt = srt.display().to_string();
+    let tone = "sine=f=440:d=1";
+    let audio = s(&["-f", "lavfi", "-i", tone, "-f", "lavfi", "-i", tone]);
+    let subtitles = s(&["-i", &srt, "-i", &srt]);
+    let flags = |file: &[StreamDetail]| -> Vec<(bool, bool)> {
+        file.iter().map(|t| (t.metadata.disposition.default == Some(true), t.metadata.disposition.forced == Some(true))).collect()
+    };
+    let cases = [
+        ("none", "0", "0", [(false, false), (false, false)]),
+        ("default", "0", "default", [(false, false), (true, false)]),
+        ("forced", "0", "forced", [(false, false), (false, true)]),
+    ];
+    for (kind, inputs) in [("audio", audio), ("subtitles", subtitles)] {
+        for (name, first, second, want) in cases {
+            let src = dir.join(format!("{kind}-{name}.mkv"));
+            let mut args = inputs.clone();
+            args.extend(s(&["-map", "0", "-map", "1", "-c:a", "aac", "-c:s", "srt", "-disposition:0", first, "-disposition:1", second]));
+            args.push(src.display().to_string());
+            run_fixture(&args);
+            assert_eq!(flags(&probe(&src)), want, "{kind} {name}: the source");
+            let spec = side_pass(SourceFormat::Matroska, vec![SideTrack::copy(0), SideTrack::copy(1)]);
+            let got = run_side(&spec, &src, &dir, &format!("{kind}-{name}"), Codecs::Unknown, Codecs::Unknown);
+            assert_eq!(flags(&got), want, "{kind} {name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One SCC line: a timecode in whole seconds and its byte pairs, each byte
 /// with odd parity.
 fn scc_line(second: u32, pairs: &[(u8, u8)]) -> String {

@@ -172,7 +172,11 @@ mod platform {
                 // SAFETY: a NUL-terminated root path.
                 .filter(|l| unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) } == DRIVE_CDROM)
                 .filter(|&l| !virtual_drive(l))
-                .map(|l| Seen { key: format!("{l}:"), name: Some(format!("{l}:")), medium: medium(l, check(l)) })
+                .map(|l| {
+                    let check = check(l);
+                    let io = check.err().map(|code| crate::unread::io_fault(&io::Error::from_raw_os_error(code as i32)));
+                    Seen { key: format!("{l}:"), name: Some(format!("{l}:")), medium: medium(l, check), io }
+                })
                 .collect()
         }
 

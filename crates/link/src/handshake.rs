@@ -30,7 +30,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem1024, TryKeyInit};
+use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::crypto::{Identity, fingerprint, hex, random, verify, worker_id};
@@ -316,12 +316,13 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     if facts.len() > crate::version::MAX_HELLO_FACTS {
         return Err(proto_err("hello facts too long"));
     }
-    let (dk, ek) = MlKem1024::generate_keypair();
-    let ek_bytes = ek.to_bytes();
+    let no_key = |_| LinkError::new(ErrorKind::Io, "no ML-KEM key could be made");
+    let dk = DecapsulationKey::generate(&ML_KEM_1024).map_err(no_key)?;
+    let ek_bytes = dk.encapsulation_key().and_then(|ek| ek.key_bytes()).map_err(no_key)?;
     let my_id = blake3::hash(me.public());
     let (mode, wid): (&[u8], &[u8]) = if token.is_some() { (b"enrol", b"") } else { (b"known", my_id.as_bytes()) };
     let nonce_w: [u8; NONCE_LEN] = random();
-    let body = tlv(&[PROTO.as_bytes(), &ours.to_bytes(), &facts, mode, wid, &ek_bytes, &nonce_w]);
+    let body = tlv(&[PROTO.as_bytes(), &ours.to_bytes(), &facts, mode, wid, ek_bytes.as_ref(), &nonce_w]);
     let sig = me.sign(&[b"hello", &body]);
     let mut hello = body;
     hello.extend_from_slice(&tlv(&[&sig]));
@@ -403,9 +404,9 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
     if reply.ct.len() != CT_LEN {
         return Err(proto_err("ciphertext size"));
     }
-    let shared = dk.decapsulate_slice(reply.ct).map_err(|_| proto_err("ciphertext size"))?;
+    let shared = dk.decapsulate(Ciphertext::from(reply.ct)).map_err(|_| proto_err("ciphertext size"))?;
     let th: [u8; 32] = *blake3::hash(&[hello.as_slice(), reply_bytes.as_slice()].concat()).as_bytes();
-    let (w2c, c2w) = keys(&shared, &th);
+    let (w2c, c2w) = keys(shared.as_ref(), &th);
     let core_public = reply.core_public.to_vec();
     let mut stream = SecureStream::new(io, *w2c, Direction::WorkerToCore, *c2w);
 
@@ -589,17 +590,19 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
         }
         known = Some((key.unwrap_or_default(), name, wid));
     }
-    let ek = ml_kem::ml_kem_1024::EncapsulationKey::new_from_slice(hello.ek).map_err(|_| proto_err("bad ML-KEM key"))?;
-    let (ct, shared) = ek.encapsulate();
+    // A key of the right size with values out of range is refused by the
+    // encapsulation (FIPS 203 §7.2), not by the parser.
+    let ek = EncapsulationKey::new(&ML_KEM_1024, hello.ek).map_err(|_| proto_err("bad ML-KEM key"))?;
+    let (ct, shared) = ek.encapsulate().map_err(|_| proto_err("bad ML-KEM key"))?;
     let nonce_c: [u8; NONCE_LEN] = random();
-    let body = tlv(&[PROTO.as_bytes(), &ours.to_bytes(), b"ok", &ct, me.public(), &nonce_c, &now_ms().to_be_bytes()]);
+    let body = tlv(&[PROTO.as_bytes(), &ours.to_bytes(), b"ok", ct.as_ref(), me.public(), &nonce_c, &now_ms().to_be_bytes()]);
     let sig = me.sign(&[b"reply", &hello_bytes, &body]);
     let mut reply = body;
     reply.extend_from_slice(&tlv(&[&sig]));
     write_frame(&mut io, &reply).await?;
 
     let th: [u8; 32] = *blake3::hash(&[hello_bytes.as_slice(), reply.as_slice()].concat()).as_bytes();
-    let (w2c, c2w) = keys(&shared, &th);
+    let (w2c, c2w) = keys(shared.as_ref(), &th);
     let mut stream = SecureStream::new(io, *c2w, Direction::CoreToWorker, *w2c);
     let fin_bytes = read_frame_within(&mut stream, frame, "finish").await?;
     let fin = parse_finish(&fin_bytes)?;
@@ -636,6 +639,7 @@ async fn server_inner<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::unhex;
     use crate::error::ProtocolMismatch;
     use std::sync::{Arc, Mutex};
 
@@ -680,6 +684,46 @@ mod tests {
     fn facts() -> HelloFacts {
         use crate::version::{Distribution, Platform, Semver};
         HelloFacts { worker_version: Semver::parse("1.2.3").unwrap(), platform: Platform::this_build(), distribution: Distribution::Standalone }
+    }
+
+    fn kem_public() -> Vec<u8> {
+        DecapsulationKey::generate(&ML_KEM_1024).unwrap().encapsulation_key().unwrap().key_bytes().unwrap().as_ref().to_vec()
+    }
+
+    /// Keys and ciphertexts are the FIPS 203 encodings: a known ciphertext
+    /// opens to the known secret, and a known key is taken as it is.
+    #[test]
+    fn ml_kem_opens_a_known_ciphertext() {
+        let dk_bytes = unhex(crate::vectors::ML_KEM_1024_DK).unwrap();
+        let ct = unhex(crate::vectors::ML_KEM_1024_CT).unwrap();
+        assert_eq!(ct.len(), CT_LEN);
+        let dk = DecapsulationKey::new(&ML_KEM_1024, &dk_bytes).unwrap();
+        let shared = dk.decapsulate(Ciphertext::from(ct.as_slice())).unwrap();
+        assert_eq!(hex(shared.as_ref()), "7b8f1fa6ebaf42c052d945aa5d5f880199d9b46dfc9b2e5ee29fcd0e0c56f5ec");
+
+        // The decapsulation key holds its public half after the first 1536 bytes.
+        let ek_bytes = &dk_bytes[1536..1536 + EK_LEN];
+        assert_eq!(fingerprint(ek_bytes), "0373d7efa77073882491c2c884bedb981f96d051ca8cd73f0982447546542d8c");
+        let ek = EncapsulationKey::new(&ML_KEM_1024, ek_bytes).unwrap();
+        assert_eq!(ek.key_bytes().unwrap().as_ref(), ek_bytes);
+        let (ct, shared) = ek.encapsulate().unwrap();
+        assert_eq!(ct.as_ref().len(), CT_LEN);
+        assert_eq!(dk.decapsulate(ct).unwrap().as_ref(), shared.as_ref());
+    }
+
+    /// A signed hello whose ML-KEM key has the right size and values out of
+    /// range is refused as malformed, and gets no reply.
+    #[tokio::test]
+    async fn a_malformed_ml_kem_key_is_refused() {
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        let body = tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), &facts().encode(), b"enrol", b"", &[0xff; EK_LEN], &random::<32>()]);
+        let sig = Identity::generate().sign(&[b"hello", &body]);
+        let mut hello = body;
+        hello.extend_from_slice(&tlv(&[&sig]));
+        write_frame(&mut a, &hello).await.unwrap();
+        let e = server_handshake(b, PEER, &Identity::generate(), &Policy::default(), D).await.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Protocol);
+        assert_eq!(a.read(&mut [0; 1]).await.unwrap(), 0);
     }
 
     async fn dial(
@@ -739,8 +783,9 @@ mod tests {
             assert_eq!((acc.protocol, client.protocol), (crate::PROTOCOL_VERSION, crate::PROTOCOL_VERSION));
             assert_eq!(acc.worker_range, ProtocolRange::OURS);
             assert_eq!(client.core_range, ProtocolRange::OURS);
-            // Same clock on both ends: the reading brackets zero.
-            assert!(client.clock.least_skew_ms() == 0, "{:?}", client.clock);
+            // Same clock on both ends: the reading brackets zero, give or take
+            // the millisecond both times are cut to.
+            assert!(client.clock.least_skew_ms() <= 1, "{:?}", client.clock);
             client.stream.write_all(b"ping").await.unwrap();
             client.stream.flush().await.unwrap();
             let mut got = [0u8; 4];
@@ -791,8 +836,8 @@ mod tests {
             (r, start.elapsed())
         });
         let worker = Identity::generate();
-        let (_, ek) = MlKem1024::generate_keypair();
-        let body = tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), &facts().encode(), b"enrol", b"", &ek.to_bytes(), &random::<32>()]);
+        let ek = kem_public();
+        let body = tlv(&[PROTO.as_bytes(), &ProtocolRange::OURS.to_bytes(), &facts().encode(), b"enrol", b"", &ek, &random::<32>()]);
         let sig = worker.sign(&[b"hello", &body]);
         let mut hello = body;
         hello.extend_from_slice(&tlv(&[&sig]));
@@ -917,14 +962,14 @@ mod tests {
         let (mut a, b) = tokio::io::duplex(1 << 16);
         let (cc, p) = (core.clone(), policy.clone());
         let server = tokio::spawn(async move { server_handshake(b, PEER, &cc, p.as_ref(), D).await.map(|_| ()) });
-        let (_, ek) = MlKem1024::generate_keypair();
+        let ek = kem_public();
         let body = tlv(&[
             PROTO.as_bytes(),
             &ProtocolRange::OURS.to_bytes(),
             &facts().encode(),
             b"known",
             blake3::hash(worker.public()).as_bytes(),
-            &ek.to_bytes(),
+            &ek,
             &random::<32>(),
         ]);
         let sig = Identity::generate().sign(&[b"hello", &body]);

@@ -1,0 +1,674 @@
+name: desktop
+
+# Builds the installers of Scryer Transcode, the worker with a tray: an MSI
+# for Windows x64 and a disk image for macOS, universal: Apple silicon with
+# macOS 26 or later and Intel with macOS 13 or later. Both hold what
+# packaging/files.json lists.
+#
+# release.yml calls it with `release`: every signature is then required, and
+# `skip` builds nothing unless the repository variable DESKTOP_INSTALLERS is 1.
+# On a pull request it builds and checks unsigned installers. desktop-signing-test.yml
+# calls it with `sign` alone: a platform whose signing environment is not set
+# up is then built unsigned, with a notice.
+#
+# Jobs that hold signing credentials compile nothing and build no package.
+
+on:
+  pull_request:
+    paths:
+      - packaging/**
+      - crates/tray/**
+      - crates/desktop-shell/**
+      - container/ffmpeg-version
+      - container/third-party-notices.py
+      - .github/workflows/desktop.yml
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: Use the release signing environments, and fail without them
+        type: boolean
+        default: false
+      sign:
+        description: Sign with the platforms' signing environments
+        type: boolean
+        default: false
+      skip:
+        description: Build no installers, and say so
+        type: boolean
+        default: false
+    outputs:
+      installers:
+        description: Whether this run builds the installers
+        value: ${{ jobs.choice.outputs.installers }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # AWS-LC is built from its own source with its assembly, as Scryer builds
+  # it: never a system copy, the small C build, or ready-made objects.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  AWS_LC_SYS_STATIC: "1"
+  AWS_LC_SYS_SMALL: "0"
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  AWS_LC_SYS_PREBUILT_NASM: "0"
+
+jobs:
+  # Always runs, so the whole workflow succeeds when it is told to skip.
+  choice:
+    name: whether to build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      installers: ${{ steps.choice.outputs.installers }}
+    steps:
+      - id: choice
+        env:
+          SKIP: ${{ inputs.skip }}
+        run: |
+          if [ "$SKIP" = true ]; then
+            echo "installers=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::The repository variable DESKTOP_INSTALLERS is not 1; no desktop installers are built."
+          else
+            echo "installers=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Whether each platform can be signed. Only the presence of the settings is
+  # read here, never a value.
+  windows-signing:
+    name: Windows signing settings
+    if: ${{ inputs.sign && !inputs.skip }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    environment: windows-release
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          RELEASE: ${{ inputs.release }}
+          READY: >-
+            ${{ (vars.SIGNING_ENDPOINT == 'https://eus.codesigning.azure.net' ||
+            vars.SIGNING_ENDPOINT == 'https://eus.codesigning.azure.net/') &&
+            vars.SIGNING_ACCOUNT == 'scryermediasigning' && vars.SIGNING_PROFILE != '' &&
+            vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_SUBSCRIPTION_ID != '' }}
+        run: |
+          set -euo pipefail
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [ "$READY" != true ]; then
+            if [ "$RELEASE" = true ]; then
+              echo "::error::The Windows signing settings are missing; a release is never unsigned."
+              exit 1
+            fi
+            echo "::notice::The Windows signing settings are missing; the MSI is built unsigned."
+          fi
+
+  macos-signing:
+    name: macOS signing settings
+    if: ${{ inputs.sign && !inputs.skip }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    environment: ${{ inputs.release && 'macos-signing' || 'macos-signing-test' }}
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          RELEASE: ${{ inputs.release }}
+          READY: >-
+            ${{ secrets.RELEASE_APPLE_SIGNING_CERT_P12 != '' && secrets.RELEASE_APPLE_SIGNING_CERT_PASSWORD != '' &&
+            secrets.RELEASE_APPLE_NOTARY_KEY != '' && secrets.APPLE_NOTARY_KEY_ID != '' &&
+            secrets.APPLE_NOTARY_ISSUER != '' }}
+        run: |
+          set -euo pipefail
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [ "$READY" != true ]; then
+            if [ "$RELEASE" = true ]; then
+              echo "::error::The macOS signing settings are missing; a release is never unsigned."
+              exit 1
+            fi
+            echo "::notice::The macOS signing settings are missing; the disk image is signed ad hoc."
+          fi
+
+  build:
+    name: programs (${{ matrix.target }})
+    if: ${{ !inputs.skip }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The macOS versions are the ones packaging/macos/Info.plist states.
+          - target: aarch64-apple-darwin
+            os: macos-26
+            macos: "26.0"
+          - target: x86_64-apple-darwin
+            os: macos-26
+            macos: "13.0"
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025-vs2026
+            exe: .exe
+            # An installed program needs no Visual C++ runtime.
+            flags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nasm
+      - run: rustup target add ${{ matrix.target }}
+      # Apart from the release archives' build. The worker's crates are
+      # resolved without the helper's library feature.
+      - name: Build the three programs
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+          RUSTFLAGS: ${{ matrix.flags }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
+        run: |
+          set -eu
+          cargo build --locked --release -p scryer-transcode-tray --target "$TARGET"
+          cargo build --locked --release -p scryer-transcode-worker --target "$TARGET"
+          cargo build --locked --release -p scryer-optical-freemkv --features library --target "$TARGET"
+          mkdir built
+          for name in scryer-transcode-tray scryer-transcode-worker scryer-optical-freemkv; do
+            cp "target/$TARGET/release/$name$EXE" built/
+          done
+      - name: No program imports the Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          for program in built/*.exe; do
+            if LC_ALL=C grep -aoiE '(vcruntime|msvcp|concrt)[0-9]+[a-z0-9_]*[.]dll' "$program"; then
+              echo "$program imports the Visual C++ runtime" >&2
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-built-${{ matrix.target }}
+          path: built/*
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-universal:
+    name: programs (universal-apple-darwin)
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-built-*-apple-darwin
+          path: thin
+      - name: Join the two architectures
+        run: |
+          packaging/macos/universal.sh --arm64 thin/desktop-built-aarch64-apple-darwin \
+            --x86-64 thin/desktop-built-x86_64-apple-darwin --out built
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-built-universal-apple-darwin
+          path: built/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # One folder per platform, collected on Linux, with Scryer's ffmpeg fetched
+  # and verified by the script the archives use. It travels as a tar, which
+  # keeps the programs' modes.
+  stage:
+    name: files (${{ matrix.target }})
+    needs: [build, macos-universal]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: universal-apple-darwin
+            crates-for: aarch64-apple-darwin x86_64-apple-darwin
+          - target: x86_64-pc-windows-msvc
+            crates-for: x86_64-pc-windows-msvc
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Staging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd jq
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.3
+      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+        with:
+          tool: b3sum
+      - id: version
+        name: Read the version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-built-${{ matrix.target }}
+          path: built
+      # The archives' notices name the helper's crates; these name every
+      # installed program's.
+      - name: Write the third-party notices
+        shell: bash
+        env:
+          CRATES_FOR: ${{ matrix.crates-for }}
+        run: |
+          set -euo pipefail
+          platforms=()
+          for target in $CRATES_FOR; do platforms+=(--filter-platform "$target"); done
+          cargo metadata --locked --format-version 1 "${platforms[@]}" \
+            --features scryer-optical-freemkv/library > "$RUNNER_TEMP/metadata.json"
+          python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" THIRD-PARTY-NOTICES.txt \
+            scryer-transcode-tray scryer-transcode-worker scryer-optical-freemkv
+      - name: Collect the files
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          sh packaging/stage.sh --target "$TARGET" --binaries built \
+            --notices THIRD-PARTY-NOTICES.txt --out stage
+          tar -cf stage.tar -C stage .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-files-${{ matrix.target }}
+          path: stage.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-sign-programs:
+    name: sign the Windows programs
+    needs: [stage, windows-signing]
+    if: needs.windows-signing.outputs.ready == 'true'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-files-x86_64-pc-windows-msvc
+      - name: Unpack
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path stage | Out-Null
+          tar -xf stage.tar -C stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Log in through GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          audience: api://AzureADTokenExchange
+      # windows-package checks every program files.json lists, so one missing
+      # here stops the build there.
+      - name: Sign the programs
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files: |-
+            ${{ github.workspace }}\stage\scryer-transcode-tray.exe
+            ${{ github.workspace }}\stage\scryer-transcode-worker.exe
+            ${{ github.workspace }}\stage\scryer-optical-freemkv.exe
+            ${{ github.workspace }}\stage\ffmpeg\ffmpeg.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          cache-dependencies: false
+          exclude-environment-credential: true
+          exclude-azure-cli-credential: false
+          trace: false
+      - name: Pack
+        shell: pwsh
+        run: |
+          tar -cf stage.tar -C stage .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-signed-files-windows
+          path: stage.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-package:
+    name: MSI
+    needs: [stage, windows-signing, windows-sign-programs]
+    # Runs unsigned when signing was not asked for or is not set up, and never
+    # after a signing job that failed.
+    if: >-
+      !cancelled() && needs.stage.result == 'success' &&
+      (needs.windows-sign-programs.result == 'success' ||
+      needs.windows-sign-programs.result == 'skipped' && !inputs.release &&
+      (needs.windows-signing.result == 'success' || needs.windows-signing.result == 'skipped'))
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    env:
+      SIGNED: ${{ needs.windows-sign-programs.result == 'success' }}
+      VERSION: ${{ needs.stage.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.windows-sign-programs.result == 'success' && 'desktop-signed-files-windows' || 'desktop-files-x86_64-pc-windows-msvc' }}
+      - name: Unpack, and check the programs' signatures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path stage | Out-Null
+          tar -xf stage.tar -C stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:SIGNED -eq "true") {
+            $programs = (Get-Content packaging/files.json -Raw | ConvertFrom-Json).programs
+            ./packaging/windows/verify-signature.ps1 -Path ($programs | ForEach-Object { "stage/$_.exe" })
+          }
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP "wix"
+          dotnet tool install --tool-path $tools wix --version 4.0.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $tools "wix.exe") extension add --global WixToolset.UI.wixext/4.0.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tools | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-msi.ps1 -StageDir stage -Version $env:VERSION `
+            -OutputPath "dist/scryer-transcode-$env:VERSION-windows-x64.msi"
+      # Before it is signed, so a package that does not install is never signed.
+      - name: Install, upgrade and remove it
+        shell: pwsh
+        run: |
+          ./packaging/windows/test-msi.ps1 -StageDir stage -WorkDir msi-test `
+            -MsiPath "dist/scryer-transcode-$env:VERSION-windows-x64.msi"
+      - name: Keep the installer logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-msi-logs
+          path: msi-test/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.windows-sign-programs.result == 'success' && 'desktop-unsigned-msi' || 'desktop-installer-windows' }}
+          path: dist/*.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-sign-msi:
+    name: sign the MSI
+    needs: [stage, windows-sign-programs, windows-package]
+    if: >-
+      !cancelled() && needs.windows-package.result == 'success' &&
+      needs.windows-sign-programs.result == 'success'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-unsigned-msi
+          path: dist
+      - name: Log in through GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          audience: api://AzureADTokenExchange
+      - name: Sign the MSI
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\scryer-transcode-${{ needs.stage.outputs.version }}-windows-x64.msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          cache-dependencies: false
+          exclude-environment-credential: true
+          exclude-azure-cli-credential: false
+          trace: false
+      - name: Check the signature
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.stage.outputs.version }}
+        run: ./packaging/windows/verify-signature.ps1 -Path "dist/scryer-transcode-$env:VERSION-windows-x64.msi"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-installer-windows
+          path: dist/*.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-app:
+    name: Scryer Transcode.app
+    needs: stage
+    runs-on: macos-26
+    timeout-minutes: 15
+    outputs:
+      version: ${{ needs.stage.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-files-universal-apple-darwin
+      - name: Assemble the app
+        shell: bash
+        env:
+          VERSION: ${{ needs.stage.outputs.version }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          mkdir stage
+          tar -xf stage.tar -C stage
+          options=()
+          if [ "$RELEASE" = true ]; then options=(--release); fi
+          packaging/macos/build-app.sh --version "$VERSION" --stage stage --output dist ${options[@]+"${options[@]}"}
+          COPYFILE_DISABLE=1 tar -cf app.tar -C dist "Scryer Transcode.app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-app
+          path: app.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-sign-app:
+    name: sign and notarize the app
+    needs: [macos-app, macos-signing]
+    if: needs.macos-signing.outputs.ready == 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: ${{ inputs.release && 'macos-signing' || 'macos-signing-test' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-app
+      - name: Unpack
+        run: tar -xf app.tar
+      - name: Sign, notarize and staple the app
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.RELEASE_APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.RELEASE_APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.RELEASE_APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          python3 -B packaging/macos/sign-macos.py app --app "Scryer Transcode.app" \
+            --identity developer-id --notarize
+      - name: Pack
+        run: COPYFILE_DISABLE=1 tar -cf app.tar "Scryer Transcode.app"
+      # The same app as the tray's updater gets it. The updater checks the
+      # unpacked app with codesign the same way before it replaces anything.
+      - name: Pack it for updates, and check what comes out
+        shell: bash
+        env:
+          VERSION: ${{ needs.macos-app.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="scryer-transcode-$VERSION-macos-universal.tar.gz"
+          mkdir dist unpacked
+          python3 -B packaging/upgrade.py archive --app "Scryer Transcode.app" --output "dist/$archive"
+          tar -xzf "dist/$archive" -C unpacked
+          codesign --verify --deep --strict "unpacked/Scryer Transcode.app"
+          xcrun stapler validate "unpacked/Scryer Transcode.app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-update-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-signed-app
+          path: app.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-package:
+    name: disk image
+    needs: [stage, macos-app, macos-signing, macos-sign-app]
+    # The same rule as windows-package.
+    if: >-
+      !cancelled() && needs.macos-app.result == 'success' &&
+      (needs.macos-sign-app.result == 'success' ||
+      needs.macos-sign-app.result == 'skipped' && !inputs.release &&
+      (needs.macos-signing.result == 'success' || needs.macos-signing.result == 'skipped'))
+    runs-on: macos-26
+    timeout-minutes: 20
+    outputs:
+      dmg: ${{ steps.dmg.outputs.name }}
+    env:
+      VERSION: ${{ needs.stage.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.macos-sign-app.result == 'success' && 'desktop-signed-app' || 'desktop-app' }}
+      # Named for what every program in it runs on; a release is always
+      # universal, or the app was refused.
+      - id: dmg
+        name: Build the disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xf app.tar
+          mkdir dist
+          runs_on=$(python3 -B packaging/macos/slices.py label "Scryer Transcode.app")
+          name="scryer-transcode-$VERSION-macos-$runs_on.dmg"
+          packaging/macos/build-dmg.sh --app "Scryer Transcode.app" --output "dist/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Check what it holds
+        shell: bash
+        env:
+          DMG: ${{ steps.dmg.outputs.name }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [ "$RELEASE" = true ]; then options=(--release); fi
+          packaging/macos/check-dmg.sh ${options[@]+"${options[@]}"} "dist/$DMG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.macos-sign-app.result == 'success' && 'desktop-unsigned-dmg' || 'desktop-installer-macos' }}
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-sign-dmg:
+    name: sign and notarize the disk image
+    needs: [macos-sign-app, macos-package]
+    if: >-
+      !cancelled() && needs.macos-package.result == 'success' &&
+      needs.macos-sign-app.result == 'success'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: ${{ inputs.release && 'macos-signing' || 'macos-signing-test' }}
+    env:
+      DMG: ${{ needs.macos-package.outputs.dmg }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-unsigned-dmg
+          path: dist
+      - name: Sign, notarize and staple the disk image
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.RELEASE_APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.RELEASE_APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.RELEASE_APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          python3 -B packaging/macos/sign-macos.py dmg --identity developer-id --notarize \
+            --dmg "dist/$DMG"
+      - name: Check the image and the app in it
+        shell: bash
+        run: |
+          set -euo pipefail
+          options=(--notarized)
+          if [ "$RELEASE" = true ]; then options+=(--release); fi
+          packaging/macos/check-dmg.sh "${options[@]}" "dist/$DMG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-installer-macos
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 7

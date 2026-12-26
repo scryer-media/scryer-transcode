@@ -51,9 +51,24 @@
 //! - every span with evidence interlaced: interlaced;
 //! - anything else: mixed.
 //!
+//! A soft telecine is film the decoder gives as it is, its frames shown 2
+//! and 3 fields in turn. A pass that asks for film's rate
+//! ([`crate::Fields::Measure`]'s `film_rate`) has the time of every frame
+//! of such a source read too ([`FilmTimes`]), because samples cannot vouch
+//! for the frames between them: a stretch of 30000/1001 video there would
+//! be shown at the wrong speed. The source goes to film's rate only when
+//! every step is 2 or 3 fields and every frame sits within
+//! [`FILM_RATE_BOUND_US`] of its own film frame's time; otherwise it keeps
+//! its times, and the scan says why ([`FilmRateOutcome`]). A pass that does
+//! not ask gets neither: a soft telecine keeps its times and its rate.
+//!
 //! Cost: at most [`MAX_SPANS`] spans of [`SPAN_FRAMES`] frames, each a
 //! seek and a software decode of that many frames, nothing encoded or
-//! written; about 3,600 decoded frames at most.
+//! written; about 3,600 decoded frames at most. The read of every frame's
+//! time is a software decode of the whole source, only for a soft telecine
+//! whose pass asks, and ends at the first frame that does not fit.
+
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +118,17 @@ pub const MIN_READ_SPANS: usize = 3;
 pub const STEP_SLACK_US: i64 = 1_000;
 /// Most bytes of one span's output that are read.
 pub const MAX_SPAN_OUTPUT: usize = 1 << 20;
+/// How far from its film frame's time a frame may sit for the source to go
+/// to film's rate: 1.2 fields of 60000/1001. A 3:2 cadence keeps within
+/// half a field of it and one broken at a join within a field or so; at
+/// 1.25 fields, half a film frame, the nearest time is no longer sure to be
+/// the frame's own.
+pub const FILM_RATE_BOUND_US: i64 = 20_020;
+/// The steps of a soft telecine, 2 and 3 fields of 60000/1001, in µs.
+const FILM_STEPS_US: [i64; 2] = [33_367, 50_050];
+/// Longest line of the print [`FilmTimes`] reads; ffmpeg's are under 80
+/// bytes.
+const MAX_TIME_LINE: usize = 256;
 
 /// What a source's pictures are, as its samples show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,8 +151,22 @@ pub enum FieldClass {
 }
 
 impl FieldClass {
+    /// Its name on the wire, for a log.
+    pub fn code(self) -> &'static str {
+        match self {
+            FieldClass::Progressive => "progressive",
+            FieldClass::SoftTelecine => "soft_telecine",
+            FieldClass::HardTelecine => "hard_telecine",
+            FieldClass::Interlaced => "interlaced",
+            FieldClass::Mixed => "mixed",
+            FieldClass::Unknown => "unknown",
+        }
+    }
+
     /// What a pass does with a source of this class. A hard telecine
-    /// whose first frame's time is not known is deinterlaced.
+    /// whose first frame's time is not known is deinterlaced. A soft
+    /// telecine's class alone keeps its times: film's rate also takes every
+    /// frame's time ([`FieldScan::treatment`]).
     pub fn treatment(self, first_frame_us: Option<u64>) -> Option<Fields> {
         match self {
             FieldClass::Progressive | FieldClass::SoftTelecine => None,
@@ -180,6 +220,167 @@ pub struct SpanCounts {
     pub verdict: SpanVerdict,
 }
 
+/// Whether a soft telecine goes to film's rate ([`Fields::FilmRate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FilmRateOutcome {
+    /// Every frame fits: the pass gave the source film's rate.
+    Applied,
+    /// The pass kept the source's own times.
+    Kept {
+        why: KeptTimes,
+        /// The frame that decided, counted from 0; `None` when no one
+        /// frame did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<u64>,
+    },
+    /// An outcome a newer worker knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a soft telecine kept its own times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptTimes {
+    /// The source's first frame has no time to count from.
+    NoFirstFrame,
+    /// A frame has no time.
+    NoTime,
+    /// A frame is not 2 or 3 fields after the one before it.
+    UnevenStep,
+    /// A frame is further than [`FILM_RATE_BOUND_US`] from its film frame's
+    /// time.
+    OffRate,
+    /// ffmpeg gave no frames, or a print of them that does not read.
+    Unread,
+    /// The read of every frame did not finish within its bound.
+    OutOfTime,
+    /// The pass is a comparison, which keeps its copy's times.
+    Comparison,
+    /// A reason a newer worker knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+impl KeptTimes {
+    /// Its name on the wire, for a log.
+    pub fn code(self) -> &'static str {
+        match self {
+            KeptTimes::NoFirstFrame => "no_first_frame",
+            KeptTimes::NoTime => "no_time",
+            KeptTimes::UnevenStep => "uneven_step",
+            KeptTimes::OffRate => "off_rate",
+            KeptTimes::Unread => "unread",
+            KeptTimes::OutOfTime => "out_of_time",
+            KeptTimes::Comparison => "comparison",
+            KeptTimes::Unknown => "unknown",
+        }
+    }
+}
+
+impl FilmRateOutcome {
+    /// Kept, by no one frame.
+    pub fn kept(why: KeptTimes) -> FilmRateOutcome {
+        FilmRateOutcome::Kept { why, frame: None }
+    }
+}
+
+/// The check that every frame of a soft telecine fits film's rate, fed the
+/// print of [`crate::FieldRead::EveryTime`] as it arrives. It holds one
+/// line and the last frame's time, whatever the source's length.
+#[derive(Debug)]
+pub struct FilmTimes {
+    first_us: i64,
+    last_us: Option<i64>,
+    frames: u64,
+    line: Vec<u8>,
+    kept: Option<FilmRateOutcome>,
+}
+
+impl FilmTimes {
+    /// For a source whose first frame is at `first_frame_us`.
+    pub fn new(first_frame_us: u64) -> FilmTimes {
+        let (first_us, kept) = match i64::try_from(first_frame_us) {
+            Ok(t) => (t, None),
+            Err(_) => (0, Some(FilmRateOutcome::kept(KeptTimes::NoFirstFrame))),
+        };
+        FilmTimes { first_us, last_us: None, frames: 0, line: Vec::new(), kept }
+    }
+
+    /// The next bytes of the print. Breaks once a frame does not fit:
+    /// nothing after it changes the outcome.
+    pub fn push(&mut self, print: &[u8]) -> ControlFlow<()> {
+        for part in print.split_inclusive(|b| *b == b'\n') {
+            if self.kept.is_some() {
+                break;
+            }
+            let (text, ends) = match part.strip_suffix(b"\n") {
+                Some(text) => (text, true),
+                None => (part, false),
+            };
+            if self.line.len() + text.len() > MAX_TIME_LINE {
+                self.kept = Some(FilmRateOutcome::kept(KeptTimes::Unread));
+                break;
+            }
+            self.line.extend_from_slice(text);
+            if ends {
+                self.end_line();
+            }
+        }
+        if self.kept.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+
+    /// How many frames were read, the one that did not fit among them.
+    pub fn frames(&self) -> u64 {
+        match self.kept {
+            Some(FilmRateOutcome::Kept { frame: Some(at), .. }) => at.saturating_add(1),
+            _ => self.frames,
+        }
+    }
+
+    /// The outcome, once the whole print was pushed.
+    pub fn finish(mut self) -> FilmRateOutcome {
+        self.end_line();
+        match self.kept {
+            Some(kept) => kept,
+            None if self.frames == 0 => FilmRateOutcome::kept(KeptTimes::Unread),
+            None => FilmRateOutcome::Applied,
+        }
+    }
+
+    fn end_line(&mut self) {
+        // A line of the print is a frame's or its key's.
+        if self.kept.is_none() && self.line.starts_with(b"frame:") {
+            let at = std::str::from_utf8(&self.line).ok().and_then(printed_time);
+            match self.misfit(at) {
+                Some(why) => self.kept = Some(FilmRateOutcome::Kept { why, frame: Some(self.frames) }),
+                None => {
+                    self.last_us = at;
+                    self.frames += 1;
+                }
+            }
+        }
+        self.line.clear();
+    }
+
+    /// What keeps the next frame, at `at`, from film's rate.
+    fn misfit(&self, at: Option<i64>) -> Option<KeptTimes> {
+        let Some(at) = at else {
+            return Some(KeptTimes::NoTime);
+        };
+        if let Some(last) = self.last_us {
+            let step = i128::from(at) - i128::from(last);
+            if !FILM_STEPS_US.iter().any(|s| (step - i128::from(*s)).abs() <= i128::from(STEP_SLACK_US)) {
+                return Some(KeptTimes::UnevenStep);
+            }
+        }
+        // 24 times the frame's distance from its film frame's time.
+        let off = (i128::from(at) - i128::from(self.first_us)) * 24 - i128::from(self.frames) * 1_001_000;
+        (off.abs() > i128::from(FILM_RATE_BOUND_US) * 24).then_some(KeptTimes::OffRate)
+    }
+}
+
 /// What the samples of a source showed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldScan {
@@ -189,17 +390,25 @@ pub struct FieldScan {
     pub first_frame_us: Option<u64>,
     /// Each span read, in the order read; at most [`MAX_SPANS`].
     pub spans: Vec<SpanCounts>,
+    /// For a soft telecine whose pass asked for film's rate: whether it got
+    /// it. `None` for any other class, and for a pass that did not ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film_rate: Option<FilmRateOutcome>,
 }
 
 impl FieldScan {
-    /// The scan from its spans.
+    /// The scan from its spans, film's rate not asked for.
     pub fn of(first_frame_us: Option<u64>, spans: Vec<SpanCounts>) -> FieldScan {
-        FieldScan { class: classify(&spans), first_frame_us, spans }
+        FieldScan { class: classify(&spans), first_frame_us, spans, film_rate: None }
     }
 
-    /// The treatment the pass takes.
+    /// The treatment the pass takes: its class's, and film's rate for a
+    /// soft telecine every frame of which was found to fit it.
     pub fn treatment(&self) -> Option<Fields> {
-        self.class.treatment(self.first_frame_us)
+        match (self.class, self.film_rate, self.first_frame_us) {
+            (FieldClass::SoftTelecine, Some(FilmRateOutcome::Applied), Some(first_frame_us)) => Some(Fields::FilmRate { first_frame_us }),
+            _ => self.class.treatment(self.first_frame_us),
+        }
     }
 
     /// `spec` with its video's measuring replaced by the treatment the
@@ -317,8 +526,7 @@ pub fn read_span(start_us: u64, out: &[u8]) -> SpanCounts {
             if frames.len() >= SPAN_FRAMES as usize {
                 break;
             }
-            let pts_us = line.split_whitespace().find_map(|w| w.strip_prefix("pts_time:")).and_then(seconds_to_us);
-            frames.push(Frame { pts_us, ..Frame::default() });
+            frames.push(Frame { pts_us: printed_time(line), ..Frame::default() });
             continue;
         }
         let Some(frame) = frames.last_mut() else {
@@ -385,6 +593,11 @@ fn film_pace(t: &[i64]) -> bool {
     let film = 1_001_000_i128 * steps; // 24 × the span film would take
     let paced = (span * 24 - film).abs() * 100 <= film;
     paced && !on_grid(t, 1_001_000, 24)
+}
+
+/// The time a `frame:` line of `metadata`'s print gives, in µs.
+fn printed_time(line: &str) -> Option<i64> {
+    line.split_whitespace().find_map(|w| w.strip_prefix("pts_time:")).and_then(seconds_to_us)
 }
 
 /// `12.345678` seconds as µs; `None` for `NOPTS` or text that is not a
@@ -633,6 +846,147 @@ mod tests {
         let soft: Vec<SpanCounts> = (0..6).map(|i| read_span(i, &print(0, |j| if j % 2 == 0 { 33_367 } else { 50_050 }, &"p".repeat(240), ""))).collect();
         assert_eq!(classify(&soft), FieldClass::SoftTelecine);
         assert_eq!(FieldClass::SoftTelecine.treatment(Some(0)), None);
+    }
+
+    /// The print of every frame's time: `step` fields to each next frame,
+    /// each time rounded to the millisecond as Matroska rounds it.
+    fn times(first_us: i64, frames: usize, fields: impl Fn(usize) -> i64) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        for i in 0..frames {
+            let us = first_us + (at * 1_001_000 + 30) / 60;
+            let ms = (us + 500) / 1000;
+            out += &format!("frame:{i:<4} pts:{ms:<7} pts_time:{}.{:03}\nscryer.frame=1\n", ms / 1000, ms % 1000);
+            at += fields(i);
+        }
+        out
+    }
+
+    fn film_rate(first_us: u64, print: &str) -> FilmRateOutcome {
+        let mut whole = FilmTimes::new(first_us);
+        let _ = whole.push(print.as_bytes());
+        let whole = whole.finish();
+        // However the bytes arrive.
+        let mut split = FilmTimes::new(first_us);
+        for b in print.as_bytes().chunks(7) {
+            if split.push(b).is_break() {
+                break;
+            }
+        }
+        assert_eq!(split.finish(), whole);
+        whole
+    }
+
+    /// The frame that did not fit was read too.
+    #[test]
+    fn the_frames_read_are_counted_to_the_one_that_did_not_fit() {
+        for (held, want) in [(None, 50), (Some(20), 22)] {
+            let mut read = FilmTimes::new(0);
+            let _ = read.push(times(0, 50, |i| if held == Some(i) { 5 } else { cadence(i) }).as_bytes());
+            assert_eq!(read.frames(), want);
+        }
+    }
+
+    #[test]
+    fn a_log_names_classes_and_reasons_as_the_wire_does() {
+        use FieldClass::{HardTelecine, Interlaced, Mixed, Progressive, SoftTelecine};
+        use KeptTimes::{Comparison, NoFirstFrame, NoTime, OffRate, OutOfTime, UnevenStep, Unread};
+        for class in [Progressive, SoftTelecine, HardTelecine, Interlaced, Mixed, FieldClass::Unknown] {
+            assert_eq!(serde_json::to_value(class).unwrap(), class.code());
+        }
+        for why in [NoFirstFrame, NoTime, UnevenStep, OffRate, Unread, OutOfTime, Comparison, KeptTimes::Unknown] {
+            assert_eq!(serde_json::to_value(why).unwrap(), why.code());
+        }
+    }
+
+    fn cadence(i: usize) -> i64 {
+        if i % 2 == 0 { 2 } else { 3 }
+    }
+
+    #[test]
+    fn a_soft_telecine_fits_films_rate_throughout_and_across_a_join() {
+        // Three hours: no drift takes a frame off its film frame.
+        assert_eq!(film_rate(1_500_000, &times(1_500_000, 260_000, cadence)), FilmRateOutcome::Applied);
+        // The cadence starts again at a join: 3 fields twice running.
+        let joined = |i: usize| if i < 100 { cadence(i) } else { cadence(i + 1) };
+        assert_eq!(film_rate(0, &times(0, 5_000, joined)), FilmRateOutcome::Applied);
+    }
+
+    #[test]
+    fn any_frame_that_does_not_fit_keeps_the_sources_times() {
+        let kept = |why, frame| FilmRateOutcome::Kept { why, frame: Some(frame) };
+        // 30000/1001 video after the film: 2 fields a frame. Each falls half
+        // a field behind; the third past the film is out of the bound.
+        let hybrid = |i: usize| if i < 1_000 { cadence(i) } else { 2 };
+        assert_eq!(film_rate(0, &times(0, 2_000, hybrid)), kept(KeptTimes::OffRate, 1_003));
+        // One frame in a long source held for 4 fields, and a gap.
+        for fields in [1, 4, 5, 600] {
+            let held = |i: usize| if i == 4_321 { fields } else { cadence(i) };
+            assert_eq!(film_rate(0, &times(0, 9_000, held)), kept(KeptTimes::UnevenStep, 4_322), "{fields} fields");
+        }
+        // Film already in even steps is not one a decoder shows 2 and 3
+        // fields in turn.
+        let even: String = (0..10).map(|i| format!("frame:{i} pts:0 pts_time:{:.6}\n", i as f64 * 1.001 / 24.0)).collect();
+        assert_eq!(film_rate(0, &even), kept(KeptTimes::UnevenStep, 1));
+        // A frame with no time.
+        let untimed = times(0, 10, cadence) + "frame:10   pts:NOPTS   pts_time:NOPTS\nscryer.frame=1\n";
+        assert_eq!(film_rate(0, &untimed), kept(KeptTimes::NoTime, 10));
+        // The first frame is not where the source's first frame was read.
+        assert_eq!(film_rate(0, &times(40_000, 10, cadence)), kept(KeptTimes::OffRate, 0));
+        // Nothing read, and a print that is not one.
+        assert_eq!(film_rate(0, ""), FilmRateOutcome::kept(KeptTimes::Unread));
+        assert_eq!(film_rate(0, &"x".repeat(10_000)), FilmRateOutcome::kept(KeptTimes::Unread));
+    }
+
+    #[test]
+    fn a_frame_at_the_bound_fits_and_one_past_it_does_not() {
+        // Two steps of 2 fields: frame 2 is due 83,416.7 µs after the
+        // source's first frame.
+        let print =
+            |at: i64| -> String { [at, at + 33_367, at + 66_733].iter().enumerate().map(|(i, t)| format!("frame:{i} pts:0 pts_time:0.{t:06}\n")).collect() };
+        // From 3,336 µs early it is 20,019.7 µs early; from 3,337, 20,020.7.
+        assert_eq!(film_rate(10_000, &print(6_664)), FilmRateOutcome::Applied);
+        assert_eq!(film_rate(10_000, &print(6_663)), FilmRateOutcome::Kept { why: KeptTimes::OffRate, frame: Some(2) });
+    }
+
+    #[test]
+    fn a_soft_telecine_goes_to_films_rate_only_when_its_frames_were_found_to_fit() {
+        let soft: Vec<SpanCounts> = (0..6).map(|i| read_span(i, &print(0, |j| if j % 2 == 0 { 33_367 } else { 50_050 }, &"p".repeat(240), ""))).collect();
+        let mut scan = FieldScan::of(Some(1_500_000), soft);
+        assert_eq!((scan.class, scan.treatment()), (FieldClass::SoftTelecine, None));
+        for kept in [FilmRateOutcome::kept(KeptTimes::OutOfTime), FilmRateOutcome::Unknown] {
+            scan.film_rate = Some(kept);
+            assert_eq!(scan.treatment(), None, "{kept:?}");
+        }
+        scan.film_rate = Some(FilmRateOutcome::Applied);
+        assert_eq!(scan.treatment(), Some(Fields::FilmRate { first_frame_us: 1_500_000 }));
+        // No other class takes it.
+        scan.class = FieldClass::Interlaced;
+        assert_eq!(scan.treatment(), Some(Fields::Deinterlace));
+    }
+
+    #[test]
+    fn the_film_rates_wire_forms_are_additive_and_newer_ones_read() {
+        // A pass that does not ask is written as it always was, and an older
+        // core's reads as not asking.
+        let plain = r#"{"kind":"measure","duration_us":9}"#;
+        assert_eq!(serde_json::to_string(&Fields::Measure { duration_us: 9, film_rate: false }).unwrap(), plain);
+        assert_eq!(serde_json::from_str::<Fields>(plain).unwrap(), Fields::Measure { duration_us: 9, film_rate: false });
+        let asks = Fields::Measure { duration_us: 9, film_rate: true };
+        assert_eq!(serde_json::to_string(&asks).unwrap(), r#"{"kind":"measure","duration_us":9,"film_rate":true}"#);
+        assert_eq!(serde_json::to_string(&Fields::FilmRate { first_frame_us: 5 }).unwrap(), r#"{"kind":"film_rate","first_frame_us":5}"#);
+        // The report's outcome, written only when there is one.
+        let mut scan = FieldScan::of(None, vec![]);
+        assert!(!serde_json::to_string(&scan).unwrap().contains("film_rate"));
+        scan.film_rate = Some(FilmRateOutcome::Kept { why: KeptTimes::OffRate, frame: Some(7) });
+        let text = serde_json::to_string(&scan).unwrap();
+        assert!(text.contains(r#""film_rate":{"kind":"kept","why":"off_rate","frame":7}"#), "{text}");
+        assert_eq!(serde_json::from_str::<FieldScan>(&text).unwrap(), scan);
+        assert_eq!(serde_json::from_str::<FilmRateOutcome>(r#"{"kind":"later","more":1}"#).unwrap(), FilmRateOutcome::Unknown);
+        assert_eq!(
+            serde_json::from_str::<FilmRateOutcome>(r#"{"kind":"kept","why":"later"}"#).unwrap(),
+            FilmRateOutcome::Kept { why: KeptTimes::Unknown, frame: None }
+        );
     }
 
     #[test]

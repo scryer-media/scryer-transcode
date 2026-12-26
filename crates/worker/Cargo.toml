@@ -21,16 +21,22 @@ crc-turbo = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 # What a title made here is, in the words the core reads of any other file.
-mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
-scryer-matroska-join = { workspace = true }
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
+# Runs and draws a Blu-ray's Java menu.
+scryer-transcode-menu = { workspace = true, features = ["java"] }
 scryer-transcode-optical = { workspace = true }
 scryer-transcode-run = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process", "fs", "io-util", "io-std", "time", "sync", "signal"] }
 tokio-util = { workspace = true }
+# Reads the configuration file, with the place of every key.
+toml = { workspace = true }
+# Zeroes secrets: the enrolment string given over the control channel, and
+# the Windows registry's copy of the MakeMKV key.
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

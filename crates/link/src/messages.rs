@@ -102,6 +102,13 @@ pub enum Push {
         /// With an encode of a job that has a `title`: the file it reads.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<crate::kept_title::TitleUse>,
+        /// With a pass that draws a disc's menu ([`crate::menu_pages`]:
+        /// `disc_menu_clips`, a disc read, a title read): the language its
+        /// menu is wanted in. Where the disc has none in it, or this is
+        /// absent, the menu is drawn in the disc's own first language. A
+        /// worker that does not know the field ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        menu_language: Option<crate::menu_pages::DiscLanguage>,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -190,8 +197,21 @@ pub enum Notice {
     /// `reader_phase` whether its reader still runs. The notice that it
     /// ended is sent as soon as it did, however it ended and however far it
     /// had read. A read that goes on with another reader is `READER_READING`
-    /// again. Absent from a worker older than the field and from an encode;
-    /// an older core passes it by.
+    /// again. While MakeMKV writes the decrypted image a protected DVD's menu
+    /// is taken from, the phase is `READER_MENU_IMAGE` and the bytes are the
+    /// image's: how much there is of what the menu needs. While the worker
+    /// checks what was read of a DVD, before its video goes up, the phase is
+    /// `READER_CHECKING` and the bytes are the check's: how much it has looked
+    /// at of the sectors the disc's titles play. Once it is over the phase is
+    /// `READER_FINISHED` again, with what the reader had read, or, in a run
+    /// that started no reader, with the check's bytes. Absent from a worker
+    /// older than the field and from an encode; an older core passes it by.
+    ///
+    /// `reader` is the reader the notice is of, from the first one of its
+    /// attempt on, and in a check the reader whose files are checked. Absent
+    /// where no reader is known, from an encode, while the menu's image is
+    /// written and from a worker older than the field; an older core passes
+    /// it by.
     PassProgress {
         job: String,
         run: u32,
@@ -202,6 +222,8 @@ pub enum Notice {
         total_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reader_phase: Option<ReaderPhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reader: Option<ReaderKind>,
     },
     /// The answer to [`Push::Eject`]. `reason` is there exactly when `ok`
     /// is false; build it with [`Notice::ejected`].
@@ -235,6 +257,17 @@ pub enum ReaderPhase {
     /// be on its way to the core.
     #[serde(rename = "READER_FINISHED")]
     Finished,
+    /// The protected menu is read from the disc: MakeMKV writes a decrypted
+    /// image of the disc's start until it holds the menu. No reader of the
+    /// pass runs meanwhile. A core that does not know it reads `Unknown`.
+    #[serde(rename = "READER_MENU_IMAGE")]
+    MenuImage,
+    /// The reader has ended and the worker checks what it wrote, sector by
+    /// sector; what it checks goes up after that. It may have the disc read
+    /// once more, which is `READER_READING` again and has a check of its own.
+    /// A core that does not know it reads `Unknown`.
+    #[serde(rename = "READER_CHECKING")]
+    Checking,
     /// A phase a newer worker sends that this build does not know.
     #[serde(other)]
     Unknown,
@@ -252,6 +285,10 @@ pub enum JobRefusal {
     SourceSizeOutOfRange,
     #[serde(rename = "JOB_RESOURCE_UNAVAILABLE")]
     ResourceUnavailable,
+    /// The work needs Scryer's own ffmpeg build at the level disc and menu
+    /// work needs, and this worker has another, or none.
+    #[serde(rename = "JOB_FFMPEG_BUILD")]
+    FfmpegBuild,
     #[serde(other)]
     Unknown,
 }
@@ -810,13 +847,22 @@ pub struct PassReport {
     /// out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<ReaderAttempt>,
-    /// With a navigation pass that did not end done, or a disc read or
-    /// title pass that ended before it tried a reader: why. Each reader
-    /// tried carries its own ([`ReaderAttempt::cause`]). `None` when the end
-    /// says all there is, for other passes and from a worker that does not
-    /// report it.
+    /// With a navigation pass or a fetch of menu clips that did not end
+    /// done, or a disc read or title pass that ended before it tried a
+    /// reader: why. Each reader tried carries its own
+    /// ([`ReaderAttempt::cause`]). `None` when the end says all there is,
+    /// for other passes and from a worker that does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cause: Option<ReadCause>,
+    /// With `read_cause` `READ_NAVIGATION_FAILED`,
+    /// `READ_DRIVE_CHECK_FAILED` or `READ_MENU_CLIPS_FAILED`: what failed in
+    /// the look at the disc, with its file and the system's error. With no
+    /// `read_cause` and failed `menu_pages`: the same of the files the menu
+    /// is drawn from, looked for after a read that is not changed by it. It
+    /// says no more of how the pass ended than `end` does. `None` when the
+    /// end says all there is, and from a worker that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_fault: Option<crate::navigation_fault::NavigationFault>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<Unreadable>,
     /// For people: the guard's reason, the upload error, the tail of
@@ -882,7 +928,8 @@ pub struct PassReport {
     pub carried: Option<Vec<u32>>,
     /// With a pass that measured its source's fields before it ran
     /// (`Fields::Measure`): what the samples showed, and so the treatment
-    /// the pass took. `None` for other passes and for a pass that ended
+    /// the pass took; its `film_rate` says whether a soft telecine went to
+    /// film's rate, for a pass that asked. `None` for other passes and for a pass that ended
     /// before the samples were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<scryer_transcode_command::field_scan::FieldScan>,
@@ -920,11 +967,22 @@ pub struct PassReport {
     /// holds whole now, in place of those the core accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<crate::chunks::AcceptedFile>,
-    /// With a `disc_menu_clips` pass that brought no clips: why. `None` for
-    /// other passes, for one that ended done, and when the end says all there
-    /// is (cancelled, the disc changed).
+    /// With a `disc_menu_clips` pass whose menu clips could not be fetched:
+    /// why. `None` for other passes, for one that fetched them, and when the
+    /// end says all there is (cancelled, the disc changed). With one that is
+    /// done it stands only beside a `menu_pages` that has pages: they were
+    /// drawn without the clips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_clips: Option<crate::menu_clips::MenuClipsReason>,
+    /// With a pass that may send a disc's finished menu, `disc_menu_clips`, a
+    /// disc read or a title read, from a worker that draws menus
+    /// ([`Optical::menu_pages`](crate::checkin::Optical::menu_pages)): whether
+    /// its pages came, and why not or not all of them ([`crate::menu_pages`]).
+    /// A failed state comes without an upload. It never decides a read's end.
+    /// `None` for other passes, for a read that was not done, for a disc with
+    /// no menu, and when the pass ended before it was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_pages: Option<crate::menu_pages::MenuPagesState>,
     /// With a `title_build` pass that is done: the title. `None` for other
     /// passes and ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -933,6 +991,13 @@ pub struct PassReport {
     /// checks ([`crate::kept_title::TitleUse::phases`]), in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<crate::kept_title::PhaseFound>,
+    /// With a whole-disc read of a DVD whose reader ended done: what the
+    /// sectors the disc's titles play were found to be. It is already in
+    /// `unreadable`, which no longer lists a file found good whose reader could
+    /// not tell. `None` for other passes, and for a read kept by a worker that
+    /// did not look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::evidence::DiscEvidence>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -1069,7 +1134,7 @@ pub struct SourceUse {
 
 /// A code as reports carry one: uppercase ASCII, digits and `_`, at most
 /// [`crate::checkin::MAX_NAME`] bytes.
-fn is_code(c: &str) -> bool {
+pub(crate) fn is_code(c: &str) -> bool {
     !c.is_empty() && c.len() <= crate::checkin::MAX_NAME && c.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
@@ -1132,6 +1197,9 @@ impl PassReport {
         for cause in self.read_cause.iter().chain(self.tried.iter().filter_map(|a| a.cause.as_ref())) {
             cause.validate()?;
         }
+        if let Some(fault) = &self.navigation_fault {
+            fault.validate()?;
+        }
         // Once a file is accepted its producer owns the run. A later
         // attempt cannot be credited with another reader's uploads. Kept
         // files were made by a reader of an earlier pass.
@@ -1151,7 +1219,11 @@ impl PassReport {
                 return bad("successful pass without a successful upload reader".into());
             }
         }
-        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || self.end == PassEnd::PassDone) {
+        if self.menu_pages.as_ref().is_some_and(|s| !is_code(s.code())) {
+            return bad("menu pages state".into());
+        }
+        let pages = self.menu_pages.as_ref().is_some_and(crate::menu_pages::MenuPagesState::has_pages);
+        if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || (self.end == PassEnd::PassDone && !pages)) {
             return bad("menu clips reason".into());
         }
         if let Some(carried) = &self.carried {
@@ -1214,6 +1286,9 @@ impl PassReport {
         if let Some(title) = &self.title {
             title.validate()?;
         }
+        if let Some(evidence) = &self.evidence {
+            evidence.validate()?;
+        }
         if self.phases.len() > crate::kept_title::MAX_TITLE_TRACKS {
             return bad("too many audio phases".into());
         }
@@ -1274,6 +1349,9 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
                 || title.as_ref().is_some_and(|t| mapped.is_some() || !t.valid_for(spec)) =>
         {
             Err(LinkError::new(ErrorKind::PushMalformed, "invalid title pass"))
+        }
+        Push::Pass { spec, menu_language: Some(_), .. } if !crate::menu_pages::draws_menu(spec.kind) => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "the pass draws no menu"))
         }
         Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
@@ -1412,7 +1490,7 @@ mod tests {
             length_us: None,
             compare: None,
         };
-        let p = Push::Pass { title: None, job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None };
+        let p = Push::Pass { title: None, job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None, menu_language: None };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -1529,7 +1607,7 @@ mod tests {
             assert_eq!(reader.next_push().unwrap(), Some((push, Bytes::new())));
         }
         for notice in [
-            Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12), reader_phase: None },
+            Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12), reader_phase: None, reader: None },
             Notice::JobRefused { job: "j".into(), reason: JobRefusal::ResourceUnavailable, held: None },
             Notice::Ejected { request: "r".into(), ok: true, reason: None },
             Notice::ejected("r".into(), Err(EjectRefusal::DriveBusy)),
@@ -1540,8 +1618,16 @@ mod tests {
         }
         assert!(encode_notice(&Notice::Ejected { request: "r".into(), ok: false, reason: None }).is_err());
         assert!(
-            encode_notice(&Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(10), total_bytes: Some(5), reader_phase: None })
-                .is_err()
+            encode_notice(&Notice::PassProgress {
+                job: "j".into(),
+                run: 1,
+                encoded_us: 0,
+                read_bytes: Some(10),
+                total_bytes: Some(5),
+                reader_phase: None,
+                reader: None
+            })
+            .is_err()
         );
     }
 
@@ -1712,7 +1798,16 @@ mod tests {
             serde_json::from_str(r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"playlist","number":1},"clips":[1],"max_bytes":1}]}}"#)
                 .unwrap();
         assert!(spec.validate().is_ok());
-        let pass = |keep_from| Push::Pass { job: "j".into(), run: 0, spec: Box::new(spec.clone()), keep_from, mapped: None, resume: None, title: None };
+        let pass = |keep_from| Push::Pass {
+            job: "j".into(),
+            run: 0,
+            spec: Box::new(spec.clone()),
+            keep_from,
+            mapped: None,
+            resume: None,
+            title: None,
+            menu_language: None,
+        };
         assert!(validate_push(&pass(None), &[]).is_ok());
         assert!(validate_push(&pass(Some(1)), &[]).is_err());
         assert!(validate_push(&pass(None), &[1]).is_err());
@@ -1757,7 +1852,8 @@ mod tests {
 
     #[test]
     fn pass_progress_round_trips() {
-        let n = Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000, read_bytes: None, total_bytes: None, reader_phase: None };
+        let n =
+            Notice::PassProgress { job: "job-1".into(), run: 3, encoded_us: 61_500_000, read_bytes: None, total_bytes: None, reader_phase: None, reader: None };
         let f = encode_notice(&n).unwrap();
         let mut r = NoticeReader::default();
         r.feed(&f);
@@ -1774,8 +1870,21 @@ mod tests {
         enum OlderNotice {
             PassProgress { job: String, run: u32, encoded_us: u64, read_bytes: Option<u64>, total_bytes: Option<u64> },
         }
-        let notice = |reader_phase| Notice::PassProgress { job: "j".into(), run: 1, encoded_us: 0, read_bytes: Some(9), total_bytes: Some(12), reader_phase };
-        for (phase, code) in [(ReaderPhase::Reading, "READER_READING"), (ReaderPhase::Finished, "READER_FINISHED")] {
+        let notice = |reader_phase| Notice::PassProgress {
+            job: "j".into(),
+            run: 1,
+            encoded_us: 0,
+            read_bytes: Some(9),
+            total_bytes: Some(12),
+            reader_phase,
+            reader: None,
+        };
+        for (phase, code) in [
+            (ReaderPhase::Reading, "READER_READING"),
+            (ReaderPhase::Finished, "READER_FINISHED"),
+            (ReaderPhase::MenuImage, "READER_MENU_IMAGE"),
+            (ReaderPhase::Checking, "READER_CHECKING"),
+        ] {
             let json = serde_json::to_value(notice(Some(phase))).unwrap();
             assert_eq!(json["reader_phase"], code);
             let mut r = NoticeReader::default();
@@ -1787,6 +1896,41 @@ mod tests {
         let said = |phase: &str| format!(r#"{{"notice":"pass_progress","job":"j","run":1,"encoded_us":0,"read_bytes":9,"total_bytes":12{phase}}}"#);
         assert_eq!(serde_json::from_str::<Notice>(&said("")).unwrap(), notice(None));
         assert_eq!(serde_json::from_str::<Notice>(&said(r#","reader_phase":"READER_LATER""#)).unwrap(), notice(Some(ReaderPhase::Unknown)));
+    }
+
+    /// Which reader a notice is of is additive too: a worker from before it
+    /// sends none, and a reader this build does not know keeps the notice.
+    #[test]
+    fn a_reader_is_named_beside_its_progress() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "notice", rename_all = "snake_case")]
+        enum OlderNotice {
+            PassProgress { read_bytes: Option<u64>, reader_phase: Option<ReaderPhase> },
+        }
+        let notice = |reader| Notice::PassProgress {
+            job: "j".into(),
+            run: 1,
+            encoded_us: 0,
+            read_bytes: Some(9),
+            total_bytes: Some(12),
+            reader_phase: Some(ReaderPhase::Reading),
+            reader,
+        };
+        for (reader, code) in [(ReaderKind::FreeMkv, "free_mkv"), (ReaderKind::MakeMkv, "make_mkv")] {
+            let json = serde_json::to_value(notice(Some(reader))).unwrap();
+            assert_eq!(json["reader"], code);
+            let mut r = NoticeReader::default();
+            r.feed(&encode_notice(&notice(Some(reader))).unwrap());
+            assert_eq!(r.next_notice().unwrap(), Some(notice(Some(reader))));
+            let older: OlderNotice = serde_json::from_value(json).unwrap();
+            assert_eq!(older, OlderNotice::PassProgress { read_bytes: Some(9), reader_phase: Some(ReaderPhase::Reading) });
+        }
+        let said = |reader: &str| {
+            format!(r#"{{"notice":"pass_progress","job":"j","run":1,"encoded_us":0,"read_bytes":9,"total_bytes":12,"reader_phase":"READER_READING"{reader}}}"#)
+        };
+        assert!(serde_json::to_value(notice(None)).unwrap().get("reader").is_none());
+        assert_eq!(serde_json::from_str::<Notice>(&said("")).unwrap(), notice(None));
+        assert_eq!(serde_json::from_str::<Notice>(&said(r#","reader":"later_mkv""#)).unwrap(), notice(Some(ReaderKind::Unknown)));
     }
 
     #[test]
@@ -1962,6 +2106,7 @@ mod tests {
             reader: None,
             tried: vec![],
             read_cause: None,
+            navigation_fault: None,
             unreadable: vec![],
             detail: detail.into(),
             exit_code: Some(1),
@@ -1985,9 +2130,29 @@ mod tests {
             kept: None,
             accepted: vec![],
             menu_clips: None,
+            menu_pages: None,
             title: None,
             phases: vec![],
+            evidence: None,
         }
+    }
+
+    /// What failed in a navigation read travels in its own field; a report
+    /// without one is what it was, and one out of its bounds is refused.
+    #[test]
+    fn a_navigation_fault_travels_in_the_report() {
+        use crate::navigation_fault::{NavigationFault, NavigationFaultKind};
+        let mut r = report("");
+        assert!(serde_json::to_value(&r).unwrap().get("navigation_fault").is_none());
+        for &kind in NavigationFaultKind::ALL {
+            r.navigation_fault = Some(NavigationFault::new(kind).naming("VIDEO_TS/VIDEO_TS.IFO"));
+            let sent = r.encode().unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(json["navigation_fault"], serde_json::json!({"kind": kind.code(), "file": "VIDEO_TS/VIDEO_TS.IFO"}));
+            assert_eq!(PassReport::decode(&sent).unwrap(), r);
+        }
+        r.navigation_fault.as_mut().unwrap().file = Some("a\nb".into());
+        assert_eq!(r.encode().unwrap_err().kind(), ErrorKind::TextUnprintable);
     }
 
     /// Why a disc's menu clips did not come travels as its code; a report
@@ -2008,6 +2173,72 @@ mod tests {
         r.menu_clips = Some(MenuClipsReason::Unknown("not a code".into()));
         assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
         (r.end, r.menu_clips) = (PassEnd::PassDone, Some(MenuClipsReason::Known(MenuClipsFault::TimedOut)));
+        assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
+    }
+
+    /// The menu's language travels with the passes that draw one and with no
+    /// other; absent it is none, and an older worker passes it by.
+    #[test]
+    fn the_wanted_menu_language_travels_with_the_passes_that_draw_a_menu() {
+        use crate::menu_pages::DiscLanguage;
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum OlderPush {
+            Pass { run: u32 },
+        }
+        let pass = |kind: &str, menu_language| Push::Pass {
+            title: None,
+            job: "j".into(),
+            run: 1,
+            spec: Box::new(serde_json::from_str(kind).unwrap()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+            menu_language,
+        };
+        let there = |push: &Push| {
+            let mut r = PushReader::default();
+            r.feed(&encode_push(push, &[]).unwrap());
+            r.next_push().unwrap().unwrap().0
+        };
+        let swedish = DiscLanguage::new("SV");
+        assert!(swedish.is_some());
+        let clips = r#"{"kind":"disc_menu_clips"}"#;
+        let read = r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[{"path":"BDMV/STREAM/00001.m2ts","length":5}]}}"#;
+        let titles = r#"{"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"clip","number":23},"clips":[23],"max_bytes":5}]}}"#;
+        for kind in [clips, read, titles] {
+            for language in [swedish, None] {
+                assert_eq!(there(&pass(kind, language)), pass(kind, language));
+            }
+        }
+        let json = serde_json::to_value(pass(clips, swedish)).unwrap();
+        assert_eq!(json["menu_language"], "sv");
+        assert_eq!(serde_json::from_value::<OlderPush>(json).unwrap(), OlderPush::Pass { run: 1 });
+        assert!(serde_json::to_value(pass(clips, None)).unwrap().get("menu_language").is_none());
+        for kind in [r#"{"kind":"disc_navigation"}"#, r#"{"kind":"disc_title_scan"}"#] {
+            assert_eq!(encode_push(&pass(kind, swedish), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+        }
+    }
+
+    /// The state of a disc's drawn menu travels as its code beside any end.
+    /// Its pages leave a pass that brought no clips done; its failure does not.
+    #[test]
+    fn the_state_of_menu_pages_travels_as_its_code() {
+        use crate::menu_clips::{MenuClipsFault, MenuClipsReason};
+        use crate::menu_pages::MenuPagesState;
+        let mut r = report("");
+        r.end = PassEnd::PassDone;
+        assert!(serde_json::to_value(&r).unwrap().get("menu_pages").is_none());
+        let newer = MenuPagesState::Unknown("MENU_PAGES_LATER".into());
+        for state in MenuPagesState::ALL.iter().chain([&newer]) {
+            (r.menu_pages, r.menu_clips) = (Some(state.clone()), None);
+            let body = r.encode().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["menu_pages"], state.code());
+            assert_eq!(PassReport::decode(&body).unwrap(), r);
+            r.menu_clips = Some(MenuClipsReason::Known(MenuClipsFault::NoMenu));
+            assert_eq!(r.validate().is_ok(), state.has_pages(), "{state:?}");
+        }
+        (r.menu_pages, r.menu_clips) = (Some(MenuPagesState::Unknown("not a code".into())), None);
         assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
     }
 
@@ -2054,7 +2285,16 @@ mod tests {
         }
         let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
         let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read})).unwrap();
-        let pass = |resume| Push::Pass { title: None, job: "j".into(), run: 2, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume };
+        let pass = |resume| Push::Pass {
+            title: None,
+            job: "j".into(),
+            run: 2,
+            spec: Box::new(spec.clone()),
+            keep_from: None,
+            mapped: None,
+            resume,
+            menu_language: None,
+        };
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));

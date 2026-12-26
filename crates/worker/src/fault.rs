@@ -55,6 +55,21 @@ pub(crate) fn patience(job: &str) -> Option<Duration> {
     impatient().locked().get(job).copied()
 }
 
+fn held_menus() -> &'static Mutex<HashMap<String, std::sync::Arc<tokio::sync::Notify>>> {
+    static T: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Notify>>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// The next work of `job` on a disc's menu wakes `started` once it has the
+/// menu's files, and goes on when the job is cancelled.
+pub fn hold_menu(job: &str, started: std::sync::Arc<tokio::sync::Notify>) {
+    held_menus().locked().insert(job.to_string(), started);
+}
+
+pub(crate) fn held_menu(job: &str) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+    held_menus().locked().remove(job)
+}
+
 fn table() -> &'static Mutex<HashMap<String, (Fault, u32)>> {
     static T: OnceLock<Mutex<HashMap<String, (Fault, u32)>>> = OnceLock::new();
     T.get_or_init(Default::default)

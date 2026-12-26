@@ -3,7 +3,8 @@
 //! Poll only the root's identity, never the disc's contents.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,12 +14,13 @@ use scryer_transcode_command::{DiscFile, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Reader, ReaderMissing};
 use scryer_transcode_link::messages::EjectRefusal;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
+use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind as Fault};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::reader::{Copied, Copy, DriveTarget, FileResult, Finished, ReaderAdapter, ReaderEvent, Suspect};
 use crate::volume::Tree;
-use crate::{DiscFolder, DriveBackend};
+use crate::{DiscFolder, DriveBackend, Unread};
 
 const ID: &str = "fake";
 
@@ -49,17 +51,21 @@ struct Stamp {
 }
 
 impl Fake {
-    fn acquire(&self, drive: &str, generation: u64) -> Result<Folder, PassEnd> {
+    fn acquire(&self, drive: &str, generation: u64) -> Result<Folder, Unread> {
         let mut state = self.lock();
         let current = self.refresh(&mut state);
-        if drive != ID || current == DriveState::Empty {
-            return Err(PassEnd::PassDiscRemoved);
+        if drive != ID {
+            return Err(crate::gone());
+        }
+        if current == DriveState::Empty {
+            return Err(Unread::new(PassEnd::PassDiscRemoved, Fault::NoDisc));
         }
         if state.generation != generation {
-            return Err(PassEnd::PassDiscChanged);
+            return Err(Unread::new(PassEnd::PassDiscChanged, Fault::OtherDisc));
         }
         if !matches!(current, DriveState::Ready | DriveState::Reading) {
-            return Err(Invalid);
+            let fault = NavigationFault { state: Some(current), ..NavigationFault::new(Fault::DriveNotReady) };
+            return Err(Unread { end: Invalid, fault: Some(fault) });
         }
         state.open += 1;
         self.notify();
@@ -130,11 +136,11 @@ impl DriveBackend for Fake {
         self.changes.subscribe()
     }
 
-    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, PassEnd> {
+    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, Unread> {
         Ok(Box::new(self.acquire(drive, generation)?))
     }
 
-    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
+    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, Unread> {
         drop(self.acquire(drive, generation)?);
         Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0, listed: Vec::new() })
     }
@@ -176,11 +182,11 @@ impl Drop for Folder {
 }
 
 impl DiscFolder for Folder {
-    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, PassEnd> {
+    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, Unread> {
         Tree { root: self.0.root.clone() }.list(cancelled)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read>, PassEnd> {
+    fn read(&self, path: &str) -> Result<Box<dyn Read>, Unread> {
         if let Some(gate) = self.0.gate.as_ref().filter(|g| g.path == path) {
             gate.reached.notify_one();
             tokio::runtime::Handle::current().block_on(gate.open.notified());
@@ -224,6 +230,8 @@ pub struct FakeFaults {
     pub rewritten: Option<String>,
     /// Write this file with its first byte wrong and say nothing of it.
     pub altered: Option<String>,
+    /// Leave zeroes in this range of this file and say nothing of it.
+    pub spoiled: Option<(String, Range<u64>)>,
     /// Write every file name in lower case, as MakeMKV does, its folders
     /// as they are, and name the files so in its events and results.
     pub lower_case: bool,
@@ -264,7 +272,15 @@ impl ReaderAdapter for FakeReader {
     }
 
     fn check(&self) -> Reader {
-        Reader { kind: self.kind, version: Some("synthetic-fixture".into()), ready: self.ready, missing: self.missing, registration: None, title_read: false }
+        Reader {
+            kind: self.kind,
+            version: Some("synthetic-fixture".into()),
+            ready: self.ready,
+            missing: self.missing,
+            registration: None,
+            title_read: false,
+            key_unused: false,
+        }
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
@@ -344,6 +360,7 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
             }
         }
         let altered = faults.altered.as_deref() == Some(path.as_str());
+        let spoiled = faults.spoiled.clone().filter(|(p, _)| *p == path).map(|(_, range)| range);
         if damaged > 0 {
             events.send(ReaderEvent::Suspect(Suspect::File(written.clone())));
         }
@@ -358,6 +375,9 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
             })?;
             if wrong || altered {
                 first_byte(&source, &target, |b| !b).map_err(|_| PassEnd::PassReaderFailed)?;
+            }
+            if let Some(range) = spoiled {
+                zeroes(&target, range).map_err(|_| PassEnd::PassReaderFailed)?;
             }
             if short {
                 let file = std::fs::OpenOptions::new().write(true).open(&target).map_err(|_| PassEnd::PassReaderFailed)?;
@@ -411,6 +431,13 @@ fn first_byte(source: &Path, target: &Path, change: impl Fn(u8) -> u8) -> std::i
     let mut byte = [0];
     fs::File::open(source)?.read_exact(&mut byte)?;
     fs::OpenOptions::new().write(true).open(target)?.write_all(&[change(byte[0])])
+}
+
+/// Fill `range` of `target` with zeroes.
+fn zeroes(target: &Path, range: Range<u64>) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(target)?;
+    file.seek(SeekFrom::Start(range.start))?;
+    std::io::copy(&mut std::io::repeat(0).take(range.end.saturating_sub(range.start)), &mut file).map(|_| ())
 }
 
 /// Copy as FreeMKV does: into `<name>.partial`, renamed when complete.

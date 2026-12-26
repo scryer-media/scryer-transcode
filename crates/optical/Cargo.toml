@@ -12,13 +12,16 @@ repository.workspace = true
 [features]
 # Synthetic directories are only available in explicit test builds. An
 # optimized build with this feature does not compile.
-optical-fake = []
+optical-fake = ["fixtures"]
+# The synthetic discs alone, which are bytes and touch no drive: a fuzz target
+# is an optimized build.
+fixtures = []
 
 [dependencies]
 blake3 = { workspace = true }
 # The disc filesystem reader, and the menu reader Scryer draws a menu with:
 # which clips a menu opens is learned by reading it.
-mediaprobe = { version = "0.5.0", default-features = false, features = ["probe"] }
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 scryer-transcode-command = { workspace = true }
 scryer-transcode-link = { workspace = true }
 # The FreeMKV helper's event format only; the helper links the library.
@@ -36,4 +39,4 @@ libc = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["test-util", "time"] }

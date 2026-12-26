@@ -1,0 +1,286 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Built by build-msi.ps1, which defines StageDir, ProductVersion and
+       SERVICEMODE_AVAILABLE, and generates texts.wxs: one component for each
+       licence and source note in the staged folder. -->
+  <?define UpgradeCode = "{852B78DA-FE94-46B5-AD1F-511D20FBC57B}" ?>
+  <?define TrayComponentGuid = "{55207462-FFF3-4F84-8976-E6F603052A97}" ?>
+  <?define ShortcutComponentGuid = "{87BEBD4C-5786-4AF7-9FC6-B551813548E2}" ?>
+  <?define RegistryKey = "Software\Scryer Media\Scryer Transcode" ?>
+  <?if $(var.SERVICEMODE_AVAILABLE) = "1" ?>
+  <?define ModeHeight = "60" ?>
+  <?else ?>
+  <?define ModeHeight = "18" ?>
+  <?endif ?>
+
+  <Package
+      Name="Scryer Transcode"
+      Manufacturer="Scryer Media"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="$(var.UpgradeCode)"
+      Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Scryer Transcode is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ProductIcon" SourceFile="$(sys.SOURCEFILEDIR)scryer-transcode.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+    <Property Id="ARPNOMODIFY" Value="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Scryer Transcode">
+        <Component Id="TrayProgram" Guid="$(var.TrayComponentGuid)" Bitness="always64">
+          <File Id="TrayExe" Source="$(var.StageDir)\scryer-transcode-tray.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="WorkerProgram" Bitness="always64">
+          <File Id="WorkerExe" Source="$(var.StageDir)\scryer-transcode-worker.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="OpticalProgram" Bitness="always64">
+          <File Id="OpticalExe" Source="$(var.StageDir)\scryer-optical-freemkv.exe" KeyPath="yes" />
+        </Component>
+        <!-- The worker looks for ffmpeg\ffmpeg.exe beside itself. -->
+        <Directory Id="FFMPEGFOLDER" Name="ffmpeg">
+          <Component Id="FfmpegProgram" Bitness="always64">
+            <File Id="FfmpegExe" Source="$(var.StageDir)\ffmpeg\ffmpeg.exe" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="ShortcutAndStartMode" Guid="$(var.ShortcutComponentGuid)" Bitness="always64">
+        <Shortcut
+            Id="TrayShortcut"
+            Name="Scryer Transcode"
+            Description="Open Scryer Transcode"
+            Target="[#TrayExe]"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="ProductIcon"
+            IconIndex="0" />
+        <!-- The two registry values this package writes, which an uninstall
+             removes. An upgrade reads StartMode back. -->
+        <RegistryValue
+            Root="HKLM"
+            Key="$(var.RegistryKey)"
+            Name="StartMode"
+            Type="string"
+            Value="[STARTMODE]"
+            KeyPath="yes" />
+        <!-- Tells the tray's updater that this package installed it, so an
+             update is this package's next version. -->
+        <RegistryValue
+            Root="HKLM"
+            Key="$(var.RegistryKey)"
+            Name="DistributionOwner"
+            Type="string"
+            Value="msi" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Scryer Transcode" Level="1">
+      <ComponentRef Id="TrayProgram" />
+      <ComponentRef Id="WorkerProgram" />
+      <ComponentRef Id="OpticalProgram" />
+      <ComponentRef Id="FfmpegProgram" />
+      <ComponentRef Id="ShortcutAndStartMode" />
+      <ComponentGroupRef Id="Texts" />
+    </Feature>
+
+    <!-- How the worker starts. STARTMODE=user (when someone signs in) or
+         STARTMODE=service, on the command line of a silent install. Without
+         it, the installed version's choice stands; without that, user. The
+         tray registers its own start at sign-in when it first runs: this
+         package only records the choice. -->
+    <Property Id="STARTMODE" Secure="yes" />
+    <Property Id="INSTALLEDSTARTMODE">
+      <RegistrySearch Id="InstalledStartMode" Root="HKLM" Key="$(var.RegistryKey)"
+                      Name="StartMode" Type="raw" Bitness="always64" />
+    </Property>
+    <?if $(var.SERVICEMODE_AVAILABLE) = "1" ?>
+    <SetProperty Id="STARTMODE" Action="KeepInstalledStartMode" Value="[INSTALLEDSTARTMODE]"
+                 After="AppSearch" Sequence="first"
+                 Condition="NOT STARTMODE AND (INSTALLEDSTARTMODE=&quot;user&quot; OR INSTALLEDSTARTMODE=&quot;service&quot;)" />
+    <?else ?>
+    <SetProperty Id="STARTMODE" Action="KeepInstalledStartMode" Value="[INSTALLEDSTARTMODE]"
+                 After="AppSearch" Sequence="first"
+                 Condition="NOT STARTMODE AND INSTALLEDSTARTMODE=&quot;user&quot;" />
+    <?endif ?>
+    <SetProperty Id="STARTMODE" Action="DefaultStartMode" Value="user"
+                 After="KeepInstalledStartMode" Sequence="first" Condition="NOT STARTMODE" />
+    <!-- An uninstall is never refused. -->
+    <Launch Condition="REMOVE~=&quot;ALL&quot; OR STARTMODE=&quot;user&quot; OR STARTMODE=&quot;service&quot;"
+            Message="STARTMODE must be user or service." />
+    <?if $(var.SERVICEMODE_AVAILABLE) != "1" ?>
+    <Launch Condition="REMOVE~=&quot;ALL&quot; OR STARTMODE&lt;&gt;&quot;service&quot;"
+            Message="This version cannot run as a system service. Install it with STARTMODE=user." />
+    <!-- The greyed option's group needs a property that exists; its value is
+         no button's, so nothing in the group is picked. -->
+    <Property Id="SERVICEMODEUNAVAILABLE" Value="none" />
+    <?endif ?>
+
+    <!-- The dialog has a property of its own, so that a mode given on the
+         command line can be told from the dialog's default. -->
+    <Property Id="STARTMODECHOICE" Value="user" />
+    <SetProperty Id="STARTMODECHOICE" Value="[STARTMODE]" After="DefaultStartMode" Sequence="ui" />
+
+    <UI Id="ScryerTranscodeUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <RadioButtonGroup Property="STARTMODECHOICE">
+        <RadioButton Value="user" X="0" Y="0" Width="320" Height="16" Text="Start when I sign in" />
+        <?if $(var.SERVICEMODE_AVAILABLE) = "1" ?>
+        <RadioButton Value="service" X="0" Y="42" Width="320" Height="16" Text="Run as a system service" />
+        <?endif ?>
+      </RadioButtonGroup>
+      <?if $(var.SERVICEMODE_AVAILABLE) != "1" ?>
+      <!-- Windows Installer disables whole groups only, so the option that
+           cannot be chosen is a group of its own, on a property nothing reads. -->
+      <RadioButtonGroup Property="SERVICEMODEUNAVAILABLE">
+        <RadioButton Value="service" X="0" Y="0" Width="320" Height="16" Text="Run as a system service" />
+      </RadioButtonGroup>
+      <?endif ?>
+
+      <Dialog Id="StartModeDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Start mode" />
+        <Control Id="Description" Type="Text" X="25" Y="27" Width="330" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="Choose when Scryer Transcode runs on this computer." />
+        <Control Id="TopLine" Type="Line" X="0" Y="48" Width="370" Height="0" />
+        <Control Id="Mode" Type="RadioButtonGroup" X="25" Y="66" Width="320" Height="$(var.ModeHeight)"
+                 Property="STARTMODECHOICE" />
+        <Control Id="UserText" Type="Text" X="38" Y="83" Width="307" Height="22" Transparent="yes" NoPrefix="yes"
+                 Text="Runs while you are signed in. Choose this if the computer has a disc drive." />
+        <?if $(var.SERVICEMODE_AVAILABLE) = "1" ?>
+        <Control Id="ServiceText" Type="Text" X="38" Y="125" Width="307" Height="22" Transparent="yes" NoPrefix="yes"
+                 Text="Runs with nobody signed in. Reads no discs." />
+        <?else ?>
+        <Control Id="ServiceMode" Type="RadioButtonGroup" X="25" Y="108" Width="320" Height="18" Disabled="yes"
+                 Property="SERVICEMODEUNAVAILABLE" />
+        <Control Id="ServiceText" Type="Text" X="38" Y="125" Width="307" Height="22" Transparent="yes" NoPrefix="yes"
+                 Text="Not available in this version." />
+        <?endif ?>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="WelcomeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Property="STARTMODE" Value="[STARTMODECHOICE]" Order="1" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- The rest is the WiX UI extension's: welcome, start mode, ready,
+           progress, finish; and repair or remove for an installed product. -->
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="StartModeDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="StartModeDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3" Condition="Installed AND PATCH" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+
+    <!-- Stop the installed tray, and the worker it runs, before Windows
+         Installer checks for files in use: on an upgrade, a repair and an
+         uninstall. The installed tray is found through its component, so an
+         install in another folder is found too. First it is asked to stop:
+         its shutdown stops the worker, waits for both, and succeeds when
+         neither runs. A tray that cannot be started never turns an uninstall
+         into a rollback, so its result is ignored.
+
+         Without a FileSearch, a ComponentSearch gives the folder of the
+         component's key file. -->
+    <Property Id="INSTALLEDAPPLICATIONFOLDER">
+      <ComponentSearch Id="InstalledFolder" Guid="$(var.TrayComponentGuid)" Type="file" />
+    </Property>
+    <SetProperty Id="INSTALLEDTRAYEXE" Value="[INSTALLEDAPPLICATIONFOLDER]scryer-transcode-tray.exe"
+                 Before="AskInstalledTrayToStop" Sequence="execute" Condition="INSTALLEDAPPLICATIONFOLDER" />
+    <CustomAction
+        Id="AskInstalledTrayToStop"
+        Property="INSTALLEDTRAYEXE"
+        ExeCommand="--shutdown"
+        Execute="immediate"
+        Return="ignore"
+        Impersonate="yes" />
+    <!-- What is still running after that is stopped by force, so an upgrade
+         never depends on the code it replaces. Only programs inside the
+         installed folder are stopped: an ffmpeg or a worker running from
+         anywhere else is left alone, as is a process whose path cannot be
+         read (another user's), which Restart Manager then reports.
+
+         The command is formatted text: a bracketed word in it is read as a
+         property and blanked, so it holds no .NET type literal, and no script
+         block holds a resolved property, because formatting removes the
+         braces around one. The folder is not pasted in, since a path may hold
+         an apostrophe: the script asks Windows Installer for the tray
+         component's path, by product code. -->
+    <SetProperty Id="PRODUCTSTOSTOP" Action="StopUpgradedProducts" Value="[WIX_UPGRADE_DETECTED]"
+                 Before="AskInstalledTrayToStop" Sequence="execute" Condition="WIX_UPGRADE_DETECTED" />
+    <SetProperty Id="PRODUCTSTOSTOP" Action="StopThisProduct" Value="[ProductCode]"
+                 Before="AskInstalledTrayToStop" Sequence="execute" Condition="Installed" />
+    <SetProperty Id="STOPPOWERSHELLEXE" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe"
+                 Before="AskInstalledTrayToStop" Sequence="execute" Condition="INSTALLEDAPPLICATIONFOLDER" />
+    <CustomAction
+        Id="StopInstalledPrograms"
+        Property="STOPPOWERSHELLEXE"
+        ExeCommand="-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command &quot;$msi = New-Object -ComObject WindowsInstaller.Installer; $folders = @(); foreach ($product in '[PRODUCTSTOSTOP]'.Split(';')) { if (-not $product) { continue }; try { $keyPath = $msi.GetType().InvokeMember('ComponentPath', 'GetProperty', $null, $msi, @($product, '$(var.TrayComponentGuid)')); if ($keyPath) { $folders += ((Split-Path -Parent $keyPath).TrimEnd('\') + '\') } } catch { } }; if ($folders.Count -gt 0) { Get-Process scryer-transcode-tray,scryer-transcode-worker,scryer-optical-freemkv,ffmpeg -ErrorAction SilentlyContinue | Where-Object { $path = $_.Path; $path -and @($folders | Where-Object { $path.StartsWith($_, 'OrdinalIgnoreCase') }).Count -gt 0 } | Stop-Process -Force }&quot;"
+        Execute="immediate"
+        Return="ignore"
+        Impersonate="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="AskInstalledTrayToStop" Before="StopInstalledPrograms" Condition="INSTALLEDAPPLICATIONFOLDER" />
+      <Custom Action="StopInstalledPrograms" Before="InstallValidate"
+              Condition="INSTALLEDAPPLICATIONFOLDER AND PRODUCTSTOSTOP" />
+    </InstallExecuteSequence>
+
+    <!-- A real uninstall asks the tray to take back what it registered itself:
+         its start at sign-in, in the Run key of the person uninstalling. It
+         runs once the uninstall has begun and before files are removed, and
+         never when an upgrade removes the old version. A tray that is missing
+         or fails does not stop the uninstall. -->
+    <CustomAction
+        Id="ForgetSignInStart"
+        Property="INSTALLEDTRAYEXE"
+        ExeCommand="--uninstall-cleanup"
+        Execute="immediate"
+        Return="ignore"
+        Impersonate="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="ForgetSignInStart" After="InstallInitialize"
+              Condition="INSTALLEDTRAYEXE AND REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- An install with dialogs opens the tray for the person who ran it. A
+         silent install starts nothing. -->
+    <CustomAction
+        Id="OpenTray"
+        FileRef="TrayExe"
+        ExeCommand=""
+        Execute="immediate"
+        Return="asyncNoWait"
+        Impersonate="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="OpenTray" After="InstallFinalize" Condition="NOT Installed AND UILevel &gt;= 4" />
+    </InstallExecuteSequence>
+
+    <!-- An uninstall removes the installed files, the shortcut, the StartMode
+         and DistributionOwner values and, through the tray, its start at
+         sign-in, and nothing else. Settings, logs, state and working folders
+         are not this package's and stay. -->
+  </Package>
+</Wix>

@@ -7,9 +7,16 @@ use std::fmt;
 use std::io;
 
 use scryer_transcode_command::ReaderKind;
-use scryer_transcode_link::messages::PassEnd;
+use scryer_transcode_link::checkin::DriveState;
+use scryer_transcode_link::log::Level;
+use scryer_transcode_link::menu_clips::MenuClipsFault;
+use scryer_transcode_link::menu_pages::{MenuPagesState, NoPage};
+use scryer_transcode_link::messages::{PassEnd, PassReport};
+use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleUnmapped};
+use scryer_transcode_optical::Unread;
+use scryer_transcode_optical::menu_clips::NoRoom;
 use scryer_transcode_optical::reader::titles::ScanRefused;
 use scryer_transcode_optical::reader::{Cause, ImageFault};
 
@@ -92,18 +99,69 @@ impl AtFault {
     }
 }
 
+/// Why the files a disc's menu is drawn from were not fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Clipless {
+    pub fault: MenuClipsFault,
+    /// What failed in the look at the disc; the disc's other insertion,
+    /// when nothing else is known to have.
+    pub unread: Option<NavigationFault>,
+    /// The status the helper exited with, when it ended without a word.
+    pub exit: Option<i32>,
+    /// The room the scratch folder lacked for them.
+    pub room: Option<NoRoom>,
+    /// The drive counted another insertion since the fetch began.
+    pub reinserted: bool,
+}
+
+impl Clipless {
+    pub fn new(fault: MenuClipsFault) -> Self {
+        Self { fault, unread: None, exit: None, room: None, reinserted: false }
+    }
+
+    /// Whether the drive no longer has the insertion the job names.
+    pub fn reinserted(mut self, changed: bool) -> Self {
+        self.reinserted = changed;
+        if changed && self.unread.is_none() {
+            self.unread = Some(NavigationFault::new(NavigationFaultKind::OtherDisc));
+        }
+        self
+    }
+}
+
+impl fmt::Display for Clipless {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the disc's menu clips were not fetched: {}", self.fault.code())?;
+        if let Some(fault) = &self.unread {
+            write!(f, ": {}", Failed(fault))?;
+        }
+        if let Some(status) = self.exit {
+            write!(f, "; the helper exited with {status}")?;
+        }
+        if let Some(NoRoom { need, free }) = self.room {
+            write!(f, "; the scratch folder has room for {free} bytes and they need {need}")?;
+        }
+        if self.reinserted {
+            f.write_str("; the drive reported a disc inserted since the fetch began")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Why {
     /// The reader itself ended so.
     Reader(Cause),
     /// The drive's check before any reader ended so.
-    DriveCheck { end: PassEnd },
+    DriveCheck(Unread),
     /// The drive's navigation read ended so.
-    Navigation { end: PassEnd },
+    Navigation(Unread),
+    /// The files the disc's menu is drawn from were not fetched.
+    MenuClips(Clipless),
     /// The navigation was read; its upload did not complete.
     NavigationUpload(UploadError),
-    /// The menu clips were fetched; their upload did not complete.
-    MenuClipsUpload(UploadError),
+    /// The disc's menu was drawn; its upload did not complete.
+    MenuPagesUpload(UploadError),
     /// The reader was not started: it cannot be used for this disc.
     NotStarted,
     /// The reader ended well, and listed files are not as they must be.
@@ -124,9 +182,16 @@ pub(super) enum Why {
     /// Every file went up, `known` of them with this many unreadable bytes
     /// in all, `unknown` with damage the reader cannot rule out or place.
     Damage { known: usize, bytes: u64, unknown: usize },
+    /// Every file went up, no title was looked at, and MakeMKV said no more
+    /// of `count` of them: it never vouches for a file it copied. Not a fault of the disc's, which
+    /// the pass's end alone cannot say.
+    Unvouched { count: usize },
     /// Another read of the disc gave other bytes for `count` of `of` files,
     /// the first of them `index`.
     ReadsDisagree { index: u32, count: usize, of: usize },
+    /// Sectors a title plays failed their check in `count` of `of` files, the
+    /// first of them `index`; the disc is to be read once more.
+    SectorsBad { index: u32, count: usize, of: usize },
     /// The disc is not the job's any more; the reader had ended `before`.
     Disc { before: PassEnd },
     /// The title's MKV is, or by MakeMKV's estimate would be, over the cap.
@@ -143,10 +208,17 @@ impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Reader(cause) => cause.fmt(f),
-            Self::DriveCheck { end } => write!(f, "the drive's check ended {}: no reader was started", end.code()),
-            Self::Navigation { end } => write!(f, "the drive's navigation read ended {}", end.code()),
+            Self::DriveCheck(unread) => {
+                write!(f, "the drive's check ended {}: no reader was started", unread.end.code())?;
+                unread.fault.as_ref().map_or(Ok(()), |fault| write!(f, "; {}", Failed(fault)))
+            }
+            Self::Navigation(unread) => {
+                write!(f, "the drive's navigation read ended {}", unread.end.code())?;
+                unread.fault.as_ref().map_or(Ok(()), |fault| write!(f, ": {}", Failed(fault)))
+            }
+            Self::MenuClips(clipless) => clipless.fmt(f),
             Self::NavigationUpload(error) => write!(f, "the disc's navigation was read but could not be sent: {error}"),
-            Self::MenuClipsUpload(error) => write!(f, "the disc's menu clips were fetched but could not be sent: {error}"),
+            Self::MenuPagesUpload(error) => write!(f, "the disc's menu was drawn but could not be sent: {error}"),
             Self::NotStarted => f.write_str("it cannot be used for this disc and was not started"),
             Self::Files(a) => write!(f, "{} of {} listed files not as listed, first {} of {} bytes: {}", a.count, a.of, a.path, a.length, a.fault),
             Self::Room { need, free: Some(free) } => write!(f, "the scratch folder has {free} bytes free and the read needs {need}"),
@@ -162,8 +234,12 @@ impl fmt::Display for Why {
             Self::Damage { known, bytes, unknown } => {
                 write!(f, "every file was sent; {known} with {bytes} unreadable bytes, {unknown} that the reader cannot vouch for")
             }
+            Self::Unvouched { count } => write!(f, "every file was sent; MakeMKV cannot vouch for {count} of them"),
             Self::ReadsDisagree { index, count, of } => {
                 write!(f, "every file was sent; two reads of the disc gave other bytes for {count} of {of} files, first listed file {index}")
+            }
+            Self::SectorsBad { index, count, of } => {
+                write!(f, "sectors its titles play failed their check in {count} of {of} files, first listed file {index}; the disc is to be read once more")
             }
             Self::Disc { before } => write!(f, "the disc is no longer the one this job reads; the reader had ended {}", before.code()),
             Self::TooLarge { bytes, max, estimate: true } => write!(f, "MakeMKV estimates {bytes} bytes and at most {max} were asked for"),
@@ -205,9 +281,15 @@ impl Why {
                 Cause::Unnamed => of(ReadCauseKind::TitleUnnamed),
                 Cause::NoFile => of(ReadCauseKind::TitleNoFile),
             },
-            Self::DriveCheck { .. } => of(ReadCauseKind::DriveCheckFailed),
-            Self::Navigation { .. } => of(ReadCauseKind::NavigationFailed),
-            Self::NavigationUpload(error) | Self::MenuClipsUpload(error) | Self::MkvUpload(error) => {
+            Self::DriveCheck(_) => of(ReadCauseKind::DriveCheckFailed),
+            Self::Navigation(_) => of(ReadCauseKind::NavigationFailed),
+            Self::MenuClips(clipless) => ReadCause {
+                exit_status: clipless.exit,
+                expected_bytes: clipless.room.map(|room| room.need),
+                actual_bytes: clipless.room.map(|room| room.free),
+                ..of(ReadCauseKind::MenuClipsFailed)
+            },
+            Self::NavigationUpload(error) | Self::MenuPagesUpload(error) | Self::MkvUpload(error) => {
                 ReadCause { upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) }
             }
             Self::NotStarted => of(ReadCauseKind::ReaderNotStarted),
@@ -221,8 +303,12 @@ impl Why {
             Self::Upload { index, error } => ReadCause { file: Some(*index), upload: Some(error.fault()), ..of(ReadCauseKind::UploadFailed) },
             Self::Kept { index, .. } => ReadCause { file: Some(*index), ..of(ReadCauseKind::FileKept) },
             Self::Damage { known, unknown, .. } => ReadCause { count: Some(counted(known.saturating_add(*unknown))), ..of(ReadCauseKind::Damaged) },
+            Self::Unvouched { count } => ReadCause { count: Some(counted(*count)), ..of(ReadCauseKind::Unvouched) },
             Self::ReadsDisagree { index, count, of: all } => {
                 ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::ReadsDisagree) }
+            }
+            Self::SectorsBad { index, count, of: all } => {
+                ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::Damaged) }
             }
             Self::Disc { before } => ReadCause { before: Some(*before), ..of(ReadCauseKind::DiscNotHeld) },
             Self::TooLarge { bytes, max, estimate } => {
@@ -232,6 +318,119 @@ impl Why {
             Self::Unmapped(_) => of(ReadCauseKind::TitleNotMapped),
             Self::Mkv(fault) => fault.cause(),
         }
+    }
+
+    /// What failed in the look at the disc, where that is the cause.
+    pub fn navigation_fault(&self) -> Option<&NavigationFault> {
+        match self {
+            Self::DriveCheck(unread) | Self::Navigation(unread) => unread.fault.as_ref(),
+            Self::MenuClips(clipless) => clipless.unread.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// How loud the log is about it: a read that sent everything is no
+    /// trouble.
+    pub fn level(&self) -> Level {
+        if matches!(self, Self::Unvouched { .. }) { Level::Info } else { Level::Warn }
+    }
+}
+
+/// A navigation fault as a line's part: what failed, its file, the
+/// system's error and its number, and the code.
+struct Failed<'a>(&'a NavigationFault);
+
+/// The line for a file a navigation read went on without.
+pub(super) fn unread_line(fault: &NavigationFault) -> String {
+    format!("the drive's navigation read goes on: {}", Failed(fault))
+}
+
+/// The line for a disc's menu that gave no page, with the file that is why.
+pub(super) fn no_page_line(why: &NoPage) -> String {
+    let code = MenuPagesState::Failed(why.fault).code().to_owned();
+    match &why.file {
+        Some(file) => format!("the disc's menu gave no page: {code}: {}", Failed(file)),
+        None => format!("the disc's menu gave no page: {code}"),
+    }
+}
+
+impl fmt::Display for Failed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use NavigationFaultKind as Kind;
+        let Self(NavigationFault { kind, file, length, offset, io, state }) = self;
+        f.write_str(match kind {
+            Kind::DriveGone => "the drive is gone",
+            Kind::DriveHeld => "a reader left running holds the drive",
+            Kind::NoDisc => "the drive holds no disc",
+            Kind::OtherDisc => "the disc is not the one inserted then",
+            Kind::DriveNotReady => "the drive is not ready",
+            Kind::VolumeNotMounted => "the disc is not mounted",
+            Kind::MediaNotRead => "the drive's media facts could not be read",
+            Kind::DeviceNotOpened => "the drive's device could not be opened",
+            Kind::NotABlockDevice => "the drive's device is not a block device",
+            Kind::FileSystemNotRead => "the disc's file system could not be read",
+            Kind::FolderNotListed => "a folder could not be listed",
+            Kind::ListingCutShort => "a folder's listing failed on the way",
+            Kind::NameNotUnicode => "a name in a folder is not Unicode",
+            Kind::NameRefused => "a name is refused",
+            Kind::LinkRefused => "a link is refused",
+            Kind::EntryNotRead => "what an entry is could not be read",
+            Kind::NotARegularFile => "a file is not a regular one",
+            Kind::LengthNotRead => "a file's length could not be read",
+            Kind::TooManyFolders => "the disc has too many folders",
+            Kind::TooManyFiles => "the disc has too many files",
+            Kind::NoFiles => "the disc lists no file of a Blu-ray's or a DVD's",
+            Kind::NameRepeated => "a name is there in another letter case",
+            Kind::FileTooLong => "a file is listed too long",
+            Kind::NavigationTooLarge => "the navigation is too large",
+            Kind::FileNotNavigation => "a file is not of the navigation",
+            Kind::FileNotOpened => "a file could not be opened",
+            Kind::FileNotRead => "a file could not be read",
+            Kind::FileCutShort => "a file ended before its listed length",
+            Kind::FileLongerThanListed => "a file goes on past its listed length",
+            Kind::ListingNotEncoded => "the listing could not be encoded",
+            Kind::FingerprintDiffers => "the disc's fingerprint is another",
+            Kind::StreamsDiffer => "the stream files are not the ones listed",
+            Kind::FrameNotDecoded => "the navigation that was read does not decode",
+            Kind::FileMalformed => "a file is not in its format",
+            Kind::MenuFileTooLarge => "a menu file is too large to be fetched",
+            Kind::Unknown => "a fault this worker does not know",
+        })?;
+        match (file, kind) {
+            (Some(file), _) => write!(f, ", {file}")?,
+            (None, Kind::FolderNotListed | Kind::ListingCutShort | Kind::NameNotUnicode) => f.write_str(", the disc's root")?,
+            (None, _) => {}
+        }
+        if let Some(length) = length {
+            write!(f, " of {length} bytes")?;
+        }
+        if let Some(offset) = offset {
+            write!(f, " from byte {offset}")?;
+        }
+        write!(f, " ({}", kind.code())?;
+        if let Some(state) = state {
+            write!(f, ", drive {}", drive_state(*state))?;
+        }
+        if let Some(io) = io {
+            write!(f, ", {}", io.kind.code())?;
+            if let Some(code) = io.code {
+                write!(f, " {code}")?;
+            }
+        }
+        f.write_str(")")
+    }
+}
+
+fn drive_state(state: DriveState) -> &'static str {
+    match state {
+        DriveState::Empty => "empty",
+        DriveState::Loading => "loading",
+        DriveState::Ready => "ready",
+        DriveState::Reading => "reading",
+        DriveState::PermissionDenied => "not permitted",
+        DriveState::Unavailable => "unavailable",
+        DriveState::Faulted => "faulted",
+        DriveState::Unknown => "in a state this worker does not know",
     }
 }
 
@@ -255,14 +454,28 @@ pub(super) fn reader_line(reader: ReaderKind, end: PassEnd, why: Option<&Why>, r
         ReaderKind::MakeMkv => "MakeMKV",
         ReaderKind::Unknown => "a reader",
     };
-    let mut line = format!("{name} ended {}", end.code());
-    if let Some(why) = why {
-        line.push_str(&format!(": {why}"));
-    }
+    let mut line = match why {
+        // Its code would call a disc unreadable that was read whole.
+        Some(why @ Why::Unvouched { .. }) => format!("{name} ended: {why}"),
+        Some(why) => format!("{name} ended {}: {why}", end.code()),
+        None => format!("{name} ended {}", end.code()),
+    };
     if let Some(Read { done, of }) = read {
         line.push_str(&format!("; it reported {done} of {of} bytes read"));
     }
     line
+}
+
+/// Why the disc read of `report` is not done: the pass's own cause, or its
+/// last reader's.
+pub(super) fn cause_of(report: &PassReport) -> Option<&ReadCause> {
+    report.read_cause.as_ref().or_else(|| report.tried.last().and_then(|tried| tried.cause.as_ref()))
+}
+
+/// Whether the pass of `report` sent every file and is not done only for
+/// MakeMKV, which vouches for none it copied ([`Why::Unvouched`]).
+pub(super) fn only_unvouched(report: &PassReport) -> bool {
+    report.end == PassEnd::PassDiscUnreadable && cause_of(report).is_some_and(|cause| cause.kind == ReadCauseKind::Unvouched)
 }
 
 /// The titles not sent: the first, why, and how many of how many.
@@ -372,9 +585,18 @@ mod tests {
             (Why::Reader(Cause::Scan(ScanRefused::TooMany)), of(ReadCauseKind::ScanTooMany)),
             (Why::Reader(Cause::Unnamed), of(ReadCauseKind::TitleUnnamed)),
             (Why::Reader(Cause::NoFile), of(ReadCauseKind::TitleNoFile)),
-            (Why::DriveCheck { end: PassEnd::PassDiscChanged }, of(ReadCauseKind::DriveCheckFailed)),
-            (Why::DriveCheck { end: PassEnd::PassStalled }, of(ReadCauseKind::DriveCheckFailed)),
-            (Why::Navigation { end: PassEnd::PassStopTimedOut }, of(ReadCauseKind::NavigationFailed)),
+            (Why::DriveCheck(PassEnd::PassDiscChanged.into()), of(ReadCauseKind::DriveCheckFailed)),
+            (Why::DriveCheck(PassEnd::PassStalled.into()), of(ReadCauseKind::DriveCheckFailed)),
+            (Why::Navigation(PassEnd::PassStopTimedOut.into()), of(ReadCauseKind::NavigationFailed)),
+            (Why::MenuClips(Clipless::new(MenuClipsFault::TimedOut)), of(ReadCauseKind::MenuClipsFailed)),
+            (
+                Why::MenuClips(Clipless { room: Some(NoRoom { need: 9, free: 3 }), ..Clipless::new(MenuClipsFault::NoRoom) }),
+                ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::MenuClipsFailed) },
+            ),
+            (
+                Why::MenuClips(Clipless { exit: Some(7), ..Clipless::new(MenuClipsFault::HelperFailed) }),
+                ReadCause { exit_status: Some(7), ..of(ReadCauseKind::MenuClipsFailed) },
+            ),
             (Why::NavigationUpload(late), ReadCause { upload: Some(timed_out), ..of(ReadCauseKind::UploadFailed) }),
             (Why::NotStarted, of(ReadCauseKind::ReaderNotStarted)),
             (Why::Room { need: 9, free: Some(3) }, ReadCause { expected_bytes: Some(9), actual_bytes: Some(3), ..of(ReadCauseKind::ScratchRoom) }),
@@ -389,6 +611,8 @@ mod tests {
             (Why::Upload { index: 2, error: refused }, ReadCause { file: Some(2), upload: Some(mismatch), ..of(ReadCauseKind::UploadFailed) }),
             (Why::Kept { index: 2, path: path(), kind: io::ErrorKind::Other }, ReadCause { file: Some(2), ..of(ReadCauseKind::FileKept) }),
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
+            (Why::Unvouched { count: 2 }, ReadCause { count: Some(2), ..of(ReadCauseKind::Unvouched) }),
+            (Why::SectorsBad { index: 3, count: 1, of: 4 }, ReadCause { file: Some(3), count: Some(1), of: Some(4), ..of(ReadCauseKind::Damaged) }),
             (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
             (
                 Why::TooLarge { bytes: 9, max: 8, estimate: true },
@@ -405,6 +629,82 @@ mod tests {
             assert_eq!(why.cause(), cause, "{why:?}");
             assert!(why.cause().validate().is_ok());
         }
+    }
+
+    /// The line names the operation, the file and the system's error, and
+    /// the same fault travels typed.
+    #[test]
+    fn a_failed_look_at_the_disc_says_what_failed() {
+        use scryer_transcode_link::navigation_fault::{IoFault, IoFaultKind};
+        let end = PassEnd::PassDiscUnreadable;
+        let unread = |fault| Unread { end, fault: Some(fault) };
+        let io = |kind, code| Some(IoFault { kind, code });
+        let read =
+            NavigationFault { length: Some(12288), offset: Some(0), io: io(IoFaultKind::DeviceError, Some(1117)), ..of(NavigationFaultKind::FileNotRead) }
+                .naming("VIDEO_TS/VTS_01_0.IFO");
+        fn of(kind: NavigationFaultKind) -> NavigationFault {
+            NavigationFault::new(kind)
+        }
+        let refused = NavigationFault { io: io(IoFaultKind::CopyProtected, Some(-2147286263)), ..read.clone() };
+        let clipless = |fault, unread| Clipless { unread, ..Clipless::new(fault) };
+        for (why, line) in [
+            (
+                Why::MenuClips(clipless(MenuClipsFault::Scrambled, Some(refused)).reinserted(true)),
+                "the disc's menu clips were not fetched: MENU_CLIPS_SCRAMBLED: a file could not be read, VIDEO_TS/VTS_01_0.IFO of 12288 bytes from byte 0 \
+                 (NAV_FILE_NOT_READ, IO_COPY_PROTECTED -2147286263); the drive reported a disc inserted since the fetch began",
+            ),
+            (
+                Why::MenuClips(clipless(MenuClipsFault::DiscUnreadable, None).reinserted(true)),
+                "the disc's menu clips were not fetched: MENU_CLIPS_DISC_UNREADABLE: the disc is not the one inserted then (NAV_OTHER_DISC); \
+                 the drive reported a disc inserted since the fetch began",
+            ),
+            (
+                Why::MenuClips(Clipless { exit: Some(-1), ..clipless(MenuClipsFault::HelperFailed, None).reinserted(false) }),
+                "the disc's menu clips were not fetched: MENU_CLIPS_HELPER_FAILED; the helper exited with -1",
+            ),
+            (
+                Why::Navigation(unread(read.clone())),
+                "the drive's navigation read ended PASS_DISC_UNREADABLE: a file could not be read, VIDEO_TS/VTS_01_0.IFO of 12288 bytes from byte 0 \
+                 (NAV_FILE_NOT_READ, IO_DEVICE_ERROR 1117)",
+            ),
+            (
+                Why::Navigation(unread(NavigationFault {
+                    io: io(IoFaultKind::PermissionDenied, Some(5)),
+                    state: Some(DriveState::PermissionDenied),
+                    ..of(NavigationFaultKind::FolderNotListed)
+                })),
+                "the drive's navigation read ended PASS_DISC_UNREADABLE: a folder could not be listed, the disc's root \
+                 (NAV_FOLDER_NOT_LISTED, drive not permitted, IO_PERMISSION_DENIED 5)",
+            ),
+            (
+                Why::DriveCheck(unread(of(NavigationFaultKind::NameRefused).naming("bad:name"))),
+                "the drive's check ended PASS_DISC_UNREADABLE: no reader was started; a name is refused, bad:name (NAV_NAME_REFUSED)",
+            ),
+            (Why::Navigation(PassEnd::PassStalled.into()), "the drive's navigation read ended PASS_STALLED"),
+        ] {
+            assert_eq!(why.to_string(), line);
+            assert_eq!(why.level(), Level::Warn);
+        }
+        assert_eq!(Why::Navigation(unread(read.clone())).navigation_fault(), Some(&read));
+        assert_eq!(Why::KeptInUse.navigation_fault(), None);
+        for &kind in NavigationFaultKind::ALL {
+            let line = Why::Navigation(unread(of(kind).naming("VIDEO_TS/VIDEO_TS.IFO"))).to_string();
+            assert!(line.contains(&format!(", VIDEO_TS/VIDEO_TS.IFO ({})", kind.code())), "{line}");
+        }
+    }
+
+    /// A read that sent everything is not called unreadable; one with bytes
+    /// that could not be read still is.
+    #[test]
+    fn a_read_only_not_vouched_for_is_not_called_unreadable() {
+        let line = |why: Why| (why.level(), reader_line(ReaderKind::MakeMkv, PassEnd::PassDiscUnreadable, Some(&why), Some(Read { done: 600, of: 600 })));
+        assert_eq!(
+            line(Why::Unvouched { count: 1 }),
+            (Level::Info, "MakeMKV ended: every file was sent; MakeMKV cannot vouch for 1 of them; it reported 600 of 600 bytes read".into())
+        );
+        let (level, damaged) = line(Why::Damage { known: 1, bytes: 4096, unknown: 0 });
+        assert_eq!(level, Level::Warn);
+        assert!(damaged.starts_with("MakeMKV ended PASS_DISC_UNREADABLE: "), "{damaged}");
     }
 
     #[test]

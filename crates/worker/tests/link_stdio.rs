@@ -164,9 +164,12 @@ async fn push_job(core: &TestCore, data: &Bytes) {
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &[],
+    )
+    .await
+    .unwrap();
 }
 
 /// The scratch folder's lock can be taken: no worker process holds it.
@@ -201,9 +204,12 @@ async fn a_started_worker_runs_a_pass_over_its_standard_streams() {
         slice_units: Some(4),
     };
     core.push(&push, &head).await.unwrap();
-    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &[],
+    )
+    .await
+    .unwrap();
     let report: Box<PassReport> = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "job-1" => Some(report),
@@ -343,7 +349,7 @@ async fn the_first_key_is_kept_and_a_worker_with_another_is_refused() {
     let refused = tokio::time::timeout(LIMIT, core.serve_stream(io)).await.expect("the handshake ends").expect_err("another key is refused");
     assert_eq!(refused.kind(), scryer_transcode_link::ErrorKind::WorkerUnknown);
     let status = tokio::time::timeout(LIMIT, child.wait()).await.expect("the refused worker ends").unwrap();
-    assert_eq!(status.code(), Some(exit::FAILURE.into()), "a refused worker says it failed");
+    assert_eq!(status.code(), Some(exit::REFUSED.into()), "a refused worker says so");
 
     // The first key is still taken.
     let mut child = start(&core, &dir, &ffmpeg);
@@ -542,9 +548,12 @@ async fn a_worker_says_hello_before_its_probes_end_and_takes_no_pass_until_they_
     assert!(ready.status.health.iter().all(|p| p.code != ProblemCode::Probing));
     assert!(ready.status.probes_age_s.is_some());
 
-    core.push(&Push::Pass { title: None, job: "job-1".into(), run: 1, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 1, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &[],
+    )
+    .await
+    .unwrap();
     let report: Box<PassReport> = core
         .wait_for(LIMIT, |e| match e {
             Event::Report { job, report, .. } if job == "job-1" => Some(report),

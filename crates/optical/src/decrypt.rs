@@ -26,9 +26,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use mediaprobe::DiscReader;
+use scryer_transcode_link::navigation_fault::IoFault;
+
+use crate::unread::io_fault;
 
 pub(crate) mod library;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test))]
 pub(crate) mod started;
 
 /// What a Blu-ray encrypts at once: 32 source packets.
@@ -83,6 +86,15 @@ impl OpenCause {
     }
 }
 
+/// A read the drive failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DriveFault {
+    /// Where in the clip.
+    pub(crate) at: u64,
+    /// The system's error; `None` for a clip that ended too early.
+    pub(crate) io: Option<IoFault>,
+}
+
 /// Why a range was not given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeFault {
@@ -90,8 +102,8 @@ pub(crate) enum RangeFault {
     NotOnDisc,
     /// The range is not of whole units inside the clip.
     NotWholeUnits,
-    /// The drive could not read it.
-    DiscUnreadable,
+    /// The drive could not read it, or would not.
+    DiscUnreadable(DriveFault),
     /// The library is not open on the disc.
     Open(OpenFault),
     /// The library said it could not decrypt a unit, or what it gave is not
@@ -182,14 +194,19 @@ impl<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>> Decryptin
 
     /// The bytes at `at` of the file at `path` as the disc has them.
     pub(crate) fn read(&self, path: &str, at: u64, piece: &mut [u8]) -> Result<(), RangeFault> {
+        // The disc's reader lists every name in upper case; the navigation
+        // may have them as the mounted volume does.
+        let path = path.to_ascii_uppercase();
         let mut filled = 0;
         while filled < piece.len() {
-            match self.disc.borrow_mut().read_at(path, at + filled as u64, &mut piece[filled..]) {
-                Ok(0) => return Err(RangeFault::DiscUnreadable),
+            let at = at.saturating_add(filled as u64);
+            let failed = |io| Err(RangeFault::DiscUnreadable(DriveFault { at, io }));
+            match self.disc.borrow_mut().read_at(&path, at, &mut piece[filled..]) {
+                Ok(0) => return failed(None),
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(RangeFault::NotOnDisc),
-                Err(_) => return Err(RangeFault::DiscUnreadable),
+                Err(e) => return failed(Some(io_fault(&e))),
             }
         }
         Ok(())
@@ -288,7 +305,10 @@ mod tests {
     fn a_read_the_drive_fails_and_a_unit_the_library_fails_are_told_apart() {
         let unit = UNIT as u64;
         // The listing says more than the disc gives.
-        assert_eq!(ask(Ok(Stand::default()), 2 * WHOLE, CLIP, WHOLE..WHOLE + unit), (Err(RangeFault::DiscUnreadable), vec![]));
+        assert_eq!(
+            ask(Ok(Stand::default()), 2 * WHOLE, CLIP, WHOLE..WHOLE + unit),
+            (Err(RangeFault::DiscUnreadable(DriveFault { at: WHOLE, io: None })), vec![])
+        );
         assert_eq!(ask(Ok(Stand { refuses: true, ..Stand::default() }), WHOLE, CLIP, 0..unit), (Err(RangeFault::DecryptFailed), vec![]));
         // Success said of a unit of zeros, in the second piece.
         let (end, got) = ask(Ok(Stand { zeroes: Some((BATCH + 1) * unit), ..Stand::default() }), WHOLE, CLIP, 0..WHOLE);

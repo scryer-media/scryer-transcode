@@ -1,14 +1,13 @@
 //! Drive access and navigation stay independent of encoder health.
-use super::why::Why;
+use super::why::{Why, unread_line};
 use super::*;
 use crate::client::UploadError;
 use crate::config::OpticalConfig;
-use scryer_transcode_link::checkin::{DriveState, Optical};
-use scryer_transcode_link::menu_clips::MenuClipsReason;
-use scryer_transcode_optical::menu_clips::{FetchEnd, Fetched, LibraryFetcher, MenuClipFetcher};
-use scryer_transcode_optical::reader::PRE_COPY_STALL;
+use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Optical};
+use scryer_transcode_optical::menu_clips::{LibraryFetcher, MenuClipFetcher};
 use scryer_transcode_optical::reader::freemkv::HandedKeys;
 use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
+use scryer_transcode_optical::{Noted, Unread};
 
 /// The drive's status, by the cdrom driver's status ioctl on the block
 /// device opened without blocking, so the disc does not spin up.
@@ -120,6 +119,43 @@ fn readers(
     (readers, makemkv)
 }
 
+/// The most files of one navigation read that are told as unread, each on a
+/// line of its own: all a DVD can have, the disc's two and two for each of
+/// its 99 title sets.
+const MAX_UNREAD_LINES: usize = 200;
+
+fn holds_disc(drive: &Drive) -> bool {
+    match drive.state {
+        DriveState::Ready | DriveState::Reading => true,
+        DriveState::Empty | DriveState::Loading | DriveState::PermissionDenied | DriveState::Unavailable | DriveState::Faulted | DriveState::Unknown => false,
+    }
+}
+
+/// Whether `drive` has a disc that it did not have `before`: a disc's
+/// generation is its insertion's.
+fn inserted(before: Option<&Optical>, drive: &Drive) -> bool {
+    let had = before.is_some_and(|b| b.drives.iter().any(|d| d.id == drive.id && d.generation == drive.generation && holds_disc(d)));
+    holds_disc(drive) && !had
+}
+
+/// The disc in `drive`, for the log: its label is bounded and shown as text
+/// where the drive is looked at.
+fn insertion_line(drive: &Drive) -> String {
+    let formats: Vec<&str> = drive
+        .formats
+        .iter()
+        .map(|format| match format {
+            DiscFormat::BluRay => "Blu-ray",
+            DiscFormat::Uhd => "UHD Blu-ray",
+            DiscFormat::Dvd => "DVD",
+            DiscFormat::Unknown => "a format this worker does not know",
+        })
+        .collect();
+    let formats = if formats.is_empty() { "unknown".to_owned() } else { formats.join(", ") };
+    // The label is left out: it usually names the film.
+    format!("disc inserted: drive {}, generation {}, format {formats}", drive.id, drive.generation)
+}
+
 impl Worker {
     pub(super) async fn refresh_inventory(&self, inventory: &Inventory) {
         let inv = inventory.clone();
@@ -129,14 +165,19 @@ impl Worker {
         };
         let mut facts = self.facts.locked();
         if facts.optical.as_ref() != Some(&current) {
-            facts.optical = Some(current);
+            let before = facts.optical.replace(current.clone());
+            drop(facts);
             self.drives_changed();
+            for drive in current.drives.iter().filter(|drive| inserted(before.as_ref(), drive)) {
+                self.log.info("worker::optical", insertion_line(drive));
+            }
         }
     }
 
     pub(super) fn drives_changed(&self) {
         self.rev.fetch_add(1, Ordering::SeqCst);
         self.facts_changed.notify_one();
+        self.control.changed();
     }
 
     /// The drives read once at the start, unless they already were, then
@@ -161,7 +202,7 @@ impl Worker {
         let mut optical = optical?;
         let jobs = self.held.locked();
         for drive in &mut optical.drives {
-            if drive.state == DriveState::Ready && jobs.by_resource.contains_key(&format!("drive:{}", drive.id)) {
+            if drive.state == DriveState::Ready && jobs.by_resource.contains_key(&super::menu_work::drive_key(&drive.id)) {
                 drive.state = DriveState::Reading;
             }
         }
@@ -170,7 +211,7 @@ impl Worker {
 
     pub(super) async fn eject(&self, drive: String, generation: u64) -> Result<(), EjectRefusal> {
         let inv = self.inventory.clone().ok_or(EjectRefusal::Disabled)?;
-        if self.held.locked().by_resource.contains_key(&format!("drive:{drive}")) {
+        if self.held.locked().by_resource.contains_key(&super::menu_work::drive_key(&drive)) {
             return Err(EjectRefusal::DriveBusy);
         }
         let result = tokio::task::spawn_blocking(move || inv.eject(&drive, generation)).await.map_err(|_| EjectRefusal::DriveNotFound)?;
@@ -184,75 +225,53 @@ impl Worker {
         // The read looks at its stop between chunks; each look counts as
         // progress, so a read blocked on the device stalls.
         let steps = Arc::new(AtomicU64::new(0));
-        let counted = steps.clone();
+        let (counted, noted) = (steps.clone(), self.navigation_noted(h, run, LOG));
         let work = Work::blocking(move |stop| {
-            inv.navigation(&source, || {
+            let looked = || {
                 counted.fetch_add(1, Ordering::Relaxed);
                 stop.is_cancelled()
-            })
+            };
+            inv.navigation_noting(&source, looked, noted)
         });
         let read = self.supervise_work(h, "the drive's navigation read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0]).await;
-        let data = match read.flatten() {
+        let data = match read.map_err(Unread::from).flatten() {
             Ok(bytes) => Bytes::from(bytes),
-            Err(end) => {
-                self.ended_without_reader(h, run, LOG, end, Why::Navigation { end }, report);
+            Err(unread) => {
+                let end = unread.end;
+                self.ended_without_reader(h, run, LOG, end, Why::Navigation(unread), report);
                 return end;
             }
         };
         self.send_frame(h, run, LOG, Target::Navigation { run }, data, Why::NavigationUpload, report).await
     }
 
-    /// Fetch the files the disc's menu is drawn from, ahead of any read,
-    /// and send them as a file of their own.
-    pub(super) async fn fetch_menu_clips(&self, h: &HeldJob, source: &DriveSource, run: u32, dir: &std::path::Path, report: &mut PassReport) -> PassEnd {
-        const LOG: &str = "worker::optical::menu";
-        let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
-        let (Some(fetcher), Some(fingerprint)) = (inv.menu_clips(), source.fingerprint) else { return PassEnd::PassRefused };
-        let of = source.clone();
-        let work = Work::blocking(move |_| inv.prepare_menu_clips(&of));
-        let ready = self.supervise_work(h, "the drive's check before its menu clips", work, &CancellationToken::new(), None, || [0, 0]).await;
-        let target = match ready.flatten() {
-            Ok(target) => target,
-            Err(end) => {
-                self.ended_without_reader(h, run, LOG, end, Why::DriveCheck { end }, report);
-                return end;
+    /// One line for each file with contents of a navigation read: at debug
+    /// level for one read whole, a warning for one that could not be read,
+    /// of which at most [`MAX_UNREAD_LINES`] are told.
+    pub(super) fn navigation_noted(&self, h: &HeldJob, run: u32, target: &'static str) -> impl Fn(Noted<'_>) + Send + 'static {
+        let (log, job) = (self.log.clone(), h.job.clone());
+        let unread = std::cell::Cell::new(0_usize);
+        move |noted| match noted {
+            Noted::Read { path, length } => {
+                if log.enabled(Level::Debug) {
+                    log.job(Level::Debug, target, &job, Some(run), format!("read {path}, {length} bytes"));
+                }
             }
-        };
-        // The helper's frame and its record are written there.
-        let folder = dir.to_path_buf();
-        match tokio::task::spawn_blocking(move || private_dir(&folder)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                let end = PassEnd::PassScratchLow;
-                self.ended_without_reader(h, run, LOG, end, Why::Folder(e.kind()), report);
-                return end;
-            }
-            Err(_) => return PassEnd::PassWorkerError,
-        }
-        // The fetch has a bound of its own, far below this one.
-        let work = Work::task(|stop| fetcher.fetch(&target, fingerprint, dir, stop));
-        let fetched = self.supervise_work(h, "the fetch of the disc's menu clips", work, &CancellationToken::new(), Some(PRE_COPY_STALL), || [0, 0]).await;
-        let Fetched { result, said } = match fetched {
-            Ok(fetched) => fetched,
-            Err(end) => return end,
-        };
-        for line in super::read::said_lines(&said) {
-            self.log.job(Level::Info, LOG, &h.job, Some(run), line);
-        }
-        match result {
-            Ok(frame) => self.send_frame(h, run, LOG, Target::MenuClips { run }, Bytes::from(frame), Why::MenuClipsUpload, report).await,
-            Err(FetchEnd::Pass(end)) => end,
-            Err(FetchEnd::Fault(fault)) => {
-                report.menu_clips = Some(MenuClipsReason::Known(fault));
-                self.log_why(h, run, LOG, format!("the disc's menu clips were not fetched: {}", fault.code()), report);
-                fault.end()
+            Noted::Unread(fault) => {
+                let told = unread.get();
+                if told < MAX_UNREAD_LINES {
+                    log.job(Level::Warn, target, &job, Some(run), unread_line(fault));
+                } else if told == MAX_UNREAD_LINES {
+                    log.job(Level::Warn, target, &job, Some(run), "more files could not be read, each not told");
+                }
+                unread.set(told.saturating_add(1));
             }
         }
     }
 
     /// Send `data`, the whole of what a pass made, as `target`.
     #[allow(clippy::too_many_arguments)]
-    async fn send_frame(
+    pub(super) async fn send_frame(
         &self,
         h: &HeldJob,
         run: u32,
@@ -276,9 +295,9 @@ impl Worker {
         }
     }
 
-    // Navigation and menu clips are already bounded and in memory.
+    // Navigation and menu pages are already bounded and in memory.
     // Reuse slices directly, without creating a second copy in scratch.
-    async fn upload_bytes(&self, h: &HeldJob, target: Target, data: Bytes) -> Result<(), UploadError> {
+    pub(super) async fn upload_bytes(&self, h: &HeldJob, target: Target, data: Bytes) -> Result<(), UploadError> {
         let limit = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
         let mut crc = crc64(&[]);
         for start in (0..data.len()).step_by(UPLOAD_BLOCK) {
@@ -415,6 +434,205 @@ mod tests {
         })
         .await
         .expect("idle drive refresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A disc is read only with Scryer's own ffmpeg at the level that work
+    /// needs, and ejected with any.
+    #[tokio::test]
+    async fn a_drive_job_needs_scryers_ffmpeg_and_an_eject_does_not() {
+        use scryer_transcode_command::ForkLevel;
+        use scryer_transcode_link::checkin::FfmpegSource;
+        use scryer_transcode_link::messages::NoticeReader;
+
+        let dir = crate::testutil::temp("drive-build");
+        let slot = dir.join("slot");
+        std::fs::create_dir_all(slot.join("BDMV")).unwrap();
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.enabled = true;
+        cfg.optical.fake = Some(slot);
+        let stop = CancellationToken::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            *worker.notices.locked() = Some(tx);
+            let mut notices = NoticeReader::default();
+            let inv = worker.inventory.clone().unwrap();
+            worker.refresh_inventory(&inv).await;
+            let drive = worker.facts.locked().optical.as_ref().unwrap().drives[0].clone();
+            assert_eq!(drive.state, DriveState::Ready);
+            let source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
+            let job = |name: &str| Push::Job {
+                title: None,
+                kept: None,
+                job: name.into(),
+                resource: Some(super::super::menu_work::drive_key(&source.drive)),
+                handle: String::new(),
+                size: 0,
+                prefetch: vec![],
+                slice_units: None,
+                drive: Some(source.clone()),
+            };
+            let of = |fork: Option<u32>| Ffmpeg { found: true, fork: fork.map(ForkLevel), ..Ffmpeg::missing(FfmpegSource::Path) };
+            let level = ForkLevel::DISC_AND_MENU_WORK.0;
+            for (name, ffmpeg, reason) in [
+                ("probing", None, JobRefusal::ResourceUnavailable),
+                ("outside", Some(of(None)), JobRefusal::FfmpegBuild),
+                ("older", Some(of(Some(level - 1))), JobRefusal::FfmpegBuild),
+            ] {
+                worker.facts.locked().probed.ffmpeg = ffmpeg;
+                worker.on_job_push(job(name), Bytes::new()).await;
+                notices.feed(&rx.recv().await.unwrap());
+                assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: name.into(), reason, held: None }));
+            }
+            worker.on_job_push(Push::Eject { drive: drive.id.clone(), generation: drive.generation, request: "out".into() }, Bytes::new()).await;
+            notices.feed(&rx.recv().await.unwrap());
+            assert!(matches!(notices.next_notice().unwrap(), Some(Notice::Ejected { request, ok: true, .. }) if request == "out"));
+            worker.refresh_inventory(&inv).await;
+            worker.facts.locked().probed.ffmpeg = Some(of(Some(level)));
+            worker.on_job_push(job("taken"), Bytes::new()).await;
+            assert!(worker.held.locked().job("taken").is_some());
+            stop.cancel();
+        })
+        .await
+        .expect("each push was answered");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A navigation read that fails says what failed once in the log and
+    /// typed in the report; one that works says at debug level what it read.
+    #[tokio::test]
+    async fn a_failed_navigation_read_says_what_failed_in_the_log_and_the_report() {
+        use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind};
+        use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
+
+        let dir = crate::testutil::temp("navigation-fault");
+        let slot = dir.join("slot");
+        let video = slot.join("VIDEO_TS");
+        std::fs::create_dir_all(&video).unwrap();
+        std::fs::write(video.join("VIDEO_TS.IFO"), b"ifo").unwrap();
+        std::fs::write(video.join("VTS_01_1.VOB"), b"movie").unwrap();
+        // Windows makes a name like this only at a verbatim path, which its
+        // canonical ones are; a colon would name a stream of another file.
+        let refused = std::fs::canonicalize(&video).unwrap().join("bad.");
+        std::fs::write(&refused, b"").unwrap();
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.enabled = true;
+        cfg.optical.fake = Some(slot);
+        let stop = CancellationToken::new();
+        let log = Logger::quiet();
+        log.set_core_level(Level::Debug);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, log.clone(), stop.clone()).await.unwrap();
+            let inv = worker.inventory.clone().unwrap();
+            worker.refresh_inventory(&inv).await;
+            let drive = worker.facts.locked().optical.as_ref().unwrap().drives[0].clone();
+            let source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
+            worker.hold("drive:slot", "nav".into(), JobSource::Drive(source.clone()));
+            let h = worker.held.locked().job("nav").unwrap();
+            let lines = || {
+                let of_job = |r: &scryer_transcode_link::log::Record| (r.job.as_deref(), r.run) == (Some("nav"), Some(1));
+                log.peek_batch().records.into_iter().filter(of_job).map(|r| (r.level, r.message)).collect::<Vec<_>>()
+            };
+
+            let mut report = unfinished(PassEnd::PassCancelled);
+            let end = worker.navigate(&h, source.clone(), 1, &mut report).await;
+            assert_eq!(end, PassEnd::PassDiscUnreadable);
+            let line = "the drive's navigation read ended PASS_DISC_UNREADABLE: a name is refused, VIDEO_TS/bad. (NAV_NAME_REFUSED)";
+            assert_eq!(lines().into_iter().filter(|(level, _)| *level == Level::Warn).collect::<Vec<_>>(), [(Level::Warn, line.to_owned())]);
+            assert_eq!(report.detail, line);
+            assert_eq!(report.read_cause, Some(ReadCause::new(ReadCauseKind::NavigationFailed)));
+            assert_eq!(report.navigation_fault, Some(NavigationFault::new(NavigationFaultKind::NameRefused).naming("VIDEO_TS/bad.")));
+
+            std::fs::remove_file(refused).unwrap();
+            let noted = worker.navigation_noted(&h, 1, "worker::optical::navigation");
+            assert!(inv.navigation_noting(&source, || false, noted).is_ok());
+            let read: Vec<_> = lines().into_iter().filter(|(_, line)| line.starts_with("read ")).collect();
+            assert_eq!(read, [(Level::Debug, "read VIDEO_TS/VIDEO_TS.IFO, 3 bytes".to_owned())]);
+
+            // The disc was told of once, when the drive was first looked at.
+            worker.refresh_inventory(&inv).await;
+            let inserted = || log.peek_batch().records.into_iter().filter(|r| r.message.starts_with("disc inserted")).map(|r| (r.level, r.message));
+            assert_eq!(inserted().collect::<Vec<_>>(), [(Level::Info, insertion_line(&drive))]);
+            stop.cancel();
+        })
+        .await
+        .expect("the navigation read ended");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_disc_is_inserted_once_for_each_generation() {
+        let drive = |state, generation| Drive { id: "slot".into(), state, generation, formats: vec![DiscFormat::Dvd], label: Some("SYNTHETIC".into()) };
+        let had = |drive| Optical { drives: vec![drive], ..Inventory::default().checkin() };
+        let ready = drive(DriveState::Ready, 2);
+        assert!(inserted(None, &ready));
+        for (before, is) in [(DriveState::Empty, true), (DriveState::Loading, true), (DriveState::Ready, false), (DriveState::Reading, false)] {
+            assert_eq!(inserted(Some(&had(drive(before, 2))), &ready), is, "{before:?}");
+        }
+        assert!(inserted(Some(&had(drive(DriveState::Ready, 1))), &ready));
+        assert!(!inserted(None, &drive(DriveState::Empty, 2)));
+        assert_eq!(insertion_line(&ready), "disc inserted: drive slot, generation 2, format DVD");
+    }
+
+    /// A line for each file that could not be read, up to the bound; and
+    /// none of them ends a read whose other twin is there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_unread_file_of_a_disc_is_logged() {
+        use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::testutil::temp("navigation-twins");
+        let slot = dir.join("slot");
+        let video = slot.join("VIDEO_TS");
+        std::fs::create_dir_all(&video).unwrap();
+        let names = ["VIDEO_TS.BUP", "VIDEO_TS.IFO", "VTS_01_0.BUP", "VTS_01_0.IFO"];
+        for name in names {
+            std::fs::write(video.join(name), b"ifo").unwrap();
+        }
+        let refuse = |name: &str| std::fs::set_permissions(video.join(name), std::fs::Permissions::from_mode(0o000)).unwrap();
+        refuse(names[0]);
+        refuse(names[3]);
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.enabled = true;
+        cfg.optical.fake = Some(slot);
+        let stop = CancellationToken::new();
+        let log = Logger::quiet();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let worker = Worker::new(cfg, log.clone(), stop.clone()).await.unwrap();
+            let inv = worker.inventory.clone().unwrap();
+            worker.refresh_inventory(&inv).await;
+            let drive = worker.facts.locked().optical.as_ref().unwrap().drives[0].clone();
+            let source = DriveSource { drive: drive.id.clone(), generation: drive.generation, fingerprint: None };
+            worker.hold("drive:slot", "nav".into(), JobSource::Drive(source.clone()));
+            let h = worker.held.locked().job("nav").unwrap();
+            let warned = |run| {
+                let of_run = move |r: &scryer_transcode_link::log::Record| r.level == Level::Warn && r.run == Some(run);
+                log.peek_batch().records.into_iter().filter(of_run).map(|r| r.message).collect::<Vec<_>>()
+            };
+            // Root opens anything; there is nothing to see then.
+            if std::fs::File::open(video.join(names[0])).is_err() {
+                let line = |name: &str| format!("the drive's navigation read goes on: a file could not be opened, VIDEO_TS/{name} of 3 bytes (NAV_FILE_NOT_OPENED, IO_PERMISSION_DENIED {})", libc::EACCES);
+                let noted = worker.navigation_noted(&h, 1, "worker::optical::navigation");
+                assert!(inv.navigation_noting(&source, || false, noted).is_ok());
+                assert_eq!(warned(1), [line(names[0]), line(names[3])]);
+
+                refuse(names[2]);
+                let mut report = unfinished(PassEnd::PassCancelled);
+                assert_eq!(worker.navigate(&h, source.clone(), 2, &mut report).await, PassEnd::PassDiscUnreadable);
+                assert_eq!(warned(2), [line(names[0]), line(names[2]), line(names[3]), report.detail.clone()]);
+                assert_eq!(report.navigation_fault.unwrap().file.as_deref(), Some("VIDEO_TS/VTS_01_0.BUP"));
+            }
+            let noted = worker.navigation_noted(&h, 3, "worker::optical::navigation");
+            for _ in 0..MAX_UNREAD_LINES + 5 {
+                noted(Noted::Unread(&NavigationFault::new(NavigationFaultKind::FileNotRead)));
+            }
+            assert_eq!(warned(3).len(), MAX_UNREAD_LINES + 1);
+            stop.cancel();
+        })
+        .await
+        .expect("the navigation reads ended");
         let _ = std::fs::remove_dir_all(dir);
     }
 
