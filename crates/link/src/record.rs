@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
-use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Tag};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
@@ -50,7 +50,7 @@ impl Direction {
 }
 
 struct Rx {
-    cipher: Aes256Gcm,
+    cipher: LessSafeKey,
     dir: Direction,
     ctr: u64,
     hdr: [u8; 4],
@@ -66,7 +66,7 @@ struct Rx {
 }
 
 struct Tx {
-    cipher: Aes256Gcm,
+    cipher: LessSafeKey,
     dir: Direction,
     ctr: u64,
     out: Vec<u8>,
@@ -87,15 +87,12 @@ impl Rx {
             self.broken = true;
             return Err(bad("record counter exhausted"));
         }
-        let len = self.body.len();
-        let (msg, tag) = self.body.split_at_mut(len - TAG);
-        let tag = Tag::try_from(&*tag).expect("the body ends in a whole tag");
-        let opened = self.cipher.decrypt_inout_detached(&nonce(self.ctr).into(), &aad(len as u32, self.ctr, self.dir), msg.into(), &tag);
-        if opened.is_err() {
+        let aad = aad(self.body.len() as u32, self.ctr, self.dir);
+        let Ok(plain) = self.cipher.open_in_place(nonce(self.ctr), aad, &mut self.body) else {
             self.broken = true;
             return Err(bad("record failed authentication (tampered, replayed or reordered)"));
-        }
-        self.plain_len = len - TAG;
+        };
+        self.plain_len = plain.len();
         self.pos = 0;
         self.ctr += 1;
         self.hdr_got = 0;
@@ -116,7 +113,7 @@ impl Tx {
         let start = self.out.len();
         self.out.extend_from_slice(&len.to_be_bytes());
         self.out.extend_from_slice(plain);
-        let sealed = self.cipher.encrypt_inout_detached(&nonce(self.ctr).into(), &aad(len, self.ctr, self.dir), (&mut self.out[start + 4..]).into());
+        let sealed = self.cipher.seal_in_place_separate_tag(nonce(self.ctr), aad(len, self.ctr, self.dir), &mut self.out[start + 4..]);
         let tag = match sealed {
             Ok(tag) => tag,
             Err(_) => {
@@ -124,7 +121,7 @@ impl Tx {
                 return Err(io::Error::other("seal failed"));
             }
         };
-        self.out.extend_from_slice(&tag);
+        self.out.extend_from_slice(tag.as_ref());
         debug_assert_eq!(self.out.len() - start, 4 + len as usize);
         self.ctr += 1;
         Ok(())
@@ -181,18 +178,24 @@ impl Ahead {
     }
 }
 
-fn nonce(ctr: u64) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[4..].copy_from_slice(&ctr.to_be_bytes());
-    n
+fn cipher(key: &[u8; 32]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key"))
 }
 
-fn aad(len: u32, ctr: u64, dir: Direction) -> [u8; 13] {
+/// Unique for a key: each direction has its own, and its counter never
+/// repeats.
+fn nonce(ctr: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&ctr.to_be_bytes());
+    Nonce::assume_unique_for_key(n)
+}
+
+fn aad(len: u32, ctr: u64, dir: Direction) -> Aad<[u8; 13]> {
     let mut a = [0u8; 13];
     a[..4].copy_from_slice(&len.to_be_bytes());
     a[4..12].copy_from_slice(&ctr.to_be_bytes());
     a[12] = dir as u8;
-    a
+    Aad::from(a)
 }
 
 fn bad(msg: &'static str) -> io::Error {
@@ -227,7 +230,7 @@ impl<S> SecureStream<S> {
             io,
             ahead: Ahead::default(),
             rx: Rx {
-                cipher: Aes256Gcm::new_from_slice(&recv_key[..]).expect("32-byte key"),
+                cipher: cipher(&recv_key),
                 dir: send_dir.other(),
                 ctr: 0,
                 hdr: [0; 4],
@@ -239,7 +242,7 @@ impl<S> SecureStream<S> {
                 eof: false,
                 broken: false,
             },
-            tx: Tx { cipher: Aes256Gcm::new_from_slice(&send_key[..]).expect("32-byte key"), dir: send_dir, ctr: 0, out: Vec::new(), pos: 0 },
+            tx: Tx { cipher: cipher(&send_key), dir: send_dir, ctr: 0, out: Vec::new(), pos: 0 },
         }
     }
 
@@ -406,7 +409,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::random;
+    use crate::crypto::{hex, random};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Neither names a stream type, so both are compiled in this crate and
@@ -496,13 +499,16 @@ mod tests {
 
     /// The wire is exactly `length || AES-256-GCM(plaintext) || tag` per
     /// record, with the counter nonce and the length, counter and direction
-    /// in the AAD, as a one-shot `Aead::encrypt` of each record gives it,
-    /// for seeded keys and messages around every size boundary; it reads
-    /// back whole, and after one bad record every later read fails too.
+    /// in the AAD: known bytes for two short records, and a known digest for
+    /// seeded messages around every size boundary. It reads back whole, and
+    /// after one bad record every later read fails too.
     #[tokio::test]
     async fn wire_bytes_match_the_record_format_for_seeded_input() {
-        use aes_gcm::aead::{Aead, Payload};
         let (a, b) = ([0x11u8; 32], [0x22u8; 32]);
+        let short = write_records(a, b, &[b"one", b"two"]).await;
+        assert_eq!(hex(&short[0]), "00000013aba47be62424668ba7ab620ec526d2e96dd949");
+        assert_eq!(hex(&short[1]), "00000013bdfc67d3af4ab2de8a880596dfd3724f7b87b7");
+
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -513,18 +519,10 @@ mod tests {
         let sizes = [1, 15, 16, 17, 4096, MAX_RECORD - 1, MAX_RECORD, MAX_RECORD + 1, 3 * MAX_RECORD + 7, 2];
         let msgs: Vec<Vec<u8>> = sizes.iter().map(|&n| (0..n).map(|_| next()).collect()).collect();
 
-        let cipher = Aes256Gcm::new_from_slice(&a).unwrap();
-        let mut expected = Vec::new();
-        for (ctr, chunk) in (0u64..).zip(msgs.iter().flat_map(|m| m.chunks(MAX_RECORD))) {
-            let len = (chunk.len() + TAG) as u32;
-            let ct = cipher.encrypt(&nonce(ctr).into(), Payload { msg: chunk, aad: &aad(len, ctr, Direction::WorkerToCore) }).unwrap();
-            expected.extend_from_slice(&len.to_be_bytes());
-            expected.extend_from_slice(&ct);
-        }
         let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
         let wire = write_records(a, b, &refs).await.concat();
-        assert_eq!(wire.len(), expected.len());
-        assert!(wire == expected, "the wire bytes differ from the record format");
+        assert_eq!(wire.len(), 397_650);
+        assert_eq!(blake3::hash(&wire).to_hex().as_str(), "4f02ba26754b0017fe777964b44968693d44bba71efab59738aeb55d76a4bc8a");
         assert_eq!(read_all(a, b, wire.clone()).await.unwrap(), msgs.concat());
 
         // Read through small buffers, then hit a tampered record: that read

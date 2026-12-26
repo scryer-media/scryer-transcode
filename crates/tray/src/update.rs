@@ -759,7 +759,7 @@ pub fn on_network<T>(work: impl Future<Output = T>) -> std::io::Result<T> {
 fn random() -> u64 {
     let mut bytes = [0u8; 8];
     // Without random numbers the looks are only less spread.
-    let _ = getrandom::fill(&mut bytes);
+    let _ = aws_lc_rs::rand::fill(&mut bytes);
     u64::from_le_bytes(bytes)
 }
 

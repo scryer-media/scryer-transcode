@@ -459,7 +459,7 @@ async fn pair(ask: &Ask, rests: Rests, board: &Board) -> Result<SecretText, Refu
 
 async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, board: &Board) -> Result<Round, Refused> {
     let mut nonce = Zeroizing::new([0u8; 32]);
-    getrandom::fill(nonce.as_mut_slice()).map_err(|_| Refused::System)?;
+    aws_lc_rs::rand::fill(nonce.as_mut_slice()).map_err(|_| Refused::System)?;
     let start = StartOut {
         protocol: PAIRING_PROTOCOL,
         name: short(&ask.name),

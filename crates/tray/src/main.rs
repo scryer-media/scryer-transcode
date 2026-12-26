@@ -70,7 +70,8 @@ enum Failure {
     StillRunning,
     Autostart(autostart::Error),
     Words(serde_json::Error),
-    Random(getrandom::Error),
+    /// The system gives no random numbers.
+    Random,
     Desktop(RunError),
 }
 
@@ -83,7 +84,7 @@ impl fmt::Display for Failure {
             Self::StillRunning => f.write_str("the running app did not end in time"),
             Self::Autostart(e) => write!(f, "{e}"),
             Self::Words(e) => write!(f, "the app's words cannot be read: {e}"),
-            Self::Random(e) => write!(f, "the system gives no random numbers: {e}"),
+            Self::Random => f.write_str("the system gives no random numbers"),
             Self::Desktop(e) => write!(f, "{e}"),
         }
     }
@@ -192,7 +193,7 @@ fn run(profile: Profile, at_sign_in: bool) -> Result<(), Failure> {
     let locale = Locale::choose(&locale::preferred());
     let words = locale.words().map_err(Failure::Words)?;
     let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(Failure::Random)?;
+    aws_lc_rs::rand::fill(&mut nonce).map_err(|_| Failure::Random)?;
     let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let worker = std::env::current_exe()?.with_file_name(format!("scryer-transcode-worker{}", std::env::consts::EXE_SUFFIX));
 

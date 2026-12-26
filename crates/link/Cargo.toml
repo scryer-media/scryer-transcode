@@ -9,16 +9,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-aes-gcm = { workspace = true }
+aws-lc-rs = { workspace = true }
 base64-simd = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 crc-turbo = { workspace = true }
-getrandom = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
-ml-dsa = { workspace = true }
-ml-kem = { workspace = true }
 scryer-transcode-command = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

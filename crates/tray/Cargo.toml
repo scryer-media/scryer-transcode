@@ -12,7 +12,7 @@ repository.workspace = true
 # Signed updates, at the tags Scryer builds with; no other crate takes these.
 application-updater = { workspace = true }
 artifact-trust = { workspace = true }
-getrandom = { workspace = true }
+aws-lc-rs = { workspace = true }
 # Finds Scryer on the local network; plain Rust, with threads and no runtime.
 mdns-sd = { workspace = true }
 reqwest = { workspace = true }

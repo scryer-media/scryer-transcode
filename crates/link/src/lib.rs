@@ -60,6 +60,8 @@ pub mod read_cause;
 pub mod record;
 pub mod text;
 pub mod titles;
+#[cfg(test)]
+mod vectors;
 pub mod version;
 
 pub use crypto::{Identity, crc64, fingerprint, worker_id};

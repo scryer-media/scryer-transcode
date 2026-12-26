@@ -3,7 +3,7 @@
 //! ML-DSA-87 (FIPS 204) for identities, BLAKE3 for fingerprints and key
 //! derivation, CRC64-NVMe for block integrity. No curves.
 
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Signature, SigningKey, VerifyingKey};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaVerifier};
 use zeroize::Zeroizing;
 
 /// ML-DSA context string for every signature on the link.
@@ -12,7 +12,7 @@ pub(crate) const SIG_CTX: &[u8] = b"scryer-transcode-link/1";
 /// Bytes from the operating system's random source.
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    getrandom::fill(&mut b).expect("system random source");
+    aws_lc_rs::rand::fill(&mut b).expect("system random source");
     b
 }
 
@@ -59,8 +59,7 @@ pub fn crc64(data: &[u8]) -> u64 {
 /// An ML-DSA-87 identity. The private key is its 32-byte seed (FIPS 204 ξ).
 pub struct Identity {
     seed: Zeroizing<[u8; 32]>,
-    sk: SigningKey<MlDsa87>,
-    public: Vec<u8>,
+    pair: PqdsaKeyPair,
 }
 
 impl Identity {
@@ -69,9 +68,9 @@ impl Identity {
     }
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let sk = SigningKey::<MlDsa87>::from_seed(&seed.into());
-        let public = sk.expanded_key().verifying_key().encode().to_vec();
-        Self { seed: Zeroizing::new(seed), sk, public }
+        let seed = Zeroizing::new(seed);
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &seed[..]).expect("an ML-DSA-87 key from its 32-byte seed");
+        Self { seed, pair }
     }
 
     /// The private key. Store it only where the owner alone can read it.
@@ -80,18 +79,20 @@ impl Identity {
     }
 
     pub fn public(&self) -> &[u8] {
-        &self.public
+        self.pair.public_key().as_ref()
     }
 
     pub fn fingerprint(&self) -> String {
-        fingerprint(&self.public)
+        fingerprint(self.public())
     }
 
-    /// ML-DSA-87, deterministic variant (FIPS 204 §3.4), with the link's
-    /// context, over the concatenation of `parts`.
+    /// ML-DSA-87, hedged variant (FIPS 204 §3.4), with the link's context,
+    /// over the concatenation of `parts`. Two signatures over the same parts
+    /// differ; each verifies.
     pub fn sign(&self, parts: &[&[u8]]) -> Vec<u8> {
-        let msg = parts.concat();
-        self.sk.expanded_key().sign_deterministic(&msg, SIG_CTX).expect("ML-DSA sign").encode().to_vec()
+        let mut sig = vec![0; ML_DSA_87_SIGNING.signature_len()];
+        self.pair.sign_with_context(&parts.concat(), SIG_CTX, &mut sig).expect("ML-DSA sign");
+        sig
     }
 }
 
@@ -103,10 +104,14 @@ impl std::fmt::Debug for Identity {
 
 /// Verify an ML-DSA-87 signature made by [`Identity::sign`].
 pub fn verify(public: &[u8], parts: &[&[u8]], sig: &[u8]) -> bool {
-    let Ok(pk) = EncodedVerifyingKey::<MlDsa87>::try_from(public) else { return false };
-    let Ok(es) = EncodedSignature::<MlDsa87>::try_from(sig) else { return false };
-    let Some(sig) = Signature::<MlDsa87>::decode(&es) else { return false };
-    VerifyingKey::<MlDsa87>::decode(&pk).verify_with_context(&parts.concat(), SIG_CTX, &sig)
+    // The parser takes an X.509 encoding too; on the link a key is only ever
+    // its raw bytes, which its fingerprint is made of.
+    if public.len() != ML_DSA_87_SIGNING.public_key_len() {
+        return false;
+    }
+    let Ok(key) = ParsedPublicKey::new(&ML_DSA_87, public) else { return false };
+    let Ok(verifier) = PqdsaVerifier::new(&key) else { return false };
+    verifier.verify_with_context(&parts.concat(), SIG_CTX, sig).is_ok()
 }
 
 #[cfg(test)]
@@ -131,6 +136,39 @@ mod tests {
         let b = Identity::from_seed(*a.seed());
         assert_eq!(a.public(), b.public());
         assert_eq!(a.fingerprint().len(), 64);
+    }
+
+    /// A saved seed gives the key its peers pinned, and a signature made
+    /// before still verifies.
+    #[test]
+    fn a_fixed_seed_gives_the_known_key_and_its_signature_verifies() {
+        let id = Identity::from_seed([7; 32]);
+        assert_eq!(id.public().len(), 2592);
+        assert_eq!(id.fingerprint(), "a0d56642299d27b57f6dfea55da9fedd68d6e11fff14e775c01ce260a13dae93");
+        let sig = unhex(crate::vectors::ML_DSA_87_SIGNATURE).unwrap();
+        assert_eq!(sig.len(), 4627);
+        assert!(verify(id.public(), &[b"one", b"two"], &sig));
+        assert!(!verify(id.public(), &[b"one", b"tow"], &sig));
+        assert_eq!(id.sign(&[b"onetwo"]).len(), sig.len());
+    }
+
+    #[test]
+    fn a_signature_under_another_context_does_not_verify() {
+        let id = Identity::generate();
+        for context in [&b""[..], b"scryer-transcode-link/2"] {
+            let mut sig = vec![0; ML_DSA_87_SIGNING.signature_len()];
+            id.pair.sign_with_context(b"onetwo", context, &mut sig).unwrap();
+            assert!(!verify(id.public(), &[b"onetwo"], &sig));
+        }
+    }
+
+    #[test]
+    fn a_public_key_is_taken_only_as_its_raw_bytes() {
+        use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
+        let id = Identity::generate();
+        let sig = id.sign(&[b"onetwo"]);
+        let der: PublicKeyX509Der<'_> = id.pair.public_key().as_der().unwrap();
+        assert!(!verify(der.as_ref(), &[b"onetwo"], &sig));
     }
 
     #[test]
