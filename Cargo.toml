@@ -20,9 +20,8 @@ repository = "https://github.com/scryer-media/scryer-transcode"
 anyhow = "1.0.105"
 application-updater = { git = "https://github.com/scryer-media/application-updater.git", tag = "v0.1.6" }
 artifact-trust = { git = "https://github.com/scryer-media/artifact-trust.git", tag = "v0.1.4", default-features = false, features = ["verification"] }
-# The version line and backend Scryer builds with. `unstable` holds the
-# ML-DSA calls that take a context string.
-aws-lc-rs = { version = "1.20", default-features = false, features = ["non-fips", "unstable"] }
+# The version line, backend and features Scryer builds with.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["non-fips"] }
 base64-simd = "0.8.0"
 blake3 = "1.8.8"
 bytes = "1.12.2"

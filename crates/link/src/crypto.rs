@@ -3,11 +3,22 @@
 //! ML-DSA-87 (FIPS 204) for identities, BLAKE3 for fingerprints and key
 //! derivation, CRC64-NVMe for block integrity. No curves.
 
-use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaVerifier};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair};
 use zeroize::Zeroizing;
 
-/// ML-DSA context string for every signature on the link.
+/// What every signature on the link is for. It leads the bytes that are
+/// signed, behind its own length, so that a signature made for anything else
+/// with the same key is not one of the link's.
 pub(crate) const SIG_CTX: &[u8] = b"scryer-transcode-link/1";
+
+/// The bytes a signature over `parts` is made on.
+fn signed(purpose: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(1 + purpose.len() + parts.iter().map(|part| part.len()).sum::<usize>());
+    bytes.push(purpose.len() as u8);
+    bytes.extend_from_slice(purpose);
+    parts.iter().for_each(|part| bytes.extend_from_slice(part));
+    bytes
+}
 
 /// Bytes from the operating system's random source.
 pub fn random<const N: usize>() -> [u8; N] {
@@ -86,12 +97,12 @@ impl Identity {
         fingerprint(self.public())
     }
 
-    /// ML-DSA-87, hedged variant (FIPS 204 §3.4), with the link's context,
-    /// over the concatenation of `parts`. Two signatures over the same parts
+    /// ML-DSA-87, hedged variant (FIPS 204 §3.4), over what the link signs
+    /// for and the concatenation of `parts`. Two signatures over the same parts
     /// differ; each verifies.
     pub fn sign(&self, parts: &[&[u8]]) -> Vec<u8> {
         let mut sig = vec![0; ML_DSA_87_SIGNING.signature_len()];
-        self.pair.sign_with_context(&parts.concat(), SIG_CTX, &mut sig).expect("ML-DSA sign");
+        self.pair.sign(&signed(SIG_CTX, parts), &mut sig).expect("ML-DSA sign");
         sig
     }
 }
@@ -110,8 +121,7 @@ pub fn verify(public: &[u8], parts: &[&[u8]], sig: &[u8]) -> bool {
         return false;
     }
     let Ok(key) = ParsedPublicKey::new(&ML_DSA_87, public) else { return false };
-    let Ok(verifier) = PqdsaVerifier::new(&key) else { return false };
-    verifier.verify_with_context(&parts.concat(), SIG_CTX, sig).is_ok()
+    key.verify_sig(&signed(SIG_CTX, parts), sig).is_ok()
 }
 
 #[cfg(test)]
@@ -153,11 +163,11 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_under_another_context_does_not_verify() {
+    fn a_signature_made_for_something_else_does_not_verify() {
         let id = Identity::generate();
-        for context in [&b""[..], b"scryer-transcode-link/2"] {
+        for message in [signed(b"", &[b"onetwo"]), signed(b"scryer-transcode-link/2", &[b"onetwo"]), b"onetwo".to_vec()] {
             let mut sig = vec![0; ML_DSA_87_SIGNING.signature_len()];
-            id.pair.sign_with_context(b"onetwo", context, &mut sig).unwrap();
+            id.pair.sign(&message, &mut sig).unwrap();
             assert!(!verify(id.public(), &[b"onetwo"], &sig));
         }
     }
