@@ -13,6 +13,7 @@ use scryer_transcode_link::log::Level;
 use scryer_transcode_link::messages::{PassEnd, PassReport, PrefetchUnit, Push, guard};
 use scryer_transcode_testcore::fixture::{ffmpeg_under_test, temp};
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::disc_ffmpeg_of;
 use scryer_transcode_worker::config::WorkerConfig;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
@@ -92,9 +93,12 @@ async fn read(core: &TestCore, job: &str, data: Vec<u8>, menu_text: MenuText) ->
     };
     core.push(&push, &head).await.unwrap();
     core.wait_taken(LIMIT, job).await.expect("the job is held");
-    core.push(&Push::Pass { title: None, job: job.into(), run: 0, spec: Box::new(spec(menu_text)), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass { menu_language: None, title: None, job: job.into(), run: 0, spec: Box::new(spec(menu_text)), keep_from: None, mapped: None, resume: None },
+        &[],
+    )
+    .await
+    .unwrap();
     let report = core
         .wait_for(LIMIT, |e| match e {
             Event::Uploaded { target, .. } => panic!("a menu text pass sends no file: {target:?}"),
@@ -115,13 +119,13 @@ struct Rig {
     stop: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     dir: std::path::PathBuf,
-    reads: bool,
 }
 
 async fn rig(name: &str, bound: Option<Duration>) -> Rig {
     let dir = temp(name);
     let core = TestCore::start().await.unwrap();
-    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().expect("an ffmpeg under test"));
+    let ffmpeg = disc_ffmpeg_of(&dir, &ffmpeg_under_test().expect("an ffmpeg under test"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
     cfg.core = Some(core.addr.to_string());
     cfg.scratch_floor_bytes = 0;
@@ -134,8 +138,9 @@ async fn rig(name: &str, bound: Option<Duration>) -> Rig {
     let stop = tokio_util::sync::CancellationToken::new();
     let worker = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.expect("worker");
     let task = tokio::spawn(async move { worker.run().await });
-    let checkin = core.wait_for(LIMIT, |e| if let Event::CheckIn(c) = e { Some(c) } else { None }).await.expect("a check-in");
-    Rig { core, stop, task, dir, reads: checkin.menu_text }
+    let checkin = core.wait_ready(LIMIT).await.expect("a check-in");
+    assert!(checkin.ffmpeg.does_disc_and_menu_work());
+    Rig { core, stop, task, dir }
 }
 
 impl Rig {
@@ -157,7 +162,6 @@ fn reel(pictures: &[(usize, usize, Vec<u8>)]) -> Reel {
 )]
 async fn a_menus_buttons_are_read_in_one_pass() {
     let rig = rig("menu-text", None).await;
-    assert!(rig.reads, "Scryer's build with the ocr filter reads menu text");
     // Light and dark lettering, and a solid block that holds no text.
     let block = (40, 20, vec![255; 40 * 20 * 4]);
     let reel = reel(&[button(&TITLE, [255; 3]), block, button(&HOTEL, [16; 3])]);
@@ -238,8 +242,7 @@ async fn a_read_past_its_bound_ends_with_its_own_code() {
     rig.end().await;
 }
 
-/// An ffmpeg without the filter: the check-in says so, and the pass itself
-/// is refused by the filter's name if a core sends it regardless.
+/// On an ffmpeg without the filter the pass is refused by the filter's name.
 #[test]
 fn an_ffmpeg_without_the_filter_refuses_the_pass_by_name() {
     use scryer_transcode_command::{Codecs, Filters, Input, PassContext, translate_menu_text};

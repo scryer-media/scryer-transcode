@@ -55,7 +55,9 @@ pub const TITLE: &str = "GUARD_TITLE";
 
 /// A part of the pass only Scryer's own ffmpeg build at a fix level does
 /// (see [`crate::ForkLevel`]), on a worker whose ffmpeg is not that build:
-/// carried cover pictures, or HDR metadata on `hevc_videotoolbox`.
+/// carried cover pictures, or HDR metadata on `hevc_videotoolbox`. Also a
+/// whole pass of disc and menu work, which only that build at
+/// [`crate::ForkLevel::DISC_AND_MENU_WORK`] does.
 pub const FFMPEG_BUILD: &str = "GUARD_FFMPEG_BUILD";
 
 /// A remux pass that asks for what a copy cannot do (a source other than

@@ -850,6 +850,10 @@ pub fn telecine_resume(first_frame_us: u64, trim_us: u64) -> Option<TelecineResu
     })
 }
 
+/// The furthest a film rate moves a frame, in µs: half of 1001/24000 s,
+/// rounded up.
+pub const FILM_RATE_REACH_US: u64 = 20_855;
+
 /// What a pass does with a source whose pictures are made of fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -858,10 +862,24 @@ pub enum Fields {
     /// ([`crate::field_scan`]) and treats it by what they show: a hard
     /// telecine is inverse telecined, interlaced or mixed pictures are
     /// deinterlaced, and progressive pictures are left alone. The pass
-    /// then runs as if it had named that treatment.
+    /// then runs as if it had named that treatment. A soft telecine is left
+    /// at its own times too, unless `film_rate` is set.
+    ///
+    /// A pass that does not ask to measure is not measured: with no
+    /// treatment named, any source keeps its own frames and times.
     Measure {
         /// The source's duration, which places the samples.
         duration_us: u64,
+        /// Give a soft telecine film's rate ([`Fields::FilmRate`]) when
+        /// every one of its frames allows it. The worker then reads the
+        /// time of every frame of a source its samples show to be one: a
+        /// decode of the whole source before the encode's own. What it
+        /// found is in the report ([`crate::field_scan::FieldScan`]'s
+        /// `film_rate`). A comparison does not ask that read: it keeps the
+        /// source's times. A worker that does not know this field is not
+        /// given a pass that sets it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        film_rate: bool,
     },
     /// Every frame is deinterlaced into one frame per field (`bwdif`):
     /// 59.94 or 50 frames a second from 29.97 or 25, each at its field's
@@ -875,6 +893,21 @@ pub enum Fields {
     /// s`, counted from the source's first frame, so a resumed pass makes
     /// the same frames at the same times as one that ran from the start.
     InverseTelecine {
+        /// The time of the source's first decoded frame, as a pass from
+        /// the start reads it.
+        first_frame_us: u64,
+    },
+    /// A soft telecine's film frames at film's rate. The decoder gives the
+    /// frames as they are, shown 2 and 3 fields in turn; each goes to the
+    /// nearest `first_frame_us + n · 1001/24000 s`, at most half a film
+    /// frame from its own time, and the output states 24000/1001. No
+    /// picture changes, none is added or dropped, and a resumed pass gives
+    /// each frame the time one from the start gives it.
+    ///
+    /// Named only for a source a measured pass found every frame of to fit
+    /// ([`crate::field_scan::FilmTimes`]): this pass does not check again.
+    /// A comparison takes it and keeps its copy's own times.
+    FilmRate {
         /// The time of the source's first decoded frame, as a pass from
         /// the start reads it.
         first_frame_us: u64,
@@ -2018,7 +2051,16 @@ impl PassSpec {
             Some(Fields::Measure { .. }) => Ok(()),
             // A comparison's encode reads its copy from the copy's first
             // frame, with no trim ([`crate::translate_compare`]).
-            Some(Fields::InverseTelecine { .. }) if self.kind == PassKind::Compare => Ok(()),
+            Some(Fields::InverseTelecine { .. } | Fields::FilmRate { .. }) if self.kind == PassKind::Compare => Ok(()),
+            // The trim is on the times the treatment gives: the frame it
+            // starts at may come up to half a film frame earlier in the
+            // source.
+            Some(Fields::FilmRate { first_frame_us }) => match (v.trim_us, source.seek_cs) {
+                (_, 0) => Ok(()),
+                (None, _) => no(codes::SPEC, "a film rate that seeks starts at a trim"),
+                (Some(trim), seek) if trim >= first_frame_us.saturating_add(u64::from(seek) * 10_000).saturating_add(FILM_RATE_REACH_US) => Ok(()),
+                _ => no(codes::BOUNDS, "a film rate's seek is not half a film frame before its trim"),
+            },
             Some(Fields::InverseTelecine { first_frame_us }) => match (v.trim_us, source.seek_cs) {
                 (None, 0) => Ok(()),
                 (None, _) => no(codes::SPEC, "an inverse telecine that seeks starts at a trim"),
@@ -2418,13 +2460,13 @@ impl VideoEncode {
         }
         if let Some(f) = self.fields {
             match f {
-                Fields::Measure { duration_us } if duration_us == 0 || duration_us >= MAX_TIME_US => {
+                Fields::Measure { duration_us, .. } if duration_us == 0 || duration_us >= MAX_TIME_US => {
                     return no(codes::BOUNDS, "the source's duration for its field samples is out of bounds");
                 }
-                Fields::InverseTelecine { first_frame_us } if first_frame_us >= MAX_TIME_US => {
+                Fields::InverseTelecine { first_frame_us } | Fields::FilmRate { first_frame_us } if first_frame_us >= MAX_TIME_US => {
                     return no(codes::BOUNDS, "the source's first frame time is out of bounds");
                 }
-                Fields::Measure { .. } | Fields::Deinterlace | Fields::InverseTelecine { .. } => {}
+                Fields::Measure { .. } | Fields::Deinterlace | Fields::InverseTelecine { .. } | Fields::FilmRate { .. } => {}
                 Fields::Unknown => return no(codes::SPEC, "a field treatment this worker does not know"),
             }
             if self.expert.is_some() {

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use scryer_transcode_command::DiscFile;
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, OPTICAL_CONTRACT, Optical};
 use scryer_transcode_link::messages::{DriveSource, EjectRefusal, PassEnd};
+use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind as Fault};
 use tokio::sync::watch;
 
 // The synthetic drive and reader exist for tests. A release is built with
@@ -19,9 +20,13 @@ mod fake;
 #[cfg(any(test, feature = "optical-fake"))]
 pub use fake::{FakeFaults, FakeGate, FakeReader};
 #[cfg(any(test, feature = "optical-fake"))]
-pub use menu_clips::FakeMenuClips;
-#[cfg(any(target_os = "linux", all(test, unix)))]
+pub use menu_clips::{FakeDisc, FakeMenuClips};
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod decrypt;
+#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
+mod device_folder;
+pub mod dvd_sectors;
+pub mod java_files;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -30,17 +35,20 @@ mod linux_backend;
 mod macos;
 pub mod menu;
 pub mod menu_clips;
-#[cfg(any(test, feature = "optical-fake"))]
+#[cfg(any(test, feature = "fixtures"))]
 pub mod menu_fixture;
 pub mod navigation;
 pub mod reader;
+mod unread;
+pub use navigation::Noted;
+pub use unread::{Unread, io_fault};
 #[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "the fake drive uses only the tree walk here"))]
 mod volume;
 #[cfg(any(windows, test))]
 mod windows;
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "optical-fake", unix)))]
 mod iso_fixture;
 #[cfg(test)]
 mod tests;
@@ -48,17 +56,22 @@ mod tests;
 /// A mounted volume or a directory view over a seekable device. Dropping
 /// this handle releases the drive. Paths are relative to the disc root.
 pub trait DiscFolder {
-    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, PassEnd>;
-    fn read(&self, path: &str) -> Result<Box<dyn Read>, PassEnd>;
+    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, Unread>;
+    fn read(&self, path: &str) -> Result<Box<dyn Read>, Unread>;
 }
 
 pub trait DriveBackend: Send + Sync {
     fn list(&self) -> Vec<Drive>;
     fn state(&self, drive: &str) -> Option<Drive>;
+    /// [`DriveBackend::state`], with what the system answered when that is
+    /// why the drive is not ready.
+    fn look(&self, drive: &str) -> Option<(Drive, Option<NavigationFault>)> {
+        self.state(drive).map(|drive| (drive, None))
+    }
     fn watch(&self) -> watch::Receiver<u64>;
-    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, PassEnd>;
+    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, Unread>;
     /// The device a reader is given for this disc, refused like `open`.
-    fn target(&self, drive: &str, generation: u64) -> Result<reader::DriveTarget, PassEnd>;
+    fn target(&self, drive: &str, generation: u64) -> Result<reader::DriveTarget, Unread>;
     fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal>;
 }
 
@@ -159,6 +172,8 @@ impl Inventory {
             hold_reads: true,
             title_builds: Some(scryer_transcode_link::checkin::TitleBuilds { analysis: mediaprobe::ANALYSIS_REVISION }),
             menu_clips: self.menu_clips.is_some(),
+            // A menu is drawn from the files fetched for it, or from a read's.
+            menu_pages: self.menu_clips.is_some() || !self.readers.is_empty(),
             drives: self
                 .backend
                 .as_ref()
@@ -180,21 +195,27 @@ impl Inventory {
     /// Before a reader starts: the disc is the one the job names, by
     /// generation and fingerprint, and its stream files are `files` in
     /// order. Returns the device the reader is given, and the disc's
-    /// navigation frame.
-    pub fn prepare_read(&self, source: &DriveSource, files: &[DiscFile], cancelled: impl Fn() -> bool) -> Result<(reader::DriveTarget, Vec<u8>), PassEnd> {
+    /// navigation frame. `noted` is as for [`Inventory::navigation_noting`].
+    pub fn prepare_read(
+        &self,
+        source: &DriveSource,
+        files: &[DiscFile],
+        cancelled: impl Fn() -> bool,
+        noted: impl Fn(Noted<'_>),
+    ) -> Result<(reader::DriveTarget, Vec<u8>), Unread> {
         if source.fingerprint.is_none() || files.is_empty() {
-            return Err(PassEnd::PassRefused);
+            return Err(PassEnd::PassRefused.into());
         }
-        let frame = self.navigation(source, &cancelled)?;
-        let nav = navigation::decode(&frame)?;
+        let frame = self.navigation_noting(source, &cancelled, noted)?;
+        let nav = navigation::decode(&frame).map_err(|end| Unread::new(end, Fault::FrameNotDecoded))?;
         let streams = nav.entries.iter().filter(|e| scryer_transcode_command::disc_stream_file(&e.path));
         if !streams.map(|e| (e.path.as_str(), e.length)).eq(files.iter().map(|f| (f.path.as_str(), f.length))) {
-            return Err(PassEnd::PassDiscChanged);
+            return Err(Unread::new(PassEnd::PassDiscChanged, Fault::StreamsDiffer));
         }
         if self.held_by_left_reader(&source.drive) {
-            return Err(PassEnd::PassDiscUnreadable);
+            return Err(held());
         }
-        let mut target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
+        let mut target = self.backend.as_ref().ok_or_else(gone)?.target(&source.drive, source.generation)?;
         target.listed_bytes = files.iter().map(|f| f.length).sum();
         target.listed = nav.entries.iter().map(|e| reader::ListedFile { path: e.path.clone(), length: e.length }).collect();
         drop(nav);
@@ -203,30 +224,36 @@ impl Inventory {
 
     /// Before a title scan or title read starts: the disc is the one the job
     /// names, by generation and fingerprint. Returns the device the reader
-    /// is given and the disc's format, from its stream listing.
-    pub fn prepare_titles(&self, source: &DriveSource, cancelled: impl Fn() -> bool) -> Result<(reader::DriveTarget, DiscFormat), PassEnd> {
+    /// is given and the disc's format, from its stream listing. `noted` is as
+    /// for [`Inventory::navigation_noting`].
+    pub fn prepare_titles(
+        &self,
+        source: &DriveSource,
+        cancelled: impl Fn() -> bool,
+        noted: impl Fn(Noted<'_>),
+    ) -> Result<(reader::DriveTarget, DiscFormat), Unread> {
         if source.fingerprint.is_none() {
-            return Err(PassEnd::PassRefused);
+            return Err(PassEnd::PassRefused.into());
         }
-        let frame = self.navigation(source, &cancelled)?;
-        let nav = navigation::decode(&frame)?;
+        let frame = self.navigation_noting(source, &cancelled, noted)?;
+        let nav = navigation::decode(&frame).map_err(|end| Unread::new(end, Fault::FrameNotDecoded))?;
         let streams: Vec<&str> = nav.entries.iter().filter(|e| scryer_transcode_command::disc_stream_file(&e.path)).map(|e| e.path.as_str()).collect();
         let format = if streams.is_empty() { DiscFormat::Unknown } else { reader::format_of(streams) };
         if self.held_by_left_reader(&source.drive) {
-            return Err(PassEnd::PassDiscUnreadable);
+            return Err(held());
         }
-        let target = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)?;
+        let target = self.backend.as_ref().ok_or_else(gone)?.target(&source.drive, source.generation)?;
         Ok((target, format))
     }
 
     /// Before menu clips are fetched: the drive holds the disc the job names,
     /// by generation. The fetch checks its fingerprint, on its own look at
     /// the disc.
-    pub fn prepare_menu_clips(&self, source: &DriveSource) -> Result<reader::DriveTarget, PassEnd> {
+    pub fn prepare_menu_clips(&self, source: &DriveSource) -> Result<reader::DriveTarget, Unread> {
         if self.held_by_left_reader(&source.drive) {
-            return Err(PassEnd::PassDiscUnreadable);
+            return Err(held());
         }
-        self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?.target(&source.drive, source.generation)
+        self.backend.as_ref().ok_or_else(gone)?.target(&source.drive, source.generation)
     }
 
     /// What fetches menu clips, when this worker has it.
@@ -242,7 +269,7 @@ impl Inventory {
     /// After a reader ends: the disc is still there and still the same one.
     pub fn check_disc(&self, source: &DriveSource) -> Result<(), PassEnd> {
         let state = self.backend.as_ref().and_then(|b| b.state(&source.drive)).ok_or(PassEnd::PassDiscRemoved)?;
-        disc_end(&state, source.generation)
+        disc_end(&state, source.generation, None).map_err(|unread| unread.end)
     }
 
     pub fn watch(&self) -> watch::Receiver<u64> {
@@ -256,35 +283,61 @@ impl Inventory {
         self.backend.as_ref().ok_or(EjectRefusal::DriveNotFound)?.eject(drive, generation)
     }
 
-    pub fn navigation(&self, source: &DriveSource, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, PassEnd> {
+    /// The disc's navigation frame, or how the look at it ended and what
+    /// failed in it.
+    pub fn navigation(&self, source: &DriveSource, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, Unread> {
+        self.navigation_noting(source, cancelled, |_| {})
+    }
+
+    /// [`Inventory::navigation`], telling `noted` of each file with contents
+    /// whether it was read, at most
+    /// [`scryer_transcode_command::MAX_DISC_FILES`] of them.
+    pub fn navigation_noting(&self, source: &DriveSource, cancelled: impl Fn() -> bool, noted: impl Fn(Noted<'_>)) -> Result<Vec<u8>, Unread> {
         if cancelled() {
-            return Err(PassEnd::PassCancelled);
+            return Err(PassEnd::PassCancelled.into());
         }
-        let backend = self.backend.as_ref().ok_or(PassEnd::PassDiscRemoved)?;
+        let backend = self.backend.as_ref().ok_or_else(gone)?;
         // As for a drive reported unavailable (see `disc_end`).
         if self.held_by_left_reader(&source.drive) {
-            return Err(PassEnd::PassDiscUnreadable);
+            return Err(held());
         }
         let folder = backend.open(&source.drive, source.generation)?;
-        let result = navigation::encode(folder.as_ref(), source.fingerprint, &cancelled);
-        let state = backend.state(&source.drive).ok_or(PassEnd::PassDiscRemoved)?;
+        let result = navigation::encode_noting(folder.as_ref(), source.fingerprint, &cancelled, &noted);
+        // The drive's state decides the end; a read that had failed by then
+        // is still what is told of it.
+        let failed = || result.as_ref().err().and_then(|unread| unread.fault.clone());
+        let (state, why) = backend.look(&source.drive).ok_or_else(|| gone().after(failed()))?;
         if cancelled() {
-            return Err(PassEnd::PassCancelled);
+            return Err(PassEnd::PassCancelled.into());
         }
-        disc_end(&state, source.generation)?;
+        disc_end(&state, source.generation, why).map_err(|unread| unread.after(failed()))?;
         result
     }
 }
 
-fn disc_end(state: &Drive, generation: u64) -> Result<(), PassEnd> {
+/// The worker does not have the drive.
+fn gone() -> Unread {
+    Unread::new(PassEnd::PassDiscRemoved, Fault::DriveGone)
+}
+
+/// A reader an earlier worker left has the drive.
+fn held() -> Unread {
+    Unread::new(PassEnd::PassDiscUnreadable, Fault::DriveHeld)
+}
+
+/// Whether the drive holds the disc of `generation`, ready. `why` is what
+/// the system answered when it is not, where that is known.
+fn disc_end(state: &Drive, generation: u64, why: Option<NavigationFault>) -> Result<(), Unread> {
     if state.state == DriveState::Empty {
-        return Err(PassEnd::PassDiscRemoved);
+        let io = why.and_then(|why| why.io);
+        return Err(Unread { end: PassEnd::PassDiscRemoved, fault: Some(NavigationFault { io, ..NavigationFault::new(Fault::NoDisc) }) });
     }
     if state.generation != generation {
-        return Err(PassEnd::PassDiscChanged);
+        return Err(Unread::new(PassEnd::PassDiscChanged, Fault::OtherDisc));
     }
     if !matches!(state.state, DriveState::Ready | DriveState::Reading) {
-        return Err(PassEnd::PassDiscUnreadable);
+        let why = why.unwrap_or(NavigationFault::new(Fault::DriveNotReady));
+        return Err(Unread { end: PassEnd::PassDiscUnreadable, fault: Some(NavigationFault { state: Some(state.state), ..why }) });
     }
     Ok(())
 }

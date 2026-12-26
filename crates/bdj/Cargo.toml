@@ -1,0 +1,13 @@
+[package]
+name = "scryer-transcode-bdj"
+description = "Reads a Blu-ray disc's Java menu in a bounded bytecode interpreter: which playlist each menu path plays."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.97.1"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Inflates the disc's JAR entries with a limit on the output.
+miniz_oxide = { workspace = true }

@@ -27,6 +27,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # AWS-LC is built from its own source with its assembly, as Scryer builds
+  # it: never a system copy, the small C build, or ready-made objects.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  AWS_LC_SYS_STATIC: "1"
+  AWS_LC_SYS_SMALL: "0"
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  AWS_LC_SYS_PREBUILT_NASM: "0"
 
 jobs:
   image:

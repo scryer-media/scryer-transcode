@@ -25,6 +25,8 @@ pub const MAX_READER_FILES: usize = scryer_transcode_command::MAX_DISC_FILES;
 struct Waiting {
     preparing: bool,
     progress: Option<ReaderEvent>,
+    /// The bytes of the newest progress sent, taken or not.
+    newest: Option<(u64, u64)>,
     files: VecDeque<ReaderEvent>,
     suspects: Suspects,
 }
@@ -99,6 +101,18 @@ impl Activity {
     }
 }
 
+/// The newest progress a reader sent, for its own task to say how far it had
+/// read as it ends: the [`EventReceiver`] may be busy, with that progress
+/// still waiting.
+pub struct Newest(Arc<Shared>);
+
+impl Newest {
+    /// The bytes done and their total, taken by the read already or not.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        self.0.waiting().newest
+    }
+}
+
 /// A new pair.
 pub fn events() -> (EventSender, EventReceiver) {
     let shared = Arc::new(Shared { senders: AtomicUsize::new(1), ..Shared::default() });
@@ -112,7 +126,10 @@ impl EventSender {
         let mut w = self.0.waiting();
         match event {
             ReaderEvent::Preparing => w.preparing = true,
-            progress @ ReaderEvent::Progress { .. } => w.progress = Some(progress),
+            ReaderEvent::Progress { bytes_done, bytes_total } => {
+                w.newest = Some((bytes_done, bytes_total));
+                w.progress = Some(event);
+            }
             file @ ReaderEvent::FileDone { .. } if w.files.len() < MAX_READER_FILES => w.files.push_back(file),
             ReaderEvent::FileDone { .. } => {}
             ReaderEvent::Suspect(suspect) => w.suspects.add(suspect),
@@ -141,6 +158,10 @@ impl Drop for EventSender {
 impl EventReceiver {
     pub fn activity(&self) -> Activity {
         Activity(self.0.clone())
+    }
+
+    pub fn newest(&self) -> Newest {
+        Newest(self.0.clone())
     }
 
     /// Every event sent so far, in order, coalesced or not.
@@ -203,6 +224,21 @@ mod tests {
             got.push(e);
         }
         assert_eq!(got, [ReaderEvent::Preparing, ReaderEvent::Progress { bytes_done: 10_000, bytes_total: 10_000 }, file(1), file(2)]);
+    }
+
+    #[test]
+    fn the_newest_progress_is_known_whether_it_was_taken_or_not() {
+        let (tx, mut rx) = events();
+        let newest = rx.newest();
+        assert_eq!(newest.progress(), None);
+        tx.send(ReaderEvent::Progress { bytes_done: 1, bytes_total: 3 });
+        assert_eq!(newest.progress(), Some((1, 3)));
+        assert!(rx.try_recv().is_some());
+        assert_eq!(newest.progress(), Some((1, 3)));
+        tx.send(ReaderEvent::Progress { bytes_done: 2, bytes_total: 3 });
+        tx.send(file(1));
+        drop(tx);
+        assert_eq!(newest.progress(), Some((2, 3)));
     }
 
     #[tokio::test]

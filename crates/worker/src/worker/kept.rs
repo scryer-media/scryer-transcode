@@ -47,7 +47,7 @@
 //! the async runtime. An idle worker writes nothing: the reads it keeps are
 //! known in memory, and it wakes when the next one lapses.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -57,6 +57,8 @@ use std::time::{Duration, Instant};
 use scryer_transcode_command::{MAX_DISC_FILES, ReaderKind};
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, ChunkMap, FileDamage, ReadId, chunk_hash, chunk_span, max_map_bytes};
 use scryer_transcode_link::crc64;
+use scryer_transcode_link::evidence::{DiscEvidence, FileEvidence, FileFinding, ReaderWord, Reread};
+use scryer_transcode_optical::dvd_sectors::SECTOR;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -135,6 +137,30 @@ impl Damage {
             Self::Unplaced => Some(None),
         }
     }
+
+    /// As the evidence of a check of the file's sectors has it.
+    pub fn said(self) -> ReaderWord {
+        match self {
+            Self::None => ReaderWord::Whole,
+            Self::Bytes(bytes) => ReaderWord::Missed { bytes },
+            Self::Unplaced => ReaderWord::CannotTell,
+        }
+    }
+
+    /// What is known of the file's damage with this `found` of its sectors.
+    /// The reader's word stands where they were not looked at, but that it
+    /// cannot tell of a file no title plays is no damage.
+    pub fn with(self, found: &FileEvidence) -> Self {
+        match (found.finding, self) {
+            (FileFinding::Vouched, _) | (FileFinding::NotPlayed, Self::Unplaced) => Self::None,
+            (FileFinding::Bad, said) => {
+                let missed = if let Self::Bytes(n) = said { n } else { 0 };
+                let bad = found.bad_sectors.saturating_mul(SECTOR as u64).min(found.expected_bytes);
+                Self::Bytes(missed.max(bad).max(1))
+            }
+            (FileFinding::NotPlayed | FileFinding::Undecided | FileFinding::Unknown, said) => said,
+        }
+    }
 }
 
 /// How far a kept file is known to hold the disc's bytes.
@@ -149,6 +175,19 @@ pub(super) enum Standing {
     Unconfirmed,
     /// Another read gave other bytes.
     Disagrees,
+    /// A check of its sectors failed: the disc is read once more, and other
+    /// bytes of that read take its place.
+    Doubted,
+}
+
+impl Standing {
+    /// Another read of the disc is still to settle it.
+    pub fn open(self) -> bool {
+        match self {
+            Self::Unconfirmed | Self::Doubted => true,
+            Self::Settled | Self::Disagrees => false,
+        }
+    }
 }
 
 /// A kept file in `read.json`.
@@ -183,6 +222,12 @@ struct Manifest {
     /// What the core is still to be told of files it accepted, by index.
     #[serde(default)]
     owed: BTreeMap<u32, AcceptedFile>,
+    /// What the check of the files' sectors found, of these very files.
+    #[serde(default)]
+    evidence: Option<DiscEvidence>,
+    /// The disc was read once more after a failed check, and what came of it.
+    #[serde(default)]
+    reread: Option<Reread>,
 }
 
 impl Manifest {
@@ -206,7 +251,12 @@ pub(super) struct KeptFile {
     pub map: Arc<ChunkMap>,
 }
 
-fn data_name(index: u32) -> String {
+/// Where the data of file `index` of the read kept in `dir` is.
+pub(super) fn data_path(dir: &Path, index: u32) -> PathBuf {
+    dir.join(data_name(index))
+}
+
+pub(super) fn data_name(index: u32) -> String {
     format!("f{index}")
 }
 
@@ -682,6 +732,7 @@ fn read_manifest(dir: &Path) -> io::Result<Option<Manifest>> {
         m.reader.map_or(m.files.is_empty(), |r| r != ReaderKind::Unknown)
             && m.files.keys().all(listed)
             && m.owed.iter().all(|(i, said)| listed(i) && *i == said.index)
+            && m.evidence.as_ref().is_none_or(|e| e.validate().is_ok())
     };
     Ok(serde_json::from_slice(&json).ok().filter(sound))
 }
@@ -721,6 +772,8 @@ pub(super) struct KeptCopy {
     owed: BTreeMap<u32, AcceptedFile>,
     /// `owed` changed since `read.json` was written.
     unsaved: bool,
+    evidence: Option<DiscEvidence>,
+    reread: Option<Reread>,
     /// Files `read.json` named that are not there or not of their length.
     lost: u32,
 }
@@ -743,7 +796,7 @@ impl KeptCopy {
         private_dir(&dir)?;
         let manifest = read_manifest(&dir)?;
         let keep_secs = keep_secs.or(manifest.as_ref().map(|m| m.keep_secs)).unwrap_or(0);
-        let (reader, named, owed) = manifest.map_or_else(Default::default, |m| (m.reader, m.files, m.owed));
+        let (reader, named, owed, evidence, reread) = manifest.map_or_else(Default::default, |m| (m.reader, m.files, m.owed, m.evidence, m.reread));
         let (mut files, mut lost) = (BTreeMap::new(), 0);
         for (index, f) in named {
             let whole = f.sent || there(in_tree::open(&dir, &data_name(index)))?.is_some_and(|(_, length)| length == f.size);
@@ -762,7 +815,8 @@ impl KeptCopy {
                 None => lost += 1,
             }
         }
-        let copy = Self { claim, dir, keep_secs, reader, files, owed, unsaved: false, lost };
+        let evidence = evidence.filter(|_| lost == 0);
+        let copy = Self { claim, dir, keep_secs, reader, files, owed, unsaved: false, evidence, reread, lost };
         if copy.claim.shared {
             // The first of those that share it put the folder in order.
             return Ok(copy);
@@ -827,7 +881,7 @@ impl KeptCopy {
                 reader,
                 unreadable: f.damage.told(),
                 hashes_unverified: f.hashes_unverified,
-                provisional: f.standing == Standing::Unconfirmed,
+                provisional: f.standing.open(),
                 reads_disagree: f.standing == Standing::Disagrees,
             })
         };
@@ -859,7 +913,15 @@ impl KeptCopy {
         };
         let files = self.files.iter().map(|(&i, f)| (i, facts(f))).collect();
         let used_ms = crate::logging::now_ms();
-        Manifest { reader: self.reader, used_ms, keep_secs: self.keep_secs, files, owed: self.owed.clone() }
+        Manifest {
+            reader: self.reader,
+            used_ms,
+            keep_secs: self.keep_secs,
+            files,
+            owed: self.owed.clone(),
+            evidence: self.evidence.clone(),
+            reread: self.reread,
+        }
     }
 
     /// Nothing in it is worth keeping.
@@ -914,7 +976,7 @@ impl KeptCopy {
     /// Blocks.
     pub fn accepted(&mut self, index: u32, file: &KeptFile, reader: ReaderKind, done_with: bool) -> io::Result<()> {
         let named = self.files.get(&index).map(|f| f.standing);
-        let provisional = named.is_none_or(|standing| standing == Standing::Unconfirmed);
+        let provisional = named.is_none_or(Standing::open);
         if let Some(blake3) = file.map.root() {
             let (unreadable, hashes_unverified) = (file.damage.told(), file.hashes_unverified);
             let reads_disagree = named == Some(Standing::Disagrees);
@@ -965,6 +1027,57 @@ impl KeptCopy {
         self.unsaved = true;
     }
 
+    /// What the check of the files' sectors found, when these files had one.
+    pub fn evidence(&self) -> Option<&DiscEvidence> {
+        self.evidence.as_ref()
+    }
+
+    /// What came of reading the disc once more after a failed check.
+    pub fn reread(&self) -> Option<Reread> {
+        self.reread
+    }
+
+    /// The files are not the ones the check looked at, or their readers' words
+    /// changed. In memory until the next write.
+    pub fn unwalk(&mut self) {
+        self.unsaved |= self.evidence.take().is_some();
+    }
+
+    /// The disc was read once more, and this came of it. In memory until the
+    /// next write.
+    pub fn read_again(&mut self, came: Reread) {
+        (self.reread, self.unsaved) = (Some(came), true);
+    }
+
+    /// The check of the files' sectors found this; the disc is to be read once
+    /// more for those `doubted`. Two reads that disagree still do. Blocks.
+    pub fn walked(&mut self, evidence: DiscEvidence, doubted: &BTreeSet<u32>) -> io::Result<()> {
+        for found in &evidence.files {
+            let Some(file) = self.files.get_mut(&found.file).filter(|f| f.standing != Standing::Disagrees) else { continue };
+            file.damage = file.damage.with(found);
+            if doubted.contains(&found.file) {
+                file.standing = Standing::Doubted;
+            }
+            let (damage, hashes_unverified, last) = (file.damage, file.hashes_unverified, !file.standing.open());
+            self.settle(found.file, damage, hashes_unverified, last);
+        }
+        self.evidence = Some(DiscEvidence { reread: self.reread, ..evidence });
+        self.save()
+    }
+
+    /// The disc is not read once more after all, for `why`: what the check
+    /// found stands. Blocks.
+    pub fn stand(&mut self, why: Reread) -> io::Result<()> {
+        for file in self.files.values_mut().filter(|f| f.standing == Standing::Doubted) {
+            file.standing = Standing::Settled;
+        }
+        self.reread = Some(why);
+        if let Some(evidence) = &mut self.evidence {
+            evidence.reread = Some(why);
+        }
+        self.save()
+    }
+
     /// What is known of the damage of accepted file `index`.
     pub fn told(&self, index: u32) -> Option<Damage> {
         self.owed.get(&index).map(|f| f.unreadable.map_or(Damage::None, |d| Damage::of(d.bytes)))
@@ -993,6 +1106,7 @@ impl KeptCopy {
     /// Forget every file, and remove those taken in and never named, for a
     /// reader that writes them all. Blocks.
     pub fn clear(&mut self) -> io::Result<()> {
+        (self.evidence, self.reread) = (None, None);
         if !std::mem::take(&mut self.files).is_empty() {
             self.save()?;
         }
@@ -1008,6 +1122,7 @@ impl KeptCopy {
         if self.files.len() == before {
             return Ok(());
         }
+        self.evidence = None;
         self.save()?;
         indexes.iter().try_for_each(|&i| remove_named(&self.dir, &data_name(i)).and_then(|()| remove_named(&self.dir, &map_name(i))))
     }
@@ -1207,6 +1322,57 @@ mod tests {
         std::fs::write(dir.join("f1.map"), b"torn").unwrap();
         let copy = open(&reads, 1).await;
         assert_eq!((copy.files().keys().copied().collect::<Vec<_>>(), copy.lost()), (vec![2], 2));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    fn found(file: u32, finding: FileFinding, bad_sectors: u64) -> FileEvidence {
+        let first_bad = (bad_sectors > 0).then_some(1);
+        FileEvidence { file, expected_bytes: 8192, found_bytes: Some(8192), said: ReaderWord::CannotTell, finding, played_sectors: 4, bad_sectors, first_bad }
+    }
+
+    #[test]
+    fn a_check_of_the_sectors_settles_what_the_reader_could_not_tell() {
+        let with = |damage: Damage, finding, bad| damage.with(&found(0, finding, bad));
+        assert_eq!(with(Damage::Unplaced, FileFinding::Vouched, 0), Damage::None);
+        assert_eq!(with(Damage::Unplaced, FileFinding::NotPlayed, 0), Damage::None);
+        assert_eq!(with(Damage::Bytes(7), FileFinding::NotPlayed, 0), Damage::Bytes(7));
+        assert_eq!(with(Damage::Unplaced, FileFinding::Bad, 2), Damage::Bytes(4096));
+        assert_eq!(with(Damage::Bytes(5000), FileFinding::Bad, 2), Damage::Bytes(5000));
+        assert_eq!(with(Damage::None, FileFinding::Bad, 9), Damage::Bytes(8192));
+        for finding in [FileFinding::Undecided, FileFinding::Unknown] {
+            assert_eq!(with(Damage::Unplaced, finding, 0), Damage::Unplaced);
+        }
+    }
+
+    /// What a check found, and that the disc is to be read once more for it,
+    /// outlives the process; so does that it was.
+    #[tokio::test]
+    async fn a_failed_check_is_kept_until_another_read_settled_it() {
+        let t = temp("doubted");
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        let files = (0..2).map(|i| (i, KeptFile { damage: Damage::Unplaced, ..take(&t, &copy, i, &[i as u8; 100]) })).collect();
+        copy.keep(ReaderKind::MakeMkv, files).unwrap();
+        let evidence = DiscEvidence { files: vec![found(0, FileFinding::Vouched, 0), found(1, FileFinding::Bad, 1)], ..DiscEvidence::default() };
+        copy.walked(evidence.clone(), &BTreeSet::from([1])).unwrap();
+        copy.close(false, false);
+
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        let known = |copy: &KeptCopy| copy.files().values().map(|f| (f.damage, f.standing)).collect::<Vec<_>>();
+        assert_eq!(known(&copy), [(Damage::None, Standing::Settled), (Damage::Bytes(2048), Standing::Doubted)]);
+        assert_eq!((copy.evidence(), copy.reread()), (Some(&evidence), None));
+        assert_eq!(copy.held().iter().map(|f| f.provisional).collect::<Vec<_>>(), [false, true]);
+        copy.stand(Reread::ReaderFailed).unwrap();
+        copy.close(false, false);
+
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        assert_eq!(known(&copy)[1], (Damage::Bytes(2048), Standing::Settled));
+        assert_eq!(copy.evidence().and_then(|e| e.reread), Some(Reread::ReaderFailed));
+        // Without one of its files the evidence is of another read.
+        copy.forget(&[0]).unwrap();
+        assert_eq!((copy.evidence(), copy.reread()), (None, Some(Reread::ReaderFailed)));
         std::fs::remove_dir_all(&t).unwrap();
     }
 

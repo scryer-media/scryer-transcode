@@ -16,6 +16,10 @@
 //! neither read is to be trusted, the file is said to disagree, and the kept
 //! one stays as it is. A new copy its own reader had trouble with says nothing
 //! against the kept one. Either way the new copy goes: two reads never mix.
+//!
+//! A kept file whose sectors failed their check ([`super::walked`]) is the one
+//! exception ([`Standing::Doubted`]): what is kept is known to be bad, so other
+//! bytes take its place, and are looked at in turn. That happens once.
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -30,7 +34,7 @@ pub(super) struct Missing {
     /// The byte ranges not kept of each file; of a file of which nothing is
     /// kept, all of it.
     pub ranges: BTreeMap<u32, Vec<Range<u64>>>,
-    /// Files kept that another read is to confirm.
+    /// Files kept that another read is to confirm, or to mend.
     pub unconfirmed: BTreeSet<u32>,
 }
 
@@ -42,7 +46,7 @@ impl Missing {
         for (index, file) in (0..).zip(files) {
             match kept.get(&index) {
                 None => drop(missing.ranges.insert(index, std::iter::once(0..file.length).collect())),
-                Some(Standing::Unconfirmed) => drop(missing.unconfirmed.insert(index)),
+                Some(Standing::Unconfirmed | Standing::Doubted) => drop(missing.unconfirmed.insert(index)),
                 Some(Standing::Settled | Standing::Disagrees) => {}
             }
         }
@@ -136,6 +140,21 @@ pub(super) enum Verdict {
     Worse,
     /// Other bytes, with no reason to prefer either.
     Other,
+    /// Other bytes than those a check found bad: they take their place.
+    Newer,
+}
+
+impl Verdict {
+    /// Of a file kept with this `standing` and read again with the `same`
+    /// bytes or others, its reader having had `trouble` with it.
+    fn of(standing: Standing, same: bool, trouble: bool) -> Self {
+        match (same, standing) {
+            (true, _) => Self::Same,
+            (false, Standing::Doubted) => Self::Newer,
+            (false, Standing::Settled | Standing::Unconfirmed | Standing::Disagrees) if trouble => Self::Worse,
+            (false, Standing::Settled | Standing::Unconfirmed | Standing::Disagrees) => Self::Other,
+        }
+    }
 }
 
 /// Whether a reader that ended so leaves the files it was done with.
@@ -241,7 +260,7 @@ impl Copying<'_> {
                 // the kept one.
                 Verdict::Worse if matches!(self.damage(index), Damage::Bytes(_)) => Damage::None,
                 Verdict::Worse => Damage::Unplaced,
-                Verdict::Other => return None,
+                Verdict::Other | Verdict::Newer => return None,
             };
             Some((index, Compared::Stands { damage, hashes_unverified }))
         };
@@ -249,7 +268,7 @@ impl Copying<'_> {
     }
 
     /// Whether the reader had trouble with file `index`.
-    fn doubted(&self, index: u32) -> bool {
+    fn trouble(&self, index: u32) -> bool {
         self.finishing.any || self.finishing.suspect.contains(&index) || matches!(self.damage(index), Damage::Bytes(_))
     }
 
@@ -270,35 +289,37 @@ impl Worker {
     }
 
     /// Compare file `path` of the reader's tree with file `index` kept of an
-    /// earlier read, and remove it from the tree. `false`: none is kept.
+    /// earlier read, and remove it from the tree unless it is to take that
+    /// one's place. `false`: none is kept.
     pub(super) async fn against_kept(&self, h: &HeldJob, index: usize, path: &str, c: &mut Copying<'_>) -> Result<bool, PassEnd> {
         let key = index as u32;
         let Some(kept) = c.reading.as_ref().and_then(|r| r.kept(key)) else { return Ok(false) };
-        let (tree, path, length, stop) = (c.tree.clone(), path.to_owned(), c.files[index].length, h.cancel.clone());
+        let standing = kept.standing;
+        let (tree, name, length, stop) = (c.tree.clone(), path.to_owned(), c.files[index].length, h.cancel.clone());
         let read = tokio::task::spawn_blocking(move || {
-            let (file, found) = in_tree::open(&tree, &path).map_err(|e| Fault::Unopened(e.kind()))?;
+            let (file, found) = in_tree::open(&tree, &name).map_err(|e| Fault::Unopened(e.kind()))?;
             if found != length {
                 return Err(Fault::Length(found));
             }
             let same = hash_open(&file, length, &stop).map(|(map, _)| map == *kept.map).map_err(|e| Fault::Unopened(e.kind()))?;
             drop(file);
-            // What stays goes with the run's folder.
-            let _ = in_tree::remove(&tree, &path);
+            if same || standing != Standing::Doubted {
+                // What stays goes with the run's folder.
+                let _ = in_tree::remove(&tree, &name);
+            }
             Ok(same)
         });
         match read.await {
             Ok(Ok(same)) => {
-                let verdict = match same {
-                    true => Verdict::Same,
-                    false if c.doubted(key) => Verdict::Worse,
-                    false => Verdict::Other,
-                };
-                if verdict == Verdict::Other
-                    && let Some(reading) = c.reading.as_mut()
-                {
-                    reading.compared(key, Compared::Other);
+                let verdict = Verdict::of(standing, same, c.trouble(key));
+                match (verdict, c.reading.as_mut()) {
+                    (Verdict::Newer, _) => drop(c.newer.insert(key, path.to_owned())),
+                    (Verdict::Other, Some(reading)) => reading.compared(key, Compared::Other),
+                    (Verdict::Same | Verdict::Worse | Verdict::Other, _) => {}
                 }
-                c.removed = c.removed.saturating_add(c.files[index].length);
+                if verdict != Verdict::Newer {
+                    c.removed = c.removed.saturating_add(c.files[index].length);
+                }
                 c.compared.insert(key, verdict);
                 Ok(true)
             }
@@ -403,6 +424,20 @@ mod tests {
         assert_eq!((fetch, fetch.bytes(&files)), (Fetch::WholeDisc, 26));
         let all: Vec<_> = (0..4).map(|index| (index, kept(Standing::Settled))).collect();
         assert_eq!(Fetch::of(&Missing::of(&files, &all)), None);
+    }
+
+    #[test]
+    fn only_a_file_whose_check_failed_is_replaced_by_a_new_read() {
+        let missing = Missing::of(&files(&[5]), &[(0, kept(Standing::Doubted))]);
+        assert_eq!(missing, Missing { ranges: BTreeMap::new(), unconfirmed: set(&[0]) });
+        for trouble in [false, true] {
+            assert_eq!(Verdict::of(Standing::Doubted, false, trouble), Verdict::Newer);
+            assert_eq!(Verdict::of(Standing::Doubted, true, trouble), Verdict::Same);
+            let other = if trouble { Verdict::Worse } else { Verdict::Other };
+            for standing in [Standing::Settled, Standing::Unconfirmed, Standing::Disagrees] {
+                assert_eq!(Verdict::of(standing, false, trouble), other);
+            }
+        }
     }
 
     #[test]

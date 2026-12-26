@@ -16,6 +16,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # AWS-LC is built from its own source with its assembly, as Scryer builds
+  # it: never a system copy, the small C build, or ready-made objects.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  AWS_LC_SYS_STATIC: "1"
+  AWS_LC_SYS_SMALL: "0"
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  AWS_LC_SYS_PREBUILT_NASM: "0"
 
 jobs:
   fmt:
@@ -100,6 +107,23 @@ jobs:
           "$RUNNER_TEMP/scryer-ffmpeg/ffmpeg" -hide_banner -version
           echo "SCRYER_TX_FFMPEG=$RUNNER_TEMP/scryer-ffmpeg/ffmpeg" >> "$GITHUB_ENV"
           echo "SCRYER_TX_FIXTURE_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+      - name: What a release archive holds, and what is never packed
+        if: runner.os == 'Linux'
+        run: sh container/archive-test.sh
+      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+        if: runner.os == 'Linux'
+        with:
+          tool: b3sum
+      - name: What the desktop installers hold, their notices, updates and the macOS signing policy
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          python3 -B packaging/test_files.py
+          python3 -B packaging/test_upgrade.py
+          python3 -B packaging/test_third_party_notices.py
+          python3 -B packaging/macos/test_slices.py
+          python3 -B packaging/macos/test_sign_macos.py
+      - uses: ./.github/actions/nasm
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:
@@ -118,13 +142,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.89 1.97.1 --profile minimal
-      # The worker and its optical crate need 1.97.1 (mediaprobe). The test
-      # core needs 1.98 (opus1) and ships nowhere.
+      # The link crate and every crate over it need 1.97.1 (mediaprobe). The
+      # test core needs 1.98 (opus1) and ships nowhere.
       - run: cargo +1.97.1 check --locked --workspace --exclude scryer-transcode-testcore
-      - run: cargo +1.89 check --locked -p scryer-transcode-command -p scryer-transcode-run
+      - run: cargo +1.89 check --locked -p scryer-transcode-command
       # The link crate on its own, with only its own features, as an
       # application that pulls it in as a git dependency builds it.
-      - run: cargo +1.89 check --locked -p scryer-transcode-link
+      - run: cargo +1.97.1 check --locked -p scryer-transcode-link
       - name: The synthetic drive cannot be built into an optimized binary
         shell: bash
         run: |
@@ -136,7 +160,8 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # Every target at FUZZ_SECONDS, plus the build.
+    timeout-minutes: 90
     env:
       # Seconds each target runs.
       FUZZ_SECONDS: "120"

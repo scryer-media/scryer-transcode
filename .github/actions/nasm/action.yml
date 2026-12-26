@@ -1,0 +1,26 @@
+name: NASM
+description: >-
+  The assembler AWS-LC's x86_64 Windows code is built with, at a pinned
+  version. With AWS_LC_SYS_PREBUILT_NASM at 0 the build has no other way to
+  get that code, so it fails rather than fall back to C.
+runs:
+  using: composite
+  steps:
+    - name: Install pinned NASM
+      if: runner.os == 'Windows' && runner.arch == 'X64'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $url = "https://www.nasm.us/pub/nasm/releasebuilds/3.01/win64/nasm-3.01-win64.zip"
+        $expected = "e0ba5157007abc7b1a65118a96657a961ddf55f7e3f632ee035366dfce039ca4"
+        $archive = Join-Path $env:RUNNER_TEMP "nasm.zip"
+        Invoke-WebRequest $url -OutFile $archive
+        $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+          throw "NASM checksum mismatch: expected $expected, got $actual"
+        }
+        $destination = Join-Path $env:RUNNER_TEMP "nasm"
+        Expand-Archive $archive -DestinationPath $destination
+        $dir = (Get-ChildItem $destination -Directory | Select-Object -First 1).FullName
+        & (Join-Path $dir "nasm.exe") -v
+        $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH

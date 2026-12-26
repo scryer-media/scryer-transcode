@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="LANG">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-NONCE'; script-src 'nonce-NONCE'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<title>Scryer Transcode</title>
+<style nonce="NONCE">
+:root {
+  /* Scryer's Glass style on its own default palette, light and dark. The mixes
+     are worked out here, because the oldest system webview has no color-mix. */
+  --page-1: #f5f7fb; --page-2: #f4f6fb; --page-3: #d2d4d8;
+  --tint: rgba(255, 255, 255, .6); --tint-strong: rgba(255, 255, 255, .88); --solid: #ffffff;
+  --text: #16203a; --soft: #5f6b86;
+  --field: rgba(22, 32, 58, .09); --line: rgba(22, 32, 58, .1); --hover: rgba(22, 32, 58, .06); --input: #a2a6b0;
+  --edge: rgba(255, 255, 255, .85); --rim: rgba(255, 255, 255, .6);
+  --lift: 0 1px 2px rgba(0, 0, 0, .05), 0 6px 20px rgba(0, 0, 0, .05);
+  --float: 0 24px 60px rgba(0, 0, 0, .22), 0 4px 16px rgba(0, 0, 0, .1);
+  --act: #4d55d9; --on-act: #ffffff; --act-text: #4f59d9;
+  --good: #047857; --asks: #b45309; --trouble: #b91c1c; --busy: #4f59d9;
+  --blur: blur(12px) saturate(170%);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page-1: #070d1c; --page-2: #070d1c; --page-3: #060b18;
+    --tint: rgba(10, 17, 32, .6); --tint-strong: rgba(10, 17, 32, .88); --solid: #0a1120;
+    --text: #dbe5ff; --soft: #8b9ac0;
+    --field: rgba(219, 229, 255, .09); --line: rgba(219, 229, 255, .11); --hover: rgba(219, 229, 255, .08); --input: #5e6679;
+    --edge: rgba(255, 255, 255, .08); --rim: rgba(255, 255, 255, .07);
+    --lift: 0 1px 2px rgba(0, 0, 0, .3), 0 6px 20px rgba(0, 0, 0, .22);
+    --act-text: #aab2ff;
+    --good: #34d399; --asks: #fbbf24; --trouble: #fca5a5; --busy: #aab2ff;
+  }
+}
+/* Whoever asked the system for less of it gets plain, edged panels. */
+@media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
+  :root { --tint: var(--solid); --tint-strong: var(--solid); --edge: transparent; --rim: var(--input); --line: var(--input); --blur: none; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  position: relative; display: flex; flex-direction: column; color: var(--text);
+  background: linear-gradient(165deg, var(--page-1), var(--page-2) 45%, var(--page-3));
+  font: 14px/1.45 -apple-system, "SF Pro Text", system-ui, "Segoe UI", sans-serif; cursor: default;
+}
+header { padding: 16px 32px 12px; }
+#state { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; letter-spacing: -.015em; overflow-wrap: anywhere; }
+#dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--soft); }
+#dot.good { background: var(--good); }
+#dot.asks { background: var(--asks); }
+#dot.busy { background: var(--busy); }
+#dot.trouble { background: var(--trouble); }
+#detail { margin: 4px 0 0 19px; color: var(--soft); overflow-wrap: anywhere; }
+#again { margin: 10px 0 0 19px; }
+main { flex: 1; overflow-y: auto; padding: 4px 16px 24px; }
+main.under { padding-bottom: 104px; }
+.pane, footer {
+  border-radius: 16px; background: var(--tint);
+  -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  box-shadow: inset 0 1px 0 var(--edge), inset 0 0 0 1px var(--rim), var(--lift);
+}
+.pane { padding: 18px 16px; }
+.pane + .pane { margin-top: 14px; }
+h1, h2 { letter-spacing: -.015em; }
+h1 { margin: 0 0 6px; font-size: 20px; line-height: 1.25; text-wrap: balance; }
+h2 { margin: 0 0 14px; font-size: 15px; }
+p { margin: 0 0 14px; max-width: 62ch; }
+.pane > :last-child, #disc-settings > :last-child { margin-bottom: 0; }
+.step, .hint { color: var(--soft); }
+.step { margin: 0 0 4px; font-size: 13px; }
+.hint { margin: 5px 0 0; font-size: 13px; }
+.field { margin: 0 0 18px; }
+.field > label { display: block; margin: 0 0 5px; font-weight: 500; }
+input[type=text], input[type=password], input[type=number], textarea, select {
+  width: 100%; padding: 8px 12px; border: 1px solid var(--input); border-radius: 10px;
+  background-color: var(--field); color: inherit; font: inherit;
+}
+::placeholder { color: var(--soft); opacity: 1; }
+input[type=number] { width: 9em; }
+select {
+  width: auto; min-width: 12em; max-width: 100%; padding-right: 34px; border-radius: 999px;
+  -webkit-appearance: none; appearance: none; background-repeat: no-repeat; background-size: 5px 5px;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(-45deg, transparent 50%, currentColor 50%);
+  background-position: right 18px center, right 13px center;
+}
+option { background: var(--solid); color: var(--text); }
+textarea { min-height: 5.2em; resize: vertical; }
+#plain { margin-top: 12px; }
+#code { margin: 4px 0 14px; font-size: 44px; line-height: 1.15; font-weight: 600; letter-spacing: .04em; font-variant-numeric: tabular-nums; -webkit-user-select: text; user-select: text; }
+#nearby { margin: 22px 0 0; padding: 16px 0 0; border-top: 1px solid var(--line); }
+#nearby h2 { margin: 0; }
+#nearby .row { justify-content: space-between; }
+#nearby .hint { margin-top: 8px; }
+#found { display: grid; gap: 8px; margin: 10px 0 0; }
+#found button { display: block; width: 100%; padding: 9px 14px; border-radius: 10px; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+#found span { display: block; color: var(--soft); font-size: 13px; font-weight: 400; }
+:is(input, textarea, select, button):focus-visible { outline: 2px solid var(--act-text); outline-offset: 2px; }
+.tick { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 16px; }
+.tick input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--act); }
+p.under-tick { margin: -10px 0 0 25px; }
+/* What it switches on comes after it, or nothing does. */
+.pane.known > .tick { margin-bottom: 0; }
+#disc-settings { margin-top: 16px; }
+.pair { display: flex; gap: 8px; }
+.pair input { flex: 1; min-width: 0; }
+button {
+  flex: none; padding: 8px 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--field);
+  color: inherit; font: inherit; font-weight: 500; white-space: nowrap; box-shadow: inset 0 1px 0 var(--edge);
+}
+button:hover:enabled { background-image: linear-gradient(var(--hover), var(--hover)); }
+button.first { border-color: transparent; background: var(--act); color: var(--on-act); box-shadow: none; }
+button.first:hover:enabled { filter: brightness(1.08); }
+button.link { padding: 0; border: 0; border-radius: 4px; background: none; box-shadow: none; color: var(--act-text); text-decoration: underline; }
+:disabled { opacity: .5; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.failed { margin: 10px 0 0; color: var(--trouble); }
+.points { margin: 8px 0 0; font-weight: 500; overflow-wrap: anywhere; }
+.note { padding: 11px 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--field); }
+dl { display: grid; grid-template-columns: minmax(0, 11em) 1fr; gap: 7px 18px; margin: 0; }
+p.after-list { margin: 18px 0 0; }
+dt { color: var(--soft); }
+dd { margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
+/* Floats over the settings, which scroll on beneath it. */
+footer {
+  position: absolute; left: 16px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 12px 14px 12px 16px; background: var(--tint-strong);
+  box-shadow: inset 0 1px 0 var(--edge), inset 0 0 0 1px var(--rim), var(--float);
+}
+footer p { flex: 1; min-width: 12em; margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <div id="state" role="status"><span id="dot"></span><span id="said"></span></div>
+  <p id="detail" hidden></p>
+  <button id="again" type="button" data-w="try_again" hidden></button>
+</header>
+<main>
+  <section class="pane" id="connect" hidden>
+    <p class="step" id="step1"></p>
+    <div id="ask">
+      <h1 data-w="connect_title"></h1>
+      <p data-w="connect_text"></p>
+      <p class="note" id="here" data-w="scryer_here" hidden></p>
+      <div class="field">
+        <label for="address" data-w="scryer_url"></label>
+        <input type="text" id="address" inputmode="url" maxlength="512" placeholder="scryer.local:8080" spellcheck="false" autocomplete="off" autocapitalize="off">
+        <p class="failed" id="pair-failed" role="alert" hidden></p>
+      </div>
+    </div>
+    <div id="approve" hidden>
+      <h1 data-w="pair_title"></h1>
+      <p data-w="pair_where"></p>
+      <p id="code" role="status"></p>
+      <p class="points" id="points"></p>
+      <p class="note" id="plain" data-w="pair_plain" hidden></p>
+    </div>
+    <div class="row">
+      <button class="first" id="pair" type="button"></button>
+      <button id="back" type="button" data-w="cancel" hidden></button>
+    </div>
+    <div id="nearby" hidden>
+      <div class="row">
+        <h2 id="found-here" data-w="found_here" hidden></h2>
+        <button type="button" id="search"></button>
+      </div>
+      <div id="found"></div>
+      <p class="hint" id="nearby-text" aria-live="polite" hidden></p>
+    </div>
+  </section>
+
+  <section class="pane" id="folder" hidden>
+    <p class="step" id="step2"></p>
+    <h1 data-w="scratch_title"></h1>
+    <p data-w="scratch_text"></p>
+    <div class="field">
+      <label for="first-scratch" data-w="scratch"></label>
+      <div class="pair">
+        <input type="text" id="first-scratch" spellcheck="false">
+        <button type="button" class="pick" data-w="choose_folder"></button>
+      </div>
+      <p class="hint room"></p>
+      <p class="failed save-failed" role="alert" hidden></p>
+    </div>
+    <button class="first" id="finish" type="button" data-w="finish"></button>
+  </section>
+
+  <section id="settings" hidden>
+    <div class="pane">
+      <h2 data-w="general"></h2>
+      <div class="field known">
+        <label for="name" data-w="name"></label>
+        <input type="text" id="name" maxlength="64" spellcheck="false">
+        <p class="hint" data-w="name_hint"></p>
+      </div>
+      <div class="field">
+        <label for="scratch" data-w="scratch"></label>
+        <div class="pair">
+          <input type="text" id="scratch" spellcheck="false">
+          <button type="button" class="pick" data-w="choose_folder"></button>
+        </div>
+        <p class="hint room"></p>
+      </div>
+      <div class="field known">
+        <label for="floor" data-w="floor"></label>
+        <input type="number" id="floor" min="0" max="1000000" step="1" placeholder="10">
+      </div>
+      <label class="tick known"><input type="checkbox" id="hardware"><span data-w="hardware_only"></span></label>
+      <p class="hint under-tick" id="hardware-hint"></p>
+    </div>
+    <div class="pane">
+      <h2 data-w="detected"></h2>
+      <p class="hint" id="nothing-detected" hidden></p>
+      <dl id="detected"></dl>
+    </div>
+    <div class="pane known">
+      <h2 data-w="discs"></h2>
+      <label class="tick"><input type="checkbox" id="optical"><span data-w="optical"></span></label>
+      <div id="disc-settings">
+        <div class="field">
+          <label for="drives" data-w="drives"></label>
+          <textarea id="drives" spellcheck="false"></textarea>
+          <p class="hint" data-w="drives_hint"></p>
+        </div>
+        <div class="field">
+          <label for="makemkv" data-w="makemkv"></label>
+          <input type="text" id="makemkv" spellcheck="false">
+          <p class="hint" data-w="makemkv_hint"></p>
+          <p class="hint row"><span id="makemkv-state"></span><button class="link" id="get-makemkv" type="button" data-w="get_makemkv"></button></p>
+        </div>
+        <label class="tick"><input type="checkbox" id="registered"><span data-w="registered"></span></label>
+        <div class="field">
+          <label for="key" data-w="makemkv_key"></label>
+          <div class="pair">
+            <input type="password" id="key" autocomplete="off" spellcheck="false">
+            <button type="button" id="save-key" data-w="save_key"></button>
+            <button type="button" id="remove-key" data-w="remove_key" hidden></button>
+          </div>
+          <p class="hint" id="key-state" hidden></p>
+          <p class="failed" id="key-failed" role="alert" hidden></p>
+        </div>
+      </div>
+    </div>
+    <div class="pane">
+      <h2 data-w="updates"></h2>
+      <div class="field">
+        <select id="update-mode">
+          <option value="off" data-w="update_off"></option>
+          <option value="notify" data-w="update_notify"></option>
+          <option value="automatic" data-w="update_automatic"></option>
+        </select>
+      </div>
+      <p id="update-text" aria-live="polite" hidden></p>
+      <div class="row" id="update-row">
+        <button type="button" id="update" hidden></button>
+        <button class="link" type="button" id="releases" data-w="releases" hidden></button>
+      </div>
+    </div>
+    <div class="pane">
+      <h2 data-w="about"></h2>
+      <dl id="about"></dl>
+      <p class="after-list"><button type="button" id="reconnect" data-w="reconnect"></button></p>
+    </div>
+  </section>
+</main>
+<footer id="foot" hidden>
+  <p id="foot-text" aria-live="polite"></p>
+  <button type="button" id="restart" data-w="restart" hidden></button>
+  <button type="button" id="cancel" data-w="cancel" hidden></button>
+  <button type="button" class="first" id="save" data-w="save" hidden></button>
+</footer>
+<script nonce="NONCE">
+"use strict";
+const $ = id => document.getElementById(id);
+const all = q => [...document.querySelectorAll(q)];
+const send = message => {
+  const text = JSON.stringify(message);
+  if (window.chrome && chrome.webview) chrome.webview.postMessage(text);
+  else window.webkit.messageHandlers.app.postMessage(text);
+};
+const put = (at, text) => { at.textContent = text || ""; at.hidden = !text; };
+const fill = (text, name, value) => text.split("{{" + name + "}}").join(value);
+
+let words = null, view = null, reading = -1, pick = 0, dirty = false, screen = null, shown = "[]";
+
+const ticks = { hardware_only: "hardware", optical: "optical", registered: "registered" };
+const texts = { name: "name", scratch: "scratch", makemkv: "makemkv" };
+
+function show(s) {
+  for (const k in texts) $(texts[k]).value = s[k];
+  for (const k in ticks) $(ticks[k]).checked = s[k];
+  $("floor").value = s.floor_gib === null ? "" : s.floor_gib;
+  $("drives").value = s.drives.join("\n");
+  $("first-scratch").value = s.scratch;
+}
+function read() {
+  const s = { drives: $("drives").value.split("\n"), floor_gib: null };
+  for (const k in texts) s[k] = $(texts[k]).value;
+  for (const k in ticks) s[k] = $(ticks[k]).checked;
+  const floor = Number($("floor").value);
+  if ($("floor").value !== "" && Number.isSafeInteger(floor) && floor >= 0) s.floor_gib = floor;
+  return s;
+}
+
+function list(at, facts) {
+  at.replaceChildren(...facts.flatMap(f => {
+    const name = document.createElement("dt"), value = document.createElement("dd");
+    name.textContent = f.name;
+    value.textContent = f.value;
+    return [name, value];
+  }));
+}
+
+// Made anew only when it changed, so that a button keeps the focus.
+function nearby(v) {
+  const near = v.nearby, open = !v.pairing.code && !v.pairing.busy;
+  $("nearby").hidden = !open;
+  if (!open) return;
+  $("found-here").hidden = !near;
+  $("search").textContent = near ? words.look_again : words.search;
+  $("search").disabled = !!near && near.looking;
+  const found = near ? near.found : [];
+  put($("nearby-text"), !near ? words.search_hint : near.looking ? words.looking : found.length ? "" : words.none_here);
+  const now = JSON.stringify(found);
+  if (now === shown) return;
+  shown = now;
+  $("found").replaceChildren(...found.map(f => {
+    const button = document.createElement("button"), address = document.createElement("span");
+    button.type = "button";
+    address.textContent = f.address;
+    button.append(f.name, address);
+    button.addEventListener("click", () => { $("address").value = f.address; $("pair").disabled = false; $("pair").focus(); });
+    return button;
+  }));
+}
+
+function draw() {
+  const v = view;
+  $("said").textContent = v.status.text;
+  $("dot").className = v.status.tone;
+  put($("detail"), v.status.detail);
+  $("again").hidden = !v.try_again;
+
+  $("connect").hidden = v.screen !== "connect";
+  $("folder").hidden = v.screen !== "scratch";
+  $("settings").hidden = v.screen !== "settings";
+  if (screen !== v.screen) {
+    screen = v.screen;
+    document.querySelector("main").scrollTop = 0;
+    if (screen === "connect") $("address").focus();
+  }
+
+  put($("step1"), v.first ? fill(words.step, "step", "1") : "");
+  put($("step2"), fill(words.step, "step", "2"));
+  $("here").hidden = !v.scryer_here;
+  const { busy, code, failed } = v.pairing;
+  $("ask").hidden = !!code;
+  $("approve").hidden = !code;
+  if (code) {
+    if ($("code").textContent !== code.digits) $("code").textContent = code.digits;
+    $("points").textContent = fill(words.points_to, "address", code.address);
+    $("plain").hidden = !code.plain;
+  }
+  put($("pair-failed"), failed);
+  $("pair").hidden = !!code;
+  $("pair").textContent = busy || words.connect;
+  $("pair").disabled = !!busy || !$("address").value.trim();
+  $("address").disabled = !!busy;
+  $("back").hidden = busy || code ? !v.pairing.stops : v.first;
+  nearby(v);
+
+  if (v.settings && v.reading !== reading) {
+    // A folder chosen before the settings were read is kept.
+    const chosen = reading < 0 && dirty ? $("scratch").value : null;
+    if (!dirty || reading < 0) show(v.settings);
+    if (chosen !== null) $("scratch").value = chosen;
+    reading = v.reading;
+  }
+  if (v.picked && v.pick !== pick) {
+    pick = v.pick;
+    $("first-scratch").value = $("scratch").value = v.picked;
+    dirty = true;
+  }
+  const folder = v.screen === "scratch" ? $("first-scratch").value : $("scratch").value;
+  for (const at of all(".room")) at.textContent = v.room && v.room.folder === folder ? v.room.text : "\u00a0";
+  for (const at of all(".save-failed")) put(at, v.save.failed);
+  $("finish").disabled = v.save.busy || !v.settings;
+  // Until the settings are read there is nothing of them to show or change
+  // but the folder, which may be what keeps the worker from starting.
+  for (const at of all(".known")) at.hidden = !v.settings;
+  $("disc-settings").hidden = !v.settings || !$("optical").checked;
+
+  put($("makemkv-state"), v.makemkv && v.makemkv.text);
+  $("get-makemkv").hidden = !!(v.makemkv && v.makemkv.found);
+  $("key").disabled = $("save-key").disabled = !v.key_taken || v.key.busy;
+  $("remove-key").hidden = !v.key_held;
+  put($("key-state"), v.key_taken ? (v.key_held ? words.key_held : "") : words.key_not_taken);
+  put($("key-failed"), v.key.failed);
+
+  $("update-mode").value = v.update_mode;
+  put($("update-text"), v.update.text);
+  $("update-text").className = v.update.failed ? "failed" : "hint";
+  put($("update"), v.update.button);
+  $("releases").hidden = !v.update.releases;
+  $("update-row").hidden = !v.update.button && !v.update.releases;
+  list($("about"), v.about);
+  put($("nothing-detected"), v.detected.nothing);
+  list($("detected"), v.detected.found || []);
+  $("detected").hidden = !v.detected.found;
+  put($("hardware-hint"), v.settings && v.hardware_hint);
+
+  const settings = v.screen === "settings";
+  $("save").hidden = $("cancel").hidden = !settings || !dirty;
+  $("save").disabled = v.save.busy;
+  $("restart").hidden = dirty || !v.restart_needed;
+  const text = dirty ? v.save.failed || "" : v.restart_needed ? words.restart_text : "";
+  $("foot-text").textContent = text;
+  $("foot-text").className = dirty && v.save.failed ? "failed" : "";
+  $("foot").hidden = !settings || (!dirty && !v.restart_needed);
+  document.querySelector("main").className = $("foot").hidden ? "" : "under";
+}
+
+window.receive = v => {
+  if (v.words) {
+    words = v.words;
+    for (const at of all("[data-w]")) at.textContent = words[at.dataset.w];
+    $("update-mode").setAttribute("aria-label", words.updates);
+  }
+  if (!words) return;
+  // What was sent off is saved; what was typed since is not lost, because
+  // the button that sends it is off meanwhile.
+  if (view && view.save.busy && !v.save.busy && v.save.done) dirty = false;
+  view = v;
+  draw();
+};
+if (window.chrome && chrome.webview) chrome.webview.addEventListener("message", e => window.receive(e.data));
+
+const on = (id, f) => $(id).addEventListener("click", f);
+const pair = () => { if (!$("pair").disabled) send({ do: "pair", address: $("address").value }); };
+$("address").addEventListener("input", () => { $("pair").disabled = !$("address").value.trim(); });
+$("address").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) pair(); });
+on("pair", pair);
+on("search", () => send({ do: "search" }));
+on("back", () => send({ do: view.pairing.busy || view.pairing.code ? "cancel_pairing" : "back" }));
+on("reconnect", () => send({ do: "reconnect" }));
+on("again", () => send({ do: "restart" }));
+on("restart", () => send({ do: "restart" }));
+on("finish", () => { dirty = false; send({ do: "finish", scratch: $("first-scratch").value }); });
+on("save", () => send({ do: "save", settings: read() }));
+on("cancel", () => { dirty = false; if (view.settings) show(view.settings); else $("scratch").value = ""; draw(); });
+on("update", () => send({ do: "update" }));
+on("releases", () => send({ do: "releases" }));
+on("get-makemkv", () => send({ do: "get_makemkv" }));
+on("save-key", () => {
+  const key = $("key").value;
+  $("key").value = "";
+  if (key) send({ do: "save_key", key });
+});
+on("remove-key", () => send({ do: "remove_key" }));
+$("update-mode").addEventListener("change", () => send({ do: "update_mode", mode: $("update-mode").value }));
+for (const at of all(".pick")) at.addEventListener("click", () => {
+  send({ do: "pick", from: screen === "scratch" ? $("first-scratch").value : $("scratch").value });
+});
+$("settings").addEventListener("input", e => {
+  if (e.target.id === "update-mode" || e.target.id === "key") return;
+  dirty = true;
+  draw();
+});
+send({ do: "ready" });
+</script>
+</body>
+</html>

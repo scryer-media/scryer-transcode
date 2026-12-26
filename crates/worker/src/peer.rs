@@ -91,9 +91,21 @@ fn linux_inode(table: &str, port: u16, peer: SocketAddrV4) -> Option<u64> {
 mod imp {
     use super::*;
 
+    /// Times the table is read before a connection counts as not found.
+    const TABLE_READS: usize = 4;
+
+    /// The kernel writes the table out over several reads and takes no
+    /// snapshot of it: while other connections open and close, one that is
+    /// established can be left out of a read. The connection asked about
+    /// was just accepted, so a table without it is read again.
     fn inode(port: u16, peer: SocketAddrV4) -> Result<u64, Verdict> {
-        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return Err(Verdict::Unavailable) };
-        linux_inode(&table, port, peer).ok_or(Verdict::NotFound)
+        for _ in 0..TABLE_READS {
+            let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else { return Err(Verdict::Unavailable) };
+            if let Some(inode) = linux_inode(&table, port, peer) {
+                return Ok(inode);
+            }
+        }
+        Err(Verdict::NotFound)
     }
 
     fn holds(pid: u32, want: &str) -> bool {

@@ -28,6 +28,7 @@ use super::*;
 use scryer_transcode_command::{ReaderKind, TitleRead};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
 use scryer_transcode_link::titles::{self, TitleOutcome, TitleResult};
+use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
@@ -62,6 +63,12 @@ struct Progress {
     last: Option<u32>,
 }
 
+/// The bytes read of all `total` requested, with `before` of titles already
+/// ended and `done` of the one being read.
+fn read_of_all(before: u64, done: u64, total: u64) -> u64 {
+    before.saturating_add(done).min(total)
+}
+
 impl Worker {
     /// A `disc_title_scan` pass: MakeMKV's scan, sent in the report.
     pub(super) async fn scan_titles(self: &Arc<Self>, h: &HeldJob, run: u32, dir: &Path, report: &mut PassReport) -> PassEnd {
@@ -83,7 +90,7 @@ impl Worker {
         let cause = why.as_ref().filter(|_| end != PassEnd::PassDone).map(Why::cause);
         report.tried.push(ReaderAttempt::new(kind, end).because(cause));
         if end != PassEnd::PassDone {
-            self.log_why(h, run, LOG, reader_line(kind, end, why.as_ref(), None), report);
+            self.log_why(h, run, LOG, Level::Warn, reader_line(kind, end, why.as_ref(), None), report);
             report.reader = None;
             report.title_scan = None;
         }
@@ -117,7 +124,7 @@ impl Worker {
                     Some(end)
                 }
                 Ok(()) if reading.complete() => {
-                    let why = Why::Damage { known: 0, bytes: 0, unknown: kept.len() };
+                    let why = Why::Unvouched { count: kept.len() };
                     self.ended_without_reader(h, run, LOG, PassEnd::PassDiscUnreadable, why, report);
                     Some(PassEnd::PassDiscUnreadable)
                 }
@@ -153,14 +160,15 @@ impl Worker {
             // titles not sent, else what was sent and cannot be vouched for.
             cause = why.as_ref().map(Why::cause).or_else(|| unsent.as_ref().map(|u| u.cause(read.titles.len())));
             if why.is_none() && end == PassEnd::PassDiscUnreadable {
-                why = Some(Why::Damage { known: 0, bytes: 0, unknown: report.unreadable.len() });
+                why = Some(Why::Unvouched { count: report.unreadable.len() });
             }
             cause = cause.or_else(|| why.as_ref().map(Why::cause));
             let mut line = reader_line(kind, end, why.as_ref(), Some(Read { done: progress.read, of: progress.total }));
             if let Some(unsent) = &unsent {
                 line.push_str(&format!("; {}", unsent.line(read.titles.len())));
             }
-            self.log_why(h, run, LOG, line, report);
+            let level = why.as_ref().map_or(Level::Warn, Why::level);
+            self.log_why(h, run, LOG, level, line, report);
         }
         let mut attempt = ReaderAttempt::new(kind, end).because(cause);
         // With a title it was asked to read; else it only scanned the disc.
@@ -178,24 +186,30 @@ impl Worker {
         let inv = self.inventory.clone().ok_or(PassEnd::PassReaderUnavailable)?;
         let (checked, held) = (inv.clone(), source.clone());
         let steps = Arc::new(AtomicU64::new(0));
-        let counted = steps.clone();
+        let (counted, noted) = (steps.clone(), self.navigation_noted(h, run, LOG));
         let work = Work::blocking(move |stop| {
-            checked.prepare_titles(&held, || {
+            let looked = || {
                 counted.fetch_add(1, Ordering::Relaxed);
                 stop.is_cancelled()
-            })
+            };
+            checked.prepare_titles(&held, looked, noted)
         });
         let (target, format) = self
             .supervise_work(h, "the drive's check before its title read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
             .await
+            .map_err(Unread::from)
             .flatten()
-            .inspect_err(|end| self.ended_without_reader(h, run, LOG, *end, Why::DriveCheck { end: *end }, report))?;
+            .map_err(|unread| {
+                let end = unread.end;
+                self.ended_without_reader(h, run, LOG, end, Why::DriveCheck(unread), report);
+                end
+            })?;
         let reader = inv.title_reader().filter(|r| r.reads(format));
         let Some(reader) = reader else {
             // A DVD, a disc of unknown format, or no MakeMKV: never another
             // reader instead.
             let (kind, end, why) = (ReaderKind::MakeMkv, PassEnd::PassReaderUnavailable, Why::NotStarted);
-            self.log_why(h, run, LOG, reader_line(kind, end, Some(&why), None), report);
+            self.log_why(h, run, LOG, Level::Warn, reader_line(kind, end, Some(&why), None), report);
             report.tried.push(ReaderAttempt::new(kind, end).because(Some(why.cause())));
             return Err(end);
         };
@@ -277,7 +291,7 @@ impl Worker {
             .map(|(_, index)| index)
             .last();
         if progress.last.is_some() {
-            let _ = h.reader.begin(run, progress.total);
+            let _ = h.reader.begin(run, p.reader.kind(), progress.total);
         }
         let mut stopped: Option<PassEnd> = None;
         for (index, (request, mapping)) in read.titles.iter().zip(mapped).enumerate() {
@@ -312,7 +326,7 @@ impl Worker {
                                     // No title after it is read. One that did
                                     // not stop in time may still run.
                                     if !matches!(end, PassEnd::PassCancelled | PassEnd::PassStopTimedOut) {
-                                        h.reader.finished();
+                                        h.reader.finished(None);
                                     }
                                     stopped = Some(end);
                                 }
@@ -394,13 +408,14 @@ impl Worker {
     ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
         let (events, mut received) = events();
         let (reader, target, scan, folder) = (p.reader.clone(), p.target.clone(), scan.clone(), into.to_path_buf());
-        let ends = (progress.last == Some(index)).then(|| h.reader.clone());
+        let ends = (progress.last == Some(index)).then(|| (h.reader.clone(), received.newest()));
+        let (before, total) = (progress.before, progress.total);
         let work = Work::task(move |stop| {
             let read = reader.read(&target, &scan, title, &folder, max_bytes, events, stop);
             async move {
                 let copy = read.await;
-                if let Some(reader) = ends {
-                    reader.finished();
+                if let Some((reader, newest)) = ends {
+                    reader.finished(newest.progress().map(|(done, _)| (read_of_all(before, done, total), total)));
                 }
                 copy
             }
@@ -513,7 +528,7 @@ impl Worker {
             }
             ReaderEvent::Progress { bytes_done, .. } => {
                 done.fetch_max(bytes_done, Ordering::Relaxed);
-                let read = progress.before.saturating_add(bytes_done).min(progress.total);
+                let read = read_of_all(progress.before, bytes_done, progress.total);
                 progress.read = progress.read.max(read);
                 h.reader.read(read, progress.total);
             }

@@ -101,6 +101,13 @@ pub enum Event {
         target: Target,
         offset: u64,
     },
+    /// A chunk arrived while chunks are held ([`TestCore::hold_chunks`]); it
+    /// is taken once they are released.
+    ChunkHeld {
+        job: String,
+        target: Target,
+        index: u32,
+    },
     /// An upload's finish is being checked while finishes are held
     /// ([`TestCore::hold_finishes`]).
     FinishHeld {
@@ -247,6 +254,10 @@ struct Shared {
     /// Hold one job's uploads, or all of them for an empty id.
     hold_blocks: tokio::sync::watch::Sender<Option<String>>,
     hold_finishes: tokio::sync::watch::Sender<bool>,
+    hold_chunks: tokio::sync::watch::Sender<bool>,
+    /// Requests that send a chunk and are not done with, whether or not the
+    /// worker still waits for them.
+    chunks_open: tokio::sync::watch::Sender<usize>,
     /// Announced key files by id, and whether to serve their first byte
     /// changed.
     key_files: Mutex<HashMap<String, Bytes>>,
@@ -315,6 +326,8 @@ impl TestCore {
             corrupt_digest: Default::default(),
             hold_blocks: tokio::sync::watch::channel(None).0,
             hold_finishes: tokio::sync::watch::channel(false).0,
+            hold_chunks: tokio::sync::watch::channel(false).0,
+            chunks_open: tokio::sync::watch::channel(0).0,
             key_files: Default::default(),
             corrupt_key_files: Default::default(),
             chunks: Mutex::new(Arc::new(ChunkStore::open(crate::fixture::temp("core-chunks"))?)),
@@ -416,6 +429,16 @@ impl TestCore {
         std::mem::take(&mut *self.shared.chunks_seen.lock().unwrap())
     }
 
+    /// Until this core is done with every chunk that was sent to it. A worker
+    /// that gives an upload up cancels the chunks it has on their way, and one
+    /// that arrived whole is still taken after that: the report of the pass can
+    /// come first. Requests are taken in the order they came, so whoever has
+    /// seen a later check-in of the same connection waits for all of them.
+    pub async fn chunks_settled(&self) {
+        // `self` holds the sender, so the wait cannot fail.
+        let _ = self.shared.chunks_open.subscribe().wait_for(|open| *open == 0).await;
+    }
+
     /// Lose everything held of `read`, as a core without its store.
     pub fn forget_read(&self, read: ReadId) -> std::io::Result<()> {
         self.shared.chunks().forget(read)
@@ -480,6 +503,12 @@ impl TestCore {
         self.shared.hold_finishes.send_replace(on);
     }
 
+    /// Hold every chunk that arrives from now on before it is taken (each is
+    /// announced as an [`Event::ChunkHeld`]), or let them go on.
+    pub fn hold_chunks(&self, on: bool) {
+        self.shared.hold_chunks.send_replace(on);
+    }
+
     /// Source reads served so far.
     pub fn reads(&self) -> u64 {
         self.shared.reads.load(Ordering::Relaxed)
@@ -528,8 +557,13 @@ impl TestCore {
                 }
             }
             Push::Pass { job, run, spec, resume, .. } if spec.kind.is_drive() => {
+                // What the pages of the disc's menu may add to the job.
+                let pages = {
+                    let checkin = self.shared.checkin.lock().unwrap();
+                    checkin.as_ref().and_then(|c| c.optical.as_ref()).map_or(0, scryer_transcode_link::accept::menu_pages_room)
+                };
                 if let Some(read) = &spec.disc_read {
-                    let output_budget = read.files.iter().map(|f| f.length).sum();
+                    let output_budget = read.files.iter().map(|f| f.length).sum::<u64>() + pages;
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
@@ -539,25 +573,24 @@ impl TestCore {
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: 0 });
                 }
                 if let Some(read) = &spec.title_read {
-                    let output_budget = read.titles.iter().map(|t| t.max_bytes).sum();
+                    let output_budget = read.titles.iter().map(|t| t.max_bytes).sum::<u64>() + pages;
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
                 if spec.kind == scryer_transcode_command::PassKind::DiscMenuClips {
                     self.shared.end_job(&worker, job);
-                    let output_budget = scryer_transcode_link::menu_clips::MAX_MENU_CLIPS_BYTES;
-                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: pages });
                 }
                 let c = self.shared.checkin.lock().unwrap();
                 // A read that stays with the worker sends nothing but its report.
                 if let Some(resume) = resume.filter(|r| !r.hold) {
                     let fingerprint = self.shared.discs.lock().unwrap().get(job).copied();
                     let read = fingerprint.and_then(|f| ReadId::of(&f, spec)).ok_or_else(|| anyhow::anyhow!("no disc to resume"))?;
-                    let optical = c.as_ref().and_then(|c| c.optical.as_ref());
+                    let offered = c.as_ref().and_then(|c| Some((c.optical.as_ref()?, &c.ffmpeg)));
                     let leases = &self.shared.leases;
-                    let granted = optical.is_some_and(|o| match resume.menu_first {
-                        true => leases.allow_menu_first_read(&worker, job, *run, spec, o),
-                        false => leases.allow_resumed_read(&worker, job, *run, spec, o),
+                    let granted = offered.is_some_and(|(o, ffmpeg)| match resume.menu_first {
+                        true => leases.allow_menu_first_read(&worker, job, *run, spec, o, ffmpeg),
+                        false => leases.allow_resumed_read(&worker, job, *run, spec, o, ffmpeg),
                     });
                     anyhow::ensure!(granted, "resumed read was not granted");
                     self.shared.disc_reads.lock().unwrap().insert((job.clone(), *run), read);
@@ -576,7 +609,10 @@ impl TestCore {
             }
             Push::Pass { job, run, spec, .. } => {
                 match spec.kind {
-                    scryer_transcode_command::PassKind::TitleBuild => self.shared.leases.allow_title_build(&worker, job, *run),
+                    scryer_transcode_command::PassKind::TitleBuild => {
+                        let c = self.shared.checkin.lock().unwrap();
+                        c.as_ref().is_some_and(|c| self.shared.leases.allow_title_build(&worker, job, *run, &c.ffmpeg))
+                    }
                     _ => self.shared.leases.allow_run(&worker, job, *run),
                 };
             }
@@ -727,6 +763,22 @@ impl Shared {
     }
 }
 
+/// A chunk's request, open until this is dropped.
+struct OpenChunk(Arc<Shared>);
+
+impl OpenChunk {
+    fn new(core: Arc<Shared>) -> Self {
+        core.chunks_open.send_modify(|open| *open += 1);
+        Self(core)
+    }
+}
+
+impl Drop for OpenChunk {
+    fn drop(&mut self) {
+        self.0.chunks_open.send_modify(|open| *open -= 1);
+    }
+}
+
 impl Handler for Shared {
     fn opened(&self, accepted: &Accepted, _peer: &str, closer: Closer) {
         *self.worker.lock().unwrap() = Some(accepted.worker_id.clone());
@@ -736,7 +788,11 @@ impl Handler for Shared {
     }
 
     fn request(self: Arc<Self>, who: Arc<Accepted>, req: http::Request<h2::RecvStream>, respond: SendResponse<Bytes>) -> BoxFuture {
+        // Counted here, in the order the requests came, and not in the task.
+        let path = req.uri().path_and_query().map_or("", |p| p.as_str());
+        let chunk = matches!(Route::parse(req.method().as_str(), path), Ok(Route::UploadChunk { .. })).then(|| OpenChunk::new(self.clone()));
         Box::pin(async move {
+            let _chunk = chunk;
             let _ = request(self, who, req, respond).await;
         })
     }
@@ -1070,6 +1126,10 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             let (Some(hash), Some((read, index))) = (chunk_hash, s.read_of(file.upload().job(), file.upload().target())) else {
                 return status(&mut respond, 400, Some("TESTCORE_MALFORMED"));
             };
+            if *s.hold_chunks.borrow() {
+                let _ = s.events.send(Event::ChunkHeld { job: file.upload().job().to_string(), target: file.upload().target(), index: chunk }).await;
+                let _ = s.hold_chunks.subscribe().wait_for(|held| !held).await;
+            }
             let mut fuse = s.chunk_fuse.lock().await;
             if matches!(&*fuse, Fuse::Lost(lost) if Arc::ptr_eq(lost, &who)) {
                 return Ok(());

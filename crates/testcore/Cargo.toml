@@ -3,7 +3,7 @@ name = "scryer-transcode-testcore"
 description = "A reference accepting side and pass composer, for testing the worker end to end."
 version.workspace = true
 edition.workspace = true
-# opus1 needs 1.98; the link crate keeps the workspace's.
+# opus1 needs 1.98; the link crate 1.97.1.
 rust-version = "1.98"
 publish.workspace = true
 license.workspace = true

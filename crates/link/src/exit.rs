@@ -31,8 +31,76 @@ pub const SCRATCH_UNUSABLE: u8 = 4;
 /// Another worker process holds the scratch folder.
 pub const SCRATCH_LOCKED: u8 = 5;
 
+/// The worker has no enrolment and was given none: it waits for an operator,
+/// and starting it again changes nothing.
+pub const NOT_ENROLLED: u8 = 6;
+/// The core refused the worker with a decision that dialling again does not
+/// change (its enrolment string is used or expired, its record is revoked or
+/// unknown): it needs a new enrolment string.
+pub const REFUSED: u8 = 7;
+/// The core that answered is not the one the worker is enrolled with, so the
+/// worker did not go on: its address or its enrolment is wrong.
+pub const CORE_NOT_TRUSTED: u8 = 8;
+
 /// Every code above.
-pub const ALL: &[u8] = &[FAILURE, USAGE, STATE_UNUSABLE, SCRATCH_UNUSABLE, SCRATCH_LOCKED];
+pub const ALL: &[u8] = &[FAILURE, USAGE, STATE_UNUSABLE, SCRATCH_UNUSABLE, SCRATCH_LOCKED, NOT_ENROLLED, REFUSED, CORE_NOT_TRUSTED];
+
+/// Why a worker ended, for the program that started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExitReason {
+    /// It ended normally.
+    Ended,
+    /// See [`FAILURE`].
+    Failure,
+    /// See [`USAGE`].
+    Usage,
+    /// See [`STATE_UNUSABLE`].
+    StateUnusable,
+    /// See [`SCRATCH_UNUSABLE`].
+    ScratchUnusable,
+    /// See [`SCRATCH_LOCKED`].
+    ScratchLocked,
+    /// See [`NOT_ENROLLED`].
+    NotEnrolled,
+    /// See [`REFUSED`].
+    Refused,
+    /// See [`CORE_NOT_TRUSTED`].
+    CoreNotTrusted,
+}
+
+impl ExitReason {
+    pub const ALL: &[Self] = &[
+        Self::Ended,
+        Self::Failure,
+        Self::Usage,
+        Self::StateUnusable,
+        Self::ScratchUnusable,
+        Self::ScratchLocked,
+        Self::NotEnrolled,
+        Self::Refused,
+        Self::CoreNotTrusted,
+    ];
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Ended => 0,
+            Self::Failure => FAILURE,
+            Self::Usage => USAGE,
+            Self::StateUnusable => STATE_UNUSABLE,
+            Self::ScratchUnusable => SCRATCH_UNUSABLE,
+            Self::ScratchLocked => SCRATCH_LOCKED,
+            Self::NotEnrolled => NOT_ENROLLED,
+            Self::Refused => REFUSED,
+            Self::CoreNotTrusted => CORE_NOT_TRUSTED,
+        }
+    }
+
+    /// The reason a process's exit code names; `None` for a code this build
+    /// does not know: a newer worker's, or not the worker's at all.
+    pub fn from_code(code: i32) -> Option<Self> {
+        Self::ALL.iter().copied().find(|r| i32::from(r.code()) == code)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -44,6 +112,18 @@ mod tests {
         for &code in ALL {
             assert!(seen.insert(code), "{code} twice");
             assert!((1..126).contains(&code), "{code}");
+        }
+    }
+
+    #[test]
+    fn every_code_names_its_reason_and_an_unknown_one_names_none() {
+        for reason in ExitReason::ALL {
+            assert_eq!(ExitReason::from_code(reason.code().into()), Some(*reason));
+        }
+        // The ordinary end is the one reason with no code in `ALL`.
+        assert_eq!(ExitReason::ALL.iter().map(|r| r.code()).filter(|c| *c != 0).collect::<Vec<_>>(), ALL);
+        for unknown in [ALL.len() as i32 + 1, 127, 137, 256 + i32::from(REFUSED), -1] {
+            assert_eq!(ExitReason::from_code(unknown), None, "{unknown}");
         }
     }
 }

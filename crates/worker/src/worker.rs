@@ -52,6 +52,7 @@ use scryer_transcode_link::checkin::{
     WriteTest,
 };
 use scryer_transcode_link::chunks::Resume;
+use scryer_transcode_link::control::RefusalCode;
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
@@ -60,6 +61,7 @@ use scryer_transcode_link::kept::KeptSource;
 use scryer_transcode_link::kept_title::{KeptTitle, TitleUse};
 use scryer_transcode_link::log::{Level, RateGate};
 use scryer_transcode_link::mapped::{MappedFault, MappedSource};
+use scryer_transcode_link::menu_pages::DiscLanguage;
 use scryer_transcode_link::messages::{
     CrcAnswer, CrcQuery, DriveSource, EjectRefusal, FfmpegIdentity, JobRefusal, Notice, PROGRESS_NOTICE_EVERY_SECS, PassEnd, PassReport, PassSpec,
     PrefetchUnit, Push, PushReader, Ran, SourceMode, SourceUse, TRIAL_CANCELLED, TRIAL_WORKER_BUSY, TRIAL_WORKER_UNABLE, encode_notice,
@@ -86,16 +88,36 @@ pub enum StartFailure {
     StateUnusable,
     ScratchUnusable,
     ScratchLocked,
+    /// No enrolment is saved and none was given.
+    NotEnrolled,
+    /// The core refused this worker, and dialling again changes nothing.
+    Refused,
+    /// The core is not the one this worker is enrolled with.
+    CoreNotTrusted,
 }
 
 impl StartFailure {
     /// The exit code for it.
     pub fn exit_code(self) -> u8 {
-        use scryer_transcode_link::exit;
+        use scryer_transcode_link::exit::ExitReason;
         match self {
-            Self::StateUnusable => exit::STATE_UNUSABLE,
-            Self::ScratchUnusable => exit::SCRATCH_UNUSABLE,
-            Self::ScratchLocked => exit::SCRATCH_LOCKED,
+            Self::StateUnusable => ExitReason::StateUnusable,
+            Self::ScratchUnusable => ExitReason::ScratchUnusable,
+            Self::ScratchLocked => ExitReason::ScratchLocked,
+            Self::NotEnrolled => ExitReason::NotEnrolled,
+            Self::Refused => ExitReason::Refused,
+            Self::CoreNotTrusted => ExitReason::CoreNotTrusted,
+        }
+        .code()
+    }
+
+    /// `e`, marked with how it ends the worker when the link says dialling
+    /// again changes nothing.
+    fn mark_final(e: anyhow::Error) -> anyhow::Error {
+        match e.downcast_ref::<LinkError>().map(LinkError::kind).filter(|k| k.is_final()) {
+            Some(k) if k.is_refusal_code() => e.context(Self::Refused),
+            Some(_) => e.context(Self::CoreNotTrusted),
+            None => e,
         }
     }
 
@@ -111,6 +133,9 @@ impl std::fmt::Display for StartFailure {
             Self::StateUnusable => "state folder",
             Self::ScratchUnusable => "scratch folder",
             Self::ScratchLocked => "the scratch folder is in use by another worker process",
+            Self::NotEnrolled => "not enrolled: give the enrolment string from the core",
+            Self::Refused => "the core refused this worker",
+            Self::CoreNotTrusted => "the core is not the one this worker is enrolled with",
         })
     }
 }
@@ -130,6 +155,7 @@ use crate::panicguard::{self, Outcome, PanicInfo};
 use crate::probe::{self, Probed};
 use crate::state::{self, JobLedger};
 use crate::sysinfo;
+use control::{Phase, Presents};
 use kept_source::KeptRead;
 use kept_title::{SideOutput, TitleWork};
 use reading::Reading;
@@ -160,13 +186,17 @@ const NOTICE_QUEUE: usize = 16;
 /// Largest CRC answer: 16 MiB of JSON covers far more units than any source.
 const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
+mod control;
 mod early;
 mod in_tree;
+mod java_menu;
 mod kept;
 mod kept_source;
 mod kept_title;
 mod keys;
-mod makemkv_key;
+pub(crate) mod makemkv_key;
+mod menu_pages;
+mod menu_work;
 mod optical;
 mod read;
 mod reader_progress;
@@ -214,6 +244,44 @@ impl JobSource {
             Self::Kept { title, .. } => title.as_ref(),
             Self::File(_) | Self::Drive(_) => None,
         }
+    }
+}
+
+/// The report of a pass that ends so and has done nothing yet.
+fn unfinished(end: PassEnd) -> PassReport {
+    PassReport {
+        end,
+        detail: String::new(),
+        exit_code: None,
+        wall_ms: 0,
+        peak_scratch_bytes: 0,
+        cache: Default::default(),
+        problems: vec![],
+        guard: None,
+        guard_filter: None,
+        guard_stream: None,
+        source: None,
+        attachments: None,
+        ran: None,
+        fault: None,
+        hashes_unverified: false,
+        carried: None,
+        fields: None,
+        reader: None,
+        tried: vec![],
+        read_cause: None,
+        navigation_fault: None,
+        unreadable: vec![],
+        title_scan: None,
+        menu_text: None,
+        titles: vec![],
+        kept: None,
+        accepted: vec![],
+        menu_clips: None,
+        menu_pages: None,
+        title: None,
+        phases: vec![],
+        evidence: None,
     }
 }
 
@@ -279,6 +347,18 @@ impl HeldJobs {
         self.by_resource.get(self.resource_of.get(job)?).cloned()
     }
 
+    /// Move `h` from the key `from` to `to`. `false` when it is not held
+    /// under `from`.
+    fn rekey(&mut self, h: &Arc<HeldJob>, to: String, from: &str) -> bool {
+        if !self.by_resource.get(from).is_some_and(|holder| Arc::ptr_eq(holder, h)) {
+            return false;
+        }
+        self.by_resource.remove(from);
+        self.resource_of.insert(h.job.clone(), to.clone());
+        self.by_resource.insert(to, h.clone());
+        true
+    }
+
     fn states(&self) -> (JobState, Vec<JobState>) {
         let mut encoder = JobState::Idle;
         let mut jobs = Vec::with_capacity(self.by_resource.len());
@@ -317,9 +397,17 @@ pub struct Worker {
     key_set: Mutex<Option<keys::KeySet>>,
     /// The names of the key files verified in this process.
     key_verified: Mutex<HashSet<String>>,
-    /// The worker's MakeMKV home holding a key it wrote, given to the
-    /// MakeMKV reader.
+    /// The worker's MakeMKV home holding a key it wrote, or the registry
+    /// that does, given to the MakeMKV reader.
     makemkv_keyed: scryer_transcode_optical::reader::makemkv::KeyHome,
+    /// The key in the account's registry, where MakeMKV takes it from there.
+    makemkv_registry: Option<Arc<makemkv_key::RegistryKey>>,
+    /// The worker's own MakeMKV key: its configuration's, or the one given
+    /// over the control channel.
+    makemkv_own: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
+    /// Held while a key is given to MakeMKV or taken back: Scryer's and one
+    /// from the control channel may come at the same time.
+    makemkv_settling: tokio::sync::Mutex<()>,
     /// The MakeMKV key Scryer handed, while it is taken.
     makemkv_handed: Mutex<Option<scryer_transcode_link::keys::MakeMkvKey>>,
     /// The last MakeMKV key push not yet taken (`Some(None)` a
@@ -357,6 +445,8 @@ pub struct Worker {
     queue_rx: Mutex<Option<mpsc::Receiver<(Push, Bytes)>>>,
     /// Pass tasks still running (their report included).
     passes: watch::Sender<usize>,
+    /// What a program on this machine told the worker, and what it is told.
+    control: control::Control,
     shutdown: CancellationToken,
     /// The spellings of the operator's scratch root; a mapped source inside
     /// it is never read.
@@ -552,6 +642,13 @@ impl Worker {
             Err(e) => log.warn("worker::state", format!("the job ledger could not be saved: {e:#}")),
         }
         m::parked_jobs().set((ledger.parked.len() + ledger.unlisted.len()) as i64);
+        // A pause that cannot be read is kept: the worker says it is paused,
+        // and a resume ends it.
+        let paused = cfg.control.is_some()
+            && state::load_paused(&cfg.state).unwrap_or_else(|e| {
+                log.error("worker::control", format!("whether the worker is paused could not be read; it starts paused: {e:#}"));
+                true
+            });
         let (queue, queue_rx) = mpsc::channel(JOB_QUEUE);
         let now = Instant::now();
         let facts = Facts {
@@ -564,11 +661,21 @@ impl Worker {
             write_at: now,
         };
         let handed_keys = scryer_transcode_optical::reader::freemkv::HandedKeys::default();
-        let makemkv_keyed = scryer_transcode_optical::reader::makemkv::KeyHome::default();
+        let makemkv_registry = match cfg.optical.makemkv_key_place() {
+            makemkv_key::KeyPlace::Registry(store) => Some(Arc::new(makemkv_key::RegistryKey::new(cfg.state.clone(), store))),
+            makemkv_key::KeyPlace::Home | makemkv_key::KeyPlace::Nowhere => None,
+        };
+        let makemkv_keyed = match &makemkv_registry {
+            Some(registry) => scryer_transcode_optical::reader::makemkv::KeyHome::in_registry(registry.clone()),
+            None => scryer_transcode_optical::reader::makemkv::KeyHome::default(),
+        };
         let me = Arc::new(Self {
             inventory: optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed),
             handed_keys,
             makemkv_keyed,
+            makemkv_registry,
+            makemkv_own: Mutex::new(cfg.optical.makemkv_key.clone()),
+            makemkv_settling: tokio::sync::Mutex::default(),
             makemkv_handed: Mutex::new(None),
             makemkv_pending: Mutex::new(None),
             makemkv_key_now: Notify::new(),
@@ -598,6 +705,7 @@ impl Worker {
             queue,
             queue_rx: Mutex::new(Some(queue_rx)),
             passes: watch::channel(0).0,
+            control: control::Control::new(paused),
             shutdown,
             scratch_roots,
             _scratch_lock: lock,
@@ -645,6 +753,7 @@ impl Worker {
             self.rev.fetch_add(1, Ordering::SeqCst);
             self.facts_changed.notify_one();
         }
+        self.control.changed();
     }
 
     fn health_inputs(&self, free: Option<u64>) -> HealthInputs {
@@ -661,6 +770,7 @@ impl Worker {
             clock: *self.clock.locked(),
             source_guard_failed: !self.loopback.guard_ok(),
             probing: f.probed_at.is_none(),
+            paused: self.control.takes_no_job(),
         }
     }
 
@@ -710,22 +820,14 @@ impl Worker {
         }
     }
 
-    /// Whether this worker takes preview passes: its ffmpeg lists what a
-    /// stills pass needs. Independent of disc reading.
-    fn makes_previews(&self, f: &Facts) -> bool {
-        f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.capabilities.makes_previews())
-    }
-
-    /// Whether this worker reads menu text: its ffmpeg is Scryer's build
-    /// with the `ocr` filter, which holds the language data. The pass runs
-    /// on the preview resource; making previews is not needed for it.
-    fn reads_menu_text(&self, f: &Facts) -> bool {
-        f.probed.ffmpeg.as_ref().is_some_and(|x| x.found && x.fork.is_some() && x.capabilities.reads_menu_text())
-    }
-
-    /// Whether it also reads the words painted into a menu page's video.
-    fn reads_menu_frames(&self, f: &Facts) -> bool {
-        self.reads_menu_text(f) && f.probed.ffmpeg.as_ref().is_some_and(|x| x.capabilities.reads_menu_frames())
+    /// Why this worker does not do disc and menu work now: it needs Scryer's
+    /// own ffmpeg ([`Ffmpeg::does_disc_and_menu_work`]).
+    fn disc_work_refusal(&self, f: &Facts) -> Option<JobRefusal> {
+        match &f.probed.ffmpeg {
+            None => Some(JobRefusal::ResourceUnavailable),
+            Some(ffmpeg) if ffmpeg.does_disc_and_menu_work() => None,
+            Some(_) => Some(JobRefusal::FfmpegBuild),
+        }
     }
 
     pub async fn checkin(&self) -> CheckIn {
@@ -747,9 +849,6 @@ impl Worker {
             status,
             pass_fields: scryer_transcode_command::fields::ALL.iter().map(|f| f.to_string()).collect(),
             trials: true,
-            previews: self.makes_previews(&f),
-            menu_text: self.reads_menu_text(&f),
-            menu_frames: self.reads_menu_frames(&f),
             optical: self.drive_status(f.optical.clone()),
             optical_off: self.inventory.is_none(),
             key_files_held: self.key_files_held(),
@@ -758,35 +857,39 @@ impl Worker {
         c
     }
 
-    /// Problems that stop this worker from taking a pass.
+    /// Problems that stop this worker from running a pass of a job it holds.
+    /// A pause is none: the jobs held go on.
     async fn blocking_problems(&self) -> Vec<Problem> {
-        self.status().await.health.into_iter().filter(|p| p.code.blocks_jobs()).collect()
+        self.status().await.health.into_iter().filter(|p| p.code.blocks_jobs() && p.code != ProblemCode::Paused).collect()
     }
 
     /// Enrol if needed, then keep one connection to the core, redialling
     /// with backoff. Returns on shutdown, or with an error when the core
     /// made a decision redialling will not change.
+    ///
+    /// With a control channel neither that decision nor a missing enrolment
+    /// ends it: it waits for an enrolment string from the channel. One that
+    /// comes while a link is up ends that link's session first, and one the
+    /// core does not take leaves the saved enrolment in use.
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         // The stream opens only when the worker dials, after its probes: the
         // core's bound on the hello is never spent on them, and its first
         // check-in already says what the worker runs and which drives it
         // has.
-        self.recheck().await;
+        let controlled = self.cfg.control.is_some();
+        self.control.enter(Phase::Probing);
+        tokio::select! {
+            _ = self.recheck() => {}
+            // The program that runs the worker does not wait for its probes.
+            _ = self.shutdown.cancelled(), if controlled => return Ok(()),
+        }
         if let Some(inv) = &self.inventory {
             self.refresh_inventory(inv).await;
         }
         self.start_loops();
-        let saved = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
-        let (id, mut core, saved_mac) = match saved {
-            Some(s) => (s.id, s.core, s.enrol_mac),
-            None => {
-                let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
-                (id, None, None)
-            }
-        };
+        let state::Saved { id, mut core, enrol_mac: saved_mac } = state::load_or_make(&self.cfg.state).context(StartFailure::StateUnusable)?;
         // A fixed start command can name the enrolment file on every start:
         // the string this worker enrolled with is recognised by its keyed
         // hash and ignored, and a different one is a new enrolment. A new
@@ -795,8 +898,8 @@ impl Worker {
         // worker with the saved enrolment left as it was.
         let given = self.cfg.enrol.as_ref().map(|s| (s, state::enrol_mac(&id, s)));
         let mut pending = match (&core, given) {
-            (None, None) => bail!("not enrolled: give the enrolment string from the core"),
-            (Some(_), None) => None,
+            (None, None) if !controlled => return Err(StartFailure::NotEnrolled.into()),
+            (_, None) => None,
             (Some(_), Some((_, mac))) if saved_mac.as_deref().is_none_or(|m| scryer_transcode_link::crypto::secret_eq(m.as_bytes(), mac.as_bytes())) => {
                 self.log.info("worker::link", "already enrolled with this enrolment string: it is ignored");
                 None
@@ -805,12 +908,10 @@ impl Worker {
                 if core.is_some() {
                     self.log.info("worker::link", "a new enrolment string was given: enrolling again");
                 }
-                Some((Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?, mac))
+                let e = Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?;
+                Some(control::Given::new(e, mac, &self.log))
             }
         };
-        if let Some((e, _)) = &pending {
-            self.log.add_secret(&e.token);
-        }
         let mut backoff = self.cfg.intervals.backoff_min;
         let mut attempt = 0u64;
         let mut dialled = false;
@@ -819,31 +920,65 @@ impl Worker {
                 self.stopping().await;
                 return Ok(());
             }
+            let asked = match self.control.take_enrolment() {
+                None => None,
+                Some(text) => {
+                    let Some(e) = Enrolment::parse(text.expose()) else {
+                        self.control.answer_enrolment(Err(RefusalCode::EnrolmentMalformed.into()));
+                        continue;
+                    };
+                    self.log.info("worker::link", "an enrolment string was given on this machine: enrolling");
+                    (backoff, attempt) = (self.cfg.intervals.backoff_min, 0);
+                    Some(control::Given::new(e, state::enrol_mac(&id, text.expose()), &self.log))
+                }
+            };
+            let is_asked = asked.is_some();
+            let (addr, pin, presents) = match (asked, &pending, &core) {
+                // Used for this one dial, and gone with it.
+                (Some(given), ..) => given.into_dial(self.cfg.core.as_deref()),
+                (None, Some(given), _) => given.clone().into_dial(self.cfg.core.as_deref()),
+                (None, None, Some((public, addr))) => (self.cfg.core.as_ref().unwrap_or(addr).clone(), CorePin::Key(public.clone()), Presents::Key),
+                (None, None, None) if controlled => {
+                    self.control.enter(Phase::NotEnrolled);
+                    tokio::select! {
+                        _ = self.control.enrolment_given() => {}
+                        _ = self.shutdown.cancelled() => {}
+                    }
+                    continue;
+                }
+                (None, None, None) => return Err(StartFailure::NotEnrolled.into()),
+            };
             if dialled {
                 m::link_reconnects().inc();
             }
             dialled = true;
             attempt += 1;
-            let r = match (&pending, &core) {
-                (Some((e, mac)), _) => {
-                    let addr = self.cfg.core.clone().unwrap_or_else(|| e.address.clone());
-                    self.dial(&addr, &id, &CorePin::Fingerprint(e.fingerprint.clone()), Some((&e.token, mac))).await
+            self.control.dialling(&addr);
+            let r = self.dial(&addr, &id, &pin, presents).await;
+            if let Err(e) = &r {
+                self.control.link_failed(e);
+            }
+            if is_asked {
+                if self.control.enrolment_unanswered() {
+                    let refusal = control::enrolment_failed(&r);
+                    self.log.with(
+                        Level::Warn,
+                        "worker::link",
+                        "the enrolment string given on this machine did not enrol the worker",
+                        vec![("code".into(), r.as_ref().err().map_or(ErrorKind::Io, control::kind_of).code().into())],
+                    );
+                    self.control.answer_enrolment(Err(refusal));
+                    continue;
                 }
-                (None, Some((public, addr))) => {
-                    let addr = self.cfg.core.clone().unwrap_or_else(|| addr.clone());
-                    self.dial(&addr, &id, &CorePin::Key(public.clone()), None).await
-                }
-                (None, None) => unreachable!("checked above"),
-            };
-            if let Some((_, mac)) = &pending
+                core = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?.and_then(|s| s.core);
+                pending = None;
+            } else if let Some(given) = &pending
                 && let Some(s) = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?
                 && s.core.is_some()
-                && s.enrolled_with(mac)
+                && s.enrolled_with(&given.mac)
             {
                 core = s.core;
-                if let Some((e, _)) = pending.take() {
-                    self.log.forget_secret(&e.token);
-                }
+                pending = None;
             }
             if self.shutdown.is_cancelled() {
                 self.stopping().await;
@@ -869,8 +1004,21 @@ impl Worker {
                     match le {
                         Some(le) if le.is_final() => {
                             self.log.with(Level::Error, "worker::link", format!("the core refused this worker: {}", le.detail()), fields);
-                            self.stopping().await;
-                            return Err(e);
+                            let failed = StartFailure::mark_final(e);
+                            if !controlled {
+                                self.stopping().await;
+                                return Err(failed);
+                            }
+                            // What another start would do with the string
+                            // given at this one: nothing.
+                            pending = None;
+                            self.control.enter(Phase::Refused(StartFailure::exit_code_of(&failed)));
+                            self.retain(Vec::new()).await;
+                            tokio::select! {
+                                _ = self.control.enrolment_given() => {}
+                                _ = self.shutdown.cancelled() => {}
+                            }
+                            continue;
                         }
                         Some(le) if matches!(le.kind(), ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew) => {
                             wait = self.cfg.intervals.refused_retry;
@@ -891,6 +1039,7 @@ impl Worker {
                     self.stopping().await;
                     return Ok(());
                 }
+                _ = self.control.enrolment_given() => continue,
             }
             backoff = (backoff * 2).min(self.cfg.intervals.backoff_max);
         }
@@ -929,18 +1078,11 @@ impl Worker {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         self.start_loops();
-        let id = match state::load(&self.cfg.state).context(StartFailure::StateUnusable)? {
-            Some(saved) => saved.id,
-            None => {
-                let id = Identity::generate();
-                state::save_key(&self.cfg.state, &id).context(StartFailure::StateUnusable)?;
-                id
-            }
-        };
-        let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Some(""), None).await;
+        let id = state::load_or_make(&self.cfg.state).context(StartFailure::StateUnusable)?.id;
+        let r = self.connect(io, &id, &CorePin::Fingerprint(core.to_string()), Presents::Started).await;
         self.shutdown.cancel();
         self.stopping().await;
-        r.map(|_| ())
+        r.map(|_| ()).map_err(StartFailure::mark_final)
     }
 
     /// At shutdown with no connection up: let the passes end (each reports
@@ -976,36 +1118,32 @@ impl Worker {
 
     /// One connection. `Ok(Some(up))` when a session ran, with how long the
     /// connection was up; `Ok(None)` when the dial ended at shutdown.
-    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, enrol: Option<(&str, &str)>) -> anyhow::Result<Option<Duration>> {
+    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>> {
         let t = &self.cfg.timeouts;
         let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
         let _ = tcp.set_nodelay(true);
-        self.connect(tcp, id, pin, enrol.map(|e| e.0), enrol.map(|e| (addr, e.1))).await
+        self.connect(tcp, id, pin, presents).await
     }
 
-    /// The handshake and one session on `io`. With `save`, the enrolment
-    /// (the address and the enrolment string's hash) is saved once the core
-    /// welcomed the worker.
-    async fn connect<S>(
-        self: &Arc<Self>,
-        io: S,
-        id: &Identity,
-        pin: &CorePin,
-        token: Option<&str>,
-        save: Option<(&str, &str)>,
-    ) -> anyhow::Result<Option<Duration>>
+    /// The handshake and one session on `io`. An enrolment (the address and
+    /// the enrolment string's hash) is saved once the core welcomed the
+    /// worker, and its token dropped.
+    async fn connect<S>(self: &Arc<Self>, io: S, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let t = &self.cfg.timeouts;
         let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: self.cfg.distribution };
         let name = self.cfg.name.as_deref().unwrap_or("");
-        let link =
-            client_handshake(io, id, pin, ClientHello { token, name, facts: &facts }, t.handshake).await.inspect_err(|_| m::handshake_failures().inc())?;
+        let link = client_handshake(io, id, pin, ClientHello { token: presents.token(), name, facts: &facts }, t.handshake)
+            .await
+            .inspect_err(|_| m::handshake_failures().inc())?;
         *self.clock.locked() = Some(link.clock);
-        if let Some((addr, mac)) = save {
-            state::save_core(&self.cfg.state, &link.core_public, addr, mac).context(StartFailure::StateUnusable)?;
+        self.control.linked(link.core_range);
+        if let Some((address, mac)) = presents.spent() {
+            state::save_core(&self.cfg.state, &link.core_public, &address, &mac).context(StartFailure::StateUnusable)?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
+            self.control.answer_enrolment(Ok(()));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));
         }
@@ -1067,11 +1205,13 @@ impl Worker {
         // Held jobs and their passes stay: what they send waits for the next
         // link, and the pass's stall bound ends a pass that cannot go on.
         self.links.set(None);
+        self.control.changed();
         r
     }
 
     async fn session_up(self: &Arc<Self>, link: &Link, session: &CancellationToken) -> anyhow::Result<()> {
         self.links.set(Some(link.clone()));
+        self.control.changed();
         self.retry_key_files();
         let me = self.clone();
         let (l, s) = (link.clone(), session.clone());
@@ -1124,6 +1264,8 @@ impl Worker {
             let chunk = tokio::select! {
                 c = body.data() => c,
                 _ = session.cancelled() => None,
+                // The run loop dials with it once this session has ended.
+                _ = self.control.enrolment_given() => return Ok(()),
                 _ = self.shutdown.cancelled() => {
                     self.wind_down(link, &logs_stop, logs).await;
                     return Ok(());
@@ -1266,37 +1408,7 @@ impl Worker {
     /// Report a pass that did not start: `PassNotHeld`, or `PassRefused`
     /// for a malformed push.
     fn not_started(&self, job: String, run: u32, end: PassEnd) {
-        let report = PassReport {
-            end,
-            detail: String::new(),
-            exit_code: None,
-            wall_ms: 0,
-            peak_scratch_bytes: 0,
-            cache: Default::default(),
-            problems: vec![],
-            guard: None,
-            guard_filter: None,
-            guard_stream: None,
-            source: None,
-            attachments: None,
-            ran: None,
-            fault: None,
-            hashes_unverified: false,
-            carried: None,
-            fields: None,
-            reader: None,
-            tried: vec![],
-            read_cause: None,
-            unreadable: vec![],
-            title_scan: None,
-            menu_text: None,
-            titles: vec![],
-            kept: None,
-            accepted: vec![],
-            menu_clips: None,
-            title: None,
-            phases: vec![],
-        };
+        let report = unfinished(end);
         let Some(link) = self.links.current() else { return };
         tokio::spawn(async move {
             let _ = link.post_json(&Route::Report { job, run }, &report, SMALL_ANSWER).await;
@@ -1319,6 +1431,7 @@ impl Worker {
     fn update_busy(&self, held: &HeldJobs) {
         self.busy.send_replace(held.by_resource.contains_key(ENCODER));
         m::jobs_held().set(held.by_resource.len() as i64);
+        self.control.changed();
     }
 
     fn release_resource(&self, h: &Arc<HeldJob>) {
@@ -1404,11 +1517,7 @@ impl Worker {
             Push::Job { job, handle, size, prefetch, slice_units, resource, drive, kept, title } => {
                 let supported = match drive.as_ref() {
                     None => match resource.as_deref().unwrap_or(ENCODER) {
-                        ENCODER => true,
-                        PREVIEW => {
-                            let f = self.facts.locked();
-                            self.makes_previews(&f) || self.reads_menu_text(&f)
-                        }
+                        ENCODER | PREVIEW => true,
                         _ => false,
                     },
                     Some(source) => {
@@ -1423,13 +1532,19 @@ impl Worker {
                     return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
                 }
                 let resource = resource.as_deref().unwrap_or(ENCODER);
+                if drive.is_some() || resource == PREVIEW {
+                    let refusal = self.disc_work_refusal(&self.facts.locked());
+                    if let Some(reason) = refusal {
+                        return self.notify(Notice::JobRefused { job, reason, held: None });
+                    }
+                }
                 self.take_job(resource, job, drive, kept.map(|kept| (kept, title.map(|t| *t))), handle, size, &prefetch, slice_units, &att).await;
             }
             Push::Eject { request, drive, generation } => {
                 let result = self.eject(drive, generation).await;
                 self.notify(Notice::ejected(request, result));
             }
-            Push::Pass { job, run, spec, keep_from, mapped, resume, title } => {
+            Push::Pass { job, run, spec, keep_from, mapped, resume, title, menu_language } => {
                 let held = self.held.locked().job(&job);
                 let Some(h) = held.filter(|h| !h.cancel.is_cancelled()) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -1439,13 +1554,18 @@ impl Worker {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
                     return self.not_started(job, run, PassEnd::PassNotHeld);
                 }
+                // An earlier pass gave the drive up while it drew the menu.
+                if !self.take_drive_back(&h) {
+                    self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a drive another job has taken");
+                    return self.not_started(job, run, PassEnd::PassNotHeld);
+                }
                 h.run.send_replace(Some(run));
                 if let Some(cache) = h.source.cache() {
                     cache.set_hold_byte(keep_from);
                 }
                 self.passes.send_modify(|n| *n += 1);
                 let me = self.clone();
-                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume, title).await });
+                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume, title, menu_language).await });
             }
             Push::Cancel { job } => {
                 self.drop_job(&job).await;
@@ -1471,12 +1591,18 @@ impl Worker {
                     let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
                     return self.notify(Notice::TrialEnded { trial, end });
                 }
+                if self.control.takes_no_job() {
+                    let detail = "the worker is paused".to_string();
+                    let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
+                    return self.notify(Notice::TrialEnded { trial, end });
+                }
                 let busy = *self.busy.borrow();
                 if busy || self.trialing.swap(true, Ordering::SeqCst) {
                     let detail = "the worker is busy with a job or another trial".to_string();
                     let end = TrialEnd::Refused { code: TRIAL_WORKER_BUSY.into(), detail, argument: None, accepted: None };
                     return self.notify(Notice::TrialEnded { trial, end });
                 }
+                self.control.changed();
                 let me = self.clone();
                 let stop = self.shutdown.child_token();
                 let cancelled = CancellationToken::new();
@@ -1484,6 +1610,7 @@ impl Worker {
                 let task = tokio::spawn(async move {
                     let end = me.run_trial(&trial, &spec, stopped, asked).await;
                     me.trialing.store(false, Ordering::SeqCst);
+                    me.control.changed();
                     me.notify(Notice::TrialEnded { trial, end: sendable(end) });
                 });
                 *self.trial.locked() = Some(RunningTrial { id, stop, cancelled, task });
@@ -1621,6 +1748,16 @@ impl Worker {
     ) {
         if self.ledger.locked().is_parked(&job) {
             self.log.job(Level::Warn, "worker::job", &job, None, "this job is parked on this worker until the operator releases it; push ignored");
+            return;
+        }
+        // A job held already goes on when it is pushed again. The core is
+        // told `WORKER_PAUSED` too; one built before that code pushes on.
+        if self.control.takes_no_job() && !self.held.locked().resource_of.contains_key(&job) {
+            self.log.job(Level::Info, "worker::job", &job, None, "job refused: the worker is paused");
+            return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
+        }
+        // Its menu is being drawn with the drive given up: it goes on.
+        if drive.as_ref().is_some_and(|drive| self.drawing_menu_of(&job, drive).is_some()) {
             return;
         }
         let now = {
@@ -1893,7 +2030,17 @@ impl Worker {
     /// the job on this worker. The pass runs as its own task: a panic in it
     /// is reported, counted against the job, and drops the job (see
     /// [`Self::panicked`]). Called with the pass counted in `passes`.
-    async fn pass(self: Arc<Self>, h: Arc<HeldJob>, run: u32, spec: PassSpec, mapped: Option<MappedSource>, resume: Option<Resume>, title: Option<TitleUse>) {
+    #[allow(clippy::too_many_arguments)]
+    async fn pass(
+        self: Arc<Self>,
+        h: Arc<HeldJob>,
+        run: u32,
+        spec: PassSpec,
+        mapped: Option<MappedSource>,
+        resume: Option<Resume>,
+        title: Option<TitleUse>,
+        menu_language: Option<DiscLanguage>,
+    ) {
         let ends_job = spec.kind != PassKind::TitleBuild;
         if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
             self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
@@ -1906,37 +2053,7 @@ impl Worker {
         let reading: Arc<Mutex<Option<Reading>>> = Arc::default();
         let left = reading.clone();
         let outcome = panicguard::run(async move {
-            let mut report = PassReport {
-                end: PassEnd::PassWorkerError,
-                detail: String::new(),
-                exit_code: None,
-                wall_ms: 0,
-                peak_scratch_bytes: 0,
-                cache: Default::default(),
-                problems: vec![],
-                guard: None,
-                guard_filter: None,
-                guard_stream: None,
-                source: None,
-                attachments: None,
-                ran: None,
-                fault: None,
-                hashes_unverified: false,
-                carried: None,
-                fields: None,
-                reader: None,
-                tried: vec![],
-                read_cause: None,
-                unreadable: vec![],
-                title_scan: None,
-                menu_text: None,
-                titles: vec![],
-                kept: None,
-                accepted: vec![],
-                menu_clips: None,
-                title: None,
-                phases: vec![],
-            };
+            let mut report = unfinished(PassEnd::PassWorkerError);
             #[cfg(any(test, feature = "fault-injection"))]
             if let Some(started) = me.injected_fault(&hh.job) {
                 started.notify_one();
@@ -1944,7 +2061,7 @@ impl Worker {
                 report.end = PassEnd::PassCancelled;
                 return report;
             }
-            me.run_pass(&hh, run, &spec, (mapped, resume, title), &d, &mut report, &left).await;
+            me.run_pass(&hh, run, &spec, (mapped, resume, title, menu_language), &d, &mut report, &left).await;
             report
         })
         .await;
@@ -1978,6 +2095,7 @@ impl Worker {
                 reader: None,
                 tried: vec![],
                 read_cause: None,
+                navigation_fault: None,
                 unreadable: vec![],
                 title_scan: None,
                 menu_text: None,
@@ -1985,8 +2103,10 @@ impl Worker {
                 kept: None,
                 accepted: vec![],
                 menu_clips: None,
+                menu_pages: None,
                 title: None,
                 phases: vec![],
+                evidence: None,
             },
         };
         let stuck = h.stuck.locked().take();
@@ -2022,7 +2142,12 @@ impl Worker {
         if h.source.cache().is_some() {
             fields.push(("read_bytes".into(), report.cache.read_bytes.to_string()));
         }
-        let level = if done { Level::Info } else { Level::Warn };
+        // Several causes share an end: a disc's damage, and a read sent whole
+        // that nobody vouches for.
+        if let Some(cause) = why::cause_of(&report) {
+            fields.push(("cause".into(), cause.kind.code().to_string()));
+        }
+        let level = if done || why::only_unvouched(&report) { Level::Info } else { Level::Warn };
         self.log.record(scryer_transcode_link::log::Record {
             time_ms: crate::logging::now_ms(),
             level,
@@ -2065,6 +2190,7 @@ impl Worker {
             let _ = tokio::fs::remove_dir_all(&jd).await;
         }
         self.passes.send_modify(|n| *n = n.saturating_sub(1));
+        self.control.changed();
     }
 
     /// Reserve this resource until the stopped work of `h`'s pass `run` has
@@ -2169,6 +2295,7 @@ impl Worker {
             reader: None,
             tried: vec![],
             read_cause: None,
+            navigation_fault: None,
             unreadable: vec![],
             title_scan: None,
             menu_text: None,
@@ -2176,8 +2303,10 @@ impl Worker {
             kept: None,
             accepted: vec![],
             menu_clips: None,
+            menu_pages: None,
             title: None,
             phases: vec![],
+            evidence: None,
         }
     }
 
@@ -2252,11 +2381,21 @@ impl Worker {
         h: &Arc<HeldJob>,
         run: u32,
         spec: &PassSpec,
-        (mapped, resume, title_use): (Option<MappedSource>, Option<Resume>, Option<TitleUse>),
+        (mapped, resume, title_use, menu_language): (Option<MappedSource>, Option<Resume>, Option<TitleUse>, Option<DiscLanguage>),
         dir: &Path,
         report: &mut PassReport,
         left: &Mutex<Option<Reading>>,
     ) {
+        // The build may have changed since the job was taken.
+        if checkin::is_disc_and_menu_work(spec.kind) {
+            let refusal = self.disc_work_refusal(&self.facts.locked());
+            if refusal.is_some() {
+                report.end = PassEnd::PassRefused;
+                report.guard = Some(scryer_transcode_command::codes::FFMPEG_BUILD.into());
+                report.detail = "disc and menu work needs Scryer's own ffmpeg build, and this worker has another, or none\n".into();
+                return;
+            }
+        }
         match &h.source {
             JobSource::Drive(source) => {
                 let mut reading = None;
@@ -2267,7 +2406,7 @@ impl Worker {
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run, report).await,
-                        PassKind::DiscMenuClips => self.fetch_menu_clips(h, source, run, dir, report).await,
+                        PassKind::DiscMenuClips => self.menu_ahead(h, run, source, menu_language.clone(), dir, report).await,
                         PassKind::DiscRead => match &spec.disc_read {
                             Some(read) => self.read_disc(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
@@ -2288,6 +2427,9 @@ impl Worker {
                         | PassKind::Unknown => PassEnd::PassRefused,
                     }
                 };
+                if matches!(spec.kind, PassKind::DiscRead | PassKind::DiscTitleRead) {
+                    self.menu_after_read(h, run, source, spec, menu_language, dir, reading.as_ref(), report).await;
+                }
                 report.kept = reading.as_mut().map(|r| r.ended(report.end));
                 if let Some(reading) = reading.as_mut() {
                     report.accepted = self.said_of_accepted(h, run, reading).await;
@@ -2517,18 +2659,22 @@ impl Worker {
         // runs with the treatment they show.
         let measured;
         let spec = match spec.video.as_ref().and_then(|v| v.fields) {
-            Some(scryer_transcode_command::Fields::Measure { duration_us }) => {
+            Some(scryer_transcode_command::Fields::Measure { duration_us, film_rate }) => {
                 let route = match &source {
                     PassSource::Link { route, .. } => Some(route),
                     PassSource::Mapped(_) => None,
                 };
-                let scan = measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan);
+                let film_times = film_rate.then_some(self.cfg.timeouts.film_times);
+                let begun = Instant::now();
+                let scan =
+                    measure_fields(&self.cfg.ffmpeg, spec, &ctx, muxers.as_deref(), duration_us, route, &h.cancel, self.cfg.timeouts.field_scan, film_times);
                 let scan = match h.source.cache() {
                     Some(cache) => cache.confirming_nothing(scan).await,
                     None => scan.await,
                 };
                 match scan {
-                    Ok(scan) => {
+                    Ok((scan, film_frames)) => {
+                        self.log.job(Level::Info, "worker::fields", &h.job, Some(run), field_scan_line(&scan, film_rate, film_frames, begun.elapsed()));
                         measured = scan.resolve(spec);
                         report.fields = Some(scan);
                         &measured
@@ -2562,6 +2708,7 @@ impl Worker {
             | Some(
                 scryer_transcode_command::Fields::Deinterlace
                 | scryer_transcode_command::Fields::InverseTelecine { .. }
+                | scryer_transcode_command::Fields::FilmRate { .. }
                 | scryer_transcode_command::Fields::Unknown,
             ) => spec,
         };
@@ -2911,7 +3058,7 @@ impl Worker {
                     };
                     if let Some(at) = encoded.due(at, Instant::now()) {
                         let (encoded_us, read_bytes) = if total_bytes.is_some() { (0, Some(at)) } else { (at, None) };
-                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us, read_bytes, total_bytes, reader_phase: None });
+                        self.notify(Notice::PassProgress { job: job.to_string(), run, encoded_us, read_bytes, total_bytes, reader_phase: None, reader: None });
                     }
                     std::future::ready(())
                 },
@@ -3377,6 +3524,11 @@ async fn read_menu_text(
 /// them within `bound` together. A cancel of `cancel` (the job's token, a
 /// child of the worker's shutdown) ends the running read's ffmpeg and the
 /// scan at once ([`probe::field_read`]).
+///
+/// With `film_times`, a pass that asks for film's rate: a source its samples
+/// show to be a soft telecine then has every frame's time read
+/// ([`film_rate`]), within that bound. The count beside the scan is of the
+/// frames that read took.
 #[allow(clippy::too_many_arguments)]
 async fn measure_fields(
     ffmpeg: &Path,
@@ -3387,9 +3539,10 @@ async fn measure_fields(
     route: Option<&crate::loopback::RouteHandle>,
     cancel: &CancellationToken,
     bound: Duration,
-) -> Result<scryer_transcode_command::field_scan::FieldScan, Measured> {
+    film_times: Option<Duration>,
+) -> Result<(scryer_transcode_command::field_scan::FieldScan, u64), Measured> {
     use scryer_transcode_command::FieldRead;
-    use scryer_transcode_command::field_scan::{FieldScan, next_spans, read_span};
+    use scryer_transcode_command::field_scan::{FieldClass, FieldScan, next_spans, read_span};
     let deadline = tokio::time::Instant::now() + bound;
     let run = |read: FieldRead| async move {
         let c = scryer_transcode_command::translate_field_scan(spec, ctx, muxers, read).map_err(Measured::Refused)?;
@@ -3406,17 +3559,106 @@ async fn measure_fields(
             spans.push(read_span(start_us, &run(FieldRead::Span { start_us }).await?));
         }
     }
-    Ok(FieldScan::of(first_frame_us, spans))
+    let mut scan = FieldScan::of(first_frame_us, spans);
+    let mut film_frames = 0;
+    if let (Some(bound), FieldClass::SoftTelecine) = (film_times, scan.class) {
+        let (outcome, frames) = film_rate(ffmpeg, spec, ctx, muxers, first_frame_us, route, cancel, bound).await?;
+        (scan.film_rate, film_frames) = (Some(outcome), frames);
+    }
+    Ok((scan, film_frames))
+}
+
+/// The log's line for a field scan that took `wall`, whose pass `asked` for
+/// film's rate or not and which read `film_frames` for it: what it found, and
+/// nothing of the source's name.
+fn field_scan_line(scan: &scryer_transcode_command::field_scan::FieldScan, asked: bool, film_frames: u64, wall: Duration) -> String {
+    use scryer_transcode_command::field_scan::FilmRateOutcome;
+    let rate = match scan.film_rate {
+        Some(FilmRateOutcome::Applied) => "applied".to_string(),
+        Some(FilmRateOutcome::Kept { why, frame: Some(frame) }) => format!("not given, its own times kept ({}, at frame {frame})", why.code()),
+        Some(FilmRateOutcome::Kept { why, frame: None }) => format!("not given, its own times kept ({})", why.code()),
+        Some(FilmRateOutcome::Unknown) => "unknown".to_string(),
+        None if asked => "not for this class".to_string(),
+        None => "not asked for".to_string(),
+    };
+    let sampled = scan.spans.iter().fold(0, |n: u64, span| n.saturating_add(span.frames.into()));
+    format!(
+        "the source's fields are {}, film's rate {rate}; {sampled} frames sampled in {} spans and {film_frames} read for the rate, in {} ms",
+        scan.class.code(),
+        scan.spans.len(),
+        wall.as_millis()
+    )
+}
+
+/// Whether a soft telecine goes to film's rate: one read of every frame's
+/// time, ended at the first that does not fit
+/// ([`scryer_transcode_command::field_scan::FilmTimes`]). A read that does
+/// not finish within `bound` keeps the source's times, as a frame that does
+/// not fit does; one that fails, fails the pass as a sample's does. A
+/// comparison is not read: it keeps its copy's times. The count beside the
+/// outcome is of the frames read.
+#[allow(clippy::too_many_arguments)]
+async fn film_rate(
+    ffmpeg: &Path,
+    spec: &guard::PassSpec,
+    ctx: &PassContext<'_>,
+    muxers: Option<&[String]>,
+    first_frame_us: Option<u64>,
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    bound: Duration,
+) -> Result<(scryer_transcode_command::field_scan::FilmRateOutcome, u64), Measured> {
+    use scryer_transcode_command::field_scan::{FilmRateOutcome, FilmTimes, KeptTimes};
+    if spec.kind == PassKind::Compare {
+        return Ok((FilmRateOutcome::kept(KeptTimes::Comparison), 0));
+    }
+    let Some(first_frame_us) = first_frame_us else {
+        return Ok((FilmRateOutcome::kept(KeptTimes::NoFirstFrame), 0));
+    };
+    let c = scryer_transcode_command::translate_field_scan(spec, ctx, muxers, scryer_transcode_command::FieldRead::EveryTime).map_err(Measured::Refused)?;
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut times = FilmTimes::new(first_frame_us);
+    let read = probe::field_read_to(ffmpeg, &c.argv, route, cancel, deadline, |print| times.push(print)).await;
+    let frames = times.frames();
+    match read {
+        Ok(()) => Ok((times.finish(), frames)),
+        Err(probe::FieldReadStop::OutOfTime) => Ok((FilmRateOutcome::kept(KeptTimes::OutOfTime), frames)),
+        Err(stop) => Err(stop.into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scryer_transcode_command::ForkLevel;
 
     struct NoSource;
     impl SourceRead for NoSource {
         fn read<'a>(&'a self, _: &'a str, _: u64, _: u64) -> crate::cache::BoxFuture<'a, anyhow::Result<Bytes>> {
             Box::pin(async { bail!("not asked for") })
+        }
+    }
+
+    #[test]
+    fn a_field_scans_line_says_its_outcome_the_frames_read_and_the_time() {
+        use scryer_transcode_command::field_scan::{FieldClass, FieldScan, FilmRateOutcome, KeptTimes};
+        let line = |class, film_rate, asked, frames| {
+            let scan = FieldScan { class, first_frame_us: Some(0), spans: vec![], film_rate };
+            field_scan_line(&scan, asked, frames, Duration::from_millis(61_250))
+        };
+        let soft = FieldClass::SoftTelecine;
+        let read = |n: u64| format!("; 0 frames sampled in 0 spans and {n} read for the rate, in 61250 ms");
+        let late = FilmRateOutcome::Kept { why: KeptTimes::UnevenStep, frame: Some(1_300) };
+        let cases = [
+            (soft, Some(FilmRateOutcome::Applied), true, 1_440, "soft_telecine, film's rate applied"),
+            (soft, Some(late), true, 1_301, "soft_telecine, film's rate not given, its own times kept (uneven_step, at frame 1300)"),
+            (soft, Some(FilmRateOutcome::kept(KeptTimes::OutOfTime)), true, 7, "soft_telecine, film's rate not given, its own times kept (out_of_time)"),
+            (soft, Some(FilmRateOutcome::Unknown), true, 7, "soft_telecine, film's rate unknown"),
+            (soft, None, false, 0, "soft_telecine, film's rate not asked for"),
+            (FieldClass::Interlaced, None, true, 0, "interlaced, film's rate not for this class"),
+        ];
+        for (class, film_rate, asked, frames, said) in cases {
+            assert_eq!(line(class, film_rate, asked, frames), format!("the source's fields are {said}{}", read(frames)));
         }
     }
 
@@ -3588,35 +3830,36 @@ mod tests {
             notices.feed(&rx.recv().await.unwrap());
             assert_eq!(notices.next_notice().unwrap(), Some(Notice::ejected("request".into(), Err(EjectRefusal::Disabled))));
             let checkin = worker.checkin().await;
-            assert!(checkin.optical.is_none() && checkin.optical_off && !checkin.previews);
+            assert!(checkin.optical.is_none() && checkin.optical_off);
             assert_eq!(checkin.status.job, JobState::Running { job: "encode".into(), run: None });
             assert_eq!(checkin.status.jobs, [checkin.status.job]);
             assert_eq!(worker.caches.locked().len(), 1);
-            // An ffmpeg that lists what stills need makes previews, with disc
-            // reading off, and the preview resource then takes a job.
-            let mut ffmpeg = Ffmpeg::missing(checkin::FfmpegSource::Path);
-            ffmpeg.found = true;
-            let c = &mut ffmpeg.capabilities;
-            c.filters = scryer_transcode_command::STILL_FILTERS.iter().map(|f| f.to_string()).collect();
-            c.encoders = [scryer_transcode_command::STILL_ENCODER, scryer_transcode_command::STILL_PART_ENCODER]
-                .iter()
-                .map(|e| checkin::CodecEntry { name: e.to_string(), ..Default::default() })
-                .collect();
-            c.muxers = scryer_transcode_command::STILL_MUXERS.iter().map(|m| m.to_string()).collect();
-            worker.facts.locked().probed.ffmpeg = Some(ffmpeg.clone());
-            let checkin = worker.checkin().await;
-            assert!(checkin.previews && checkin.optical_off);
+            // Any other build does no preview, and neither does an older one
+            // of Scryer's own.
+            let of = |found, fork: Option<u32>| Ffmpeg { found, fork: fork.map(ForkLevel), ..Ffmpeg::missing(checkin::FfmpegSource::Path) };
+            let level = ForkLevel::DISC_AND_MENU_WORK.0;
+            for (name, ffmpeg) in [("missing", of(false, None)), ("outside", of(true, None)), ("older", of(true, Some(level - 1)))] {
+                worker.facts.locked().probed.ffmpeg = Some(ffmpeg);
+                worker.on_job_push(job(name, Some(PREVIEW), None), Bytes::new()).await;
+                notices.feed(&rx.recv().await.unwrap());
+                assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: name.into(), reason: JobRefusal::FfmpegBuild, held: None }));
+            }
+            // At the level it does, with disc reading off.
+            worker.facts.locked().probed.ffmpeg = Some(of(true, Some(level)));
             worker.on_job_push(job("still", Some(PREVIEW), None), Bytes::new()).await;
-            assert_eq!(worker.held.locked().job("still").map(|h| h.job.clone()).as_deref(), Some("still"));
+            let held = worker.held.locked().job("still").expect("the job is held");
             assert_eq!(worker.caches.locked().len(), 2);
+            // The build changed after the job was taken: its passes are not
+            // run.
+            worker.facts.locked().probed.ffmpeg = Some(of(true, None));
+            for kind in ["stills", "disc_navigation", "title_build"] {
+                let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": kind})).unwrap();
+                let mut report = unfinished(PassEnd::PassWorkerError);
+                worker.run_pass(&held, 1, &spec, (None, None, None, None), &dir.join("run"), &mut report, &Mutex::default()).await;
+                let refused = (PassEnd::PassRefused, Some(scryer_transcode_command::codes::FFMPEG_BUILD));
+                assert_eq!((report.end, report.guard.as_deref()), refused, "{kind}");
+            }
             worker.drop_job("still").await;
-            // Without one of them, it does not.
-            ffmpeg.capabilities.muxers.clear();
-            worker.facts.locked().probed.ffmpeg = Some(ffmpeg);
-            assert!(!worker.checkin().await.previews);
-            worker.on_job_push(job("still-2", Some(PREVIEW), None), Bytes::new()).await;
-            notices.feed(&rx.recv().await.unwrap());
-            assert_eq!(notices.next_notice().unwrap(), Some(Notice::JobRefused { job: "still-2".into(), reason: JobRefusal::ResourceUnavailable, held: None }));
             worker.drop_job("encode").await;
             stop.cancel();
         })
@@ -3662,7 +3905,16 @@ mod tests {
                 worker.take_job(resource, job.into(), None, None, job.into(), 1, &[], None, &Bytes::new()).await;
                 let started = Arc::new(Notify::new());
                 crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-                let pass = Push::Pass { title: None, job: job.into(), run, spec: Box::new(spec.clone()), keep_from: None, mapped: None, resume: None };
+                let pass = Push::Pass {
+                    menu_language: None,
+                    title: None,
+                    job: job.into(),
+                    run,
+                    spec: Box::new(spec.clone()),
+                    keep_from: None,
+                    mapped: None,
+                    resume: None,
+                };
                 worker.on_job_push(pass, Bytes::new()).await;
                 started.notified().await;
                 let run_dir = worker.job_dir(job).join(format!("run-{run}"));
@@ -3739,7 +3991,16 @@ mod tests {
             worker.take_job(ENCODER, "encode".into(), None, None, "first".into(), 1, &[], None, &Bytes::new()).await;
             let started = Arc::new(Notify::new());
             crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
-            let pass = Push::Pass { title: None, job: "encode".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
+            let pass = Push::Pass {
+                menu_language: None,
+                title: None,
+                job: "encode".into(),
+                run: 1,
+                spec: Box::new(spec),
+                keep_from: None,
+                mapped: None,
+                resume: None,
+            };
             worker.on_job_push(pass, Bytes::new()).await;
             started.notified().await;
             let first = worker.held.locked().job("encode").unwrap();

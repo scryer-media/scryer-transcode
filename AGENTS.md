@@ -63,6 +63,7 @@ Stringly typed code forbidden. Every change and review.
 - **The command crate stays pure.** No IO, no runtime, no clock, no environment.
 - **ffmpeg is started one way:** argument vector, never a shell; cleared environment; tied to its parent so it cannot outlive the worker. No second spawn path.
 - **What ffmpeg can do is read from its listings,** through the one listings reader. Never inferred from a version number or a build string.
+- **One exception: disc and menu work.** A worker reads discs, draws menus, extracts menu frames, reads menu text and makes previews only with Scryer's own ffmpeg build at the level that work needs, known from the fork level in its version line, and refuses that work outright without it. No listing check stands in for it and no disc feature runs in part on another build. An outside ffmpeg is an unsupported override for plain encodes only.
 - **ffmpeg's text is classified once.** Standard error is third-party text: one function at the boundary turns a known message into a typed fault. Nothing downstream matches that text again. An unknown failure stays a generic failure with its bounded tail.
 - **Argument escaping is tested with hostile values:** quotes, backslashes, colons, commas, brackets, newlines, non-UTF-8 and very long names, on every platform's path rules.
 
@@ -115,7 +116,8 @@ CI builds and tests Linux x86_64 and aarch64, macOS arm64, Windows x86_64 and ar
 
 - Dependency versions follow the lock file of the application that pulls in the link crate, so both resolve to the same releases. Do not move one here without checking the other side.
 - A new dependency earns its place: stated reason, licence checked, maintained. No `path` or `git` dependency on a crate outside the repository, and no `[patch]`, on `main`.
-- **One exception: FreeMKV.** `libfreemkv`, `freemkv-unlock` and `freemkv-keysources` are not published to crates.io, so the FreeMKV helper takes them as `git` dependencies, each pinned by the full revision of a release tag, with the `[patch.crates-io]` entries that make them resolve to one copy. Move them together, to tagged revisions only. Nothing else uses this exception.
+- **One exception: FreeMKV.** `libfreemkv`, `freemkv-unlock` and `freemkv-keysources` are not published to crates.io, so the FreeMKV helper takes them as `git` dependencies, each pinned by the full revision of a release tag, with the `[patch.crates-io]` entries that make them resolve to one copy. Move them together, to tagged revisions only.
+- **Second exception: the updater.** `application-updater` and `artifact-trust` are not published to crates.io, so the tray app takes them as `git` dependencies from `scryer-media`, each pinned by a release tag, the same tags Scryer builds with. Only the tray app uses them. Nothing else uses these exceptions.
 - `unsafe` carries a written safety argument at the block.
 - Always pass `--locked` to Cargo. The lock file is not changed as a side effect.
 

@@ -615,7 +615,7 @@ mod platform {
             self.start();
             let drives = drives();
             let discs = self.shared.discs();
-            drives.iter().map(|key| Seen { key: key.clone(), name: None, medium: discs.medium(key, drives.len()) }).collect()
+            drives.iter().map(|key| Seen { key: key.clone(), name: None, medium: discs.medium(key, drives.len()), io: None }).collect()
         }
 
         fn eject(&self, key: &str) -> io::Result<()> {

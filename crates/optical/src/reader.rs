@@ -24,7 +24,7 @@ pub mod leftover;
 pub mod makemkv;
 pub mod titles;
 
-pub use events::{Activity, EventReceiver, EventSender, MAX_READER_FILES, events};
+pub use events::{Activity, EventReceiver, EventSender, MAX_READER_FILES, Newest, events};
 pub use finished::{Finished, Watched};
 pub use image::ImageFault;
 

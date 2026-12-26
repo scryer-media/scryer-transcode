@@ -339,7 +339,7 @@ mod tests {
     }
 
     fn pass(spec: PassSpec, title: Option<TitleUse>) -> Push {
-        Push::Pass { job: "j".into(), run: 2, spec: Box::new(spec), keep_from: None, mapped: None, resume: None, title }
+        Push::Pass { menu_language: None, job: "j".into(), run: 2, spec: Box::new(spec), keep_from: None, mapped: None, resume: None, title }
     }
 
     fn uses() -> TitleUse {

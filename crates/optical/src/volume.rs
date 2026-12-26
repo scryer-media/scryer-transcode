@@ -16,10 +16,12 @@ use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
 use scryer_transcode_link::messages::EjectRefusal;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
+use scryer_transcode_link::navigation_fault::{IoFault, NavigationFault, NavigationFaultKind as Fault};
 use tokio::sync::watch;
 
 use crate::reader::DriveTarget;
-use crate::{DiscFolder, DriveBackend, navigation::contents_required, opaque_id};
+use crate::unread::io_fault;
+use crate::{DiscFolder, DriveBackend, Unread, navigation::contents_required, opaque_id};
 
 /// A disc's file tree under a directory, for navigation. Links, odd names
 /// and anything but regular files are refused; only the navigation files'
@@ -34,47 +36,52 @@ fn selected_directory(path: &str) -> bool {
 }
 
 impl DiscFolder for Tree {
-    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, PassEnd> {
+    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, Unread> {
+        let refused = |kind, path: &str| Unread::new(Invalid, kind).at(path);
         let mut pending = vec![String::new()];
         let mut files = Vec::new();
         let mut directories = 0;
         while let Some(prefix) = pending.pop() {
-            for file in fs::read_dir(self.root.join(&prefix)).map_err(|_| Invalid)? {
+            for file in fs::read_dir(self.root.join(&prefix)).map_err(|e| refused(Fault::FolderNotListed, &prefix).by(&e))? {
                 if cancelled() {
-                    return Err(PassEnd::PassCancelled);
+                    return Err(PassEnd::PassCancelled.into());
                 }
-                let file = file.map_err(|_| Invalid)?;
-                let name = file.file_name().into_string().map_err(|_| Invalid)?;
+                let file = file.map_err(|e| refused(Fault::ListingCutShort, &prefix).by(&e))?;
+                let name = file.file_name().into_string().map_err(|_| refused(Fault::NameNotUnicode, &prefix))?;
                 let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-                let kind = file.file_type().map_err(|_| Invalid)?;
-                if kind.is_symlink() || !crate::navigation::valid_path(&path) {
-                    return Err(Invalid);
+                let kind = file.file_type().map_err(|e| refused(Fault::EntryNotRead, &path).by(&e))?;
+                if kind.is_symlink() {
+                    return Err(refused(Fault::LinkRefused, &path));
+                }
+                if !crate::navigation::valid_path(&path) {
+                    return Err(refused(Fault::NameRefused, &path));
                 }
                 if kind.is_dir() && selected_directory(&path) {
                     directories += 1;
                     if directories > MAX_DISC_FILES {
-                        return Err(PassEnd::PassDiscTooLarge);
+                        return Err(Unread::new(PassEnd::PassDiscTooLarge, Fault::TooManyFolders));
                     }
                     pending.push(path);
                 } else if !kind.is_dir() && contents_required(&path).is_some() {
                     if !kind.is_file() {
-                        return Err(Invalid);
+                        return Err(refused(Fault::NotARegularFile, &path));
                     }
                     if files.len() == MAX_DISC_FILES {
-                        return Err(PassEnd::PassDiscTooLarge);
+                        return Err(Unread::new(PassEnd::PassDiscTooLarge, Fault::TooManyFiles));
                     }
-                    files.push(DiscFile { path, length: file.metadata().map_err(|_| Invalid)?.len() });
+                    let length = file.metadata().map_err(|e| refused(Fault::LengthNotRead, &path).by(&e))?.len();
+                    files.push(DiscFile { path, length });
                 }
             }
         }
         Ok(files)
     }
 
-    fn read(&self, path: &str) -> Result<Box<dyn Read>, PassEnd> {
+    fn read(&self, path: &str) -> Result<Box<dyn Read>, Unread> {
         if contents_required(path) != Some(true) {
-            return Err(Invalid);
+            return Err(Unread::new(Invalid, Fault::FileNotNavigation).at(path));
         }
-        Ok(Box::new(fs::File::open(self.root.join(path)).map_err(|_| Invalid)?))
+        Ok(Box::new(fs::File::open(self.root.join(path)).map_err(|e| Unread::new(Invalid, Fault::FileNotOpened).at(path).by(&e))?))
     }
 }
 
@@ -88,6 +95,8 @@ pub(crate) struct Seen {
     /// platform has a stable one (a drive letter).
     pub name: Option<String>,
     pub medium: Medium,
+    /// What the platform answered when that is why no disc is mounted.
+    pub io: Option<IoFault>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +140,8 @@ struct Track {
     insertion: Option<u64>,
     generation: u64,
     access: Option<DriveState>,
+    /// Why the volume's root could not be looked at, when `access` says so.
+    unlisted: Option<IoFault>,
     formats: Vec<DiscFormat>,
     label: Option<String>,
 }
@@ -145,19 +156,23 @@ pub(crate) struct Volumes<P> {
 /// The current state of one drive, with what a pass needs from it.
 struct Current {
     drive: Drive,
+    /// What the system answered when that is why the drive is not ready.
+    why: Option<NavigationFault>,
     key: String,
     mounted: Option<(PathBuf, PathBuf)>,
 }
 
 /// The volume's access, from opening its root once. A volume the worker's
-/// user may not read is `PermissionDenied`.
-fn access(root: &Path) -> DriveState {
-    match fs::read_dir(root) {
-        Ok(_) => DriveState::Ready,
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => DriveState::PermissionDenied,
-        Err(e) if e.kind() == ErrorKind::NotFound => DriveState::Loading,
-        Err(_) => DriveState::Faulted,
-    }
+/// user may not read is `PermissionDenied`. With the system's error when it
+/// could not be opened.
+fn access(root: &Path) -> (DriveState, Option<IoFault>) {
+    let Err(e) = fs::read_dir(root) else { return (DriveState::Ready, None) };
+    let state = match e.kind() {
+        ErrorKind::PermissionDenied => DriveState::PermissionDenied,
+        ErrorKind::NotFound => DriveState::Loading,
+        _ => DriveState::Faulted,
+    };
+    (state, Some(io_fault(&e)))
 }
 
 /// The disc's format from its top-level folders, when the platform has no
@@ -210,6 +225,7 @@ impl<P: Platform> Volumes<P> {
         let track = tracks.entry(seen.key.clone()).or_default();
         let mut drive = Drive { id, state: DriveState::Unavailable, generation: track.generation, formats: Vec::new(), label: None };
         let mut mounted = None;
+        let mut why = seen.io.map(|io| NavigationFault { io: Some(io), ..NavigationFault::new(Fault::DriveNotReady) });
         let insertion = match &seen.medium {
             Medium::Mounted { insertion, .. } => Some(*insertion),
             Medium::Empty | Medium::Loading | Medium::Faulted | Medium::PermissionDenied | Medium::Unavailable => None,
@@ -230,14 +246,16 @@ impl<P: Platform> Volumes<P> {
                 // Only a readable volume is remembered: one not there yet,
                 // or not readable yet, is looked at again next time.
                 if track.access != Some(DriveState::Ready) {
-                    let state = access(&root);
+                    let (state, unlisted) = access(&root);
                     if state == DriveState::Ready {
                         track.formats = formats.unwrap_or_else(|| formats_of(&root));
                         track.label =
                             label.or_else(|| self.platform.label(&root)).filter(|l| !l.is_empty() && l.len() <= 256 && !l.chars().any(char::is_control));
                     }
                     track.access = Some(state);
+                    track.unlisted = unlisted;
                 }
+                why = track.unlisted.map(|io| NavigationFault { io: Some(io), ..NavigationFault::new(Fault::FolderNotListed) });
                 match track.access {
                     Some(DriveState::Ready) => {
                         drive.formats = track.formats.clone();
@@ -250,17 +268,17 @@ impl<P: Platform> Volumes<P> {
                 }
             }
         };
-        Current { drive, key: seen.key, mounted }
+        Current { drive, why, key: seen.key, mounted }
     }
 
     fn find(&self, drive: &str) -> Option<Current> {
         self.current().into_iter().find(|c| c.drive.id == drive)
     }
 
-    fn mounted(&self, drive: &str, generation: u64) -> Result<(PathBuf, PathBuf), PassEnd> {
-        let current = self.find(drive).ok_or(PassEnd::PassDiscRemoved)?;
-        crate::disc_end(&current.drive, generation)?;
-        current.mounted.ok_or(PassEnd::PassDiscUnreadable)
+    fn mounted(&self, drive: &str, generation: u64) -> Result<(PathBuf, PathBuf), Unread> {
+        let current = self.find(drive).ok_or_else(crate::gone)?;
+        crate::disc_end(&current.drive, generation, current.why)?;
+        current.mounted.ok_or_else(|| Unread::new(PassEnd::PassDiscUnreadable, Fault::VolumeNotMounted))
     }
 }
 
@@ -273,16 +291,20 @@ impl<P: Platform> DriveBackend for Volumes<P> {
         self.find(drive).map(|c| c.drive)
     }
 
+    fn look(&self, drive: &str) -> Option<(Drive, Option<NavigationFault>)> {
+        self.find(drive).map(|c| (c.drive, c.why))
+    }
+
     fn watch(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
 
-    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, PassEnd> {
+    fn open(&self, drive: &str, generation: u64) -> Result<Box<dyn DiscFolder>, Unread> {
         let (root, _) = self.mounted(drive, generation)?;
         Ok(Box::new(Tree { root }))
     }
 
-    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, PassEnd> {
+    fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, Unread> {
         let (_, device) = self.mounted(drive, generation)?;
         Ok(DriveTarget { drive: drive.to_owned(), generation, device, generic: None, listed_bytes: 0, listed: Vec::new() })
     }
@@ -335,7 +357,7 @@ mod tests {
     }
 
     fn seen(key: &str, name: Option<&str>, medium: Medium) -> Seen {
-        Seen { key: key.into(), name: name.map(Into::into), medium }
+        Seen { key: key.into(), name: name.map(Into::into), medium, io: None }
     }
 
     #[test]
@@ -373,8 +395,9 @@ mod tests {
         let folder = volumes.open(&id, 1).unwrap();
         let files = folder.list(&|| false).unwrap();
         assert_eq!(files.len(), 2);
-        assert!(matches!(folder.read("BDMV/STREAM/00001.m2ts"), Err(Invalid)), "streams are never opened");
-        assert!(matches!(volumes.open(&id, 0), Err(PassEnd::PassDiscChanged)));
+        let stream = "BDMV/STREAM/00001.m2ts";
+        assert_eq!(folder.read(stream).err(), Some(Unread::new(Invalid, Fault::FileNotNavigation).at(stream)), "streams are never opened");
+        assert_eq!(volumes.open(&id, 0).err(), Some(Unread::new(PassEnd::PassDiscChanged, Fault::OtherDisc)));
         let target = volumes.target(&id, 1).unwrap();
         assert_eq!((target.device, target.generic), (PathBuf::from("SYNTHETIC-DEVICE"), None));
 
@@ -382,7 +405,7 @@ mod tests {
         // where the platform's serial would repeat.
         platform.drives.lock().unwrap()[0].medium = Medium::Empty;
         assert_eq!(volumes.state(&id).unwrap().state, DriveState::Empty);
-        assert!(matches!(volumes.open(&id, 1), Err(PassEnd::PassDiscRemoved)));
+        assert_eq!(volumes.open(&id, 1).err(), Some(Unread::new(PassEnd::PassDiscRemoved, Fault::NoDisc)));
         platform.drives.lock().unwrap()[0].medium = mounted(7, &disc);
         assert_eq!(volumes.state(&id).unwrap().generation, 2);
         // A swap between two polls changes the serial.
@@ -422,6 +445,41 @@ mod tests {
             }
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Why a drive is not ready is told with the system's answer: the media
+    /// check's, or the one the volume's root gave.
+    #[test]
+    fn a_drive_that_is_not_ready_says_what_the_system_answered() {
+        use scryer_transcode_link::navigation_fault::IoFaultKind;
+        let dir = temp("not-ready");
+        let crc = IoFault { kind: IoFaultKind::DeviceError, code: Some(23) };
+        let platform = Arc::new(Synthetic::default());
+        *platform.drives.lock().unwrap() = vec![
+            Seen { io: Some(crc), ..seen("a", None, Medium::Faulted) },
+            seen("b", None, mounted(1, &dir.join("not-there"))),
+            Seen { io: Some(IoFault { kind: IoFaultKind::NoMedia, code: Some(1112) }), ..seen("c", None, Medium::Empty) },
+        ];
+        let volumes = Volumes::new(platform.clone(), Vec::new(), watch::Sender::default());
+        let unread = |key: &[u8], generation| {
+            let opened = volumes.open(&opaque_id(key), generation).err().unwrap();
+            assert_eq!(volumes.target(&opaque_id(key), generation).err(), Some(opened.clone()));
+            (opened.end, opened.fault.unwrap())
+        };
+        let not_ready = NavigationFault { state: Some(DriveState::Faulted), io: Some(crc), ..NavigationFault::new(Fault::DriveNotReady) };
+        assert_eq!(unread(b"a", 0), (Invalid, not_ready));
+        let (end, root) = unread(b"b", 1);
+        assert_eq!((end, root.kind, root.file, root.state), (Invalid, Fault::FolderNotListed, None, Some(DriveState::Loading)));
+        let io = root.io.unwrap();
+        assert!(io.kind == IoFaultKind::NotFound && io.code.is_some());
+        let (end, empty) = unread(b"c", 0);
+        assert_eq!((end, empty.kind, empty.io.unwrap().code), (PassEnd::PassDiscRemoved, Fault::NoDisc, Some(1112)));
+        assert_eq!(unread(b"other", 0), (PassEnd::PassDiscRemoved, NavigationFault::new(Fault::DriveGone)));
+        // A volume that can be looked at after all says nothing of before.
+        fs::create_dir_all(dir.join("not-there")).unwrap();
+        assert!(volumes.open(&opaque_id(b"b"), 1).is_ok());
+        assert_eq!(volumes.look(&opaque_id(b"b")).unwrap().1, None);
         fs::remove_dir_all(dir).unwrap();
     }
 

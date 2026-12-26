@@ -15,11 +15,13 @@ use scryer_transcode_link::api::Target;
 use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, FileDamage, ReadId, Resume};
+use scryer_transcode_link::log::{Level, Record};
 use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, Push, ReaderAttempt, ReaderPhase, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
+use scryer_transcode_testcore::standin::disc_ffmpeg;
 use scryer_transcode_worker::config::{FakeReader, KeyHome, MakeMkv, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
@@ -112,11 +114,12 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, spec: PassSpec) -> Push {
-    Push::Pass { title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+    Push::Pass { menu_language: None, title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
 }
 
 fn resumed(job: &str, spec: PassSpec) -> Push {
     Push::Pass {
+        menu_language: None,
         title: None,
         job: job.into(),
         run: 1,
@@ -182,7 +185,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
     let exe = stand_in(dir, slot.to_str().unwrap());
 
     let core = TestCore::start().await.unwrap();
-    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+    let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(dir));
     cfg.optical.enabled = true;
     cfg.optical.fake = Some(slot.clone());
     cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::MakeMkv)]);
@@ -199,7 +202,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
     // Check-in: MakeMKV, able to read titles.
     let drive = core
         .wait_for(LIMIT, |e| match e {
-            Event::CheckIn(c) => {
+            Event::CheckIn(c) if c.ffmpeg.does_disc_and_menu_work() => {
                 let optical = c.optical?;
                 assert!(optical.readers.iter().any(|r| r.kind == ReaderKind::MakeMkv && r.title_read));
                 assert!(optical.title_read());
@@ -334,7 +337,7 @@ async fn chosen_titles_are_scanned_mapped_and_only_their_mkvs_sent() {
     assert_eq!(report.end, PassEnd::PassDiscChanged);
     assert!(report.tried.is_empty());
     assert_eq!(report.read_cause, Some(of(ReadCauseKind::DriveCheckFailed)));
-    assert_eq!(report.detail, "the drive's check ended PASS_DISC_CHANGED: no reader was started");
+    assert_eq!(report.detail, "the drive's check ended PASS_DISC_CHANGED: no reader was started; the disc's fingerprint is another (NAV_FINGERPRINT_DIFFERS)");
     // The disc itself is untouched.
     assert_eq!(fs::read(slot.join("BDMV/STREAM/00001.m2ts")).unwrap(), b"first stream");
 
@@ -368,7 +371,8 @@ async fn the_reader_is_told_as_finished_after_its_last_title() {
                 first_sent = true;
                 None
             }
-            Event::Notice(Notice::PassProgress { job, read_bytes, total_bytes, reader_phase: Some(ReaderPhase::Finished), .. }) if job == "read" => {
+            Event::Notice(Notice::PassProgress { job, read_bytes, total_bytes, reader_phase: Some(ReaderPhase::Finished), reader, .. }) if job == "read" => {
+                assert_eq!(reader, Some(ReaderKind::MakeMkv));
                 assert!(first_sent, "MakeMKV has a title left to read");
                 Some((read_bytes.unwrap(), total_bytes.unwrap()))
             }
@@ -400,6 +404,8 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
     let title_one = b"synthetic title one, past its cap".to_vec();
     let whole = [(Target::Title { run: 1, index: 0 }, TITLE_ZERO.to_vec()), (Target::Title { run: 1, index: 1 }, title_one.clone())];
 
+    // The jobs whose titles were all sent, and what their reports say.
+    let mut sent_whole = Vec::new();
     // The first title to be refused, whether title 0 was damaged here and
     // forgotten by the core before the run, what it reads and how many titles
     // it sends.
@@ -429,6 +435,14 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
         assert_eq!(runs(), reads, "{job}");
         core.push(&Push::Cancel { job: job.into() }, &[]).await.unwrap();
         if refuse.is_none() {
+            // All of it was sent: neither the operator nor the log is told
+            // of a disc that cannot be read.
+            assert!(report.detail.contains("every file was sent") && !report.detail.contains("PASS_DISC_UNREADABLE"), "{job}: {}", report.detail);
+            // The end is the one an older core takes such a read by; the cause
+            // says that it is no damage.
+            let cause = report.read_cause.or_else(|| report.tried.last()?.cause).expect("why it is not done");
+            assert_eq!((cause.kind, cause.count), (ReadCauseKind::Unvouched, Some(2)), "{job}");
+            sent_whole.push((job, report.detail.clone()));
             let results: Vec<_> = report.titles.iter().map(|t| (t.index, t.outcome, t.bytes, t.makemkv_title)).collect();
             let done = |index, data: &[u8]| (index, TitleOutcome::Done, Some(data.len() as u64), Some(index));
             assert_eq!(results, [done(0, TITLE_ZERO), done(1, &title_one)], "{job}");
@@ -442,6 +456,16 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
     // not wait for.
     let gone = |e| matches!(e, Event::CheckIn(_) | Event::Heartbeat(_)).then(|| kept.exists()).filter(|there| !there);
     core.wait_for(LIMIT, gone).await.expect("the kept read is gone");
+    for (job, detail) in sent_whole {
+        let ended = |r: &Record| r.target == "worker::pass" && r.job.as_deref() == Some(job) && r.fields.iter().any(|(k, _)| k == "end");
+        let said = || core.logs().0.into_iter().map(|r| r.record).find(ended);
+        let record = match said() {
+            Some(record) => record,
+            None => core.wait_for(LIMIT, |_| said()).await.expect("the pass's log line"),
+        };
+        assert!(record.fields.contains(&("cause".into(), "READ_UNVOUCHED".into())), "{job}: {:?}", record.fields);
+        assert_eq!((record.level, record.message), (Level::Info, format!("pass ended: {detail}")), "{job}");
+    }
     stop.cancel();
     runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);

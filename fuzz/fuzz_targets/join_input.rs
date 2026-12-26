@@ -8,8 +8,8 @@
 use std::io::Cursor;
 
 use libfuzzer_sys::fuzz_target;
-use scryer_matroska_join::synth::{SynthFile, SynthPacket, SynthTrack};
-use scryer_matroska_join::{JoinJob, JoinLimits, SidePiece, digest_source, join, locate_difference};
+use scryer_transcode_link::join::synth::{SynthFile, SynthPacket, SynthTrack};
+use scryer_transcode_link::join::{JoinJob, JoinLimits, SidePiece, digest_source, join, locate_difference};
 
 /// ContentEncodings: one ContentEncoding, ContentCompression with
 /// ContentCompAlgo 0 (zlib).

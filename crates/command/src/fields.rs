@@ -10,7 +10,7 @@
 //! Every field added to [`crate::spec`] after the first release joins this
 //! list. A released name is never renamed or reused.
 
-use crate::spec::{BitDepth, DefaultFlag, PassKind, PassSpec, RateControl, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
+use crate::spec::{BitDepth, DefaultFlag, Fields, PassKind, PassSpec, RateControl, SideTrack, SvtAv1Tune, Title, Tune, Tuning, VarianceCurve, VideoEncoder};
 
 /// `VideoEncode.bit_depth` other than `source`.
 pub const BIT_DEPTH: &str = "bit_depth";
@@ -140,6 +140,9 @@ pub const TONEMAP: &str = "tonemap";
 /// `VideoEncode.fields`, with the field samples a pass reports
 /// (`PassReport.fields`).
 pub const FIELDS: &str = "fields";
+/// `Fields::FilmRate`, and `Fields::Measure.film_rate` with the outcome a
+/// pass reports (`FieldScan.film_rate`).
+pub const FILM_RATE: &str = "film_rate";
 
 /// Every field this build reads.
 pub const ALL: &[&str] = &[
@@ -202,6 +205,7 @@ pub const ALL: &[&str] = &[
     H264,
     TONEMAP,
     FIELDS,
+    FILM_RATE,
 ];
 
 /// Longest field name; the check-in bounds what it carries by this.
@@ -257,6 +261,9 @@ impl PassSpec {
         }
         if self.video.as_ref().is_some_and(|v| v.fields.is_some()) {
             add(FIELDS);
+        }
+        if self.video.as_ref().is_some_and(|v| matches!(v.fields, Some(Fields::FilmRate { .. } | Fields::Measure { film_rate: true, .. }))) {
+            add(FILM_RATE);
         }
         if self.covers {
             add(COVERS);

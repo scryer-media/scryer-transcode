@@ -12,9 +12,14 @@
 //! worker's own key, written by the worker into a home of its own
 //! ([`KeyHome`]); a non-empty `app_Key` in the settings of the home the
 //! operator gave it; the key Scryer handed, written into the worker's own
-//! home. A key is never written into the operator's settings. Elsewhere
-//! MakeMKV keeps its registration where no file here can tell, so only the
-//! operator's statement counts (`stated_registered`), no key is taken, and
+//! home. A key is never written into the operator's settings.
+//!
+//! On Windows it reads the key from the registry of the account it runs as,
+//! one for every caller. The worker says what is there ([`KeyRegistry`]):
+//! its own key, or a registration of the operator's, which it never
+//! replaces; the operator's statement (`stated_registered`) counts where
+//! neither is found. Elsewhere (macOS) where MakeMKV keeps its registration
+//! is not known here, so only that statement counts, no key is taken, and
 //! the check-in sends no `registration`.
 //!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
@@ -52,9 +57,10 @@ use scryer_transcode_link::checkin::{DiscFormat, Reader, ReaderMissing, Registra
 use scryer_transcode_link::menu_clips::MenuClipsFault;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::titles::TitleOutcome;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::menu_clips::FetchEnd;
+use crate::menu_clips::{FetchEnd, ImageExit};
 
 use super::child::{Ran, Recording, reader_command, run};
 use super::image::{self, ImageFault, Stopped};
@@ -154,7 +160,8 @@ pub struct MakeMkv {
     /// `--makemkv-registered`: where the settings file cannot tell (macOS,
     /// Windows), the operator's statement that it is registered.
     pub stated_registered: bool,
-    /// The home of the worker's own holding a key it wrote, if any.
+    /// The home of the worker's own holding a key it wrote, if any, or the
+    /// registry that holds one.
     pub keyed: KeyHome,
 }
 
@@ -164,15 +171,44 @@ pub struct MakeMkv {
 /// The worker sets it after writing the file and clears it before removing
 /// the file; a read takes it as it is when the read starts.
 #[derive(Debug, Clone, Default)]
-pub struct KeyHome(Arc<Mutex<Option<(PathBuf, Registration)>>>);
+pub struct KeyHome {
+    home: Arc<Mutex<Option<(PathBuf, Registration)>>>,
+    registry: Option<Arc<dyn KeyRegistry>>,
+}
+
+/// Where MakeMKV's registration is one for the whole account, in no file
+/// (Windows): what the worker finds there. Asked for each check and read.
+pub trait KeyRegistry: std::fmt::Debug + Send + Sync {
+    fn registered(&self) -> Registered;
+}
+
+/// What a [`KeyRegistry`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registered {
+    /// [`Registration::Worker`] for the worker's own key or a registration
+    /// of the operator's, [`Registration::Core`] for a key Scryer handed,
+    /// [`Registration::None`] for none that can be told.
+    pub source: Registration,
+    /// [`Reader::key_unused`].
+    pub key_unused: bool,
+}
 
 impl KeyHome {
+    /// One whose key is in `registry`, never in a home.
+    pub fn in_registry(registry: Arc<dyn KeyRegistry>) -> Self {
+        Self { home: Arc::default(), registry: Some(registry) }
+    }
+
+    pub fn registry(&self) -> Option<&Arc<dyn KeyRegistry>> {
+        self.registry.as_ref()
+    }
+
     pub fn set(&self, home: Option<(PathBuf, Registration)>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = home;
+        *self.home.lock().unwrap_or_else(|e| e.into_inner()) = home;
     }
 
     pub fn get(&self) -> Option<(PathBuf, Registration)> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.home.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -186,6 +222,9 @@ impl MakeMkv {
 
     /// [`MakeMkv::registration`], on Linux or elsewhere.
     fn registration_on(&self, linux: bool) -> (Option<PathBuf>, Registration) {
+        if let Some(registry) = self.keyed.registry() {
+            return (self.home.clone(), self.in_registry(registry.registered()).source);
+        }
         if !linux {
             let source = if self.stated_registered { Registration::Worker } else { Registration::None };
             return (self.home.clone(), source);
@@ -200,11 +239,21 @@ impl MakeMkv {
         }
     }
 
+    /// `found`, or the operator's statement where the registry holds none.
+    fn in_registry(&self, found: Registered) -> Registered {
+        match found.source {
+            Registration::None if self.stated_registered => Registered { source: Registration::Worker, ..found },
+            Registration::None | Registration::Worker | Registration::Core | Registration::Unknown => found,
+        }
+    }
+
     /// [`ReaderAdapter::check`], on Linux or elsewhere. `registration` is
-    /// sent only where the worker can take a key (Linux); elsewhere it is
-    /// absent, so a core never hands one there.
+    /// sent only where the worker can take a key (Linux, and Windows with
+    /// its registry); elsewhere it is absent, so a core never hands one
+    /// there.
     fn check_on(&self, linux: bool) -> Reader {
-        let source = self.registration_on(linux).1;
+        let registry = self.keyed.registry().map(|r| self.in_registry(r.registered()));
+        let source = registry.map_or_else(|| self.registration_on(linux).1, |r| r.source);
         let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
             ReaderMissing::Executable
         } else if source == Registration::None {
@@ -217,8 +266,9 @@ impl MakeMkv {
             version: None,
             ready: missing == ReaderMissing::None,
             missing,
-            registration: linux.then_some(source),
+            registration: (linux || registry.is_some()).then_some(source),
             title_read: false,
+            key_unused: registry.is_some_and(|r| r.key_unused),
         }
     }
 
@@ -312,16 +362,19 @@ impl MakeMkv {
             let args = backup_args(index, &to);
             let cmd = reader_command(&executable, &args, &env, false);
             let recording = Recording::of(&into, &drive_id);
-            let (mut said, mut copying) = (Said::default(), false);
+            let (mut said, mut copying, mut task) = (Said::default(), false, Task::default());
             let (ran, stderr) = run(cmd, recording, &cancel, |line| {
                 // Before the copy progresses, any robot line shows it working.
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
                 }
                 if let Some(progress) = progress(line, listed_bytes, unpacking) {
-                    copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
-                    events.send(progress);
+                    if !task.prepares() {
+                        copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
+                        events.send(progress);
+                    }
                 } else {
+                    task.hear(line);
                     said.hear(line, Some(&listed));
                     if let Some(suspect) = said.suspects(line, &listed) {
                         events.send(ReaderEvent::Suspect(suspect));
@@ -354,34 +407,75 @@ impl MakeMkv {
 /// written.
 const IMAGE_LOOK: Duration = Duration::from_millis(250);
 
+/// Why an image that is being written is waited for no more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Enough,
+    TimedOut,
+    Stalled,
+}
+
+/// Wait until what `length` tells is `reach`: for `bound` at most, and no
+/// longer than `stall` without a byte more. `written` hears each length.
+async fn grown<L: Future<Output = u64>>(
+    length: impl Fn() -> L,
+    reach: u64,
+    (bound, stall): (Duration, Duration),
+    written: &(dyn Fn(u64) + Send + Sync),
+) -> Waited {
+    let started = Instant::now();
+    let (mut most, mut since) = (0, started);
+    loop {
+        let bytes = length().await;
+        written(bytes);
+        let now = Instant::now();
+        if bytes > most {
+            (most, since) = (bytes, now);
+        }
+        if bytes >= reach {
+            return Waited::Enough;
+        } else if now - started >= bound {
+            return Waited::TimedOut;
+        } else if now - since >= stall {
+            return Waited::Stalled;
+        }
+        tokio::time::sleep(IMAGE_LOOK).await;
+    }
+}
+
 impl MakeMkv {
     /// The start of a DVD's decrypted image at `to`, at least `reach` bytes
     /// of it: the backup a read makes, stopped once it holds them. Its bytes
-    /// lie where the disc has them and are written in order. The end of its
-    /// standard error comes with the result.
+    /// lie where the disc has them and are written in order. It is stopped
+    /// after the first of `bounds`, and once it did not grow for the second.
+    /// `written` hears how long the image is, each [`IMAGE_LOOK`].
     pub(crate) async fn start_of_image(
         &self,
         drive: &DriveTarget,
         to: &Path,
         reach: u64,
-        bound: Duration,
+        bounds: (Duration, Duration),
+        written: &(dyn Fn(u64) + Send + Sync),
         cancel: &CancellationToken,
-    ) -> (Result<(), FetchEnd>, String) {
+    ) -> ImageRun {
         let (home, source) = self.registration();
         if source == Registration::None {
-            return (Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)), String::new());
+            return ImageRun { result: Err(FetchEnd::Fault(MenuClipsFault::NoRegistration)), exit: ImageExit::NotStarted, said: String::new() };
         }
         let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).collect();
         let listing_args: Vec<OsString> = LISTING_ARGS.into_iter().map(OsString::from).collect();
         let listing_cmd = reader_command(&self.executable, &listing_args, &env, false);
         let index = match drive_index(listing_cmd, Recording::of(to, &drive.drive), cancel, drive.device.as_os_str(), LISTING_BOUND).await {
             Ok(index) => index,
-            Err(ended) if cancel.is_cancelled() => return (Err(FetchEnd::Pass(PassEnd::PassCancelled)), ended.said),
-            Err(ended) => return (Err(FetchEnd::Fault(MenuClipsFault::OpenFailed)), ended.said),
+            Err(ended) if cancel.is_cancelled() => {
+                return ImageRun { result: Err(FetchEnd::Pass(PassEnd::PassCancelled)), exit: ImageExit::Cancelled, said: ended.said };
+            }
+            Err(ended) => return ImageRun { result: Err(FetchEnd::Fault(MenuClipsFault::OpenFailed)), exit: ImageExit::NoDrive, said: ended.said },
         };
-        let held = || async { tokio::fs::metadata(to).await.is_ok_and(|image| image.is_file() && image.len() >= reach) };
+        let length = || async { tokio::fs::metadata(to).await.ok().filter(|image| image.is_file()).map_or(0, |image| image.len()) };
         let mut said = Said::default();
         let stop = cancel.child_token();
+        let mut waited = None;
         let (ran, stderr) = {
             let backup = run(reader_command(&self.executable, &backup_args(index, to), &env, false), Recording::of(to, &drive.drive), &stop, |line| {
                 if !line.starts_with("PRG") {
@@ -389,32 +483,47 @@ impl MakeMkv {
                 }
             });
             tokio::pin!(backup);
-            let enough = async {
-                while !held().await {
-                    tokio::time::sleep(IMAGE_LOOK).await;
-                }
-            };
             tokio::select! {
                 ran = &mut backup => ran,
-                _ = tokio::time::timeout(bound, enough) => {
+                over = grown(length, reach, bounds, written) => {
+                    waited = Some(over);
                     stop.cancel();
                     backup.await
                 }
             }
         };
-        let result = if cancel.is_cancelled() {
-            Err(FetchEnd::Pass(PassEnd::PassCancelled))
-        } else if held().await {
-            Ok(())
+        let (result, exit) = if cancel.is_cancelled() {
+            (Err(FetchEnd::Pass(PassEnd::PassCancelled)), ImageExit::Cancelled)
+        } else if length().await >= reach {
+            (Ok(()), ImageExit::Enough)
         } else {
-            Err(FetchEnd::Fault(match (ran, said.end) {
+            let stalled = waited == Some(Waited::Stalled);
+            let exit = match &ran {
+                Ran::Exited(status) => ImageExit::Exited(status.and_then(|status| status.code())),
+                Ran::Cancelled if stalled => ImageExit::Stalled,
+                Ran::Cancelled => ImageExit::TimedOut,
+                Ran::NotStarted => ImageExit::NotStarted,
+                Ran::Overlong => ImageExit::Overlong,
+            };
+            let fault = match (ran, said.end) {
                 (_, Some(PassEnd::PassReaderCannotOpen)) => MenuClipsFault::OpenFailed,
+                (Ran::Cancelled, _) if stalled => MenuClipsFault::Stalled,
                 (Ran::Cancelled, _) => MenuClipsFault::TimedOut,
                 (Ran::Exited(_) | Ran::Overlong | Ran::NotStarted, _) => MenuClipsFault::DecryptFailed,
-            }))
+            };
+            (Err(FetchEnd::Fault(fault)), exit)
         };
-        (result, stderr)
+        ImageRun { result, exit, said: stderr }
     }
+}
+
+/// How an image's writing went.
+pub(crate) struct ImageRun {
+    /// Whether it holds enough.
+    pub(crate) result: Result<(), FetchEnd>,
+    pub(crate) exit: ImageExit,
+    /// The end of MakeMKV's standard error.
+    pub(crate) said: String,
 }
 
 /// How long a title scan may take once the drive is named: it opens the
@@ -469,15 +578,18 @@ impl super::titles::TitleReader for MakeMkv {
         let recording = Recording::of(into, &drive.drive);
         let into = into.to_path_buf();
         Box::pin(async move {
-            let (mut said, mut copying) = (Said::default(), false);
+            let (mut said, mut copying, mut task) = (Said::default(), false, Task::default());
             let (ran, stderr) = run(cmd, recording, &cancel, |line| {
                 if !copying && is_robot(line) {
                     events.send(ReaderEvent::Preparing);
                 }
                 if let Some(progress) = progress(line, expected_bytes, 0) {
-                    copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
-                    events.send(progress);
+                    if !task.prepares() {
+                        copying |= matches!(progress, ReaderEvent::Progress { bytes_done, .. } if bytes_done > 0);
+                        events.send(progress);
+                    }
                 } else {
+                    task.hear(line);
                     said.hear(line, None);
                 }
             })
@@ -786,6 +898,47 @@ fn progress(line: &str, listed_bytes: u64, after: u64) -> Option<ReaderEvent> {
     Some(ReaderEvent::Progress { bytes_done: done, bytes_total: listed_bytes })
 }
 
+/// The task MakeMKV is on, as its `PRGT:<code>,<id>,"<name>"` lines name it.
+/// Each task runs the whole-job bar from nothing, so the bar of a task that
+/// only prepares says nothing of the copy: counted, it would hold the copy's
+/// progress at its own height until the copy passed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Task {
+    /// No task named yet, or one that is not known to only prepare.
+    #[default]
+    Other,
+    /// 5018, "Scanning CD-ROM devices".
+    ScanningDrives,
+    /// 3404, "Opening Blu-ray disc".
+    OpeningBluRay,
+}
+
+impl Task {
+    fn of(code: u32) -> Self {
+        match code {
+            5018 => Self::ScanningDrives,
+            3404 => Self::OpeningBluRay,
+            _ => Self::Other,
+        }
+    }
+
+    /// Take the task a `PRGT` line names; any other line changes nothing.
+    fn hear(&mut self, line: &str) {
+        let code = line.strip_prefix("PRGT:").and_then(|rest| rest.split(',').next()).and_then(|code| code.trim().parse().ok());
+        if let Some(code) = code {
+            *self = Self::of(code);
+        }
+    }
+
+    /// Whether this task's bar is of work before the copy.
+    fn prepares(self) -> bool {
+        match self {
+            Self::ScanningDrives | Self::OpeningBluRay => true,
+            Self::Other => false,
+        }
+    }
+}
+
 /// A robot-mode line: a capitalised tag, a colon, then its fields.
 fn is_robot(line: &str) -> bool {
     line.split_once(':').is_some_and(|(tag, _)| (3..=4).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_uppercase()))
@@ -1022,6 +1175,55 @@ mod tests {
     use super::*;
     use crate::reader::test_support::{stand_in, target};
 
+    /// By the runtime's own clock, which runs only while all wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_image_is_waited_for_while_it_grows() {
+        use crate::menu_clips::IMAGE_STALL;
+        const HOUR: Duration = Duration::from_secs(3600);
+        const MINUTE: Duration = Duration::from_secs(60);
+        // A byte a second, but none between two times.
+        let wait = async |reach: u64, bound: Duration, (from, to): (Duration, Duration)| {
+            let started = Instant::now();
+            let length = || {
+                let at = started.elapsed();
+                std::future::ready((if at < from { at } else { from + at.saturating_sub(to) }).as_secs())
+            };
+            let heard = std::sync::atomic::AtomicU64::new(0);
+            let over = grown(length, reach, (bound, IMAGE_STALL), &|bytes| heard.store(bytes, std::sync::atomic::Ordering::Relaxed)).await;
+            (over, started.elapsed().as_secs(), heard.into_inner())
+        };
+        let never = (HOUR * 9, HOUR * 9);
+        assert_eq!(wait(4000, HOUR * 2, never).await, (Waited::Enough, 4000, 4000), "over an hour, all of it growing");
+        assert_eq!(wait(4000, HOUR, never).await, (Waited::TimedOut, 3600, 3600));
+        // Nine minutes at bad sectors, then on.
+        assert_eq!(wait(4000, HOUR * 2, (MINUTE * 5, MINUTE * 14)).await, (Waited::Enough, 4540, 4000));
+        // At the next look past ten minutes after its last byte.
+        assert_eq!(wait(4000, HOUR * 2, (MINUTE * 5, HOUR * 9)).await, (Waited::Stalled, 900, 300));
+        // It never began.
+        assert_eq!(wait(4000, HOUR * 2, (Duration::ZERO, HOUR * 9)).await, (Waited::Stalled, 600, 0));
+    }
+
+    /// MakeMKV that writes no more is stopped, and that is told apart from
+    /// time that ran out.
+    #[tokio::test]
+    async fn an_image_that_does_not_grow_is_stopped() {
+        const LONG: Duration = Duration::from_secs(100_000);
+        const SHORT: Duration = Duration::from_millis(1);
+        let listing = "echo 'DRV:0,2,999,12,\"DRIVE\",\"DISC\",\"/dev/sr-synthetic-fixture\"'";
+        let script = format!("case \"$*\" in *disc:9999*) {listing}\nexit 0;; esac\nfor into; do :; done\nprintf part > \"$into\"\nexec sleep 100000\n");
+        for (name, bounds, fault, exit) in [
+            ("image-stalled", (LONG, SHORT), MenuClipsFault::Stalled, ImageExit::Stalled),
+            ("image-late", (SHORT, LONG), MenuClipsFault::TimedOut, ImageExit::TimedOut),
+        ] {
+            let (dir, exe) = stand_in(name, &script);
+            let (makemkv, drive, image, cancel) = (titles_adapter(&dir, &exe), target(), dir.join("image"), CancellationToken::new());
+            let ran = makemkv.start_of_image(&drive, &image, 4096, bounds, &|_| {}, &cancel);
+            let ran = tokio::time::timeout(Duration::from_secs(120), ran).await.expect("it is stopped");
+            assert_eq!((ran.result, ran.exit), (Err(FetchEnd::Fault(fault)), exit), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     fn registered_home(dir: &Path) -> PathBuf {
         let home = dir.join("home");
         std::fs::create_dir_all(home.join(".MakeMKV")).unwrap();
@@ -1254,6 +1456,37 @@ TCOUNT:0
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// With a registry, what it holds counts and is sent, then the
+    /// operator's statement; no key home is looked at.
+    #[test]
+    fn the_registry_says_where_a_registration_comes_from() {
+        #[derive(Debug)]
+        struct Holds(Registered);
+        impl KeyRegistry for Holds {
+            fn registered(&self) -> Registered {
+                self.0
+            }
+        }
+        let (dir, exe) = stand_in_makemkv("makemkv-registry", 0);
+        let own = home_with(&dir, "own", "app_Key = \"T-synthetic-fixture\"\n");
+        for (source, key_unused, stated, expected) in [
+            (Registration::Worker, false, false, Registration::Worker),
+            (Registration::Worker, true, false, Registration::Worker),
+            (Registration::Core, false, true, Registration::Core),
+            (Registration::None, false, true, Registration::Worker),
+            (Registration::None, false, false, Registration::None),
+        ] {
+            let keyed = KeyHome::in_registry(Arc::new(Holds(Registered { source, key_unused })));
+            keyed.set(Some((own.clone(), Registration::Core)));
+            let adapter = MakeMkv { executable: exe.clone(), home: None, stated_registered: stated, keyed };
+            assert_eq!(adapter.registration(), (None, expected));
+            let check = adapter.check();
+            assert_eq!((check.registration, check.key_unused), (Some(expected), key_unused));
+            assert_eq!(check.missing == ReaderMissing::Registration, expected == Registration::None);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn a_read_runs_with_the_home_its_registration_comes_from() {
         let (dir, exe) = stand_in_makemkv("makemkv-keyed-home", 0);
@@ -1385,6 +1618,26 @@ MSG:5082,1028,1,\"Backup done but 1 files failed hash check.\",\"%1\",\"x\"
             assert_eq!(progress(line, 100, 0), None, "{line}");
         }
         assert!(is_robot("MSG:5010,0,0") && is_robot("PRGV:1,2,3") && !is_robot("libmkv: note") && !is_robot("no colon"));
+    }
+
+    #[test]
+    fn a_task_that_only_prepares_is_told_from_the_copy() {
+        let mut task = Task::default();
+        assert!(!task.prepares());
+        task.hear("PRGT:5018,0,\"Scanning CD-ROM devices\"");
+        assert_eq!(task, Task::ScanningDrives);
+        assert!(task.prepares());
+        task.hear("PRGT:3404,0,\"Opening Blu-ray disc\"");
+        assert!(task.prepares());
+        // A step of the task, a message and a line that is not a task's change nothing.
+        for line in ["PRGC:3406,0,\"Processing BD+ code\"", "MSG:5010,0,0", "PRGT:x,0,\"?\"", "PRGV:1,2,3"] {
+            task.hear(line);
+            assert_eq!(task, Task::OpeningBluRay, "{line}");
+        }
+        task.hear("PRGT:5024,0,\"Saving all titles to MKV files\"");
+        assert!(!task.prepares());
+        task.hear("PRGT:5047,0,\"Copying all files\"");
+        assert!(!task.prepares());
         assert_eq!(message("MSG:5010,0,0,\"Failed to open disc\",\"\""), None);
     }
 
@@ -1710,6 +1963,32 @@ MSG:5080,0,1,\"Backup failed.\",\"%1\",\"x\"
         // Progress is scaled to the bytes the title is expected to be.
         assert!(events.contains(&ReaderEvent::Progress { bytes_done: 500, bytes_total: 1000 }), "{events:?}");
         assert_eq!(events.last(), Some(&ReaderEvent::Progress { bytes_done: 1000, bytes_total: 1000 }));
+    }
+
+    /// MakeMKV opens the disc as a task of its own, whose bar climbs and
+    /// then starts again from nothing when the copy begins.
+    #[tokio::test]
+    async fn a_title_read_does_not_count_the_bar_of_opening_the_disc() {
+        use crate::reader::titles::tests::CAPTURED_SHAPE;
+        const OPENS_FIRST: &str = "echo 'PRGT:5018,0,\"Scanning CD-ROM devices\"'\necho 'PRGV:65536,65536,65536'\n\
+            echo 'PRGT:3404,0,\"Opening Blu-ray disc\"'\necho 'PRGV:0,0,65536'\necho 'PRGV:5095,5095,65536'\n\
+            echo 'PRGT:5024,0,\"Saving all titles to MKV files\"'\necho 'PRGV:0,0,65536'\necho 'PRGV:656,656,65536'\n\
+            printf 'mkv-bytes' > \"$into/SYNTH_t0$title.mkv\"\necho 'MSG:5036,0,1,\"x\",\"%1\",\"x\"'\nexit 0";
+        let (dir, exe) = stand_in_titles("makemkv-title-opens-first", CAPTURED_SHAPE, OPENS_FIRST);
+        let adapter = titles_adapter(&dir, &exe);
+        let scan = scanned(&adapter, &dir).await.unwrap();
+        let (copy, events) = read_title(&adapter, &dir, &scan, 5).await;
+        assert_eq!(copy.end, TitleEnd::Written { path: dir.join("t5").join("SYNTH_t05.mkv"), bytes: 9 });
+        let progress: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                ReaderEvent::Progress { bytes_done, .. } => Some(*bytes_done),
+                ReaderEvent::Preparing | ReaderEvent::FileDone { .. } | ReaderEvent::Suspect(_) => None,
+            })
+            .collect();
+        // Only the copy's own bar: nothing, then 656 of 65536 of 1000 bytes.
+        assert_eq!(progress, [0, 10], "{events:?}");
+        assert!(events.contains(&ReaderEvent::Preparing));
     }
 
     #[tokio::test]

@@ -70,7 +70,8 @@ fn scratch(error: io::Error) -> Stopped {
 }
 
 /// The bytes a [`Tracked`] source was asked for since last taken: from the
-/// first to past the last.
+/// first to past the last. Empty, at the place asked for, when the first
+/// read there failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Span {
     pub(crate) start: u64,
@@ -96,7 +97,8 @@ impl<R: Seek> Tracked<R> {
 
 impl<R: Read> Read for Tracked<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.inner.read(buf)?;
+        let at = self.at;
+        let read = self.inner.read(buf).inspect_err(|_| self.span.set(self.span.get().or(Some(Span { start: at, end: at }))))?;
         if read > 0 {
             let (start, end) = (self.at, self.at.saturating_add(read as u64));
             let span = self.span.get().unwrap_or(Span { start, end });

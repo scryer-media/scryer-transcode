@@ -2,6 +2,7 @@
 //! here, with its default; nothing is read from test-only environment
 //! variables.
 
+use crate::worker::makemkv_key::KeyPlace;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,6 +18,13 @@ use crate::cache::CACHE_UNITS;
 /// in seconds on any worker that can encode them; five minutes leaves a
 /// slow worker reading over the link more than ten times that.
 pub const FIELD_SCAN_BOUND: Duration = Duration::from_secs(300);
+
+/// Default bound on the read of every frame's time of a soft telecine whose
+/// pass asks for film's rate ([`Timeouts::film_times`]): a software decode
+/// of the whole source and nothing else. Two hours of DVD film decode in a
+/// minute or two; an hour leaves a slow worker reading over the link far
+/// more than that.
+pub const FILM_TIMES_BOUND: Duration = Duration::from_secs(3600);
 
 /// Default bound on a menu text pass ([`Timeouts::menu_text`]): at most
 /// `MAX_MENU_PICTURES` (512) small pictures, about 20 ms each on a desktop
@@ -47,6 +55,11 @@ pub struct Timeouts {
     /// finished by then ends its pass `PASS_FIELD_SCAN_TIMED_OUT`: a source
     /// too slow to sample is a fault, not evidence of a class.
     pub field_scan: Duration,
+    /// The read of every frame's time that follows a scan which found a
+    /// soft telecine, for a pass that asks for film's rate. One that has
+    /// not finished by then leaves the source's own times and says so in
+    /// the report; the pass runs.
+    pub film_times: Duration,
     /// A menu text pass's one read of its pictures. One that has not
     /// finished by then ends `PASS_MENU_TEXT_TIMED_OUT`.
     pub menu_text: Duration,
@@ -67,6 +80,7 @@ impl Default for Timeouts {
             stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
             stopping: scryer_transcode_link::exit::STOP_BOUND,
             field_scan: FIELD_SCAN_BOUND,
+            film_times: FILM_TIMES_BOUND,
             menu_text: MENU_TEXT_BOUND,
             data_wait: Duration::from_secs(120),
             request: Duration::from_secs(60),
@@ -94,6 +108,9 @@ pub struct Intervals {
     /// besides the backend's own change events. A look reads drive status
     /// only: it does not spin a disc or write anything.
     pub drive_poll: Duration,
+    /// The least time between two status events on the control channel;
+    /// changes in between are told together.
+    pub control_status: Duration,
 }
 
 impl Default for Intervals {
@@ -106,10 +123,14 @@ impl Default for Intervals {
             backoff_max: Duration::from_secs(30),
             refused_retry: Duration::from_secs(15 * 60),
             drive_poll: Duration::from_secs(3),
+            control_status: Duration::from_millis(250),
         }
     }
 }
 
+/// The synthetic drive's readers, for tests that configure them.
+#[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::java_files::JavaFiles;
 /// A synthetic disc with a menu, for tests that read one.
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::menu_fixture;
@@ -117,9 +138,8 @@ pub use scryer_transcode_optical::menu_fixture;
 /// configure it.
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
-/// The synthetic drive's readers, for tests that configure them.
 #[cfg(any(test, feature = "optical-fake"))]
-pub use scryer_transcode_optical::{FakeFaults, FakeGate, FakeMenuClips, FakeReader};
+pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeReader};
 
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {
@@ -137,13 +157,20 @@ pub struct OpticalConfig {
     /// ([`crate::discover::makemkv`]).
     pub makemkv: Option<PathBuf>,
     /// `--makemkv-registered`: the operator states a MakeMKV registration is
-    /// present, where the worker cannot detect one (macOS and Windows).
+    /// present, where the worker finds none it can tell (macOS, and Windows
+    /// with no key in the registry).
     pub makemkv_registered: bool,
     /// `SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`: the
-    /// operator's MakeMKV registration key, checked. Wins over the
-    /// registration in MakeMKV's own settings and over a key Scryer hands.
+    /// operator's MakeMKV registration key, checked. Wins over a key Scryer
+    /// hands, and on Linux over the registration in MakeMKV's own settings;
+    /// on Windows it replaces no registration the operator made.
     /// Its `Debug` shows no key.
     pub makemkv_key: Option<scryer_transcode_link::keys::MakeMkvKey>,
+    /// `--optical-keep-menu`: a development aid, off without it. The files
+    /// fetched for each disc's menu are also copied into a new folder of this
+    /// one, `menu-1` and on, to draw the menu again without the disc. Nothing
+    /// there is changed or removed, and nothing else reads it.
+    pub keep_menu: Option<PathBuf>,
     #[cfg(any(test, feature = "optical-fake"))]
     pub fake: Option<PathBuf>,
     /// The fake readers of the synthetic drive, in place of its default
@@ -166,18 +193,54 @@ pub struct OpticalConfig {
     /// in place of the platform's answer ([`OpticalConfig::makemkv_takes_key`]).
     #[cfg(test)]
     pub makemkv_takes_key_here: Option<bool>,
+    /// Test control: a stand-in for the Windows registry.
+    #[cfg(test)]
+    pub(crate) makemkv_registry_here: Option<std::sync::Arc<dyn crate::worker::makemkv_key::KeyStore>>,
 }
 
 impl OpticalConfig {
-    /// Whether MakeMKV on this platform takes its key from a settings file
-    /// the worker can write: Linux only.
+    /// Whether the worker can give MakeMKV a key on this platform: Linux
+    /// and Windows. Where MakeMKV keeps it on macOS is not known.
     pub fn makemkv_takes_key(&self) -> bool {
+        match self.makemkv_key_place() {
+            KeyPlace::Home | KeyPlace::Registry(_) => true,
+            KeyPlace::Nowhere => false,
+        }
+    }
+
+    /// Where the worker puts the key MakeMKV takes.
+    pub(crate) fn makemkv_key_place(&self) -> KeyPlace {
+        #[cfg(test)]
+        if let Some(store) = &self.makemkv_registry_here {
+            return KeyPlace::Registry(store.clone());
+        }
         #[cfg(test)]
         if let Some(here) = self.makemkv_takes_key_here {
-            return here;
+            return if here { KeyPlace::Home } else { KeyPlace::Nowhere };
         }
-        cfg!(target_os = "linux")
+        // A test's synthetic drive never reaches the account's registry.
+        #[cfg(all(windows, any(test, feature = "optical-fake")))]
+        if self.fake.is_some() {
+            return KeyPlace::Nowhere;
+        }
+        #[cfg(windows)]
+        let place = KeyPlace::Registry(std::sync::Arc::new(crate::worker::makemkv_key::AccountRegistry));
+        #[cfg(target_os = "linux")]
+        let place = KeyPlace::Home;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let place = KeyPlace::Nowhere;
+        place
     }
+}
+
+/// `--control-stdio`: the worker is run by a program on its own machine
+/// that speaks to it ([`scryer_transcode_link::control`]).
+#[derive(Debug, Clone, Default)]
+pub struct ControlConfig {
+    /// `--config`: the file the program may read and replace.
+    pub config_file: Option<PathBuf>,
+    /// The settings given as flags, which win over the file.
+    pub flags: crate::config_file::Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +276,12 @@ pub struct WorkerConfig {
     pub nice: bool,
     /// Level of the worker's own local log.
     pub local_log_level: Level,
+    /// `--log-file`: the local log goes to a file of this name in the state
+    /// folder ([`crate::log_file`]) instead of to standard error.
+    pub log_file: Option<String>,
+    /// The control channel; without it the worker takes no word from its
+    /// own machine and a pause told over it earlier has no effect.
+    pub control: Option<ControlConfig>,
     pub timeouts: Timeouts,
     pub intervals: Intervals,
 }
@@ -239,6 +308,8 @@ impl WorkerConfig {
             hardware_only: false,
             nice: true,
             local_log_level: Level::Info,
+            log_file: None,
+            control: None,
             timeouts: Timeouts::default(),
             intervals: Intervals::default(),
         }

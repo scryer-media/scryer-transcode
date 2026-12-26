@@ -68,6 +68,11 @@ impl ForkLevel {
     /// on the frames, and `crop`, which makes an odd 4:2:0 picture even for
     /// libx265. Earlier levels have neither; other ffmpeg builds have both.
     pub const CROP_AND_SETPARAMS: ForkLevel = ForkLevel(4);
+    /// Disc and menu work: reading discs, drawing menus, extracting their
+    /// frames, reading their text and making previews. The `ocr` filter with
+    /// its language data arrived at this level, the last of what that work
+    /// needs, so one level answers for all of it.
+    pub const DISC_AND_MENU_WORK: ForkLevel = ForkLevel(7);
 
     /// The fix level in the first line of `ffmpeg -version`; `None` for a
     /// build that is not Scryer's.

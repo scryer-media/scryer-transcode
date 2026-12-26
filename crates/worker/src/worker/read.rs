@@ -26,6 +26,13 @@
 //! frees the drive. An upload that failed and was not
 //! made good is in the attempt's cause whatever the reader then ended with.
 //!
+//! Before a DVD's read is called done, the sectors its titles play are looked
+//! at, whichever reader wrote them ([`walked`]), and the core is told how far
+//! that is. A failed check of a kept read
+//! has the disc read once more by the same reader in the same pass. A read
+//! whose titles were looked at and none found bad is done, whatever its reader
+//! cannot tell and unless it counted bytes it missed: the evidence says of which titles the look cannot either.
+//!
 //! Room for the whole disc, beside what is kept of it, is made sure of for each
 //! reader, once what the one before it left in its tree is gone.
 //!
@@ -40,20 +47,25 @@ use scryer_transcode_command::{DiscFile, DiscRead, ReaderKind};
 use scryer_transcode_link::checkin::{DiscFormat, ReaderMissing};
 use scryer_transcode_link::messages::{ReaderAttempt, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
+use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::{Copied, DriveTarget, EventReceiver, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
-use super::early::{MenuFirst, MenuOrder};
+use super::early::{MenuFirst, MenuOrder, Turns};
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
 use super::reading::{Ended, KeptUnsent, NotRead, Reading, Unsent};
 use super::why::{AtFault, Fault, Read, Why, reader_line};
 use crate::client::UploadError;
 use again::{Fetch, Finishing, Missing, Verdict, disagreement};
+use scryer_transcode_link::evidence::{DiscEvidence, Reread};
+use scryer_transcode_optical::dvd_sectors::is_title_video;
+use walked::not_again;
 
 mod again;
+mod walked;
 
 /// The reader's tree within the run folder.
-const TREE: &str = "tree";
+pub(super) const TREE: &str = "tree";
 
 /// One reader's copy as it goes.
 struct Copying<'a> {
@@ -75,6 +87,11 @@ struct Copying<'a> {
     taken: BTreeMap<u32, KeptFile>,
     /// Files kept of an earlier read that this reader wrote again.
     compared: BTreeMap<u32, Verdict>,
+    /// Those of them that take the kept one's place, by their names in the
+    /// reader's tree.
+    newer: BTreeMap<u32, String>,
+    /// Of a DVD: its navigation, which says which sectors its titles play.
+    dvd: Option<Arc<Vec<u8>>>,
     /// Bytes kept of it when this reader started.
     kept: u64,
     finishing: Finishing,
@@ -86,6 +103,8 @@ struct Copying<'a> {
     /// starts, and which files that made out to be the menu's.
     menu: Option<MenuFirst>,
     menu_order: MenuOrder,
+    /// Whose turn it is to send a file while both may.
+    turns: Turns,
 }
 
 /// An upload that failed while the reader ran.
@@ -150,6 +169,12 @@ impl Copying<'_> {
         self.unreadable.get(&index).map_or(Damage::None, |bytes| Damage::of(*bytes))
     }
 
+    /// File `index` of a read that is not kept stays in the reader's tree for
+    /// the look at the sectors, as [`Reading::waits`] has it of a kept one.
+    fn waits(&self, index: usize) -> bool {
+        self.dvd.is_some() && (is_title_video(&self.files[index].path) || self.damage(index as u32) == Damage::Unplaced)
+    }
+
     /// The reader ended: what it said of the files that went up while it ran,
     /// its `last` word when it ended done. A file accepted from the earlier
     /// read keeps that read's.
@@ -184,33 +209,114 @@ impl Worker {
             Ok((target, navigation)) => (target, Arc::new(navigation)),
             Err(end) => return end,
         };
-        let missing = Missing::of(&read.files, &reading.as_ref().map(Reading::files).unwrap_or_default());
+        let format = format_of(read.files.iter().map(|f| f.path.as_str()));
+        if format == DiscFormat::Dvd
+            && let Some(reading) = reading.as_mut()
+            && let Some(end) = self.walk_earlier(h, run, &navigation, read, reading, report).await
+        {
+            return end;
+        }
+        let end = self.read_missing(h, run, read, &inv, source, (&target, &navigation), format, dir, reading.as_mut(), report).await;
+        // The one more read a failed check asks for is not to be had: what the
+        // check found stands.
+        if let Some(reading) = reading.as_mut().filter(|r| r.doubted())
+            && let Some(why) = not_again(end)
+        {
+            return self.stand(h, run, why, reading, report).await.unwrap_or(end);
+        }
+        end
+    }
+
+    /// Look at the files of an earlier pass that has them all and ended before
+    /// it did. The pass's end when it ends here.
+    async fn walk_earlier(
+        &self,
+        h: &HeldJob,
+        run: u32,
+        navigation: &Arc<Vec<u8>>,
+        read: &DiscRead,
+        reading: &mut Reading,
+        report: &mut PassReport,
+    ) -> Option<PassEnd> {
+        const LOG: &str = "worker::optical::read";
+        if reading.evidence().is_some() || !Missing::of(&read.files, &reading.files()).is_empty() {
+            return None;
+        }
+        match self.walk_kept(h, run, navigation, &read.files, reading).await {
+            Ok(None) => self.deliver_kept(h, run, reading, report).await,
+            Ok(Some(why)) => {
+                self.log_why(h, run, LOG, why.level(), why.to_string(), report);
+                None
+            }
+            Err((end, why)) => {
+                if let Some(why) = why {
+                    self.ended_without_reader(h, run, LOG, end, why, report);
+                }
+                Some(end)
+            }
+        }
+    }
+
+    /// The disc is not read once more for a failed check, for `why`: send what
+    /// waited for that, with what the check found.
+    async fn stand(&self, h: &HeldJob, run: u32, why: Reread, reading: &mut Reading, report: &mut PassReport) -> Option<PassEnd> {
+        let line = match why {
+            Reread::NoRoom => "the disc is not read once more for want of room; what the check of its sectors found stands",
+            Reread::Same | Reread::Replaced | Reread::ReaderFailed | Reread::NotKept | Reread::Unknown => {
+                "the disc could not be read once more; what the check of its sectors found stands"
+            }
+        };
+        self.log.job(Level::Warn, "worker::optical::read", &h.job, Some(run), line);
+        if let Err((end, _)) = reading.stand(why).await {
+            return Some(end);
+        }
+        self.deliver_kept(h, run, reading, report).await
+    }
+
+    /// Read what is missing with the pass's readers in order, and once more
+    /// with the one whose files failed their check.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_missing(
+        self: &Arc<Self>,
+        h: &HeldJob,
+        run: u32,
+        read: &DiscRead,
+        inv: &Inventory,
+        source: &DriveSource,
+        disc: (&DriveTarget, &Arc<Vec<u8>>),
+        format: DiscFormat,
+        dir: &Path,
+        mut reading: Option<&mut Reading>,
+        report: &mut PassReport,
+    ) -> PassEnd {
+        let missing = Missing::of(&read.files, &reading.as_ref().map(|r| r.files()).unwrap_or_default());
         let Some(fetch) = Fetch::of(&missing) else { return PassEnd::PassWorkerError };
-        if let Err((end, why)) = self.room_beside(fetch, &read.files, reading.as_ref().map_or(0, Reading::bytes)).await {
+        if let Err((end, why)) = self.room_beside(fetch, &read.files, reading.as_ref().map_or(0, |r| r.bytes())).await {
             if let Some(why) = why {
                 self.ended_without_reader(h, run, "worker::optical::read", end, why, report);
             }
             return end;
         }
-        let format = format_of(read.files.iter().map(|f| f.path.as_str()));
         let mut order: Vec<ReaderKind> = Vec::new();
-        // Two readers' output never mixes.
-        for kind in report.reader.iter().chain(&read.readers) {
-            if !order.contains(kind) {
-                order.push(*kind);
+        // Two readers' output never mixes, and what is kept may not have gone
+        // up yet.
+        let kept_of = reading.as_ref().filter(|r| r.has_files()).and_then(|r| r.reader());
+        for kind in report.reader.into_iter().chain(kept_of).chain(read.readers.iter().copied()) {
+            if !order.contains(&kind) {
+                order.push(kind);
             }
         }
         let mut end: Option<PassEnd> = None;
         for kind in order {
             if let Some(e) = end
-                && (!falls_back(e) || report.reader.is_some() || reading.as_ref().is_some_and(Reading::has_files))
+                && (!falls_back(e) || report.reader.is_some() || reading.as_ref().is_some_and(|r| r.has_files()))
             {
                 break;
             }
-            let adapter = match usable(&inv, kind, format).await {
+            let adapter = match usable(inv, kind, format).await {
                 Ok(adapter) => adapter,
                 Err(e) => {
-                    self.log_why(h, run, "worker::optical::read", reader_line(kind, e, Some(&Why::NotStarted), None), report);
+                    self.log_why(h, run, "worker::optical::read", Level::Warn, reader_line(kind, e, Some(&Why::NotStarted), None), report);
                     report.tried.push(ReaderAttempt::new(kind, e).because(Some(Why::NotStarted.cause())));
                     // The first reader's own end; a later one that cannot be
                     // used is never started and leaves the end as it was.
@@ -221,7 +327,13 @@ impl Worker {
                     continue;
                 }
             };
-            let attempt = self.with_reader(h, run, read, &inv, source, (&target, &navigation), adapter, fetch, dir, reading.as_mut(), report).await;
+            let doubted = reading.as_ref().is_some_and(|r| r.doubted());
+            let mut attempt = self.with_reader(h, run, read, inv, source, disc, adapter.clone(), fetch, dir, reading.as_deref_mut(), report).await;
+            // A check failed for the first time, so the same reader reads the
+            // disc once more. It is one attempt, which ended as the last did.
+            if attempt.end == PassEnd::PassDiscUnreadable && !doubted && reading.as_ref().is_some_and(|r| r.doubted()) {
+                attempt = self.with_reader(h, run, read, inv, source, disc, adapter, fetch, dir, reading.as_deref_mut(), report).await;
+            }
             report.tried.push(attempt);
             end = Some(attempt.end);
         }
@@ -242,28 +354,36 @@ impl Worker {
     ) -> Result<(DriveTarget, Vec<u8>), PassEnd> {
         let (inv, source, files) = (inv.clone(), source.clone(), files.to_vec());
         let steps = Arc::new(AtomicU64::new(0));
-        let counted = steps.clone();
+        let (counted, noted) = (steps.clone(), self.navigation_noted(h, run, "worker::optical::read"));
         let work = Work::blocking(move |stop| {
-            inv.prepare_read(&source, &files, || {
+            let looked = || {
                 counted.fetch_add(1, Ordering::Relaxed);
                 stop.is_cancelled()
-            })
+            };
+            inv.prepare_read(&source, &files, looked, noted)
         });
         self.supervise_work(h, "the drive's check before its read", work, &CancellationToken::new(), None, || [steps.load(Ordering::Relaxed), 0])
             .await
+            .map_err(Unread::from)
             .flatten()
-            .inspect_err(|end| self.ended_without_reader(h, run, "worker::optical::read", *end, Why::DriveCheck { end: *end }, report))
+            .map_err(|unread| {
+                let end = unread.end;
+                self.ended_without_reader(h, run, "worker::optical::read", end, Why::DriveCheck(unread), report);
+                end
+            })
     }
 
     /// The pass ended `end` before any reader: say why, in the log, the
-    /// report's detail and its cause. Not for a cancel or a refused pass,
+    /// report's detail, its cause and what failed in the look at the disc.
+    /// Not for a cancel or a refused pass,
     /// whose end says it all.
     pub(super) fn ended_without_reader(&self, h: &HeldJob, run: u32, target: &'static str, end: PassEnd, why: Why, report: &mut PassReport) {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassRefused) {
             return;
         }
-        self.log_why(h, run, target, why.to_string(), report);
+        self.log_why(h, run, target, why.level(), why.to_string(), report);
         report.read_cause = Some(why.cause());
+        report.navigation_fault = why.navigation_fault().cloned();
     }
 
     /// One reader from an empty tree to its end: how it ended, why it is not
@@ -300,11 +420,14 @@ impl Worker {
             reading,
             taken: BTreeMap::new(),
             compared: BTreeMap::new(),
+            newer: BTreeMap::new(),
+            dvd: (format_of(read.files.iter().map(|f| f.path.as_str())) == DiscFormat::Dvd).then(|| navigation.clone()),
             kept: 0,
             finishing: Finishing::new(adapter.finished()),
             held_back: None,
             started: false,
             menu_order: menu.as_ref().map(MenuFirst::order).unwrap_or_default(),
+            turns: menu.as_ref().map(MenuFirst::turns).unwrap_or_default(),
             menu,
         };
         let end = self.read_with(h, run, inv, source, target, adapter, fetch, &mut c, report).await;
@@ -327,14 +450,15 @@ impl Worker {
             let cause = cause.get_or_insert(ReadCause { file: Some(index), ..ReadCause::new(ReadCauseKind::UploadFailed) });
             cause.upload = Some(error.fault());
         }
-        self.log_why(h, run, "worker::optical::read", line, report);
+        let level = c.why.as_ref().map_or(Level::Warn, Why::level);
+        self.log_why(h, run, "worker::optical::read", level, line, report);
         attempt.because(cause)
     }
 
     /// Tell people why a reader's end is not done: one line in the log, and
     /// one in the report's detail.
-    pub(super) fn log_why(&self, h: &HeldJob, run: u32, target: &'static str, line: String, report: &mut PassReport) {
-        self.log.job(Level::Warn, target, &h.job, Some(run), line.as_str());
+    pub(super) fn log_why(&self, h: &HeldJob, run: u32, target: &'static str, level: Level, line: String, report: &mut PassReport) {
+        self.log.job(level, target, &h.job, Some(run), line.as_str());
         if !report.detail.is_empty() {
             report.detail.push('\n');
         }
@@ -425,13 +549,13 @@ impl Worker {
         // What is kept now went up before this reader started.
         let earlier = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
         let menu = c.menu.take().map(|menu| (menu.beside(earlier), received.activity()));
-        let begun = h.reader.begin(run, target.listed_bytes);
+        let (begun, newest) = (h.reader.begin(run, c.kind, target.listed_bytes), received.newest());
         c.started = true;
         let work = Work::task(|stop| {
             let (copy, reader) = (adapter.copy(&target, &tree, events, stop), h.reader.clone());
             async move {
                 let copied = copy.await;
-                reader.finished_of(begun);
+                reader.finished_of(begun, newest.progress());
                 copied
             }
         });
@@ -529,6 +653,7 @@ impl Worker {
                 });
                 match found.await {
                     Ok(Some(Ok(found))) if c.reading.is_some() => self.take_file(h, run, index, found, c, report).await,
+                    Ok(Some(Ok(_))) if c.waits(index) => Ok(()),
                     Ok(Some(Ok(found))) => self.upload_file(h, run, index, found, c, report).await,
                     Ok(found) => {
                         let why = found.and_then(Result::err).unwrap_or(in_tree::Unresolved::Missing);
@@ -594,13 +719,20 @@ impl Worker {
         if c.reading.is_some() {
             return self.finish_kept(h, run, copied.hashes_unverified, pending.into_iter().zip(found), c, report).await;
         }
+        if let Some(navigation) = c.dvd.clone() {
+            let names = pending.iter().map(|&index| index as u32).zip(found.iter().cloned()).collect();
+            match self.walk_tree(h, run, &navigation, names, c).await {
+                Ok(evidence) => report.evidence = Some(evidence),
+                Err(end) => return end,
+            }
+        }
         for (index, path) in pending.into_iter().zip(found) {
             if let Err(end) = self.upload_file(h, run, index, path, c, report).await {
                 return end;
             }
         }
         report.unreadable = c.unreadable.iter().map(|(&index, &bytes)| Unreadable { index, bytes }).collect();
-        match damage(&report.unreadable) {
+        match judged(report, None, Some(c.kind)) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),
             None => PassEnd::PassDone,
         }
@@ -625,7 +757,8 @@ impl Worker {
             return None;
         }
         report.unreadable = unreadable(reading);
-        let Some(why) = disagreement(reading).or_else(|| damage(&report.unreadable)) else { return Some(PassEnd::PassDone) };
+        report.evidence = reading.evidence().cloned();
+        let Some(why) = judged(report, disagreement(reading), reading.reader()) else { return Some(PassEnd::PassDone) };
         self.ended_without_reader(h, run, LOG, PassEnd::PassDiscUnreadable, why, report);
         Some(PassEnd::PassDiscUnreadable)
     }
@@ -682,9 +815,13 @@ impl Worker {
     async fn send_taken(&self, h: &HeldJob, run: u32, index: usize, c: &mut Copying<'_>, report: &mut PassReport) -> Result<(), Unsent> {
         let key = index as u32;
         let (Some(reading), Some(file)) = (c.reading.as_mut(), c.taken.get(&key)) else { return Ok(()) };
-        if reading.accepted().contains_key(&key) {
+        if reading.accepted().contains_key(&key) || reading.waits(key, file.damage) {
             return Ok(());
         }
+        let _turn = tokio::select! {
+            _ = h.cancel.cancelled() => return Err(Unsent::Cancelled),
+            turn = self.turn_to_send(h, run, &c.turns, key) => turn,
+        };
         self.send_kept(h, Target::Disc { run, index: key }, key, file, c.kind, reading).await?;
         c.uploaded[index] = true;
         report.reader = Some(c.kind);
@@ -692,7 +829,8 @@ impl Worker {
     }
 
     /// The reader ended with every listed file as it must be: take in the
-    /// rest, keep the read, then send what the core has not accepted.
+    /// rest, keep the read, look at a DVD's sectors, then send what the core
+    /// has not accepted.
     async fn finish_kept(
         &self,
         h: &HeldJob,
@@ -707,6 +845,9 @@ impl Worker {
                 return end;
             }
         }
+        if let Err(end) = self.take_newer(h, c).await {
+            return end;
+        }
         let mut files = std::mem::take(&mut c.taken);
         for (index, file) in &mut files {
             (file.damage, file.hashes_unverified) = (c.damage(*index), hashes_unverified);
@@ -718,8 +859,24 @@ impl Worker {
         for (index, compared) in confirmed {
             reading.compared(index, compared);
         }
+        if c.dvd.is_some() {
+            reading.unwalk();
+        }
         if let Err(ended) = reading.keep(kind, files).await {
             return c.unkept(ended);
+        }
+        if let Some(navigation) = c.dvd.clone() {
+            match self.walk_kept(h, run, &navigation, c.files, reading).await {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    // They are kept as they are, for the one more read.
+                    c.taken.clear();
+                    return c.fail(PassEnd::PassDiscUnreadable, why);
+                }
+                Err(ended) => return c.unkept(ended),
+            }
+            // With what was found of them, and those an earlier read left.
+            c.taken = reading.files().into_iter().collect();
         }
         for index in c.order() {
             match self.send_taken(h, run, index, c, report).await {
@@ -730,10 +887,30 @@ impl Worker {
         }
         c.held_back = None;
         report.unreadable = c.reading.as_ref().map(|r| unreadable(r)).unwrap_or_default();
-        match c.reading.as_ref().and_then(|r| disagreement(r)).or_else(|| damage(&report.unreadable)) {
+        report.evidence = c.reading.as_ref().and_then(|r| r.evidence()).cloned();
+        let differs = c.reading.as_ref().and_then(|r| disagreement(r));
+        match judged(report, differs, Some(c.kind)) {
             Some(why) => c.fail(PassEnd::PassDiscUnreadable, why),
             None => PassEnd::PassDone,
         }
+    }
+
+    /// The reader read the disc once more after a failed check: its other bytes
+    /// take the place of those the check found bad.
+    async fn take_newer(&self, h: &HeldJob, c: &mut Copying<'_>) -> Result<(), PassEnd> {
+        let newer = std::mem::take(&mut c.newer);
+        let Some(reading) = c.reading.as_mut().filter(|r| r.doubted()) else { return Ok(()) };
+        // Noted first: whatever comes next, the disc is not read a third time
+        // for it.
+        reading.read_again(if newer.is_empty() { Reread::Same } else { Reread::Replaced });
+        if let Err(ended) = reading.forget(newer.keys().copied().collect()).await {
+            return Err(c.unkept(ended));
+        }
+        for (index, path) in newer {
+            c.compared.remove(&index);
+            self.take(h, index as usize, path, c).await?;
+        }
+        Ok(())
     }
 
     /// Upload listed file `index` from `path`, its name in the reader's
@@ -783,11 +960,34 @@ pub(super) fn unreadable(reading: &Reading) -> Vec<Unreadable> {
     reading.accepted().iter().filter_map(|(&index, damage)| damage.listed().map(|bytes| Unreadable { index, bytes })).collect()
 }
 
-/// Why a read whose files were all sent is not done, when some are damaged.
-fn damage(unreadable: &[Unreadable]) -> Option<Why> {
+/// Why the read of `report`, whose files were all sent, is not done: its two
+/// reads `differ`, or [`not_done`]. A done report names no unreadable file,
+/// which the link refuses: that its reader cannot tell of one is then in the
+/// evidence and in the file's own record.
+fn judged(report: &mut PassReport, differ: Option<Why>, reader: Option<ReaderKind>) -> Option<Why> {
+    let why = differ.or_else(|| not_done(report.evidence.as_ref(), &report.unreadable, reader));
+    if why.is_none() {
+        report.unreadable.clear();
+    }
+    why
+}
+
+/// Why a read whose files were all sent is not done. Where its titles were
+/// looked at, that decides: one found bad is damage, and with none the read is
+/// done, `evidence` saying of which titles it cannot be told. Bytes its
+/// `reader` counted as missed, and the look did not clear, are damage all the
+/// same. Where no title was looked at, the reader's word decides: it left
+/// files damaged or, as MakeMKV, not vouched for.
+fn not_done(evidence: Option<&DiscEvidence>, unreadable: &[Unreadable], reader: Option<ReaderKind>) -> Option<Why> {
     let known = unreadable.iter().filter(|u| u.bytes.is_some()).count();
     let bytes = unreadable.iter().filter_map(|u| u.bytes).fold(0, u64::saturating_add);
-    (!unreadable.is_empty()).then_some(Why::Damage { known, bytes, unknown: unreadable.len() - known })
+    let damage = Why::Damage { known, bytes, unknown: unreadable.len().saturating_sub(known) };
+    match evidence.filter(|e| !e.titles.is_empty()) {
+        Some(looked) => (looked.failed() || known > 0).then_some(damage),
+        None if unreadable.is_empty() => None,
+        None if known == 0 && reader == Some(ReaderKind::MakeMkv) => Some(Why::Unvouched { count: unreadable.len() }),
+        None => Some(damage),
+    }
 }
 
 /// The name each of `files`, by its listing index, has in `tree`, when
@@ -841,6 +1041,57 @@ pub(super) fn said_lines(said: &str) -> impl Iterator<Item = &str> {
     let lines: Vec<&str> = said.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
     let skip = lines.len().saturating_sub(SAID_LINES);
     lines.into_iter().skip(skip)
+}
+
+#[cfg(test)]
+mod not_done_tests {
+    use super::*;
+    use scryer_transcode_link::evidence::{DescrambleTests, TitleEvidence, TitleVerdict, Undecided};
+
+    fn looked(verdicts: &[TitleVerdict]) -> DiscEvidence {
+        let titles = (1..).zip(verdicts).map(|(title, &verdict)| TitleEvidence {
+            title,
+            aliases: vec![],
+            verdict,
+            why: None,
+            checks: vec![],
+            expected_sectors: 10,
+            walked_sectors: 10,
+            bad_sectors: 0,
+            faults: vec![],
+            descramble: DescrambleTests::default(),
+        });
+        DiscEvidence { why: None, titles: titles.collect(), files: vec![], reread: None }
+    }
+
+    #[test]
+    fn a_look_at_the_titles_decides_and_without_one_the_readers_word() {
+        use TitleVerdict::{Damaged, Incomplete, Inconclusive, NotDescrambled, Unknown, Vouched};
+        let untold = [Unreadable { index: 0, bytes: None }, Unreadable { index: 1, bytes: None }];
+        let counted = [Unreadable { index: 0, bytes: Some(4096) }, Unreadable { index: 1, bytes: None }];
+        let (make, free) = (Some(ReaderKind::MakeMkv), Some(ReaderKind::FreeMkv));
+        // No title bad: done, whatever cannot be told.
+        for verdicts in [&[Vouched, Vouched][..], &[Vouched, Inconclusive], &[Inconclusive], &[Unknown]] {
+            for unreadable in [&[][..], &untold] {
+                assert_eq!(not_done(Some(&looked(verdicts)), unreadable, make), None, "{verdicts:?}");
+            }
+            // But for bytes the reader itself missed.
+            assert_eq!(not_done(Some(&looked(verdicts)), &counted, free), Some(Why::Damage { known: 1, bytes: 4096, unknown: 1 }), "{verdicts:?}");
+        }
+        // One bad: damage, never only not vouched for.
+        for bad in [Damaged, NotDescrambled, Incomplete] {
+            let evidence = looked(&[Vouched, Inconclusive, bad]);
+            assert_eq!(not_done(Some(&evidence), &counted, make), Some(Why::Damage { known: 1, bytes: 4096, unknown: 1 }), "{bad:?}");
+            assert_eq!(not_done(Some(&evidence), &untold, make), Some(Why::Damage { known: 0, bytes: 0, unknown: 2 }), "{bad:?}");
+        }
+        // Nobody looked, or nothing could be looked at.
+        for evidence in [None, Some(DiscEvidence::nothing(Undecided::NavigationUnread))] {
+            assert_eq!(not_done(evidence.as_ref(), &untold, make), Some(Why::Unvouched { count: 2 }));
+            assert_eq!(not_done(evidence.as_ref(), &untold, free), Some(Why::Damage { known: 0, bytes: 0, unknown: 2 }));
+            assert_eq!(not_done(evidence.as_ref(), &counted, make), Some(Why::Damage { known: 1, bytes: 4096, unknown: 1 }));
+            assert_eq!(not_done(evidence.as_ref(), &[], make), None);
+        }
+    }
 }
 
 #[cfg(test)]
