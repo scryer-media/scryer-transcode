@@ -131,8 +131,8 @@ impl Scryer {
             "reveal" => {
                 let nonce = key_of(body["worker_nonce"].as_str().unwrap()).unwrap();
                 // Nothing was shown before it, and it is what was promised.
-                assert_eq!(hex(&commitment(&WORKER, &nonce)), self.commitment);
-                self.codes.send(code(&WORKER, &CORE, &nonce, &CORE_NONCE)).unwrap();
+                assert_eq!(hex(&commitment(Kind::TranscodeWorker, &WORKER, &nonce)), self.commitment);
+                self.codes.send(code(Kind::TranscodeWorker, &WORKER, &CORE, &nonce, &CORE_NONCE)).unwrap();
                 ok(json!({}))
             }
             "wait" => self.waits.next().unwrap_or_else(|| ok(json!({ "state": "WAITING" }))),

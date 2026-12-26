@@ -20,7 +20,7 @@ use reqwest::{Client, Url};
 use scryer_transcode_link::control::SecretText;
 use scryer_transcode_link::crypto::{hex, unhex};
 use scryer_transcode_link::enrol::Enrolment;
-use scryer_transcode_link::pairing::{Code, PAIRING_PROTOCOL, code, commitment};
+use scryer_transcode_link::pairing::{Code, Kind, PAIRING_PROTOCOL, code, commitment};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -466,7 +466,7 @@ async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, b
         platform: PLATFORM,
         version: env!("CARGO_PKG_VERSION"),
         worker_key: hex(&ask.worker_key),
-        commitment: hex(&commitment(&ask.worker_key, &nonce)),
+        commitment: hex(&commitment(Kind::TranscodeWorker, &ask.worker_key, &nonce)),
     };
     let mut answer = Err(Miss::NoConnection);
     let mut on = None;
@@ -490,7 +490,11 @@ async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, b
     let shown_nonce = Zeroizing::new(hex(nonce.as_slice()));
     let reveal = RevealOut { poll: &answer.poll, worker_nonce: &shown_nonce };
     call::<RevealIn>(client, endpoint(&base, &[&answer.pairing, "reveal"]).ok_or(Refused::NotScryer)?, &reveal, ANSWER).await?;
-    board.put(Standing::Code { code: code(&ask.worker_key, &core_key, &nonce, &core_nonce), address: shown(&base), plain: base.scheme() == "http" });
+    board.put(Standing::Code {
+        code: code(Kind::TranscodeWorker, &ask.worker_key, &core_key, &nonce, &core_nonce),
+        address: shown(&base),
+        plain: base.scheme() == "http",
+    });
 
     let wait = endpoint(&base, &[&answer.pairing, "wait"]).ok_or(Refused::NotScryer)?;
     while started.elapsed() < life {
