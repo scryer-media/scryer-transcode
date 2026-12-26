@@ -259,7 +259,7 @@ fn dotted(name: &str) -> String {
     name.replace('/', ".")
 }
 
-fn clone_object(vm: &mut Vm, a: &[Value]) -> Outcome {
+pub(super) fn clone_object(vm: &mut Vm, a: &[Value]) -> Outcome {
     let object = vm.object(a.this())?.clone();
     if let Some(length) = object.payload.array_length() {
         vm.charge(length / 8);

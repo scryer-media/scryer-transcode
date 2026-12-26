@@ -680,3 +680,165 @@ fn a_locator_has_a_disc_only_when_it_names_one() {
     assert_eq!(record.missing, []);
     assert_eq!(told(&record), [(1, -1), (2, 1)]);
 }
+
+/// A class that tells the numbers of its events of one kind in register 1
+/// and then goes on, and a listener that tells them in register 2.
+fn processor(parent: &str, owner: &str, name: &str, event: &str, listener: &str, heard: &[&str]) -> [(String, Vec<u8>); 2] {
+    let descriptor = format!("(L{event};)V");
+    let mut own = ClassBuilder::new("sample/Own", parent);
+    own.constructor().method(PUBLIC, name, &descriptor, |code| {
+        tell_id(code, 1);
+        code.op(op::ALOAD_0).op(op::ALOAD_1).call(op::SPECIAL, owner, name, &descriptor).op(op::RETURN);
+    });
+    let mut listens = ClassBuilder::new("sample/Heard", "java/lang/Object");
+    listens.implements(listener).constructor();
+    for name in heard {
+        listens.method(PUBLIC, name, &descriptor, |code| {
+            tell_id(code, 2);
+            code.op(op::RETURN);
+        });
+    }
+    [own.build(), listens.build()]
+}
+
+#[test]
+fn a_window_takes_its_events_before_its_listeners() {
+    const WINDOW: &str = "java/awt/Window";
+    let heard = ["windowOpened", "windowClosed", "windowActivated", "windowDeactivated"];
+    let [own, listens] = processor("java/awt/Frame", WINDOW, "processWindowEvent", "java/awt/event/WindowEvent", "java/awt/event/WindowListener", &heard);
+    let show = |code: &mut Code| {
+        code.local(op::ALOAD, 1).int(1).call(op::VIRTUAL, WINDOW, "setVisible", "(Z)V");
+        code.local(op::ALOAD, 1).call(op::VIRTUAL, WINDOW, "dispose", "()V");
+        // Time for the listeners.
+        code.long(100).call(op::STATIC, "java/lang/Thread", "sleep", "(J)V");
+    };
+    let mut main = program(|code| {
+        // It hears nothing until there is a listener or it asks.
+        create(code, "sample/Own");
+        code.local(op::ASTORE, 1);
+        show(code);
+        out(code, 3, |code| {
+            code.int(0);
+        });
+        code.local(op::ALOAD, 1);
+        create(code, "sample/Heard");
+        code.call(op::VIRTUAL, WINDOW, "addWindowListener", "(Ljava/awt/event/WindowListener;)V");
+        show(code);
+        create(code, "sample/Own");
+        code.local(op::ASTORE, 1).local(op::ALOAD, 1).long(0x40).call(op::VIRTUAL, WINDOW, "enableEvents", "(J)V");
+        out(code, 3, |code| {
+            code.int(1);
+        });
+        show(code);
+    });
+    let record = run(&[main.build(), own, listens]);
+    assert_eq!(record.missing, []);
+    let both = [200, 205, 206, 202].into_iter().flat_map(|id| [(1, id), (2, id)]);
+    let alone = [200, 205, 206, 202].map(|id| (1, id));
+    assert_eq!(told(&record), [(3, 0)].into_iter().chain(both).chain([(3, 1)]).chain(alone).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_container_tells_what_is_put_in_and_taken_out_at_once() {
+    const CONTAINER: &str = "java/awt/Container";
+    const EVENT: &str = "java/awt/event/ContainerEvent";
+    const LISTENER: &str = "java/awt/event/ContainerListener";
+    let [own, listens] = processor(CONTAINER, CONTAINER, "processContainerEvent", EVENT, LISTENER, &["componentAdded", "componentRemoved"]);
+    // Tells the widths of the container and the component.
+    let mut looks = ClassBuilder::new("sample/Looks", "java/lang/Object");
+    looks.implements(LISTENER).constructor();
+    for name in ["componentAdded", "componentRemoved"] {
+        looks.method(PUBLIC, name, "(Ljava/awt/event/ContainerEvent;)V", |code| {
+            for (getter, class) in [("getContainer", CONTAINER), ("getChild", "java/awt/Component")] {
+                out(code, 4, |code| {
+                    code.op(op::ALOAD_1).call(op::VIRTUAL, EVENT, getter, &format!("()L{class};")).call(op::VIRTUAL, "java/awt/Component", "getWidth", "()I");
+                });
+            }
+            code.op(op::RETURN);
+        });
+    }
+    let mut plain = ClassBuilder::new("sample/Box", "java/awt/Component");
+    plain.constructor();
+    let listen = |code: &mut Code, local: u8, class: &str| {
+        code.local(op::ALOAD, local);
+        create(code, class);
+        code.call(op::VIRTUAL, CONTAINER, "addContainerListener", "(Ljava/awt/event/ContainerListener;)V");
+    };
+    let mark = |code: &mut Code, number: i32| {
+        out(code, 3, |code| {
+            code.int(number);
+        });
+    };
+    let mut main = program(|code| {
+        for (local, class) in [(1, "sample/Own"), (2, CONTAINER), (3, "sample/Box")] {
+            create(code, class);
+            code.local(op::ASTORE, local).local(op::ALOAD, local).int(i32::from(local) * 10).int(1);
+            code.call(op::VIRTUAL, "java/awt/Component", "setSize", "(II)V");
+        }
+        let add = |code: &mut Code, holder: u8| {
+            code.local(op::ALOAD, holder).local(op::ALOAD, 3);
+            code.call(op::VIRTUAL, CONTAINER, "add", "(Ljava/awt/Component;)Ljava/awt/Component;").op(op::POP);
+        };
+        add(code, 1);
+        mark(code, 0);
+        listen(code, 1, "sample/Heard");
+        listen(code, 2, "sample/Looks");
+        // Out of the one and into the other.
+        add(code, 2);
+        mark(code, 1);
+        add(code, 1);
+        mark(code, 2);
+        code.local(op::ALOAD, 1).call(op::VIRTUAL, CONTAINER, "removeAll", "()V");
+        mark(code, 3);
+        create(code, "sample/Own");
+        code.local(op::ASTORE, 1).local(op::ALOAD, 1).long(0x2).call(op::VIRTUAL, CONTAINER, "enableEvents", "(J)V");
+        add(code, 1);
+        mark(code, 4);
+    });
+    let record = run(&[main.build(), own, listens, looks.build(), plain.build()]);
+    assert_eq!(record.missing, []);
+    let (added, removed) = (300, 301);
+    let expected: [&[(u16, i32)]; 4] = [
+        &[(3, 0), (1, removed), (2, removed), (4, 20), (4, 30), (3, 1)],
+        &[(4, 20), (4, 30), (1, added), (2, added), (3, 2)],
+        &[(1, removed), (2, removed), (3, 3)],
+        &[(1, added), (3, 4)],
+    ];
+    assert_eq!(told(&record), expected.concat());
+}
+
+/// A listener that puts a component somewhere else while it is moved does
+/// not leave it in two containers.
+#[test]
+fn a_component_moved_by_a_listener_is_in_one_container() {
+    const CONTAINER: &str = "java/awt/Container";
+    const ADD: &str = "(Ljava/awt/Component;)Ljava/awt/Component;";
+    let mut moves = ClassBuilder::new("sample/Moves", CONTAINER);
+    moves.implements("java/awt/event/ContainerListener").constructor();
+    moves.method(PUBLIC, "componentAdded", "(Ljava/awt/event/ContainerEvent;)V", |code| {
+        code.op(op::RETURN);
+    });
+    moves.method(PUBLIC, "componentRemoved", "(Ljava/awt/event/ContainerEvent;)V", |code| {
+        code.op(op::ALOAD_0).op(op::ALOAD_1).call(op::VIRTUAL, "java/awt/event/ContainerEvent", "getChild", "()Ljava/awt/Component;");
+        code.call(op::VIRTUAL, CONTAINER, "add", ADD).op(op::POP).op(op::RETURN);
+    });
+    let mut main = program(|code| {
+        for (local, class) in [(1, CONTAINER), (2, CONTAINER), (3, "sample/Moves"), (4, CONTAINER)] {
+            create(code, class);
+            code.local(op::ASTORE, local);
+        }
+        code.local(op::ALOAD, 1).local(op::ALOAD, 4).call(op::VIRTUAL, CONTAINER, "add", ADD).op(op::POP);
+        code.local(op::ALOAD, 1).local(op::ALOAD, 3).call(op::VIRTUAL, CONTAINER, "addContainerListener", "(Ljava/awt/event/ContainerListener;)V");
+        throws(code, 5, "java/lang/IllegalArgumentException", |code| {
+            code.local(op::ALOAD, 2).local(op::ALOAD, 4).call(op::VIRTUAL, CONTAINER, "add", ADD).op(op::POP);
+        });
+        for local in 1..=3 {
+            out(code, local.into(), |code| {
+                code.local(op::ALOAD, local).call(op::VIRTUAL, CONTAINER, "getComponentCount", "()I");
+            });
+        }
+    });
+    let record = run(&[main.build(), moves.build()]);
+    assert_eq!(record.missing, []);
+    assert_eq!(told(&record), [(5, 1), (1, 0), (2, 0), (3, 1)]);
+}

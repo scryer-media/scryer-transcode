@@ -3,8 +3,8 @@
 use super::draw::{IMAGE_CHECKS, blank_image, inherited, position};
 use super::events::EventClass;
 use super::events::{
-    COMPONENT_HIDDEN, COMPONENT_MOVED, COMPONENT_RESIZED, COMPONENT_SHOWN, FOCUS_GAINED, FOCUS_LOST, WINDOW_ACTIVATED, WINDOW_CLOSED, WINDOW_DEACTIVATED,
-    WINDOW_OPENED,
+    COMPONENT_ADDED, COMPONENT_HIDDEN, COMPONENT_MOVED, COMPONENT_REMOVED, COMPONENT_RESIZED, COMPONENT_SHOWN, FOCUS_GAINED, FOCUS_LOST, WINDOW_ACTIVATED,
+    WINDOW_CLOSED, WINDOW_DEACTIVATED, WINDOW_OPENED,
 };
 use super::lang::{int_array, object_array, span, value_equals, value_hash};
 use super::layout;
@@ -643,12 +643,8 @@ const COMPONENT: &[(&str, &str, NativeFn)] = &[
     ("getPeer", "", null),
 ];
 
-/// Puts a component into a holder, whose layout gets the constraint.
-fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32, constraint: Ref) -> Outcome {
-    if child.is_null() {
-        return raise(Exc::NullPointer, "");
-    }
-    // A holder cannot be put into what it holds.
+/// Refuses to put a component into what it holds itself.
+fn refuse_loop(vm: &mut Vm, holder: Ref, child: Ref) -> Outcome<()> {
     let mut above = holder;
     while !above.is_null() {
         if above == child {
@@ -657,7 +653,21 @@ fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32, constraint: Ref) -> Out
         vm.charge(4);
         above = vm.component(above)?.parent;
     }
+    Ok(())
+}
+
+/// Puts a component into a holder, whose layout gets the constraint.
+fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32, constraint: Ref) -> Outcome {
+    if child.is_null() {
+        return raise(Exc::NullPointer, "");
+    }
+    refuse_loop(vm, holder, child)?;
     take_out(vm, child)?;
+    // What the disc does when it hears of that may have moved either.
+    refuse_loop(vm, holder, child)?;
+    if !vm.component(child)?.parent.is_null() {
+        return raise(Exc::IllegalArgument, "the component was put elsewhere");
+    }
     vm.grow(4)?;
     let children = &mut vm.component_mut(holder)?.children;
     match usize::try_from(at) {
@@ -668,6 +678,7 @@ fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32, constraint: Ref) -> Out
     vm.component_mut(child)?.parent = holder;
     layout::added(vm, holder, child, constraint)?;
     paint_if_shown(vm, child)?;
+    vm.tell_container(holder, COMPONENT_ADDED, child)?;
     Ok(Value::Ref(child))
 }
 
@@ -678,14 +689,20 @@ fn take_out(vm: &mut Vm, child: Ref) -> Outcome<()> {
     }
     uncover(vm, child)?;
     layout::removed(vm, holder, child)?;
+    if vm.component(child)?.parent != holder {
+        // A layout of the disc put it elsewhere.
+        return Ok(());
+    }
     vm.component_mut(holder)?.children.retain(|other| *other != child);
     vm.component_mut(child)?.parent = Ref::NULL;
-    Ok(())
+    vm.tell_container(holder, COMPONENT_REMOVED, child)
 }
 
 pub(super) fn empty(vm: &mut Vm, holder: Ref) -> Outcome<()> {
     for child in vm.component(holder)?.children.clone() {
-        take_out(vm, child)?;
+        if vm.component(child)?.parent == holder {
+            take_out(vm, child)?;
+        }
     }
     Ok(())
 }
@@ -894,6 +911,7 @@ pub(super) const NATIVES: Natives = &[
     ("java/awt/Component", listeners!("addMouseListener", "removeMouseListener", Mouse)),
     ("java/awt/Component", listeners!("addMouseMotionListener", "removeMouseMotionListener", Mouse)),
     ("java/awt/Container", CONTAINER),
+    ("java/awt/Container", listeners!("addContainerListener", "removeContainerListener", Container)),
     ("org/havi/ui/HComponent", PLACED),
     ("org/havi/ui/HContainer", PLACED),
     ("java/awt/Window", WINDOW),
@@ -959,6 +977,10 @@ pub(super) const NATIVES: Natives = &[
     ),
     ("java/awt/AWTEvent", &[("<init>", "(Ljava/lang/Object;I)", |vm, a| set_all(vm, a, 1, &["source", "id"])), ("getID", "", get!("id"))]),
     ("java/awt/event/ComponentEvent", &[("<init>", "", |vm, a| set_all(vm, a, 1, &["source", "id"])), ("getComponent", "", get!("source"))]),
+    (
+        "java/awt/event/ContainerEvent",
+        &[("<init>", "", |vm, a| set_all(vm, a, 1, &["source", "id", "child"])), ("getContainer", "", get!("source")), ("getChild", "", get!("child"))],
+    ),
     ("java/awt/event/WindowEvent", &[("getWindow", "", get!("source"))]),
     (
         "java/awt/event/InputEvent",

@@ -661,6 +661,7 @@ pub(crate) enum ListenerKind {
     Key,
     Focus,
     Component,
+    Container,
     Mouse,
     Window,
     Action,
@@ -683,12 +684,27 @@ pub(crate) struct Component {
     pub name: Ref,
     /// The layout manager that places what it holds; null for none.
     pub layout: Ref,
-    /// Where a `BorderLayout` is to put it. `None` for what it was not told
-    /// about.
-    pub side: Option<Side>,
+    /// What the layout of what holds it was told about it.
+    pub placing: Placing,
     /// Whether its layout ran since something it depends on changed.
     pub valid: bool,
     pub window: WindowState,
+}
+
+/// What a layout manager was told about a component.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Placing {
+    /// Nothing.
+    #[default]
+    Unset,
+    /// Its side in a `BorderLayout`.
+    Side(Side),
+    /// Its name in a `CardLayout`; null for a card that cannot be found by
+    /// one.
+    Card(Ref),
+    /// A `GridBagLayout` and its own copy of the constraints. They may be
+    /// set before the component is put into anything.
+    Cell { layout: Ref, constraints: Ref },
 }
 
 /// The places of a `BorderLayout`, in the order it fills them.
@@ -726,7 +742,7 @@ impl Component {
             cursor: Ref::NULL,
             name: Ref::NULL,
             layout: Ref::NULL,
-            side: None,
+            placing: Placing::Unset,
             valid: false,
             window: WindowState::default(),
         }
@@ -734,6 +750,11 @@ impl Component {
 
     pub fn trace(&self, visit: &mut Vec<Ref>) {
         visit.extend([self.parent, self.font, self.foreground, self.background, self.cursor, self.name, self.layout]);
+        match self.placing {
+            Placing::Unset | Placing::Side(_) => {}
+            Placing::Card(name) => visit.push(name),
+            Placing::Cell { layout, constraints } => visit.extend([layout, constraints]),
+        }
         visit.extend(&self.children);
         visit.extend(self.listeners.iter().map(|(_, listener)| *listener));
     }

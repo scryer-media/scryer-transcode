@@ -23,6 +23,8 @@ pub(super) const COMPONENT_MOVED: i32 = 100;
 pub(super) const COMPONENT_RESIZED: i32 = 101;
 pub(super) const COMPONENT_SHOWN: i32 = 102;
 pub(super) const COMPONENT_HIDDEN: i32 = 103;
+pub(super) const COMPONENT_ADDED: i32 = 300;
+pub(super) const COMPONENT_REMOVED: i32 = 301;
 pub(super) const WINDOW_OPENED: i32 = 200;
 pub(super) const WINDOW_CLOSED: i32 = 202;
 pub(super) const WINDOW_ACTIVATED: i32 = 205;
@@ -37,6 +39,7 @@ const LAST_RESERVED: i32 = 1999;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventClass {
     Component,
+    Container,
     Focus,
     Key,
     Mouse,
@@ -54,6 +57,8 @@ impl EventClass {
             Some(EventClass::Focus)
         } else if vm.is_instance(event, "java/awt/event/WindowEvent") {
             Some(EventClass::Window)
+        } else if vm.is_instance(event, "java/awt/event/ContainerEvent") {
+            Some(EventClass::Container)
         } else if vm.is_instance(event, "java/awt/event/ComponentEvent") && matches!(vm.field_int(event, "id"), COMPONENT_MOVED..=COMPONENT_HIDDEN) {
             Some(EventClass::Component)
         } else {
@@ -64,6 +69,7 @@ impl EventClass {
     fn mask(self) -> i64 {
         match self {
             EventClass::Component => 0x1,
+            EventClass::Container => 0x2,
             EventClass::Focus => 0x4,
             EventClass::Key => 0x8,
             EventClass::Mouse => 0x10,
@@ -75,6 +81,7 @@ impl EventClass {
     fn event(self) -> &'static str {
         match self {
             EventClass::Component => "java/awt/event/ComponentEvent",
+            EventClass::Container => "java/awt/event/ContainerEvent",
             EventClass::Focus => "java/awt/event/FocusEvent",
             EventClass::Key => "java/awt/event/KeyEvent",
             EventClass::Mouse | EventClass::MouseMotion => "java/awt/event/MouseEvent",
@@ -86,6 +93,7 @@ impl EventClass {
     fn method(self) -> (&'static str, &'static str) {
         match self {
             EventClass::Component => ("processComponentEvent", "(Ljava/awt/event/ComponentEvent;)V"),
+            EventClass::Container => ("processContainerEvent", "(Ljava/awt/event/ContainerEvent;)V"),
             EventClass::Focus => ("processFocusEvent", "(Ljava/awt/event/FocusEvent;)V"),
             EventClass::Key => ("processKeyEvent", "(Ljava/awt/event/KeyEvent;)V"),
             EventClass::Mouse => ("processMouseEvent", "(Ljava/awt/event/MouseEvent;)V"),
@@ -102,6 +110,8 @@ impl EventClass {
             (EventClass::Component, COMPONENT_RESIZED) => "componentResized",
             (EventClass::Component, COMPONENT_SHOWN) => "componentShown",
             (EventClass::Component, COMPONENT_HIDDEN) => "componentHidden",
+            (EventClass::Container, COMPONENT_ADDED) => "componentAdded",
+            (EventClass::Container, COMPONENT_REMOVED) => "componentRemoved",
             (EventClass::Focus, FOCUS_GAINED) => "focusGained",
             (EventClass::Focus, FOCUS_LOST) => "focusLost",
             (EventClass::Key, crate::player::KEY_TYPED) => "keyTyped",
@@ -131,6 +141,7 @@ impl EventClass {
         let hears = |class: &str| component.listening(ListenerKind::Mouse).into_iter().filter(|listener| vm.is_instance(*listener, class)).collect();
         Ok(match self {
             EventClass::Component => component.listening(ListenerKind::Component),
+            EventClass::Container => component.listening(ListenerKind::Container),
             EventClass::Focus => component.listening(ListenerKind::Focus),
             EventClass::Key => component.listening(ListenerKind::Key),
             EventClass::Mouse => hears("java/awt/event/MouseListener"),
@@ -138,6 +149,13 @@ impl EventClass {
             EventClass::Window => component.listening(ListenerKind::Window),
         })
     }
+}
+
+/// Who takes an event, and the method of theirs that does.
+struct Takers {
+    receivers: Vec<Ref>,
+    name: &'static str,
+    descriptor: &'static str,
 }
 
 impl Vm {
@@ -174,9 +192,35 @@ impl Vm {
         self.hand_out(component, event, 0)
     }
 
-    /// Queues an event for a component. The disc's own `process` method gets
-    /// it when there is one, and calls the listeners only by calling the
-    /// method it replaces; otherwise the listeners get it.
+    /// Tells a container what was put into it or taken out. Its listeners
+    /// are called before the change returns, as in Java, and not in turn
+    /// with the other events.
+    pub fn tell_container(&mut self, holder: Ref, id: i32, child: Ref) -> Outcome<()> {
+        let class = EventClass::Container;
+        if !self.wants(holder, class)? {
+            return Ok(());
+        }
+        let event = self.make(class.event(), &[("source", Value::Ref(holder)), ("id", Value::Int(id)), ("child", Value::Ref(child))])?;
+        if let Some(takers) = self.takers(holder, class, id)? {
+            for taker in takers.receivers {
+                self.call(taker, takers.name, takers.descriptor, &[Value::Ref(event)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Who takes an event of a component. The disc's own `process` method
+    /// does when there is one, and calls the listeners only by calling the
+    /// method it replaces; otherwise the listeners do.
+    fn takers(&mut self, component: Ref, class: EventClass, id: i32) -> Outcome<Option<Takers>> {
+        let listeners = class.listeners(self, component)?;
+        Ok(match self.processor(component, class)? {
+            Some((name, descriptor)) => Some(Takers { receivers: vec![component], name, descriptor }),
+            None => class.heard(id).map(|name| Takers { receivers: listeners, name, descriptor: class.method().1 }),
+        })
+    }
+
+    /// Queues an event for those who take it.
     pub fn hand_out(&mut self, component: Ref, event: Ref, delay: u64) -> Outcome<()> {
         let id = self.field_int(event, "id");
         let Some(class) = EventClass::of(self, event) else {
@@ -188,12 +232,9 @@ impl Vm {
         if !self.wants(component, class)? {
             return Ok(());
         }
-        let listeners = class.listeners(self, component)?;
-        if let Some((name, descriptor)) = self.processor(component, class)? {
-            self.notify_listener(component, QueueKind::Awt, delay, name, descriptor, event)?;
-        } else if let Some(name) = class.heard(id) {
-            for listener in listeners {
-                self.notify_listener(listener, QueueKind::Awt, delay, name, class.method().1, event)?;
+        if let Some(takers) = self.takers(component, class, id)? {
+            for taker in takers.receivers {
+                self.notify_listener(taker, QueueKind::Awt, delay, takers.name, takers.descriptor, event)?;
             }
         }
         Ok(())
@@ -229,6 +270,7 @@ fn enable(vm: &mut Vm, a: &[Value], change: fn(i64, i64) -> i64) -> Outcome {
 const PROCESSING: &[(&str, &str, NativeFn)] = &[
     ("processEvent", "", process),
     ("processComponentEvent", "", |vm, a| process_one(vm, a, EventClass::Component)),
+    ("processContainerEvent", "", |vm, a| process_one(vm, a, EventClass::Container)),
     ("processFocusEvent", "", |vm, a| process_one(vm, a, EventClass::Focus)),
     ("processKeyEvent", "", |vm, a| process_one(vm, a, EventClass::Key)),
     ("processMouseEvent", "", |vm, a| process_one(vm, a, EventClass::Mouse)),
@@ -323,6 +365,7 @@ macro_rules! chain {
 const CHAIN: &[(&str, &str, NativeFn)] = chain! {
     "ActionEvent": "actionPerformed";
     "ComponentEvent": "componentHidden" "componentMoved" "componentResized" "componentShown";
+    "ContainerEvent": "componentAdded" "componentRemoved";
     "FocusEvent": "focusGained" "focusLost";
     "KeyEvent": "keyPressed" "keyReleased" "keyTyped";
     "MouseEvent": "mouseClicked" "mouseDragged" "mouseEntered" "mouseExited" "mouseMoved" "mousePressed" "mouseReleased";
