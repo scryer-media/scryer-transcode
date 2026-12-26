@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use super::*;
-use crate::synth::{SynthFile, SynthPacket, SynthTrack};
+use crate::join::synth::{SynthFile, SynthPacket, SynthTrack};
 
 const RATE: i64 = 44_100;
 const FRAME: i64 = 1_152;

@@ -3,13 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 
-use crate::digest::{Digests, TrackDigest, frames};
-use crate::ebml::{self, id};
-use crate::error::{InputRef, JoinError, Malformation};
-use crate::job::{InputSource, JoinJob, JoinLimits, MetadataInput};
-use crate::pose;
-use crate::reader::{Block, Header, MkvReader, RawErr, TrackEntry};
-use crate::tags::{self, TagSource};
+use crate::join::digest::{Digests, TrackDigest, frames};
+use crate::join::ebml::{self, id};
+use crate::join::error::{InputRef, JoinError, Malformation};
+use crate::join::job::{InputSource, JoinJob, JoinLimits, MetadataInput};
+use crate::join::pose;
+use crate::join::reader::{Block, Header, MkvReader, RawErr, TrackEntry};
+use crate::join::tags::{self, TagSource};
 
 /// The muxing and writing application written to the output's Info.
 pub const WRITING_APP: &str = "scryer-matroska-join";
@@ -104,18 +104,18 @@ impl Kept for LacingChecked {
 /// served of its source as its blocks are written.
 struct CopiesChecked<'a> {
     lacing: LacingChecked,
-    checking: crate::served::Checking<'a>,
+    checking: crate::join::served::Checking<'a>,
 }
 
 impl Kept for CopiesChecked<'_> {
-    type Track = Option<crate::ServedOutcome>;
+    type Track = Option<crate::join::ServedOutcome>;
     fn add_block(&mut self, t: usize, b: Block) -> Result<(), Malformation> {
         let lacing = &self.lacing;
         frames(&b, lacing.default_duration_ns[t], lacing.scale, |_, _, _| {})?;
         self.checking.block(t, &b);
         Ok(())
     }
-    fn finish(self) -> Vec<Option<crate::ServedOutcome>> {
+    fn finish(self) -> Vec<Option<crate::join::ServedOutcome>> {
         self.checking.finish()
     }
 }
@@ -150,7 +150,7 @@ pub(crate) fn out_err(e: io::Error) -> JoinError {
 /// so no timestamp is converted or rounded.
 ///
 /// Every output track's packets are digested as they are written, for
-/// [`crate::compare`]. A caller that does not compare uses
+/// [`crate::join::compare`]. A caller that does not compare uses
 /// [`join_without_digests`], which writes the same bytes and refuses the
 /// same inputs.
 pub fn join<S: InputSource, W: Write + Seek>(job: &JoinJob<S>, sink: W) -> Result<JoinReport, JoinError> {
@@ -165,18 +165,18 @@ pub fn join_without_digests<S: InputSource, W: Write + Seek>(job: &JoinJob<S>, s
 
 /// [`join_without_digests`], checking each copied track of `check` as it
 /// is written: the same output and refusals, and one
-/// [`crate::ServedOutcome`] per copy, in `check`'s order. Nothing is read
+/// [`crate::join::ServedOutcome`] per copy, in `check`'s order. Nothing is read
 /// back.
 pub fn join_checking_copies<S: InputSource, W: Write + Seek>(
     job: &JoinJob<S>,
     sink: W,
-    check: &crate::CopyCheck,
-) -> Result<(JoinReport<()>, Vec<crate::ServedOutcome>), JoinError> {
+    check: &crate::join::CopyCheck,
+) -> Result<(JoinReport<()>, Vec<crate::join::ServedOutcome>), JoinError> {
     let report = join_keeping(job, sink, |entries, scale, max_frame| CopiesChecked {
         lacing: LacingChecked { default_duration_ns: entries.iter().map(|t| t.default_duration_ns).collect(), scale },
         checking: check.bind(entries, scale, max_frame),
     })?;
-    let by_track: Vec<Option<crate::ServedOutcome>> = report.tracks.iter().map(|t| t.digest.clone()).collect();
+    let by_track: Vec<Option<crate::join::ServedOutcome>> = report.tracks.iter().map(|t| t.digest.clone()).collect();
     let outcomes = check.outcomes(&by_track);
     let JoinReport { timestamp_scale, tracks, clusters, cue_points, bytes, duration_ticks, chapters, tags, attachments } = report;
     let tracks = tracks
@@ -292,8 +292,8 @@ fn join_keeping<S: InputSource, W: Write + Seek, K: Kept>(
             }
         }
         Some(MetadataInput::Chapters(chapters)) => {
-            crate::append::check_chapters(chapters)?;
-            marks = (!chapters.is_empty()).then(|| crate::append::chapters_payload(chapters));
+            crate::join::append::check_chapters(chapters)?;
+            marks = (!chapters.is_empty()).then(|| crate::join::append::chapters_payload(chapters));
         }
         None => {}
     }
@@ -1043,8 +1043,8 @@ struct TrackState {
     skip: u64,
     keep: Option<u64>,
     resume: Option<i64>,
-    start: Option<crate::job::Boundary>,
-    end: Option<crate::job::Boundary>,
+    start: Option<crate::join::job::Boundary>,
+    end: Option<crate::join::job::Boundary>,
     /// The start boundary was met (or there is none).
     started: bool,
     /// The end boundary was met.
@@ -1065,9 +1065,9 @@ impl TrackState {
 
     /// What a killed run's piece must hold of the track before its cut
     /// tail: what the ledger keeps, or every block before a
-    /// [`crate::job::Boundary::From`] end.
+    /// [`crate::join::job::Boundary::From`] end.
     fn cut_allowed(&self) -> bool {
-        self.keep_reached() || matches!(self.end, Some(crate::job::Boundary::From(_)))
+        self.keep_reached() || matches!(self.end, Some(crate::join::job::Boundary::From(_)))
     }
 }
 

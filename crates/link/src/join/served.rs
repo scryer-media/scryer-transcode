@@ -12,12 +12,12 @@
 //! one cluster, with the hash of the first packet's payload and of every
 //! packet's, so its memory grows with the clusters, not the packets. A
 //! packet is one frame as FFmpeg's Matroska demuxer delivers it (see
-//! [`crate::digest`]). Spans read one after the other in one stretch are
+//! [`crate::join::digest`]). Spans read one after the other in one stretch are
 //! chained: nothing of the track lies between them.
 //!
 //! [`CopyCheck`] then checks each copied track of the joined file as the
-//! join writes it ([`crate::join_checking_copies`]) or as a copied file is
-//! read for its digest ([`crate::file_tracks_checking_copies`]), never in a
+//! join writes it ([`crate::join::join_checking_copies`]) or as a copied file is
+//! read for its digest ([`crate::join::file_tracks_checking_copies`]), never in a
 //! read of its own. Only payloads are compared. A stream copy keeps every
 //! payload byte, but FFmpeg sets key flags itself (on intra-only codecs and
 //! from its parsers) and rewrites timestamps (a DTS that goes backwards, a
@@ -31,10 +31,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::digest::{DecodeFailure, Frame, PayloadEncoding, decode, frames, payload_encoding, stripped_header};
-use crate::ebml::id;
-use crate::job::JoinLimits;
-use crate::reader::{Block, MkvReader, RawErr, ReaderState, TrackEntry};
+use crate::join::digest::{DecodeFailure, Frame, PayloadEncoding, decode, frames, payload_encoding, stripped_header};
+use crate::join::ebml::id;
+use crate::join::job::JoinLimits;
+use crate::join::reader::{Block, MkvReader, RawErr, ReaderState, TrackEntry};
 
 /// How far an output packet's timestamp may lie from a span's first one
 /// for the span to start there: 1 s. Timestamps only pick among spans whose
@@ -880,8 +880,8 @@ impl<'a> Matcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::{JoinJob, SidePiece, TrackContinuation};
-    use crate::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
+    use crate::join::job::{JoinJob, SidePiece, TrackContinuation};
+    use crate::join::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
 
     const LEN: usize = 200;
 
@@ -934,7 +934,7 @@ mod tests {
     /// The copies checked as `output` is read.
     fn compare(served: &ServedPackets, output: &[u8]) -> Vec<ServedOutcome> {
         let check = CopyCheck::new(served.clone(), copies());
-        crate::file_tracks_checking_copies(output, &JoinLimits::default(), &check).expect("read").2
+        crate::join::file_tracks_checking_copies(output, &JoinLimits::default(), &check).expect("read").2
     }
 
     fn index(packets: &[SynthPacket], track: u64, ts: i64) -> usize {
@@ -998,7 +998,7 @@ mod tests {
             };
             let check = CopyCheck::new(served.clone(), copies());
             let mut out = std::io::Cursor::new(Vec::new());
-            crate::join_checking_copies(&job, &mut out, &check).expect("joined").1
+            crate::join::join_checking_copies(&job, &mut out, &check).expect("joined").1
         };
         let [video, audio, subtitles] = counts(&packets);
         assert_eq!(
@@ -1098,7 +1098,7 @@ mod tests {
 
     #[test]
     fn a_resumed_join_is_never_judged_different_by_its_latest_runs_tap() {
-        use crate::job::Boundary;
+        use crate::join::job::Boundary;
         let (bytes, packets) = source();
         // The stopped run's side stream went past 10 s; the next run read
         // the source from about its middle on to the end.
@@ -1125,7 +1125,7 @@ mod tests {
         };
         let check = CopyCheck::new(served, copies());
         let mut out = std::io::Cursor::new(Vec::new());
-        let outcome = crate::join_checking_copies(&job, &mut out, &check).expect("joined").1;
+        let outcome = crate::join::join_checking_copies(&job, &mut out, &check).expect("joined").1;
         assert!(outcome.iter().all(|o| !matches!(o, ServedOutcome::Differs { .. })), "the earlier run's packets were not served to this run: {outcome:?}");
         assert!(matches!(outcome[1], ServedOutcome::Same { packets } if packets > 0), "what this run was served is still compared: {outcome:?}");
     }

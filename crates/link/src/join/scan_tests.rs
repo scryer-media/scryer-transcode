@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use crate::synth::{self, SynthFile, SynthPacket, SynthTrack};
-use crate::{Boundary, JoinError, JoinJob, JoinLimits, SidePiece, TrackContinuation, join, segment_span, side_piece_ends};
+use crate::join::synth::{self, SynthFile, SynthPacket, SynthTrack};
+use crate::join::{Boundary, JoinError, JoinJob, JoinLimits, SidePiece, TrackContinuation, join, segment_span, side_piece_ends};
 
 const GOP: u64 = 24;
 /// Thirty seconds of everything.

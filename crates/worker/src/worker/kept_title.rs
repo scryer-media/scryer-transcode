@@ -18,11 +18,11 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
-use scryer_matroska_join::{
+use scryer_transcode_link::chunks::ChunkMap;
+use scryer_transcode_link::join::{
     AppendPlan, Appender, AudioGrid, ChapterMark, Connection, DolbyVisionLayers, EdgeLimits, GridLimits, InputSource, JoinError, JoinLimits, OutputTrack,
     PhaseFailure, PhaseLimits, PhaseRequest, PlayItem, RangeSource, SeamTolerance, Ticks45k, audio_grid, audio_phase, piece_tracks, track_edges,
 };
-use scryer_transcode_link::chunks::ChunkMap;
 use scryer_transcode_link::kept::{KeptExtent, KeptSource, KeptSourceFile};
 use scryer_transcode_link::kept_title::{KeptTitle, PhaseCheck, PhaseFound, StreamGrid, TitleEdges, TitleFacts, TitleFile, TitleGrid, TitleUse};
 
@@ -218,7 +218,7 @@ impl Failed {
             Self::Join(e) => (PassEnd::PassTitleJoinFailed, Some(e.reason()), format!("adding a play item to the title: {e}")),
             Self::Tracks { found } => (
                 PassEnd::PassTitleJoinFailed,
-                Some(scryer_matroska_join::reasons::TRANSCODE_JOIN_APPEND_TRACK_MISMATCH),
+                Some(scryer_transcode_link::join::reasons::TRANSCODE_JOIN_APPEND_TRACK_MISMATCH),
                 format!("a play item's copy holds the tracks {found:?}, which are not those asked for"),
             ),
             Self::Io(what, e) => (io_end(e.kind()), None, format!("{what} failed ({})", e.kind())),

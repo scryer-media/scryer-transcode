@@ -2,12 +2,12 @@
 
 use std::io::Cursor;
 
-use crate::ebml::{self, id};
-use crate::pgs::build::{Object, display_set};
-use crate::pgs::{clear_display_set, last_composition};
-use crate::synth::{self, ReadPacket, SynthFile, SynthPacket, SynthTrack};
-use crate::tests::{child, children_no_crc, layout_of, uint};
-use crate::{
+use crate::join::ebml::{self, id};
+use crate::join::pgs::build::{Object, display_set};
+use crate::join::pgs::{clear_display_set, last_composition};
+use crate::join::synth::{self, ReadPacket, SynthFile, SynthPacket, SynthTrack};
+use crate::join::tests::{child, children_no_crc, layout_of, uint};
+use crate::join::{
     AppendPlan, AppendReport, Appender, ChapterMark, Connection, InputRef, JoinError, JoinLimits, OutputTrack, PlanFault, PlayItem, RecordFault, SeamGap,
     SeamTolerance, Ticks45k, TrackMismatch, append_all, reasons,
 };
@@ -510,7 +510,7 @@ fn an_mpeg2_frame_is_never_shorter_than_its_stream_says() {
         t[0].codec_private = Some(synth::mpeg2_sequence(720, 480, 4, 0x17));
         t[0].default_duration_ns = Some(stated);
         let (bytes, _) = run(plan(vec![item(C0, Connection::Cut)]), &[piece_with(t, gop_video(C0), frame_audio(C0), None)]).unwrap();
-        let mut r = crate::join::open(&bytes[..], InputRef::PlayItem(0), &JoinLimits::default()).unwrap();
+        let mut r = crate::join::write::open(&bytes[..], InputRef::PlayItem(0), &JoinLimits::default()).unwrap();
         std::mem::take(&mut r.header).tracks[0].default_duration_ns
     };
     // An estimate from the first few timestamps.
@@ -568,7 +568,7 @@ fn plan_faults_are_refused_before_anything_is_written() {
 
 // ---------------------------------------------------------------- header, index, tags
 
-fn entry_child(e: &crate::reader::TrackEntry, want: u32) -> Option<Vec<u8>> {
+fn entry_child(e: &crate::join::reader::TrackEntry, want: u32) -> Option<Vec<u8>> {
     e.children.iter().find(|(c, _)| *c == want).map(|(_, p)| p.clone())
 }
 
@@ -594,7 +594,7 @@ fn chapters_flags_languages_cues_and_tags_read_back() {
     let pieces = [piece_with(t0, gop_video(C0), frame_audio(C0), Some(tags)), plain_piece(C1, 1)];
     let (bytes, report) = run(p.clone(), &pieces).unwrap();
 
-    let (h, _) = crate::reader::read_all(&bytes).unwrap();
+    let (h, _) = crate::join::reader::read_all(&bytes).unwrap();
     assert_eq!(h.title.as_deref(), Some(&b"Synthetic Title"[..]));
     assert_eq!(h.timestamp_scale, SCALE);
     for (j, t) in h.tracks.iter().enumerate() {
@@ -616,7 +616,7 @@ fn chapters_flags_languages_cues_and_tags_read_back() {
     let mut p2 = p.clone();
     p2.tracks[2].language = "fre".into();
     let (bytes2, _) = run(p2, &pieces).unwrap();
-    let (h2, _) = crate::reader::read_all(&bytes2).unwrap();
+    let (h2, _) = crate::join::reader::read_all(&bytes2).unwrap();
     assert_eq!(ebml::parse_uint(&entry_child(&h2.tracks[2], id::FLAG_DEFAULT).unwrap()), Some(0));
     assert_eq!(entry_child(&h2.tracks[2], id::LANGUAGE).unwrap(), b"fre");
 
@@ -625,8 +625,8 @@ fn chapters_flags_languages_cues_and_tags_read_back() {
     let mut p3 = p.clone();
     p3.tracks[2].codec_private = Some(b"size: 720x480\npalette: 000000\n".to_vec());
     let (bytes3, _) = run(p3, &pieces).unwrap();
-    let (h3, _) = crate::reader::read_all(&bytes3).unwrap();
-    let privates = |t: &crate::reader::TrackEntry| t.children.iter().filter(|(c, _)| *c == id::CODEC_PRIVATE).map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    let (h3, _) = crate::join::reader::read_all(&bytes3).unwrap();
+    let privates = |t: &crate::join::reader::TrackEntry| t.children.iter().filter(|(c, _)| *c == id::CODEC_PRIVATE).map(|(_, p)| p.clone()).collect::<Vec<_>>();
     assert_eq!(privates(&h3.tracks[2]), [b"size: 720x480\npalette: 000000\n".to_vec()]);
     for j in 0..2 {
         assert_eq!(privates(&h3.tracks[j]), privates(&h.tracks[j]), "track {j}");
@@ -898,7 +898,7 @@ fn append_codes_are_stable() {
 #[test]
 fn a_piece_lists_its_tracks_from_its_header() {
     let piece = plain_piece(C0, 1);
-    let listed = crate::piece_tracks(&piece[..], &JoinLimits::default()).expect("tracks");
+    let listed = crate::join::piece_tracks(&piece[..], &JoinLimits::default()).expect("tracks");
     let listed: Vec<(u64, &str)> = listed.iter().map(|track| (track.number, track.codec_id.as_str())).collect();
     assert_eq!(listed, vec![(1, "V_AV1"), (2, "A_AC3"), (3, "S_HDMV/PGS")]);
 }
@@ -1265,5 +1265,5 @@ fn a_track_an_item_leaves_out_changes_the_plans_fingerprint() {
     let a = two(Connection::Cut);
     let mut b = two(Connection::Cut);
     b.items[1].tracks[2] = None;
-    assert_ne!(crate::append::fingerprint(&a, None), crate::append::fingerprint(&b, None));
+    assert_ne!(crate::join::append::fingerprint(&a, None), crate::join::append::fingerprint(&b, None));
 }

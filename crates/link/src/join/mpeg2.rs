@@ -70,7 +70,7 @@ pub(crate) fn frame_ns(private: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::mpeg2_sequence;
+    use crate::join::synth::mpeg2_sequence;
 
     #[test]
     fn only_the_picture_s_shape_must_match() {

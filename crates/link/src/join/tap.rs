@@ -41,11 +41,11 @@ use std::thread::JoinHandle;
 
 use mediaprobe::{PacketData, PacketIndex, PacketOptions, PacketPush, PacketStream, PushEvent};
 
-use crate::digest::{Boundary, DecodeFailure, Digests, LEAF_PACKETS, MAX_STACK, MAX_UNTIMED, MAX_WINDOWS, OpenFrame, TrackSnap, Tree, UndecodableFrame};
-use crate::error::{InputRef, JoinError};
-use crate::job::JoinLimits;
-use crate::reader::{MkvReader, ReaderState, TrackEntry};
-use crate::verify::{SourceDigests, SourceTrack, codec};
+use crate::join::digest::{Boundary, DecodeFailure, Digests, LEAF_PACKETS, MAX_STACK, MAX_UNTIMED, MAX_WINDOWS, OpenFrame, TrackSnap, Tree, UndecodableFrame};
+use crate::join::error::{InputRef, JoinError};
+use crate::join::job::JoinLimits;
+use crate::join::reader::{MkvReader, ReaderState, TrackEntry};
+use crate::join::verify::{SourceDigests, SourceTrack, codec};
 
 /// Stable codes for tap refusals other than the walk's own ([`TapError::Source`]
 /// carries a [`JoinError`] and its `TRANSCODE_JOIN_` code).
@@ -687,7 +687,7 @@ impl Read for Pipe {
 
 fn read_mkv(pipe: Pipe, start: MkvStart, length: u64, limits: &JoinLimits, every: u64, shared: &Mutex<Option<Checkpoint>>) -> Result<SourceDigests, TapError> {
     let input = InputRef::Source;
-    let src = |e: crate::reader::RawErr| TapError::Source(e.with(input));
+    let src = |e: crate::join::reader::RawErr| TapError::Source(e.with(input));
     let (mut r, entries, mut digests) = match start {
         MkvStart::Fresh { tracks } => {
             let r = MkvReader::open(pipe, limits).map_err(src)?;
@@ -1461,8 +1461,8 @@ mod tests {
 
     #[test]
     fn tap_reason_codes_are_distinct_and_area_prefixed() {
-        let mut seen: HashSet<&str> = crate::reasons::ALL.iter().copied().collect();
-        seen.extend(crate::verify_reasons::ALL.iter().copied());
+        let mut seen: HashSet<&str> = crate::join::reasons::ALL.iter().copied().collect();
+        seen.extend(crate::join::verify_reasons::ALL.iter().copied());
         for code in tap_reasons::ALL {
             assert!(code.starts_with("TRANSCODE_TAP_"), "{code}");
             assert!(code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'), "{code}");

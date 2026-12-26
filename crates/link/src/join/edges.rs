@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 
-use crate::ebml::id;
-use crate::job::JoinLimits;
-use crate::reader::{MkvReader, ReaderState};
+use crate::join::ebml::id;
+use crate::join::job::JoinLimits;
+use crate::join::reader::{MkvReader, ReaderState};
 
 /// A source that can be read from any offset.
 pub trait RangeSource {
@@ -163,7 +163,7 @@ fn tail<S: RangeSource + ?Sized>(source: &S, from: u64, header: &ReaderState, li
 /// more than one plain edit, is left out: unknown, not a fact.
 pub fn mp4_edges<R: Read + io::Seek>(source: R, tracks: &[u64], limits: &JoinLimits) -> io::Result<TrackEdges> {
     let mut edges = TrackEdges { timestamp_scale: 1, ..TrackEdges::default() };
-    let Ok(packets) = mediaprobe::packets(source, "mp4", &crate::tap::packet_options(limits)) else {
+    let Ok(packets) = mediaprobe::packets(source, "mp4", &crate::join::tap::packet_options(limits)) else {
         return Ok(edges);
     };
     // (timescale, shift) of each wanted, settleable track.
@@ -173,7 +173,7 @@ pub fn mp4_edges<R: Read + io::Seek>(source: R, tracks: &[u64], limits: &JoinLim
         .filter(|stream| tracks.contains(&u64::from(stream.id)))
         .filter(|stream| stream.packets.is_some() && stream.timescale > 0)
         .filter_map(|stream| {
-            let shift = crate::tap::edit_shift(stream)?;
+            let shift = crate::join::tap::edit_shift(stream)?;
             Some((u64::from(stream.id), (i128::from(stream.timescale), i128::from(shift))))
         })
         .collect();
@@ -185,7 +185,7 @@ pub fn mp4_edges<R: Read + io::Seek>(source: R, tracks: &[u64], limits: &JoinLim
         let Some(&(timescale, shift)) = settled.get(&track) else {
             continue;
         };
-        let Some(ns) = crate::tap::rescale(i128::from(packet.pts) + shift, 1_000_000_000, timescale) else {
+        let Some(ns) = crate::join::tap::rescale(i128::from(packet.pts) + shift, 1_000_000_000, timescale) else {
             continue;
         };
         let first = edges.first.entry(track).or_insert(ns);
@@ -207,30 +207,30 @@ pub struct FileTrack {
     pub first_timestamp: Option<i64>,
     pub last_timestamp: Option<i64>,
     /// The display turn the track's entry states, as
-    /// [`crate::TrackReport::turn`] gives it.
+    /// [`crate::join::TrackReport::turn`] gives it.
     pub turn: Option<f64>,
 }
 
 /// Every track of a Matroska file in its header's order, with its blocks
-/// counted as [`crate::JoinReport`] counts them, and the TimestampScale.
+/// counted as [`crate::join::JoinReport`] counts them, and the TimestampScale.
 /// Reads `r` to its end once; a file that is not well-formed is an error.
-pub fn file_tracks<R: Read>(r: R, limits: &JoinLimits) -> Result<(u64, Vec<FileTrack>), crate::JoinError> {
+pub fn file_tracks<R: Read>(r: R, limits: &JoinLimits) -> Result<(u64, Vec<FileTrack>), crate::join::JoinError> {
     read_tracks(r, limits, |_| None).map(|(scale, tracks, _)| (scale, tracks))
 }
 
 /// [`file_tracks`], checking the file's copied tracks against what was
 /// served of their source from the same read: one
-/// [`crate::ServedOutcome`] per copy of `check`, in its order.
+/// [`crate::join::ServedOutcome`] per copy of `check`, in its order.
 pub fn file_tracks_checking_copies<R: Read>(
     r: R,
     limits: &JoinLimits,
-    check: &crate::CopyCheck,
-) -> Result<(u64, Vec<FileTrack>, Vec<crate::ServedOutcome>), crate::JoinError> {
+    check: &crate::join::CopyCheck,
+) -> Result<(u64, Vec<FileTrack>, Vec<crate::join::ServedOutcome>), crate::join::JoinError> {
     let (scale, tracks, checking) = read_tracks(r, limits, |header| {
-        let entries: Vec<&crate::reader::TrackEntry> = header.tracks.iter().collect();
+        let entries: Vec<&crate::join::reader::TrackEntry> = header.tracks.iter().collect();
         Some(check.bind(&entries, header.timestamp_scale, limits.max_block_bytes))
     })?;
-    let by_track = checking.map(crate::served::Checking::finish).unwrap_or_default();
+    let by_track = checking.map(crate::join::served::Checking::finish).unwrap_or_default();
     Ok((scale, tracks, check.outcomes(&by_track)))
 }
 
@@ -239,13 +239,13 @@ pub fn file_tracks_checking_copies<R: Read>(
 fn read_tracks<'a, R: Read>(
     r: R,
     limits: &JoinLimits,
-    bind: impl FnOnce(&crate::reader::Header) -> Option<crate::served::Checking<'a>>,
-) -> Result<(u64, Vec<FileTrack>, Option<crate::served::Checking<'a>>), crate::JoinError> {
-    let input = crate::error::InputRef::Output;
+    bind: impl FnOnce(&crate::join::reader::Header) -> Option<crate::join::served::Checking<'a>>,
+) -> Result<(u64, Vec<FileTrack>, Option<crate::join::served::Checking<'a>>), crate::join::JoinError> {
+    let input = crate::join::error::InputRef::Output;
     let mut reader = MkvReader::open(r, limits).map_err(|e| e.with(input))?;
     let mut checking = bind(&reader.header);
     let mut tracks: Vec<FileTrack> =
-        reader.header.tracks.iter().map(|t| FileTrack { number: t.number, turn: crate::pose::turn_of(&t.children), ..FileTrack::default() }).collect();
+        reader.header.tracks.iter().map(|t| FileTrack { number: t.number, turn: crate::join::pose::turn_of(&t.children), ..FileTrack::default() }).collect();
     while let Some(block) = reader.next_block().map_err(|e| e.with(input))? {
         if let Some(at) = tracks.iter().position(|t| t.number == block.track) {
             let track = &mut tracks[at];
@@ -263,7 +263,7 @@ fn read_tracks<'a, R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
+    use crate::join::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
 
     /// Video at 25 fps from `video_start` s for `video_s` s, audio every
     /// 20 ms from `audio_start` s for `audio_s` s, a subtitle at 1 s and one

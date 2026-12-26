@@ -133,21 +133,21 @@ pub mod reasons {
 /// Which input a refusal is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputRef {
-    /// The video segment at this index of [`crate::JoinJob::segments`].
+    /// The video segment at this index of [`crate::join::JoinJob::segments`].
     Segment(usize),
-    /// The side piece at this index of [`crate::JoinJob::side`].
+    /// The side piece at this index of [`crate::join::JoinJob::side`].
     SidePiece(usize),
     /// The source a verification walks.
     Source,
-    /// The job's [`crate::JoinJob::metadata`] input.
+    /// The job's [`crate::join::JoinJob::metadata`] input.
     Metadata,
     /// The joined file a verification reads back.
     Output,
-    /// The piece of the play item at this index of [`crate::AppendPlan::items`].
+    /// The piece of the play item at this index of [`crate::join::AppendPlan::items`].
     PlayItem(usize),
 }
 
-/// What is wrong with an [`crate::AppendPlan`].
+/// What is wrong with an [`crate::join::AppendPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanFault {
     /// The plan has no play items, or more than the appender takes.
@@ -301,7 +301,7 @@ pub enum JoinError {
     /// The segment's video track differs from the first segment's.
     SegmentTrackMismatch { segment: usize },
     /// The segment's video track states a pose other than the job's
-    /// [`crate::JoinJob::video_turn`].
+    /// [`crate::join::JoinJob::video_turn`].
     SegmentTurnMismatch { segment: usize },
     /// The segment holds no packets.
     SegmentEmpty { segment: usize },

@@ -44,9 +44,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::ebml::{self, id};
-use crate::error::Malformation;
-use crate::reader::{Block, TrackEntry};
+use crate::join::ebml::{self, id};
+use crate::join::error::Malformation;
+use crate::join::reader::{Block, TrackEntry};
 
 /// Records per tree leaf.
 pub(crate) const LEAF_PACKETS: u64 = 64;
@@ -82,7 +82,7 @@ pub enum DecodeFailure {
     /// The zlib stream ends before its last block.
     Truncated,
     /// The frame inflates past its bound: FFmpeg's buffer for a frame of
-    /// its stored size, or [`crate::JoinLimits::max_block_bytes`], whichever
+    /// its stored size, or [`crate::join::JoinLimits::max_block_bytes`], whichever
     /// is smaller.
     TooLarge,
     /// The stored frame is 10,000,000 bytes or more, which FFmpeg refuses
@@ -92,7 +92,7 @@ pub enum DecodeFailure {
 
 impl DecodeFailure {
     pub fn reason(&self) -> &'static str {
-        use crate::verify_reasons::*;
+        use crate::join::verify_reasons::*;
         match self {
             Self::Empty => TRANSCODE_VERIFY_DECODE_EMPTY,
             Self::Corrupt => TRANSCODE_VERIFY_DECODE_CORRUPT,
@@ -734,7 +734,7 @@ pub(crate) struct Digests {
 
 impl Digests {
     /// `max_frame` bounds an inflated frame of a zlib track
-    /// ([`crate::JoinLimits::max_block_bytes`]).
+    /// ([`crate::join::JoinLimits::max_block_bytes`]).
     pub(crate) fn new<'e>(entries: impl IntoIterator<Item = &'e TrackEntry>, scale: u64, max_frame: u64) -> Self {
         let tracks = entries
             .into_iter()

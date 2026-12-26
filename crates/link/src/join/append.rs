@@ -124,16 +124,16 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
-use crate::dovi;
-use crate::ebml::{self, id};
-use crate::error::{DvLayerMalformation, DvLayerMismatch, InputRef, JoinError, Malformation, PlanFault, RecordFault, TrackMismatch};
-use crate::job::{AppendPlan, ChapterMark, DolbyVisionLayers, InputSource, JoinLimits, PlayItem, SeamTolerance, WorkingFile};
-use crate::join::{self, CLUSTER_MAX_NS, Clusters, Cue, OUT_BUFFER, Out, SEEKHEAD_RESERVE, TRACK_TYPE_SUBTITLE, WRITING_APP};
-use crate::mpeg2;
-use crate::pgs::{self, Composition, PgsForcedScan};
-use crate::reader::{Block, Header, TrackEntry};
-use crate::tags::{self, TagSource};
-use crate::tap::{R, W};
+use crate::join::dovi;
+use crate::join::ebml::{self, id};
+use crate::join::error::{DvLayerMalformation, DvLayerMismatch, InputRef, JoinError, Malformation, PlanFault, RecordFault, TrackMismatch};
+use crate::join::job::{AppendPlan, ChapterMark, DolbyVisionLayers, InputSource, JoinLimits, PlayItem, SeamTolerance, WorkingFile};
+use crate::join::mpeg2;
+use crate::join::pgs::{self, Composition, PgsForcedScan};
+use crate::join::reader::{Block, Header, TrackEntry};
+use crate::join::tags::{self, TagSource};
+use crate::join::tap::{R, W};
+use crate::join::write::{self, CLUSTER_MAX_NS, Clusters, Cue, OUT_BUFFER, Out, SEEKHEAD_RESERVE, TRACK_TYPE_SUBTITLE, WRITING_APP};
 
 /// Starts a progress record.
 const MAGIC: &[u8; 8] = b"SMJAPND\x01";
@@ -593,15 +593,15 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         }
         record.seek(SeekFrom::Start(valid)).map_err(record_io)?;
 
-        let found = output.seek(SeekFrom::End(0)).map_err(join::out_err)?;
+        let found = output.seek(SeekFrom::End(0)).map_err(write::out_err)?;
         if found < out_len {
             return Err(JoinError::AppendOutputShort { recorded: out_len, found });
         }
         if found > out_len {
-            output.set_len(out_len).map_err(join::out_err)?;
-            output.sync().map_err(join::out_err)?;
+            output.set_len(out_len).map_err(write::out_err)?;
+            output.sync().map_err(write::out_err)?;
         }
-        output.seek(SeekFrom::Start(out_len)).map_err(join::out_err)?;
+        output.seek(SeekFrom::Start(out_len)).map_err(write::out_err)?;
 
         let live = setup.map(|s| Live { clusters: clusters_for(&s, &plan.limits, cluster_count, cues), setup: s });
         Ok(Self {
@@ -695,7 +695,7 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
 
         let w = &mut self.out;
         let mut seeks = setup.seeks.clone();
-        let (cues, cue_points) = join::cues_payload(&mut live.clusters.cues);
+        let (cues, cue_points) = write::cues_payload(&mut live.clusters.cues);
         if cue_points > 0 {
             seeks.push((id::CUES, w.pos - setup.seg0_at));
             let mut buf = vec![];
@@ -728,9 +728,9 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         let mut buf = vec![];
         ebml::put_master_crc(&mut buf, id::INFO, &info);
         w.patch(setup.info_at, &buf)?;
-        w.patch(setup.seg0_at, &join::seek_head(&seeks))?;
-        w.w.flush().map_err(join::out_err)?;
-        w.w.get_mut().sync().map_err(join::out_err)?;
+        w.patch(setup.seg0_at, &write::seek_head(&seeks))?;
+        w.w.flush().map_err(write::out_err)?;
+        w.w.get_mut().sync().map_err(write::out_err)?;
 
         let flags = track_flags(setup.tracks.iter().map(|t| t.kind), &self.plan);
         Ok(AppendReport {
@@ -774,7 +774,7 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
     fn append_item<S: InputSource + ?Sized>(&mut self, piece: &S, later: &[(usize, TrackEntry)]) -> Result<(), JoinError> {
         let k = self.next;
         let input = InputRef::PlayItem(k);
-        let mut reader = join::open(piece, input, &self.plan.limits)?;
+        let mut reader = write::open(piece, input, &self.plan.limits)?;
         let mut header = std::mem::take(&mut reader.header);
         header.tracks.iter_mut().for_each(state_frame_length);
         let first_item = self.live.is_none();
@@ -1085,8 +1085,8 @@ impl<O: WorkingFile, Rec: WorkingFile> Appender<O, Rec> {
         }
 
         // ---- durable, then recorded
-        out.w.flush().map_err(join::out_err)?;
-        out.w.get_mut().sync().map_err(join::out_err)?;
+        out.w.flush().map_err(write::out_err)?;
+        out.w.get_mut().sync().map_err(write::out_err)?;
         let mut bytes = vec![];
         if first_item {
             frame_entry(&mut bytes, &encode_setup(&live.setup, fingerprint));
@@ -1315,7 +1315,7 @@ fn later_entries<S: InputSource>(plan: &AppendPlan, pieces: &[S]) -> Result<Vec<
             return Err(plan_fault(PlanFault::TrackNotCarried { track: j }));
         };
         let input = InputRef::PlayItem(k);
-        let reader = join::open(&pieces[k], input, &plan.limits)?;
+        let reader = write::open(&pieces[k], input, &plan.limits)?;
         let Some(e) = reader.header.tracks.iter().find(|t| t.number == n) else {
             return Err(JoinError::AppendTrackMismatch { item: k, track: j as u64 + 1, what: TrackMismatch::Missing });
         };
@@ -1336,7 +1336,7 @@ pub struct PieceTrack {
 /// The tracks a piece's header lists, in header order. Reads the header
 /// only.
 pub fn piece_tracks<S: InputSource + ?Sized>(source: &S, limits: &JoinLimits) -> Result<Vec<PieceTrack>, JoinError> {
-    let reader = join::open(source, InputRef::Source, limits)?;
+    let reader = write::open(source, InputRef::Source, limits)?;
     Ok(reader.header.tracks.iter().map(|track| PieceTrack { number: track.number, codec_id: String::from_utf8_lossy(&track.codec_id).into_owned() }).collect())
 }
 
@@ -1344,7 +1344,7 @@ pub fn piece_tracks<S: InputSource + ?Sized>(source: &S, limits: &JoinLimits) ->
 /// piece, whatever the track's codec.
 pub fn scan_pgs_track<S: InputSource + ?Sized>(source: &S, track: u64, limits: &JoinLimits) -> Result<PgsTrackScan, JoinError> {
     let input = InputRef::Source;
-    let mut r = join::open(source, input, limits)?;
+    let mut r = write::open(source, input, limits)?;
     let mut out = PgsTrackScan::default();
     while let Some(b) = r.next_block().map_err(|e| e.with(input))? {
         if b.track == track && out.forced.add_packet(b.data()).is_err() {

@@ -10,13 +10,13 @@
 use std::ops::Range;
 
 #[cfg(any(test, feature = "test-support"))]
-use crate::digest::Digests;
-use crate::digest::{self, PayloadEncoding, TrackDigest, level_up};
-use crate::ebml;
-use crate::error::{InputRef, JoinError, Malformation};
-use crate::job::{InputSource, JoinLimits};
-use crate::join::JoinReport;
-use crate::reader::{Block, MkvReader, RawErr, TrackEntry};
+use crate::join::digest::Digests;
+use crate::join::digest::{self, PayloadEncoding, TrackDigest, level_up};
+use crate::join::ebml;
+use crate::join::error::{InputRef, JoinError, Malformation};
+use crate::join::job::{InputSource, JoinLimits};
+use crate::join::reader::{Block, MkvReader, RawErr, TrackEntry};
+use crate::join::write::JoinReport;
 
 /// Stable codes for verification outcomes.
 pub mod verify_reasons {
@@ -58,7 +58,7 @@ pub mod verify_reasons {
     /// packets that carry none; a second read settles those windows.
     pub const TRANSCODE_VERIFY_SOURCE_PACKETS_WITHOUT_TIMESTAMP: &str = "TRANSCODE_VERIFY_SOURCE_PACKETS_WITHOUT_TIMESTAMP";
     /// A frame of a compressed track does not decode; the track's packets
-    /// are not compared. The frame's [`crate::DecodeFailure`] says why.
+    /// are not compared. The frame's [`crate::join::DecodeFailure`] says why.
     pub const TRANSCODE_VERIFY_FRAME_UNDECODABLE: &str = "TRANSCODE_VERIFY_FRAME_UNDECODABLE";
     /// A zlib frame holds no bytes.
     pub const TRANSCODE_VERIFY_DECODE_EMPTY: &str = "TRANSCODE_VERIFY_DECODE_EMPTY";
@@ -136,7 +136,7 @@ fn lacing_error(input: InputRef, b: &Block) -> JoinError {
 /// Walks a Matroska source once and digests the tracks numbered in
 /// `tracks` (every track when it is empty) as the join digests its output.
 /// A number the source does not have is left out of the result. A test
-/// oracle for [`crate::SourceTap`], which computes the same from bytes fed
+/// oracle for [`crate::join::SourceTap`], which computes the same from bytes fed
 /// to it.
 #[cfg(any(test, feature = "test-support"))]
 pub fn digest_source<S: InputSource + ?Sized>(source: &S, tracks: &[u64], limits: &JoinLimits) -> Result<SourceDigests, JoinError> {
@@ -174,7 +174,7 @@ pub enum TrackRole {
 /// One output track and what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackMapping {
-    /// The output's TrackNumber (as in [`crate::TrackReport::number`]).
+    /// The output's TrackNumber (as in [`crate::join::TrackReport::number`]).
     pub output_track: u64,
     pub role: TrackRole,
 }
@@ -228,7 +228,7 @@ pub enum Outcome {
     /// does not decode.
     FrameUndecodable {
         packet: u64,
-        why: crate::DecodeFailure,
+        why: crate::join::DecodeFailure,
     },
 }
 
@@ -360,7 +360,7 @@ fn compare_one(source: &SourceDigests, m: &TrackMapping, report: &JoinReport) ->
     match diff.next() {
         Some((packets, payloads, timestamps)) => Outcome::PacketsDiffer { packets, payloads, timestamps },
         // Equal windows, different digests: cannot happen for digests made
-        // by this crate; reported over the whole track.
+        // by the join; reported over the whole track.
         None => Outcome::PacketsDiffer { packets: 0..s.packets, payloads: true, timestamps: true },
     }
 }
@@ -628,8 +628,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{estimate_step_us, rescale, verify_reasons};
-    use crate::ebml::{self, id};
-    use crate::reader::TrackEntry;
+    use crate::join::ebml::{self, id};
+    use crate::join::reader::TrackEntry;
 
     fn audio(codec: &str, rate: Option<f64>) -> TrackEntry {
         let mut a = vec![];

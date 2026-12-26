@@ -12,9 +12,9 @@ use std::cell::Cell;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
-use crate::ebml::id;
-use crate::reader::{Budget, MkvReader, RawErr, Taken};
-use crate::{JoinError, JoinLimits};
+use crate::join::ebml::id;
+use crate::join::reader::{Budget, MkvReader, RawErr, Taken};
+use crate::join::{JoinError, JoinLimits};
 
 /// The Matroska TrackType of subtitle tracks.
 const SUBTITLE_TRACK: u64 = 17;
@@ -131,7 +131,7 @@ pub fn text_track_cues<R: Read + Seek>(
     max_cues: usize,
     budget: TextTrackBudget,
 ) -> Result<TextTrackRead, TextTrackError> {
-    let unreadable = |error: io::Error| TextTrackError::Join(JoinError::InputUnreadable { input: crate::error::InputRef::Output, kind: error.kind() });
+    let unreadable = |error: io::Error| TextTrackError::Join(JoinError::InputUnreadable { input: crate::join::error::InputRef::Output, kind: error.kind() });
     // The length, once, on the open input: a block that runs past it is a
     // truncated input, as reading it would find.
     let start = r.stream_position().map_err(unreadable)?;
@@ -148,7 +148,7 @@ pub fn text_track_cues<R: Read + Seek>(
             return Err(TextTrackError::ElementLimit { limit: budget.elements });
         }
         Err(error) => {
-            return Err(TextTrackError::Join(error.with(crate::error::InputRef::Output)));
+            return Err(TextTrackError::Join(error.with(crate::join::error::InputRef::Output)));
         }
         Ok(read) => read,
     };
@@ -267,8 +267,8 @@ pub fn cues_to_srt(cues: &[TextCue]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ebml;
-    use crate::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
+    use crate::join::ebml;
+    use crate::join::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
 
     fn cue(track: u64, ts: i64, duration: u64, text: &str) -> SynthPacket {
         let mut packet = SynthPacket::simple(track, ts, true, text.as_bytes().to_vec());

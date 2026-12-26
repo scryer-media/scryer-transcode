@@ -3,7 +3,8 @@ name = "scryer-transcode-run"
 description = "Running one transcode pass's ffmpeg: starting it tied to its parent, watching it, reading its output and stopping it."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The link crate needs 1.97.1 (mediaprobe).
+rust-version = "1.97.1"
 publish.workspace = true
 license.workspace = true
 repository.workspace = true

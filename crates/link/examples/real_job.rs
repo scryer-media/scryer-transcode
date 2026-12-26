@@ -35,15 +35,15 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use scryer_matroska_join::synth;
-use scryer_matroska_join::{
+use scryer_transcode_link::join::synth;
+use scryer_transcode_link::join::{
     InputSource, JoinJob, JoinLimits, SidePiece, SourceDigests, SourceTap, TapOptions, TapStats, TrackContinuation, TrackMapping, TrackRole, compare,
     digest_source, join, locate_difference, mp4_walk,
 };
 
 const UNIT: u64 = 64 << 10;
 
-/// An input file, opened directly: the join crate reads no files itself.
+/// An input file, opened directly: the join reads no files itself.
 struct FileInput(PathBuf);
 
 impl InputSource for FileInput {

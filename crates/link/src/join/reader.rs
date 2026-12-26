@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
 
-use crate::ebml::{self, UNKNOWN_SIZE, id};
-use crate::error::{InputRef, JoinError, Malformation};
-use crate::job::JoinLimits;
+use crate::join::ebml::{self, UNKNOWN_SIZE, id};
+use crate::join::error::{InputRef, JoinError, Malformation};
+use crate::join::job::JoinLimits;
 
 /// The highest DocTypeReadVersion the join reads.
 pub(crate) const MAX_DOC_TYPE_READ_VERSION: u64 = 3;

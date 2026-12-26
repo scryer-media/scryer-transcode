@@ -142,13 +142,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.89 1.97.1 --profile minimal
-      # The worker and its optical crate need 1.97.1 (mediaprobe). The test
-      # core needs 1.98 (opus1) and ships nowhere.
+      # The link crate and every crate over it need 1.97.1 (mediaprobe). The
+      # test core needs 1.98 (opus1) and ships nowhere.
       - run: cargo +1.97.1 check --locked --workspace --exclude scryer-transcode-testcore
-      - run: cargo +1.89 check --locked -p scryer-transcode-command -p scryer-transcode-run
+      - run: cargo +1.89 check --locked -p scryer-transcode-command
       # The link crate on its own, with only its own features, as an
       # application that pulls it in as a git dependency builds it.
-      - run: cargo +1.89 check --locked -p scryer-transcode-link
+      - run: cargo +1.97.1 check --locked -p scryer-transcode-link
       - name: The synthetic drive cannot be built into an optimized binary
         shell: bash
         run: |

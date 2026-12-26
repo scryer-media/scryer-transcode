@@ -7,7 +7,7 @@ use std::io::{self, Cursor, Read, Seek, Write};
 /// stream its blocks, and once more to copy attachments from the input that
 /// carries them.
 ///
-/// The crate reads no files itself: a caller with files on disk supplies a
+/// The join reads no files itself: a caller with files on disk supplies a
 /// source that opens them the way it reaches its disk.
 pub trait InputSource {
     fn open(&self) -> io::Result<Box<dyn Read + '_>>;

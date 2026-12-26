@@ -22,6 +22,9 @@
 //! worker with no enrolment asks a core for one by a short code, outside the
 //! link, is in [`pairing`].
 //!
+//! Both ends also assemble Matroska files from encoded pieces, with the same
+//! code: [`join`].
+//!
 //! Both ends use this crate: the worker calls [`handshake::client_handshake`],
 //! the core calls [`handshake::server_handshake`] with its own
 //! [`handshake::ServerPolicy`]. Every error carries an [`ErrorKind`] with a
@@ -41,6 +44,7 @@ pub mod error;
 pub mod evidence;
 pub mod exit;
 pub mod handshake;
+pub mod join;
 pub mod kept;
 pub mod kept_title;
 pub mod keys;

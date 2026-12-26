@@ -18,10 +18,10 @@ use std::cell::Cell;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
-use crate::digest::{self, Frame, PayloadEncoding};
-use crate::ebml::id;
-use crate::reader::{Budget, MkvReader, RawErr, Taken};
-use crate::{JoinError, JoinLimits, TextTrackBudget};
+use crate::join::digest::{self, Frame, PayloadEncoding};
+use crate::join::ebml::id;
+use crate::join::reader::{Budget, MkvReader, RawErr, Taken};
+use crate::join::{JoinError, JoinLimits, TextTrackBudget};
 
 /// The Matroska TrackType of subtitle tracks.
 const SUBTITLE_TRACK: u64 = 17;
@@ -142,7 +142,7 @@ pub fn image_track_stage<R: Read + Seek, W: Write>(
     budget: TextTrackBudget,
     out: &mut W,
 ) -> Result<ImageTrackRead, ImageTrackError> {
-    let unreadable = |error: io::Error| ImageTrackError::Join(JoinError::InputUnreadable { input: crate::error::InputRef::Output, kind: error.kind() });
+    let unreadable = |error: io::Error| ImageTrackError::Join(JoinError::InputUnreadable { input: crate::join::error::InputRef::Output, kind: error.kind() });
     let start = r.stream_position().map_err(unreadable)?;
     let end = r.seek(SeekFrom::End(0)).map_err(unreadable)?;
     r.seek(SeekFrom::Start(start)).map_err(unreadable)?;
@@ -150,7 +150,7 @@ pub fn image_track_stage<R: Read + Seek, W: Write>(
     let raw = |error: RawErr| match error {
         RawErr::OverBudget(taken) if taken.bytes > budget.bytes => ImageTrackError::ReadLimit { limit: budget.bytes },
         RawErr::OverBudget(_) => ImageTrackError::ElementLimit { limit: budget.elements },
-        error => ImageTrackError::Join(error.with(crate::error::InputRef::Output)),
+        error => ImageTrackError::Join(error.with(crate::join::error::InputRef::Output)),
     };
     let mut reader =
         MkvReader::open_seeking(source, limits, seek_by::<R>, end.saturating_sub(start), Budget { bytes: budget.bytes, elements: budget.elements })
@@ -289,8 +289,8 @@ fn write_pgs<W: Write>(sink: &mut Sink<'_, W>, ms: u64, head: &[u8], body: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ebml;
-    use crate::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
+    use crate::join::ebml;
+    use crate::join::synth::{SynthFile, SynthPacket, SynthTrack, packet_bytes};
 
     const UNBOUNDED: TextTrackBudget = TextTrackBudget { bytes: u64::MAX, elements: u64::MAX };
 

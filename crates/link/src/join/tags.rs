@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::ebml::{self, id};
+use crate::join::ebml::{self, id};
 
 /// Tag names that describe one input's packets rather than the joined
 /// file. They are dropped from track-targeted tags.

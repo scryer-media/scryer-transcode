@@ -19,7 +19,7 @@
 //!   NAL units keeps them at its end, after the enhancement layer: they
 //!   must close the access unit.
 
-use crate::error::DvLayerMalformation;
+use crate::join::error::DvLayerMalformation;
 
 const NAL_AUD: u8 = 35;
 const NAL_EOS: u8 = 36;

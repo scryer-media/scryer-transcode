@@ -1,12 +1,18 @@
 [package]
 name = "scryer-transcode-link"
-description = "The worker link between Scryer and a transcode worker: wire types, handshake and record layer."
+description = "What Scryer and a transcode worker share: wire types, handshake and record layer, and the Matroska join."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# mediaprobe needs 1.97.1.
+rust-version = "1.97.1"
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[features]
+# Builders for synthetic Matroska inputs of the join. Only tests, the fuzz
+# target and the measurement examples turn it on.
+test-support = []
 
 [dependencies]
 aws-lc-rs = { workspace = true }
@@ -14,8 +20,12 @@ base64-simd = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 crc-turbo = { workspace = true }
+# Tracks and headers a muxer wrote compressed, for the join.
+flate2 = "1"
 h2 = { workspace = true }
 http = { workspace = true }
+# The join's MP4 packet reader.
+mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 scryer-transcode-command = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -24,3 +34,11 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "time", "rt-multi-thread", "macros", "test-util"] }
+
+[[example]]
+name = "join_bench"
+required-features = ["test-support"]
+
+[[example]]
+name = "real_job"
+required-features = ["test-support"]

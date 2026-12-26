@@ -154,10 +154,10 @@
 //! demuxer (`libavformat/matroskaenc.c`, `matroskadec.c`, `segment.c`;
 //! master c707d0ca, December 2026) and mkvmerge (MKVToolNix bdafb8f6,
 //! December 2026, on libebml 1f64c9a1 and libmatroska 68e93911). Function
-//! names are the references' own. Where the crate differs from both, the
+//! names are the references' own. Where the join differs from both, the
 //! last column says why.
 //!
-//! | Choice | FFmpeg | mkvmerge | Crate |
+//! | Choice | FFmpeg | mkvmerge | Join |
 //! |---|---|---|---|
 //! | EBML header | `ebml_write_header`, called from `mkv_write_header`: EBMLVersion 1, EBMLReadVersion 1, MaxIDLength 4, MaxSizeLength 8, DocTypeVersion 4 (2 only for WebM without Opus, stereo or alpha), DocTypeReadVersion 2 | `src/common/doc_type_version_handler.cpp` `account` and `update_ebml_head`: both versions are the highest any written element needs (StereoMode raises the read version to 3); libebml defaults 4 and 8 for the lengths | 1, 1, 4, 8; DocTypeVersion and DocTypeReadVersion are FFmpeg's 4 and 2, raised to the highest any input declares, since every input's blocks and TrackEntry children are copied unread (mkvmerge's rule, applied to what is copied). Every input's EBML head and Tracks are read before any output, so the head is written once and nothing is buffered |
 //! | Segment size | 8-byte unknown size, patched in `mkv_write_trailer` when seekable | `render_headers`: `WriteHead(out, 8)`, patched at the end | 8 bytes, patched |
@@ -262,7 +262,6 @@ mod error;
 mod grid;
 mod image_track;
 mod job;
-mod join;
 mod mpeg2;
 mod pgs;
 mod phase;
@@ -274,6 +273,7 @@ mod tags;
 mod tap;
 mod text_track;
 mod verify;
+mod write;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod synth;
@@ -303,7 +303,6 @@ pub use job::{
     AppendPlan, Boundary, ChapterMark, Connection, DolbyVisionLayers, InputSource, JoinJob, JoinLimits, MetadataInput, OutputTrack, PlayItem, SeamTolerance,
     SidePiece, Ticks45k, TrackContinuation, WorkingFile,
 };
-pub use join::{JoinReport, TrackReport, WRITING_APP, join, join_checking_copies, join_without_digests};
 #[cfg(any(test, feature = "test-support"))]
 pub use pgs::build as pgs_build;
 pub use pgs::{PgsForcedScan, PgsMalformed, pgs_all_forced};
@@ -321,3 +320,4 @@ pub use verify::{
     Difference, Outcome, PacketDifference, PacketFacts, SourceDigests, SourceTrack, TrackMapping, TrackRole, TrackVerdict, compare, locate_difference,
     verify_reasons,
 };
+pub use write::{JoinReport, TrackReport, WRITING_APP, join, join_checking_copies, join_without_digests};

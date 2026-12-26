@@ -14,8 +14,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4.10"
-scryer-matroska-join = { path = "../crates/matroska-join", features = ["test-support"] }
-scryer-transcode-link = { path = "../crates/link" }
+scryer-transcode-link = { path = "../crates/link", features = ["test-support"] }
 scryer-transcode-menu = { path = "../crates/menu" }
 scryer-transcode-optical = { path = "../crates/optical", features = ["fixtures"] }
 scryer-transcode-worker = { path = "../crates/worker" }

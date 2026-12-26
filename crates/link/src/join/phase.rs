@@ -12,11 +12,11 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::ebml::{self, UNKNOWN_SIZE, id};
-use crate::error::{InputRef, JoinError};
-use crate::grid::AudioGrid;
-use crate::job::JoinLimits;
-use crate::reader::{MkvReader, ReaderState};
+use crate::join::ebml::{self, UNKNOWN_SIZE, id};
+use crate::join::error::{InputRef, JoinError};
+use crate::join::grid::AudioGrid;
+use crate::join::job::JoinLimits;
+use crate::join::reader::{MkvReader, ReaderState};
 
 /// Where a resumed run reads one audio track from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +84,7 @@ const HARD_STEP_MS: i64 = 20;
 /// kept when the packets near the seek still lie on it.
 pub fn audio_phase<R: Read + Seek>(r: &mut R, req: &PhaseRequest, limits: &JoinLimits, phase: &PhaseLimits) -> Result<i64, PhaseFailure> {
     let input = InputRef::Source;
-    let unreadable = |e: crate::reader::RawErr| PhaseFailure::Unreadable(e.with(input));
+    let unreadable = |e: crate::join::reader::RawErr| PhaseFailure::Unreadable(e.with(input));
     let io = |e: std::io::Error| PhaseFailure::Unreadable(JoinError::InputUnreadable { input, kind: e.kind() });
     r.seek(SeekFrom::Start(0)).map_err(io)?;
     let (header, state) = {

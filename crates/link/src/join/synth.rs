@@ -4,8 +4,8 @@
 
 use std::io::{self, Write};
 
-use crate::ebml::{self, id};
-use crate::error::JoinError;
+use crate::join::ebml::{self, id};
+use crate::join::error::JoinError;
 
 /// One track of a synthetic file.
 #[derive(Debug, Clone)]
@@ -621,8 +621,8 @@ pub struct ReadPacket {
 /// Calls `f` with every packet of a Matroska stream, in file order,
 /// holding one packet at a time.
 pub fn for_each_packet(r: impl std::io::Read, mut f: impl FnMut(ReadPacket)) -> Result<(), JoinError> {
-    let input = crate::InputRef::Segment(0);
-    let mut reader = crate::reader::MkvReader::open(r, &crate::JoinLimits::default()).map_err(|e| e.with(input))?;
+    let input = crate::join::InputRef::Segment(0);
+    let mut reader = crate::join::reader::MkvReader::open(r, &crate::join::JoinLimits::default()).map_err(|e| e.with(input))?;
     while let Some(b) = reader.next_block().map_err(|e| e.with(input))? {
         f(ReadPacket { track: b.track, ts: b.ts, key: b.key, data: b.data().to_vec(), duration: b.duration });
     }
@@ -632,6 +632,6 @@ pub fn for_each_packet(r: impl std::io::Read, mut f: impl FnMut(ReadPacket)) -> 
 /// Every packet of a Matroska file, in file order, read with the join's
 /// own reader.
 pub fn read_packets(bytes: &[u8]) -> Result<Vec<ReadPacket>, JoinError> {
-    let (_, blocks) = crate::reader::read_all(bytes)?;
+    let (_, blocks) = crate::join::reader::read_all(bytes)?;
     Ok(blocks.into_iter().map(|b| ReadPacket { track: b.track, ts: b.ts, key: b.key, data: b.data().to_vec(), duration: b.duration }).collect())
 }

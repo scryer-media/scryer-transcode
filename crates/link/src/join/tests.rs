@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::ops::Range;
 
-use crate::ebml::{self, id};
-use crate::synth::{self, ReadPacket, SynthFile, SynthPacket, SynthTrack};
-use crate::{
+use crate::join::ebml::{self, id};
+use crate::join::synth::{self, ReadPacket, SynthFile, SynthPacket, SynthTrack};
+use crate::join::{
     Difference, InputRef, JoinError, JoinJob, JoinLimits, JoinReport, Malformation, MetadataInput, Outcome, SidePiece, TrackContinuation, TrackMapping,
     TrackRole, compare, digest_source, join, locate_difference, verify_reasons,
 };
@@ -249,14 +249,14 @@ fn plain_join_keeps_every_packet_timestamp_and_track_property() {
         assert!(got[&1].iter().any(|(ts, key, _)| *ts == frame_ts(first) && *key));
     }
 
-    let (header, _) = crate::reader::read_all(&out).unwrap();
+    let (header, _) = crate::join::reader::read_all(&out).unwrap();
     assert_eq!(header.timestamp_scale, 1_000_000);
     assert_eq!(header.title.as_deref(), Some(&b"Synthetic Feature"[..]));
     let numbers: Vec<_> = header.tracks.iter().map(|t| (t.number, t.uid, t.kind)).collect();
     assert_eq!(numbers, vec![(1, Some(VIDEO_UID), 1), (2, Some(OPUS_UID), 2), (3, Some(THD_UID), 2), (4, Some(SUB_UID), 17)]);
     // Every property child as written by the source, in order.
-    let side_header = crate::reader::read_all(&job.side[0].source).unwrap().0;
-    let seg_header = crate::reader::read_all(&job.segments[0]).unwrap().0;
+    let side_header = crate::join::reader::read_all(&job.side[0].source).unwrap().0;
+    let seg_header = crate::join::reader::read_all(&job.segments[0]).unwrap().0;
     assert_eq!(header.tracks[0].children, seg_header.tracks[0].children);
     for i in 0..3 {
         assert_eq!(header.tracks[i + 1].children, side_header.tracks[i].children);
@@ -326,8 +326,8 @@ fn with_no_side_piece_the_metadata_input_gives_chapters_and_attachments() {
     let got = by_track(&synth::read_packets(&out).unwrap());
     assert_eq!(got.keys().copied().collect::<Vec<_>>(), vec![1]);
     assert_eq!(got[&1], expect(video));
-    let (header, _) = crate::reader::read_all(&out).unwrap();
-    let source_header = crate::reader::read_all(&source).unwrap().0;
+    let (header, _) = crate::join::reader::read_all(&out).unwrap();
+    let source_header = crate::join::reader::read_all(&source).unwrap().0;
     assert_eq!(header.chapters, source_header.chapters);
     let font = synth::packet_bytes(99, 0, 70_000);
     assert!(out.windows(font.len()).any(|w| w == font.as_slice()));
@@ -349,13 +349,13 @@ fn with_no_side_piece_the_metadata_input_gives_chapters_and_attachments() {
 fn with_no_side_piece_given_chapters_are_written() {
     let (mut job, video, _) = plain_job();
     job.side.clear();
-    let mark = |at, name: Option<&str>| crate::ChapterMark { at: crate::Ticks45k(at), name: name.map(str::to_string) };
+    let mark = |at, name: Option<&str>| crate::join::ChapterMark { at: crate::join::Ticks45k(at), name: name.map(str::to_string) };
     job.metadata = Some(MetadataInput::Chapters(vec![mark(0, None), mark(90_000, Some("Ring"))]));
     let (out, report) = run(&job).unwrap();
     assert!(report.chapters && !report.attachments);
     let got = by_track(&synth::read_packets(&out).unwrap());
     assert_eq!(got[&1], expect(video));
-    let chapters = crate::reader::read_all(&out).unwrap().0.chapters.unwrap();
+    let chapters = crate::join::reader::read_all(&out).unwrap().0.chapters.unwrap();
     assert!(chapters.windows(10).any(|w| w == b"Chapter 01"));
     assert!(chapters.windows(4).any(|w| w == b"Ring"));
 
@@ -388,13 +388,13 @@ fn doc_type_versions_cover_the_inputs_and_unreadable_versions_are_refused() {
     // Plain inputs: FFmpeg's 4 and 2.
     let (mut job, _, _) = plain_job();
     let (out, _) = run(&job).unwrap();
-    let (h, _) = crate::reader::read_all(&out).unwrap();
+    let (h, _) = crate::join::reader::read_all(&out).unwrap();
     assert_eq!((h.doc_type_version, h.doc_type_read_version), (4, 2));
 
     // A carried input declaring more raises the output to match.
     set_doc_versions(&mut job.side[0].source, 5, 3);
     let (out, _) = run(&job).unwrap();
-    let (h, _) = crate::reader::read_all(&out).unwrap();
+    let (h, _) = crate::join::reader::read_all(&out).unwrap();
     assert_eq!((h.doc_type_version, h.doc_type_read_version), (5, 3));
 
     // Later inputs count too, not only the ones whose headers are carried:
@@ -403,22 +403,22 @@ fn doc_type_versions_cover_the_inputs_and_unreadable_versions_are_refused() {
     let p2_ok = || vec![cont(1, 50, None, None), cont(2, 70, None, None), cont(3, 2, None, None)];
     let mut later = two_piece_job(p1_ok(), p2_ok());
     let (out, _) = run(&later).unwrap();
-    let (h, _) = crate::reader::read_all(&out).unwrap();
+    let (h, _) = crate::join::reader::read_all(&out).unwrap();
     assert_eq!((h.doc_type_version, h.doc_type_read_version), (4, 2));
     let last = later.segments.len() - 1;
     set_doc_versions(&mut later.segments[last], 6, 2);
     let (out, _) = run(&later).unwrap();
-    let (h, _) = crate::reader::read_all(&out).unwrap();
+    let (h, _) = crate::join::reader::read_all(&out).unwrap();
     assert_eq!((h.doc_type_version, h.doc_type_read_version), (6, 2));
     set_doc_versions(&mut later.side[1].source, 4, 3);
     let (out, _) = run(&later).unwrap();
-    let (h, _) = crate::reader::read_all(&out).unwrap();
+    let (h, _) = crate::join::reader::read_all(&out).unwrap();
     assert_eq!((h.doc_type_version, h.doc_type_read_version), (6, 3));
 
     // A read version above 3 needs features no reference demuxer reads.
     set_doc_versions(&mut job.segments[0], 4, 4);
     let err = run(&job).unwrap_err();
-    assert!(matches!(err, JoinError::Malformed { what: crate::Malformation::UnsupportedEbml, .. }), "{err:?}");
+    assert!(matches!(err, JoinError::Malformed { what: crate::join::Malformation::UnsupportedEbml, .. }), "{err:?}");
 }
 
 #[test]
@@ -788,7 +788,7 @@ fn a_finer_timestamp_scale_is_carried_without_conversion() {
     assert_eq!(report.cue_points, 2);
 
     let job = JoinJob { segments: vec![mk(100_000, &a), mk(1_000_000, &b)], side: vec![], metadata: None, video_turn: None, limits: JoinLimits::default() };
-    assert_eq!(run(&job).unwrap_err(), JoinError::TimestampScaleMismatch { input: crate::InputRef::Segment(1), scale: 1_000_000, expected: 100_000 });
+    assert_eq!(run(&job).unwrap_err(), JoinError::TimestampScaleMismatch { input: crate::join::InputRef::Segment(1), scale: 1_000_000, expected: 100_000 });
 }
 
 #[test]
@@ -816,10 +816,10 @@ fn large_blocks_and_unknown_size_clusters_are_read() {
 #[test]
 fn a_join_without_digests_writes_the_same_file_and_hashes_nothing() {
     let (job, video, side) = plain_job();
-    let started = crate::digest::digests_started();
+    let started = crate::join::digest::digests_started();
     let mut out = Cursor::new(vec![]);
-    let report = crate::join_without_digests(&job, &mut out).unwrap();
-    assert_eq!(crate::digest::digests_started(), started, "no packet digest is started");
+    let report = crate::join::join_without_digests(&job, &mut out).unwrap();
+    assert_eq!(crate::join::digest::digests_started(), started, "no packet digest is started");
     let out = out.into_inner();
     let got = by_track(&synth::read_packets(&out).unwrap());
     assert_eq!(got[&1], expect(video));
@@ -842,7 +842,7 @@ fn a_join_without_digests_still_refuses_a_block_whose_lacing_does_not_fit() {
     let job = job_with_side(&side);
     let expected = JoinError::Malformed { input: InputRef::SidePiece(0), at: 13, what: Malformation::BadLacing };
     let mut out = Cursor::new(vec![]);
-    assert_eq!(crate::join_without_digests(&job, &mut out).unwrap_err(), expected);
+    assert_eq!(crate::join::join_without_digests(&job, &mut out).unwrap_err(), expected);
     assert_eq!(refuse(&job), expected);
 }
 
@@ -1014,7 +1014,7 @@ fn a_dolby_vision_mapping_every_segment_carries_is_kept_and_a_mismatch_refused()
         video.extend(packets);
     }
     let (out, _) = run(&job).unwrap();
-    let (header, _) = crate::reader::read_all(&out).unwrap();
+    let (header, _) = crate::join::reader::read_all(&out).unwrap();
     let mapping: Vec<_> = header.tracks[0].children.iter().filter(|(eid, _)| *eid == id::BLOCK_ADDITION_MAPPING).map(|(_, payload)| payload.clone()).collect();
     let mut written = vec![];
     ebml::put_elem(&mut written, id::BLOCK_ADDITION_MAPPING, &mapping.concat());
@@ -1029,7 +1029,7 @@ fn a_dolby_vision_mapping_every_segment_carries_is_kept_and_a_mismatch_refused()
         let mut mismatched = job.clone();
         mismatched.segments[2] = other;
         assert_eq!(refuse(&mismatched), JoinError::SegmentTrackMismatch { segment: 2 });
-        assert_eq!(refuse(&mismatched).reason(), crate::error::reasons::TRANSCODE_JOIN_SEGMENT_TRACK_MISMATCH);
+        assert_eq!(refuse(&mismatched).reason(), crate::join::error::reasons::TRANSCODE_JOIN_SEGMENT_TRACK_MISMATCH);
     }
 }
 
@@ -1064,7 +1064,7 @@ fn refuses_a_truncated_segment() {
     let (mut job, _, _) = plain_job();
     let n = job.segments[1].len();
     job.segments[1].truncate(n - 10);
-    assert!(matches!(refuse(&job), JoinError::Truncated { input: crate::InputRef::Segment(1), .. }));
+    assert!(matches!(refuse(&job), JoinError::Truncated { input: crate::join::InputRef::Segment(1), .. }));
 }
 
 fn two_piece_job(p1_tracks: Vec<TrackContinuation>, p2_tracks: Vec<TrackContinuation>) -> JoinJob<Vec<u8>> {
@@ -1165,7 +1165,7 @@ fn refuses_a_cut_piece_whose_ledger_reaches_into_the_cut() {
     let (mut job, _, _) = plain_job();
     let n = job.side[0].source.len();
     job.side[0].source.truncate(n - 5);
-    assert!(matches!(refuse(&job), JoinError::Truncated { input: crate::InputRef::SidePiece(0), .. }));
+    assert!(matches!(refuse(&job), JoinError::Truncated { input: crate::join::InputRef::SidePiece(0), .. }));
 }
 
 #[test]
@@ -1189,7 +1189,7 @@ fn refuses_side_layouts_and_ledgers_that_do_not_match() {
 fn refuses_inputs_that_are_not_matroska_or_are_malformed() {
     let (mut job, _, _) = plain_job();
     job.segments[0] = b"RIFF....AVI LIST".to_vec();
-    assert_eq!(refuse(&job), JoinError::NotMatroska { input: crate::InputRef::Segment(0) });
+    assert_eq!(refuse(&job), JoinError::NotMatroska { input: crate::join::InputRef::Segment(0) });
 
     // A block whose size field is a zero byte.
     let (mut job, _, _) = plain_job();
@@ -1205,7 +1205,7 @@ fn refuses_inputs_that_are_not_matroska_or_are_malformed() {
     let (tsize, tsl) = ebml::parse_size(&seg[body + tl..]).unwrap();
     let block_at = body + tl + tsl + tsize as usize;
     seg[block_at + 1] = 0x00;
-    assert!(matches!(refuse(&job), JoinError::Malformed { input: crate::InputRef::Segment(1), what: crate::Malformation::BadVint, .. }));
+    assert!(matches!(refuse(&job), JoinError::Malformed { input: crate::join::InputRef::Segment(1), what: crate::join::Malformation::BadVint, .. }));
 }
 
 #[test]
@@ -1308,7 +1308,7 @@ fn refuses_a_block_for_an_undeclared_track() {
     let mut p = frames(24..48, 0);
     p[3].track = 2;
     job.segments[1] = segment_file(SynthTrack::video(1, VIDEO_UID)).to_bytes(&p);
-    assert_eq!(refuse(&job), JoinError::UnknownTrack { input: crate::InputRef::Segment(1), track: 2 });
+    assert_eq!(refuse(&job), JoinError::UnknownTrack { input: crate::join::InputRef::Segment(1), track: 2 });
 }
 
 #[test]
@@ -1322,7 +1322,7 @@ fn refuses_a_cluster_timestamp_past_the_signed_range() {
     ebml::put_elem(&mut cluster, id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 1, 2, 3]);
     ebml::put_elem(&mut bytes, id::CLUSTER, &cluster);
     job.segments[0] = bytes;
-    assert!(matches!(refuse(&job), JoinError::TimestampOutOfRange { input: crate::InputRef::Segment(0), .. }));
+    assert!(matches!(refuse(&job), JoinError::TimestampOutOfRange { input: crate::join::InputRef::Segment(0), .. }));
 }
 
 /// Every prefix of an input and every single-byte change to its header and
@@ -1362,7 +1362,7 @@ fn damaged_inputs_never_panic() {
 /// A file input opened directly, as a caller with files on disk supplies one.
 struct FileInput(std::path::PathBuf);
 
-impl crate::InputSource for FileInput {
+impl crate::join::InputSource for FileInput {
     fn open(&self) -> std::io::Result<Box<dyn std::io::Read + '_>> {
         Ok(Box::new(std::fs::File::open(&self.0)?))
     }
@@ -1378,7 +1378,7 @@ fn refuses_an_input_that_cannot_be_opened() {
         limits: JoinLimits::default(),
     };
     let mut out = Cursor::new(vec![]);
-    assert_eq!(join(&job, &mut out).unwrap_err(), JoinError::InputUnreadable { input: crate::InputRef::Segment(0), kind: std::io::ErrorKind::NotFound });
+    assert_eq!(join(&job, &mut out).unwrap_err(), JoinError::InputUnreadable { input: crate::join::InputRef::Segment(0), kind: std::io::ErrorKind::NotFound });
 }
 
 /// A sink that accepts `room` bytes and then fails.
@@ -1596,7 +1596,7 @@ fn the_source_walk_refuses_what_the_join_refuses() {
     assert!(matches!(e, JoinError::Truncated { input: InputRef::Source, .. }), "{e:?}");
     let small = JoinLimits { max_block_bytes: 32, ..JoinLimits::default() };
     let e = digest_source(&out[..], &[], &small).unwrap_err();
-    assert_eq!(e.reason(), crate::reasons::TRANSCODE_JOIN_ELEMENT_TOO_LARGE);
+    assert_eq!(e.reason(), crate::join::reasons::TRANSCODE_JOIN_ELEMENT_TOO_LARGE);
 }
 
 #[test]
@@ -1613,7 +1613,7 @@ fn only_a_matroska_file_is_read_back_as_the_output() {
     for other in [&mp4[..], &ts[..], &b""[..]] {
         let e = locate_difference(&out[..], 1, other, 1, &[0..1], &limits).unwrap_err();
         assert_eq!(e, JoinError::NotMatroska { input: InputRef::Output });
-        assert_eq!(e.reason(), crate::reasons::TRANSCODE_JOIN_NOT_MATROSKA);
+        assert_eq!(e.reason(), crate::join::reasons::TRANSCODE_JOIN_NOT_MATROSKA);
         let e = digest_source(other, &[], &limits).unwrap_err();
         assert_eq!(e, JoinError::NotMatroska { input: InputRef::Source });
     }
@@ -1752,7 +1752,7 @@ fn a_zlib_source_track_verifies_against_its_inflated_copy() {
     let o = verify(&s, &report);
     assert!(o.iter().all(Outcome::is_identical), "{o:?}");
     let walked = digest_source(&s[..], &[3], &JoinLimits::default()).unwrap();
-    assert_eq!(walked.tracks[0].digest.encoding, crate::PayloadEncoding::Zlib);
+    assert_eq!(walked.tracks[0].digest.encoding, crate::join::PayloadEncoding::Zlib);
     // Bytes after the stream's end are ignored, as FFmpeg ignores them.
     let s = source(&|_, d| [zlib(d), vec![9, 9, 9]].concat());
     assert!(verify(&s, &report).iter().all(Outcome::is_identical));
@@ -1765,7 +1765,7 @@ fn a_zlib_source_track_verifies_against_its_inflated_copy() {
         z
     });
     let o = verify(&s, &report);
-    let bad = Outcome::FrameUndecodable { packet: 3, why: crate::DecodeFailure::Corrupt };
+    let bad = Outcome::FrameUndecodable { packet: 3, why: crate::join::DecodeFailure::Corrupt };
     assert_eq!(o[2], bad);
     assert_eq!(o[2].reason(), verify_reasons::TRANSCODE_VERIFY_FRAME_UNDECODABLE);
     assert!(o[0].is_identical() && o[1].is_identical());
@@ -1787,10 +1787,10 @@ fn a_zlib_source_track_verifies_against_its_inflated_copy() {
 // ---------------------------------------------------------------- digests
 
 mod digests {
-    use crate::digest::{self, DecodeFailure, Digests, LEAF_PACKETS, MAX_WINDOWS, PayloadEncoding, UndecodableFrame};
-    use crate::ebml::{self, id};
-    use crate::error::Malformation;
-    use crate::reader::{Block, TrackEntry};
+    use crate::join::digest::{self, DecodeFailure, Digests, LEAF_PACKETS, MAX_WINDOWS, PayloadEncoding, UndecodableFrame};
+    use crate::join::ebml::{self, id};
+    use crate::join::error::Malformation;
+    use crate::join::reader::{Block, TrackEntry};
 
     fn block(ts: i64, lacing: u8, data: Vec<u8>, duration: Option<u64>) -> Block {
         Block { track: 1, ts, key: true, simple: duration.is_none(), flags: 0x80 | lacing << 1, payload: data, body: 0, extra: vec![], duration }
@@ -1804,7 +1804,7 @@ mod digests {
     }
 
     fn frame_bytes(sizes: &[usize]) -> Vec<Vec<u8>> {
-        sizes.iter().enumerate().map(|(i, &n)| crate::synth::packet_bytes(5, i as u64, n)).collect()
+        sizes.iter().enumerate().map(|(i, &n)| crate::join::synth::packet_bytes(5, i as u64, n)).collect()
     }
 
     fn xiph(f: &[Vec<u8>]) -> Vec<u8> {
@@ -2086,7 +2086,7 @@ mod digests {
             .map(|i| {
                 // Some frames large enough to go to the workers uncopied.
                 let len = if i % 997 == 0 { 20_000 } else { (i % 13) as usize };
-                let data = crate::synth::packet_bytes(3, i, len);
+                let data = crate::join::synth::packet_bytes(3, i, len);
                 let ts = (i as i64) * 3 - 50;
                 let mut r = vec![u8::from(i % 5 == 0)];
                 r.extend_from_slice(&(len as u64).to_le_bytes());
@@ -2124,7 +2124,7 @@ mod digests {
 
 mod tap {
     use super::*;
-    use crate::{SourceDigests, SourceTap, TapOptions, TapStats, mp4_walk, tap_reasons};
+    use crate::join::{SourceDigests, SourceTap, TapOptions, TapStats, mp4_walk, tap_reasons};
 
     const UNIT: u64 = 64 << 10;
 
@@ -2324,7 +2324,7 @@ mod tap {
         let mut tap = matroska(4096, &TapOptions::default());
         let _ = tap.feed(0, &[7u8; 4096]);
         let e = tap.finish().unwrap_err();
-        assert_eq!(e.reason(), crate::reasons::TRANSCODE_JOIN_NOT_MATROSKA);
+        assert_eq!(e.reason(), crate::join::reasons::TRANSCODE_JOIN_NOT_MATROSKA);
     }
 
     // ------------------------------------------------------------ MP4
@@ -2540,7 +2540,7 @@ mod tap {
     #[test]
     fn an_mp4_sources_edges_come_from_its_tables() {
         let (file, _) = mp4_file(false);
-        let edges = crate::mp4_edges(std::io::Cursor::new(&file), &[1, 2], &JoinLimits::default()).unwrap();
+        let edges = crate::join::mp4_edges(std::io::Cursor::new(&file), &[1, 2], &JoinLimits::default()).unwrap();
         assert_eq!(edges.timestamp_scale, 1);
         // Video: frames of 1001/24000 s, shown out of decode order, the
         // edit's one frame taken off.
@@ -2548,10 +2548,10 @@ mod tap {
         assert_eq!(edges.first_key, [(1, 0), (2, -21_333_333)].into());
         assert_eq!(edges.last, [(1, 25_025_000_000), (2, 20_010_666_667)].into());
         // A track not asked for is left out.
-        let one = crate::mp4_edges(std::io::Cursor::new(&file), &[2], &JoinLimits::default()).unwrap();
+        let one = crate::join::mp4_edges(std::io::Cursor::new(&file), &[2], &JoinLimits::default()).unwrap();
         assert_eq!(one.first.keys().copied().collect::<Vec<_>>(), vec![2]);
         // Not an MP4: nothing is settled.
-        let none = crate::mp4_edges(std::io::Cursor::new(b"not a movie".to_vec()), &[1], &JoinLimits::default()).unwrap();
+        let none = crate::join::mp4_edges(std::io::Cursor::new(b"not a movie".to_vec()), &[1], &JoinLimits::default()).unwrap();
         assert!(none.first.is_empty() && none.last.is_empty());
     }
 
@@ -2607,7 +2607,7 @@ mod tap {
         let mut tap = mp4_tap(file.len(), &TapOptions::default());
         let e = tap.feed(0, &file).unwrap_err();
         assert_eq!(e.reason(), tap_reasons::TRANSCODE_TAP_MP4_REFUSED);
-        assert!(matches!(e, crate::TapError::Mp4 { code: "PACKETS_INDEX_MISSING", .. }));
+        assert!(matches!(e, crate::join::TapError::Mp4 { code: "PACKETS_INDEX_MISSING", .. }));
         assert_eq!(tap.feed(0, &file).unwrap_err(), e);
     }
 }
@@ -2642,7 +2642,7 @@ fn posed_job(poses: [Option<Vec<u8>>; 4], turn: Option<f64>) -> JoinJob<Vec<u8>>
 /// The joined file's video Video payload and the turn the report gives.
 fn joined_video(job: &JoinJob<Vec<u8>>) -> (Vec<u8>, Option<f64>, Vec<u8>) {
     let (out, report) = run(job).unwrap();
-    let (header, _) = crate::reader::read_all(&out).unwrap();
+    let (header, _) = crate::join::reader::read_all(&out).unwrap();
     let video = header.tracks[0].children.iter().find(|(cid, _)| *cid == id::VIDEO).map(|(_, p)| p.clone()).unwrap();
     (video, report.tracks[0].turn, out)
 }
@@ -2662,7 +2662,7 @@ fn a_planned_turn_is_written_to_segments_that_lost_it() {
     for (turn, roll) in [(90.0, 90.0), (-180.0, 180.0), (-90.0, -90.0), (270.0, -90.0)] {
         let (video, reported, _) = joined_video(&posed_job([None, None, None, None], Some(turn)));
         assert_eq!(video, bare_video(&projection(roll, false)), "{turn}");
-        assert!(crate::same_turn(reported.unwrap(), turn), "{turn}");
+        assert!(crate::join::same_turn(reported.unwrap(), turn), "{turn}");
     }
 }
 
@@ -2696,7 +2696,7 @@ fn a_resumed_encode_whose_runs_differ_in_carrying_the_turn_joins_with_it() {
 fn a_segment_with_another_pose_than_the_planned_turn_fails_the_join() {
     let job = posed_job([None, None, Some(projection(-90.0, false)), None], Some(90.0));
     assert_eq!(refuse(&job), JoinError::SegmentTurnMismatch { segment: 2 });
-    assert_eq!(refuse(&job).reason(), crate::reasons::TRANSCODE_JOIN_SEGMENT_TURN_MISMATCH);
+    assert_eq!(refuse(&job).reason(), crate::join::reasons::TRANSCODE_JOIN_SEGMENT_TURN_MISMATCH);
     // A flip is another pose too.
     let job = posed_job([Some(projection(90.0, true)), None, None, None], Some(90.0));
     assert_eq!(refuse(&job), JoinError::SegmentTurnMismatch { segment: 0 });

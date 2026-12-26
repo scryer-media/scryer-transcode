@@ -3,10 +3,10 @@
 
 use std::io::Cursor;
 
-use crate::ebml::id;
-use crate::synth::{self, SynthFile, SynthPacket, SynthTrack};
-use crate::tests::{child, children_no_crc, layout_of, uint};
-use crate::{
+use crate::join::ebml::id;
+use crate::join::synth::{self, SynthFile, SynthPacket, SynthTrack};
+use crate::join::tests::{child, children_no_crc, layout_of, uint};
+use crate::join::{
     AppendPlan, AppendReport, Appender, Connection, DolbyVisionLayers, DolbyVisionReport, DvLayerMalformation, DvLayerMismatch, JoinError, JoinLimits,
     OutputTrack, PlanFault, PlayItem, SeamTolerance, Ticks45k, TrackMismatch, append_all, append_all_layered, reasons,
 };

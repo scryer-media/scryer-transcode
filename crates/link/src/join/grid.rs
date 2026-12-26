@@ -10,10 +10,10 @@
 
 use std::io::Read;
 
-use crate::ebml::{self, id};
-use crate::error::{InputRef, JoinError};
-use crate::job::JoinLimits;
-use crate::reader::MkvReader;
+use crate::join::ebml::{self, id};
+use crate::join::error::{InputRef, JoinError};
+use crate::join::job::JoinLimits;
+use crate::join::reader::MkvReader;
 
 /// The resume grid of an audio track, in source samples on the source's
 /// timeline.

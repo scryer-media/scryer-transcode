@@ -12,13 +12,13 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use scryer_matroska_join::synth::{self, SynthFile, SynthPacket, SynthTrack};
-use scryer_matroska_join::{InputSource, JoinJob, JoinLimits, SidePiece, TrackContinuation, join};
+use scryer_transcode_link::join::synth::{self, SynthFile, SynthPacket, SynthTrack};
+use scryer_transcode_link::join::{InputSource, JoinJob, JoinLimits, SidePiece, TrackContinuation, join};
 
 const SEGMENT_FRAMES: u64 = 240; // 10 s at 24000/1001
 const GOP: u64 = 48;
 
-/// An input file, opened directly: the join crate reads no files itself.
+/// An input file, opened directly: the join reads no files itself.
 struct FileInput(PathBuf);
 
 impl InputSource for FileInput {

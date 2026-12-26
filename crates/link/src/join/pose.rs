@@ -15,7 +15,7 @@
 //! an 8-byte float of `atan2(m[3], m[4])` in degrees, counter-clockwise and
 //! in (-180, 180]. Projection is the last child of Video.
 
-use crate::ebml::{self, id};
+use crate::join::ebml::{self, id};
 
 /// Degrees within which two turns are the same (FFmpeg derives the roll
 /// from a 16.16 fixed-point matrix).

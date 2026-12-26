@@ -10,10 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
-use crate::ebml::{self, UNKNOWN_SIZE, id};
-use crate::error::{InputRef, JoinError};
-use crate::job::{Boundary, JoinLimits};
-use crate::reader::{Block, MkvReader, ReaderState};
+use crate::join::ebml::{self, UNKNOWN_SIZE, id};
+use crate::join::error::{InputRef, JoinError};
+use crate::join::job::{Boundary, JoinLimits};
+use crate::join::reader::{Block, MkvReader, ReaderState};
 
 /// Where one track of a killed run's side piece ends, and so where the next
 /// run's piece of it starts.
@@ -55,7 +55,7 @@ const SEGMENT_TAIL_BLOCKS: usize = 64;
 /// Where each track of a killed run's side piece ends.
 ///
 /// `starts` names, per track, where the run's piece of it began (see
-/// [`crate::TrackContinuation::start`]). A track ends at its last key block
+/// [`crate::join::TrackContinuation::start`]). A track ends at its last key block
 /// in the piece's whole clusters: the blocks before it are kept, and the
 /// next run starts at it. A track with no block in the last `idle_ns` of
 /// the piece (a subtitle between lines) ends at the first block from that
@@ -200,7 +200,7 @@ impl Walk {
             return Ok(Self { base, tracks, clusters });
         }
         let Some(mut end) = base.cluster_end else {
-            return Err(JoinError::Malformed { input, at: base.pos, what: crate::error::Malformation::UnknownSize });
+            return Err(JoinError::Malformed { input, at: base.pos, what: crate::join::error::Malformation::UnknownSize });
         };
         let mut payload = base.pos;
         loop {
