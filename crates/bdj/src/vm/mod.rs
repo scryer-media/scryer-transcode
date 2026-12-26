@@ -73,6 +73,8 @@ pub(crate) struct Vm {
     pub now: u64,
     pub instructions: u64,
     nested: u32,
+    /// How many containers in containers are being asked for their size.
+    pub measuring: u32,
     /// The operand stack bounds of the frame being run.
     low: usize,
     high: usize,
@@ -127,6 +129,7 @@ impl Vm {
             now: 0,
             instructions: 0,
             nested: 0,
+            measuring: 0,
             low: 0,
             high: 0,
             disc_bytes: 0,

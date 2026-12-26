@@ -342,10 +342,7 @@ const BD_LOCATOR: &[(&str, &str, NativeFn)] = &[
     ("getMarkId", "", get!("mark")),
     ("getJarFileId", "", get!("jar")),
     ("getSoundId", "", get!("sound")),
-    ("getDiscId", "", |vm, a| {
-        let disc = vm.field_ref(a.this(), "disc");
-        if disc.is_null() { vm.string(super::DISC_ID) } else { Ok(Value::Ref(disc)) }
-    }),
+    ("getDiscId", "", get!("disc")),
     ("isPlayListItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "playlist") >= 0))),
     ("isJarFileItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "jar") >= 0))),
     ("isSoundItem", "", |vm, a| Ok(Value::of(vm.field_int(a.this(), "sound") >= 0))),
@@ -1142,17 +1139,19 @@ pub(super) const NATIVES: Natives = &[
     ("org/bluray/media/AngleChangeEvent", &[("getAngle", "", get!("n"))]),
     ("org/bluray/media/UOMaskedEvent", &[("getUOMaskPosition", "", get!("n"))]),
     ("org/blurayx/s3d/media/GraphicsOffsetSequenceChangeEvent", &[("getOffsetSequenceId", "", get!("n"))]),
+    ("javax/tv/service/navigation/StreamType", &[("<init>", "", set!("name")), ("toString", "", get!("name"))]),
     ("org/bluray/ti/CodingType", &[("<init>", "", set!("name")), ("toString", "", get!("name")), ("equals", "", value_equals), ("hashCode", "", value_hash)]),
 ];
 
-fn coding(vm: &mut Vm, class: &str, name: &str) -> Outcome {
+/// A constant of a class of names.
+fn named(vm: &mut Vm, class: &str, name: &str) -> Outcome {
     let name = vm.string(name)?;
     vm.make(class, &[("name", name)]).map(Value::Ref)
 }
 
-macro_rules! codings {
+macro_rules! constants {
     ($class:literal: $($name:literal)*) => {
-        &[$(($name, |vm, _| coding(vm, $class, $name)),)*]
+        &[$(($name, |vm, _| named(vm, $class, $name)),)*]
     };
 }
 
@@ -1161,12 +1160,13 @@ pub(super) const STATICS: Statics = &[
     ("javax/media/Duration", &[("DURATION_UNBOUNDED", |vm, _| time(vm, UNBOUNDED)), ("DURATION_UNKNOWN", |vm, _| time(vm, UNKNOWN))]),
     (
         "org/bluray/ti/CodingType",
-        codings!("org/bluray/ti/CodingType":
+        constants!("org/bluray/ti/CodingType":
             "MPEG1_VIDEO" "MPEG2_VIDEO" "MPEG4_AVC_VIDEO" "SMPTE_VC1_VIDEO" "MPEG1_AUDIO" "MPEG2_AUDIO" "LPCM_AUDIO" "DOLBY_AC3_AUDIO"
             "DTS_AUDIO" "DOLBY_LOSSLESS_AUDIO" "DOLBY_DIGITAL_PLUS_AUDIO" "DTS_HD_AUDIO" "DTS_HD_AUDIO_EXCEPT_XLL" "DTS_HD_AUDIO_XLL"
             "DTS_HD_AUDIO_LBR" "PRESENTATION_GRAPHICS" "INTERACTIVE_GRAPHICS" "TEXT_SUBTITLE"),
     ),
-    ("org/blurayx/s3d/ti/StereoscopicCodingType", codings!("org/blurayx/s3d/ti/StereoscopicCodingType": "MPEG4_MVC_VIDEO")),
+    ("javax/tv/service/navigation/StreamType", constants!("javax/tv/service/navigation/StreamType": "VIDEO" "AUDIO" "SUBTITLES" "DATA" "SECTIONS" "UNKNOWN")),
+    ("org/blurayx/s3d/ti/StereoscopicCodingType", constants!("org/blurayx/s3d/ti/StereoscopicCodingType": "MPEG4_MVC_VIDEO")),
 ];
 
 #[cfg(test)]

@@ -732,6 +732,14 @@ impl Vm {
         Ok(None)
     }
 
+    /// The value of a constant of a platform class, null when it has none.
+    pub fn named_constant(&mut self, class: &str, name: &str) -> Outcome {
+        let class = self.load(LoaderId(0), class)?;
+        let name = self.names.intern(name);
+        let found = self.find_static(class, name)?;
+        Ok(found.and_then(|(owner, slot)| self.class(owner).statics.get(slot as usize).map(|(_, value)| *value)).unwrap_or_default())
+    }
+
     /// The `java.lang.Class` of a class.
     pub fn mirror(&mut self, id: ClassId) -> Outcome<Ref> {
         let mirror = self.class(id).mirror;

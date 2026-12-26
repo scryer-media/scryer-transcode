@@ -32,9 +32,9 @@ pub(super) fn paint(labels: &[Labelled], shown: &Area, images: &mut Images<'_>, 
             continue;
         }
         match label {
-            Label::Image { name, source, alpha } => {
+            Label::Image { name, source, alpha, xor } => {
                 let Some((image, source)) = images.get(name).zip(Area::of(source)) else { continue };
-                parts.for_each(|part| canvas.image(&image, &source, &at, &part, *alpha));
+                parts.for_each(|part| canvas.image(&image, &source, &at, &part, *alpha, *xor));
             }
             Label::Fill { color, alpha } => {
                 let [_, red, green, blue] = color.to_be_bytes();
@@ -72,7 +72,9 @@ impl Canvas {
     /// says it shows. Where the menu scales, the nearest pixel is taken, as
     /// a player does by default: the images are sheets of many pictures side
     /// by side, and a filter that mixes pixels would mix in the neighbours'.
-    fn image(&mut self, image: &Picture, source: &Area, at: &Area, part: &Area, alpha: u8) {
+    /// The bits of `xor` are flipped in the image's own colours.
+    fn image(&mut self, image: &Picture, source: &Area, at: &Area, part: &Area, alpha: u8, xor: u32) {
+        let [_, flip_red, flip_green, flip_blue] = xor.to_be_bytes();
         self.each_row(part, |y, pixels| {
             let row = usize::try_from(source.top + (y - at.top) * source.height() / at.height()).unwrap_or(usize::MAX);
             let Some(row) = image.rgba.chunks_exact(usize::from(image.width) * 4).nth(row) else { return };
@@ -82,7 +84,7 @@ impl Canvas {
                 if let Some([red, green, blue, own]) = row.get(column) {
                     // Both are at most 255, so the quotient is too.
                     let both = (u16::from(*own) * u16::from(alpha) + 127) / 255;
-                    blend(under, [*red, *green, *blue, both as u8]);
+                    blend(under, [*red ^ flip_red, *green ^ flip_green, *blue ^ flip_blue, both as u8]);
                 }
             });
         });

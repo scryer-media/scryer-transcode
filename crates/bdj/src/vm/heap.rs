@@ -167,9 +167,9 @@ impl Payload {
             Payload::Characters { data, .. } => data.len() * 2,
             Payload::Output { data, .. } => data.len(),
             Payload::RandomFile(file) => 48 + file.data.len(),
-            Payload::Component(component) => 200 + component.children.len() * 4 + component.listeners.len() * 8,
+            Payload::Component(component) => 216 + component.children.len() * 4 + component.listeners.len() * 8,
             Payload::Picture(picture) => 80 + picture.items.bytes(),
-            Payload::Pen(_) => 80,
+            Payload::Pen(_) => 88,
             Payload::Path(path) => path.len(),
             Payload::None
             | Payload::Boxed(_)

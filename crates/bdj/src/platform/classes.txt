@@ -10,7 +10,7 @@ java/awt/AWTEvent < java/util/EventObject | id:I
 java/awt/AWTEventMulticaster : java/awt/event/ActionListener java/awt/event/ComponentListener java/awt/event/FocusListener java/awt/event/KeyListener java/awt/event/MouseListener java/awt/event/MouseMotionListener java/awt/event/WindowListener | a:Ljava/util/EventListener; b:Ljava/util/EventListener;
 java/awt/AWTException < java/lang/Exception
 java/awt/AlphaComposite : java/awt/Composite | rule:I alpha:F
-java/awt/BorderLayout : java/awt/LayoutManager
+java/awt/BorderLayout : java/awt/LayoutManager2 | hgap:I vgap:I
 java/awt/Color : java/io/Serializable | value:I
 java/awt/Component : java/awt/image/ImageObserver
 @java/awt/Composite
@@ -18,7 +18,7 @@ java/awt/Container < java/awt/Component
 java/awt/Cursor | kind:I
 java/awt/Dimension | width:I height:I
 java/awt/EventQueue
-java/awt/FlowLayout : java/awt/LayoutManager
+java/awt/FlowLayout : java/awt/LayoutManager | align:I hgap:I vgap:I
 java/awt/Font | name:Ljava/lang/String; style:I size:I
 java/awt/FontMetrics | font:Ljava/awt/Font; size:I
 java/awt/Frame < java/awt/Window
@@ -26,12 +26,15 @@ java/awt/Graphics
 java/awt/Graphics2D < java/awt/Graphics
 java/awt/GraphicsConfiguration
 java/awt/GraphicsEnvironment
+java/awt/GridLayout : java/awt/LayoutManager | rows:I columns:I hgap:I vgap:I
 java/awt/Image
 java/awt/Insets : java/lang/Cloneable | top:I left:I bottom:I right:I
 @java/awt/LayoutManager
+@java/awt/LayoutManager2 : java/awt/LayoutManager
 java/awt/MediaTracker
 java/awt/Point | x:I y:I
-java/awt/Rectangle : java/awt/Shape | x:I y:I width:I height:I
+java/awt/Polygon : java/awt/Shape | npoints:I xpoints:[I ypoints:[I
+java/awt/Rectangle < java/awt/geom/Rectangle2D | x:I y:I width:I height:I
 @java/awt/Shape
 java/awt/Toolkit
 @java/awt/Transparency
@@ -50,6 +53,8 @@ java/awt/event/MouseEvent < java/awt/event/InputEvent | x:I y:I
 @java/awt/event/MouseMotionListener : java/util/EventListener
 java/awt/event/WindowEvent < java/awt/event/ComponentEvent
 @java/awt/event/WindowListener : java/util/EventListener
+java/awt/font/LineMetrics | size:I
+java/awt/geom/Rectangle2D : java/awt/Shape
 java/awt/image/BufferedImage < java/awt/Image
 java/awt/image/ColorModel
 java/awt/image/DirectColorModel < java/awt/image/ColorModel
@@ -397,6 +402,7 @@ javax/tv/service/ServiceType
 @javax/tv/service/navigation/ServiceComponent : javax/tv/service/SIElement
 @javax/tv/service/navigation/ServiceIterator
 @javax/tv/service/navigation/ServiceList
+javax/tv/service/navigation/StreamType | name:Ljava/lang/String;
 javax/tv/service/selection/AlternativeContentEvent < javax/tv/service/selection/PresentationChangedEvent | reason:I
 javax/tv/service/selection/InsufficientResourcesException < javax/tv/service/selection/ServiceContextException
 javax/tv/service/selection/InvalidServiceComponentException < javax/tv/service/selection/ServiceContextException
@@ -485,6 +491,7 @@ org/bluray/player/SecondaryGain : org/bluray/media/SecondaryGainControl
 org/bluray/player/ServiceContext : org/bluray/ti/selection/TitleContext
 org/bluray/player/ServiceIterator : javax/tv/service/navigation/ServiceIterator | at:I
 org/bluray/player/ServiceList : javax/tv/service/navigation/ServiceList
+org/bluray/player/TitleComponent : org/bluray/ti/TitleComponent | locator:Lorg/bluray/net/BDLocator; language:Ljava/lang/String; type:Ljavax/tv/service/navigation/StreamType; coding:Lorg/bluray/ti/CodingType; number:I
 org/bluray/player/SetView < java/util/AbstractSet
 org/bluray/player/SoundPlayer : javax/media/Player
 org/bluray/player/Subtitling : org/bluray/media/SubtitlingControl
@@ -504,6 +511,7 @@ org/bluray/ti/DiscStatusEvent < java/util/EventObject
 @org/bluray/ti/PlayItem : javax/tv/service/SIElement
 @org/bluray/ti/PlayList : javax/tv/service/SIElement
 @org/bluray/ti/Title : javax/tv/service/Service
+@org/bluray/ti/TitleComponent : javax/tv/service/navigation/ServiceComponent
 org/bluray/ti/TitleInformation
 @org/bluray/ti/selection/TitleContext : javax/tv/service/selection/ServiceContext
 org/bluray/ui/AnimationParameters | threadPriority:I scaleFactor:I faaTrigger:Lorg/bluray/ui/FAATrigger; lockedToVideo:Z repeatCount:[I

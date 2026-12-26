@@ -9,7 +9,7 @@ use super::{NativeFn, Natives, no, nothing, null, yes};
 use crate::error::BdjError;
 use crate::files::Mount;
 use crate::player::app::{AppStep, NOT_LOADED};
-use crate::player::formats::{AppEntry, JavaObject, TitleObject};
+use crate::player::formats::{AppEntry, EntryKind, JavaObject, PlayList, StreamEntry, TitleObject};
 use crate::player::{GENERAL_REGISTERS, PLAYER_REGISTERS, Subscriber, Topic, formats};
 use crate::record::Refusal;
 use crate::vm::flow::{Exc, Flow, Outcome, raise};
@@ -141,14 +141,19 @@ fn title_playlists(vm: &mut Vm, a: &[Value]) -> Outcome {
 }
 
 /// The items of a playlist; none when it cannot be read.
+/// A playlist by its number, `None` when it is absent or cannot be read.
+fn known_playlist(vm: &mut Vm, number: i32) -> Outcome<Option<Rc<PlayList>>> {
+    match u32::try_from(number).map(|number| vm.playlist(number)) {
+        Ok(Ok(list)) => Ok(list),
+        Ok(Err(Flow::Fail(error))) if matches!(*error, BdjError::MalformedFile { .. }) => Ok(None),
+        Ok(Err(flow)) => Err(flow),
+        Err(_) => Ok(None),
+    }
+}
+
 fn play_items(vm: &mut Vm, a: &[Value]) -> Outcome {
     let number = vm.field_int(a.this(), "number");
-    let list = match u32::try_from(number).map(|number| vm.playlist(number)) {
-        Ok(Ok(list)) => list,
-        Ok(Err(Flow::Fail(error))) if matches!(*error, BdjError::MalformedFile { .. }) => None,
-        Ok(Err(flow)) => return Err(flow),
-        Err(_) => None,
-    };
+    let list = known_playlist(vm, number)?;
     let count = list.map_or(0, |list| list.items.len());
     let mut items = Vec::with_capacity(count);
     for (item, _) in (0..).zip(0..count) {
@@ -172,13 +177,98 @@ const PLAY_LIST: &[(&str, &str, NativeFn)] = &[
     ("getUpdateTime", "", null),
 ];
 
+/// The constant of a stream's coding, by the number the format gives it.
+fn coding_constant(coding: u8) -> Option<(&'static str, &'static str)> {
+    let name = match coding {
+        0x01 => "MPEG1_VIDEO",
+        0x02 => "MPEG2_VIDEO",
+        0x1b => "MPEG4_AVC_VIDEO",
+        0x20 => return Some(("org/blurayx/s3d/ti/StereoscopicCodingType", "MPEG4_MVC_VIDEO")),
+        0xea => "SMPTE_VC1_VIDEO",
+        0x03 => "MPEG1_AUDIO",
+        0x04 => "MPEG2_AUDIO",
+        0x80 => "LPCM_AUDIO",
+        0x81 => "DOLBY_AC3_AUDIO",
+        0x82 => "DTS_AUDIO",
+        0x83 => "DOLBY_LOSSLESS_AUDIO",
+        0x84 | 0xa1 => "DOLBY_DIGITAL_PLUS_AUDIO",
+        0x85 => "DTS_HD_AUDIO_EXCEPT_XLL",
+        0x86 => "DTS_HD_AUDIO_XLL",
+        0xa2 => "DTS_HD_AUDIO_LBR",
+        0x90 => "PRESENTATION_GRAPHICS",
+        0x91 => "INTERACTIVE_GRAPHICS",
+        0x92 => "TEXT_SUBTITLE",
+        _ => return None,
+    };
+    Some(("org/bluray/ti/CodingType", name))
+}
+
+/// One stream of an item as disc code sees it.
+fn component(vm: &mut Vm, place: Place, entry: &StreamEntry) -> Outcome<Ref> {
+    let number = i32::from(entry.number);
+    let (kind, tagged) = match entry.kind {
+        EntryKind::Video => ("VIDEO", Some(Place { video: number, ..place })),
+        EntryKind::Audio => ("AUDIO", Some(Place { audio: number, ..place })),
+        EntryKind::Subtitle => ("SUBTITLES", Some(Place { subtitle: number, ..place })),
+        // A locator cannot name one.
+        EntryKind::Menu => ("DATA", None),
+        EntryKind::SecondaryVideo => ("VIDEO", Some(Place { secondary_video: number, ..place })),
+        EntryKind::SecondaryAudio => ("AUDIO", Some(Place { secondary_audio: number, ..place })),
+    };
+    let kind = vm.named_constant("javax/tv/service/navigation/StreamType", kind)?;
+    let coding = match coding_constant(entry.coding) {
+        Some((class, name)) => vm.named_constant(class, name)?,
+        None => NULL,
+    };
+    let locator = match tagged {
+        Some(place) => locator(vm, place)?,
+        None => NULL,
+    };
+    let language = vm.string(&entry.language)?;
+    let fields = [("locator", locator), ("language", language), ("type", kind), ("coding", coding), ("number", Value::Int(number))];
+    vm.make("org/bluray/player/TitleComponent", &fields)
+}
+
+/// The streams of an item. Those of a second picture come last.
+fn components(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let (playlist, item) = (vm.field_int(a.this(), "playlist"), vm.field_int(a.this(), "item"));
+    let list = known_playlist(vm, playlist)?;
+    let entries = usize::try_from(item).ok().and_then(|item| list.as_ref()?.items.get(item));
+    let mut entries: Vec<&StreamEntry> = entries.map(|item| item.entries.iter().collect()).unwrap_or_default();
+    entries.sort_by_key(|entry| entry.kind);
+    let place = Place { title: i32::from(vm.player.title), playlist, item, ..Place::NOWHERE };
+    let mut all = Vec::with_capacity(entries.len());
+    for entry in entries {
+        all.push(component(vm, place, entry)?);
+    }
+    object_array(vm, "javax/tv/service/navigation/ServiceComponent", all).map(Value::Ref)
+}
+
+const TITLE_COMPONENT: &[(&str, &str, NativeFn)] = &[
+    ("getName", "", |vm, a| {
+        let locator = vm.field_ref(a.this(), "locator");
+        Ok(if locator.is_null() { NULL } else { vm.field(locator, "text") })
+    }),
+    ("getLocator", "", get!("locator")),
+    ("getAssociatedLanguage", "", get!("language")),
+    ("getStreamType", "", get!("type")),
+    ("getCodingType", "", get!("coding")),
+    ("getStreamNumber", "", get!("number")),
+    ("getSubPathId", "", no),
+    ("getService", "", |vm, _| {
+        let number = i32::from(vm.player.title);
+        title(vm, number).map(Value::Ref)
+    }),
+    ("getServiceInformationType", "", null),
+    ("getUpdateTime", "", null),
+];
+
 const PLAY_ITEM: &[(&str, &str, NativeFn)] = &[
     ("getLocator", "", |vm, a| {
         let (playlist, item) = (vm.field_int(a.this(), "playlist"), vm.field_int(a.this(), "item"));
         locator(vm, Place { title: i32::from(vm.player.title), playlist, item, ..Place::NOWHERE })
     }),
-    // The streams of an item are listed by the controls of a player only.
-    ("getComponents", "", |vm, _| object_array(vm, "javax/tv/service/navigation/ServiceComponent", Vec::new()).map(Value::Ref)),
+    ("getComponents", "", components),
     ("getServiceInformationType", "", null),
     ("getUpdateTime", "", null),
 ];
@@ -612,6 +702,7 @@ pub(super) const NATIVES: Natives = &[
     ("org/bluray/player/Title", TITLE),
     ("org/bluray/player/PlayList", PLAY_LIST),
     ("org/bluray/player/PlayItem", PLAY_ITEM),
+    ("org/bluray/player/TitleComponent", TITLE_COMPONENT),
     (
         "org/bluray/ti/DiscManager",
         &[

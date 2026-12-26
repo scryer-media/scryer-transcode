@@ -368,8 +368,8 @@ fn an_item_chosen_by_its_alpha_alone_is_found() {
     };
     let first = &painted(&images, &Limits::default()).screens[0];
     let source = Rect { x: 0, y: 0, width: 40, height: 20 };
-    assert_eq!(looks(&first.labels, &first.highlighted), [Label::Image { name: "BDMV/AUXDATA/b.png".into(), source, alpha: 255 }]);
-    assert_eq!(looks(&first.labels, &[1]), [Label::Image { name: "BDMV/AUXDATA/b.png".into(), source, alpha: 127 }]);
+    assert_eq!(looks(&first.labels, &first.highlighted), [Label::Image { name: "BDMV/AUXDATA/b.png".into(), source, alpha: 255, xor: 0 }]);
+    assert_eq!(looks(&first.labels, &[1]), [Label::Image { name: "BDMV/AUXDATA/b.png".into(), source, alpha: 127, xor: 0 }]);
     assert_eq!(first.labels[0].place, Rect { x: 100, y: 100, width: 40, height: 20 });
 }
 

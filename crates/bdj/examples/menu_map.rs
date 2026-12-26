@@ -97,8 +97,8 @@ fn print_label(is_chosen: bool, labelled: &Labelled) {
             let more = if *is_cut { "..." } else { "" };
             println!("      {what}: {text:?}{more} size {size} #{color:06x} alpha {alpha} {at}");
         }
-        Label::Image { name, source, alpha } => {
-            println!("      {what}: {name} [{},{} {}x{}] alpha {alpha} {at}", source.x, source.y, source.width, source.height);
+        Label::Image { name, source, alpha, xor } => {
+            println!("      {what}: {name} [{},{} {}x{}] alpha {alpha} xor {xor:06x} {at}", source.x, source.y, source.width, source.height);
         }
         Label::Fill { color, alpha } => println!("      {what}: #{color:06x} alpha {alpha} {at}"),
     }

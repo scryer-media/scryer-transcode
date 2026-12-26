@@ -6,11 +6,12 @@
 //! once it is shown.
 
 use super::awt::{boxed_rect, font_size, metrics, rect_of};
-use super::lang::bytes_of;
+use super::lang::{bytes_of, int_array};
 use super::net::{content, url_source, url_text};
 use super::{NativeFn, Natives, no, nothing, null, yes};
 use crate::draw::{Blend, Color, Component, Drawn, Item, Pen, Picture, PictureState, Surface, ascent, line_height, text_hash, text_width};
 use crate::record::{DrawSurface, EventKind, Rect};
+use crate::shape::{Cover, Figure, Part, Point, Round, Sector, holds};
 use crate::vm::Vm;
 use crate::vm::flow::{Exc, Flow, Outcome, raise};
 use crate::vm::heap::Payload;
@@ -81,11 +82,23 @@ pub(super) fn inherited(vm: &Vm, mut r: Ref, part: impl Fn(&Component) -> Ref) -
 impl Vm {
     /// A new `Graphics` that draws on a component.
     pub fn component_pen(&mut self, r: Ref) -> Outcome<Ref> {
+        let pen = self.pen_on(r)?;
+        new_pen(self, pen)
+    }
+
+    /// Points a `Graphics` made for a component at where it is by now.
+    pub fn renew_pen(&mut self, pen: Ref, r: Ref) -> Outcome<()> {
+        let renewed = self.pen_on(r)?;
+        *pen_mut(self, pen)? = renewed;
+        Ok(())
+    }
+
+    fn pen_on(&self, r: Ref) -> Outcome<Pen> {
         let Position { x, y, area, .. } = position(self, r)?;
         let font = inherited(self, r, |component| component.font)?;
         let color = inherited(self, r, |component| component.foreground)?;
         let background = inherited(self, r, |component| component.background)?;
-        new_pen(self, Pen { target: r, x, y, bounds: area, clip: None, color, font, composite: Ref::NULL, background, disposed: false })
+        Ok(Pen { target: r, x, y, bounds: area, clip: None, color, font, composite: Ref::NULL, background, xor: None, disposed: false })
     }
 }
 
@@ -103,7 +116,8 @@ fn picture_pen(vm: &mut Vm, r: Ref) -> Outcome {
     }
     let bounds = image.area();
     let null = Ref::NULL;
-    new_pen(vm, Pen { target: r, x: 0, y: 0, bounds, clip: None, color: null, font: null, composite: null, background: null, disposed: false }).map(Value::Ref)
+    new_pen(vm, Pen { target: r, x: 0, y: 0, bounds, clip: None, color: null, font: null, composite: null, background: null, xor: None, disposed: false })
+        .map(Value::Ref)
 }
 
 fn pen(vm: &Vm, r: Ref) -> Outcome<&Pen> {
@@ -130,6 +144,8 @@ struct Stroke {
     /// 0 to 255.
     alpha: i32,
     color: i32,
+    /// The other colour of XOR mode.
+    xor: Option<u32>,
     on_screen: bool,
     font: Ref,
 }
@@ -145,8 +161,12 @@ impl Stroke {
         if on_screen && !position(vm, pen.target)?.shown {
             return Ok(None);
         }
-        let (rule, alpha) =
-            if pen.composite.is_null() { (SRC_OVER, 1.0) } else { (vm.field_int(pen.composite, "rule"), vm.field_float(pen.composite, "alpha")) };
+        // XOR mode takes the place of a composite.
+        let (rule, alpha) = if pen.composite.is_null() || pen.xor.is_some() {
+            (SRC_OVER, 1.0)
+        } else {
+            (vm.field_int(pen.composite, "rule"), vm.field_float(pen.composite, "alpha"))
+        };
         let color = if pen.color.is_null() { -1 } else { vm.field_int(pen.color, "value") };
         Ok(Some(Stroke {
             target: pen.target,
@@ -156,6 +176,7 @@ impl Stroke {
             rule,
             alpha: ((alpha * 255.0) as i32).clamp(0, OPAQUE),
             color,
+            xor: pen.xor,
             on_screen,
             font: pen.font,
         }))
@@ -173,6 +194,14 @@ impl Stroke {
 
     fn put(&self, vm: &mut Vm, items: Vec<Item>, blend: Blend) -> Outcome<()> {
         let limit = vm.limits.surface_items;
+        if let Some(against) = self.xor {
+            let surface = self.surface(vm)?;
+            let (there, before) = (surface.len(), surface.bytes());
+            surface.flip(&items, against, limit);
+            let more = surface.bytes().saturating_sub(before);
+            vm.charge((there + items.len()) / 8 * items.len());
+            return if self.on_screen { Ok(()) } else { vm.grow(more) };
+        }
         if !self.on_screen {
             vm.grow(items.iter().map(Item::bytes).sum())?;
         }
@@ -202,19 +231,31 @@ impl Stroke {
     }
 
     /// Fills an area given in the pen's coordinates.
-    fn fill(&self, vm: &mut Vm, area: Rect, covers: bool) -> Outcome<()> {
-        let place = area.moved(self.x, self.y);
-        let seen = place.meet(&self.clip);
+    fn fill(&self, vm: &mut Vm, area: Rect) -> Outcome<()> {
+        self.fill_cover(vm, Cover::of_rect(area.moved(self.x, self.y), &self.clip))
+    }
+
+    /// Fills pixels of the surface.
+    fn fill_cover(&self, vm: &mut Vm, cover: Cover) -> Outcome<()> {
+        let Cover { place, seen, exact } = cover;
         if seen.is_empty() {
             return Ok(());
         }
         let color = self.shade();
         if self.rule == CLEAR || color.alpha == 0 {
-            return if self.rule == SRC_OVER || !covers { Ok(()) } else { self.erase(vm, &place) };
+            if self.rule != SRC_OVER && exact {
+                let work = (self.surface(vm)?.len() / 8).saturating_mul(seen.len());
+                vm.charge(work);
+                for area in seen {
+                    self.erase(vm, &area)?;
+                }
+            }
+            return Ok(());
         }
-        let blend = if self.rule == SRC && covers { Blend::Replace } else { Blend::Over };
-        let item = Item { drawn: Rc::new(Drawn::Fill { color }), place, seen, opaque: covers && color.alpha == u8::MAX };
-        self.put(vm, vec![item], blend)
+        let blend = if self.rule == SRC && exact { Blend::Replace } else { Blend::Over };
+        let (drawn, opaque) = (Rc::new(Drawn::Fill { color }), exact && color.alpha == u8::MAX);
+        let items = seen.into_iter().map(|seen| Item { drawn: drawn.clone(), place, seen, opaque }).collect();
+        self.put(vm, items, blend)
     }
 }
 
@@ -222,11 +263,110 @@ fn area_of(a: &[Value], at: usize) -> Rect {
     Rect::new(a.int(at), a.int(at + 1), a.int(at + 2), a.int(at + 3))
 }
 
-fn fill(vm: &mut Vm, a: &[Value], area: Rect, covers: bool) -> Outcome {
+fn fill(vm: &mut Vm, a: &[Value], area: Rect) -> Outcome {
     if let Some(stroke) = Stroke::of(vm, a.this())? {
-        stroke.fill(vm, area, covers)?;
+        stroke.fill(vm, area)?;
     }
     Ok(Value::Nothing)
+}
+
+/// Fills the pixels of a shape on the surface.
+fn draw_figure(vm: &mut Vm, stroke: &Stroke, figure: &Figure) -> Outcome<()> {
+    let Some((cover, work)) = figure.cover(&stroke.clip) else { return Ok(()) };
+    vm.charge(work);
+    stroke.fill_cover(vm, cover)
+}
+
+/// The corners of a polygon on the surface: the first of two arrays as many
+/// as the number after them.
+fn corners_of(vm: &Vm, stroke: &Stroke, across: Ref, down: Ref, count: i32) -> Outcome<Vec<Point>> {
+    let points = points_of(vm, across, down, count)?;
+    let (x, y) = (i64::from(stroke.x), i64::from(stroke.y));
+    Ok(points.into_iter().map(|point| (point.0 + x, point.1 + y)).collect())
+}
+
+fn points_of(vm: &Vm, across: Ref, down: Ref, count: i32) -> Outcome<Vec<Point>> {
+    let Ok(count) = usize::try_from(count) else { return Ok(Vec::new()) };
+    let numbers = |array: Ref| match vm.payload(array)? {
+        Payload::Ints(numbers) => match numbers.get(..count) {
+            Some(numbers) => Ok(numbers),
+            None => raise(Exc::ArrayIndex, format!("{count}")),
+        },
+        _ => raise(Exc::NullPointer, ""),
+    };
+    Ok(numbers(across)?.iter().zip(numbers(down)?).map(|(x, y)| (i64::from(*x), i64::from(*y))).collect())
+}
+
+/// How the corners of a polygon are joined.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joined {
+    Filled,
+    Around,
+    /// The last is not joined to the first.
+    Open,
+}
+
+fn polygon(vm: &mut Vm, a: &[Value], across: Ref, down: Ref, count: i32, joined: Joined) -> Outcome {
+    let Some(stroke) = Stroke::of(vm, a.this())? else { return Ok(Value::Nothing) };
+    let mut points = corners_of(vm, &stroke, across, down, count)?;
+    vm.charge(points.len() / 4);
+    let figure = match joined {
+        Joined::Filled => Figure::Inside(points),
+        Joined::Around => {
+            points.extend(points.first().copied());
+            Figure::Lines(points)
+        }
+        Joined::Open => Figure::Lines(points),
+    };
+    draw_figure(vm, &stroke, &figure)?;
+    Ok(Value::Nothing)
+}
+
+/// A polygon given as an object.
+fn polygon_object(vm: &mut Vm, a: &[Value], joined: Joined) -> Outcome {
+    if a.at(1).is_null() {
+        return raise(Exc::NullPointer, "");
+    }
+    let (across, down, count) = corner_fields(vm, a.at(1));
+    polygon(vm, a, across, down, count, joined)
+}
+
+/// The arrays of a `Polygon` and how many corners it has.
+fn corner_fields(vm: &Vm, r: Ref) -> (Ref, Ref, i32) {
+    (vm.field_ref(r, "xpoints"), vm.field_ref(r, "ypoints"), vm.field_int(r, "npoints"))
+}
+
+fn draw_line(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let Rect { x, y, width, height } = corners(a, 1);
+    if width == 0 || height == 0 {
+        return fill(vm, a, Rect::new(x, y, width.saturating_add(1), height.saturating_add(1)));
+    }
+    let Some(stroke) = Stroke::of(vm, a.this())? else { return Ok(Value::Nothing) };
+    let end = |at: usize| (i64::from(a.int(at)) + i64::from(stroke.x), i64::from(a.int(at + 1)) + i64::from(stroke.y));
+    draw_figure(vm, &stroke, &Figure::Lines(vec![end(1), end(3)]))?;
+    Ok(Value::Nothing)
+}
+
+/// An oval or a rectangle with round corners, or its border, which is a
+/// pixel wider and higher.
+fn round(vm: &mut Vm, a: &[Value], part: Part, arc: Option<(i32, i32)>, sector: Option<Sector>) -> Outcome {
+    let Some(stroke) = Stroke::of(vm, a.this())? else { return Ok(Value::Nothing) };
+    let more = i64::from(part == Part::Border);
+    let (width, height) = (i64::from(a.int(3)) + more, i64::from(a.int(4)) + more);
+    if width <= 0 || height <= 0 {
+        return Ok(Value::Nothing);
+    }
+    let (arc_width, arc_height) = arc.map_or((width, height), |(width, height)| (i64::from(width), i64::from(height)));
+    let (left, top) = (i64::from(a.int(1)) + i64::from(stroke.x), i64::from(a.int(2)) + i64::from(stroke.y));
+    draw_figure(vm, &stroke, &Figure::Round(Round { left, top, width, height, arc_width, arc_height, part, sector }))?;
+    Ok(Value::Nothing)
+}
+
+fn arc(vm: &mut Vm, a: &[Value], part: Part) -> Outcome {
+    if a.int(6) == 0 {
+        return Ok(Value::Nothing);
+    }
+    round(vm, a, part, None, Sector::of(a.int(5), a.int(6)))
 }
 
 fn outline(vm: &mut Vm, a: &[Value], area: Rect) -> Outcome {
@@ -238,7 +378,7 @@ fn outline(vm: &mut Vm, a: &[Value], area: Rect) -> Outcome {
         Rect::new(x, y, 1, height),
         Rect::new(x.saturating_add(width), y, 1, height),
     ] {
-        fill(vm, a, side, true)?;
+        fill(vm, a, side)?;
     }
     Ok(Value::Nothing)
 }
@@ -250,7 +390,7 @@ fn clear_rect(vm: &mut Vm, a: &[Value]) -> Outcome {
         let background = pen(vm, a.this())?.background;
         let color = if background.is_null() { 0 } else { vm.field_int(background, "value") };
         if color >> 24 & OPAQUE != 0 {
-            Stroke { color, rule: SRC, alpha: OPAQUE, ..stroke }.fill(vm, area, true)?;
+            Stroke { color, rule: SRC, alpha: OPAQUE, xor: None, ..stroke }.fill(vm, area)?;
         }
     }
     Ok(Value::Nothing)
@@ -334,10 +474,10 @@ fn draw_image(vm: &mut Vm, a: &[Value], from: Option<Rect>, to: impl FnOnce(&Pic
     if let Some(name) = name {
         // A cut out of a file is one item with that cut as its source.
         if let [only] = items.as_mut_slice()
-            && let Drawn::Image { name: own, alpha, .. } = &*only.drawn
+            && let Drawn::Image { name: own, alpha, xor, .. } = &*only.drawn
             && *own == name
         {
-            only.drawn = Rc::new(Drawn::Image { name: name.clone(), source: from, alpha: *alpha });
+            only.drawn = Rc::new(Drawn::Image { name: name.clone(), source: from, alpha: *alpha, xor: *xor });
             only.place = to;
         }
         vm.record.event(vm.now, EventKind::ImageDrawn { name: name.to_string(), source: from, dest: to, surface: stroke.where_drawn() });
@@ -370,7 +510,8 @@ fn copy_area(vm: &mut Vm, a: &[Value]) -> Outcome {
     let to = from.moved(a.int(5), a.int(6));
     let items = stroke.surface(vm)?.taken(&from, &to, &stroke.clip);
     stroke.erase(vm, &to)?;
-    stroke.put(vm, items, Blend::Over)?;
+    // A copy is a copy in XOR mode too.
+    Stroke { xor: None, ..stroke }.put(vm, items, Blend::Over)?;
     Ok(Value::Nothing)
 }
 
@@ -425,14 +566,6 @@ fn draw_part(vm: &mut Vm, a: &[Value]) -> Outcome {
     draw_image(vm, a, Some(corners(a, 6)), |_| corners(a, 2))
 }
 
-fn fill_shape(vm: &mut Vm, a: &[Value]) -> Outcome {
-    fill(vm, a, area_of(a, 1), false)
-}
-
-fn nothing_drawn(_: &mut Vm, _: &[Value]) -> Outcome {
-    Ok(Value::Nothing)
-}
-
 const GRAPHICS: &[(&str, &str, NativeFn)] = &[
     ("drawImage", "(Ljava/awt/Image;IIIIIIII", draw_part),
     ("drawImage", "(Ljava/awt/Image;IIII", stretch),
@@ -448,26 +581,23 @@ const GRAPHICS: &[(&str, &str, NativeFn)] = &[
         };
         draw_text(vm, a, &units, a.int(4), a.int(5))
     }),
-    ("fillRect", "", |vm, a| fill(vm, a, area_of(a, 1), true)),
-    ("fill3DRect", "", |vm, a| fill(vm, a, area_of(a, 1), true)),
-    ("fillRoundRect", "", fill_shape),
-    ("fillOval", "", fill_shape),
-    ("fillArc", "", fill_shape),
-    ("fillPolygon", "", nothing_drawn),
+    ("fillRect", "", |vm, a| fill(vm, a, area_of(a, 1))),
+    ("fill3DRect", "", |vm, a| fill(vm, a, area_of(a, 1))),
+    ("fillRoundRect", "", |vm, a| round(vm, a, Part::Whole, Some((a.int(5), a.int(6))), None)),
+    ("fillOval", "", |vm, a| round(vm, a, Part::Whole, None, None)),
+    ("fillArc", "", |vm, a| arc(vm, a, Part::Whole)),
+    ("fillPolygon", "([", |vm, a| polygon(vm, a, a.at(1), a.at(2), a.int(3), Joined::Filled)),
+    ("fillPolygon", "", |vm, a| polygon_object(vm, a, Joined::Filled)),
     ("clearRect", "", clear_rect),
     ("drawRect", "", |vm, a| outline(vm, a, area_of(a, 1))),
     ("draw3DRect", "", |vm, a| outline(vm, a, area_of(a, 1))),
-    ("drawRoundRect", "", |vm, a| outline(vm, a, area_of(a, 1))),
-    ("drawOval", "", nothing_drawn),
-    ("drawArc", "", nothing_drawn),
-    ("drawPolygon", "", nothing_drawn),
-    ("drawPolyline", "", nothing_drawn),
-    ("drawLine", "", |vm, a| {
-        let area = corners(a, 1);
-        let straight = area.width == 0 || area.height == 0;
-        let area = Rect::new(area.x, area.y, area.width.saturating_add(1), area.height.saturating_add(1));
-        if straight { fill(vm, a, area, true) } else { Ok(Value::Nothing) }
-    }),
+    ("drawRoundRect", "", |vm, a| round(vm, a, Part::Border, Some((a.int(5), a.int(6))), None)),
+    ("drawOval", "", |vm, a| round(vm, a, Part::Border, None, None)),
+    ("drawArc", "", |vm, a| arc(vm, a, Part::Border)),
+    ("drawPolygon", "([", |vm, a| polygon(vm, a, a.at(1), a.at(2), a.int(3), Joined::Around)),
+    ("drawPolygon", "", |vm, a| polygon_object(vm, a, Joined::Around)),
+    ("drawPolyline", "", |vm, a| polygon(vm, a, a.at(1), a.at(2), a.int(3), Joined::Open)),
+    ("drawLine", "", draw_line),
     ("copyArea", "", copy_area),
     ("clipRect", "", |vm, a| clip_to(vm, a, area_of(a, 1))),
     ("setClip", "(IIII)", |vm, a| {
@@ -543,8 +673,20 @@ const GRAPHICS: &[(&str, &str, NativeFn)] = &[
         pen_mut(vm, a.this())?.disposed = true;
         Ok(Value::Nothing)
     }),
-    ("setPaintMode", "", nothing),
-    ("setXORMode", "", nothing),
+    ("setPaintMode", "", |vm, a| {
+        let pen = pen_mut(vm, a.this())?;
+        pen.xor = None;
+        pen.composite = Ref::NULL;
+        Ok(Value::Nothing)
+    }),
+    ("setXORMode", "", |vm, a| {
+        if a.at(1).is_null() {
+            return raise(Exc::IllegalArgument, "null XOR colour");
+        }
+        let color = vm.field_int(a.at(1), "value").cast_unsigned();
+        pen_mut(vm, a.this())?.xor = Some(color);
+        Ok(Value::Nothing)
+    }),
     ("setRenderingHint", "", nothing),
     ("setStroke", "", nothing),
     ("getDeviceConfiguration", "", |vm, _| vm.single("java/awt/GraphicsConfiguration")),
@@ -562,6 +704,107 @@ const DVB_GRAPHICS: &[(&str, &str, NativeFn)] = &[
     ("getBestColorMatch", "", |_, a| Ok(a.value(1))),
     // 32 bits with alpha, as a buffered image names it.
     ("getType", "", |_, _| Ok(Value::Int(2))),
+];
+
+// ----- polygons -----
+
+/// The corners of the receiver.
+fn own_points(vm: &mut Vm, a: &[Value]) -> Outcome<Vec<Point>> {
+    let (across, down, count) = corner_fields(vm, a.this());
+    if count <= 0 {
+        return Ok(Vec::new());
+    }
+    let points = points_of(vm, across, down, count)?;
+    vm.charge(points.len());
+    Ok(points)
+}
+
+fn set_points(vm: &mut Vm, r: Ref, across: &[i32], down: &[i32], count: i32) -> Outcome {
+    for (name, numbers) in [("xpoints", across), ("ypoints", down)] {
+        let array = int_array(vm, numbers)?;
+        vm.set_field(r, name, Value::Ref(array));
+    }
+    vm.set_field(r, "npoints", Value::Int(count));
+    Ok(Value::Nothing)
+}
+
+pub(super) fn narrow(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn polygon_holds(vm: &mut Vm, a: &[Value], x: i32, y: i32) -> Outcome {
+    let points = own_points(vm, a)?;
+    Ok(Value::of(holds(&points, i64::from(x), i64::from(y))))
+}
+
+fn polygon_bounds(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let points = own_points(vm, a)?;
+    let ends = |numbers: &mut dyn Iterator<Item = i64>| {
+        numbers.fold(None, |ends: Option<(i64, i64)>, at| Some(ends.map_or((at, at), |(low, high)| (low.min(at), high.max(at)))))
+    };
+    let across = ends(&mut points.iter().map(|point| point.0)).unwrap_or_default();
+    let down = ends(&mut points.iter().map(|point| point.1)).unwrap_or_default();
+    boxed_rect(vm, Rect::new(narrow(across.0), narrow(down.0), narrow(across.1 - across.0), narrow(down.1 - down.0))).map(Value::Ref)
+}
+
+const POLYGON: &[(&str, &str, NativeFn)] = &[
+    ("<init>", "()", |vm, a| set_points(vm, a.this(), &[0; 4], &[0; 4], 0)),
+    ("<init>", "([I[II)", |vm, a| {
+        if a.int(3) < 0 {
+            return raise(Exc::ArrayIndex, format!("{}", a.int(3)));
+        }
+        let points = points_of(vm, a.at(1), a.at(2), a.int(3))?;
+        vm.charge(points.len());
+        let (across, down): (Vec<i32>, Vec<i32>) = points.iter().map(|point| (narrow(point.0), narrow(point.1))).unzip();
+        set_points(vm, a.this(), &across, &down, a.int(3))
+    }),
+    ("addPoint", "", |vm, a| {
+        let count = vm.field_int(a.this(), "npoints").max(0);
+        for (name, value) in [("xpoints", a.int(1)), ("ypoints", a.int(2))] {
+            let array = vm.field_ref(a.this(), name);
+            let numbers = match vm.payload_mut(array)? {
+                Payload::Ints(numbers) if numbers.len() == count as usize => {
+                    // Room for as many again, so that adding is cheap.
+                    let mut more = numbers.clone();
+                    more.push(value);
+                    more.resize((more.len() * 2).max(4), 0);
+                    more
+                }
+                Payload::Ints(numbers) => match numbers.get_mut(count as usize) {
+                    Some(slot) => {
+                        *slot = value;
+                        continue;
+                    }
+                    // The disc set a number the arrays do not hold.
+                    None => return raise(Exc::ArrayIndex, format!("{count}")),
+                },
+                _ => return raise(Exc::NullPointer, ""),
+            };
+            vm.charge(numbers.len() / 4);
+            let array = int_array(vm, &numbers)?;
+            vm.set_field(a.this(), name, Value::Ref(array));
+        }
+        vm.set_field(a.this(), "npoints", Value::Int(count.saturating_add(1)));
+        Ok(Value::Nothing)
+    }),
+    ("contains", "(II)", |vm, a| polygon_holds(vm, a, a.int(1), a.int(2))),
+    ("inside", "(II)", |vm, a| polygon_holds(vm, a, a.int(1), a.int(2))),
+    ("contains", "(Ljava/awt/Point;)", |vm, a| {
+        let place = rect_of(vm, a.at(1));
+        polygon_holds(vm, a, place.x, place.y)
+    }),
+    ("getBounds", "", polygon_bounds),
+    ("getBoundingBox", "", polygon_bounds),
+    ("translate", "", |vm, a| {
+        let points = own_points(vm, a)?;
+        for (name, by) in [("xpoints", a.int(1)), ("ypoints", a.int(2))] {
+            let array = vm.field_ref(a.this(), name);
+            if let Payload::Ints(numbers) = vm.payload_mut(array)? {
+                numbers.iter_mut().take(points.len()).for_each(|number| *number = number.wrapping_add(by));
+            }
+        }
+        Ok(Value::Nothing)
+    }),
 ];
 
 // ----- images -----
@@ -610,7 +853,7 @@ fn pixels(vm: &Vm, array: Ref, width: i32, height: i32) -> Picture {
         let name = unnamed(&data).name.unwrap_or_default();
         let area = picture.area();
         picture.items.draw(
-            Item { drawn: Rc::new(Drawn::Image { name, source: area, alpha: u8::MAX }), place: area, seen: area, opaque: false },
+            Item { drawn: Rc::new(Drawn::Image { name, source: area, alpha: u8::MAX, xor: 0 }), place: area, seen: area, opaque: false },
             Blend::Over,
             1,
         );
@@ -755,6 +998,7 @@ pub(super) const IMAGE_CHECKS: &[(&str, &str, NativeFn)] = &[
 
 pub(super) const NATIVES: Natives = &[
     ("java/awt/Graphics", GRAPHICS),
+    ("java/awt/Polygon", POLYGON),
     ("org/dvb/ui/DVBGraphics", DVB_GRAPHICS),
     ("org/dvb/ui/TestOpacity", &[("isOpaque", "", no)]),
     (

@@ -93,7 +93,15 @@ pub enum Label {
     /// `!/` and the path in it, such as `BDMV/JAR/00000.jar!/menu/x.png`.
     /// [`crate::image_resource`] gives its bytes. An image that is no file of
     /// the disc has a name that is the same for the same image, and no bytes.
-    Image { name: Rc<str>, source: Rect, alpha: u8 },
+    Image {
+        name: Rc<str>,
+        source: Rect,
+        alpha: u8,
+        /// Bits of red, green and blue, from the third byte down, that the
+        /// menu flipped in every pixel of the file, as highlights do that are
+        /// drawn in Java's XOR mode; 0 for none.
+        xor: u32,
+    },
     /// An area of one colour.
     Fill {
         /// Red, green and blue from the third byte down.
@@ -816,7 +824,7 @@ impl<'a> Walk<'a> {
             Drawn::Text { text, rest, size, color } => {
                 Label::Text { text: self.share(Some(text), more)?, is_cut: rest.is_some(), size: *size, color: color.rgb, alpha: color.alpha }
             }
-            Drawn::Image { name, source, alpha } => Label::Image { name: self.share(Some(name), more)?, source: *source, alpha: *alpha },
+            Drawn::Image { name, source, alpha, xor } => Label::Image { name: self.share(Some(name), more)?, source: *source, alpha: *alpha, xor: *xor },
             Drawn::Fill { color } => {
                 self.share(None, more)?;
                 Label::Fill { color: color.rgb, alpha: color.alpha }

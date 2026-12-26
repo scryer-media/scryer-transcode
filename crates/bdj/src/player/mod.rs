@@ -518,10 +518,15 @@ impl Vm {
             }
             let app = self.app_of(r);
             let id = self.queue(app, QueueKind::Awt)?;
-            let is_queued = self
-                .thread_mut(id)
-                .is_some_and(|thread| thread.jobs.iter().any(|job| matches!(&job.work, Work::Call { receiver, name: "paint", .. } if *receiver == r)));
-            if is_queued {
+            let queued = self.thread_mut(id).and_then(|thread| {
+                thread.jobs.iter().find_map(|job| match &job.work {
+                    Work::Call { receiver, name: "paint", arguments, .. } if *receiver == r => arguments.first().copied(),
+                    _ => None,
+                })
+            });
+            if let Some(Value::Ref(pen)) = queued {
+                // It may have moved since.
+                self.renew_pen(pen, r)?;
                 continue;
             }
             let pen = self.component_pen(r)?;

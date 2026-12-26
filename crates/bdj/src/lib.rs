@@ -65,6 +65,7 @@ mod machine;
 mod platform;
 mod player;
 mod record;
+mod shape;
 mod vm;
 mod walk;
 

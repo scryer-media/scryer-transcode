@@ -1,7 +1,13 @@
 //! `java.awt` apart from drawing: values, components, focus and events.
 
 use super::draw::{IMAGE_CHECKS, blank_image, inherited, position};
-use super::lang::{object_array, value_equals, value_hash};
+use super::events::EventClass;
+use super::events::{
+    COMPONENT_HIDDEN, COMPONENT_MOVED, COMPONENT_RESIZED, COMPONENT_SHOWN, FOCUS_GAINED, FOCUS_LOST, WINDOW_ACTIVATED, WINDOW_CLOSED, WINDOW_DEACTIVATED,
+    WINDOW_OPENED,
+};
+use super::lang::{int_array, object_array, span, value_equals, value_hash};
+use super::layout;
 use super::{NativeFn, Natives, Statics, no, nothing, null, yes};
 use crate::draw::{Component, ListenerKind, ascent, descent, line_height, text_width};
 use crate::record::Rect;
@@ -215,6 +221,30 @@ fn measured(vm: &Vm, a: &[Value], measure: fn(i32) -> i32) -> Outcome {
     Ok(Value::Int(measure(vm.field_int(a.this(), "size"))))
 }
 
+/// The place of a text of so many units around its base line.
+fn text_bounds(vm: &mut Vm, a: &[Value], units: usize) -> Outcome {
+    let size = vm.field_int(a.this(), "size");
+    boxed_rect(vm, Rect::new(0, ascent(size).saturating_neg(), text_width(units, size), line_height(size))).map(Value::Ref)
+}
+
+/// The place of the units from one to before another.
+fn part_bounds(vm: &mut Vm, a: &[Value], units: usize) -> Outcome {
+    let (start, end) = (a.int(2), a.int(3));
+    let part = span(units, start, end.saturating_sub(start), Exc::IndexOutOfBounds)?;
+    text_bounds(vm, a, part.len())
+}
+
+fn line_metric(vm: &Vm, a: &[Value], measure: fn(i32) -> i32) -> Outcome {
+    Ok(Value::Float(measure(vm.field_int(a.this(), "size")) as f32))
+}
+
+const LINE_METRICS: &[(&str, &str, NativeFn)] = &[
+    ("getAscent", "", |vm, a| line_metric(vm, a, ascent)),
+    ("getDescent", "", |vm, a| line_metric(vm, a, descent)),
+    ("getHeight", "", |vm, a| line_metric(vm, a, line_height)),
+    ("getLeading", "", |_, _| Ok(Value::Float(0.0))),
+];
+
 const METRICS: &[(&str, &str, NativeFn)] = &[
     ("stringWidth", "", |vm, a| Ok(Value::Int(text_width(vm.units(a.at(1))?.len(), vm.field_int(a.this(), "size"))))),
     ("charWidth", "", |vm, a| Ok(Value::Int(text_width(1, vm.field_int(a.this(), "size"))))),
@@ -224,9 +254,37 @@ const METRICS: &[(&str, &str, NativeFn)] = &[
     ("getMaxAscent", "", |vm, a| measured(vm, a, ascent)),
     ("getDescent", "", |vm, a| measured(vm, a, descent)),
     ("getMaxDescent", "", |vm, a| measured(vm, a, descent)),
+    // The same under its misspelt first name.
+    ("getMaxDecent", "", |vm, a| measured(vm, a, descent)),
     ("getLeading", "", |_, _| Ok(Value::Int(0))),
     ("getHeight", "", |vm, a| measured(vm, a, line_height)),
     ("getMaxAdvance", "", get!("size")),
+    ("getWidths", "", |vm, a| {
+        let width = text_width(1, vm.field_int(a.this(), "size"));
+        int_array(vm, &[width; 256]).map(Value::Ref)
+    }),
+    ("getStringBounds", "(Ljava/lang/String;L", |vm, a| {
+        let units = vm.units(a.at(1))?.len();
+        text_bounds(vm, a, units)
+    }),
+    ("getStringBounds", "(Ljava/lang/String;I", |vm, a| {
+        let units = vm.units(a.at(1))?.len();
+        part_bounds(vm, a, units)
+    }),
+    ("getStringBounds", "([C", |vm, a| {
+        let Payload::Chars(units) = vm.payload(a.at(1))? else { return raise(Exc::NullPointer, "") };
+        let units = units.len();
+        part_bounds(vm, a, units)
+    }),
+    ("getMaxCharBounds", "", |vm, a| {
+        let size = vm.field_int(a.this(), "size");
+        boxed_rect(vm, Rect::new(0, ascent(size).saturating_neg(), size, line_height(size))).map(Value::Ref)
+    }),
+    ("getLineMetrics", "", |vm, a| {
+        let size = vm.field(a.this(), "size");
+        vm.make("java/awt/font/LineMetrics", &[("size", size)]).map(Value::Ref)
+    }),
+    ("hasUniformLineMetrics", "", yes),
     ("getFont", "", get!("font")),
 ];
 
@@ -319,33 +377,83 @@ fn paint_if_shown(vm: &mut Vm, r: Ref) -> Outcome<()> {
 }
 
 pub(super) fn set_visible(vm: &mut Vm, r: Ref, visible: bool) -> Outcome<()> {
-    if vm.component(r)?.visible == visible {
-        return if visible { paint_if_shown(vm, r) } else { Ok(()) };
+    let is_window = vm.is_instance(r, "org/havi/ui/HScene") || vm.is_instance(r, "java/awt/Window");
+    if is_window && visible {
+        layout::validate(vm, r)?;
     }
-    if !visible {
+    let component = vm.component(r)?;
+    let (was_visible, window) = (component.visible, component.window);
+    if was_visible && !visible {
         uncover(vm, r)?;
     }
     vm.component_mut(r)?.visible = visible;
-    if visible { paint_if_shown(vm, r) } else { Ok(()) }
+    if visible {
+        paint_if_shown(vm, r)?;
+    }
+    // Showing a scene is news the first time, though it is on the screen
+    // from the start.
+    if visible == (was_visible && (window.opened || !is_window)) {
+        return Ok(());
+    }
+    let holder = vm.component(r)?.parent;
+    if !holder.is_null() {
+        layout::invalidate(vm, holder)?;
+    }
+    vm.tell(r, EventClass::Component, if visible { COMPONENT_SHOWN } else { COMPONENT_HIDDEN })?;
+    if !is_window {
+        return Ok(());
+    }
+    if visible && !window.opened {
+        vm.component_mut(r)?.window.opened = true;
+        vm.tell(r, EventClass::Window, WINDOW_OPENED)?;
+    }
+    set_active(vm, r, visible)
 }
 
-fn set_bounds(vm: &mut Vm, r: Ref, bounds: Rect) -> Outcome {
-    if vm.component(r)?.bounds != bounds {
-        // What a scene shows stays when only its size is stated again.
-        uncover(vm, r)?;
-        vm.component_mut(r)?.bounds = bounds;
-        paint_if_shown(vm, r)?;
+/// Says whether a window or scene is the one in use.
+pub(super) fn set_active(vm: &mut Vm, r: Ref, active: bool) -> Outcome<()> {
+    if std::mem::replace(&mut vm.component_mut(r)?.window.active, active) != active {
+        vm.tell(r, EventClass::Window, if active { WINDOW_ACTIVATED } else { WINDOW_DEACTIVATED })?;
+    }
+    Ok(())
+}
+
+/// Hides a window or scene for good. It counts as new when shown again.
+pub(super) fn close(vm: &mut Vm, r: Ref) -> Outcome<()> {
+    set_visible(vm, r, false)?;
+    if std::mem::take(&mut vm.component_mut(r)?.window.opened) {
+        vm.tell(r, EventClass::Window, WINDOW_CLOSED)?;
+    }
+    Ok(())
+}
+
+pub(super) fn set_bounds(vm: &mut Vm, r: Ref, bounds: Rect) -> Outcome {
+    let before = vm.component(r)?.bounds;
+    if before == bounds {
+        return Ok(Value::Nothing);
+    }
+    // What a scene shows stays when only its size is stated again.
+    uncover(vm, r)?;
+    let component = vm.component_mut(r)?;
+    component.bounds = bounds;
+    let holder = component.parent;
+    let is_resized = (before.width, before.height) != (bounds.width, bounds.height);
+    if is_resized {
+        layout::invalidate(vm, r)?;
+    } else if !holder.is_null() {
+        layout::invalidate(vm, holder)?;
+    }
+    paint_if_shown(vm, r)?;
+    if is_resized {
+        vm.tell(r, EventClass::Component, COMPONENT_RESIZED)?;
+    }
+    if (before.x, before.y) != (bounds.x, bounds.y) {
+        vm.tell(r, EventClass::Component, COMPONENT_MOVED)?;
     }
     Ok(Value::Nothing)
 }
 
-fn component_event(vm: &mut Vm, class: &str, source: Ref, id: i32) -> Outcome<Ref> {
-    vm.make(class, &[("source", Value::Ref(source)), ("id", Value::Int(id))])
-}
-
 pub(super) fn request_focus(vm: &mut Vm, r: Ref) -> Outcome<()> {
-    const FOCUS_GAINED: i32 = 1004;
-    const FOCUS_LOST: i32 = 1005;
     let id = vm.app_of(r);
     let Some(app) = vm.app_mut(id) else { return Ok(()) };
     let before = std::mem::replace(&mut app.focus, r);
@@ -354,11 +462,9 @@ pub(super) fn request_focus(vm: &mut Vm, r: Ref) -> Outcome<()> {
         return Ok(());
     }
     if !before.is_null() {
-        let event = component_event(vm, "java/awt/event/FocusEvent", before, FOCUS_LOST)?;
-        vm.hand_out(before, event, 0)?;
+        vm.tell(before, EventClass::Focus, FOCUS_LOST)?;
     }
-    let event = component_event(vm, "java/awt/event/FocusEvent", r, FOCUS_GAINED)?;
-    vm.hand_out(r, event, 0)
+    vm.tell(r, EventClass::Focus, FOCUS_GAINED)
 }
 
 pub(super) fn focus_owner(vm: &Vm, r: Ref) -> Ref {
@@ -389,7 +495,7 @@ fn bounds(vm: &Vm, a: &[Value]) -> Outcome<Rect> {
     Ok(vm.component(a.this())?.bounds)
 }
 
-fn component_size(vm: &mut Vm, a: &[Value]) -> Outcome {
+pub(super) fn component_size(vm: &mut Vm, a: &[Value]) -> Outcome {
     let bounds = bounds(vm, a)?;
     dimension(vm, bounds.width, bounds.height)
 }
@@ -474,7 +580,6 @@ const COMPONENT: &[(&str, &str, NativeFn)] = &[
     ("isVisible", "", |vm, a| Ok(Value::of(vm.component(a.this())?.visible))),
     ("isShowing", "", |vm, a| Ok(Value::of(position(vm, a.this())?.shown))),
     ("isDisplayable", "", yes),
-    ("isValid", "", yes),
     ("setEnabled", "", |vm, a| {
         vm.component_mut(a.this())?.enabled = a.flag(1);
         Ok(Value::Nothing)
@@ -529,9 +634,6 @@ const COMPONENT: &[(&str, &str, NativeFn)] = &[
     ("transferFocus", "", nothing),
     ("dispatchEvent", "", |vm, a| super::events::dispatch(vm, a.at(1))),
     ("enableInputMethods", "", nothing),
-    ("validate", "", nothing),
-    ("invalidate", "", nothing),
-    ("doLayout", "", nothing),
     ("addNotify", "", nothing),
     ("removeNotify", "", nothing),
     ("isLightweight", "", yes),
@@ -541,7 +643,8 @@ const COMPONENT: &[(&str, &str, NativeFn)] = &[
     ("getPeer", "", null),
 ];
 
-fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32) -> Outcome {
+/// Puts a component into a holder, whose layout gets the constraint.
+fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32, constraint: Ref) -> Outcome {
     if child.is_null() {
         return raise(Exc::NullPointer, "");
     }
@@ -563,6 +666,7 @@ fn put_in(vm: &mut Vm, holder: Ref, child: Ref, at: i32) -> Outcome {
         Err(_) => children.push(child),
     }
     vm.component_mut(child)?.parent = holder;
+    layout::added(vm, holder, child, constraint)?;
     paint_if_shown(vm, child)?;
     Ok(Value::Ref(child))
 }
@@ -573,6 +677,7 @@ fn take_out(vm: &mut Vm, child: Ref) -> Outcome<()> {
         return Ok(());
     }
     uncover(vm, child)?;
+    layout::removed(vm, holder, child)?;
     vm.component_mut(holder)?.children.retain(|other| *other != child);
     vm.component_mut(child)?.parent = Ref::NULL;
     Ok(())
@@ -604,15 +709,15 @@ pub(super) fn child_at(vm: &Vm, r: Ref, x: i32, y: i32) -> Outcome<Ref> {
 
 const CONTAINER: &[(&str, &str, NativeFn)] = &[
     ("<init>", "()", nothing),
-    ("add", "(Ljava/awt/Component;)", |vm, a| put_in(vm, a.this(), a.at(1), -1)),
-    ("add", "(Ljava/awt/Component;I)", |vm, a| put_in(vm, a.this(), a.at(1), a.int(2))),
-    ("add", "(Ljava/lang/String;Ljava/awt/Component;)", |vm, a| put_in(vm, a.this(), a.at(2), -1)),
+    ("add", "(Ljava/awt/Component;)", |vm, a| put_in(vm, a.this(), a.at(1), -1, Ref::NULL)),
+    ("add", "(Ljava/awt/Component;I)", |vm, a| put_in(vm, a.this(), a.at(1), a.int(2), Ref::NULL)),
+    ("add", "(Ljava/lang/String;Ljava/awt/Component;)", |vm, a| put_in(vm, a.this(), a.at(2), -1, a.at(1))),
     ("add", "(Ljava/awt/Component;Ljava/lang/Object;)", |vm, a| {
-        put_in(vm, a.this(), a.at(1), -1)?;
+        put_in(vm, a.this(), a.at(1), -1, a.at(2))?;
         Ok(Value::Nothing)
     }),
     ("add", "(Ljava/awt/Component;Ljava/lang/Object;I)", |vm, a| {
-        put_in(vm, a.this(), a.at(1), a.int(3))?;
+        put_in(vm, a.this(), a.at(1), a.int(3), a.at(2))?;
         Ok(Value::Nothing)
     }),
     ("remove", "(I)", |vm, a| {
@@ -645,8 +750,6 @@ const CONTAINER: &[(&str, &str, NativeFn)] = &[
         Ok(Value::Int(0))
     }),
     ("getInsets", "", |vm, _| vm.make("java/awt/Insets", &[]).map(Value::Ref)),
-    ("setLayout", "", nothing),
-    ("getLayout", "", null),
     ("paintComponents", "", nothing),
 ];
 
@@ -654,11 +757,19 @@ const CONTAINER: &[(&str, &str, NativeFn)] = &[
 const PLACED: &[(&str, &str, NativeFn)] = &[("<init>", "()", nothing), ("<init>", "(IIII)", |vm, a| set_bounds(vm, a.this(), rect(a, 1)))];
 
 const WINDOW: &[(&str, &str, NativeFn)] = &[
-    ("<init>", "", nothing),
-    ("pack", "", nothing),
+    ("<init>", "", |vm, a| {
+        let border = vm.make("java/awt/BorderLayout", &[])?;
+        layout::set_layout(vm, a.this(), border).map(|()| Value::Nothing)
+    }),
+    ("pack", "", |vm, a| {
+        let Value::Ref(size) = vm.call(a.this(), "getPreferredSize", "()Ljava/awt/Dimension;", &[])? else { return Ok(Value::Nothing) };
+        let (place, size) = (bounds(vm, a)?, rect_of(vm, size));
+        set_bounds(vm, a.this(), Rect::new(place.x, place.y, size.width, size.height))?;
+        layout::validate(vm, a.this()).map(|()| Value::Nothing)
+    }),
     ("toFront", "", nothing),
     ("toBack", "", nothing),
-    ("dispose", "", |vm, a| set_visible(vm, a.this(), false).map(|()| Value::Nothing)),
+    ("dispose", "", |vm, a| close(vm, a.this()).map(|()| Value::Nothing)),
     ("getFocusOwner", "", |vm, a| Ok(Value::Ref(focus_owner(vm, a.this())))),
 ];
 
@@ -773,6 +884,7 @@ pub(super) const NATIVES: Natives = &[
     ("org/dvb/ui/DVBAlphaComposite", composite!("org/dvb/ui/DVBAlphaComposite")),
     ("java/awt/Font", FONT),
     ("java/awt/FontMetrics", METRICS),
+    ("java/awt/font/LineMetrics", LINE_METRICS),
     ("org/dvb/ui/FontFactory", FONT_FACTORY),
     ("java/awt/Component", COMPONENT),
     ("java/awt/Component", IMAGE_CHECKS),
@@ -828,8 +940,6 @@ pub(super) const NATIVES: Natives = &[
     ),
     ("java/awt/Insets", &[("<init>", "", |vm, a| set_all(vm, a, 1, &["top", "left", "bottom", "right"])), ("equals", "", value_equals)]),
     ("java/awt/Cursor", &[("<init>", "", set!("kind")), ("getType", "", get!("kind")), ("getDefaultCursor", "", |vm, _| vm.single("java/awt/Cursor"))]),
-    ("java/awt/BorderLayout", &[("<init>", "", nothing)]),
-    ("java/awt/FlowLayout", &[("<init>", "", nothing)]),
     (
         "java/awt/GraphicsEnvironment",
         &[
@@ -849,6 +959,7 @@ pub(super) const NATIVES: Natives = &[
     ),
     ("java/awt/AWTEvent", &[("<init>", "(Ljava/lang/Object;I)", |vm, a| set_all(vm, a, 1, &["source", "id"])), ("getID", "", get!("id"))]),
     ("java/awt/event/ComponentEvent", &[("<init>", "", |vm, a| set_all(vm, a, 1, &["source", "id"])), ("getComponent", "", get!("source"))]),
+    ("java/awt/event/WindowEvent", &[("getWindow", "", get!("source"))]),
     (
         "java/awt/event/InputEvent",
         &[

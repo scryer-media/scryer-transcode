@@ -299,6 +299,30 @@ pub(crate) struct PlayItem {
     pub secondary_audio: u8,
     pub secondary_video: u8,
     pub angles: u8,
+    /// Every stream, kind by kind as the file lists them.
+    pub entries: Vec<StreamEntry>,
+}
+
+/// A stream an item lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StreamEntry {
+    pub kind: EntryKind,
+    /// From 1, among those of its kind.
+    pub number: u8,
+    /// The number the format gives the coding.
+    pub coding: u8,
+    /// Empty when none is given.
+    pub language: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EntryKind {
+    Video,
+    Audio,
+    Subtitle,
+    Menu,
+    SecondaryVideo,
+    SecondaryAudio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +425,7 @@ fn play_item(data: &[u8], start: u64) -> Result<PlayItem, FileFault> {
         secondary_audio: 0,
         secondary_video: 0,
         angles,
+        entries: Vec::new(),
     };
     // The languages are a help to the menu; an item without them plays.
     let _ = streams(&mut item, &mut parsed);
@@ -414,20 +439,57 @@ fn streams(item: &mut Reader, parsed: &mut PlayItem) -> Result<(), Ended> {
     parsed.secondary_audio = count(4);
     parsed.secondary_video = count(5);
     item.skip(5)?;
-    for _ in 0..count(0) {
+    for number in 1..=count(0) {
+        listed(item, parsed, EntryKind::Video, number)?;
+    }
+    for number in 1..=count(1) {
+        let language = listed(item, parsed, EntryKind::Audio, number)?;
+        parsed.audio.push(language);
+    }
+    for number in 1..=count(2) {
+        let language = listed(item, parsed, EntryKind::Subtitle, number)?;
+        parsed.subtitles.push(language);
+    }
+    // Subtitles of a second picture.
+    for _ in 0..count(6) {
         stream(item)?;
     }
-    for _ in 0..count(1) {
-        let attributes = stream(item)?;
-        parsed.audio.push(attributes.get(2..5).map(latin).unwrap_or_default());
+    for number in 1..=count(3) {
+        listed(item, parsed, EntryKind::Menu, number)?;
     }
-    for _ in 0..count(2) {
-        let attributes = stream(item)?;
-        // Text subtitles have a character code before the language.
-        let at = if attributes.first() == Some(&0x92) { 2 } else { 1 };
-        parsed.subtitles.push(attributes.get(at..at + 3).map(latin).unwrap_or_default());
+    for number in 1..=count(4) {
+        listed(item, parsed, EntryKind::SecondaryAudio, number)?;
+        references(item)?;
+    }
+    for number in 1..=count(5) {
+        listed(item, parsed, EntryKind::SecondaryVideo, number)?;
+        references(item)?;
+        references(item)?;
     }
     Ok(())
+}
+
+/// Keeps what an item says about a stream and returns its language.
+fn listed(item: &mut Reader, parsed: &mut PlayItem, kind: EntryKind, number: u8) -> Result<String, Ended> {
+    let attributes = stream(item)?;
+    let coding = attributes.first().copied().unwrap_or(0);
+    let at = match kind {
+        EntryKind::Video | EntryKind::SecondaryVideo => None,
+        EntryKind::Audio | EntryKind::SecondaryAudio => Some(2),
+        // Text subtitles have a character code before the language.
+        EntryKind::Subtitle if coding == 0x92 => Some(2),
+        EntryKind::Subtitle | EntryKind::Menu => Some(1),
+    };
+    let language = at.and_then(|at| attributes.get(at..at + 3)).map(latin).unwrap_or_default();
+    parsed.entries.push(StreamEntry { kind, number, coding, language: language.clone() });
+    Ok(language)
+}
+
+/// Skips the numbers of the streams another one goes with: how many, a byte
+/// without use, and one byte each, filled up to an even number.
+fn references(item: &mut Reader) -> Result<(), Ended> {
+    let count = usize::from(item.u8()?);
+    item.skip(1 + count + count % 2)
 }
 
 /// Skips a stream's entry and returns its attributes.

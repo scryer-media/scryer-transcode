@@ -29,12 +29,33 @@ impl Rect {
         self.y.saturating_add(self.height)
     }
 
-    fn between(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    pub(crate) fn between(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top))
     }
 
     pub(crate) fn meet(&self, other: &Rect) -> Rect {
         Rect::between(self.x.max(other.x), self.y.max(other.y), self.right().min(other.right()), self.bottom().min(other.bottom()))
+    }
+
+    /// What is left of it without an area: at most four pieces.
+    fn without(&self, area: &Rect) -> impl Iterator<Item = Rect> + use<> {
+        let hidden = self.meet(area);
+        let pieces = if hidden.is_empty() {
+            [*self, Rect::default(), Rect::default(), Rect::default()]
+        } else {
+            [
+                Rect::between(self.x, self.y, self.right(), hidden.y),
+                Rect::between(self.x, hidden.bottom(), self.right(), self.bottom()),
+                Rect::between(self.x, hidden.y, hidden.x, hidden.bottom()),
+                Rect::between(hidden.right(), hidden.y, self.right(), hidden.bottom()),
+            ]
+        };
+        pieces.into_iter().filter(|piece| !piece.is_empty())
+    }
+
+    /// The number of pixels in it.
+    fn pixels(&self) -> i64 {
+        i64::from(self.width.max(0)) * i64::from(self.height.max(0))
     }
 
     pub(crate) fn moved(&self, x: i32, y: i32) -> Rect {
@@ -72,6 +93,8 @@ pub(crate) enum Drawn {
         name: Rc<str>,
         source: Rect,
         alpha: u8,
+        /// The bits of red, green and blue flipped in every pixel, 0 for none.
+        xor: u32,
     },
     Fill {
         color: Color,
@@ -87,6 +110,12 @@ pub(crate) struct Color {
     pub alpha: u8,
 }
 
+/// The bits of red, green and blue.
+const RGB: u32 = 0xff_ffff;
+
+/// What is less opaque than this leaves no mark when it flips colours.
+const HALF_OPAQUE: u8 = 128;
+
 /// One alpha seen through another.
 fn through(alpha: u8, other: u8) -> u8 {
     (u16::from(alpha) * u16::from(other) / 255) as u8
@@ -97,6 +126,30 @@ impl Drawn {
         match self {
             Drawn::Text { color, .. } | Drawn::Fill { color } => color.alpha,
             Drawn::Image { alpha, .. } => *alpha,
+        }
+    }
+
+    /// The same thing with bits of its colour flipped. The alpha stays.
+    fn flipped(&self, bits: u32) -> Drawn {
+        let mut flipped = self.clone();
+        match &mut flipped {
+            Drawn::Text { color, .. } | Drawn::Fill { color } => color.rgb ^= bits & RGB,
+            Drawn::Image { xor, .. } => *xor ^= bits & RGB,
+        }
+        flipped
+    }
+
+    /// Whether both are the same text or part of an image, whatever bits
+    /// were flipped or colour was used.
+    fn is_shape_of(&self, other: &Drawn) -> bool {
+        match (self, other) {
+            (Drawn::Text { text, rest, size, .. }, Drawn::Text { text: other, rest: other_rest, size: other_size, .. }) => {
+                (text, rest, size) == (other, other_rest, other_size)
+            }
+            (Drawn::Image { name, source, alpha, .. }, Drawn::Image { name: other, source: other_source, alpha: other_alpha, .. }) => {
+                (name, source, alpha) == (other, other_source, other_alpha)
+            }
+            (Drawn::Text { .. } | Drawn::Image { .. } | Drawn::Fill { .. }, _) => false,
         }
     }
 
@@ -144,10 +197,10 @@ impl Item {
         let place = &self.place;
         match &*self.drawn {
             Drawn::Text { text, rest, size, color } => (0u8, text, rest, size, color, place.x, place.y).hash(&mut hasher),
-            Drawn::Image { name, source, alpha } if (source.width, source.height) == (place.width, place.height) => {
-                (1u8, name, alpha, place.x.saturating_sub(source.x), place.y.saturating_sub(source.y)).hash(&mut hasher)
+            Drawn::Image { name, source, alpha, xor } if (source.width, source.height) == (place.width, place.height) => {
+                (1u8, name, alpha, xor, place.x.saturating_sub(source.x), place.y.saturating_sub(source.y)).hash(&mut hasher)
             }
-            Drawn::Image { name, source, alpha } => (2u8, name, alpha, source, place).hash(&mut hasher),
+            Drawn::Image { name, source, alpha, xor } => (2u8, name, alpha, xor, source, place).hash(&mut hasher),
             Drawn::Fill { color } => (3u8, color).hash(&mut hasher),
         }
         hasher.finish()
@@ -217,23 +270,11 @@ impl Surface {
         }
         let mut kept = Vec::with_capacity(self.items.len());
         for item in self.items.drain(..) {
-            let hidden = item.seen.meet(area);
-            if hidden.is_empty() {
+            if item.seen.meet(area).is_empty() {
                 kept.push(item);
                 continue;
             }
-            let seen = item.seen;
-            let pieces = [
-                Rect::between(seen.x, seen.y, seen.right(), hidden.y),
-                Rect::between(seen.x, hidden.bottom(), seen.right(), seen.bottom()),
-                Rect::between(seen.x, hidden.y, hidden.x, hidden.bottom()),
-                Rect::between(hidden.right(), hidden.y, seen.right(), hidden.bottom()),
-            ];
-            for piece in pieces {
-                if !piece.is_empty() {
-                    kept.push(Item { seen: piece, ..item.clone() });
-                }
-            }
+            kept.extend(item.seen.without(area).map(|seen| Item { seen, ..item.clone() }));
         }
         self.items = kept;
         if self.items.is_empty() {
@@ -255,10 +296,135 @@ impl Surface {
         }
         self.items.push(item);
         self.changes += 1;
-        if self.items.len() > limit {
-            self.items.remove(0);
-            self.dropped = self.dropped.saturating_add(1);
+        self.trim(limit);
+    }
+
+    /// Drops the oldest items past the limit.
+    fn trim(&mut self, limit: usize) {
+        let excess = self.items.len().saturating_sub(limit);
+        self.items.drain(..excess);
+        self.dropped = self.dropped.saturating_add(excess);
+    }
+
+    /// Draws items in Java's XOR mode: each pixel gets the bits in which the
+    /// drawn colour differs from `against` flipped, so drawing the same
+    /// thing twice changes nothing. Nothing is hidden, and nothing shows
+    /// where the surface was transparent.
+    ///
+    /// What is below a fill is recoloured, which is exact for all that is
+    /// opaque or lies on something transparent. A text or image is given the
+    /// colours it has on the fill below its middle; over an image, which has
+    /// no one colour, it is drawn as if that were black.
+    pub fn flip(&mut self, items: &[Item], against: u32, limit: usize) {
+        let mut before = 0usize;
+        for parts in items.chunk_by(Item::is_part_of) {
+            // On a surface drawn onto this one the thing below was flipped
+            // already, and this only makes up the difference to it.
+            let below = parts.first().and_then(|part| ground(items.iter().take(before), &part.seen));
+            before += parts.len();
+            self.flip_one(parts, below.unwrap_or(against), limit);
+            self.changes += 1;
+            self.trim(limit);
         }
+    }
+
+    /// Flips colours by the parts of one draw.
+    fn flip_one(&mut self, parts: &[Item], against: u32, limit: usize) {
+        let Some(first) = parts.first() else { return };
+        if first.drawn.alpha() < HALF_OPAQUE {
+            return;
+        }
+        match &*first.drawn {
+            Drawn::Fill { color } => {
+                let areas: Vec<Rect> = parts.iter().map(|part| part.seen).filter(|seen| !seen.is_empty()).collect();
+                self.recolour(&areas, (color.rgb ^ against) & RGB, limit);
+            }
+            Drawn::Text { color, .. } => parts.iter().for_each(|part| self.flip_text(part, (color.rgb ^ against) & RGB)),
+            Drawn::Image { .. } => parts.iter().for_each(|part| self.flip_image(part, against)),
+        }
+    }
+
+    /// Flips the colours of what is in areas that do not overlap.
+    fn recolour(&mut self, areas: &[Rect], bits: u32, limit: usize) {
+        if bits == 0 {
+            return;
+        }
+        let mut kept: Vec<Item> = Vec::with_capacity(self.items.len());
+        for group in self.items.chunk_by(Item::is_part_of) {
+            let mut inside = Vec::new();
+            for item in group {
+                let mut outside = vec![item.seen];
+                // A full surface is not cut any further.
+                if kept.len() + inside.len() < limit {
+                    for area in areas {
+                        let hit = item.seen.meet(area);
+                        if !hit.is_empty() {
+                            inside.push(hit);
+                            outside = outside.iter().flat_map(|rest| rest.without(area)).collect();
+                        }
+                    }
+                }
+                kept.extend(outside.into_iter().map(|seen| Item { seen, ..item.clone() }));
+            }
+            if let Some(first) = group.first()
+                && !inside.is_empty()
+            {
+                let drawn = Rc::new(first.drawn.flipped(bits));
+                kept.extend(inside.into_iter().map(|seen| Item { drawn: drawn.clone(), seen, ..first.clone() }));
+            }
+        }
+        // What was cut only to be flipped is whole again once it is flipped
+        // back.
+        self.items = Vec::with_capacity(kept.len());
+        for group in kept.chunk_by(Item::is_part_of) {
+            match whole(group) {
+                Some(whole) => self.items.push(whole),
+                None => self.items.extend_from_slice(group),
+            }
+        }
+    }
+
+    fn flip_text(&mut self, part: &Item, bits: u32) {
+        let Some(ground) = ground(self.items.iter(), &part.seen) else { return };
+        if bits == 0 || part.seen.is_empty() {
+            return;
+        }
+        let mut is_there = false;
+        self.items.retain_mut(|other| {
+            if other.place != part.place || !other.drawn.is_shape_of(&part.drawn) || other.seen.meet(&part.seen) != other.seen {
+                return true;
+            }
+            is_there = true;
+            other.drawn = Rc::new(other.drawn.flipped(bits));
+            !matches!(&*other.drawn, Drawn::Text { color, .. } if color.rgb == ground)
+        });
+        if let Drawn::Text { text, rest, size, .. } = &*part.drawn
+            && !is_there
+        {
+            let color = Color { rgb: ground ^ bits, alpha: u8::MAX };
+            let drawn = Rc::new(Drawn::Text { text: text.clone(), rest: *rest, size: *size, color });
+            self.items.push(Item { drawn, opaque: false, ..part.clone() });
+        }
+    }
+
+    fn flip_image(&mut self, part: &Item, against: u32) {
+        let is_same = |other: &Item| other.place == part.place && other.drawn.is_shape_of(&part.drawn);
+        let Some(ground) = ground(self.items.iter().filter(|other| !is_same(other)), &part.seen) else { return };
+        let drawn = Rc::new(part.drawn.flipped(ground ^ against));
+        let is_undone = |other: &Item| is_same(other) && other.drawn == drawn && !other.seen.meet(&part.seen).is_empty();
+        if !self.items.iter().any(is_undone) {
+            self.items.push(Item { drawn, opaque: false, ..part.clone() });
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            if is_undone(&item) {
+                kept.extend(item.seen.without(&part.seen).map(|seen| Item { seen, ..item.clone() }));
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
     }
 
     /// The items of an area of another surface, stretched onto `to`.
@@ -309,6 +475,32 @@ impl Surface {
         }
         mix(0, sum)
     }
+}
+
+/// The colour of what lies on top at the middle of an area, texts left out.
+fn ground<'a>(items: impl DoubleEndedIterator<Item = &'a Item>, area: &Rect) -> Option<u32> {
+    let middle = Rect::new(area.x.saturating_add(area.width / 2), area.y.saturating_add(area.height / 2), 1, 1);
+    items.rev().filter(|item| !item.seen.meet(&middle).is_empty()).find_map(|item| match &*item.drawn {
+        Drawn::Fill { color } => Some(color.rgb),
+        Drawn::Image { .. } => Some(0),
+        Drawn::Text { .. } => None,
+    })
+}
+
+/// The parts of one opaque draw as one item, when they make a rectangle.
+fn whole(parts: &[Item]) -> Option<Item> {
+    let (first, rest) = parts.split_first()?;
+    if rest.is_empty() || !first.opaque {
+        return None;
+    }
+    let mut around = first.seen;
+    let mut pixels = first.seen.pixels();
+    for part in rest {
+        let seen = &part.seen;
+        around = Rect::between(around.x.min(seen.x), around.y.min(seen.y), around.right().max(seen.right()), around.bottom().max(seen.bottom()));
+        pixels = pixels.saturating_add(seen.pixels());
+    }
+    (around.pixels() == pixels).then(|| Item { seen: around, ..first.clone() })
 }
 
 /// The measure of the first pixels of a row or column, for each number of
@@ -389,7 +581,7 @@ impl Picture {
         let all = Rect::new(0, 0, header.width, header.height);
         let mut items = Surface::default();
         items.items.push(Item {
-            drawn: Rc::new(Drawn::Image { name: name.clone(), source: all, alpha: u8::MAX }),
+            drawn: Rc::new(Drawn::Image { name: name.clone(), source: all, alpha: u8::MAX, xor: 0 }),
             place: all,
             seen: all,
             opaque: header.opaque,
@@ -489,6 +681,33 @@ pub(crate) struct Component {
     pub background: Ref,
     pub cursor: Ref,
     pub name: Ref,
+    /// The layout manager that places what it holds; null for none.
+    pub layout: Ref,
+    /// Where a `BorderLayout` is to put it. `None` for what it was not told
+    /// about.
+    pub side: Option<Side>,
+    /// Whether its layout ran since something it depends on changed.
+    pub valid: bool,
+    pub window: WindowState,
+}
+
+/// The places of a `BorderLayout`, in the order it fills them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Side {
+    North,
+    South,
+    East,
+    West,
+    Center,
+}
+
+/// What the listeners of a window or scene were told last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowState {
+    /// Whether it was shown since it was made or disposed of. A scene is
+    /// on the screen before that, but its listeners do not know.
+    pub opened: bool,
+    pub active: bool,
 }
 
 impl Component {
@@ -506,11 +725,15 @@ impl Component {
             background: Ref::NULL,
             cursor: Ref::NULL,
             name: Ref::NULL,
+            layout: Ref::NULL,
+            side: None,
+            valid: false,
+            window: WindowState::default(),
         }
     }
 
     pub fn trace(&self, visit: &mut Vec<Ref>) {
-        visit.extend([self.parent, self.font, self.foreground, self.background, self.cursor, self.name]);
+        visit.extend([self.parent, self.font, self.foreground, self.background, self.cursor, self.name, self.layout]);
         visit.extend(&self.children);
         visit.extend(self.listeners.iter().map(|(_, listener)| *listener));
     }
@@ -545,6 +768,8 @@ pub(crate) struct Pen {
     pub font: Ref,
     pub composite: Ref,
     pub background: Ref,
+    /// The colour of XOR mode; `None` in paint mode.
+    pub xor: Option<u32>,
     pub disposed: bool,
 }
 
@@ -581,7 +806,7 @@ mod tests {
     use std::rc::Rc;
 
     fn image(source: Rect, place: Rect, alpha: u8) -> Item {
-        Item { drawn: Rc::new(Drawn::Image { name: "x.png".into(), source, alpha }), place, seen: place, opaque: false }
+        Item { drawn: Rc::new(Drawn::Image { name: "x.png".into(), source, alpha, xor: 0 }), place, seen: place, opaque: false }
     }
 
     fn fill(rgb: u32, place: Rect) -> Item {

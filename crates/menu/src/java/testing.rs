@@ -16,7 +16,7 @@ pub fn written(text: &str, place: Rect) -> Labelled {
 }
 
 pub fn image(name: &str, source: Rect, place: Rect) -> Labelled {
-    Labelled { label: Label::Image { name: name.into(), source, alpha: 255 }, place, seen: vec![place] }
+    Labelled { label: Label::Image { name: name.into(), source, alpha: 255, xor: 0 }, place, seen: vec![place] }
 }
 
 /// A screen of 400 by 300 whose keys did nothing.

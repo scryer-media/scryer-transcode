@@ -1,7 +1,7 @@
 //! `org.havi.ui`: scenes, screen devices and their configurations, remote
 //! control capabilities, and the frame accurate animations.
 
-use super::awt::{KEY_EVENT, color, dimension, empty, focus_owner, get, listeners, point, rect_of, set, set_all, set_visible};
+use super::awt::{KEY_EVENT, close, color, dimension, empty, focus_owner, get, listeners, point, rect_of, set, set_active, set_all, set_visible};
 use super::draw::{blank_image, draw_whole};
 use super::lang::{elements, object_array, same, value_equals};
 use super::util::{get as entry_of, integer, put};
@@ -242,7 +242,7 @@ fn dispose_scene(vm: &mut Vm, scene: Ref) -> Outcome<()> {
         return Ok(());
     }
     empty(vm, scene)?;
-    set_visible(vm, scene, false)?;
+    close(vm, scene)?;
     for app in &mut vm.player.apps {
         if app.scene == scene {
             app.scene = Ref::NULL;
@@ -254,7 +254,7 @@ fn dispose_scene(vm: &mut Vm, scene: Ref) -> Outcome<()> {
 
 const SCENE: &[(&str, &str, NativeFn)] = &[
     ("dispose", "", |vm, a| dispose_scene(vm, a.this()).map(|()| Value::Nothing)),
-    ("setActive", "", nothing),
+    ("setActive", "", |vm, a| set_active(vm, a.this(), a.flag(1)).map(|()| Value::Nothing)),
     ("getFocusOwner", "", |vm, a| Ok(Value::Ref(focus_owner(vm, a.this())))),
     ("getBackgroundMode", "", |_, _| Ok(Value::Int(0))),
     ("setBackgroundMode", "", nothing),

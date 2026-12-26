@@ -57,6 +57,11 @@ fn an_images_part_is_drawn_and_stretched_by_the_nearest_pixel() {
     let Label::Image { alpha, .. } = &mut faint.label else { unreachable!() };
     *alpha = 128;
     assert_eq!(drawn(&disc, &[faint], rect(0, 0, 2, 1)), Some(vec![[1, 0, 0, 128], [2, 0, 0, 64]]));
+    // Bits the program flipped are flipped before the image is blended.
+    let mut flipped = image("sheet.bin", middle, rect(0, 0, 2, 1));
+    let Label::Image { xor, .. } = &mut flipped.label else { unreachable!() };
+    *xor = 0xff00f0;
+    assert_eq!(drawn(&disc, &[flipped], rect(0, 0, 2, 1)), Some(vec![[254, 0, 240, 255], [253, 0, 240, 128]]));
     // A part past the image's end shows nothing there.
     assert_eq!(drawn(&disc, &[image("sheet.bin", rect(3, 0, 2, 1), rect(0, 0, 2, 1))], rect(0, 0, 2, 1)), Some(vec![[9, 9, 9, 255], NONE]));
 }

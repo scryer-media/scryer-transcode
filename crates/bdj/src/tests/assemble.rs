@@ -463,7 +463,7 @@ pub fn playlist_with(seconds: u32, audio: &[&str], subtitles: &[&str]) -> Vec<u8
     playlist_of(seconds, item)
 }
 
-fn playlist_of(seconds: u32, mut item: Vec<u8>) -> Vec<u8> {
+pub fn playlist_of(seconds: u32, mut item: Vec<u8>) -> Vec<u8> {
     let length = item.len() as u16;
     item[16..20].copy_from_slice(&(seconds * 45_000).to_be_bytes());
     let mut file = b"MPLS0200".to_vec();

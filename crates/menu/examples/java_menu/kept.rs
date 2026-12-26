@@ -65,7 +65,7 @@ pub fn write(map: &MenuMap) -> String {
         for Labelled { label, place, seen } in &screen.labels {
             let _ = match label {
                 Label::Text { text, is_cut, size, color, alpha } => write!(out, "text\t{}\t{is_cut}\t{size}\t{color}\t{alpha}", escaped(text)),
-                Label::Image { name, source, alpha } => write!(out, "image\t{}\t{}\t{alpha}", escaped(name), area(source)),
+                Label::Image { name, source, alpha, xor } => write!(out, "image\t{}\t{}\t{alpha}\t{xor}", escaped(name), area(source)),
                 Label::Fill { color, alpha } => write!(out, "fill\t{color}\t{alpha}"),
             };
             let _ = writeln!(out, "\t{}\t{}", area(place), list(seen, area));
@@ -197,7 +197,7 @@ pub fn read(text: &str) -> Option<MenuMap> {
             "text" => {
                 Label::Text { text: fields.escaped()?, is_cut: fields.number()?, size: fields.number()?, color: fields.number()?, alpha: fields.number()? }
             }
-            "image" => Label::Image { name: fields.escaped()?, source: rect(fields.text()?)?, alpha: fields.number()? },
+            "image" => Label::Image { name: fields.escaped()?, source: rect(fields.text()?)?, alpha: fields.number()?, xor: fields.number()? },
             "fill" => Label::Fill { color: fields.number()?, alpha: fields.number()? },
             _ => return None,
         };

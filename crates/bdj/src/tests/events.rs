@@ -1,7 +1,7 @@
 //! Events, listeners and the event thread, and what the platform's
 //! constructors and factories keep of what they are given.
 
-use super::assemble::{ClassBuilder, Code, PUBLIC, disc, java_object_with, op, playlist, playlist_with};
+use super::assemble::{ClassBuilder, Code, PUBLIC, disc, java_object_with, op, playlist, playlist_of, playlist_with};
 use super::{MAIN, SECOND, lifecycle, out, program, run, run_with, told};
 use crate::limits::Limits;
 use crate::machine::{Step, run_script};
@@ -26,7 +26,7 @@ fn is_text(code: &mut Code, text: &str) {
     code.text(text).call(op::VIRTUAL, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
 }
 
-fn create(code: &mut Code, class: &str) {
+pub(super) fn create(code: &mut Code, class: &str) {
     code.class(op::NEW, class).op(op::DUP).call(op::SPECIAL, class, "<init>", "()V");
 }
 
@@ -284,7 +284,7 @@ fn bd_locator(code: &mut Code, text: &str) {
 
 /// Tells 1 when `body`, which leaves nothing on the stack, throws `class`
 /// and 0 when it does not throw.
-fn throws(code: &mut Code, register: i32, class: &str, body: impl FnOnce(&mut Code)) {
+pub(super) fn throws(code: &mut Code, register: i32, class: &str, body: impl FnOnce(&mut Code)) {
     let (start, end, handler, after) = (code.place(), code.place(), code.place(), code.place());
     code.here(start);
     body(code);
@@ -450,4 +450,233 @@ fn a_stream_is_selected_by_the_locator_that_names_it() {
     });
     assert_eq!(audio.collect::<Vec<_>>(), [2, 3]);
     assert_eq!(record.missing, []);
+}
+
+/// Tells what a component and a scene hear of their own changes: 1 as the
+/// listener of the component, 2 of the scene, and 3 of its window.
+#[test]
+fn listeners_hear_what_happens_to_components_and_windows() {
+    const SCENE: &str = "org/havi/ui/HScene";
+    const COMPONENT: &str = "java/awt/Component";
+    const COMPONENT_EVENT: &str = "(Ljava/awt/event/ComponentEvent;)V";
+    const WINDOW_EVENT: &str = "(Ljava/awt/event/WindowEvent;)V";
+    let mut heard = ClassBuilder::new("sample/Heard", "java/lang/Object");
+    heard.implements("java/awt/event/ComponentListener").implements("java/awt/event/WindowListener").field(0, "number", "I");
+    heard.method(PUBLIC, "<init>", "(I)V", |code| {
+        code.op(op::ALOAD_0).call(op::SPECIAL, "java/lang/Object", "<init>", "()V");
+        code.op(op::ALOAD_0).local(op::ILOAD, 1).field(op::PUTFIELD, "sample/Heard", "number", "I").op(op::RETURN);
+    });
+    let component = ["componentMoved", "componentResized", "componentShown", "componentHidden"].map(|name| (name, COMPONENT_EVENT));
+    let window = ["windowOpened", "windowClosed", "windowActivated", "windowDeactivated"].map(|name| (name, WINDOW_EVENT));
+    for (name, descriptor) in component.into_iter().chain(window) {
+        heard.method(PUBLIC, name, descriptor, |code| {
+            if descriptor == COMPONENT_EVENT {
+                code.op(op::ALOAD_0).field(op::GETFIELD, "sample/Heard", "number", "I");
+            } else {
+                code.int(3);
+            }
+            code.op(op::ALOAD_1).call(op::VIRTUAL, "java/awt/AWTEvent", "getID", "()I").call(op::STATIC, MAIN, "out", "(II)V").op(op::RETURN);
+        });
+    }
+    let mut plain = ClassBuilder::new("sample/Box", COMPONENT);
+    plain.constructor();
+    let listen = |code: &mut Code, local: u8, number: i32, name: &str, listener: &str| {
+        code.local(op::ALOAD, local).class(op::NEW, "sample/Heard").op(op::DUP).int(number).call(op::SPECIAL, "sample/Heard", "<init>", "(I)V");
+        code.call(op::VIRTUAL, COMPONENT, name, &format!("(L{listener};)V"));
+    };
+    let ints = |code: &mut Code, local: u8, name: &str, descriptor: &str, numbers: &[i32]| {
+        code.local(op::ALOAD, local);
+        for number in numbers {
+            code.int(*number);
+        }
+        code.call(op::VIRTUAL, if local == 1 { COMPONENT } else { SCENE }, name, descriptor);
+        // Time for the listeners.
+        code.long(100).call(op::STATIC, "java/lang/Thread", "sleep", "(J)V");
+    };
+    let mut main = program(|code| {
+        create(code, "sample/Box");
+        code.local(op::ASTORE, 1);
+        listen(code, 1, 1, "addComponentListener", "java/awt/event/ComponentListener");
+        for bounds in [[0, 0, 10, 10], [0, 0, 10, 10], [5, 5, 10, 10], [1, 1, 20, 20]] {
+            ints(code, 1, "setBounds", "(IIII)V", &bounds);
+        }
+        for visible in [1, 0, 0, 1] {
+            ints(code, 1, "setVisible", "(Z)V", &[visible]);
+        }
+        code.call(op::STATIC, "org/havi/ui/HSceneFactory", "getInstance", "()Lorg/havi/ui/HSceneFactory;");
+        code.call(op::VIRTUAL, "org/havi/ui/HSceneFactory", "getDefaultHScene", "()Lorg/havi/ui/HScene;").local(op::ASTORE, 2);
+        listen(code, 2, 2, "addComponentListener", "java/awt/event/ComponentListener");
+        code.local(op::ALOAD, 2).class(op::NEW, "sample/Heard").op(op::DUP).int(3).call(op::SPECIAL, "sample/Heard", "<init>", "(I)V");
+        code.call(op::VIRTUAL, SCENE, "addWindowListener", "(Ljava/awt/event/WindowListener;)V");
+        for visible in [1, 1, 0, 1] {
+            ints(code, 2, "setVisible", "(Z)V", &[visible]);
+        }
+        ints(code, 2, "setActive", "(Z)V", &[0]);
+        ints(code, 2, "dispose", "()V", &[]);
+    });
+    let record = run(&[main.build(), heard.build(), plain.build()]);
+    assert_eq!(record.missing, []);
+    let (resized, moved, shown, hidden) = (101, 100, 102, 103);
+    let component = [(1, resized), (1, moved), (1, resized), (1, moved), (1, hidden), (1, shown)];
+    let scene = [(2, shown), (3, 200), (3, 205), (2, hidden), (3, 206), (2, shown), (3, 205), (3, 206), (2, hidden), (3, 202)];
+    assert_eq!(told(&record), [component.as_slice(), &scene].concat());
+}
+
+#[test]
+fn a_font_measures_text_as_it_is_drawn() {
+    const METRICS: &str = "java/awt/FontMetrics";
+    const D2I: u8 = 0x8e;
+    const IALOAD: u8 = 0x2e;
+    let mut main = program(|code| {
+        code.call(op::STATIC, "java/awt/Toolkit", "getDefaultToolkit", "()Ljava/awt/Toolkit;");
+        code.class(op::NEW, "java/awt/Font").op(op::DUP).text("Dialog").int(0).int(20).call(op::SPECIAL, "java/awt/Font", "<init>", "(Ljava/lang/String;II)V");
+        code.call(op::VIRTUAL, "java/awt/Toolkit", "getFontMetrics", "(Ljava/awt/Font;)Ljava/awt/FontMetrics;").local(op::ASTORE, 1);
+        for name in ["getAscent", "getDescent", "getHeight", "getLeading", "getMaxAdvance", "getMaxDecent"] {
+            out(code, 1, |code| {
+                code.local(op::ALOAD, 1).call(op::VIRTUAL, METRICS, name, "()I");
+            });
+        }
+        code.local(op::ALOAD, 1).text("Play").op(0x01);
+        code.call(op::VIRTUAL, METRICS, "getStringBounds", "(Ljava/lang/String;Ljava/awt/Graphics;)Ljava/awt/geom/Rectangle2D;").local(op::ASTORE, 2);
+        for name in ["getX", "getY", "getWidth", "getHeight"] {
+            out(code, 2, |code| {
+                code.local(op::ALOAD, 2).call(op::VIRTUAL, "java/awt/geom/Rectangle2D", name, "()D").op(D2I);
+            });
+        }
+        let part = |code: &mut Code, start: i32, end: i32| {
+            code.local(op::ALOAD, 1).text("Play").int(start).int(end).op(0x01);
+            code.call(op::VIRTUAL, METRICS, "getStringBounds", "(Ljava/lang/String;IILjava/awt/Graphics;)Ljava/awt/geom/Rectangle2D;");
+            code.call(op::VIRTUAL, "java/awt/geom/Rectangle2D", "getWidth", "()D").op(D2I);
+        };
+        out(code, 3, |code| part(code, 1, 4));
+        throws(code, 4, "java/lang/IndexOutOfBoundsException", |code| {
+            part(code, 1, 5);
+            code.op(op::POP);
+        });
+        code.local(op::ALOAD, 1).call(op::VIRTUAL, METRICS, "getWidths", "()[I").local(op::ASTORE, 3);
+        out(code, 5, |code| {
+            code.local(op::ALOAD, 3).op(ARRAY_LENGTH);
+        });
+        out(code, 5, |code| {
+            code.local(op::ALOAD, 3).int(65).op(IALOAD);
+        });
+        out(code, 6, |code| {
+            code.local(op::ALOAD, 1).text("Play").op(0x01);
+            code.call(op::VIRTUAL, METRICS, "getLineMetrics", "(Ljava/lang/String;Ljava/awt/Graphics;)Ljava/awt/font/LineMetrics;");
+            code.call(op::VIRTUAL, "java/awt/font/LineMetrics", "getAscent", "()F").op(op::F2I);
+        });
+    });
+    let record = run(&[main.build()]);
+    assert_eq!(record.missing, []);
+    let own = [18, 6, 24, 0, 20, 6].map(|value| (1, value));
+    let bounds = [0, -18, 40, 24].map(|value| (2, value));
+    assert_eq!(told(&record), [own.as_slice(), &bounds, &[(3, 30), (4, 1), (5, 256), (5, 10), (6, 18)]].concat());
+}
+
+/// One stream of each kind, the last for the subtitles of a second picture.
+fn playlist_of_all_kinds() -> Vec<u8> {
+    let mut item = vec![0; 32 + 4];
+    item.extend([1; 7]);
+    item.extend([0; 5]);
+    // Each has an empty entry, and then its coding with what goes with it.
+    item.extend([0, 2, 0x1b, 0x62]);
+    item.extend(*b"\0\x05\x81\x31eng");
+    item.extend(*b"\0\x04\x90fra");
+    item.extend(*b"\0\x04\x90xxx");
+    item.extend(*b"\0\x04\x91deu");
+    item.extend(*b"\0\x05\xa2\x31ita");
+    item.extend([1, 0, 1, 0]);
+    item.extend([0, 2, 0x02, 0x62]);
+    item.extend([1, 0, 1, 0, 0, 0]);
+    playlist_of(60, item)
+}
+
+#[test]
+fn an_item_lists_its_streams() {
+    const PART: &str = "org/bluray/ti/TitleComponent";
+    const KIND: &str = "javax/tv/service/navigation/StreamType";
+    const CODING: &str = "org/bluray/ti/CodingType";
+    let expected = [
+        ("VIDEO", "MPEG4_AVC_VIDEO", "", "bd://0.PLAYLIST:00100.ITEM:00000.V1:1"),
+        ("AUDIO", "DOLBY_AC3_AUDIO", "eng", "bd://0.PLAYLIST:00100.ITEM:00000.A1:1"),
+        ("SUBTITLES", "PRESENTATION_GRAPHICS", "fra", "bd://0.PLAYLIST:00100.ITEM:00000.P:1"),
+        ("DATA", "INTERACTIVE_GRAPHICS", "deu", ""),
+        ("VIDEO", "MPEG2_VIDEO", "", "bd://0.PLAYLIST:00100.ITEM:00000.V2:1"),
+        ("AUDIO", "DTS_HD_AUDIO_LBR", "ita", "bd://0.PLAYLIST:00100.ITEM:00000.A2:1"),
+    ];
+    let mut main = program(|code| {
+        code.call(op::STATIC, "javax/tv/service/SIManager", "createInstance", "()Ljavax/tv/service/SIManager;");
+        bd_locator(code, "bd://1");
+        code.call(op::VIRTUAL, "javax/tv/service/SIManager", "getService", "(Ljavax/tv/locator/Locator;)Ljavax/tv/service/Service;");
+        code.interface("org/bluray/ti/Title", "getPlayLists", "()[Lorg/bluray/ti/PlayList;", 1).int(0).op(AALOAD);
+        code.interface("org/bluray/ti/PlayList", "getPlayItems", "()[Lorg/bluray/ti/PlayItem;", 1).int(0).op(AALOAD);
+        code.interface("org/bluray/ti/PlayItem", "getComponents", "()[Ljavax/tv/service/navigation/ServiceComponent;", 1).local(op::ASTORE, 1);
+        out(code, 0, |code| {
+            code.local(op::ALOAD, 1).op(ARRAY_LENGTH);
+        });
+        // Whether two things on the stack are the same.
+        let same = |code: &mut Code| {
+            const IF_ACMPNE: u8 = 0xa6;
+            let (other, end) = (code.place(), code.place());
+            code.jump(IF_ACMPNE, other).int(1).jump(op::GOTO, end).here(other).int(0).here(end);
+        };
+        for (at, (kind, coding, language, name)) in (0..).zip(expected) {
+            let part = |code: &mut Code| {
+                code.local(op::ALOAD, 1).int(at).op(AALOAD);
+            };
+            out(code, at + 1, |code| {
+                part(code);
+                code.interface(PART, "getStreamNumber", "()I", 1);
+            });
+            out(code, at + 1, |code| {
+                part(code);
+                code.interface(PART, "getStreamType", &format!("()L{KIND};"), 1).field(op::GETSTATIC, KIND, kind, &format!("L{KIND};"));
+                same(code);
+            });
+            out(code, at + 1, |code| {
+                part(code);
+                code.interface(PART, "getCodingType", &format!("()L{CODING};"), 1).field(op::GETSTATIC, CODING, coding, &format!("L{CODING};"));
+                same(code);
+            });
+            out(code, at + 1, |code| {
+                part(code);
+                code.interface(PART, "getAssociatedLanguage", "()Ljava/lang/String;", 1);
+                is_text(code, language);
+            });
+            out(code, at + 1, |code| {
+                part(code);
+                code.interface(PART, "getName", "()Ljava/lang/String;", 1);
+                if name.is_empty() {
+                    code.op(0x01);
+                    same(code);
+                } else {
+                    is_text(code, name);
+                }
+            });
+        }
+    });
+    let mut disc = disc("sample.Main", &[main.build()]);
+    disc.insert("BDMV/PLAYLIST/00100.mpls", playlist_of_all_kinds());
+    let record = run_with(disc, Limits::default());
+    assert_eq!(record.missing, []);
+    let parts = (1..=6).flat_map(|register| [(register, 1); 5]);
+    assert_eq!(told(&record), [(0, 6)].into_iter().chain(parts).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_locator_has_a_disc_only_when_it_names_one() {
+    let mut main = program(|code| {
+        for (register, text) in [(1, "bd://1"), (2, "bd://0123456789abcdef0123456789abcdef.1")] {
+            out(code, register, |code| {
+                let (none, end) = (code.place(), code.place());
+                bd_locator(code, text);
+                code.call(op::VIRTUAL, BD_LOCATOR, "getDiscId", "()Ljava/lang/String;").op(op::DUP).jump(IFNULL, none);
+                is_text(code, "0123456789abcdef0123456789abcdef");
+                code.jump(op::GOTO, end).here(none).op(op::POP).int(-1).here(end);
+            });
+        }
+    });
+    let record = run(&[main.build()]);
+    assert_eq!(record.missing, []);
+    assert_eq!(told(&record), [(1, -1), (2, 1)]);
 }

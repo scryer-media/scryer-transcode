@@ -1,7 +1,9 @@
 //! Runs small programs assembled here on discs made in memory.
 
 mod assemble;
+mod drawing;
 mod events;
+mod layout;
 mod limits;
 pub(crate) mod menu;
 mod programs;

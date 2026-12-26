@@ -19,6 +19,17 @@ const MOST_CALLS: usize = 10_000;
 /// How deep a chain is taken apart.
 const DEEPEST_CHAIN: usize = 1_000;
 
+pub(super) const COMPONENT_MOVED: i32 = 100;
+pub(super) const COMPONENT_RESIZED: i32 = 101;
+pub(super) const COMPONENT_SHOWN: i32 = 102;
+pub(super) const COMPONENT_HIDDEN: i32 = 103;
+pub(super) const WINDOW_OPENED: i32 = 200;
+pub(super) const WINDOW_CLOSED: i32 = 202;
+pub(super) const WINDOW_ACTIVATED: i32 = 205;
+pub(super) const WINDOW_DEACTIVATED: i32 = 206;
+pub(super) const FOCUS_GAINED: i32 = 1004;
+pub(super) const FOCUS_LOST: i32 = 1005;
+
 /// The last event number the platform keeps for itself.
 const LAST_RESERVED: i32 = 1999;
 
@@ -30,6 +41,7 @@ pub(crate) enum EventClass {
     Key,
     Mouse,
     MouseMotion,
+    Window,
 }
 
 impl EventClass {
@@ -40,7 +52,9 @@ impl EventClass {
             Some(if matches!(vm.field_int(event, "id"), 503 | 506) { EventClass::MouseMotion } else { EventClass::Mouse })
         } else if vm.is_instance(event, "java/awt/event/FocusEvent") {
             Some(EventClass::Focus)
-        } else if vm.is_instance(event, "java/awt/event/ComponentEvent") && matches!(vm.field_int(event, "id"), 100..=103) {
+        } else if vm.is_instance(event, "java/awt/event/WindowEvent") {
+            Some(EventClass::Window)
+        } else if vm.is_instance(event, "java/awt/event/ComponentEvent") && matches!(vm.field_int(event, "id"), COMPONENT_MOVED..=COMPONENT_HIDDEN) {
             Some(EventClass::Component)
         } else {
             None
@@ -54,6 +68,17 @@ impl EventClass {
             EventClass::Key => 0x8,
             EventClass::Mouse => 0x10,
             EventClass::MouseMotion => 0x20,
+            EventClass::Window => 0x40,
+        }
+    }
+
+    fn event(self) -> &'static str {
+        match self {
+            EventClass::Component => "java/awt/event/ComponentEvent",
+            EventClass::Focus => "java/awt/event/FocusEvent",
+            EventClass::Key => "java/awt/event/KeyEvent",
+            EventClass::Mouse | EventClass::MouseMotion => "java/awt/event/MouseEvent",
+            EventClass::Window => "java/awt/event/WindowEvent",
         }
     }
 
@@ -65,6 +90,7 @@ impl EventClass {
             EventClass::Key => ("processKeyEvent", "(Ljava/awt/event/KeyEvent;)V"),
             EventClass::Mouse => ("processMouseEvent", "(Ljava/awt/event/MouseEvent;)V"),
             EventClass::MouseMotion => ("processMouseMotionEvent", "(Ljava/awt/event/MouseEvent;)V"),
+            EventClass::Window => ("processWindowEvent", "(Ljava/awt/event/WindowEvent;)V"),
         }
     }
 
@@ -72,12 +98,12 @@ impl EventClass {
     /// does not have. It takes what the component's method takes.
     fn heard(self, id: i32) -> Option<&'static str> {
         Some(match (self, id) {
-            (EventClass::Component, 100) => "componentMoved",
-            (EventClass::Component, 101) => "componentResized",
-            (EventClass::Component, 102) => "componentShown",
-            (EventClass::Component, 103) => "componentHidden",
-            (EventClass::Focus, 1004) => "focusGained",
-            (EventClass::Focus, 1005) => "focusLost",
+            (EventClass::Component, COMPONENT_MOVED) => "componentMoved",
+            (EventClass::Component, COMPONENT_RESIZED) => "componentResized",
+            (EventClass::Component, COMPONENT_SHOWN) => "componentShown",
+            (EventClass::Component, COMPONENT_HIDDEN) => "componentHidden",
+            (EventClass::Focus, FOCUS_GAINED) => "focusGained",
+            (EventClass::Focus, FOCUS_LOST) => "focusLost",
             (EventClass::Key, crate::player::KEY_TYPED) => "keyTyped",
             (EventClass::Key, crate::player::KEY_PRESSED) => "keyPressed",
             (EventClass::Key, crate::player::KEY_RELEASED) => "keyReleased",
@@ -88,6 +114,13 @@ impl EventClass {
             (EventClass::Mouse, 505) => "mouseExited",
             (EventClass::MouseMotion, 503) => "mouseMoved",
             (EventClass::MouseMotion, 506) => "mouseDragged",
+            (EventClass::Window, WINDOW_OPENED) => "windowOpened",
+            (EventClass::Window, 201) => "windowClosing",
+            (EventClass::Window, WINDOW_CLOSED) => "windowClosed",
+            (EventClass::Window, 203) => "windowIconified",
+            (EventClass::Window, 204) => "windowDeiconified",
+            (EventClass::Window, WINDOW_ACTIVATED) => "windowActivated",
+            (EventClass::Window, WINDOW_DEACTIVATED) => "windowDeactivated",
             _ => return None,
         })
     }
@@ -102,6 +135,7 @@ impl EventClass {
             EventClass::Key => component.listening(ListenerKind::Key),
             EventClass::Mouse => hears("java/awt/event/MouseListener"),
             EventClass::MouseMotion => hears("java/awt/event/MouseMotionListener"),
+            EventClass::Window => component.listening(ListenerKind::Window),
         })
     }
 }
@@ -125,6 +159,21 @@ impl Vm {
         found.wanted_events & EventClass::Key.mask() != 0 && matches!(self.processor(component, EventClass::Key), Ok(Some(_)))
     }
 
+    /// Whether a component asked for a kind of event, by a listener or
+    /// without one.
+    fn wants(&self, component: Ref, class: EventClass) -> Outcome<bool> {
+        Ok(self.component(component)?.wanted_events & class.mask() != 0 || !class.listeners(self, component)?.is_empty())
+    }
+
+    /// Tells a component what happened to it, when it asked to know.
+    pub fn tell(&mut self, component: Ref, class: EventClass, id: i32) -> Outcome<()> {
+        if !self.wants(component, class)? {
+            return Ok(());
+        }
+        let event = self.make(class.event(), &[("source", Value::Ref(component)), ("id", Value::Int(id))])?;
+        self.hand_out(component, event, 0)
+    }
+
     /// Queues an event for a component. The disc's own `process` method gets
     /// it when there is one, and calls the listeners only by calling the
     /// method it replaces; otherwise the listeners get it.
@@ -136,10 +185,10 @@ impl Vm {
             }
             return Ok(());
         };
-        let listeners = class.listeners(self, component)?;
-        if listeners.is_empty() && self.component(component)?.wanted_events & class.mask() == 0 {
+        if !self.wants(component, class)? {
             return Ok(());
         }
+        let listeners = class.listeners(self, component)?;
         if let Some((name, descriptor)) = self.processor(component, class)? {
             self.notify_listener(component, QueueKind::Awt, delay, name, descriptor, event)?;
         } else if let Some(name) = class.heard(id) {
@@ -184,6 +233,7 @@ const PROCESSING: &[(&str, &str, NativeFn)] = &[
     ("processKeyEvent", "", |vm, a| process_one(vm, a, EventClass::Key)),
     ("processMouseEvent", "", |vm, a| process_one(vm, a, EventClass::Mouse)),
     ("processMouseMotionEvent", "", |vm, a| process_one(vm, a, EventClass::MouseMotion)),
+    ("processWindowEvent", "", |vm, a| process_one(vm, a, EventClass::Window)),
     ("enableEvents", "", |vm, a| enable(vm, a, |wanted, mask| wanted | mask)),
     ("disableEvents", "", |vm, a| enable(vm, a, |wanted, mask| wanted & !mask)),
 ];
