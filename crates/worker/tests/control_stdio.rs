@@ -74,7 +74,7 @@ esac
 fn command(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_scryer-transcode-worker"));
     c.arg("--state").arg(dir.join("state")).arg("--scratch").arg(dir.join("scratch")).arg("--ffmpeg").arg(dir.join("ffmpeg"));
-    c.args(["--scratch-floor-gib", "0", "--cache-mib", "1", "--no-nice", "--log-level", "trace"]);
+    c.args(["--scratch-floor-gib", "0", "--cache-mib", "1", "--no-nice", "--no-optical", "--log-level", "trace"]);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
     c
 }

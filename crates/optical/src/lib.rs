@@ -60,6 +60,9 @@ pub trait DiscFolder {
 }
 
 pub trait DriveBackend: Send + Sync {
+    /// Whether a drive this backend may use is attached now. It looks at no
+    /// disc and starts nothing.
+    fn present(&self) -> bool;
     fn list(&self) -> Vec<Drive>;
     fn state(&self, drive: &str) -> Option<Drive>;
     /// [`DriveBackend::state`], with what the system answered when that is
@@ -157,6 +160,12 @@ impl Inventory {
         }
         left.retain(reader::leftover::Recorded::alive);
         left.iter().any(|r| r.drive == drive)
+    }
+
+    /// Whether a drive is attached: none is spun up, and no disc is looked
+    /// at. Blocking.
+    pub fn has_drive(&self) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.present())
     }
 
     /// The adapter for a reader kind.

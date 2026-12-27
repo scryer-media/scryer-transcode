@@ -40,6 +40,8 @@
   "clock": "L’horloge de cet ordinateur ne correspond pas à celle de Scryer.",
   "source_guard": "Les fichiers source ne peuvent pas être protégés sur cet ordinateur.",
   "drive_trouble": "Un lecteur de disques ne peut pas être lu.",
+  "drive_not_allowed": "L’accès aux disques n’a pas été autorisé. Autorisez-le dans Réglages Système > Confidentialité et sécurité > Fichiers et dossiers, sous Scryer Transcode.",
+  "drive_no_rights": "Ce compte n’est pas autorisé à ouvrir le lecteur de disques.",
   "problem": "Problème signalé : {{code}}",
   "settings_broken": "Le fichier de réglages worker.toml contient une erreur. Le journal indique où.",
   "data_folder": "Le dossier de données de l’app ne peut pas être utilisé.",

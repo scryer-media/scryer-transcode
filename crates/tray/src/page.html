@@ -282,20 +282,21 @@ const send = message => {
 const put = (at, text) => { at.textContent = text || ""; at.hidden = !text; };
 const fill = (text, name, value) => text.split("{{" + name + "}}").join(value);
 
-let words = null, view = null, reading = -1, pick = 0, dirty = false, screen = null, shown = "[]";
+let words = null, view = null, optical = null, reading = -1, pick = 0, dirty = false, screen = null, shown = "[]";
 
-const ticks = { hardware_only: "hardware", optical: "optical", registered: "registered" };
+const ticks = { hardware_only: "hardware", registered: "registered" };
 const texts = { name: "name", scratch: "scratch", makemkv: "makemkv" };
 
 function show(s) {
   for (const k in texts) $(texts[k]).value = s[k];
   for (const k in ticks) $(ticks[k]).checked = s[k];
+  optical = s.optical;
   $("floor").value = s.floor_gib === null ? "" : s.floor_gib;
   $("drives").value = s.drives.join("\n");
   $("first-scratch").value = s.scratch;
 }
 function read() {
-  const s = { drives: $("drives").value.split("\n"), floor_gib: null };
+  const s = { drives: $("drives").value.split("\n"), floor_gib: null, optical };
   for (const k in texts) s[k] = $(texts[k]).value;
   for (const k in ticks) s[k] = $(ticks[k]).checked;
   const floor = Number($("floor").value);
@@ -389,6 +390,9 @@ function draw() {
   // Until the settings are read there is nothing of them to show or change
   // but the folder, which may be what keeps the worker from starting.
   for (const at of all(".known")) at.hidden = !v.settings;
+  // While nobody chose, the tick is what the worker made of it.
+  $("optical").checked = optical === null ? v.optical_on : optical;
+  $("registered").closest("label").hidden = !v.ask_registered;
   $("disc-settings").hidden = !v.settings || !$("optical").checked;
 
   put($("makemkv-state"), v.makemkv && v.makemkv.text);
@@ -464,6 +468,7 @@ for (const at of all(".pick")) at.addEventListener("click", () => {
 });
 $("settings").addEventListener("input", e => {
   if (e.target.id === "update-mode" || e.target.id === "key") return;
+  if (e.target.id === "optical") optical = e.target.checked;
   dirty = true;
   draw();
 });

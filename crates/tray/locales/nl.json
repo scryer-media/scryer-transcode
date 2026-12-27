@@ -40,6 +40,8 @@
   "clock": "De klok van deze computer wijkt af van die van Scryer.",
   "source_guard": "Bronbestanden kunnen op deze computer niet worden beschermd.",
   "drive_trouble": "Een schijfstation kan niet worden gelezen.",
+  "drive_not_allowed": "Toegang tot schijven is niet toegestaan. Sta dit toe in Systeeminstellingen > Privacy en beveiliging > Bestanden en mappen, onder Scryer Transcode.",
+  "drive_no_rights": "Dit account mag het schijfstation niet openen.",
   "problem": "Gemeld probleem: {{code}}",
   "settings_broken": "Het instellingenbestand worker.toml bevat een fout. In het logboek staat waar.",
   "data_folder": "De gegevensmap van de app kan niet worden gebruikt.",

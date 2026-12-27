@@ -674,8 +674,10 @@ impl Worker {
             Some(registry) => scryer_transcode_optical::reader::makemkv::KeyHome::in_registry(registry.clone()),
             None => scryer_transcode_optical::reader::makemkv::KeyHome::default(),
         };
+        let inventory = optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed);
+        let inventory = optical::where_wanted(cfg.optical.reading, inventory, &log).await;
         let me = Arc::new(Self {
-            inventory: optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed),
+            inventory,
             handed_keys,
             makemkv_keyed,
             makemkv_registry,
@@ -889,7 +891,7 @@ impl Worker {
             _ = self.shutdown.cancelled(), if controlled => return Ok(()),
         }
         if let Some(inv) = &self.inventory {
-            self.refresh_inventory(inv).await;
+            self.first_look(inv).await;
         }
         self.start_loops();
         // The key is on disk before the first dial: a Welcome lost after the

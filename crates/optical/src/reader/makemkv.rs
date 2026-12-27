@@ -17,10 +17,11 @@
 //! On Windows it reads the key from the registry of the account it runs as,
 //! one for every caller. The worker says what is there ([`KeyRegistry`]):
 //! its own key, or a registration of the operator's, which it never
-//! replaces; the operator's statement (`stated_registered`) counts where
-//! neither is found. Elsewhere (macOS) where MakeMKV keeps its registration
-//! is not known here, so only that statement counts, no key is taken, and
-//! the check-in sends no `registration`.
+//! replaces. What is found decides on both: the operator's statement
+//! (`stated_registered`) adds nothing there, so a worker that has no
+//! registration says so and is handed Scryer's. Elsewhere (macOS) where
+//! MakeMKV keeps its registration is not known here, so only that statement
+//! counts, no key is taken, and the check-in sends no `registration`.
 //!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
 //! refuses `dev:<device>`. So each read first runs `makemkvcon -r --cache=1
@@ -157,8 +158,9 @@ pub struct MakeMkv {
     /// The operator's home: the folder holding `.MakeMKV/settings.conf`,
     /// given to it as `HOME` unless a key of the worker's wins.
     pub home: Option<PathBuf>,
-    /// `--makemkv-registered`: where the settings file cannot tell (macOS,
-    /// Windows), the operator's statement that it is registered.
+    /// `--makemkv-registered`: the operator's statement that it is
+    /// registered, for where the worker cannot find that out (macOS). It has
+    /// no effect where it can.
     pub stated_registered: bool,
     /// The home of the worker's own holding a key it wrote, if any, or the
     /// registry that holds one.
@@ -223,7 +225,7 @@ impl MakeMkv {
     /// [`MakeMkv::registration`], on Linux or elsewhere.
     fn registration_on(&self, linux: bool) -> (Option<PathBuf>, Registration) {
         if let Some(registry) = self.keyed.registry() {
-            return (self.home.clone(), self.in_registry(registry.registered()).source);
+            return (self.home.clone(), registry.registered().source);
         }
         if !linux {
             let source = if self.stated_registered { Registration::Worker } else { Registration::None };
@@ -239,20 +241,12 @@ impl MakeMkv {
         }
     }
 
-    /// `found`, or the operator's statement where the registry holds none.
-    fn in_registry(&self, found: Registered) -> Registered {
-        match found.source {
-            Registration::None if self.stated_registered => Registered { source: Registration::Worker, ..found },
-            Registration::None | Registration::Worker | Registration::Core | Registration::Unknown => found,
-        }
-    }
-
     /// [`ReaderAdapter::check`], on Linux or elsewhere. `registration` is
     /// sent only where the worker can take a key (Linux, and Windows with
     /// its registry); elsewhere it is absent, so a core never hands one
     /// there.
     fn check_on(&self, linux: bool) -> Reader {
-        let registry = self.keyed.registry().map(|r| self.in_registry(r.registered()));
+        let registry = self.keyed.registry().map(|r| r.registered());
         let source = registry.map_or_else(|| self.registration_on(linux).1, |r| r.source);
         let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
             ReaderMissing::Executable
@@ -1473,7 +1467,8 @@ TCOUNT:0
             (Registration::Worker, false, false, Registration::Worker),
             (Registration::Worker, true, false, Registration::Worker),
             (Registration::Core, false, true, Registration::Core),
-            (Registration::None, false, true, Registration::Worker),
+            // Said to be registered, and not: Scryer's key is asked for.
+            (Registration::None, false, true, Registration::None),
             (Registration::None, false, false, Registration::None),
         ] {
             let keyed = KeyHome::in_registry(Arc::new(Holds(Registered { source, key_unused })));

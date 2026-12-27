@@ -163,15 +163,24 @@ mod platform {
 
     pub(crate) struct Win;
 
+    /// The letters of the optical drives. Asks nothing of a medium.
+    fn optical_letters() -> impl Iterator<Item = char> {
+        // SAFETY: no arguments; returns a bit mask.
+        let mask = unsafe { GetLogicalDrives() };
+        letters(mask)
+            .into_iter()
+            // SAFETY: a NUL-terminated root path.
+            .filter(|l| unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) } == DRIVE_CDROM)
+            .filter(|&l| !virtual_drive(l))
+    }
+
     impl Platform for Win {
+        fn attached(&self) -> Vec<Option<String>> {
+            optical_letters().map(|l| Some(format!("{l}:"))).collect()
+        }
+
         fn drives(&self) -> Vec<Seen> {
-            // SAFETY: no arguments; returns a bit mask.
-            let mask = unsafe { GetLogicalDrives() };
-            letters(mask)
-                .into_iter()
-                // SAFETY: a NUL-terminated root path.
-                .filter(|l| unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) } == DRIVE_CDROM)
-                .filter(|&l| !virtual_drive(l))
+            optical_letters()
                 .map(|l| {
                     let check = check(l);
                     let io = check.err().map(|code| crate::unread::io_fault(&io::Error::from_raw_os_error(code as i32)));

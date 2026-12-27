@@ -180,7 +180,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let scratch = dir.join("scratch");
     let ffmpeg = ffmpeg_under_test().filter(|_| can_preview).map_or_else(|| disc_ffmpeg(&dir), |real| disc_ffmpeg_of(&dir, &real));
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), ffmpeg);
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;

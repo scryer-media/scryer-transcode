@@ -40,6 +40,8 @@
   "clock": "Denne computers ur passer ikke med Scryers.",
   "source_guard": "Kildefiler kan ikke beskyttes på denne computer.",
   "drive_trouble": "Et diskdrev kan ikke læses.",
+  "drive_not_allowed": "Adgang til diske blev ikke tilladt. Tillad den i Systemindstillinger > Anonymitet & sikkerhed > Arkiver og mapper under Scryer Transcode.",
+  "drive_no_rights": "Denne konto har ikke tilladelse til at åbne diskdrevet.",
   "problem": "Rapporteret problem: {{code}}",
   "settings_broken": "Der er en fejl i indstillingsfilen worker.toml. Loggen viser hvor.",
   "data_folder": "Appens datamappe kan ikke bruges.",

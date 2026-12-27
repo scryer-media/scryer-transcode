@@ -40,6 +40,8 @@
   "clock": "Zegar tego komputera nie zgadza się z zegarem Scryera.",
   "source_guard": "Na tym komputerze nie można chronić plików źródłowych.",
   "drive_trouble": "Nie można odczytać napędu dysków.",
+  "drive_not_allowed": "Nie zezwolono na dostęp do płyt. Zezwól na niego w Ustawieniach systemowych > Prywatność i ochrona > Pliki i foldery, w pozycji Scryer Transcode.",
+  "drive_no_rights": "To konto nie ma uprawnień do otwarcia napędu dysków.",
   "problem": "Zgłoszony problem: {{code}}",
   "settings_broken": "Plik ustawień worker.toml zawiera błąd. Miejsce wskazuje dziennik.",
   "data_folder": "Nie można użyć folderu danych aplikacji.",

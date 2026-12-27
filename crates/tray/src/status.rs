@@ -54,6 +54,8 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attention {
     Problem(ProblemCode),
+    /// The system does not let the worker read the disc.
+    DriveDenied,
     Drive,
     /// It does not say what.
     Unsaid,
@@ -171,11 +173,16 @@ impl Attention {
         if let Some(problem) = worker.problems.iter().find(a_state) {
             return Self::Problem(problem.clone());
         }
-        let trouble = |state| match state {
-            DriveState::PermissionDenied | DriveState::Unavailable | DriveState::Faulted => true,
-            DriveState::Empty | DriveState::Loading | DriveState::Ready | DriveState::Reading | DriveState::Unknown => false,
-        };
-        if worker.optical.as_ref().is_some_and(|o| o.drives.iter().any(|d| trouble(d.state))) { Self::Drive } else { Self::Unsaid }
+        let mut said = Self::Unsaid;
+        for drive in worker.optical.iter().flat_map(|o| &o.drives) {
+            match drive.state {
+                // Someone can allow it, so it goes before the others.
+                DriveState::PermissionDenied => return Self::DriveDenied,
+                DriveState::Unavailable | DriveState::Faulted => said = Self::Drive,
+                DriveState::Empty | DriveState::Loading | DriveState::Ready | DriveState::Reading | DriveState::Unknown => {}
+            }
+        }
+        said
     }
 
     fn said(&self, w: &Words) -> Option<String> {
@@ -193,11 +200,23 @@ impl Attention {
                 ProblemCode::Paused => &w.paused,
                 ProblemCode::Other(code) => return Some(fill(&w.problem, "code", code)),
             },
+            Self::DriveDenied => return Some(drive_denied(w).to_string()),
             Self::Drive => &w.drive_trouble,
             Self::Unsaid => return None,
         };
         Some(text.clone())
     }
+}
+
+/// That a disc may not be read here, and where to allow it.
+pub fn drive_denied(w: &Words) -> &str {
+    drive_denied_on(cfg!(target_os = "macos"), w)
+}
+
+/// Only macOS asks the person, and keeps their answer in its settings;
+/// elsewhere the account's own rights decide.
+fn drive_denied_on(macos: bool, w: &Words) -> &str {
+    if macos { &w.drive_not_allowed } else { &w.drive_no_rights }
 }
 
 impl Ending {
@@ -293,7 +312,7 @@ fn label(key: ConfigKey, w: &Words) -> Option<&str> {
         ConfigKey::HardwareOnly => Some(&w.hardware_only),
         ConfigKey::Optical | ConfigKey::OpticalEnabled => Some(&w.optical),
         ConfigKey::OpticalDrives => Some(&w.drives),
-        ConfigKey::OpticalMakemkv => Some(&w.makemkv),
+        ConfigKey::OpticalMakemkv | ConfigKey::OpticalUseMakemkv => Some(&w.makemkv),
         ConfigKey::OpticalMakemkvRegistered => Some(&w.registered),
         ConfigKey::Version
         | ConfigKey::State
@@ -329,6 +348,7 @@ pub(crate) mod tests {
             exit_code: None,
             problems: vec![],
             optical: None,
+            optical_on: false,
             ffmpeg: None,
             makemkv_key: None,
             detected: None,
@@ -367,6 +387,13 @@ pub(crate) mod tests {
         assert_eq!(Status::of(&w), Status::Attention(Attention::Unsaid));
         w.optical = Some(OpticalFacts { drives: vec![DriveFacts { id: "d".into(), state: DriveState::Faulted, formats: vec![] }], makemkv: None });
         assert_eq!(Status::of(&w), Status::Attention(Attention::Drive));
+        let denied = DriveFacts { id: "e".into(), state: DriveState::PermissionDenied, formats: vec![] };
+        w.optical.as_mut().unwrap().drives.push(denied);
+        assert_eq!(Status::of(&w), Status::Attention(Attention::DriveDenied));
+        let words = Locale::En.words().unwrap();
+        assert_eq!(Status::of(&w).said(&words).detail.as_deref(), Some(drive_denied(&words)));
+        assert!(drive_denied_on(true, &words).contains("System Settings"));
+        assert!(!drive_denied_on(false, &words).contains("System Settings"));
         w.problems = vec![ProblemCode::Paused, ProblemCode::FfmpegMissing];
         assert_eq!(Status::of(&w), Status::Attention(Attention::Problem(ProblemCode::FfmpegMissing)));
     }

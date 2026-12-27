@@ -152,6 +152,12 @@ impl Linux {
 }
 
 impl DriveBackend for Linux {
+    /// A container sees the host's drives in `/sys` whether or not it was
+    /// given one, so only a drive with its device node here counts.
+    fn present(&self) -> bool {
+        self.devices().any(|d| std::fs::metadata(&d.device).is_ok())
+    }
+
     fn list(&self) -> Vec<Drive> {
         let mut drives = Vec::new();
         for d in self.devices() {

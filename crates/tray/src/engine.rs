@@ -91,7 +91,9 @@ pub struct Shown {
     pub scratch: String,
     pub floor_gib: Option<u64>,
     pub hardware_only: bool,
-    pub optical: bool,
+    /// What the person chose; `None` while it is left to the worker, which
+    /// reads discs where it finds a drive.
+    pub optical: Option<bool>,
     pub drives: Vec<String>,
     pub makemkv: String,
     pub registered: bool,
@@ -105,7 +107,7 @@ impl Shown {
             scratch: settings.scratch_path.as_ref().map(|p| dir.join(p).to_string_lossy().into_owned()).unwrap_or_default(),
             floor_gib: settings.scratch_floor_gib,
             hardware_only: settings.hardware_only.unwrap_or_default(),
-            optical: settings.optical_enabled.unwrap_or_default(),
+            optical: settings.optical_enabled,
             drives: settings.optical_drives.clone().unwrap_or_default(),
             makemkv: settings.optical_makemkv.clone().unwrap_or_default(),
             registered: settings.optical_makemkv_registered.unwrap_or_default(),
@@ -132,7 +134,7 @@ impl Edit {
         settings.scratch_floor_gib = shown.floor_gib;
         let set = |is: bool, was: Option<bool>| if is { Some(true) } else { was.map(|_| false) };
         settings.hardware_only = set(shown.hardware_only, settings.hardware_only);
-        settings.optical_enabled = set(shown.optical, settings.optical_enabled);
+        settings.optical_enabled = shown.optical;
         settings.optical_makemkv_registered = set(shown.registered, settings.optical_makemkv_registered);
         settings.optical_makemkv = text(&shown.makemkv);
         let drives: Vec<String> = shown.drives.iter().filter_map(|d| text(d)).take(MAX_DRIVES).collect();
@@ -898,6 +900,14 @@ mod tests {
         let mut same = file.clone();
         Edit::All(Box::new(shown.clone())).apply(&mut same, dir);
         assert_eq!(same, file, "nothing changed");
+
+        // A choice is written as it was made, and only once one was.
+        for choice in [Some(true), Some(false)] {
+            let mut chosen = file.clone();
+            Edit::All(Box::new(Shown { optical: choice, ..shown.clone() })).apply(&mut chosen, dir);
+            assert_eq!(chosen, ConfigSettings { optical_enabled: choice, ..file.clone() });
+            assert_eq!(Shown::of(&chosen, dir).optical, choice);
+        }
 
         shown.name = " box ".into();
         shown.hardware_only = false;

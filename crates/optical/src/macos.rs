@@ -637,6 +637,11 @@ mod platform {
     }
 
     impl Platform for Mac {
+        /// The I/O registry alone: Disk Arbitration is not started.
+        fn attached(&self) -> Vec<Option<String>> {
+            drives().into_iter().map(|_| None).collect()
+        }
+
         fn drives(&self) -> Vec<Seen> {
             self.start();
             let drives = drives();

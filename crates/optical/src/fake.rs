@@ -118,6 +118,12 @@ impl Fake {
 }
 
 impl DriveBackend for Fake {
+    /// The folder a medium is put into is the drive: without it there is
+    /// none, and with it an empty one.
+    fn present(&self) -> bool {
+        self.root.parent().is_none_or(|folder| folder.as_os_str().is_empty() || folder.is_dir())
+    }
+
     fn list(&self) -> Vec<Drive> {
         self.state(ID).into_iter().collect()
     }

@@ -40,6 +40,8 @@
   "clock": "O relógio deste computador não corresponde ao do Scryer.",
   "source_guard": "Os arquivos de origem não podem ser protegidos neste computador.",
   "drive_trouble": "Não é possível ler uma unidade de disco.",
+  "drive_not_allowed": "O acesso aos discos não foi permitido. Permita-o em Ajustes do Sistema > Privacidade e Segurança > Arquivos e Pastas, em Scryer Transcode.",
+  "drive_no_rights": "Esta conta não tem permissão para abrir a unidade de disco.",
   "problem": "Problema informado: {{code}}",
   "settings_broken": "O arquivo de configurações worker.toml tem um erro. O log indica onde.",
   "data_folder": "A pasta de dados do app não pode ser usada.",

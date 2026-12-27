@@ -182,7 +182,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
     // The encode is real; the drive's pass is taken from Scryer's build alone.
     let ffmpeg = disc_ffmpeg_of(&dir, &ffmpeg_under_test().unwrap());
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.enrol = Some(core.enrolment());
     cfg.core = Some(core.addr.to_string());

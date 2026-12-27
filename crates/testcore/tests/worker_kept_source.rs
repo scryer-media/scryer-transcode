@@ -95,7 +95,7 @@ impl Rig {
         let core = TestCore::start().await.unwrap();
         let ffmpeg = if ffmpeg { disc_ffmpeg_of(&dir, &ffmpeg_under_test().unwrap()) } else { disc_ffmpeg(&dir) };
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
-        cfg.optical.enabled = true;
+        cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
         cfg.optical.fake = Some(slot);
         let mut reader = FakeReader::new(ReaderKind::FreeMkv);
         reader.faults = faults;

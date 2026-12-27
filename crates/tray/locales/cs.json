@@ -40,6 +40,8 @@
   "clock": "Hodiny tohoto počítače se neshodují s hodinami Scryeru.",
   "source_guard": "Na tomto počítači nelze chránit zdrojové soubory.",
   "drive_trouble": "Z diskové jednotky nelze číst.",
+  "drive_not_allowed": "Přístup k diskům nebyl povolen. Povolte ho v Nastavení systému > Soukromí a zabezpečení > Soubory a složky u položky Scryer Transcode.",
+  "drive_no_rights": "Tento účet nemá oprávnění otevřít diskovou jednotku.",
   "problem": "Nahlášený problém: {{code}}",
   "settings_broken": "Soubor nastavení worker.toml obsahuje chybu. Místo je uvedeno v protokolu.",
   "data_folder": "Datovou složku aplikace nelze použít.",

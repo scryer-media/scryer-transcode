@@ -984,7 +984,9 @@ pub struct CheckIn {
     pub trials: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical: Option<Optical>,
-    /// Distinguish an explicitly disabled reader from an older worker. A
+    /// Distinguish a worker that reads no discs from an older one: disc
+    /// reading was switched off, or was left to the worker and no drive was
+    /// there when it started. A
     /// worker with disc reading off holds no key file Scryer handed: it
     /// removes any an earlier process left, at start-up and when a set is
     /// announced.

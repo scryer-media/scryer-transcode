@@ -124,6 +124,9 @@ pub(crate) enum Medium {
 /// The platform side, behind a seam so the logic here is tested without a
 /// drive.
 pub(crate) trait Platform: Send + Sync + 'static {
+    /// The optical drives attached, each by its [`Seen::name`]. Asks nothing
+    /// of a medium and starts nothing.
+    fn attached(&self) -> Vec<Option<String>>;
     /// The optical drives present, at most a few. Must not spin a disc.
     fn drives(&self) -> Vec<Seen>;
     /// The volume label, when the platform did not give one with the
@@ -166,14 +169,23 @@ struct Current {
 /// The volume's access, from opening its root once. A volume the worker's
 /// user may not read is `PermissionDenied`. With the system's error when it
 /// could not be opened.
+///
+/// On macOS this is the first thing done with a disc that the person has to
+/// allow: the system asks them then, once for the app the worker runs in,
+/// and the call waits for their answer.
 fn access(root: &Path) -> (DriveState, Option<IoFault>) {
     let Err(e) = fs::read_dir(root) else { return (DriveState::Ready, None) };
-    let state = match e.kind() {
+    (not_listed(&e), Some(io_fault(&e)))
+}
+
+/// What a volume whose root could not be listed is. An account's missing
+/// rights (`EACCES`) and a person's refusal on macOS (`EPERM`) are one kind.
+fn not_listed(error: &io::Error) -> DriveState {
+    match error.kind() {
         ErrorKind::PermissionDenied => DriveState::PermissionDenied,
         ErrorKind::NotFound => DriveState::Loading,
         _ => DriveState::Faulted,
-    };
-    (state, Some(io_fault(&e)))
+    }
 }
 
 fn same_name(allowed: &str, name: &str) -> bool {
@@ -192,11 +204,14 @@ impl<P: Platform> Volumes<P> {
         self.tracks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the operator's list of drives, if there is one, has this.
+    fn allows(&self, name: Option<&str>) -> bool {
+        self.allowed.is_empty() || name.is_some_and(|n| self.allowed.iter().any(|a| same_name(a, n)))
+    }
+
     fn current(&self) -> Vec<Current> {
         let mut seen: Vec<Seen> = self.platform.drives();
-        if !self.allowed.is_empty() {
-            seen.retain(|s| s.name.as_deref().is_some_and(|n| self.allowed.iter().any(|a| same_name(a, n))));
-        }
+        seen.retain(|s| self.allows(s.name.as_deref()));
         seen.truncate(MAX_DEVICES);
         let mut tracks = self.lock();
         let before = tracks.values().map(|t| t.generation).sum::<u64>();
@@ -273,6 +288,10 @@ impl<P: Platform> Volumes<P> {
 }
 
 impl<P: Platform> DriveBackend for Volumes<P> {
+    fn present(&self) -> bool {
+        self.platform.attached().iter().any(|name| self.allows(name.as_deref()))
+    }
+
     fn list(&self) -> Vec<Drive> {
         self.current().into_iter().map(|c| c.drive).collect()
     }
@@ -319,6 +338,9 @@ mod tests {
     }
 
     impl Platform for Arc<Synthetic> {
+        fn attached(&self) -> Vec<Option<String>> {
+            self.drives.lock().unwrap().iter().map(|s| s.name.clone()).collect()
+        }
         fn drives(&self) -> Vec<Seen> {
             self.drives.lock().unwrap().clone()
         }
@@ -408,6 +430,33 @@ mod tests {
         platform.drives.lock().unwrap()[0].medium = mounted(8, &disc);
         assert_eq!(volumes.state(&id).unwrap().generation, 3);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_drive_is_present_with_or_without_a_disc_and_only_if_it_is_allowed() {
+        let platform = Arc::new(Synthetic::default());
+        let volumes = |allowed: &[&str]| Volumes::new(platform.clone(), allowed.iter().map(ToString::to_string).collect(), watch::Sender::default());
+        assert!(!volumes(&[]).present());
+        *platform.drives.lock().unwrap() = vec![seen("synthetic-drive-key", Some("E:"), Medium::Empty)];
+        assert!(volumes(&[]).present() && volumes(&["e:\\"]).present());
+        assert!(!volumes(&["F:"]).present(), "not a drive the operator named");
+        let mounted = mounted(1, Path::new("/synthetic/not-looked-at"));
+        platform.drives.lock().unwrap()[0].medium = mounted;
+        assert!(volumes(&[]).present());
+        assert_eq!(*platform.labels.lock().unwrap(), 0, "no disc is looked at");
+    }
+
+    /// A person's refusal on macOS is `EPERM`, a missing right `EACCES`:
+    /// both are for someone to allow, and neither is a fault of the disc.
+    #[cfg(unix)]
+    #[test]
+    fn a_volume_that_was_not_allowed_is_no_faulted_one() {
+        const EPERM: i32 = 1;
+        const EIO: i32 = 5;
+        const EACCES: i32 = 13;
+        for (code, state) in [(EPERM, DriveState::PermissionDenied), (EACCES, DriveState::PermissionDenied), (EIO, DriveState::Faulted)] {
+            assert_eq!(not_listed(&io::Error::from_raw_os_error(code)), state, "{code}");
+        }
     }
 
     #[test]

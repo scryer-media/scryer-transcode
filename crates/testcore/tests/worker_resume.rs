@@ -153,7 +153,7 @@ impl Rig {
         }
         let core = TestCore::start().await.unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
-        cfg.optical.enabled = true;
+        cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
         cfg.optical.fake = Some(slot);
         let reads = readers[0].runs.clone();
         let kinds = readers.iter().map(|r| r.kind).collect();

@@ -86,7 +86,7 @@ fn start_with(core: &TestCore, dir: &Path, ffmpeg: &Path, more: &[&std::ffi::OsS
         .arg(dir.join("scratch"))
         .arg("--ffmpeg")
         .arg(ffmpeg)
-        .args(["--scratch-floor-gib", "0", "--cache-mib", "1", "--no-nice", "--log-level", "warn"])
+        .args(["--scratch-floor-gib", "0", "--cache-mib", "1", "--no-nice", "--no-optical", "--log-level", "warn"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -471,7 +471,7 @@ async fn each_start_up_failure_ends_the_worker_with_its_own_exit_code() {
     std::fs::write(&scratch, b"not a folder").unwrap();
     let state = dir.join("state-for-scratch");
     let mut child = Command::new(env!("CARGO_BIN_EXE_scryer-transcode-worker"))
-        .args(["--link-stdio", "--core-fingerprint", &core.fingerprint(), "--no-nice", "--log-level", "warn"])
+        .args(["--link-stdio", "--core-fingerprint", &core.fingerprint(), "--no-nice", "--no-optical", "--log-level", "warn"])
         .arg("--scratch")
         .arg(&scratch)
         .arg("--state")

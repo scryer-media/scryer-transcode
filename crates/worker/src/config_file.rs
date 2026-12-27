@@ -19,12 +19,16 @@
 //! floor_gib = 10
 //!
 //! [optical]
-//! enabled = true
+//! enabled = true                   # left out: on if a drive is found
 //! drives = []                      # empty: every drive found
 //! key_files = ["/srv/worker/keydb.cfg"]
 //! makemkv = "/opt/makemkv/makemkvcon"
-//! makemkv_registered = false
+//! use_makemkv = true               # false: never, whatever its registration
 //! ```
+//!
+//! `optical.makemkv_registered = true` states that MakeMKV is registered,
+//! for macOS alone; elsewhere the worker finds that out and the key has no
+//! effect.
 //!
 //! Every key but `version` may be left out. Paths are taken as the flags
 //! take them: a relative one is relative to the folder the worker is
@@ -87,6 +91,7 @@ pub struct Settings {
     pub key_files: Option<Vec<PathBuf>>,
     pub makemkv: Option<PathBuf>,
     pub makemkv_registered: Option<bool>,
+    pub use_makemkv: Option<bool>,
 }
 
 impl Settings {
@@ -109,6 +114,7 @@ impl Settings {
             key_files: self.key_files.or(under.key_files),
             makemkv: self.makemkv.or(under.makemkv),
             makemkv_registered: self.makemkv_registered.or(under.makemkv_registered),
+            use_makemkv: self.use_makemkv.or(under.use_makemkv),
         }
     }
 }
@@ -205,6 +211,7 @@ pub fn spoken(settings: &Settings) -> ConfigSettings {
         optical_key_files: settings.key_files.as_ref().map(paths),
         optical_makemkv: settings.makemkv.as_ref().map(path),
         optical_makemkv_registered: settings.makemkv_registered,
+        optical_use_makemkv: settings.use_makemkv,
         stranger: None,
     }
 }
@@ -276,6 +283,7 @@ fn render(s: &ConfigSettings) -> String {
             ("key_files", list(&s.optical_key_files)),
             ("makemkv", text(&s.optical_makemkv)),
             ("makemkv_registered", flag(s.optical_makemkv_registered)),
+            ("use_makemkv", flag(s.optical_use_makemkv)),
         ],
     );
     out
@@ -349,6 +357,7 @@ fn changes(old: &Settings, new: &Settings, flags: &Settings) -> Vec<ConfigChange
         one(ConfigKey::OpticalKeyFiles, &old.key_files, &new.key_files, &flags.key_files),
         one(ConfigKey::OpticalMakemkv, &old.makemkv, &new.makemkv, &flags.makemkv),
         one(ConfigKey::OpticalMakemkvRegistered, &old.makemkv_registered, &new.makemkv_registered, &flags.makemkv_registered),
+        one(ConfigKey::OpticalUseMakemkv, &old.use_makemkv, &new.use_makemkv, &flags.use_makemkv),
     ]
     .into_iter()
     .flatten()
@@ -459,6 +468,7 @@ fn spoken_key(key: Key) -> ConfigKey {
         Key::OpticalKeyFiles => ConfigKey::OpticalKeyFiles,
         Key::OpticalMakemkv => ConfigKey::OpticalMakemkv,
         Key::OpticalMakemkvRegistered => ConfigKey::OpticalMakemkvRegistered,
+        Key::OpticalUseMakemkv => ConfigKey::OpticalUseMakemkv,
     }
 }
 
@@ -540,6 +550,7 @@ impl File<'_> {
             Key::OpticalKeyFiles => out.key_files = Some(self.paths(key, v, MAX_OWN_KEY_FILES)?),
             Key::OpticalMakemkv => out.makemkv = Some(self.path(key, v)?),
             Key::OpticalMakemkvRegistered => out.makemkv_registered = Some(self.boolean(key, v)?),
+            Key::OpticalUseMakemkv => out.use_makemkv = Some(self.boolean(key, v)?),
         }
         Ok(())
     }
@@ -697,6 +708,7 @@ mod tests {
             optical_key_files: Some(Vec::new()),
             optical_makemkv: Some("/opt/makemkvcon".into()),
             optical_makemkv_registered: Some(true),
+            optical_use_makemkv: Some(false),
             stranger: None,
         }
     }
@@ -710,7 +722,7 @@ mod tests {
         let flags = Settings { ffmpeg: Some("/other/ffmpeg".into()), ..Settings::default() };
         let changed = write(&path, &flags, &full()).unwrap();
         assert_eq!(spoken(&read(&path).unwrap()), full());
-        assert_eq!(changed.len(), 15, "every setting but the unchanged one: {changed:?}");
+        assert_eq!(changed.len(), 16, "every setting but the unchanged one: {changed:?}");
         for c in &changed {
             assert_ne!(c.key, ConfigKey::Nice);
             assert_eq!(c.takes_effect, if c.key == ConfigKey::Ffmpeg { TakesEffect::FlagWins } else { TakesEffect::NextStart });
@@ -727,7 +739,7 @@ mod tests {
         assert_eq!(read(&path).unwrap().name, None);
         // A file that is gone is made anew.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(write(&path, &flags, &full()).unwrap().len(), 16);
+        assert_eq!(write(&path, &flags, &full()).unwrap().len(), 17);
         let _ = std::fs::remove_dir_all(dir);
     }
 

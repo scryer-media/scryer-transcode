@@ -40,6 +40,8 @@
   "clock": "El reloj de este equipo no coincide con el de Scryer.",
   "source_guard": "Los archivos de origen no se pueden proteger en este equipo.",
   "drive_trouble": "No se puede leer una unidad de disco.",
+  "drive_not_allowed": "No se ha permitido el acceso a los discos. Permítelo en Ajustes del Sistema > Privacidad y seguridad > Archivos y carpetas, en Scryer Transcode.",
+  "drive_no_rights": "Esta cuenta no tiene permiso para abrir la unidad de disco.",
   "problem": "Problema notificado: {{code}}",
   "settings_broken": "El archivo de ajustes worker.toml tiene un error. El registro indica dónde.",
   "data_folder": "No se puede usar la carpeta de datos de la aplicación.",

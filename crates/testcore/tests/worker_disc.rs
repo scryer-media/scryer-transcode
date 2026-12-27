@@ -260,7 +260,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     let core = TestCore::start().await.unwrap();
     let scratch = dir.join("scratch");
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), disc_ffmpeg(&dir));
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     let held = FakeGate { path: FIRST.into(), reached: Arc::new(Notify::new()), open: Arc::new(Notify::new()) };
     cfg.optical.fake_readers = case.readers(&held);
@@ -617,7 +617,7 @@ impl Bench {
         }
         let core = TestCore::start().await.unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
-        cfg.optical.enabled = true;
+        cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
         cfg.optical.fake = Some(slot);
         cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::FreeMkv), FakeReader::new(ReaderKind::MakeMkv)]);
         cfg.optical.fake_title_reader = Some(MakeMkv { executable: dir.join("never-started"), home: None, stated_registered: true, keyed: KeyHome::default() });

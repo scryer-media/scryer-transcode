@@ -99,6 +99,8 @@ pub struct View<'a> {
     /// The settings as last read, and which reading it is: the fields are
     /// only filled in again for a new one.
     pub settings: Option<Shown>,
+    /// The worker reads discs, for the tick while nobody chose.
+    pub optical_on: bool,
     pub reading: u64,
     pub save: Went,
     pub restart_needed: bool,
@@ -112,6 +114,8 @@ pub struct View<'a> {
     /// The worker can give MakeMKV a key here.
     pub key_taken: bool,
     pub key_held: bool,
+    /// Nobody but the person can say whether MakeMKV is registered here.
+    pub ask_registered: bool,
     pub update_mode: UpdateMode,
     pub update: UpdateView,
     pub detected: DetectedView,

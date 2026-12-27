@@ -198,7 +198,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
 
     let core = TestCore::start().await.unwrap();
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(dir));
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::MakeMkv)]);
     cfg.optical.fake_title_reader = Some(MakeMkv { executable: exe, home: Some(home), stated_registered: true, keyed: KeyHome::default() });

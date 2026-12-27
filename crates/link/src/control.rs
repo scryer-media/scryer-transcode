@@ -509,6 +509,11 @@ pub struct WorkerStatus {
     /// Absent when disc reading is off, or its drives were not looked at yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical: Option<OpticalFacts>,
+    /// Disc reading is on: switched on, or left to the worker
+    /// (`optical.enabled` not given) and a drive was there when it started.
+    /// Absent when it is not, and from a worker before this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optical_on: bool,
     /// The ffmpeg in use; absent until it was looked at, and from a worker
     /// before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -895,6 +900,8 @@ pub enum ConfigKey {
     OpticalMakemkv,
     #[serde(rename = "optical.makemkv_registered")]
     OpticalMakemkvRegistered,
+    #[serde(rename = "optical.use_makemkv")]
+    OpticalUseMakemkv,
     /// A key a newer worker has.
     #[serde(other, rename = "unknown")]
     Unknown,
@@ -940,6 +947,8 @@ pub struct ConfigSettings {
     pub optical_makemkv: Option<String>,
     #[serde(rename = "optical.makemkv_registered", skip_serializing_if = "Option::is_none")]
     pub optical_makemkv_registered: Option<bool>,
+    #[serde(rename = "optical.use_makemkv", skip_serializing_if = "Option::is_none")]
+    pub optical_use_makemkv: Option<bool>,
     /// The first key read that is no setting, cut to [`MAX_STRANGER`].
     #[serde(skip)]
     pub stranger: Option<String>,
@@ -1013,6 +1022,7 @@ impl<'de> Deserialize<'de> for ConfigSettings {
                         ConfigKey::OpticalKeyFiles => s.optical_key_files = map.next_value()?,
                         ConfigKey::OpticalMakemkv => s.optical_makemkv = map.next_value()?,
                         ConfigKey::OpticalMakemkvRegistered => s.optical_makemkv_registered = map.next_value()?,
+                        ConfigKey::OpticalUseMakemkv => s.optical_use_makemkv = map.next_value()?,
                         ConfigKey::Version | ConfigKey::Scratch | ConfigKey::Optical | ConfigKey::Unknown => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -1133,6 +1143,7 @@ mod tests {
             optical_key_files: Some(vec!["a.cfg".into(), "b.cfg".into()]),
             optical_makemkv: Some("bin/makemkvcon".into()),
             optical_makemkv_registered: Some(false),
+            optical_use_makemkv: Some(false),
             stranger: None,
         }
     }
@@ -1314,6 +1325,7 @@ mod tests {
                     key_unused: true,
                 }),
             }),
+            optical_on: true,
             ffmpeg: Some(FfmpegFacts { found: true, version: Some("ffmpeg version 8.0".into()), release: None, fork: None, source: FfmpegSource::Bundled }),
             makemkv_key: Some(MakeMkvKeyFacts { taken: true, held: false }),
             detected: Some(Detected::of(&listed(&["zscale", "tonemap", "sidedata"]), &hardware())),

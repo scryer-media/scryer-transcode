@@ -27,7 +27,7 @@ async fn navigate() -> Result<()> {
     std::fs::create_dir(&dir)?;
     let core = TestCore::start().await?;
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.drives = vec![std::env::args_os().nth(1).context("missing device")?.into()];
     cfg.scratch_floor_bytes = 0;
     cfg.core = Some(core.addr.to_string());

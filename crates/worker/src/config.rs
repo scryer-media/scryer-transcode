@@ -50,6 +50,10 @@ pub struct Timeouts {
     pub stop_wait: Duration,
     /// How long the worker waits for its passes to end when it stops.
     pub stopping: Duration,
+    /// How long a starting worker waits for the first look at its drives
+    /// before it dials. macOS holds that look until the person answers
+    /// whether the app may read discs.
+    pub first_look: Duration,
     /// All of one pass's field samples together
     /// (`scryer_transcode_command::field_scan`). A scan that has not
     /// finished by then ends its pass `PASS_FIELD_SCAN_TIMED_OUT`: a source
@@ -79,6 +83,7 @@ impl Default for Timeouts {
             pass_stall: Duration::from_secs(120),
             stop_wait: scryer_transcode_run::supervise::STOP_WAIT,
             stopping: scryer_transcode_link::exit::STOP_BOUND,
+            first_look: Duration::from_secs(10),
             field_scan: FIELD_SCAN_BOUND,
             film_times: FILM_TIMES_BOUND,
             menu_text: MENU_TEXT_BOUND,
@@ -141,10 +146,33 @@ pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeRanges, FakeReader};
 
+/// Whether the worker reads discs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiscReading {
+    /// Switched on: also with no drive, which may be attached later.
+    On,
+    #[default]
+    Off,
+    /// Nobody chose: on when a drive is attached as the worker starts.
+    WhereADriveIs,
+}
+
+impl DiscReading {
+    /// `chosen` as the flags and the file give it.
+    pub fn of(chosen: Option<bool>) -> Self {
+        match chosen {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None => Self::WhereADriveIs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {
-    /// `--optical`: without it nothing else here has any effect.
-    pub enabled: bool,
+    /// `--optical`, `--no-optical`, or neither. While discs are not read
+    /// nothing else here has any effect.
+    pub reading: DiscReading,
     /// `--optical-drive`: only these drives; empty means every one found.
     pub drives: Vec<PathBuf>,
     /// `--keydb`, repeatable: the worker's own FreeMKV key files, asked
@@ -156,9 +184,12 @@ pub struct OpticalConfig {
     /// for makemkvcon on `PATH` and in MakeMKV's install folder
     /// ([`crate::discover::makemkv`]).
     pub makemkv: Option<PathBuf>,
+    /// `--no-makemkv`: MakeMKV is not used, whatever registration or key
+    /// there is, and the check-in names no such reader.
+    pub no_makemkv: bool,
     /// `--makemkv-registered`: the operator states a MakeMKV registration is
-    /// present, where the worker finds none it can tell (macOS, and Windows
-    /// with no key in the registry).
+    /// present, where the worker cannot find that out (macOS). On Linux and
+    /// Windows it does, and this has no effect.
     pub makemkv_registered: bool,
     /// `SCRYER_TRANSCODE_MAKEMKV_KEY` or `--makemkv-key-file`: the
     /// operator's MakeMKV registration key, checked. Wins over a key Scryer
