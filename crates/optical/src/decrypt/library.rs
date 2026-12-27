@@ -103,10 +103,19 @@ impl Loaded {
 }
 
 impl Functions {
-    /// From the first of `candidates` that loads and has all of them.
-    fn load(candidates: &[PathBuf]) -> Option<Self> {
-        candidates.iter().find_map(|path| {
-            let library = Loaded::load(path)?;
+    /// From the first of `candidates` that loads and has all of them. One
+    /// whose file is there and does not load is told apart from none.
+    fn load(candidates: &[PathBuf]) -> Result<Self, OpenFault> {
+        let mut fault = OpenFault::LibraryMissing;
+        let functions = candidates.iter().find_map(|path| {
+            let Some(library) = Loaded::load(path) else {
+                // A bare name is looked for by the system, so there is no
+                // file of that name to speak of.
+                if path.is_absolute() && path.is_file() {
+                    fault = OpenFault::LibraryNotLoaded;
+                }
+                return None;
+            };
             let find = |name| library.find(name);
             let (create, open) = (find(c"mmbd_create_context")?, find(c"mmbd_open")?);
             let (decrypt, destroy) = (find(c"mmbd_decrypt_unit")?, find(c"mmbd_destroy_context")?);
@@ -123,7 +132,8 @@ impl Functions {
                     destroy: std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn(*mut c_void)>(destroy),
                 }
             })
-        })
+        });
+        functions.ok_or(fault)
     }
 }
 
@@ -133,18 +143,13 @@ pub(crate) struct Mmbd {
     context: NonNull<c_void>,
     /// What [`hear`] writes to while the context exists.
     heard: Arc<Heard>,
-    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
     watch: super::started::Watch,
 }
 
 impl Mmbd {
     /// Open the disc in `device`. Blocks for as long as the library does.
-    #[cfg_attr(
-        not(any(target_os = "linux", all(windows, target_pointer_width = "64"))),
-        allow(dead_code, reason = "called by the helper, on Linux and Windows")
-    )]
     pub(crate) fn open(candidates: &[PathBuf], device: &Path) -> Result<Self, OpenFault> {
-        Self::open_with(Functions::load(candidates).ok_or(OpenFault::LibraryMissing)?, device)
+        Self::open_with(Functions::load(candidates)?, device)
     }
 
     fn open_with(functions: Functions, device: &Path) -> Result<Self, OpenFault> {
@@ -154,27 +159,14 @@ impl Mmbd {
         // `Mmbd` below keeps until after the context is destroyed, and is
         // only shared; the library takes null for no further arguments.
         let context = unsafe { (functions.create)(Arc::as_ptr(&heard).cast_mut().cast(), hear, std::ptr::null()) };
-        #[cfg_attr(
-            not(any(target_os = "linux", all(windows, target_pointer_width = "64"))),
-            allow(unused_mut, reason = "the watch is set on Linux and Windows")
-        )]
-        let mut disc = Self {
-            functions,
-            context: NonNull::new(context).ok_or(OpenFault::NotOpened(None))?,
-            heard,
-            #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
-            watch: super::started::Watch::begin(),
-        };
+        let mut disc = Self { functions, context: NonNull::new(context).ok_or(OpenFault::NotOpened(None))?, heard, watch: super::started::Watch::begin() };
         // SAFETY: a context made above and not yet destroyed, and a
         // NUL-terminated path that outlives the call.
         if unsafe { (functions.open)(disc.context.as_ptr(), device.as_ptr()) } != 0 {
             let cause = *disc.heard.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             return Err(OpenFault::NotOpened(cause));
         }
-        #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
-        {
-            disc.watch = super::started::Watch::begin();
-        }
+        disc.watch = super::started::Watch::begin();
         Ok(disc)
     }
 }
@@ -187,15 +179,8 @@ impl Decryptor for Mmbd {
         unsafe { (self.functions.decrypt)(self.context.as_ptr(), clip, offset, unit.as_mut_ptr()) == 0 }
     }
 
-    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
     fn alive(&mut self) -> bool {
         self.watch.alive()
-    }
-
-    /// The library starts nothing elsewhere: it is not run there.
-    #[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
-    fn alive(&mut self) -> bool {
-        true
     }
 }
 
@@ -283,5 +268,32 @@ mod tests {
         for candidates in [vec![], vec![PathBuf::from("/synthetic/libmmbd.so.0")], vec![PathBuf::from(system)]] {
             assert_eq!(Mmbd::open(&candidates, Path::new("/dev/sr-synthetic-fixture")).err(), Some(OpenFault::LibraryMissing));
         }
+    }
+
+    #[test]
+    fn a_library_that_is_there_and_does_not_load_is_not_a_missing_one() {
+        let dir = std::env::temp_dir().join(format!("scryer-transcode-unloadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (absent, unloadable) = (dir.join("absent"), dir.join("unloadable"));
+        std::fs::write(&unloadable, b"no library").unwrap();
+        let open = |candidates: &[PathBuf]| Mmbd::open(candidates, Path::new("/dev/sr-synthetic-fixture")).err();
+        assert_eq!(open(std::slice::from_ref(&unloadable)), Some(OpenFault::LibraryNotLoaded));
+        // Whatever else was looked for before and after it.
+        assert_eq!(open(&[absent.clone(), unloadable, absent.clone()]), Some(OpenFault::LibraryNotLoaded));
+        assert_eq!(open(&[absent]), Some(OpenFault::LibraryMissing));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Loads MakeMKV's own library where it is installed and looks its
+    /// functions up. None is called: the first of them starts `makemkvcon`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_installed_library_has_the_functions_used() {
+        let library = PathBuf::from("/Applications/MakeMKV.app/Contents/lib").join(crate::menu_clips::helper::LIBRARY);
+        if !library.is_file() {
+            eprintln!("skipped: MakeMKV is not installed");
+            return;
+        }
+        assert_eq!(Functions::load(&[library]).err(), None);
     }
 }

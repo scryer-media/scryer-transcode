@@ -32,7 +32,6 @@ use scryer_transcode_link::navigation_fault::IoFault;
 use crate::unread::io_fault;
 
 pub(crate) mod library;
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test))]
 pub(crate) mod started;
 
 /// What a Blu-ray encrypts at once: 32 source packets.
@@ -59,6 +58,8 @@ pub(crate) trait Decryptor {
 pub(crate) enum OpenFault {
     /// Not installed, or it lacks a function.
     LibraryMissing,
+    /// Its file is there and the system would not load it.
+    LibraryNotLoaded,
     /// It could not open the disc, and what it said of that when it said
     /// something this build knows.
     NotOpened(Option<OpenCause>),

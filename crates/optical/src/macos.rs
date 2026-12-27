@@ -202,7 +202,7 @@ fn eject_error(status: u32) -> io::Error {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use platform::Mac;
+pub(crate) use platform::{Mac, mounted_at};
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -504,6 +504,32 @@ mod platform {
         };
         unsafe { CFRelease(dict) };
         description
+    }
+
+    /// Where the volume of the disk `name` (`disk4`) is mounted now, as Disk
+    /// Arbitration has it; `None` when it is not, or there is no such disk.
+    /// For a process that asks once and keeps no session.
+    pub(crate) fn mounted_at(name: &str) -> Option<PathBuf> {
+        let name = std::ffi::CString::new(name).ok()?;
+        // SAFETY: plain framework calls with a NUL-terminated name; the
+        // session and the disk are this function's own, checked, live while
+        // they are used and released once.
+        unsafe {
+            let session = DASessionCreate(std::ptr::null());
+            if session.is_null() {
+                return None;
+            }
+            let disk = DADiskCreateFromBSDName(std::ptr::null(), session, name.as_ptr());
+            let volume = if disk.is_null() {
+                None
+            } else {
+                let volume = describe(disk).volume;
+                CFRelease(disk);
+                volume
+            };
+            CFRelease(session);
+            volume
+        }
     }
 
     extern "C" fn appeared(disk: DADiskRef, context: *mut c_void) {

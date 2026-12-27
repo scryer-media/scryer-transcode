@@ -80,10 +80,6 @@ fn unread(path: &str, length: u64, at: Option<u64>, error: &io::Error) -> NoPage
 /// The files of `disc` to copy, from its list alone; `None` when it has no
 /// Java menu. More or longer ones than are taken are refused before any is
 /// read.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
 pub(crate) fn listed<R: Read + Seek>(disc: &RefCell<DiscReader<R>>) -> Option<Result<Vec<(String, u64)>, MenuPagesFault>> {
     let disc = disc.borrow();
     let files: Vec<(String, u64)> = disc.files().filter(|(path, _)| is_wanted(path)).map(|(path, length)| (path.to_owned(), length)).collect();
@@ -94,10 +90,6 @@ pub(crate) fn listed<R: Read + Seek>(disc: &RefCell<DiscReader<R>>) -> Option<Re
 }
 
 /// Copy `files` of `disc` to `out`.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
 pub(crate) fn copy<R: Read + Seek>(disc: &RefCell<DiscReader<R>>, files: &[(String, u64)], out: &mut impl Write) -> Result<(), NoPage> {
     let unwritten = |_| MenuPagesFault::Other;
     let mut disc = disc.borrow_mut();

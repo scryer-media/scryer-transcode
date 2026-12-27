@@ -22,11 +22,8 @@ mod fake;
 pub use fake::{FakeFaults, FakeGate, FakeReader};
 #[cfg(any(test, feature = "optical-fake"))]
 pub use menu_clips::{FakeDisc, FakeMenuClips, FakeRanges};
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod decrypt;
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod device_folder;
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test, feature = "optical-fake"))]
 mod disc_kind;
 pub mod dvd_sectors;
 pub mod java_files;
@@ -45,8 +42,7 @@ pub mod reader;
 mod unread;
 pub use navigation::Noted;
 pub use unread::{Unread, io_fault};
-#[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "the fake drive uses only the tree walk here"))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "only the tree walk is used where the system does not mount the disc"))]
 mod volume;
 #[cfg(any(windows, test))]
 mod windows;

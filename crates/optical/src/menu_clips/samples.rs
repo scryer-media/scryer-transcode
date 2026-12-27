@@ -204,35 +204,25 @@ pub(super) async fn sampled(
 
 /// Run the helper with the arguments after [`SUBCOMMAND`].
 pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
-    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
-    {
-        use crate::decrypt::started;
-        let (end, disc) = if started::own() { sample_to_folder(args) } else { (Err(EarlyPreviewFault::HelperFailed), None) };
-        let code = match &end {
-            Ok(()) => {
-                super::helper::say(DONE);
-                ExitCode::SUCCESS
-            }
-            Err(fault) => {
-                super::helper::say(fault.code());
-                ExitCode::FAILURE
-            }
-        };
-        // Closing the disc comes after it is said.
-        drop(disc);
-        started::end();
-        code
-    }
-    #[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
-    {
-        drop(args);
-        super::helper::say(EarlyPreviewFault::NotSupported.code());
-        ExitCode::FAILURE
-    }
+    use crate::decrypt::started;
+    let (end, disc) = if started::own() { sample_to_folder(args) } else { (Err(EarlyPreviewFault::HelperFailed), None) };
+    let code = match &end {
+        Ok(()) => {
+            super::helper::say(DONE);
+            ExitCode::SUCCESS
+        }
+        Err(fault) => {
+            super::helper::say(fault.code());
+            ExitCode::FAILURE
+        }
+    };
+    // Closing the disc comes after it is said.
+    drop(disc);
+    started::end();
+    code
 }
 
 /// Sample into the named folder, giving back what must still be closed.
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
 fn sample_to_folder(mut args: impl Iterator<Item = OsString>) -> (Result<(), EarlyPreviewFault>, Option<crate::decrypt::library::Mmbd>) {
     use std::path::PathBuf;
 
@@ -253,7 +243,13 @@ fn sample_to_folder(mut args: impl Iterator<Item = OsString>) -> (Result<(), Ear
     let Some((drive, fingerprint, into, image, room)) = asked() else { return (Err(EarlyPreviewFault::HelperFailed), None) };
     let libraries: Vec<PathBuf> = args.map(PathBuf::from).collect();
     let disc = device::open(&drive).and_then(|disc| Overlaid::new(disc, image)).and_then(|disc| DiscReader::open(disc, 0));
-    let Ok(disc) = disc else { return (Err(EarlyPreviewFault::DiscUnreadable), None) };
+    let disc = match disc {
+        Ok(disc) => disc,
+        Err(e) => {
+            eprintln!("the disc could not be opened: {:?}", crate::unread::io_fault(&e));
+            return (Err(EarlyPreviewFault::DiscUnreadable), None);
+        }
+    };
     let open = || Mmbd::open(&libraries, &drive).inspect_err(|fault| eprintln!("the library did not open the disc: {fault:?}"));
     let tell = |sampled: &Sampled| {
         // Its JSON is one line: it has no text but codes.
@@ -266,10 +262,8 @@ fn sample_to_folder(mut args: impl Iterator<Item = OsString>) -> (Result<(), Ear
     sample(disc, fingerprint, |disc| device::navigation(&drive, disc), open, &out)
 }
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 pub(super) use sampling::*;
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod sampling {
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -557,6 +551,7 @@ mod sampling {
             RangeFault::DiscUnreadable(_) => Unsampled::Here(EarlyPreviewFault::ClipUnreadable),
             RangeFault::DecryptFailed { .. } | RangeFault::SyncLost { .. } => Unsampled::Here(EarlyPreviewFault::DecryptFailed),
             RangeFault::Open(OpenFault::LibraryMissing) => Unsampled::All(EarlyPreviewFault::LibraryMissing),
+            RangeFault::Open(OpenFault::LibraryNotLoaded) => Unsampled::All(EarlyPreviewFault::LibraryNotLoaded),
             RangeFault::Open(OpenFault::NotOpened(_)) => Unsampled::All(EarlyPreviewFault::DiscNotOpened),
             RangeFault::HelperEnded => Unsampled::All(EarlyPreviewFault::HelperFailed),
         }
@@ -830,9 +825,11 @@ mod sampling {
 
         #[test]
         fn a_disc_the_library_does_not_open_ends_it() {
-            for (open, fault) in
-                [(OpenFault::LibraryMissing, EarlyPreviewFault::LibraryMissing), (OpenFault::NotOpened(None), EarlyPreviewFault::DiscNotOpened)]
-            {
+            for (open, fault) in [
+                (OpenFault::LibraryMissing, EarlyPreviewFault::LibraryMissing),
+                (OpenFault::LibraryNotLoaded, EarlyPreviewFault::LibraryNotLoaded),
+                (OpenFault::NotOpened(None), EarlyPreviewFault::DiscNotOpened),
+            ] {
                 let (end, told) = all(&titles_disc(), Err(open));
                 assert_eq!((end, told.len()), (Err(fault), 0));
             }

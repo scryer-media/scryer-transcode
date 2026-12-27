@@ -189,6 +189,9 @@ pub enum EarlyPreviewFault {
     NoRegistration,
     /// MakeMKV's library is not installed beside it, or lacks a function.
     LibraryMissing,
+    /// MakeMKV's library is there and the system would not load it: it is for
+    /// another processor, damaged, or not signed as the system asks.
+    LibraryNotLoaded,
     /// The library could not open the disc.
     DiscNotOpened,
     /// The disc's file system or its navigation could not be read.
@@ -235,6 +238,7 @@ impl EarlyPreviewFault {
         Self::NotSupported,
         Self::NoRegistration,
         Self::LibraryMissing,
+        Self::LibraryNotLoaded,
         Self::DiscNotOpened,
         Self::DiscUnreadable,
         Self::DiscChanged,
@@ -261,6 +265,7 @@ impl EarlyPreviewFault {
             Self::NotSupported => "EARLY_PREVIEW_NOT_SUPPORTED",
             Self::NoRegistration => "EARLY_PREVIEW_NO_REGISTRATION",
             Self::LibraryMissing => "EARLY_PREVIEW_LIBRARY_MISSING",
+            Self::LibraryNotLoaded => "EARLY_PREVIEW_LIBRARY_NOT_LOADED",
             Self::DiscNotOpened => "EARLY_PREVIEW_DISC_NOT_OPENED",
             Self::DiscUnreadable => "EARLY_PREVIEW_DISC_UNREADABLE",
             Self::DiscChanged => "EARLY_PREVIEW_DISC_CHANGED",

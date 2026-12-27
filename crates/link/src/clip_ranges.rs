@@ -57,6 +57,9 @@ pub enum RangeOutcome {
     LibraryEnded,
     /// MakeMKV's library is not installed beside it, or lacks a function.
     LibraryMissing,
+    /// MakeMKV's library is there and the system would not load it: it is for
+    /// another processor, damaged, or not signed as the system asks.
+    LibraryNotLoaded,
     /// The library could not open the disc.
     DiscNotOpened,
     /// The drive holds another disc.
@@ -92,6 +95,7 @@ impl RangeOutcome {
         Self::SyncLost,
         Self::LibraryEnded,
         Self::LibraryMissing,
+        Self::LibraryNotLoaded,
         Self::DiscNotOpened,
         Self::DiscChanged,
         Self::NoRegistration,
@@ -113,6 +117,7 @@ impl RangeOutcome {
             Self::SyncLost => "RANGE_SYNC_LOST",
             Self::LibraryEnded => "RANGE_LIBRARY_ENDED",
             Self::LibraryMissing => "RANGE_LIBRARY_MISSING",
+            Self::LibraryNotLoaded => "RANGE_LIBRARY_NOT_LOADED",
             Self::DiscNotOpened => "RANGE_DISC_NOT_OPENED",
             Self::DiscChanged => "RANGE_DISC_CHANGED",
             Self::NoRegistration => "RANGE_NO_REGISTRATION",

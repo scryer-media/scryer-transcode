@@ -70,7 +70,6 @@ use crate::reader::DriveTarget;
 use crate::reader::child::{Ran, Recording, reader_command, run_asked_to_end};
 use crate::reader::makemkv::{ImageRun, MakeMkv};
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test))]
 mod device;
 pub mod helper;
 pub mod ranges;
@@ -79,8 +78,62 @@ pub mod samples;
 use ranges::{RANGES_FOLDER, RangeEvents, RangeFile, RangeTime, RangesEnd, RangesRead};
 use samples::{SAMPLES_FOLDER, Sampled, SamplesEnd, Sampling, sampled};
 
-/// Whether the helper runs on this system.
-const SUPPORTED: bool = cfg!(any(target_os = "linux", all(windows, target_pointer_width = "64")));
+/// Whether this system has the helper's own needs of it ([`device`],
+/// [`crate::decrypt::started`]): every one MakeMKV is built for does.
+const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", all(windows, target_pointer_width = "64")));
+
+/// What differs from system to system in how MakeMKV is installed. Nothing
+/// else about it does here.
+struct Install {
+    /// The library's file name.
+    library: &'static str,
+    /// The library's folder, from the one `makemkvcon` is in.
+    folder: &'static str,
+    /// The library by name alone, where the system's loader has folders of
+    /// its own a package may have put it in.
+    searched: &'static [&'static str],
+    /// The system's programs, on the search path beside `makemkvcon`.
+    programs: &'static [&'static str],
+}
+
+impl Install {
+    const LINUX: Self = Self { library: "libmmbd.so.0", folder: "../lib", searched: &["libmmbd.so.0"], programs: &["/usr/bin", "/bin"] };
+    /// The app bundle: `Contents/MacOS` and `Contents/lib`.
+    const MACOS: Self = Self { library: "libmmbd_new.dylib", folder: "../lib", searched: &[], programs: &["/usr/bin", "/bin"] };
+    const WINDOWS: Self = Self { library: "libmmbd64.dll", folder: "", searched: &[], programs: &[] };
+    /// This system's.
+    const HERE: Self = if cfg!(windows) {
+        Self::WINDOWS
+    } else if cfg!(target_os = "macos") {
+        Self::MACOS
+    } else {
+        Self::LINUX
+    };
+
+    /// Where the library may be, by where its `makemkvcon` is: from the
+    /// folder that is in, and from the one a link to it leads to, as a
+    /// package manager makes. Only from a full path, and none where the
+    /// library could not be told the program ([`MAX_PROGRAM_PATH`]).
+    fn libraries(&self, makemkvcon: &Path) -> Vec<PathBuf> {
+        if makemkvcon.as_os_str().len() > MAX_PROGRAM_PATH {
+            return vec![];
+        }
+        let folder = makemkvcon.parent().filter(|folder| folder.is_absolute());
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        let linked = folder.and_then(|folder| real(makemkvcon).filter(|program| program.parent() != real(folder).as_deref()));
+        let linked = linked.as_deref().and_then(Path::parent);
+        let beside = folder.into_iter().chain(linked).map(|folder| folder.join(self.folder).join(self.library));
+        beside.chain(self.searched.iter().map(PathBuf::from)).collect()
+    }
+}
+
+/// The variable MakeMKV's library takes the path of the `makemkvcon` it
+/// starts from.
+const MAKEMKVCON: &str = "MAKEMKVCON";
+
+/// The longest path given in [`MAKEMKVCON`]: the library copies it to a
+/// place of about a kilobyte without looking at its length.
+const MAX_PROGRAM_PATH: usize = 1000;
 
 /// How long an image may stay as long as it is before it is given up. A drive
 /// tries a bad sector for up to a minute or so, and MakeMKV asks for it again
@@ -372,11 +425,12 @@ impl LibraryFetcher {
         let folder = self.makemkv.executable.parent().map(Path::to_path_buf).unwrap_or_default();
         // Without a registration the library is not offered, and is missed
         // only where a clip has to be decrypted.
-        let offered = if registered { libraries(&folder) } else { vec![] };
-        // The library starts `makemkvcon` by name, beside the one a read runs.
-        let system: &[&str] = if cfg!(windows) { &[] } else { &["/usr/bin", "/bin"] };
-        let path = std::env::join_paths(std::iter::once(folder.as_path()).chain(system.iter().map(Path::new))).unwrap_or_default();
-        let env = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).collect();
+        let offered = if registered { Install::HERE.libraries(&self.makemkv.executable) } else { vec![] };
+        // The library starts `makemkvcon` itself: the one a read runs, by its
+        // variable, and by its name where that is all that is known of it.
+        let named = self.makemkv.executable.is_absolute().then(|| (MAKEMKVCON, self.makemkv.executable.clone()));
+        let path = std::env::join_paths(std::iter::once(folder.as_path()).chain(Install::HERE.programs.iter().map(Path::new))).unwrap_or_default();
+        let env = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).chain(named).collect();
         (offered, registered, env)
     }
 
@@ -529,12 +583,6 @@ impl LibraryFetcher {
             Fetched { result, java, told, said }
         })
     }
-}
-
-/// Where MakeMKV's library may be, its `makemkvcon` being in `folder`. On
-/// Windows both lie together, and the library is loaded from nowhere else.
-fn libraries(folder: &Path) -> Vec<PathBuf> {
-    if cfg!(windows) { vec![folder.join(helper::LIBRARY)] } else { vec![folder.join("../lib").join(helper::LIBRARY), helper::LIBRARY.into()] }
 }
 
 /// Why one run of the helper brought nothing.
@@ -1183,7 +1231,7 @@ mod tests {
     async fn the_helpers_files_are_taken_where_it_wrote_them() {
         let clips = [clip(0, "BDMV/STREAM/00001.m2ts", b"clip"), clip(2, "BDMV/STREAM/00002.m2ts", b"second")];
         let body = format!(
-            "printf '%s\\n' \"$@\" \"$HOME\" \"$PATH\" > \"$0.args\"\nprintf clip > \"$4/0\"\nprintf second > \"$4/2\"\necho noise\n{}{}echo MENU_CLIPS_DONE\n",
+            "printf '%s\\n' \"$@\" \"$HOME\" \"$PATH\" \"${{MAKEMKVCON-}}\" > \"$0.args\"\nprintf clip > \"$4/0\"\nprintf second > \"$4/2\"\necho noise\n{}{}echo MENU_CLIPS_DONE\n",
             tells(&clips[0]),
             tells(&clips[1])
         );
@@ -1193,7 +1241,7 @@ mod tests {
         assert_eq!(names(&dir.join("run")), ["menu-clips"], "its record is gone");
         let args = std::fs::read_to_string(dir.join("menu-done.sh.args")).unwrap();
         let bin = dir.join("bin").display().to_string();
-        let expected = [
+        let mut expected = vec![
             helper::SUBCOMMAND.to_owned(),
             "/dev/sr-synthetic-fixture".into(),
             "07".repeat(32),
@@ -1201,11 +1249,10 @@ mod tests {
             dir.join("run/menu-image").display().to_string(),
             ROOM.to_string(),
             "-".into(),
-            format!("{bin}/../lib/libmmbd.so.0"),
-            "libmmbd.so.0".into(),
-            dir.join("home").display().to_string(),
-            format!("{bin}:/usr/bin:/bin"),
         ];
+        expected.push(format!("{bin}/../lib/{}", helper::LIBRARY));
+        expected.extend(Install::HERE.searched.iter().map(|name| name.to_string()));
+        expected.extend([dir.join("home").display().to_string(), format!("{bin}:/usr/bin:/bin"), format!("{bin}/makemkvcon")]);
         assert_eq!(args.lines().collect::<Vec<_>>(), expected);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1490,6 +1537,50 @@ mod tests {
         std::fs::write(dir.join("lib").join(helper::LIBRARY), b"library").unwrap();
         assert!(with.reads_ranges_on(true));
         assert!(!with.reads_ranges_on(false) && !without.reads_ranges_on(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_library_is_looked_for_where_each_system_has_it() {
+        let paths = |install: Install, program: &str| install.libraries(Path::new(program)).iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(paths(Install::LINUX, "/synthetic/bin/makemkvcon"), ["/synthetic/bin/../lib/libmmbd.so.0", "libmmbd.so.0"]);
+        assert_eq!(paths(Install::WINDOWS, "/synthetic/makemkvcon64.exe"), ["/synthetic/libmmbd64.dll"]);
+        assert_eq!(
+            paths(Install::MACOS, "/synthetic/MakeMKV.app/Contents/MacOS/makemkvcon"),
+            ["/synthetic/MakeMKV.app/Contents/MacOS/../lib/libmmbd_new.dylib"]
+        );
+        // A program known by its name only has no folder to look beside.
+        for program in ["makemkvcon", ""] {
+            assert_eq!(paths(Install::LINUX, program), ["libmmbd.so.0"]);
+            assert_eq!(paths(Install::MACOS, program), Vec::<String>::new());
+        }
+        // The library could not take this one's path.
+        let long = format!("/{}/makemkvcon", "x".repeat(MAX_PROGRAM_PATH));
+        for install in [Install::LINUX, Install::MACOS, Install::WINDOWS] {
+            assert_eq!(paths(install, &long), Vec::<String>::new());
+        }
+    }
+
+    /// The bundle's library is found and announced beside the program in it,
+    /// and through a link to that program from elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_bundles_library_is_found_through_a_link_to_its_program() {
+        let (dir, _) = stand_in("menu-bundle", "");
+        let (contents, elsewhere) = (dir.join("MakeMKV.app/Contents"), dir.join("elsewhere"));
+        for folder in [contents.join("MacOS"), contents.join("lib"), elsewhere.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (program, library) = (contents.join("MacOS/makemkvcon"), contents.join("lib").join(Install::MACOS.library));
+        std::fs::write(&program, b"program").unwrap();
+        let link = elsewhere.join("makemkvcon");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        let found = |program: &Path| Install::MACOS.libraries(program).into_iter().find(|library| library.is_file());
+        assert_eq!([found(&program), found(&link)], [None, None], "there is none yet");
+        std::fs::write(&library, b"library").unwrap();
+        for program in [&program, &link] {
+            assert_eq!(std::fs::canonicalize(found(program).unwrap()).unwrap(), std::fs::canonicalize(&library).unwrap());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

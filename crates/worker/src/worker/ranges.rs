@@ -54,7 +54,7 @@ fn end_of(outcome: &RangeOutcome) -> PassEnd {
     match outcome {
         RangeOutcome::VouchedByReader => PassEnd::PassDone,
         RangeOutcome::DriveReadError => PassEnd::PassReaderReadError,
-        RangeOutcome::LibraryMissing => PassEnd::PassReaderUnavailable,
+        RangeOutcome::LibraryMissing | RangeOutcome::LibraryNotLoaded => PassEnd::PassReaderUnavailable,
         RangeOutcome::DiscNotOpened => PassEnd::PassReaderCannotOpen,
         RangeOutcome::NoRegistration => PassEnd::PassReaderRegistrationRequired,
         RangeOutcome::DiscChanged | RangeOutcome::NotOnDisc => PassEnd::PassDiscChanged,

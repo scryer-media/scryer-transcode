@@ -73,9 +73,11 @@ fn without_clips(fault: MenuClipsFault) -> MenuPagesFault {
     match fault {
         MenuClipsFault::NoMenu => MenuPagesFault::NoMenu,
         // Each is met only where a clip has to be decrypted.
-        MenuClipsFault::NoRegistration | MenuClipsFault::LibraryMissing | MenuClipsFault::DecryptFailed | MenuClipsFault::Scrambled => {
-            MenuPagesFault::Scrambled
-        }
+        MenuClipsFault::NoRegistration
+        | MenuClipsFault::LibraryMissing
+        | MenuClipsFault::LibraryNotLoaded
+        | MenuClipsFault::DecryptFailed
+        | MenuClipsFault::Scrambled => MenuPagesFault::Scrambled,
         MenuClipsFault::NotSupported | MenuClipsFault::ClipNotFound => MenuPagesFault::FileMissing,
         MenuClipsFault::OpenFailed | MenuClipsFault::DiscUnreadable | MenuClipsFault::DriveBusy | MenuClipsFault::Stalled => MenuPagesFault::FileUnreadable,
         MenuClipsFault::TooLarge => MenuPagesFault::LimitReached,

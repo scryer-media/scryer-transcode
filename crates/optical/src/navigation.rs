@@ -26,7 +26,6 @@ pub enum Noted<'a> {
 }
 
 /// [`encode_noting`], telling nothing of the files.
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test, all(feature = "optical-fake", unix)))]
 pub(crate) fn encode(folder: &dyn DiscFolder, expected: Option<[u8; 32]>, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, Unread> {
     encode_noting(folder, expected, cancelled, &|_| {})
 }

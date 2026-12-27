@@ -1,22 +1,93 @@
 //! What the helper needs of the system it runs on: the drive opened to be
 //! read, the disc's navigation as the worker took it, and files of its own
 //! to write and read again.
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
+//!
+//! What is a system's own is only what names the device to be read, tells its
+//! length and tells where its volume is mounted ([`system`]).
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "linux")]
-pub(super) use linux::*;
-#[cfg(all(windows, target_pointer_width = "64"))]
-pub(super) use windows::*;
+use scryer_transcode_command::DiscFile;
+use scryer_transcode_link::messages::PassEnd;
+use scryer_transcode_link::navigation_fault::NavigationFaultKind;
+
+use crate::device_folder::{Folder, Mounted};
+use crate::volume::Tree;
+use crate::{DiscFolder, Unread};
+
+#[cfg_attr(target_os = "linux", path = "device/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "device/macos.rs")]
+#[cfg_attr(all(windows, target_pointer_width = "64"), path = "device/windows.rs")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", all(windows, target_pointer_width = "64"))), path = "device/other.rs")]
+mod system;
+
+/// The drive's device, only to be read, beside the system's own use of it.
+pub(super) fn open(device: &Path) -> io::Result<Aligned<File>> {
+    let disc = File::open(system::raw(device).ok_or(io::ErrorKind::InvalidInput)?)?;
+    let length = system::length(&disc)?;
+    Ok(Aligned::new(disc, length))
+}
+
+/// Where the worker took a disc's navigation from.
+#[allow(dead_code, reason = "a system has one or two of these")]
+enum Taken {
+    /// The device itself.
+    Device,
+    /// The volume the system mounted here.
+    Volume(PathBuf),
+    /// A volume, and it is not mounted now: the disc is out, or something
+    /// took it.
+    NotMounted,
+}
+
+/// The disc's navigation from where the worker took it.
+pub(super) enum Navigated<R> {
+    Device(Folder<R>),
+    Volume(Mounted<R>),
+    NotMounted,
+}
+
+/// To be asked for before the library is loaded, which may take the disc
+/// from the system.
+pub(super) fn navigation<R>(device: &Path, disc: Folder<R>) -> Navigated<R> {
+    match system::taken(device) {
+        Taken::Device => Navigated::Device(disc),
+        Taken::Volume(root) => Navigated::Volume(Mounted { volume: Tree { root }, disc }),
+        Taken::NotMounted => Navigated::NotMounted,
+    }
+}
+
+impl<R: Read + Seek + 'static> Navigated<R> {
+    fn folder(&self) -> Result<&dyn DiscFolder, Unread> {
+        match self {
+            Self::Device(folder) => Ok(folder),
+            Self::Volume(volume) => Ok(volume),
+            Self::NotMounted => Err(Unread::new(PassEnd::PassDiscUnreadable, NavigationFaultKind::VolumeNotMounted)),
+        }
+    }
+}
+
+impl<R: Read + Seek + 'static> DiscFolder for Navigated<R> {
+    fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, Unread> {
+        self.folder()?.list(cancelled)
+    }
+
+    fn read(&self, path: &str) -> Result<Box<dyn Read>, Unread> {
+        self.folder()?.read(path)
+    }
+}
+
+/// A new file nobody else reads. It lies in the run's folder.
+pub(super) fn create(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    system::private(options.read(true).write(true).create_new(true)).open(path)
+}
 
 /// A disc's sector: what a raw volume is read in whole numbers of.
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 const SECTOR: usize = 2048;
 
 /// The most read from the device at once.
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 const MOST: usize = 32 * SECTOR;
 
 /// The name a drive letter's volume is opened by to be read raw; `None` for
@@ -27,11 +98,27 @@ fn raw_volume(device: &Path) -> Option<PathBuf> {
     (rest == ":" && letter.bytes().all(|b| b.is_ascii_alphabetic())).then(|| PathBuf::from(format!(r"\\.\{letter}:")))
 }
 
+/// The name of the disk `/dev/diskN` is (`diskN`); `None` for what is no
+/// whole disk's device.
+#[cfg(any(target_os = "macos", test))]
+fn whole_disk(device: &Path) -> Option<&str> {
+    let name = device.to_str()?.strip_prefix("/dev/")?;
+    let number = name.strip_prefix("disk")?;
+    (!number.is_empty() && number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit())).then_some(name)
+}
+
+/// The length of a disc of `blocks` blocks of `size` bytes, which must be
+/// read in whole sectors.
+#[cfg(any(target_os = "macos", test))]
+fn disc_length(size: u32, blocks: u64) -> io::Result<u64> {
+    let whole = size != 0 && (SECTOR as u64).is_multiple_of(size.into());
+    whole.then(|| blocks.checked_mul(size.into())).flatten().ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
 /// A device that is read only in whole sectors, at whole sectors and into
 /// memory aligned to them, given out at any place and length. No sector is
 /// read that holds none of the bytes asked for: one the drive cannot read
 /// must not fail a read beside it.
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 pub(super) struct Aligned<D> {
     disc: D,
     /// The device's length, of whole sectors.
@@ -44,7 +131,6 @@ pub(super) struct Aligned<D> {
     held: (u64, usize),
 }
 
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 impl<D: Read + Seek> Aligned<D> {
     /// `disc`, of `length` bytes.
     pub(super) fn new(disc: D, length: u64) -> Self {
@@ -76,7 +162,6 @@ impl<D: Read + Seek> Aligned<D> {
     }
 }
 
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 impl<D: Read + Seek> Read for Aligned<D> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.at >= self.length {
@@ -91,7 +176,6 @@ impl<D: Read + Seek> Read for Aligned<D> {
     }
 }
 
-#[cfg(any(all(windows, target_pointer_width = "64"), test))]
 impl<D> Seek for Aligned<D> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let at = match to {
@@ -101,97 +185,6 @@ impl<D> Seek for Aligned<D> {
         };
         self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.at)
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::Path;
-
-    use crate::device_folder::Folder;
-
-    /// The drive's block device, which is read at any place and length.
-    pub(in super::super) fn open(device: &Path) -> io::Result<File> {
-        File::open(device)
-    }
-
-    /// The worker reads the navigation from the device too.
-    pub(in super::super) fn navigation<R>(_: &Path, disc: Folder<R>) -> Folder<R> {
-        disc
-    }
-
-    /// A new file only this user may read.
-    pub(in super::super) fn create(path: &Path) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)
-    }
-}
-
-#[cfg(all(windows, target_pointer_width = "64"))]
-mod windows {
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
-
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-
-    use super::{Aligned, raw_volume};
-    use crate::device_folder::{Folder, Mounted};
-    use crate::volume::Tree;
-
-    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
-    /// `CTL_CODE(IOCTL_DISK_BASE, 0x17, METHOD_BUFFERED, FILE_READ_ACCESS)`.
-    const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
-
-    /// The drive letter's raw volume, beside the system's own use of it.
-    pub(in super::super) fn open(device: &Path) -> io::Result<Aligned<File>> {
-        let volume = raw_volume(device).ok_or(io::ErrorKind::InvalidInput)?;
-        let volume = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(volume)?;
-        let length = length(&volume)?;
-        Ok(Aligned::new(volume, length))
-    }
-
-    /// The volume's length, which a seek to its end does not give.
-    fn length(volume: &File) -> io::Result<u64> {
-        let (mut length, mut returned) = ([0u8; 8], 0u32);
-        // SAFETY: a live handle borrowed for the call, no input, and an
-        // output buffer of the stated size; the call is synchronous.
-        let ok = unsafe {
-            DeviceIoControl(
-                volume.as_raw_handle(),
-                IOCTL_DISK_GET_LENGTH_INFO,
-                std::ptr::null(),
-                0,
-                length.as_mut_ptr().cast(),
-                length.len() as u32,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if returned as usize != length.len() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(u64::from_ne_bytes(length))
-    }
-
-    /// The worker reads the navigation from the mounted volume.
-    pub(in super::super) fn navigation<R>(device: &Path, disc: Folder<R>) -> Mounted<R> {
-        let mut root = device.as_os_str().to_owned();
-        root.push("\\");
-        Mounted { volume: Tree { root: PathBuf::from(root) }, disc }
-    }
-
-    /// A new file nobody else opens while it is open here. It lies in the
-    /// run's folder, whose access it has.
-    pub(in super::super) fn create(path: &Path) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).create_new(true).share_mode(0).open(path)
     }
 }
 
@@ -205,6 +198,51 @@ mod tests {
         for other in ["", "E", ":", "E:\\", "EE:", "1:", "é:", r"\\.\E:", "/dev/sr0"] {
             assert_eq!(raw_volume(Path::new(other)), None, "{other}");
         }
+    }
+
+    #[test]
+    fn only_a_whole_disks_device_names_a_disk() {
+        for (device, disk) in [("/dev/disk4", "disk4"), ("/dev/disk12", "disk12")] {
+            assert_eq!(whole_disk(Path::new(device)), Some(disk));
+        }
+        for other in
+            ["", "disk4", "/dev/disk", "/dev/disk4s1", "/dev/rdisk4", "/dev/disk4/../disk0", "/dev/disk-4", "/dev/disk٤", "/dev/sr0", "/dev/disk1234567890"]
+        {
+            assert_eq!(whole_disk(Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_disc_is_as_long_as_its_blocks() {
+        assert_eq!(disc_length(2048, 12_219_392).unwrap(), 25_025_314_816);
+        assert_eq!(disc_length(512, 8).unwrap(), 4096);
+        // What cannot be read in whole sectors, and what no disc is.
+        for (size, blocks) in [(0, 1), (2352, 1), (4096, 1), (2048, u64::MAX)] {
+            assert_eq!(disc_length(size, blocks).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// No disk has this number, so nothing is opened.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disc_that_is_not_there_is_told_by_its_cause() {
+        use crate::unread::io_fault;
+        use scryer_transcode_link::navigation_fault::IoFaultKind;
+        use std::{cell::RefCell, rc::Rc};
+
+        let absent = Path::new("/dev/disk999999999");
+        assert_eq!(open(absent).err().map(|e| io_fault(&e).kind), Some(IoFaultKind::NotFound));
+        assert_eq!(open(Path::new("/dev/disk4s1")).err().map(|e| io_fault(&e).kind), Some(IoFaultKind::InvalidInput));
+        // Its volume is not taken for an empty disc.
+        let image = crate::iso_fixture::iso(&[("BDMV/index.bdmv", b"index".to_vec())]);
+        let disc = mediaprobe::DiscReader::open(io::Cursor::new(image), 0).unwrap();
+        let volume = navigation(absent, Folder(Rc::new(RefCell::new(disc))));
+        let unread = volume.list(&|| false).unwrap_err();
+        assert_eq!(unread.fault.map(|fault| fault.kind), Some(NavigationFaultKind::VolumeNotMounted));
+        assert!(volume.read("BDMV/index.bdmv").is_err());
+        // A file is no disc: the system says so, and it is not given a length.
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(system::length(&file).is_err());
     }
 
     /// A raw volume: it refuses what is not of whole sectors.

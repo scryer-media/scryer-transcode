@@ -53,7 +53,6 @@ pub const RANGES_FOLDER: &str = "clip-ranges";
 const LIST: &str = "list.json";
 /// The longest such list: [`scryer_transcode_command::MAX_CLIP_RANGES`] of
 /// them take about a quarter of it.
-#[cfg_attr(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))), allow(dead_code, reason = "only the helper reads it"))]
 const MAX_LIST: u64 = 4 << 20;
 
 /// What a read has beside the time of its bytes: opening the disc and
@@ -63,10 +62,6 @@ const FLOOR: Duration = Duration::from_secs(3600);
 const A_FILE: Duration = Duration::from_secs(10);
 
 /// How often it is told how much was read.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix))),
-    allow(dead_code, reason = "only the helper tells it")
-)]
 const SAY_EVERY: Duration = Duration::from_millis(500);
 
 const DONE: &str = "CLIP_RANGES_DONE";
@@ -171,10 +166,6 @@ fn said(line: &str) -> Option<Told> {
 }
 
 /// The line [`said`] reads `told` from.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
 fn line(told: &Told) -> Option<String> {
     match told {
         Told::Read(bytes) => Some(format!("{READ}{bytes}")),
@@ -306,26 +297,16 @@ pub(super) async fn read(
 
 /// Run the helper with the arguments after [`SUBCOMMAND`].
 pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
-    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
-    {
-        use crate::decrypt::started;
-        let (end, disc) = if started::own() { read_to_folder(args) } else { (Some(RangeOutcome::HelperFailed), None) };
-        let code = if end.is_none() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
-        tell(&Told::Ended(end));
-        // Closing the disc comes after it is said.
-        drop(disc);
-        started::end();
-        code
-    }
-    #[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
-    {
-        drop(args);
-        super::helper::say(RangeOutcome::LibraryMissing.code());
-        ExitCode::FAILURE
-    }
+    use crate::decrypt::started;
+    let (end, disc) = if started::own() { read_to_folder(args) } else { (Some(RangeOutcome::HelperFailed), None) };
+    let code = if end.is_none() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    tell(&Told::Ended(end));
+    // Closing the disc comes after it is said.
+    drop(disc);
+    started::end();
+    code
 }
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
 fn tell(told: &Told) {
     if let Some(line) = line(told) {
         super::helper::say(&line);
@@ -333,7 +314,6 @@ fn tell(told: &Told) {
 }
 
 /// Read into the named folder, giving back what must still be closed.
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
 fn read_to_folder(mut args: impl Iterator<Item = OsString>) -> (Option<RangeOutcome>, Option<crate::decrypt::library::Mmbd>) {
     use std::io::Read;
     use std::path::PathBuf;
@@ -367,10 +347,8 @@ fn read_to_folder(mut args: impl Iterator<Item = OsString>) -> (Option<RangeOutc
     read_files(disc, fingerprint, &files, |disc| device::navigation(&drive, disc), open, &out)
 }
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 pub(super) use reading::*;
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod reading {
     use std::cell::RefCell;
     use std::fs::File;
@@ -425,6 +403,7 @@ mod reading {
                 RangeOutcome::VouchedByReader
                 | RangeOutcome::LibraryEnded
                 | RangeOutcome::LibraryMissing
+                | RangeOutcome::LibraryNotLoaded
                 | RangeOutcome::DiscNotOpened
                 | RangeOutcome::DiscChanged
                 | RangeOutcome::NoRegistration
@@ -445,6 +424,7 @@ mod reading {
                 RangeFault::NotOnDisc | RangeFault::NotWholeUnits => Self::of(RangeOutcome::NotOnDisc),
                 RangeFault::DiscUnreadable(drive) => Self { outcome: RangeOutcome::DriveReadError, at: Some(drive.at), io: drive.io },
                 RangeFault::Open(OpenFault::LibraryMissing) => Self::of(RangeOutcome::LibraryMissing),
+                RangeFault::Open(OpenFault::LibraryNotLoaded) => Self::of(RangeOutcome::LibraryNotLoaded),
                 RangeFault::Open(OpenFault::NotOpened(_)) => Self::of(RangeOutcome::DiscNotOpened),
                 RangeFault::DecryptFailed { at } => Self { at: Some(at), ..Self::of(RangeOutcome::UnitNotDecrypted) },
                 RangeFault::SyncLost { at } => Self { at: Some(at), ..Self::of(RangeOutcome::SyncLost) },
@@ -759,6 +739,7 @@ mod tests {
         // Its units came back as if they were good.
         ends(read(&files, Stand { ends: Some(500), ..Stand::default() }), RangeOutcome::LibraryEnded, 1);
         ends(read_with(&files, Err(OpenFault::LibraryMissing), create, &|| false), RangeOutcome::LibraryMissing, 0);
+        ends(read_with(&files, Err(OpenFault::LibraryNotLoaded), create, &|| false), RangeOutcome::LibraryNotLoaded, 0);
         ends(read_with(&files, Err(OpenFault::NotOpened(None)), create, &|| false), RangeOutcome::DiscNotOpened, 0);
         let full = |path: &Path| if path.ends_with("1") { Err(io::ErrorKind::StorageFull.into()) } else { create(path) };
         ends(read_with(&files, Ok(Stand::default()), full, &|| false), RangeOutcome::NoRoom, 1);
