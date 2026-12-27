@@ -64,6 +64,7 @@ fn spec(kind: PassKind) -> PassSpec {
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -154,7 +155,20 @@ impl Rig {
         self.core.push(&push, &[]).await.unwrap();
         self.core.wait_taken(LIMIT, &job).await.expect("the job is held");
         self.core
-            .push(&Push::Pass { menu_language: None, title: None, job, run: 1, keep_from: None, mapped: None, resume, spec: Box::new(spec) }, &[])
+            .push(
+                &Push::Pass {
+                    menu_language: None,
+                    early_previews: false,
+                    title: None,
+                    job,
+                    run: 1,
+                    keep_from: None,
+                    mapped: None,
+                    resume,
+                    spec: Box::new(spec),
+                },
+                &[],
+            )
             .await
             .unwrap();
     }
@@ -454,7 +468,20 @@ impl Rig {
     /// One pass of a job that stays held.
     async fn run(&self, job: &str, run: u32, spec: PassSpec, title: Option<TitleUse>) -> Answer {
         self.core
-            .push(&Push::Pass { menu_language: None, title, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }, &[])
+            .push(
+                &Push::Pass {
+                    menu_language: None,
+                    early_previews: false,
+                    title,
+                    job: job.into(),
+                    run,
+                    keep_from: None,
+                    mapped: None,
+                    resume: None,
+                    spec: Box::new(spec),
+                },
+                &[],
+            )
             .await
             .unwrap();
         let mut uploads = Vec::new();

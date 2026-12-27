@@ -276,7 +276,7 @@ fn titles(navigation: &Navigation<'_>) -> Option<Vec<Title>> {
 }
 
 /// The title set of a cell's clip, `VIDEO_TS/VTS_nn_TITLE.VOB#first-last`.
-fn title_set(clip: &str) -> Option<u8> {
+pub(crate) fn title_set(clip: &str) -> Option<u8> {
     clip.strip_prefix("VIDEO_TS/VTS_")?.get(..2)?.parse().ok()
 }
 

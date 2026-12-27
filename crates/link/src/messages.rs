@@ -109,6 +109,12 @@ pub enum Push {
         /// worker that does not know the field ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         menu_language: Option<crate::menu_pages::DiscLanguage>,
+        /// With a `disc_menu_clips` pass: also make stills of the disc's
+        /// titles ([`crate::early_previews`]). Sent only to a worker whose
+        /// check-in sets `optical.early_previews`; one that does not know the
+        /// field ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        early_previews: bool,
     },
     /// Drop the job: stop its ffmpeg and forget its state.
     Cancel { job: String },
@@ -983,6 +989,12 @@ pub struct PassReport {
     /// no menu, and when the pass ended before it was known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_pages: Option<crate::menu_pages::MenuPagesState>,
+    /// With a pass that was asked for a disc's early previews: what came of
+    /// them ([`crate::early_previews`]). Beside any end, which it never
+    /// decides. `None` for other passes, and when the pass ended before the
+    /// disc was looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_previews: Option<crate::early_previews::EarlyPreviewsReport>,
     /// With a `title_build` pass that is done: the title. `None` for other
     /// passes and ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -998,6 +1010,13 @@ pub struct PassReport {
     /// did not look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::evidence::DiscEvidence>,
+    /// With a `disc_range_read` pass: what came of each file of the read
+    /// ([`crate::clip_ranges`]), by its place in
+    /// [`RangeRead::merged`](scryer_transcode_command::RangeRead::merged),
+    /// those an earlier pass read included. Empty for other passes, and when
+    /// the pass ended before the disc was looked at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<crate::clip_ranges::RangeResult>,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -1226,6 +1245,9 @@ impl PassReport {
         if self.menu_clips.as_ref().is_some_and(|r| !is_code(r.code()) || (self.end == PassEnd::PassDone && !pages)) {
             return bad("menu clips reason".into());
         }
+        if self.early_previews.as_ref().is_some_and(|r| !r.is_valid()) {
+            return bad("early previews".into());
+        }
         if let Some(carried) = &self.carried {
             let mut seen = std::collections::HashSet::new();
             if carried.len() > MAX_CARRIED || !carried.iter().all(|id| seen.insert(*id)) {
@@ -1296,6 +1318,10 @@ impl PassReport {
         if self.end == PassEnd::PassDone && self.titles.iter().any(|t| t.outcome != crate::titles::TitleOutcome::Done) {
             return bad("successful pass with a title not done".into());
         }
+        crate::clip_ranges::validate_results(&self.ranges)?;
+        if self.end == PassEnd::PassDone && self.ranges.iter().any(|r| !r.outcome.vouched()) {
+            return bad("successful pass with a range not vouched for".into());
+        }
         Ok(())
     }
 
@@ -1352,6 +1378,9 @@ pub fn validate_push(p: &Push, attachment: &[u8]) -> Result<(), LinkError> {
         }
         Push::Pass { spec, menu_language: Some(_), .. } if !crate::menu_pages::draws_menu(spec.kind) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "the pass draws no menu"))
+        }
+        Push::Pass { spec, early_previews: true, .. } if spec.kind != scryer_transcode_command::PassKind::DiscMenuClips => {
+            Err(LinkError::new(ErrorKind::PushMalformed, "the pass makes no early previews"))
         }
         Push::Pass { spec, keep_from, mapped, .. } if spec.kind.is_drive() && (keep_from.is_some() || mapped.is_some() || !attachment.is_empty()) => {
             Err(LinkError::new(ErrorKind::PushMalformed, "drive pass carries a file source"))
@@ -1471,6 +1500,7 @@ mod tests {
             source: Some(Source { format: SourceFormat::Mov, seek_cs: 350, probe: None, video_codec: None }),
             disc_read: None,
             title_read: None,
+            range_read: None,
             stills: None,
             preview_clip: None,
             menu_text: None,
@@ -1490,7 +1520,17 @@ mod tests {
             length_us: None,
             compare: None,
         };
-        let p = Push::Pass { title: None, job: "j1".into(), run: 2, spec: Box::new(spec), keep_from: Some(9), mapped: None, resume: None, menu_language: None };
+        let p = Push::Pass {
+            title: None,
+            job: "j1".into(),
+            run: 2,
+            spec: Box::new(spec),
+            keep_from: Some(9),
+            mapped: None,
+            resume: None,
+            menu_language: None,
+            early_previews: false,
+        };
         let f = encode_push(&p, b"abc").unwrap();
         let mut r = PushReader::default();
         for b in f.iter() {
@@ -1807,6 +1847,7 @@ mod tests {
             resume: None,
             title: None,
             menu_language: None,
+            early_previews: false,
         };
         assert!(validate_push(&pass(None), &[]).is_ok());
         assert!(validate_push(&pass(Some(1)), &[]).is_err());
@@ -2127,12 +2168,14 @@ mod tests {
             title_scan: None,
             menu_text: None,
             titles: vec![],
+            ranges: vec![],
             kept: None,
             accepted: vec![],
             menu_clips: None,
             menu_pages: None,
             title: None,
             phases: vec![],
+            early_previews: None,
             evidence: None,
         }
     }
@@ -2195,6 +2238,7 @@ mod tests {
             mapped: None,
             resume: None,
             menu_language,
+            early_previews: false,
         };
         let there = |push: &Push| {
             let mut r = PushReader::default();
@@ -2217,6 +2261,76 @@ mod tests {
         assert!(serde_json::to_value(pass(clips, None)).unwrap().get("menu_language").is_none());
         for kind in [r#"{"kind":"disc_navigation"}"#, r#"{"kind":"disc_title_scan"}"#] {
             assert_eq!(encode_push(&pass(kind, swedish), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+        }
+    }
+
+    /// Early previews are asked for with a menu fetch and with no other pass;
+    /// not asked for they are not named, and an older worker passes it by.
+    #[test]
+    fn early_previews_are_asked_for_with_a_menu_fetch_alone() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "push", rename_all = "snake_case")]
+        enum OlderPush {
+            Pass { run: u32 },
+        }
+        let pass = |kind: &str, early_previews| Push::Pass {
+            title: None,
+            job: "j".into(),
+            run: 1,
+            spec: Box::new(serde_json::from_str(kind).unwrap()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+            menu_language: None,
+            early_previews,
+        };
+        let fetch = r#"{"kind":"disc_menu_clips"}"#;
+        for asked in [true, false] {
+            let push = pass(fetch, asked);
+            let mut r = PushReader::default();
+            r.feed(&encode_push(&push, &[]).unwrap());
+            assert_eq!(r.next_push().unwrap().unwrap().0, push);
+            let json = serde_json::to_value(&push).unwrap();
+            assert_eq!(json.get("early_previews"), asked.then_some(&serde_json::Value::Bool(true)));
+            assert_eq!(serde_json::from_value::<OlderPush>(json).unwrap(), OlderPush::Pass { run: 1 });
+        }
+        for kind in [r#"{"kind":"disc_navigation"}"#, r#"{"kind":"disc_title_scan"}"#] {
+            assert_eq!(encode_push(&pass(kind, true), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+        }
+    }
+
+    /// What came of early previews travels beside any end, with a code of a
+    /// newer worker kept as it was sent.
+    #[test]
+    fn what_came_of_early_previews_travels_in_the_report() {
+        use crate::early_previews::{EarlyPreviewFault, EarlyPreviewsReport, EarlyPreviewsState, MAX_PREVIEWS, MissingPreview};
+        let mut r = report("");
+        assert!(serde_json::to_value(&r).unwrap().get("early_previews").is_none());
+        let newer = EarlyPreviewFault::Unknown("EARLY_PREVIEW_LATER".into());
+        for fault in EarlyPreviewFault::ALL.iter().chain([&newer]) {
+            let missing = vec![MissingPreview { title: 4, part: Some(1), sample: 0, fault: fault.clone() }];
+            for previews in [EarlyPreviewsReport::failed(fault.clone()), EarlyPreviewsReport::of(5, 1, missing, None)] {
+                for end in [PassEnd::PassDone, PassEnd::PassCancelled, PassEnd::PassReaderFailed] {
+                    (r.end, r.early_previews) = (end, Some(previews.clone()));
+                    let body = r.encode().unwrap();
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!((&json["early_previews"]["state"], &json["early_previews"]["cause"]), (&previews.state.code().into(), &fault.code().into()));
+                    assert_eq!(PassReport::decode(&body).unwrap(), r);
+                }
+            }
+        }
+        let good = EarlyPreviewsReport::of(6, 1, vec![], None);
+        let later = EarlyPreviewsReport { state: EarlyPreviewsState::Unknown("EARLY_PREVIEWS_LATER".into()), ..good.clone() };
+        r.early_previews = Some(later);
+        assert_eq!(PassReport::decode(&r.encode().unwrap()).unwrap(), r);
+        for wrong in [
+            EarlyPreviewsReport { sent: 0, ..good.clone() },
+            EarlyPreviewsReport { sent: MAX_PREVIEWS as u32 + 1, ..good.clone() },
+            EarlyPreviewsReport { cause: Some(EarlyPreviewFault::Stopped), ..good.clone() },
+            EarlyPreviewsReport { state: EarlyPreviewsState::Unknown("not a code".into()), ..good.clone() },
+        ] {
+            r.early_previews = Some(wrong);
+            assert_eq!(r.validate().unwrap_err().kind(), ErrorKind::ReportInvalid);
         }
     }
 
@@ -2294,6 +2408,7 @@ mod tests {
             mapped: None,
             resume,
             menu_language: None,
+            early_previews: false,
         };
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());

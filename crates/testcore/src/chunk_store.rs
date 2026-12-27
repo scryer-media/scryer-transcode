@@ -310,7 +310,9 @@ mod tests {
                 drives: vec![],
                 menu_clips: false,
                 menu_pages: false,
+                early_previews: false,
                 hold_reads: false,
+                clip_ranges: false,
                 title_builds: None,
             };
             let ffmpeg = scryer_transcode_link::checkin::Ffmpeg {

@@ -563,7 +563,14 @@ mod tests {
 
     #[test]
     fn a_disc_is_inserted_once_for_each_generation() {
-        let drive = |state, generation| Drive { id: "slot".into(), state, generation, formats: vec![DiscFormat::Dvd], label: Some("SYNTHETIC".into()) };
+        let drive = |state, generation| Drive {
+            id: "slot".into(),
+            state,
+            generation,
+            formats: vec![DiscFormat::Dvd],
+            label: Some("SYNTHETIC".into()),
+            disc_kind: None,
+        };
         let had = |drive| Optical { drives: vec![drive], ..Inventory::default().checkin() };
         let ready = drive(DriveState::Ready, 2);
         assert!(inserted(None, &ready));

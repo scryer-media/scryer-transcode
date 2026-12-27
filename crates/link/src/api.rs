@@ -148,6 +148,12 @@ pub enum Target {
     MenuPages {
         run: u32,
     },
+    /// Still `index` of a disc's titles, made ahead of its read
+    /// ([`crate::early_previews`]): `r<run>-early-preview-<index>`.
+    EarlyPreview {
+        run: u32,
+        index: u32,
+    },
     Disc {
         run: u32,
         index: u32,
@@ -176,6 +182,7 @@ impl Target {
             Self::CompareEncode { run } => format!("r{run}-cmp-encode"),
             Self::Navigation { run } => format!("r{run}-nav"),
             Self::MenuPages { run } => format!("r{run}-menu-pages"),
+            Self::EarlyPreview { run, index } => format!("r{run}-early-preview-{index}"),
             Self::Disc { run, index } => format!("r{run}-d{index}"),
             Self::Still { run, index } => format!("r{run}-s{index}"),
             Self::Clip { run } => format!("r{run}-clip"),
@@ -195,6 +202,9 @@ impl Target {
             "menu-pages" => return Some(Self::MenuPages { run }),
             "clip" => return Some(Self::Clip { run }),
             _ => {}
+        }
+        if let Some(s) = what.strip_prefix("early-preview-") {
+            return Some(Self::EarlyPreview { run, index: small(s, crate::early_previews::MAX_PREVIEWS as u32)? });
         }
         if let Some(s) = what.strip_prefix('d') {
             return Some(Self::Disc { run, index: small(s, scryer_transcode_command::MAX_DISC_FILES as u32)? });
@@ -216,6 +226,7 @@ impl Target {
             | Self::CompareEncode { run }
             | Self::Navigation { run }
             | Self::MenuPages { run }
+            | Self::EarlyPreview { run, .. }
             | Self::Disc { run, .. }
             | Self::Still { run, .. }
             | Self::Clip { run }
@@ -434,6 +445,8 @@ mod tests {
             Route::UploadBlock { job: "job_1".into(), target: Target::Navigation { run: 2 }, offset: 0 },
             Route::UploadBlock { job: "job_1".into(), target: Target::MenuPages { run: 2 }, offset: 0 },
             Route::UploadFinish { job: "job_1".into(), target: Target::MenuPages { run: 2 } },
+            Route::UploadBlock { job: "job_1".into(), target: Target::EarlyPreview { run: 2, index: 0 }, offset: 0 },
+            Route::UploadFinish { job: "job_1".into(), target: Target::EarlyPreview { run: 2, index: 179 } },
             Route::UploadFinish { job: "job_1".into(), target: Target::Disc { run: 3, index: 99_999 } },
             Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },
@@ -457,6 +470,16 @@ mod tests {
         assert_eq!((target.name().as_str(), target.run()), ("r7-menu-pages", 7));
         assert_eq!(Target::parse("r7-menu-pages"), Some(target));
         for other in ["r07-menu-pages", "r7-menu-pages0", "r7-menu-page", "menu-pages", "r7-menu", "r7-java-menu"] {
+            assert_eq!(Target::parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_early_previews_target_has_one_name() {
+        let target = Target::EarlyPreview { run: 7, index: 12 };
+        assert_eq!((target.name().as_str(), target.run()), ("r7-early-preview-12", 7));
+        assert_eq!(Target::parse("r7-early-preview-12"), Some(target));
+        for other in ["r7-early-preview-012", "r7-early-preview-180", "r7-early-preview-", "r7-early-preview", "r7-early-preview-1-2"] {
             assert_eq!(Target::parse(other), None, "{other}");
         }
     }

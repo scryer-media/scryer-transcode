@@ -101,6 +101,105 @@ fn mpls(clip: &str) -> Vec<u8> {
     sectioned(b"MPLS0200", &list)
 }
 
+/// A playlist that plays `items`, each a clip from one time to another on its
+/// 45 kHz clock, with a chapter at each of `marks`: an item and a time of it.
+pub fn playlist(items: &[(&str, u32, u32)], marks: &[(u16, u32)]) -> Vec<u8> {
+    let mut list = vec![0; 2];
+    list.extend((items.len() as u16).to_be_bytes());
+    list.extend([0, 0]);
+    for (clip, from, to) in items {
+        list.extend(32_u16.to_be_bytes());
+        let mut item = [0; 32];
+        item[..5].copy_from_slice(clip.as_bytes());
+        item[5..9].copy_from_slice(b"M2TS");
+        item[10] = 1;
+        item[12..16].copy_from_slice(&from.to_be_bytes());
+        item[16..20].copy_from_slice(&to.to_be_bytes());
+        list.extend(item);
+    }
+    let mut bytes = sectioned(b"MPLS0200", &list);
+    if !marks.is_empty() {
+        let at = bytes.len() as u32;
+        bytes[12..16].copy_from_slice(&at.to_be_bytes());
+        bytes.extend((2 + 14 * marks.len() as u32).to_be_bytes());
+        bytes.extend((marks.len() as u16).to_be_bytes());
+        for (item, time) in marks {
+            bytes.extend([0, 1]);
+            bytes.extend(item.to_be_bytes());
+            bytes.extend(time.to_be_bytes());
+            bytes.extend([0xff, 0xff, 0, 0, 0, 0]);
+        }
+    }
+    bytes
+}
+
+/// A clip information file that holds nothing but the entry points of one
+/// video: when each is shown, a multiple of 256 on the 45 kHz clock, and its
+/// packet.
+pub fn clip_information(points: &[(u32, u32)]) -> Vec<u8> {
+    let mut bytes = b"HDMV0200".to_vec();
+    bytes.resize(40, 0);
+    bytes[16..20].copy_from_slice(&40_u32.to_be_bytes());
+    // Each point has a coarse entry of its own.
+    let count = points.len() as u32;
+    let mut map = vec![0, 1, 0, 1];
+    map.extend(0x1011_u16.to_be_bytes());
+    map.extend((u64::from(count) << 18 | u64::from(count)).to_be_bytes().split_at(2).1);
+    map.extend(14_u32.to_be_bytes());
+    map.extend((4 + 8 * count).to_be_bytes());
+    for (n, (time, packet)) in (0..).zip(points) {
+        map.extend((n << 14 | time >> 18 & 0x3ffe_u32).to_be_bytes());
+        map.extend(packet.to_be_bytes());
+    }
+    for (time, packet) in points {
+        map.extend(((time >> 8 & 0x7ff) << 17 | packet & 0x1_ffff).to_be_bytes());
+    }
+    bytes.extend((map.len() as u32).to_be_bytes());
+    bytes.extend(map);
+    bytes
+}
+
+/// A clip of `units` units, the number of each in all of its packets. Nothing
+/// in it can be decoded.
+pub fn numbered_clip(units: usize) -> Vec<u8> {
+    let mut bytes = clip(&[], units);
+    bytes.truncate(units * UNIT);
+    for (n, unit) in (0_u32..).zip(bytes.as_chunks_mut::<UNIT>().0) {
+        unit.as_chunks_mut::<192>().0.iter_mut().for_each(|packet| packet[188..].copy_from_slice(&n.to_be_bytes()));
+    }
+    bytes
+}
+
+/// How many units a second the titles' clips of [`titles_disc`] have.
+pub const TITLE_UNITS: usize = 2;
+
+/// A Blu-ray with a menu and three titles more, their clips of
+/// [`TITLE_UNITS`] units a second with an entry point every second:
+/// - playlist 20 plays 700 seconds of clip 00020, from its first second on,
+///   with a chapter every 100 seconds;
+/// - playlist 21 plays 650 seconds of clip 00021 and has no chapter;
+/// - playlist 22 plays 20 seconds of clip 00020.
+///
+/// The clip of the menu's own playlist has one entry point, at its start.
+pub fn titles_disc() -> Vec<(&'static str, Vec<u8>)> {
+    const S: u32 = 45_000;
+    // Every 45056 ticks, a multiple of 256: a point a second, or nearly.
+    let points: Vec<(u32, u32)> = (0..720).map(|n| (n * 45_056, n * TITLE_UNITS as u32 * 32)).collect();
+    let marks: Vec<(u16, u32)> = (0..7).map(|n| (0, S + n * 100 * S)).collect();
+    let mut files = menu_files(100);
+    files.extend([
+        ("BDMV/PLAYLIST/00020.mpls", playlist(&[("00020", S, 701 * S)], &marks)),
+        ("BDMV/PLAYLIST/00021.mpls", playlist(&[("00021", 0, 650 * S)], &[])),
+        ("BDMV/PLAYLIST/00022.mpls", playlist(&[("00020", 0, 20 * S)], &[])),
+        ("BDMV/CLIPINF/00002.clpi", clip_information(&[(0, 0)])),
+        ("BDMV/CLIPINF/00020.clpi", clip_information(&points)),
+        ("BDMV/STREAM/00020.m2ts", numbered_clip(720 * TITLE_UNITS)),
+        ("BDMV/CLIPINF/00021.clpi", clip_information(&points)),
+        ("BDMV/STREAM/00021.m2ts", numbered_clip(720 * TITLE_UNITS)),
+    ]);
+    files
+}
+
 fn segment(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut bytes = vec![kind];
     bytes.extend((body.len() as u16).to_be_bytes());

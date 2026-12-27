@@ -139,7 +139,7 @@ pub use scryer_transcode_optical::menu_fixture;
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 #[cfg(any(test, feature = "optical-fake"))]
-pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeReader};
+pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeRanges, FakeReader};
 
 #[derive(Debug, Clone, Default)]
 pub struct OpticalConfig {

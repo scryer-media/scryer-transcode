@@ -57,6 +57,7 @@ async fn navigate() -> Result<()> {
     };
     let pass = Push::Pass {
         menu_language: None,
+        early_previews: false,
         title: None,
         job: "nav".into(),
         run: 1,
@@ -76,6 +77,7 @@ async fn navigate() -> Result<()> {
             length_us: None,
             disc_read: None,
             title_read: None,
+            range_read: None,
             stills: None,
             preview_clip: None,
             menu_text: None,

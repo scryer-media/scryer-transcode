@@ -86,7 +86,7 @@ impl Worker {
             }
             Err(end) => end,
         };
-        let end = self.disc_explains(&p, end, &mut why).await;
+        let end = self.disc_explains(&p.inv, &p.source, end, &mut why).await;
         let cause = why.as_ref().filter(|_| end != PassEnd::PassDone).map(Why::cause);
         report.tried.push(ReaderAttempt::new(kind, end).because(cause));
         if end != PassEnd::PassDone {
@@ -153,7 +153,7 @@ impl Worker {
                 end
             }
         };
-        let end = self.disc_explains(&p, end, &mut why).await;
+        let end = self.disc_explains(&p.inv, &p.source, end, &mut why).await;
         let mut cause = None;
         if end != PassEnd::PassDone {
             // What ended the pass before or after its titles, else the
@@ -217,11 +217,11 @@ impl Worker {
     }
 
     /// A disc taken out or swapped explains any end but the worker's own.
-    async fn disc_explains(&self, p: &Prepared, end: PassEnd, why: &mut Option<Why>) -> PassEnd {
+    pub(super) async fn disc_explains(&self, inv: &Inventory, source: &DriveSource, end: PassEnd, why: &mut Option<Why>) -> PassEnd {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassUploadFailed | PassEnd::PassWorkerError | PassEnd::PassStopTimedOut) {
             return end;
         }
-        let (inv, source) = (p.inv.clone(), p.source.clone());
+        let (inv, source) = (inv.clone(), source.clone());
         match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
             Ok(Ok(())) => end,
             Ok(Err(disc)) => {

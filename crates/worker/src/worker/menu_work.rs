@@ -19,6 +19,9 @@
 //! how far it is every [`IMAGE_LINE_EVERY`] and how it ended is in the log,
 //! and the core is told of its bytes.
 //!
+//! Ahead of a read, the pass may go on to stills of the disc's titles once
+//! the menu's part is over ([`super::early_previews`]).
+//!
 //! Drawing takes minutes and is bounded as a whole ([`MenuTime`]). The core
 //! is told every [`NOTICE_EVERY`] that the pass goes on. In a read none of
 //! it changes how the read ended: what became of the menu is the report's
@@ -201,19 +204,23 @@ fn brought_all(reading: Option<&Reading>, report: &PassReport) -> bool {
 }
 
 impl Worker {
+    /// The disc's menu, ahead of any read, and then the early previews of its
+    /// titles when they are asked for, whatever became of the menu. The pass
+    /// ends as the menu's part did, unless it was stopped.
+    pub(super) async fn menu_ahead(&self, h: &Arc<HeldJob>, run: u32, source: &DriveSource, asked: MenuAsked, dir: &Path, report: &mut PassReport) -> PassEnd {
+        let end = self.menu_sent(h, run, source, asked, dir, report).await;
+        if !asked.early_previews {
+            return end;
+        }
+        report.early_previews = Some(self.early_previews(h, run, source, dir, end).await);
+        if h.cancel.is_cancelled() { PassEnd::PassCancelled } else { end }
+    }
+
     /// Fetch the files the disc's menu is drawn from, draw it and send its
     /// pages, ahead of any read. The pass is done when the files or the
     /// pages came; its report says what did not.
-    pub(super) async fn menu_ahead(
-        &self,
-        h: &Arc<HeldJob>,
-        run: u32,
-        source: &DriveSource,
-        language: Option<DiscLanguage>,
-        dir: &Path,
-        report: &mut PassReport,
-    ) -> PassEnd {
-        let FetchedMenu { menu, clipless } = match self.fetch_menu(h, run, source, dir, language).await {
+    async fn menu_sent(&self, h: &Arc<HeldJob>, run: u32, source: &DriveSource, asked: MenuAsked, dir: &Path, report: &mut PassReport) -> PassEnd {
+        let FetchedMenu { menu, clipless } = match self.fetch_menu(h, run, source, dir, asked).await {
             Ok(fetched) => fetched,
             Err((end, why)) => {
                 if let Some(why) = why {
@@ -224,7 +231,7 @@ impl Worker {
         };
         report.menu_clips = clipless.as_ref().map(|clipless| MenuClipsReason::Known(clipless.fault));
         self.let_drive_go(h);
-        let missing = match self.menu_made(h, run, dir, menu, language).await {
+        let missing = match self.menu_made(h, run, dir, menu, asked.language).await {
             Err(end) => return end,
             Ok(Ok(MenuPagesMade { state, frame })) => {
                 let (length, started) = (frame.len(), Instant::now());
@@ -380,7 +387,7 @@ impl Worker {
     }
 
     /// Do `work`, telling the core meanwhile that the pass goes on.
-    async fn said_to_go_on<T>(&self, h: &HeldJob, run: u32, work: impl Future<Output = T>) -> T {
+    pub(super) async fn said_to_go_on<T>(&self, h: &HeldJob, run: u32, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
         let mut notices = tokio::time::interval(NOTICE_EVERY);
         notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -437,10 +444,12 @@ impl Worker {
         language: Option<DiscLanguage>,
     ) -> Result<FetchedMenu, Unfetched> {
         let navigation = self.fetch_navigation(h, run, source, dir).await?;
+        // The image of a read's disc has no use after its menu.
+        let asked = MenuAsked { language, early_previews: false };
         let fetches = self.inventory.as_ref().and_then(Inventory::menu_clips).is_some();
         let Some(listed) = listed else {
             if fetches {
-                return self.fetch_clips(h, run, source, dir, navigation, language).await;
+                return self.fetch_clips(h, run, source, dir, navigation, asked).await;
             }
             let menu = self.menu_files(dir, navigation, vec![], vec![], None, MenuPagesSource::FetchedAhead).await?;
             return Ok(FetchedMenu { menu, clipless: Some(Clipless::new(MenuClipsFault::NotSupported)) });
@@ -449,7 +458,7 @@ impl Worker {
             let tree = dir.join(super::read::TREE);
             let left = tokio::task::spawn_blocking(move || JavaFiles::in_folder(&tree)).await.ok().flatten();
             if fetches && !matches!(left, Some(Ok(_))) {
-                return self.fetch_clips(h, run, source, dir, navigation, language).await;
+                return self.fetch_clips(h, run, source, dir, navigation, asked).await;
             }
             left
         } else {
@@ -462,9 +471,9 @@ impl Worker {
     /// Bring the files the disc's menu is drawn from into the run's folder:
     /// its navigation, and by the fetcher its clips and the files of a Java
     /// menu.
-    async fn fetch_menu(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path, language: Option<DiscLanguage>) -> Result<FetchedMenu, Unfetched> {
+    async fn fetch_menu(&self, h: &HeldJob, run: u32, source: &DriveSource, dir: &Path, asked: MenuAsked) -> Result<FetchedMenu, Unfetched> {
         let navigation = self.fetch_navigation(h, run, source, dir).await?;
-        self.fetch_clips(h, run, source, dir, navigation, language).await
+        self.fetch_clips(h, run, source, dir, navigation, asked).await
     }
 
     /// The disc's navigation frame; and the run's folder is made.
@@ -530,7 +539,7 @@ impl Worker {
         source: &DriveSource,
         dir: &Path,
         navigation: Vec<u8>,
-        language: Option<DiscLanguage>,
+        asked: MenuAsked,
     ) -> Result<FetchedMenu, Unfetched> {
         let inv = self.inventory.clone().ok_or((PassEnd::PassReaderUnavailable, None))?;
         let (Some(fetcher), Some(fingerprint)) = (inv.menu_clips(), source.fingerprint) else { return Err((PassEnd::PassRefused, None)) };
@@ -543,7 +552,7 @@ impl Worker {
         let (scratch, floor) = (dir.to_path_buf(), self.cfg.scratch_floor_bytes);
         let free = tokio::task::spawn_blocking(move || sysinfo::disk_space(&scratch)).await.map_err(|_| (PassEnd::PassWorkerError, None))?;
         let (_, free) = free.ok_or((PassEnd::PassScratchLow, Some(Why::Room { need: floor, free: None })))?;
-        let wanted = Wanted { fingerprint, language, image: self.image_told(h, run) };
+        let wanted = Wanted { fingerprint, language: asked.language, image: self.image_told(h, run), keep_image: asked.early_previews };
         let scratch = Scratch { dir: dir.to_path_buf(), room: free.saturating_sub(floor) };
         let work = Work::task(|stop| fetcher.fetch(&target, wanted, scratch, stop));
         // The fetch has a bound of its own, below this one.

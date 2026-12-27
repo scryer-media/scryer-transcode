@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Seek};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use mediaprobe::DiscReader;
 use scryer_transcode_link::navigation_fault::IoFault;
@@ -106,9 +107,11 @@ pub(crate) enum RangeFault {
     DiscUnreadable(DriveFault),
     /// The library is not open on the disc.
     Open(OpenFault),
-    /// The library said it could not decrypt a unit, or what it gave is not
-    /// a transport stream.
-    DecryptFailed,
+    /// The library said it could not decrypt the unit at `at` in the clip.
+    DecryptFailed { at: u64 },
+    /// The library said it decrypted the unit at `at` in the clip, and what it
+    /// gave is not a transport stream.
+    SyncLost { at: u64 },
     /// The library's own helper process ended while it was at work.
     HelperEnded,
 }
@@ -126,6 +129,15 @@ fn clip_number(path: &str) -> Option<u32> {
     path.rsplit('/').next()?.split_once('.')?.0.parse().ok()
 }
 
+/// The time that went into the ranges given so far.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Spent {
+    /// Waiting for the drive.
+    pub(crate) drive: Duration,
+    /// In the library, opening the disc left out.
+    pub(crate) library: Duration,
+}
+
 /// A disc whose clips are decrypted range by range. `open` opens the
 /// library, once, for the first range asked for.
 pub(crate) struct Decrypting<R, D, O> {
@@ -134,16 +146,21 @@ pub(crate) struct Decrypting<R, D, O> {
     listed: HashMap<String, u64>,
     open: O,
     decryptor: Option<D>,
+    spent: Spent,
 }
 
 impl<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>> Decrypting<R, D, O> {
     pub(crate) fn new(disc: Rc<RefCell<DiscReader<R>>>, listed: HashMap<String, u64>, open: O) -> Self {
-        Self { disc, listed, open, decryptor: None }
+        Self { disc, listed, open, decryptor: None, spent: Spent::default() }
     }
 
     /// The length the disc lists for a clip.
     pub(crate) fn listed(&self, path: &str) -> Option<u64> {
         self.listed.get(path).copied()
+    }
+
+    pub(crate) fn spent(&self) -> Spent {
+        self.spent
     }
 
     /// What was opened, for the caller to close.
@@ -165,27 +182,36 @@ impl<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>> Decryptin
         let mut at = range.start;
         while at < range.end {
             piece.resize((range.end - at).min(BATCH * unit) as usize, 0);
-            self.read(path, at, &mut piece)?;
+            let reading = Instant::now();
+            let read = self.read(path, at, &mut piece);
+            self.spent.drive += reading.elapsed();
+            read?;
             if self.decryptor.is_none() {
                 self.decryptor = Some((self.open)().map_err(RangeFault::Open)?);
             }
             let decryptor = self.decryptor.as_mut().ok_or(RangeFault::Open(OpenFault::NotOpened(None)))?;
-            let mut decrypted = true;
+            let decrypting = Instant::now();
+            let mut decrypted = Ok(());
             for (n, unit) in piece.as_chunks_mut::<UNIT>().0.iter_mut().enumerate() {
-                // A unit of zeros fails the second test.
-                decrypted = decryptor.decrypt(number, at + (n * UNIT) as u64, unit) && unit.as_chunks::<PACKET>().0.iter().all(|packet| packet[4] == SYNC);
-                if !decrypted {
+                let at = at + (n * UNIT) as u64;
+                if !decryptor.decrypt(number, at, unit) {
+                    decrypted = Err(RangeFault::DecryptFailed { at });
+                    break;
+                }
+                // A unit of zeros is none either.
+                if !unit.as_chunks::<PACKET>().0.iter().all(|packet| packet[4] == SYNC) {
+                    decrypted = Err(RangeFault::SyncLost { at });
                     break;
                 }
                 normalise(unit);
             }
             // Asked after the units it vouches for.
-            if !decryptor.alive() {
+            let alive = decryptor.alive();
+            self.spent.library += decrypting.elapsed();
+            if !alive {
                 return Err(RangeFault::HelperEnded);
             }
-            if !decrypted {
-                return Err(RangeFault::DecryptFailed);
-            }
+            decrypted?;
             take(&piece);
             at += piece.len() as u64;
         }
@@ -309,10 +335,10 @@ mod tests {
             ask(Ok(Stand::default()), 2 * WHOLE, CLIP, WHOLE..WHOLE + unit),
             (Err(RangeFault::DiscUnreadable(DriveFault { at: WHOLE, io: None })), vec![])
         );
-        assert_eq!(ask(Ok(Stand { refuses: true, ..Stand::default() }), WHOLE, CLIP, 0..unit), (Err(RangeFault::DecryptFailed), vec![]));
+        assert_eq!(ask(Ok(Stand { refuses: true, ..Stand::default() }), WHOLE, CLIP, 0..unit), (Err(RangeFault::DecryptFailed { at: 0 }), vec![]));
         // Success said of a unit of zeros, in the second piece.
         let (end, got) = ask(Ok(Stand { zeroes: Some((BATCH + 1) * unit), ..Stand::default() }), WHOLE, CLIP, 0..WHOLE);
-        assert_eq!((end, got.len() as u64), (Err(RangeFault::DecryptFailed), BATCH * unit));
+        assert_eq!((end, got.len() as u64), (Err(RangeFault::SyncLost { at: (BATCH + 1) * unit }), BATCH * unit));
         let fault = OpenFault::NotOpened(Some(OpenCause::UnknownDevice));
         assert_eq!(ask(Err(fault), WHOLE, CLIP, 0..unit).0, Err(RangeFault::Open(fault)));
     }

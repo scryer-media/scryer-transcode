@@ -46,6 +46,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "early_previews"
+path = "fuzz_targets/early_previews.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "access_points"
+path = "fuzz_targets/access_points.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "menu_clips"
 path = "fuzz_targets/menu_clips.rs"
 test = false

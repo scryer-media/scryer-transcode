@@ -11,7 +11,8 @@
 //! A worker that can do this says so in its check-in
 //! ([`Optical::resume_reads`](crate::checkin::Optical::resume_reads)). A core
 //! asks for it per pass, with [`Push::Pass`](crate::messages::Push::Pass)'s
-//! `resume` ([`Resume`]), and only for a `disc_read` or `disc_title_read` pass
+//! `resume` ([`Resume`]), and only for a `disc_read`, `disc_title_read` or
+//! `disc_range_read` pass
 //! of a drive job that names its disc's fingerprint. Without both, disc files
 //! travel as blocks, as every other output does:
 //!
@@ -161,7 +162,8 @@
 //!
 //! # A read that stays with the worker
 //!
-//! With [`Resume::hold`] a whole-disc read is kept and not sent: the worker
+//! With [`Resume::hold`] a whole-disc read, or a read of parts of its clips
+//! ([`crate::clip_ranges`]), is kept and not sent: the worker
 //! makes the disc's titles from its own copy ([`crate::kept`]). Such a pass
 //! reads, retries and compares as any other. No file of it is finished, so its
 //! report's [`accepted`](crate::messages::PassReport::accepted) names instead
@@ -213,7 +215,7 @@ use serde::de::Deserializer;
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
-use scryer_transcode_command::{PassKind, PassSpec, ReaderKind, TitleSource};
+use scryer_transcode_command::{PassKind, PassSpec, RangeRead, ReaderKind, TitleSource};
 
 use crate::api::MAX_UPLOAD_BLOCK;
 use crate::error::{ErrorKind, LinkError};
@@ -272,18 +274,20 @@ impl Resume {
     pub fn valid_for(&self, spec: &PassSpec) -> bool {
         (1..=MAX_KEEP_SECS).contains(&self.keep_secs)
             && resumable(spec)
-            && (!self.menu_first && !self.hold || spec.kind == PassKind::DiscRead)
+            && (!self.menu_first || spec.kind == PassKind::DiscRead)
+            && (!self.hold || matches!(spec.kind, PassKind::DiscRead | PassKind::DiscRangeRead))
             && !(self.menu_first && self.hold)
     }
 }
 
 /// Whether the files of a pass of `spec` can be sent in chunks: it reads a
-/// disc's files or titles, and no listed file is past [`MAX_CHUNKED_FILE`]. A
+/// disc's files, parts of them or titles, and no file of it is past [`MAX_CHUNKED_FILE`]. A
 /// title's cap may be; its MKV may not.
 pub fn resumable(spec: &PassSpec) -> bool {
     match spec.kind {
         PassKind::DiscRead => spec.disc_read.as_ref().is_some_and(|r| r.files.iter().all(|f| f.length <= MAX_CHUNKED_FILE)),
         PassKind::DiscTitleRead => spec.title_read.is_some(),
+        PassKind::DiscRangeRead => spec.range_read.as_ref().and_then(RangeRead::merged).is_some_and(|files| files.iter().all(|f| f.length <= MAX_CHUNKED_FILE)),
         PassKind::Transcode
         | PassKind::Remux
         | PassKind::Compare
@@ -321,6 +325,16 @@ impl ReadId {
             for f in &read.files {
                 number(&mut h, f.path.len() as u64);
                 h.update(f.path.as_bytes());
+                number(&mut h, f.length);
+            }
+        } else if let Some(read) = spec.range_read.as_ref().filter(|_| spec.kind == PassKind::DiscRangeRead) {
+            let files = read.merged()?;
+            h.update(b"ranges");
+            number(&mut h, files.len() as u64);
+            for f in &files {
+                number(&mut h, f.path.len() as u64);
+                h.update(f.path.as_bytes());
+                number(&mut h, f.offset);
                 number(&mut h, f.length);
             }
         } else {
@@ -719,7 +733,7 @@ impl AcceptedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scryer_transcode_command::{DiscFile, DiscRead, TitleRead, TitleRequest};
+    use scryer_transcode_command::{CLIP_UNIT, ClipRange, DiscFile, DiscRead, TitleRead, TitleRequest};
 
     /// Bytes no two KiB of which are alike.
     fn bytes(len: u64) -> Vec<u8> {
@@ -889,7 +903,7 @@ mod tests {
         assert!(!keep(0).valid_for(&read) && !keep(MAX_KEEP_SECS + 1).valid_for(&read));
         assert!(!keep(1).valid_for(&files(vec![ReaderKind::MakeMkv], MAX_CHUNKED_FILE + 1)));
         assert!(keep(1).valid_for(&titles(TitleSource::Playlist { number: 1 }, vec![1], u64::MAX)));
-        // Only a whole-disc read stays with the worker, and then nothing goes
+        // Only a read of the disc's own files stays with the worker, and then nothing goes
         // ahead of it.
         let held = Resume { hold: true, ..keep(1) };
         assert!(held.valid_for(&read));
@@ -898,6 +912,34 @@ mod tests {
         let other = pass(PassKind::DiscTitleScan, None, None);
         assert!(!keep(1).valid_for(&other));
         assert_eq!(ReadId::of(&[0; 32], &other), None);
+    }
+
+    /// The id is of what is read off the disc: the same units asked for in
+    /// other words are the same read, and any other list is another one.
+    #[test]
+    fn a_read_id_covers_the_ranges_and_a_changed_list_is_another_read() {
+        let part =
+            |clip: u32, start: u64, length: u64| ClipRange { path: format!("BDMV/STREAM/{clip:05}.m2ts"), clip_length: 100 * CLIP_UNIT, offset: start, length };
+        let ranges = |ranges: Vec<ClipRange>| -> PassSpec {
+            serde_json::from_value(serde_json::json!({"kind": "disc_range_read", "tracks": [], "range_read": {"ranges": ranges}})).unwrap()
+        };
+        let id = |spec: &PassSpec| ReadId::of(&[9; 32], spec).unwrap();
+        let read = ranges(vec![part(1, 0, 2 * CLIP_UNIT), part(2, 192, 192)]);
+        let keep = Resume { keep_secs: 60, menu_first: false, hold: false };
+        assert!(resumable(&read) && keep.valid_for(&read) && Resume { hold: true, ..keep }.valid_for(&read));
+        assert!(!Resume { menu_first: true, ..keep }.valid_for(&read));
+        assert_eq!(id(&read), id(&ranges(vec![part(2, 0, CLIP_UNIT), part(1, CLIP_UNIT, 1), part(1, 1, CLIP_UNIT - 1)])));
+        let others = [
+            ranges(vec![part(1, 0, 2 * CLIP_UNIT)]),
+            ranges(vec![part(1, 0, 3 * CLIP_UNIT), part(2, 0, CLIP_UNIT)]),
+            ranges(vec![part(1, CLIP_UNIT, 2 * CLIP_UNIT), part(2, 0, CLIP_UNIT)]),
+            ranges(vec![part(1, 0, 2 * CLIP_UNIT), part(3, 0, CLIP_UNIT)]),
+        ];
+        let distinct: std::collections::HashSet<_> = others.iter().map(id).chain([id(&read)]).collect();
+        assert_eq!(distinct.len(), 5);
+        assert_ne!(ReadId::of(&[8; 32], &read), Some(id(&read)));
+        let none = ranges(vec![]);
+        assert!(!resumable(&none) && ReadId::of(&[9; 32], &none).is_none());
     }
 
     #[test]

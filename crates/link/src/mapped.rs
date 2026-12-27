@@ -328,6 +328,7 @@ mod tests {
             source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
             disc_read: None,
             title_read: None,
+            range_read: None,
             stills: None,
             preview_clip: None,
             menu_text: None,
@@ -353,6 +354,7 @@ mod tests {
         let mapped = MappedSource { path: "/mnt/media/a b/-x:y.mkv".into(), size_bytes: 9, sample_bytes: 9, sample_blake3: digest };
         let p = Push::Pass {
             menu_language: None,
+            early_previews: false,
             title: None,
             job: "j".into(),
             run: 1,
@@ -368,7 +370,17 @@ mod tests {
         // A digest of another length is refused, not padded.
         let short = json.replacen(&bytes, "[1,2,3]", 1);
         assert!(serde_json::from_str::<Push>(&short).is_err());
-        let old = Push::Pass { menu_language: None, title: None, job: "j".into(), run: 1, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
+        let old = Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: "j".into(),
+            run: 1,
+            spec: Box::new(spec),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        };
         let json = serde_json::to_string(&old).unwrap();
         assert!(!json.contains("mapped"), "{json}");
         assert_eq!(serde_json::from_str::<Push>(&json).unwrap(), old);

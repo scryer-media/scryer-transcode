@@ -17,12 +17,21 @@ fn fork_version(release: FfmpegRelease, level: ForkLevel) -> String {
 /// A program in `dir` that answers the version question with `version`, and
 /// has `real` do everything else asked of it; without one it fails that.
 fn stand_in(dir: &Path, version: &str, real: Option<&Path>) -> PathBuf {
+    let rest = match real {
+        Some(real) if cfg!(windows) => format!("\"{}\" %*\r\nexit /b", real.display()),
+        Some(real) => format!("exec '{}' \"$@\"", real.display()),
+        None if cfg!(windows) => "exit /b 1".to_owned(),
+        None => "exit 1".to_owned(),
+    };
+    that_runs(dir, version, &rest)
+}
+
+/// [`stand_in`], with the script `rest` for all but its version.
+fn that_runs(dir: &Path, version: &str, rest: &str) -> PathBuf {
     let path = dir.join(if cfg!(windows) { "ffmpeg-stand-in.cmd" } else { "ffmpeg-stand-in" });
     let script = if cfg!(windows) {
-        let rest = real.map_or("exit /b 1".to_owned(), |real| format!("\"{}\" %*\r\nexit /b", real.display()));
         format!("@echo off\r\nif \"%~2\"==\"-version\" goto version\r\n{rest}\r\n:version\r\necho {version}\r\nexit /b 0\r\n")
     } else {
-        let rest = real.map_or("exit 1".to_owned(), |real| format!("exec '{}' \"$@\"", real.display()));
         format!("#!/bin/sh\n[ \"$2\" = -version ] || {rest}\necho '{version}'\n")
     };
     std::fs::write(&path, script).expect("the stand-in ffmpeg is written");
@@ -38,6 +47,23 @@ fn stand_in(dir: &Path, version: &str, real: Option<&Path>) -> PathBuf {
 /// version line goes: it fails all work.
 pub fn disc_ffmpeg(dir: &Path) -> PathBuf {
     stand_in(dir, &fork_version(FFMPEG_FLOOR, ForkLevel::DISC_AND_MENU_WORK), None)
+}
+
+/// What [`disc_ffmpeg_stills`] makes every still of: the start of an AVIF.
+pub const STILL: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0mif1avif";
+
+/// [`disc_ffmpeg`], but that it writes [`STILL`] for one still in the folder
+/// it runs in.
+#[cfg(unix)]
+pub fn disc_ffmpeg_stills(dir: &Path) -> PathBuf {
+    let rest = r#"{
+  for last; do :; done
+  case "$last" in
+    *.avif) printf '\000\000\000\030ftypavif\000\000\000\000mif1avif' > s0.avif; exit 0 ;;
+  esac
+  exit 1
+}"#;
+    that_runs(dir, &fork_version(FFMPEG_FLOOR, ForkLevel::DISC_AND_MENU_WORK), rest)
 }
 
 /// The ffmpeg `real`, which a worker takes for Scryer's build at that level:

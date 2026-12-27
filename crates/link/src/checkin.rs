@@ -196,6 +196,7 @@ pub fn is_disc_and_menu_work(kind: PassKind) -> bool {
         | PassKind::DiscRead
         | PassKind::DiscTitleScan
         | PassKind::DiscTitleRead
+        | PassKind::DiscRangeRead
         | PassKind::Stills
         | PassKind::PreviewClip
         | PassKind::MenuText
@@ -756,12 +757,26 @@ pub struct Optical {
     /// built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu_pages: bool,
+    /// The worker makes stills of a disc's titles in a `disc_menu_clips` pass
+    /// that asks for them ([`crate::early_previews`]). The core gives such a
+    /// pass room for them ([`crate::accept::output_budget`]). Absent, so
+    /// false, from workers built before it; a core ignores it if built before
+    /// it, and never asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub early_previews: bool,
     /// The worker keeps a whole-disc read instead of sending it when the pass
     /// asks for it ([`Resume::hold`](crate::chunks::Resume::hold)), and takes
     /// jobs whose source is such a read ([`crate::kept`]). Absent, so false,
     /// from workers built before it; a core ignores it if built before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_reads: bool,
+    /// The worker takes `disc_range_read` passes: parts of a Blu-ray's clips,
+    /// decrypted by MakeMKV's library ([`crate::clip_ranges`]). It says so
+    /// only where that library and a registration are there. Absent, so false,
+    /// from workers built before it; a core ignores it if built before it, and
+    /// never asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clip_ranges: bool,
     /// The worker makes a disc title's own file from what it kept of a read,
     /// and encodes from it ([`crate::kept_title`]). Absent from workers built
     /// before it; a core ignores it if built before it.
@@ -851,9 +866,63 @@ pub struct Drive {
     pub id: String,
     pub state: DriveState,
     pub generation: u64,
+    /// By the kind of the media: a DVD of data is [`DiscFormat::Dvd`] too.
+    /// What is on the disc is [`Self::disc_kind`].
     pub formats: Vec<DiscFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// What is on the disc that is in, decided once per insertion. Absent
+    /// where the worker could not tell, with no disc ready, and from an older
+    /// worker, which leaves a core with `formats`. An older core passes it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_kind: Option<DiscKind>,
+}
+
+/// What is on a disc, by its file tree and not by its media. A released code
+/// is never renamed or reused.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum DiscKind {
+    /// Video laid out as a DVD's.
+    DvdVideo,
+    /// Video laid out as a Blu-ray's, whatever the media.
+    BlurayVideo,
+    /// The same, with an index of the UHD format.
+    UhdBlurayVideo,
+    /// An audio CD.
+    AudioCd,
+    /// Anything else, as files of data. It holds no video disc.
+    Other,
+    /// A code a newer worker sent; never one of [`Self::ALL`].
+    Unknown(String),
+}
+
+impl DiscKind {
+    pub const ALL: &[Self] = &[Self::DvdVideo, Self::BlurayVideo, Self::UhdBlurayVideo, Self::AudioCd, Self::Other];
+
+    /// The stable code, as it travels on the wire.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::DvdVideo => "DISC_KIND_DVD_VIDEO",
+            Self::BlurayVideo => "DISC_KIND_BLURAY_VIDEO",
+            Self::UhdBlurayVideo => "DISC_KIND_UHD_BLURAY_VIDEO",
+            Self::AudioCd => "DISC_KIND_AUDIO_CD",
+            Self::Other => "DISC_KIND_OTHER",
+            Self::Unknown(code) => code,
+        }
+    }
+}
+
+impl From<String> for DiscKind {
+    fn from(code: String) -> Self {
+        Self::ALL.iter().find(|k| k.code() == code).cloned().unwrap_or(Self::Unknown(code))
+    }
+}
+
+impl From<DiscKind> for String {
+    fn from(kind: DiscKind) -> Self {
+        kind.code().to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1085,6 +1154,9 @@ impl CheckIn {
                 }
                 count(&d.formats, MAX_DEVICES, "disc formats")?;
                 text(&d.label, MAX_TEXT, "drive label")?;
+                if let Some(DiscKind::Unknown(code)) = &d.disc_kind {
+                    name(code, "disc kind")?;
+                }
             }
             let mut kinds = HashSet::new();
             for r in &o.readers {
@@ -1209,11 +1281,14 @@ pub(crate) mod tests {
                 generation: 7,
                 formats: vec![DiscFormat::BluRay, DiscFormat::Uhd, DiscFormat::Dvd],
                 label: Some("Synthetic".into()),
+                disc_kind: None,
             }],
             resume_reads: false,
             menu_clips: false,
             menu_pages: false,
+            early_previews: false,
             hold_reads: false,
+            clip_ranges: false,
             title_builds: None,
         }
     }
@@ -1272,9 +1347,44 @@ pub(crate) mod tests {
         for kind in [PassKind::Transcode, PassKind::Remux, PassKind::Compare] {
             assert!(outside.takes(kind), "{kind:?}");
         }
-        for kind in [PassKind::DiscNavigation, PassKind::DiscRead, PassKind::DiscTitleRead, PassKind::Stills, PassKind::TitleBuild] {
+        for kind in [PassKind::DiscNavigation, PassKind::DiscRead, PassKind::DiscTitleRead, PassKind::DiscRangeRead, PassKind::Stills, PassKind::TitleBuild] {
             assert!(!outside.takes(kind) && disc_ffmpeg().takes(kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn the_kind_of_a_disc_is_a_code_and_older_peers_pass_it_by() {
+        #[derive(Deserialize)]
+        struct OlderDrive {
+            formats: Vec<DiscFormat>,
+        }
+        let codes: HashSet<&str> = DiscKind::ALL.iter().map(DiscKind::code).collect();
+        assert_eq!(codes.len(), DiscKind::ALL.len());
+        let mut drive = optical().drives.remove(0);
+        let old = serde_json::to_value(&drive).unwrap();
+        assert!(old.get("disc_kind").is_none(), "what is not known is not sent");
+        assert_eq!(serde_json::from_value::<Drive>(old).unwrap().disc_kind, None);
+        let newer = DiscKind::Unknown("DISC_KIND_LATER".into());
+        for kind in DiscKind::ALL.iter().chain([&newer]) {
+            assert!(kind.code().starts_with("DISC_KIND_"));
+            drive.disc_kind = Some(kind.clone());
+            let json = serde_json::to_value(&drive).unwrap();
+            assert_eq!(json["disc_kind"], kind.code());
+            assert_eq!(serde_json::from_value::<Drive>(json.clone()).unwrap(), drive);
+            assert_eq!(serde_json::from_value::<OlderDrive>(json).unwrap().formats, drive.formats);
+        }
+    }
+
+    #[test]
+    fn early_previews_are_announced_and_older_peers_pass_them_by() {
+        let mut o = optical();
+        let old = serde_json::to_value(&o).unwrap();
+        assert!(old.get("early_previews").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().early_previews);
+        o.early_previews = true;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["early_previews"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json).unwrap(), o);
     }
 
     #[test]
@@ -1401,6 +1511,23 @@ pub(crate) mod tests {
         let older: OlderCheckIn = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(older.optical.unwrap().readers.iter().map(|r| r.ready).collect::<Vec<_>>(), [true, false]);
         assert_eq!(CheckIn::decode(&bytes).unwrap(), c);
+    }
+
+    #[test]
+    fn the_clip_ranges_capability_travels_and_older_peers_pass_it_by() {
+        #[derive(Deserialize)]
+        struct OlderOptical {
+            contract: u32,
+        }
+        let mut o = optical();
+        let old = serde_json::to_value(&o).unwrap();
+        assert!(old.get("clip_ranges").is_none(), "false is not sent");
+        assert!(!serde_json::from_value::<Optical>(old).unwrap().clip_ranges);
+        o.clip_ranges = true;
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["clip_ranges"], true);
+        assert_eq!(serde_json::from_value::<Optical>(json.clone()).unwrap(), o);
+        assert_eq!(serde_json::from_value::<OlderOptical>(json).unwrap().contract, OPTICAL_CONTRACT);
     }
 
     #[test]

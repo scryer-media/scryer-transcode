@@ -401,6 +401,7 @@ pub fn draws_menu(kind: PassKind) -> bool {
         | PassKind::Compare
         | PassKind::DiscNavigation
         | PassKind::DiscTitleScan
+        | PassKind::DiscRangeRead
         | PassKind::Stills
         | PassKind::PreviewClip
         | PassKind::MenuText

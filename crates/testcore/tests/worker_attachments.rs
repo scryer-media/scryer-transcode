@@ -48,6 +48,7 @@ fn spec(attachments: bool) -> PassSpec {
         source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -101,7 +102,17 @@ async fn run_job(core: &TestCore, job: &str, data: &Bytes, spec: PassSpec) -> (B
     };
     core.push(&push, &head).await.unwrap();
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: job.into(),
+            run: 0,
+            spec: Box::new(spec),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await

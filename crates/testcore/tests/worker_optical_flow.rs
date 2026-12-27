@@ -64,6 +64,7 @@ fn spec(kind: PassKind) -> PassSpec {
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -85,7 +86,17 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, run: u32, spec: PassSpec) -> Push {
-    Push::Pass { menu_language: None, title: None, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+    Push::Pass {
+        menu_language: None,
+        early_previews: false,
+        title: None,
+        job: job.into(),
+        run,
+        keep_from: None,
+        mapped: None,
+        resume: None,
+        spec: Box::new(spec),
+    }
 }
 
 /// Every upload of `job` until its report.

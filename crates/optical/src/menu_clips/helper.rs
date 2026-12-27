@@ -192,7 +192,7 @@ pub(super) fn hex(bytes: &[u8; 32]) -> String {
     not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
     allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
 )]
-fn from_hex(text: &str) -> Option<[u8; 32]> {
+pub(super) fn from_hex(text: &str) -> Option<[u8; 32]> {
     let mut bytes = [0; 32];
     if text.len() != 64 || !text.is_ascii() {
         return None;
@@ -226,7 +226,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn say(line: &str) {
+pub(super) fn say(line: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     // With nobody to tell, there is nothing more to do.
@@ -406,7 +406,7 @@ mod fetching {
 
     /// Whether the drive would not hand out what the disc's protection
     /// covers.
-    fn refused(fault: &RangeFault) -> bool {
+    pub(crate) fn refused(fault: &RangeFault) -> bool {
         matches!(fault, RangeFault::DiscUnreadable(DriveFault { io: Some(IoFault { kind: IoFaultKind::CopyProtected, .. }), .. }))
     }
 
@@ -418,13 +418,13 @@ mod fetching {
             RangeFault::NotWholeUnits | RangeFault::DiscUnreadable(_) => MenuClipsFault::DiscUnreadable,
             RangeFault::Open(OpenFault::LibraryMissing) => MenuClipsFault::LibraryMissing,
             RangeFault::Open(OpenFault::NotOpened(_)) => MenuClipsFault::OpenFailed,
-            RangeFault::DecryptFailed => MenuClipsFault::DecryptFailed,
+            RangeFault::DecryptFailed { .. } | RangeFault::SyncLost { .. } => MenuClipsFault::DecryptFailed,
             RangeFault::HelperEnded => MenuClipsFault::HelperFailed,
         }
     }
 
     /// How a fetch that could not write a file ended.
-    fn not_written(error: io::Error) -> MenuClipsFault {
+    pub(crate) fn not_written(error: io::Error) -> MenuClipsFault {
         match error.kind() {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge => MenuClipsFault::NoRoom,
             _ => MenuClipsFault::HelperFailed,
@@ -652,7 +652,7 @@ mod fetching {
                 RangeFault::NotOnDisc => self.tell_of(path, Kind::FileNotOpened, None, Some(IoFault { kind: IoFaultKind::NotFound, code: None })),
                 RangeFault::DiscUnreadable(DriveFault { at, io: None }) => self.tell_of(path, Kind::FileCutShort, Some(at), None),
                 RangeFault::DiscUnreadable(DriveFault { at, io }) => self.tell_of(path, Kind::FileNotRead, Some(at), io),
-                RangeFault::NotWholeUnits | RangeFault::DecryptFailed => self.tell_of(path, Kind::FileNotRead, None, None),
+                RangeFault::NotWholeUnits | RangeFault::DecryptFailed { .. } | RangeFault::SyncLost { .. } => self.tell_of(path, Kind::FileNotRead, None, None),
                 // The library's own, and no file's.
                 RangeFault::Open(_) | RangeFault::HelperEnded => {}
             }

@@ -113,6 +113,7 @@ fn spec() -> PassSpec {
         source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -165,7 +166,17 @@ async fn push_job(core: &TestCore, data: &Bytes) {
     };
     core.push(&push, &head).await.unwrap();
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: "job-1".into(),
+            run: 0,
+            spec: Box::new(spec()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await
@@ -205,7 +216,17 @@ async fn a_started_worker_runs_a_pass_over_its_standard_streams() {
     };
     core.push(&push, &head).await.unwrap();
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 0, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: "job-1".into(),
+            run: 0,
+            spec: Box::new(spec()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await
@@ -549,7 +570,17 @@ async fn a_worker_says_hello_before_its_probes_end_and_takes_no_pass_until_they_
     assert!(ready.status.probes_age_s.is_some());
 
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 1, spec: Box::new(spec()), keep_from: None, mapped: None, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: "job-1".into(),
+            run: 1,
+            spec: Box::new(spec()),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await

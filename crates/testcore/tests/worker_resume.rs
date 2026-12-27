@@ -8,11 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
+use scryer_transcode_command::{CLIP_UNIT, ClipRange, RangeRead};
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::Target;
 use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
+#[cfg(unix)]
+use scryer_transcode_link::clip_ranges::{self, RangeOutcome};
+#[cfg(unix)]
+use scryer_transcode_link::early_previews::{self, EarlyPreviewFault, EarlyPreviewsState, MissingPreview, PreviewFacts};
 use scryer_transcode_link::error::ErrorKind;
 use scryer_transcode_link::evidence::{DiscEvidence, FaultFound, FileFinding, ReaderWord, Reread, SectorAt, SectorFault, TitleVerdict, Undecided};
 use scryer_transcode_link::log::Level;
@@ -28,8 +34,10 @@ use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{ChunkSeen, Event, TestCore};
 use scryer_transcode_testcore::standin::disc_ffmpeg;
 #[cfg(unix)]
-use scryer_transcode_worker::config::FakeDisc;
+use scryer_transcode_testcore::standin::{STILL, disc_ffmpeg_stills};
 use scryer_transcode_worker::config::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu_disc, menu_clip, menu_disc};
+#[cfg(unix)]
+use scryer_transcode_worker::config::{FakeDisc, FakeRanges};
 use scryer_transcode_worker::config::{FakeFaults, FakeGate, FakeMenuClips, FakeReader, JavaFiles, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
@@ -86,6 +94,7 @@ struct Rig {
     source: DriveSource,
     spec: PassSpec,
     menu_language: Option<DiscLanguage>,
+    early_previews: bool,
     /// The frames of menu pages that came up to a report, apart from the
     /// files of the pass.
     pages: Mutex<Vec<Vec<u8>>>,
@@ -105,6 +114,7 @@ fn spec(kind: PassKind, disc_read: Option<DiscRead>) -> PassSpec {
         length_us: None,
         disc_read,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -154,8 +164,18 @@ impl Rig {
         cfg.core = Some(core.addr.to_string());
         cfg.enrol = Some(core.enrolment());
         let source = DriveSource { drive: String::new(), generation: 0, fingerprint: None };
-        let mut rig =
-            Self { core, dir, cfg, running: None, reads, source, spec: spec(PassKind::DiscNavigation, None), menu_language: None, pages: Mutex::default() };
+        let mut rig = Self {
+            core,
+            dir,
+            cfg,
+            running: None,
+            reads,
+            source,
+            spec: spec(PassKind::DiscNavigation, None),
+            menu_language: None,
+            early_previews: false,
+            pages: Mutex::default(),
+        };
         rig.start().await;
         let (report, uploads) = rig.run("nav", None).await;
         assert_eq!(report.end, PassEnd::PassDone);
@@ -201,6 +221,11 @@ impl Rig {
 
     /// One job with one pass.
     async fn push(&self, job: &str, resume: Option<Resume>) {
+        self.try_push(job, resume).await.unwrap();
+    }
+
+    /// One job with one pass, which the core may not grant to this worker.
+    async fn try_push(&self, job: &str, resume: Option<Resume>) -> anyhow::Result<()> {
         let drive = Push::Job {
             title: None,
             kept: None,
@@ -217,6 +242,7 @@ impl Rig {
         self.core.wait_taken(LIMIT, job).await.expect("the job is held");
         let pass = Push::Pass {
             menu_language: self.menu_language,
+            early_previews: self.early_previews,
             title: None,
             job: job.into(),
             run: 1,
@@ -225,7 +251,7 @@ impl Rig {
             resume,
             spec: Box::new(self.spec.clone()),
         };
-        self.core.push(&pass, &[]).await.unwrap();
+        self.core.push(&pass, &[]).await.map(|_| ())
     }
 
     /// One job with one pass to its report, then the job let go.
@@ -1832,6 +1858,296 @@ async fn a_fetch_of_menu_clips_gives_way_to_a_read() {
     let (report, _) = rig.run("read", MENU_FIRST).await;
     assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
     rig.end().await;
+}
+
+/// A pass that fetches the menu of the disc `files` and samples its titles,
+/// with an ffmpeg that makes stills if `stills`.
+#[cfg(unix)]
+async fn previews_rig(tag: &str, files: &[(&str, Vec<u8>)], fake: FakeMenuClips, stills: bool) -> Rig {
+    let mut rig = fetch_rig(tag, files, fake).await;
+    rig.early_previews = true;
+    if stills {
+        rig.stop().await;
+        rig.cfg.ffmpeg = disc_ffmpeg_stills(&rig.dir);
+        rig.start().await;
+    }
+    rig
+}
+
+/// The facts of the early previews in `uploads`, which hold nothing else, in
+/// the order they came.
+#[cfg(unix)]
+fn previews_of(uploads: &[(Target, Vec<u8>)]) -> Vec<PreviewFacts> {
+    let each = uploads.iter().zip(0..).map(|((target, frame), n)| {
+        assert_eq!(*target, Target::EarlyPreview { run: 1, index: n });
+        let preview = early_previews::decode(frame).unwrap();
+        assert_eq!(preview.still, STILL);
+        preview.facts
+    });
+    each.collect()
+}
+
+/// The numbers of the samples of `title`.
+#[cfg(unix)]
+fn samples_of(previews: &[PreviewFacts], title: u32) -> Vec<u32> {
+    previews.iter().filter(|facts| facts.title == title).map(|facts| facts.sample).collect()
+}
+
+/// The early previews come whatever becomes of the menu, which alone says
+/// how the pass ended; and not at all when nobody asks.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn early_previews_come_with_a_menu_and_without() {
+    for (tag, fault) in [("previews", None), ("previews-no-menu", Some(MenuClipsFault::NoMenu)), ("previews-failed-menu", Some(MenuClipsFault::DiscUnreadable))]
+    {
+        let fake = FakeMenuClips { clips: vec![MENU_CLIP.into()], fault, ..FakeMenuClips::default() };
+        let mut rig = previews_rig(tag, &menu_fixture::titles_disc(), fake, true).await;
+        let (report, uploads) = rig.run("asked", None).await;
+        assert_eq!(report.end, fault.map_or(PassEnd::PassDone, |fault| fault.end()), "{tag}: {}", report.detail);
+        assert_eq!(rig.menu_drawn().is_some(), fault.is_none(), "{tag}");
+        let previews = previews_of(&uploads);
+        let said = report.early_previews.expect("what came of them");
+        assert_eq!((said.state, said.cause, said.sent as usize), (EarlyPreviewsState::Complete, None, previews.len()), "{tag}");
+        assert!(said.missing.is_empty(), "{tag}: {:?}", said.missing);
+        // The titles as long as an episode first.
+        assert_eq!(previews.iter().map(|facts| facts.title).take(12).collect::<Vec<_>>(), [[20; 6], [21; 6]].concat(), "{tag}");
+        assert_eq!([20, 21, 22].map(|title| samples_of(&previews, title).len()), [6, 6, 2], "{tag}");
+        assert_eq!((previews[0].at_ms, previews[0].chapter), (100_000, Some(2)), "{tag}");
+        no_clips_left(&rig).await;
+
+        rig.early_previews = false;
+        let (report, uploads) = rig.run("not-asked", None).await;
+        assert_eq!((report.early_previews, uploads), (None, vec![]), "{tag}");
+        rig.end().await;
+    }
+}
+
+/// A read wants the drive: the sampling stops at once, and what had come
+/// stays with the core.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn early_previews_give_way_to_a_read() {
+    let held = gate("");
+    let fake = FakeMenuClips { clips: vec![MENU_CLIP.into()], sample_gate: Some((2, held.clone())), ..FakeMenuClips::default() };
+    let mut rig = previews_rig("previews-give-way", &menu_fixture::titles_disc(), fake, true).await;
+    let neighbour = rig.dir.join("scratch/neighbour");
+    fs::write(&neighbour, b"kept").unwrap();
+    rig.push("previews", None).await;
+    reached(&held).await;
+    let mut sent = Vec::new();
+    while sent.len() < 2 {
+        let preview = |e| match e {
+            Event::Uploaded { target: target @ Target::EarlyPreview { .. }, data, .. } => Some((target, data)),
+            Event::Report { .. } => panic!("the sampling is held"),
+            _ => None,
+        };
+        sent.push(rig.core.wait_for(LIMIT, preview).await.expect("an early preview"));
+    }
+    assert_eq!(samples_of(&previews_of(&sent), 20), [0, 1]);
+    rig.core.push(&Push::Cancel { job: "previews".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "previews").await.expect("the drive is free");
+    let gone = async {
+        while files_under(&rig.dir.join("scratch")).iter().any(|name| name == "early-previews") {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(LIMIT, gone).await.expect("the windows are gone");
+    assert_eq!(fs::read(neighbour).unwrap(), b"kept");
+    let files = menu_fixture::titles_disc().into_iter().filter(|(path, _)| path.starts_with("BDMV/STREAM/"));
+    let mut files: Vec<_> = files.map(|(path, data)| DiscFile { path: path.into(), length: data.len() as u64 }).collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    rig.spec = spec(PassKind::DiscRead, Some(DiscRead { readers: vec![ReaderKind::FreeMkv], files }));
+    rig.early_previews = false;
+    let (report, _) = rig.run("read", None).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    rig.end().await;
+}
+
+/// The names of all that is in `dir`, at any depth.
+#[cfg(unix)]
+fn files_under(dir: &Path) -> Vec<std::ffi::OsString> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.flat_map(|entry| [vec![entry.file_name()], if entry.path().is_dir() { files_under(&entry.path()) } else { vec![] }].concat()).collect()
+}
+
+/// The titles whose samples cannot be placed, and the ones ffmpeg makes no
+/// still of, are told of one by one and stop no other.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_preview_that_does_not_come_is_told_of() {
+    let files: Vec<_> = menu_fixture::titles_disc().into_iter().filter(|(path, _)| *path != "BDMV/CLIPINF/00020.clpi").collect();
+    let missing_of = |missing: &[MissingPreview], title: u32| -> Vec<EarlyPreviewFault> {
+        missing.iter().filter(|missing| missing.title == title).map(|missing| missing.fault.clone()).collect()
+    };
+    for (tag, stills) in [("previews-partial", true), ("previews-not-decoded", false)] {
+        let fake = FakeMenuClips { fault: Some(MenuClipsFault::NoMenu), ..FakeMenuClips::default() };
+        let rig = previews_rig(tag, &files, fake, stills).await;
+        let (report, uploads) = rig.run("asked", None).await;
+        let said = report.early_previews.expect("what came of them");
+        assert_eq!(missing_of(&said.missing, 20), vec![EarlyPreviewFault::NoAccessPoint; 6], "{tag}");
+        let previews = previews_of(&uploads);
+        if stills {
+            assert_eq!((said.state, samples_of(&previews, 21)), (EarlyPreviewsState::Partial, (0..6).collect()), "{tag}");
+        } else {
+            assert_eq!((said.state, previews.len()), (EarlyPreviewsState::Failed, 0), "{tag}");
+            assert_eq!(missing_of(&said.missing, 21), vec![EarlyPreviewFault::NotDecoded; 6], "{tag}");
+        }
+        rig.end().await;
+    }
+}
+
+/// Two clips of [`menu_fixture::titles_disc`].
+#[cfg(unix)]
+const EPISODES: [&str; 2] = ["BDMV/STREAM/00020.m2ts", "BDMV/STREAM/00021.m2ts"];
+
+/// The units of the files the read of [`ranges_rig`] merges to.
+#[cfg(unix)]
+const PARTS: [(&str, std::ops::Range<usize>); 3] = [(EPISODES[0], 10..20), (EPISODES[0], 300..301), (EPISODES[1], 100..102)];
+
+#[cfg(unix)]
+fn part_data(index: usize) -> Vec<u8> {
+    let (_, units) = &PARTS[index];
+    let unit = CLIP_UNIT as usize;
+    menu_fixture::numbered_clip(720 * menu_fixture::TITLE_UNITS)[units.start * unit..units.end * unit].to_vec()
+}
+
+/// A pass that reads four parts of two clips, two of which share a unit.
+#[cfg(unix)]
+async fn ranges_rig(tag: &str, ranges: Option<FakeRanges>) -> Rig {
+    let fake = FakeMenuClips { ranges, ..FakeMenuClips::default() };
+    let mut rig = Rig::disc(tag, vec![reader()], &menu_fixture::titles_disc(), Some(fake)).await;
+    let clip_length = (720 * menu_fixture::TITLE_UNITS) as u64 * CLIP_UNIT;
+    let part = |clip: usize, offset: u64, length: u64| ClipRange { path: EPISODES[clip].into(), clip_length, offset, length };
+    let u = CLIP_UNIT;
+    let ranges = vec![part(1, 100 * u + 7, u), part(0, 10 * u + 192, 5 * u), part(0, 15 * u + 192, 4 * u), part(0, 300 * u, 1)];
+    rig.spec = PassSpec { range_read: Some(RangeRead { ranges }), ..spec(PassKind::DiscRangeRead, None) };
+    rig
+}
+
+/// What the report says of each part.
+#[cfg(unix)]
+fn parts_of(rig: &Rig, report: &PassReport) -> Vec<RangeOutcome> {
+    let files = rig.spec.range_read.as_ref().unwrap().merged().unwrap();
+    assert_eq!(report.ranges.len(), files.len());
+    for ((index, file), result) in (0..).zip(&files).zip(&report.ranges) {
+        assert!(result.index == index && result.is_of(file), "{result:?}");
+    }
+    report.ranges.iter().map(|result| result.outcome.clone()).collect()
+}
+
+/// The places in the clips the library was given units of.
+#[cfg(unix)]
+fn units(of: &[(u32, std::ops::Range<u64>)]) -> Vec<(u32, u64)> {
+    of.iter().flat_map(|(clip, units)| units.clone().map(|unit| (*clip, unit * CLIP_UNIT))).collect()
+}
+
+/// Only the units the chosen parts lie in are read, once each, and no reader
+/// of the whole disc is started.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn clip_ranges_are_read_and_nothing_else_of_the_disc() {
+    for (tag, resume) in [("ranges", None), ("ranges-kept", DAY)] {
+        let fake = FakeRanges::default();
+        let rig = ranges_rig(tag, Some(fake.clone())).await;
+        let (report, uploads) = rig.run("read", resume).await;
+        assert_eq!(report.end, PassEnd::PassDone, "{tag}: {}", report.detail);
+        let all: Vec<_> = (0..3).map(|index| (Target::Disc { run: 1, index }, part_data(index as usize))).collect();
+        assert_eq!(uploads, all, "{tag}");
+        assert_eq!(*fake.given.lock().unwrap(), units(&[(20, 10..20), (20, 300..301), (21, 100..102)]), "{tag}");
+        assert_eq!(parts_of(&rig, &report), vec![RangeOutcome::VouchedByReader; 3], "{tag}");
+        assert_eq!(clip_ranges::vouched(rig.spec.range_read.as_ref().unwrap(), &report.ranges), [true; 3], "{tag}");
+        assert_eq!((report.reader, rig.reads()), (Some(ReaderKind::MakeMkv), 0), "{tag}");
+        assert!(report.unreadable.is_empty() && report.menu_pages.is_none(), "{tag}");
+        if resume.is_some() {
+            let accepted: Vec<_> = (0..3).map(|index| AcceptedFile { reader: ReaderKind::MakeMkv, ..good(index, &part_data(index as usize)) }).collect();
+            assert_eq!(report.accepted, accepted);
+        }
+        rig.end().await;
+    }
+}
+
+/// A part the library could not decrypt comes with its cause and no bytes;
+/// the others come all the same.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clip_range_that_fails_is_told_of_and_the_others_come() {
+    let fake = FakeRanges { refused: vec![(20, 12 * CLIP_UNIT)], ..FakeRanges::default() };
+    let rig = ranges_rig("ranges-failed", Some(fake)).await;
+    let neighbour = rig.dir.join("scratch/neighbour");
+    fs::write(&neighbour, b"kept").unwrap();
+    let (report, uploads) = rig.run("read", DAY).await;
+    assert_eq!(report.end, PassEnd::PassReaderFailed, "{}", report.detail);
+    assert_eq!(uploads, [1, 2].map(|index| (Target::Disc { run: 1, index }, part_data(index as usize))));
+    assert_eq!(parts_of(&rig, &report), [RangeOutcome::UnitNotDecrypted, RangeOutcome::VouchedByReader, RangeOutcome::VouchedByReader]);
+    assert_eq!(report.ranges[0].at, Some(12 * CLIP_UNIT));
+    let cause = report.tried[0].cause.as_ref().expect("why");
+    assert_eq!((&cause.kind, cause.file, cause.count, cause.of), (&ReadCauseKind::RangesNotRead, Some(0), Some(1), Some(3)));
+    assert_eq!(fs::read(neighbour).unwrap(), b"kept");
+    rig.end().await;
+}
+
+/// A read that gives way keeps the parts it has, and the next pass reads the
+/// others only.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_of_clip_ranges_gives_way_and_goes_on_later() {
+    let held = gate("");
+    let fake = FakeRanges { gate: Some((1, held.clone())), ..FakeRanges::default() };
+    let mut rig = ranges_rig("ranges-give-way", Some(fake.clone())).await;
+    let neighbour = rig.dir.join("scratch/neighbour");
+    fs::write(&neighbour, b"kept").unwrap();
+    rig.push("first", DAY).await;
+    reached(&held).await;
+    // The first part goes up while the reader is at the second.
+    assert_eq!(rig.uploaded("first").await, (Target::Disc { run: 1, index: 0 }, part_data(0)));
+    rig.core.push(&Push::Cancel { job: "first".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "first").await.expect("the drive is free");
+    let gone = async {
+        while files_under(&rig.dir.join("scratch")).iter().any(|name| name == "clip-ranges") {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(LIMIT, gone).await.expect("the read's own folder is gone");
+    assert_eq!(fs::read(&neighbour).unwrap(), b"kept");
+
+    // Another job has the drive meanwhile.
+    let ranges = std::mem::replace(&mut rig.spec, spec(PassKind::DiscNavigation, None));
+    let (report, _) = rig.run("between", None).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+
+    fake.given.lock().unwrap().clear();
+    held.open.notify_one();
+    rig.spec = ranges;
+    let (report, _) = rig.run("second", DAY).await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(*fake.given.lock().unwrap(), units(&[(20, 300..301), (21, 100..102)]));
+    assert_eq!(parts_of(&rig, &report), vec![RangeOutcome::VouchedByReader; 3]);
+    assert_eq!(report.accepted.iter().map(|file| file.index).collect::<Vec<_>>(), [0, 1, 2]);
+    rig.end().await;
+}
+
+/// A worker says that it can read parts of clips only when it can, and the
+/// core sends such a pass to no other.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_without_the_library_is_sent_no_clip_ranges() {
+    for (tag, fake) in [("ranges-can", Some(FakeRanges::default())), ("ranges-cannot", None)] {
+        let can = fake.is_some();
+        let rig = ranges_rig(tag, fake).await;
+        assert_eq!(rig.try_push("read", None).await.is_ok(), can, "{tag}");
+        if can {
+            let done = |e| if let Event::Report { report, .. } = e { Some(report) } else { None };
+            let report = rig.core.wait_for(LIMIT, done).await.expect("a report");
+            assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+        }
+        rig.core.push(&Push::Cancel { job: "read".into() }, &[]).await.unwrap();
+        let idle = |e| match e {
+            Event::CheckIn(c) if c.status.jobs.is_empty() => c.optical.map(|optical| optical.clip_ranges),
+            _ => None,
+        };
+        assert_eq!(rig.core.wait_for(LIMIT, idle).await, Some(can), "{tag}");
+        rig.end().await;
+    }
 }
 
 fn listed() -> Vec<DiscFile> {

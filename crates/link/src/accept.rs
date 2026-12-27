@@ -112,13 +112,18 @@ const fn pages_room(pages: bool) -> u64 {
 }
 
 /// The most a `disc_menu_clips` pass may upload, given what the worker
-/// announced: the menu's finished pages and nothing else
-/// ([`menu_pages_room`]). The core grants the pass's job this.
+/// announced: the menu's finished pages ([`menu_pages_room`]) and, from a
+/// worker that makes them, the disc's early previews, and nothing else. The
+/// core grants the pass's job this.
 pub fn output_budget(optical: &crate::checkin::Optical) -> u64 {
-    menu_pages_room(optical)
+    menu_pages_room(optical) + previews_room(optical.early_previews)
 }
 
-const _: () = assert!(pages_room(true) <= MAX_OUTPUT_BYTES);
+const fn previews_room(previews: bool) -> u64 {
+    if previews { crate::early_previews::MAX_PREVIEWS_BYTES } else { 0 }
+}
+
+const _: () = assert!(pages_room(true) + previews_room(true) <= MAX_OUTPUT_BYTES);
 
 /// Byte bounds on what a worker uploads.
 #[derive(Debug, Clone, Copy)]
@@ -232,7 +237,10 @@ enum RunTargets {
     Encoder,
     Navigation,
     /// A fetch of the files a disc's menu is drawn from: the finished pages.
-    MenuPages,
+    /// `previews`: the worker makes early previews, and the pass takes them.
+    MenuPages {
+        previews: bool,
+    },
     /// A disc read: each file's bytes, by index. `pages`, here and below: the
     /// worker draws menus, and the pass takes the finished pages of one too.
     Disc {
@@ -260,7 +268,11 @@ impl RunTargets {
         match target {
             Target::Video { .. } | Target::Side { .. } | Target::CompareSource { .. } | Target::CompareEncode { .. } => matches!(self, Self::Encoder),
             Target::Navigation { .. } => matches!(self, Self::Navigation),
-            Target::MenuPages { .. } => matches!(self, Self::MenuPages | Self::Disc { pages: true, .. } | Self::Titles { pages: true, .. }),
+            Target::MenuPages { .. } => {
+                matches!(self, Self::MenuPages { .. } | Self::Disc { pages: true, .. } | Self::Titles { pages: true, .. })
+            }
+            // `Target::parse` bounds the index.
+            Target::EarlyPreview { .. } => matches!(self, Self::MenuPages { previews: true }),
             Target::Disc { index, .. } => matches!(self, Self::Disc { sizes, .. } if (index as usize) < sizes.len()),
             Target::Still { index, .. } => matches!(self, Self::Stills(sheets) if index < *sheets),
             Target::Clip { .. } => matches!(self, Self::Clip),
@@ -585,12 +597,13 @@ impl Leases {
         Self::pass_targets(spec, optical, &checkin.ffmpeg).is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
 
-    /// Authorize a validated disc read pass from the enabled optical
+    /// Authorize a validated disc read pass, of the whole disc or of parts of
+    /// its clips ([`crate::clip_ranges`]), from the enabled optical
     /// inventory when the caller retains only this section of the check-in
     /// and its ffmpeg facts, as [`allow_pass`](Self::allow_pass) would grant
     /// it.
     pub fn allow_disc_read(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical, ffmpeg: &Ffmpeg) -> bool {
-        spec.kind == PassKind::DiscRead
+        matches!(spec.kind, PassKind::DiscRead | PassKind::DiscRangeRead)
             && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), ffmpeg)
                 .is_some_and(|t| self.allow_targets(worker, job, run, t))
     }
@@ -636,8 +649,9 @@ impl Leases {
     /// when the caller retains only this section of the check-in and its
     /// ffmpeg facts: only for a worker that announced both the fetch and
     /// drawing menus. It sends the menu's finished pages
-    /// ([`crate::menu_pages`]) and nothing else. The job's budget is at most
-    /// [`output_budget`].
+    /// ([`crate::menu_pages`]), and the disc's early previews
+    /// ([`crate::early_previews`]) if it announced them, and nothing else.
+    /// The job's budget is at most [`output_budget`].
     pub fn allow_menu_clips(&self, worker: &str, job: &str, run: u32, spec: &PassSpec, optical: &crate::checkin::Optical, ffmpeg: &Ffmpeg) -> bool {
         spec.kind == PassKind::DiscMenuClips
             && Self::pass_targets(spec, Some(optical).filter(|o| o.contract == crate::checkin::OPTICAL_CONTRACT), ffmpeg)
@@ -653,13 +667,19 @@ impl Leases {
         let titles = optical.is_some_and(|o| o.title_read());
         let menu_clips = optical.is_some_and(|o| o.menu_clips && o.menu_pages);
         let pages = optical.is_some_and(|o| o.menu_pages);
+        let previews = optical.is_some_and(|o| o.early_previews);
         let title_builds = optical.is_some_and(|o| o.title_builds.is_some());
+        let ranges = optical.is_some_and(|o| o.clip_ranges);
         let optical = optical.is_some();
         spec.validate().ok()?;
         Some(match spec.kind {
             PassKind::DiscNavigation if optical => RunTargets::Navigation,
-            PassKind::DiscMenuClips if menu_clips => RunTargets::MenuPages,
+            PassKind::DiscMenuClips if menu_clips => RunTargets::MenuPages { previews },
             PassKind::DiscRead if optical => RunTargets::Disc { sizes: spec.disc_read.as_ref()?.files.iter().map(|f| f.length).collect(), pages },
+            // It draws no menu, so it sends no pages.
+            PassKind::DiscRangeRead if ranges => {
+                RunTargets::Disc { sizes: spec.range_read.as_ref()?.merged()?.iter().map(|f| f.length).collect(), pages: false }
+            }
             PassKind::Stills => RunTargets::Stills(spec.stills.as_ref()?.sheets()),
             PassKind::PreviewClip => RunTargets::Clip,
             PassKind::MenuText => RunTargets::MenuText,
@@ -672,6 +692,7 @@ impl Leases {
             | PassKind::DiscRead
             | PassKind::DiscTitleScan
             | PassKind::DiscTitleRead
+            | PassKind::DiscRangeRead
             | PassKind::TitleBuild
             | PassKind::Unknown => return None,
         })
@@ -694,7 +715,7 @@ impl Leases {
         let valid = match &targets {
             RunTargets::Encoder | RunTargets::TitleBuild => !j.handle.is_empty(),
             RunTargets::Navigation => drive && j.budget <= crate::api::MAX_NAVIGATION_BYTES,
-            RunTargets::MenuPages => drive && j.budget <= pages_room(true),
+            RunTargets::MenuPages { previews } => drive && j.budget <= pages_room(true) + previews_room(*previews),
             RunTargets::Disc { sizes: files, pages } | RunTargets::Titles { caps: files, pages } => {
                 drive && j.budget <= MAX_OUTPUT_BYTES && files.iter().try_fold(pages_room(*pages), |a, &n| a.checked_add(n)) == Some(j.budget)
             }
@@ -892,6 +913,9 @@ impl Leases {
         // than its own room.
         if matches!(up.target, Target::MenuPages { .. }) && end > crate::menu_pages::MAX_MENU_PAGES_BYTES {
             return Err(LinkError::new(ErrorKind::UploadQuota, "past the largest menu pages frame"));
+        }
+        if matches!(up.target, Target::EarlyPreview { .. }) && end > crate::early_previews::MAX_FRAME_BYTES {
+            return Err(LinkError::new(ErrorKind::UploadQuota, "past the largest early preview"));
         }
         let budget = j.budget;
         let fresh = TargetState::new();
@@ -1614,6 +1638,7 @@ mod tests {
             mapped: None,
             resume: None,
             menu_language: None,
+            early_previews: false,
         };
         let mut r = PushReader::default();
         r.feed(&encode_push(&push, &[]).unwrap());
@@ -1794,6 +1819,34 @@ mod tests {
         assert!(l.allow_title_pass(W, "scan", 0, &scan, &optical, &disc_ffmpeg()));
         assert!(l.authorize(W, Route::UploadFinish { job: "scan".into(), target: Target::Title { run: 0, index: 0 } }).is_err());
         assert!(!l.allow_title_pass(W, "scan", 1, &read, &optical, &disc_ffmpeg()), "one drive run per lease");
+    }
+
+    /// A range read opens one target per merged file, of exactly its length,
+    /// only for a worker that announced it, and none for a menu's pages.
+    #[test]
+    fn range_targets_are_the_merged_files_and_need_the_capability() {
+        let mut optical = crate::checkin::tests::optical();
+        let read = optical_spec(
+            r#"{"kind":"disc_range_read","range_read":{"ranges":[
+            {"path":"BDMV/STREAM/00001.m2ts","clip_length":614400,"offset":192,"length":7000},
+            {"path":"BDMV/STREAM/00001.m2ts","clip_length":614400,"offset":7192,"length":100},
+            {"path":"BDMV/STREAM/00002.m2ts","clip_length":614400,"offset":6144,"length":6144}]}}"#,
+        );
+        let l = leases();
+        let grant = |budget| l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: budget });
+        grant(18432);
+        (optical.resume_reads, optical.menu_pages) = (true, true);
+        assert!(!l.allow_disc_read(W, "read", 0, &read, &optical, &disc_ffmpeg()), "the worker did not announce it");
+        assert!(!l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()));
+        optical.clip_ranges = true;
+        grant(18431);
+        assert!(!l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()), "the budget is the files' sum");
+        grant(18432);
+        assert!(l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()));
+        let chunk = |index, size| Route::UploadChunk { job: "read".into(), target: Target::Disc { run: 0, index }, size, index: 0 };
+        assert!(l.authorize(W, chunk(0, 12288)).is_ok() && l.authorize(W, chunk(1, 6144)).is_ok());
+        assert!(l.authorize(W, chunk(2, 6144)).is_err() && l.authorize(W, chunk(1, 6145)).is_err());
+        assert!(l.authorize(W, Route::UploadFinish { job: "read".into(), target: Target::MenuPages { run: 0 } }).is_err());
     }
 
     /// A resumed read opens only the chunk routes, and only for a worker that
@@ -2432,6 +2485,38 @@ mod tests {
         for target in [Target::Disc { run: 0, index: 0 }, Target::Navigation { run: 0 }, Target::MenuPages { run: 1 }] {
             assert_eq!(refused(block(target)), ErrorKind::LeaseUnknown);
         }
+    }
+
+    /// Early previews are taken, and given room, only with a menu fetch of a
+    /// worker that announced them.
+    #[test]
+    fn early_previews_are_granted_with_the_menu_fetch_alone() {
+        use crate::early_previews::{MAX_FRAME_BYTES, MAX_PREVIEWS_BYTES};
+        let mut without = crate::checkin::tests::optical();
+        (without.menu_clips, without.menu_pages) = (true, true);
+        let mut with = without.clone();
+        with.early_previews = true;
+        assert_eq!(output_budget(&with), output_budget(&without) + MAX_PREVIEWS_BYTES);
+        let fetch = optical_spec(r#"{"kind":"disc_menu_clips"}"#);
+        let read = optical_spec(r#"{"kind":"disc_read","disc_read":{"readers":["free_mkv"],"files":[{"path":"BDMV/STREAM/00001.m2ts","length":5}]}}"#);
+        let l = Leases::new(UploadLimits { window: MAX_OUTPUT_BYTES, ..UploadLimits::default() });
+        let grant = |job: &str, output_budget| l.grant(W, JobGrant { job: job.into(), handle: String::new(), size: 0, output_budget });
+        let still = |job: &str, run, index| l.authorize(W, Route::UploadFinish { job: job.into(), target: Target::EarlyPreview { run, index } });
+        grant("older", output_budget(&with));
+        assert!(!l.allow_menu_clips(W, "older", 0, &fetch, &without, &disc_ffmpeg()), "more room than it can use");
+        grant("older", output_budget(&without));
+        assert!(l.allow_menu_clips(W, "older", 0, &fetch, &without, &disc_ffmpeg()));
+        assert_eq!(refused(still("older", 0, 0)), ErrorKind::LeaseUnknown);
+        grant("menu", output_budget(&with));
+        assert!(l.allow_menu_clips(W, "menu", 0, &fetch, &with, &disc_ffmpeg()));
+        assert!(l.authorize(W, Route::UploadFinish { job: "menu".into(), target: Target::MenuPages { run: 0 } }).is_ok());
+        assert_eq!(refused(still("menu", 1, 0)), ErrorKind::LeaseUnknown);
+        let Authorized::UploadFinish { upload } = still("menu", 0, 179).unwrap() else { panic!() };
+        assert_eq!(refused(l.admit(&upload, MAX_FRAME_BYTES, 1)), ErrorKind::UploadQuota);
+        l.admit(&upload, MAX_FRAME_BYTES - 1, 1).unwrap().written();
+        grant("read", 5 + menu_pages_room(&with));
+        assert!(l.allow_disc_read(W, "read", 0, &read, &with, &disc_ffmpeg()));
+        assert_eq!(refused(still("read", 0, 0)), ErrorKind::LeaseUnknown);
     }
 
     /// A disc's finished menu is taken, and given room, only from a worker

@@ -5,7 +5,7 @@
 //!
 //! A poll asks the platform only for drive and media identity, which does
 //! not spin the disc. The volume itself is looked at once per insertion,
-//! for its access, label and format, and again only when a pass reads it.
+//! for its access, label, format and kind ([`crate::disc_kind`]), and again only when a pass reads it.
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
-use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, MAX_DEVICES};
+use scryer_transcode_link::checkin::{DiscFormat, DiscKind, Drive, DriveState, MAX_DEVICES};
 use scryer_transcode_link::messages::EjectRefusal;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
 use scryer_transcode_link::navigation_fault::{IoFault, NavigationFault, NavigationFaultKind as Fault};
@@ -144,6 +144,7 @@ struct Track {
     unlisted: Option<IoFault>,
     formats: Vec<DiscFormat>,
     label: Option<String>,
+    kind: Option<DiscKind>,
 }
 
 pub(crate) struct Volumes<P> {
@@ -173,20 +174,6 @@ fn access(root: &Path) -> (DriveState, Option<IoFault>) {
         _ => DriveState::Faulted,
     };
     (state, Some(io_fault(&e)))
-}
-
-/// The disc's format from its top-level folders, when the platform has no
-/// media facts: one look per insertion.
-fn formats_of(root: &Path) -> Vec<DiscFormat> {
-    let is_dir = |name: &str| fs::symlink_metadata(root.join(name)).is_ok_and(|m| m.is_dir());
-    let mut formats = Vec::new();
-    if is_dir("BDMV") {
-        formats.push(DiscFormat::BluRay);
-    }
-    if is_dir("VIDEO_TS") {
-        formats.push(DiscFormat::Dvd);
-    }
-    formats
 }
 
 fn same_name(allowed: &str, name: &str) -> bool {
@@ -223,7 +210,7 @@ impl<P: Platform> Volumes<P> {
     fn describe(&self, tracks: &mut HashMap<String, Track>, seen: Seen) -> Current {
         let id = opaque_id(seen.key.as_bytes());
         let track = tracks.entry(seen.key.clone()).or_default();
-        let mut drive = Drive { id, state: DriveState::Unavailable, generation: track.generation, formats: Vec::new(), label: None };
+        let mut drive = Drive { id, state: DriveState::Unavailable, generation: track.generation, formats: Vec::new(), label: None, disc_kind: None };
         let mut mounted = None;
         let mut why = seen.io.map(|io| NavigationFault { io: Some(io), ..NavigationFault::new(Fault::DriveNotReady) });
         let insertion = match &seen.medium {
@@ -248,7 +235,9 @@ impl<P: Platform> Volumes<P> {
                 if track.access != Some(DriveState::Ready) {
                     let (state, unlisted) = access(&root);
                     if state == DriveState::Ready {
-                        track.formats = formats.unwrap_or_else(|| formats_of(&root));
+                        let look = crate::disc_kind::look(&root);
+                        track.formats = formats.unwrap_or(look.formats);
+                        track.kind = look.kind;
                         track.label =
                             label.or_else(|| self.platform.label(&root)).filter(|l| !l.is_empty() && l.len() <= 256 && !l.chars().any(char::is_control));
                     }
@@ -260,6 +249,7 @@ impl<P: Platform> Volumes<P> {
                     Some(DriveState::Ready) => {
                         drive.formats = track.formats.clone();
                         drive.label = track.label.clone();
+                        drive.disc_kind = track.kind.clone();
                         mounted = Some((root, device));
                         DriveState::Ready
                     }
@@ -384,10 +374,14 @@ mod tests {
         assert_eq!((ready.state, ready.generation), (DriveState::Ready, 1));
         assert_eq!(ready.formats, [DiscFormat::BluRay]);
         assert_eq!(ready.label.as_deref(), Some("SYNTHETIC_LABEL"));
+        assert_eq!((empty[0].disc_kind.clone(), ready.disc_kind), (None, Some(DiscKind::BlurayVideo)));
+        // What is there is not looked at again for the same disc.
+        fs::write(disc.join("BDMV/index.bdmv"), b"INDX0300").unwrap();
         assert!(changes.has_changed().unwrap(), "a new disc rings the inventory");
         changes.mark_unchanged();
         for _ in 0..3 {
-            assert_eq!(volumes.state(&id).unwrap().generation, 1);
+            let again = volumes.state(&id).unwrap();
+            assert_eq!((again.generation, again.disc_kind), (1, Some(DiscKind::BlurayVideo)));
         }
         assert_eq!(*platform.labels.lock().unwrap(), 1, "the volume is looked at once per insertion");
         assert!(!changes.has_changed().unwrap(), "an unchanged poll rings nothing");
@@ -404,10 +398,12 @@ mod tests {
         // The same disc taken out and put back is a new insertion, even
         // where the platform's serial would repeat.
         platform.drives.lock().unwrap()[0].medium = Medium::Empty;
-        assert_eq!(volumes.state(&id).unwrap().state, DriveState::Empty);
+        let empty = volumes.state(&id).unwrap();
+        assert_eq!((empty.state, empty.disc_kind), (DriveState::Empty, None));
         assert_eq!(volumes.open(&id, 1).err(), Some(Unread::new(PassEnd::PassDiscRemoved, Fault::NoDisc)));
         platform.drives.lock().unwrap()[0].medium = mounted(7, &disc);
-        assert_eq!(volumes.state(&id).unwrap().generation, 2);
+        let next = volumes.state(&id).unwrap();
+        assert_eq!((next.generation, next.disc_kind), (2, Some(DiscKind::UhdBlurayVideo)));
         // A swap between two polls changes the serial.
         platform.drives.lock().unwrap()[0].medium = mounted(8, &disc);
         assert_eq!(volumes.state(&id).unwrap().generation, 3);

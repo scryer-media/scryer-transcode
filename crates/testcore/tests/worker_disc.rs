@@ -207,6 +207,7 @@ fn pass(id: &str, read: Option<DiscRead>) -> Push {
 fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
     Push::Pass {
         menu_language: None,
+        early_previews: false,
         title: None,
         job: id.into(),
         run: 1,
@@ -226,6 +227,7 @@ fn pass_of(id: &str, kind: PassKind, read: Option<DiscRead>) -> Push {
             length_us: None,
             disc_read: read,
             title_read: None,
+            range_read: None,
             stills: None,
             preview_clip: None,
             menu_text: None,
