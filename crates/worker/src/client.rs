@@ -434,16 +434,13 @@ impl Link {
     /// `Settled::Refused` is a refusal that sending again will not change,
     /// `Settled::Again` sends again.
     ///
-    /// Once `stop` is set nothing more is sent, whether or not a link is up,
-    /// and a send under way is dropped. Dropping one resets its stream; the
-    /// core may have taken it all the same, as it may when a connection ends
-    /// before the answer. That loses nothing: the core settles blocks by
-    /// their offset, chunks by their hash and a finish by what it has
-    /// committed, so a later send of the same thing is answered.
+    /// Once `stop` is set nothing more is sent, whether or not a link is up.
+    /// What becomes of a send under way is `under_way`'s to say.
     async fn resend<T, F: Future<Output = anyhow::Result<Answer>>>(
         links: &Links,
         stop: &CancellationToken,
         patience: &mut Patience,
+        under_way: UnderWay,
         mut send: impl FnMut(Link) -> F,
         mut settled: impl FnMut(&Answer) -> Settled<T>,
     ) -> Result<T, SendError> {
@@ -452,10 +449,13 @@ impl Link {
                 return Err(SendError::Stopped);
             }
             let Some(link) = links.up(stop).await else { return Err(SendError::Stopped) };
-            let sent = tokio::select! {
-                biased;
-                _ = stop.cancelled() => return Err(SendError::Stopped),
-                sent = send(link) => sent,
+            let sent = match under_way {
+                UnderWay::Dropped => tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(SendError::Stopped),
+                    sent = send(link) => sent,
+                },
+                UnderWay::Finished => send(link).await,
             };
             let last = match sent {
                 Ok(a) => match settled(&a) {
@@ -470,6 +470,21 @@ impl Link {
             metrics::m::resends().inc();
         }
     }
+}
+
+/// What a stop does to a send that is under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnderWay {
+    /// It is dropped, which resets its stream. The core may have taken it all
+    /// the same, as it may when a connection ends before the answer. That
+    /// loses nothing: the core settles blocks by their offset, chunks by
+    /// their hash and a finish by what it has committed, so a later send of
+    /// the same thing is answered.
+    Dropped,
+    /// It is seen through to its answer or its own time limit. For a request
+    /// whose answer is itself what the sender needs to know, and which the
+    /// core's taking it may be what set the stop.
+    Finished,
 }
 
 /// What an answer means for a request that may be sent again.
@@ -565,6 +580,7 @@ impl Links {
             self,
             stop,
             &mut patience,
+            UnderWay::Dropped,
             |link: Link| {
                 let (route, data) = (route.clone(), data.clone());
                 async move { link.call(&route, &[(CRC_HEADER, crc_header_value(crc))], data, SMALL_ANSWER).await }
@@ -615,6 +631,7 @@ impl Links {
             self,
             stop,
             &mut patience,
+            UnderWay::Dropped,
             |link: Link| {
                 let (route, body) = (route.clone(), body.clone());
                 async move { link.allowing(allowance).call(&route, &[], body, SMALL_ANSWER).await }
@@ -837,6 +854,7 @@ impl Links {
                 self,
                 stop,
                 &mut Patience::new(limit),
+                UnderWay::Dropped,
                 |link: Link| {
                     let route = route.clone();
                     async move { link.call(&route, &[], Bytes::new(), MAX_WINDOW_BYTES).await }
@@ -898,6 +916,7 @@ impl Links {
             self,
             stop,
             &mut Patience::new(limit),
+            UnderWay::Dropped,
             |link: Link| {
                 let (route, ask, data, held) = (route.clone(), ask.clone(), data.clone(), held.clone());
                 let (sent, perhaps_taken) = (&sent, &perhaps_taken);
@@ -953,7 +972,9 @@ impl Links {
             let (route, body) = (route.clone(), body.clone());
             async move { link.call(&route, &[], body, SMALL_ANSWER).await }
         };
-        Link::resend(self, stop, &mut patience, send, |a: &Answer| {
+        // The core may end the job on taking the report, which sets `stop`:
+        // its answer is still the word that it has it.
+        Link::resend(self, stop, &mut patience, UnderWay::Finished, send, |a: &Answer| {
             if a.ok() {
                 Settled::Done(true)
             } else if a.busy() {
@@ -1450,6 +1471,24 @@ mod tests {
         assert!(links.report("job_1", 1, Bytes::from_static(b"{}"), &stop).await.unwrap());
         let (path, _rx) = server.await.unwrap();
         assert!(path.contains("/job_1/"), "{path}");
+    }
+
+    /// The core ends the job when it takes the report, before it answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_under_way_when_stopped_is_still_heard() {
+        let (link, mut rx) = pair(REQUEST).await;
+        let links = Arc::new(Links::default());
+        links.set(Some(link));
+        let stop = CancellationToken::new();
+        let (l, s) = (links.clone(), stop.clone());
+        let report = tokio::spawn(async move { l.report("job_1", 1, Bytes::from_static(b"{}"), &s).await });
+        let (req, mut r) = rx.recv().await.unwrap();
+        let _ = body_of(req.into_body()).await;
+        stop.cancel();
+        tokio::task::yield_now().await;
+        assert!(!report.is_finished());
+        r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+        assert!(report.await.unwrap().unwrap());
     }
 
     #[tokio::test(start_paused = true)]

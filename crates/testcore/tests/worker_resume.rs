@@ -338,15 +338,19 @@ impl Rig {
     /// Wait until the worker says it keeps nothing and the read's folder is
     /// gone, which a pass does after its report.
     async fn keeps_nothing(&self) {
+        let last = std::sync::Mutex::new(None);
         let none = |e| {
             let kept_bytes = match e {
                 Event::CheckIn(c) => c.status.scratch.kept_bytes,
                 Event::Heartbeat(h) => h.status.scratch.kept_bytes,
                 _ => return None,
             };
+            *last.lock().unwrap() = Some(kept_bytes);
             (kept_bytes == 0 && !self.kept().exists()).then_some(())
         };
-        self.core.wait_for(LIMIT, none).await.expect("the kept read is gone");
+        let gone = self.core.wait_for(LIMIT, none).await;
+        let (said, folder) = (*last.lock().unwrap(), self.kept().exists());
+        assert!(gone.is_some(), "the kept read is gone: the worker last said it keeps {said:?} bytes, and its folder is there: {folder}");
     }
 
     async fn end(mut self) {
