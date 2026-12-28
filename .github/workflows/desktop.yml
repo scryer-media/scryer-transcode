@@ -166,23 +166,26 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/nasm
       - run: rustup target add ${{ matrix.target }}
-      # Apart from the release archives' build. The worker's crates are
-      # resolved without the helper's library feature.
+      # Apart from the release archives' build. The tray and the worker are
+      # one build, so what they share is compiled once; the helper is its
+      # own, so the worker's crates are resolved without the helper's library
+      # feature. A pull request's installers ship nowhere and use the faster
+      # `pr` profile.
       - name: Build the three programs
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.exe }}
           RUSTFLAGS: ${{ matrix.flags }}
+          PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || 'release' }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
         run: |
           set -eu
-          cargo build --locked --release -p scryer-transcode-tray --target "$TARGET"
-          cargo build --locked --release -p scryer-transcode-worker --target "$TARGET"
-          cargo build --locked --release -p scryer-optical-freemkv --features library --target "$TARGET"
+          cargo build --locked --profile "$PROFILE" -p scryer-transcode-tray -p scryer-transcode-worker --target "$TARGET"
+          cargo build --locked --profile "$PROFILE" -p scryer-optical-freemkv --features library --target "$TARGET"
           mkdir built
           for name in scryer-transcode-tray scryer-transcode-worker scryer-optical-freemkv; do
-            cp "target/$TARGET/release/$name$EXE" built/
+            cp "target/$TARGET/$PROFILE/$name$EXE" built/
           done
       - name: No program imports the Visual C++ runtime
         if: runner.os == 'Windows'

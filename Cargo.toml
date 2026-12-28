@@ -98,5 +98,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# For builds that check a pull request and ship nothing: the release
+# settings, compiled in parallel.
+[profile.pr]
+inherits = "release"
+codegen-units = 16
+
 [workspace.dependencies.webp-turbo]
 version = "0.1.0"
