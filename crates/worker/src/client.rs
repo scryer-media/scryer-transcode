@@ -1504,10 +1504,10 @@ mod tests {
         assert!(links.report("job_1", 3, Bytes::from_static(b"{}"), &stop).await.unwrap());
         assert!(metrics::m::resends().get() >= resent + 2);
         assert!(!links.report("job_1", 4, Bytes::from_static(b"{}"), &stop).await.unwrap(), "refused, not resent");
-        // With no link up, `stop` ends it.
+        // Stopped and with no link up, it is not sent and not accepted.
         links.set(None);
         stop.cancel();
-        assert!(links.report("job_1", 5, Bytes::from_static(b"{}"), &stop).await.is_err());
+        assert!(!links.report("job_1", 5, Bytes::from_static(b"{}"), &stop).await.unwrap());
         server.abort();
     }
 
