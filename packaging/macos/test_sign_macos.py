@@ -184,7 +184,8 @@ class SigningPolicy(unittest.TestCase):
         roots = b"/home" + b"/persistent"
         worker.write_bytes(b"x" * 64 + roots + b"BDMV/index.bdmv")
         sign.privacy(self.app)
-        for refused in (b"/home/persisten/", b"/home/other/persistent/"):
+        home = b"/home"
+        for refused in (home + b"/persisten/", home + b"/other/persistent/"):
             worker.write_bytes(refused)
             self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
         worker.write_bytes(b"")
