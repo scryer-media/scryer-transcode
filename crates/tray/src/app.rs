@@ -15,7 +15,7 @@ use crate::detected;
 use crate::discovery::{self, Search};
 use crate::engine::{Command, Edit, Engine, Outcome, STOP, Shown, Snapshot};
 use crate::page::{CodeView, DetectedView, Fact, FromPage, MakemkvView, NearbyView, PairingView, RoomView, Screen, UpdateView, View, Went};
-use crate::pairing::{self, Address, Ask, Attempt, Refused};
+use crate::pairing::{self, Address, Ask, Attempt, Check, Refused};
 use crate::policy::{self, Hands, Step};
 use crate::profile::{Desktop, Log, Profile, UpdateMode};
 use crate::status::{Failure, Status, drive_denied};
@@ -320,8 +320,13 @@ impl Tray {
             Pairing::Idle => PairingView::default(),
             Pairing::Key { .. } => busy(&w.asking, true),
             Pairing::Asking(attempt) => match attempt.standing() {
-                pairing::Standing::Code { code, address, plain } => {
-                    PairingView { code: Some(CodeView { digits: code.to_string(), address, plain }), stops: true, ..PairingView::default() }
+                pairing::Standing::Code { code, address, check } => {
+                    let (plain, confirmed) = match check {
+                        Check::NotNeeded => (false, false),
+                        Check::Awaited { .. } => (true, false),
+                        Check::Confirmed => (true, true),
+                    };
+                    PairingView { code: Some(CodeView { digits: code.to_string(), address, plain, confirmed }), stops: true, ..PairingView::default() }
                 }
                 pairing::Standing::Approved => busy(&w.connecting, true),
                 pairing::Standing::Asking | pairing::Standing::Ended(_) => busy(&w.asking, true),
@@ -767,6 +772,11 @@ impl Tray {
             FromPage::CancelPairing => {
                 if !matches!(self.pairing, Pairing::Enrolling { .. }) {
                     self.pairing = Pairing::Idle;
+                }
+            }
+            FromPage::CodesMatch { digits } => {
+                if let Pairing::Asking(attempt) = &self.pairing {
+                    attempt.confirm(&digits);
                 }
             }
             FromPage::Search => self.search.asked(),
