@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::capabilities::{CodecEntry, FfmpegBuild, FfmpegCapabilities, LibVersion, LibraryVersion, Licence, Listing, MediaKind, VideoEncoderDetail};
 use crate::error::{ErrorKind, LinkError};
-use crate::handshake::ClockReading;
 use crate::messages::HwFamily;
 use crate::version::{Arch, Distribution, Os, ProtocolRange, Semver};
 use scryer_transcode_command::PassKind;
@@ -46,6 +45,35 @@ pub const MAX_PARKED_JOBS: usize = 64;
 pub const MAX_TEXT: usize = 256;
 /// Longest name, label, encoder name or device id.
 pub const MAX_NAME: usize = 64;
+/// Longest name of a worker.
+pub const MAX_WORKER_NAME: usize = 256;
+
+/// The worker's clock against the core's, read from the reply: the core's
+/// time lies within `offset_ms ± uncertainty_ms` of the worker's (half the
+/// round trip either way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockReading {
+    /// Core time minus worker time at the moment the core answered.
+    pub offset_ms: i64,
+    pub uncertainty_ms: u64,
+}
+
+impl ClockReading {
+    /// The reading for a reply stamped `core_time_ms`, to a hello sent at
+    /// `sent_wall_ms` (worker clock) that took `rtt_ms` to answer. An
+    /// offset past what an `i64` holds saturates.
+    pub fn new(core_time_ms: u64, sent_wall_ms: u64, rtt_ms: u64) -> Self {
+        let midpoint = i128::from(sent_wall_ms) + i128::from(rtt_ms / 2);
+        let offset = (i128::from(core_time_ms) - midpoint).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+        Self { offset_ms: offset as i64, uncertainty_ms: rtt_ms.div_ceil(2) }
+    }
+
+    /// The least the clocks can be apart, given the uncertainty.
+    pub fn least_skew_ms(self) -> u64 {
+        self.offset_ms.unsigned_abs().saturating_sub(self.uncertainty_ms)
+    }
+}
+
 /// Most encoders, devices, probes and problems listed.
 pub const MAX_ENCODERS: usize = 128;
 pub const MAX_DEVICES: usize = 16;
@@ -1097,7 +1125,7 @@ impl CheckIn {
     pub fn scrub(&mut self) {
         if let Some(n) = &mut self.worker_name {
             crate::text::scrub_name(n);
-            crate::text::cut(n, crate::handshake::MAX_NAME);
+            crate::text::cut(n, MAX_WORKER_NAME);
         }
         let s = &mut self.system;
         for t in [&mut s.os_name, &mut s.os_version, &mut s.kernel, &mut s.cpu_model] {
@@ -1125,7 +1153,7 @@ impl CheckIn {
         if self.rev == 0 {
             return Err(bad("check-in revision 0"));
         }
-        text(&self.worker_name, crate::handshake::MAX_NAME, "worker name")?;
+        text(&self.worker_name, MAX_WORKER_NAME, "worker name")?;
         if self.worker_name.as_deref().is_some_and(|n| !crate::text::is_clean_name(n)) {
             return Err(LinkError::new(ErrorKind::TextUnprintable, "worker name"));
         }
@@ -1211,6 +1239,7 @@ impl CheckIn {
     /// `LINK_CHECKIN_MISMATCH`. `status.job` and `status.health` stay the
     /// worker's claims: the core's own record of the jobs it gave this
     /// worker decides what it holds.
+    #[cfg(feature = "transport")]
     pub fn decode_for(b: &[u8], accepted: &crate::handshake::Accepted) -> Result<Self, LinkError> {
         let c = Self::decode(b)?;
         let f = &accepted.facts;

@@ -1,5 +1,5 @@
-//! The process that fetches a disc's menu clips: the worker's executable
-//! started with [`SUBCOMMAND`], the device, the disc's fingerprint, an empty
+//! The process that fetches a disc's menu clips: the helper program
+//! ([`super::program`]) started with [`SUBCOMMAND`], the device, the disc's fingerprint, an empty
 //! folder to fetch into, where the start of a decrypted image of the disc may
 //! lie, how many bytes the folder may take, the language the menu is to be
 //! drawn in, and the library's candidate paths. It streams each file into the folder a piece at a time, under a

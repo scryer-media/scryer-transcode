@@ -11,11 +11,12 @@
 #                into src/
 #   makemkv-fetch.sh  fetches MakeMKV's pinned archives (makemkv.txt) into
 #                makemkv/
-#   bin/<arch>/  holds the worker, linked to glibc (worker.sh), its FreeMKV
-#                helper scryer-optical-freemkv, the release's static musl
-#                build, and the helper's THIRD-PARTY-NOTICES.txt, and
-#                bin/LICENSE the worker's licence; rootfs/ the empty state
-#                and scratch folders
+#   bin/<arch>/  holds the release's static musl worker, its FreeMKV helper
+#                scryer-optical-freemkv, its MakeMKV helper
+#                scryer-optical-makemkv, linked to glibc
+#                (makemkv-helper.sh), and the helpers'
+#                THIRD-PARTY-NOTICES.txt, and bin/LICENSE the worker's
+#                licence; rootfs/ the empty state and scratch folders
 #
 # The build stages compile without network. The first builds the GPU user
 # space with Debian 13's compiler (gpu.sh), so its C++ libraries need
@@ -31,9 +32,9 @@
 # The other stage (makemkv.sh) puts MakeMKV where its own installer does:
 # makemkvcon, unchanged, in /usr/bin, where the worker finds it on PATH; its
 # data in /usr/share/MakeMKV; and the libraries built from its source in
-# /usr/lib. One of those, libmmbd, the worker loads into a process of its
-# own, so the worker is linked to glibc: a static program cannot load a
-# library. There is no Java runtime in the image. A read needs a
+# /usr/lib. One of those, libmmbd, is loaded by the worker's MakeMKV
+# helper, a program of its own that is linked to glibc: the static worker
+# cannot load a library. There is no Java runtime in the image. A read needs a
 # registration and the drive's device nodes, which arrive at run time.
 #
 # GPUs arrive at run time from the container engine: /dev/dri/renderD* for
@@ -126,7 +127,9 @@ COPY ffmpeg/${TARGETARCH}/licenses/ /usr/share/licenses/scryer-ffmpeg/licenses/
 COPY --chmod=0755 bin/${TARGETARCH}/scryer-transcode-worker /usr/local/bin/scryer-transcode-worker
 # The FreeMKV helper, which the worker runs from beside itself.
 COPY --chmod=0755 bin/${TARGETARCH}/scryer-optical-freemkv /usr/local/bin/scryer-optical-freemkv
-# The worker's licence, and the licences of the crates the helper links.
+# The MakeMKV helper, which the worker runs from beside itself too.
+COPY --chmod=0755 bin/${TARGETARCH}/scryer-optical-makemkv /usr/local/bin/scryer-optical-makemkv
+# The worker's licence, and the licences of the crates the helpers link.
 COPY --chmod=0644 bin/LICENSE /usr/share/licenses/scryer-transcode/LICENSE
 COPY --chmod=0644 bin/${TARGETARCH}/THIRD-PARTY-NOTICES.txt /usr/share/licenses/scryer-transcode/THIRD-PARTY-NOTICES.txt
 # The state and scratch folders, owned by the user the image runs as.

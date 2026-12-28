@@ -373,6 +373,7 @@ impl From<io::Error> for LinkError {
     }
 }
 
+#[cfg(feature = "transport")]
 impl From<h2::Error> for LinkError {
     fn from(e: h2::Error) -> Self {
         if e.is_io() { Self::new(ErrorKind::Io, e.to_string()) } else { Self::new(ErrorKind::Stream, e.to_string()) }

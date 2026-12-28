@@ -5,7 +5,7 @@
 #
 # IMAGE is a local or a published image; ARCH is amd64 or arm64, this
 # machine's own. Starts the worker, ffmpeg and makemkvcon, and loads
-# MakeMKV's library into the worker. Nothing has a network or can write.
+# MakeMKV's library into the worker's MakeMKV helper. Nothing has a network or can write.
 # Needs docker, or the container engine CONTAINER_ENGINE names.
 
 set -eu
@@ -35,15 +35,15 @@ case "$status:$usage" in
     *) echo "makemkvcon did not start (exit $status)" >&2; exit 1 ;;
 esac
 
-# The loader resolves the worker with MakeMKV's library, and the libcurl
+# The loader resolves the helper with MakeMKV's library, and the libcurl
 # makemkvcon loads, added, symbols included, as `ldd -r` does, and starts
-# nothing. A static worker, which cannot load a library, prints no such list.
-loaded=$(start /usr/local/bin/scryer-transcode-worker \
+# nothing. A static helper, which cannot load a library, prints no such list.
+loaded=$(start /usr/local/bin/scryer-optical-makemkv \
     -e LD_TRACE_LOADED_OBJECTS=1 -e LD_WARN=yes -e LD_BIND_NOW=yes \
-    -e LD_PRELOAD=/usr/bin/../lib/libmmbd.so.0:libcurl.so.4 -- --version 2>&1)
+    -e LD_PRELOAD=/usr/bin/../lib/libmmbd.so.0:libcurl.so.4 -- 2>&1) || true
 printf '%s\n' "$loaded"
 for library in libmmbd.so.0 libcurl.so.4; do
-    printf '%s\n' "$loaded" | grep -q "/$library (0x" || { echo "the worker cannot load $library" >&2; exit 1; }
+    printf '%s\n' "$loaded" | grep -q "/$library (0x" || { echo "the MakeMKV helper cannot load $library" >&2; exit 1; }
 done
 if printf '%s\n' "$loaded" | grep -E 'not found|undefined symbol|cannot be preloaded' >&2; then
     echo "a library does not resolve" >&2

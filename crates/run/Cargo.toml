@@ -24,4 +24,6 @@ libc = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+# The checksum of the wire, to compare with.
+scryer-transcode-link = { workspace = true, features = ["transport"] }
 tokio = { workspace = true, features = ["process", "fs", "io-util", "time", "sync", "rt", "rt-multi-thread", "macros", "test-util"] }

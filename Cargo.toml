@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bdj", "crates/command", "crates/desktop-shell", "crates/link", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/run", "crates/tray", "crates/worker", "crates/testcore"]
+members = ["crates/bdj", "crates/command", "crates/desktop-shell", "crates/link", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/optical-makemkv", "crates/run", "crates/tray", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -52,7 +52,7 @@ jpeg-turbo = "0.1.0"
 scryer-desktop-shell = { path = "crates/desktop-shell" }
 scryer-transcode-bdj = { path = "crates/bdj" }
 scryer-transcode-command = { path = "crates/command" }
-scryer-transcode-link = { path = "crates/link" }
+scryer-transcode-link = { path = "crates/link", default-features = false }
 scryer-transcode-menu = { path = "crates/menu" }
 scryer-optical-freemkv = { path = "crates/optical-freemkv", default-features = false }
 scryer-transcode-optical = { path = "crates/optical" }

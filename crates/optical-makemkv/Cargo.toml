@@ -1,0 +1,15 @@
+[package]
+name = "scryer-optical-makemkv"
+description = "The Linux worker's MakeMKV helper: reads a disc's menu clips and parts of its titles through MakeMKV's own library, in a process of its own."
+version.workspace = true
+edition.workspace = true
+# The optical crate needs 1.97.1 (mediaprobe).
+rust-version = "1.97.1"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Shipped for Linux only, linked to glibc: container/makemkv-helper.sh builds
+# it. On other systems the worker is its own helper.
+[dependencies]
+scryer-transcode-optical = { workspace = true }
