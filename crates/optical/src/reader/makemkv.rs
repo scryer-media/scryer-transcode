@@ -19,9 +19,13 @@
 //! its own key, or a registration of the operator's, which it never
 //! replaces. What is found decides on both: the operator's statement
 //! (`stated_registered`) adds nothing there, so a worker that has no
-//! registration says so and is handed Scryer's. Elsewhere (macOS) where
-//! MakeMKV keeps its registration is not known here, so only that statement
-//! counts, no key is taken, and the check-in sends no `registration`.
+//! registration says so and is handed Scryer's.
+//!
+//! On macOS its settings are the same file under the home's `Library`,
+//! `$HOME/Library/MakeMKV/settings.conf`. A non-empty `app_Key` there is a
+//! registration of the operator's, and so is the operator's statement. No
+//! key is taken there and the check-in sends no `registration`, so a core
+//! never hands one. Elsewhere only the statement counts.
 //!
 //! `backup` takes a drive only as MakeMKV's own index (`disc:<index>`); it
 //! refuses `dev:<device>`. So each read first runs `makemkvcon -r --cache=1
@@ -159,8 +163,8 @@ pub struct MakeMkv {
     /// given to it as `HOME` unless a key of the worker's wins.
     pub home: Option<PathBuf>,
     /// `--makemkv-registered`: the operator's statement that it is
-    /// registered, for where the worker cannot find that out (macOS). It has
-    /// no effect where it can.
+    /// registered. It has no effect where a key can be taken (Linux, and
+    /// Windows with its registry).
     pub stated_registered: bool,
     /// The home of the worker's own holding a key it wrote, if any, or the
     /// registry that holds one.
@@ -195,6 +199,38 @@ pub struct Registered {
     pub key_unused: bool,
 }
 
+/// What kind of system MakeMKV runs on here, for where its settings are and
+/// whether the worker takes a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Host {
+    /// Settings in `.MakeMKV` of the home; the worker takes a key.
+    Linux,
+    /// Settings in `Library/MakeMKV` of the home; no key is taken.
+    MacOs,
+    /// No settings file is known; no key is taken.
+    Other,
+}
+
+impl Host {
+    /// This system.
+    const HERE: Self = if cfg!(target_os = "linux") {
+        Self::Linux
+    } else if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else {
+        Self::Other
+    };
+
+    /// The folder of MakeMKV's settings, from the home.
+    fn settings_dir(self) -> Option<&'static Path> {
+        match self {
+            Self::Linux => Some(Path::new(".MakeMKV")),
+            Self::MacOs => Some(Path::new("Library/MakeMKV")),
+            Self::Other => None,
+        }
+    }
+}
+
 impl KeyHome {
     /// One whose key is in `registry`, never in a home.
     pub fn in_registry(registry: Arc<dyn KeyRegistry>) -> Self {
@@ -219,35 +255,39 @@ impl MakeMkv {
     /// ([`Registration::None`]: no read is started). Reads the settings
     /// files only.
     pub fn registration(&self) -> (Option<PathBuf>, Registration) {
-        self.registration_on(cfg!(target_os = "linux"))
+        self.registration_on(Host::HERE)
     }
 
-    /// [`MakeMkv::registration`], on Linux or elsewhere.
-    fn registration_on(&self, linux: bool) -> (Option<PathBuf>, Registration) {
+    /// [`MakeMkv::registration`], on a system of kind `host`.
+    fn registration_on(&self, host: Host) -> (Option<PathBuf>, Registration) {
         if let Some(registry) = self.keyed.registry() {
             return (self.home.clone(), registry.registered().source);
         }
-        if !linux {
-            let source = if self.stated_registered { Registration::Worker } else { Registration::None };
-            return (self.home.clone(), source);
+        let operators = || self.home.as_deref().is_some_and(|home| settings_have_key(home, host));
+        match host {
+            Host::Linux => {}
+            Host::MacOs | Host::Other => {
+                let source = if self.stated_registered || operators() { Registration::Worker } else { Registration::None };
+                return (self.home.clone(), source);
+            }
         }
         // A home of the worker's own counts only while its key is there.
-        let keyed = self.keyed.get().filter(|(home, _)| settings_have_key(home));
+        let keyed = self.keyed.get().filter(|(home, _)| settings_have_key(home, host));
         match keyed {
             Some((home, Registration::Worker)) => (Some(home), Registration::Worker),
-            _ if self.home.as_deref().is_some_and(settings_have_key) => (self.home.clone(), Registration::Worker),
+            _ if operators() => (self.home.clone(), Registration::Worker),
             Some((home, Registration::Core)) => (Some(home), Registration::Core),
             Some((_, Registration::None | Registration::Unknown)) | None => (self.home.clone(), Registration::None),
         }
     }
 
-    /// [`ReaderAdapter::check`], on Linux or elsewhere. `registration` is
+    /// [`ReaderAdapter::check`], on a system of kind `host`. `registration` is
     /// sent only where the worker can take a key (Linux, and Windows with
     /// its registry); elsewhere it is absent, so a core never hands one
     /// there.
-    fn check_on(&self, linux: bool) -> Reader {
+    fn check_on(&self, host: Host) -> Reader {
         let registry = self.keyed.registry().map(|r| r.registered());
-        let source = registry.map_or_else(|| self.registration_on(linux).1, |r| r.source);
+        let source = registry.map_or_else(|| self.registration_on(host).1, |r| r.source);
         let missing = if !std::fs::metadata(&self.executable).is_ok_and(|m| m.is_file()) {
             ReaderMissing::Executable
         } else if source == Registration::None {
@@ -260,7 +300,7 @@ impl MakeMkv {
             version: None,
             ready: missing == ReaderMissing::None,
             missing,
-            registration: (linux || registry.is_some()).then_some(source),
+            registration: (host == Host::Linux || registry.is_some()).then_some(source),
             title_read: false,
             key_unused: registry.is_some_and(|r| r.key_unused),
         }
@@ -272,9 +312,12 @@ impl MakeMkv {
     }
 }
 
-fn settings_have_key(home: &Path) -> bool {
+/// Whether MakeMKV's settings under `home` hold a key, where `host` has such
+/// a file.
+fn settings_have_key(home: &Path, host: Host) -> bool {
+    let Some(dir) = host.settings_dir() else { return false };
     let mut text = String::new();
-    let read = std::fs::File::open(home.join(".MakeMKV").join("settings.conf")).and_then(|f| f.take(MAX_SETTINGS).read_to_string(&mut text));
+    let read = std::fs::File::open(home.join(dir).join("settings.conf")).and_then(|f| f.take(MAX_SETTINGS).read_to_string(&mut text));
     read.is_ok() && has_app_key(&text)
 }
 
@@ -306,7 +349,7 @@ impl ReaderAdapter for MakeMkv {
     }
 
     fn check(&self) -> Reader {
-        self.check_on(cfg!(target_os = "linux"))
+        self.check_on(Host::HERE)
     }
 
     fn reads(&self, format: DiscFormat) -> bool {
@@ -1419,6 +1462,39 @@ TCOUNT:0
         home
     }
 
+    /// On macOS the operator's settings are under `Library`, the statement
+    /// still counts, and no key home is used.
+    #[test]
+    fn on_macos_the_operators_settings_or_statement_is_the_registration() {
+        let (dir, exe) = stand_in_makemkv("makemkv-macos", 0);
+        let keyed = "app_Key = \"T-synthetic-fixture\"\n";
+        let home = |name: &str, folder: &str, settings: &str| {
+            let home = dir.join(name);
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+            std::fs::write(home.join(folder).join("settings.conf"), settings).unwrap();
+            home
+        };
+        let registered = home("registered", "Library/MakeMKV", keyed);
+        let bare = home("bare", "Library/MakeMKV", "app_Key = \"\"\n");
+        let linux_style = home("linux-style", ".MakeMKV", keyed);
+        let adapter =
+            |home: &Path, stated| MakeMkv { executable: exe.clone(), home: Some(home.to_path_buf()), stated_registered: stated, keyed: KeyHome::default() };
+        assert_eq!(adapter(&registered, false).registration_on(Host::MacOs), (Some(registered.clone()), Registration::Worker));
+        assert_eq!(adapter(&bare, false).registration_on(Host::MacOs), (Some(bare.clone()), Registration::None));
+        assert_eq!(adapter(&bare, true).registration_on(Host::MacOs), (Some(bare.clone()), Registration::Worker));
+        assert_eq!(adapter(&linux_style, false).registration_on(Host::MacOs).1, Registration::None);
+        assert_eq!(adapter(&registered, false).registration_on(Host::Other).1, Registration::None);
+        // A key home of the worker's is not used, and nothing is sent that
+        // would have a core hand a key.
+        let held = adapter(&bare, false);
+        held.keyed.set(Some((linux_style.clone(), Registration::Core)));
+        assert_eq!(held.registration_on(Host::MacOs), (Some(bare.clone()), Registration::None));
+        let check = adapter(&registered, false).check_on(Host::MacOs);
+        assert_eq!((check.ready, check.missing, check.registration), (true, ReaderMissing::None, None));
+        assert_eq!(adapter(&bare, false).check_on(Host::MacOs).missing, ReaderMissing::Registration);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_workers_own_key_wins_then_the_operators_settings_then_the_cores_key() {
         let (dir, _) = stand_in("makemkv-precedence", "exit 0\n");
@@ -1432,21 +1508,30 @@ TCOUNT:0
             a
         };
         // (a) The worker's own key, over the operator's settings.
-        assert_eq!(adapter(&operator, Some((own.clone(), Registration::Worker)), false).registration_on(true), (Some(own.clone()), Registration::Worker));
+        assert_eq!(
+            adapter(&operator, Some((own.clone(), Registration::Worker)), false).registration_on(Host::Linux),
+            (Some(own.clone()), Registration::Worker)
+        );
         // (b) The operator's settings, over the core's key.
-        assert_eq!(adapter(&operator, Some((own.clone(), Registration::Core)), false).registration_on(true), (Some(operator.clone()), Registration::Worker));
-        assert_eq!(adapter(&operator, None, false).registration_on(true), (Some(operator.clone()), Registration::Worker));
+        assert_eq!(
+            adapter(&operator, Some((own.clone(), Registration::Core)), false).registration_on(Host::Linux),
+            (Some(operator.clone()), Registration::Worker)
+        );
+        assert_eq!(adapter(&operator, None, false).registration_on(Host::Linux), (Some(operator.clone()), Registration::Worker));
         // (c) The core's key, only where the operator's settings hold none.
-        assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), false).registration_on(true), (Some(own.clone()), Registration::Core));
+        assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), false).registration_on(Host::Linux), (Some(own.clone()), Registration::Core));
         // None of them: no registration, whatever is stated, on Linux.
-        assert_eq!(adapter(&bare, None, true).registration_on(true), (Some(bare.clone()), Registration::None));
+        assert_eq!(adapter(&bare, None, true).registration_on(Host::Linux), (Some(bare.clone()), Registration::None));
         // A home of the worker's whose key is gone counts for nothing.
         let emptied = home_with(&dir, "emptied", "app_Key = \"\"\n");
-        assert_eq!(adapter(&bare, Some((emptied.clone(), Registration::Core)), false).registration_on(true).1, Registration::None);
-        assert_eq!(adapter(&operator, Some((emptied, Registration::Worker)), false).registration_on(true), (Some(operator.clone()), Registration::Worker));
+        assert_eq!(adapter(&bare, Some((emptied.clone(), Registration::Core)), false).registration_on(Host::Linux).1, Registration::None);
+        assert_eq!(
+            adapter(&operator, Some((emptied, Registration::Worker)), false).registration_on(Host::Linux),
+            (Some(operator.clone()), Registration::Worker)
+        );
         // Elsewhere only the operator's statement counts, and no key home is used.
-        assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), true).registration_on(false), (Some(bare.clone()), Registration::Worker));
-        assert_eq!(adapter(&operator, Some((own, Registration::Worker)), false).registration_on(false), (Some(operator), Registration::None));
+        assert_eq!(adapter(&bare, Some((own.clone(), Registration::Core)), true).registration_on(Host::Other), (Some(bare.clone()), Registration::Worker));
+        assert_eq!(adapter(&operator, Some((own, Registration::Worker)), false).registration_on(Host::Other), (Some(operator), Registration::None));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1510,9 +1595,9 @@ TCOUNT:0
         let bare = home_with(&dir, "bare", "app_DestinationType = \"2\"\n");
         for stated in [false, true] {
             let adapter = MakeMkv { executable: exe.clone(), home: Some(bare.clone()), stated_registered: stated, keyed: KeyHome::default() };
-            let linux = adapter.check_on(true);
+            let linux = adapter.check_on(Host::Linux);
             assert_eq!((linux.registration, linux.missing), (Some(Registration::None), ReaderMissing::Registration), "stated {stated}");
-            let elsewhere = adapter.check_on(false);
+            let elsewhere = adapter.check_on(Host::Other);
             assert_eq!(elsewhere.registration, None, "stated {stated}");
             assert_eq!(elsewhere.missing, if stated { ReaderMissing::None } else { ReaderMissing::Registration });
             assert!(!serde_json::to_string(&elsewhere).unwrap().contains("\"registration\":"));
