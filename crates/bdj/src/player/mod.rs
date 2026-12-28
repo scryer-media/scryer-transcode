@@ -10,15 +10,15 @@ use crate::draw::{Component, Surface};
 use crate::error::BdjError;
 use crate::record::{DiscSelected, EventKind, RunEnd, StreamChoice, StreamKind};
 use crate::vm::flow::Outcome;
-use crate::vm::heap::Payload;
-use crate::vm::thread::{AppId, QueueKind, Work};
+use crate::vm::heap::{Held, Payload};
+use crate::vm::thread::{AppId, QueueKind, ThreadId, Work};
 use crate::vm::value::{Ref, Value};
 use crate::vm::{MS, Vm};
 use app::{App, Pending};
 use formats::{Index, JavaObject, PlayItem};
 use keys::RemoteKey;
 use media::{Media, NamedStreams};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 pub(crate) const PLAYER_REGISTERS: usize = 128;
@@ -127,6 +127,20 @@ impl Player {
         visit.extend(self.bindings.values().map(|(_, object)| *object));
         visit.extend(self.subscribers.iter().map(|subscriber| subscriber.listener));
         self.media.trace(visit);
+    }
+
+    /// Adds what all of it takes in memory. The screen is bounded apart, by
+    /// `Limits::surface_items`.
+    pub fn count(&self, held: &mut Held) {
+        let bindings: usize = self.bindings.keys().map(|name| binding_bytes(name)).sum();
+        let wishes: usize = self.subscribers.iter().map(|subscriber| subscriber.keys.capacity()).sum();
+        let own = bindings
+            + self.subscribers.capacity() * size_of::<Subscriber>()
+            + wishes * size_of::<KeyWish>()
+            + self.apps.capacity() * size_of::<App>()
+            + (self.registers.capacity() + self.general.capacity()) * size_of::<u32>();
+        held.own = held.own.saturating_add(own as u64);
+        self.media.count(held);
     }
 
     pub fn is_over(&self) -> bool {
@@ -297,7 +311,7 @@ impl Player {
     // ----- listeners -----
 
     /// Adds a listener; one that is there already moves to the end.
-    pub fn subscribe(&mut self, subscriber: Subscriber) {
+    fn subscribe(&mut self, subscriber: Subscriber) {
         self.unsubscribe(subscriber.topic, subscriber.listener);
         self.subscribers.push(subscriber);
     }
@@ -309,6 +323,11 @@ impl Player {
     fn listeners(&self, topic: Topic) -> Vec<Ref> {
         self.subscribers.iter().filter(|subscriber| subscriber.topic == topic).map(|subscriber| subscriber.listener).collect()
     }
+}
+
+/// What an object shared under a name takes besides the object.
+pub(crate) fn binding_bytes(name: &str) -> usize {
+    name.len() + size_of::<(String, AppId, Ref)>()
 }
 
 /// The registers a player starts with: English, all regions' common values,
@@ -349,6 +368,14 @@ const KEY_HELD: u64 = 80 * MS;
 const NO_CHARACTER: i32 = 0xffff;
 
 impl Vm {
+    /// Adds a listener of the player.
+    pub fn subscribe(&mut self, subscriber: Subscriber) -> Outcome<()> {
+        self.work(self.player.subscribers.len() / 8)?;
+        self.grow(size_of::<Subscriber>() + subscriber.keys.capacity() * size_of::<KeyWish>())?;
+        self.player.subscribe(subscriber);
+        Ok(())
+    }
+
     /// Sends due events, changes the title when one is asked for, and
     /// returns when the next thing happens.
     pub fn advance_player(&mut self) -> Result<Option<u64>, BdjError> {
@@ -503,7 +530,14 @@ impl Vm {
     pub fn repaint(&mut self, r: Ref) -> Outcome<()> {
         let mut waiting = vec![r];
         let mut budget = 10_000;
+        // Disc code can put a component into itself, or into two others.
+        let mut seen: BTreeSet<Ref> = BTreeSet::new();
+        let mut queues: BTreeMap<ThreadId, BTreeMap<Ref, Value>> = BTreeMap::new();
         while let Some(r) = waiting.pop() {
+            self.work(1)?;
+            if !seen.insert(r) {
+                continue;
+            }
             budget -= 1;
             if budget == 0 {
                 break;
@@ -513,18 +547,30 @@ impl Vm {
                 continue;
             }
             waiting.extend(component.children.iter().rev());
+            let children = component.children.len();
+            self.work(children / 4)?;
             if self.disc_method(r, "paint", "(Ljava/awt/Graphics;)V")?.is_none() {
                 continue;
             }
             let app = self.app_of(r);
             let id = self.queue(app, QueueKind::Awt)?;
-            let queued = self.thread_mut(id).and_then(|thread| {
-                thread.jobs.iter().find_map(|job| match &job.work {
-                    Work::Call { receiver, name: "paint", arguments, .. } if *receiver == r => arguments.first().copied(),
-                    _ => None,
-                })
-            });
-            if let Some(Value::Ref(pen)) = queued {
+            if !queues.contains_key(&id) {
+                let mut paints = BTreeMap::new();
+                let mut jobs = 0;
+                if let Some(thread) = self.thread_mut(id) {
+                    jobs = thread.jobs.len();
+                    for job in &thread.jobs {
+                        if let Work::Call { receiver, name: "paint", arguments, .. } = &job.work
+                            && let Some(pen) = arguments.first()
+                        {
+                            paints.entry(*receiver).or_insert(*pen);
+                        }
+                    }
+                }
+                self.work(jobs / 4)?;
+                queues.insert(id, paints);
+            }
+            if let Some(Value::Ref(pen)) = queues.get(&id).and_then(|paints| paints.get(&r)).copied() {
                 // It may have moved since.
                 self.renew_pen(pen, r)?;
                 continue;

@@ -1,8 +1,9 @@
 //! The files disc code sees: the disc itself, an application's own files,
 //! and storage that lives in memory for the run.
 //!
-//! Storage grows with what the disc writes and is bounded by
-//! `Limits::storage_bytes`.
+//! Storage grows with what the disc writes, the names of its files and
+//! directories included, and is bounded by `Limits::storage_bytes`. It and
+//! the open JARs are counted with the heap as well.
 
 use crate::disc::{DiscTree, EntryKind, normalize};
 use crate::error::BdjError;
@@ -11,6 +12,7 @@ use crate::limits::{LimitKind, Limits};
 use crate::record::Refusal;
 use crate::vm::Vm;
 use crate::vm::flow::{Exc, Outcome, raise};
+use crate::vm::heap::Held;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -86,7 +88,10 @@ pub(crate) struct Mount {
 pub(crate) struct Files {
     written: BTreeMap<String, Rc<[u8]>>,
     directories: BTreeSet<String>,
+    /// The files' data and the names.
     bytes: u64,
+    /// The part of `bytes` that is names.
+    names: u64,
     /// By directory. One per application started and JAR attached.
     mounts: BTreeMap<String, Mount>,
     jars: BTreeMap<String, Rc<Jar>>,
@@ -135,14 +140,57 @@ impl Files {
         root
     }
 
-    pub fn make_directories(&mut self, path: &str) {
+    /// Makes a directory and those above it. Each has a name of its own.
+    pub fn make_directories(&mut self, path: &str, limits: &Limits) -> Result<(), LimitKind> {
         let mut at = String::new();
         for part in path.split('/').filter(|part| !part.is_empty()) {
             at.push('/');
             at.push_str(part);
-            self.directories.insert(at.clone());
+            if !self.directories.contains(&at) {
+                self.take_name(&at, limits)?;
+                self.directories.insert(at.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, bytes: u64, limits: &Limits) -> Result<(), LimitKind> {
+        let bytes = self.bytes.saturating_add(bytes);
+        if bytes > limits.storage_bytes {
+            return Err(LimitKind::StorageBytes);
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    fn take_name(&mut self, name: &str, limits: &Limits) -> Result<(), LimitKind> {
+        let bytes = name_bytes(name);
+        self.take(bytes, limits)?;
+        self.names += bytes;
+        Ok(())
+    }
+
+    fn drop_name(&mut self, name: &str) {
+        let bytes = name_bytes(name);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.names = self.names.saturating_sub(bytes);
+    }
+
+    /// Adds what the files take in memory.
+    pub fn count(&self, held: &mut Held) {
+        let mounts: usize = self.mounts.iter().map(|(root, _)| root.len() + size_of::<(String, Mount)>()).sum();
+        held.own = held.own.saturating_add(self.names).saturating_add(mounts as u64);
+        held.shared = held.shared.saturating_add(self.bytes.saturating_sub(self.names));
+        for jar in self.jars.values().chain(self.mounts.values().map(|mount| &mount.jar)) {
+            held.jars.insert(Rc::as_ptr(jar), jar.bytes() as u64);
         }
     }
+}
+
+/// What the name of a file or directory takes, its place in the tree
+/// included.
+fn name_bytes(name: &str) -> u64 {
+    (name.len() + 64) as u64
 }
 
 impl Vm {
@@ -248,6 +296,7 @@ impl Vm {
         let path = format!("BDMV/JAR/{name}.jar");
         let Some(data) = self.read_disc(&path)? else { return Ok(None) };
         let jar = Rc::new(Jar::open(data, &self.limits).map_err(|fault| crate::vm::jar_error(&path, fault))?);
+        self.heap.grow_shared(jar.bytes() as u64, &self.limits).map_err(|which| BdjError::Limit { which })?;
         self.files.jars.insert(name.to_string(), jar.clone());
         Ok(Some(jar))
     }
@@ -262,6 +311,8 @@ impl Vm {
             Place::Root | Place::Elsewhere => Vec::new(),
             Place::Disc(rest) => self.disc.list(rest).into_iter().map(|entry| entry.name).collect(),
             Place::Storage => {
+                let stored = self.files.written.len() + self.files.directories.len();
+                self.instructions = self.instructions.saturating_add(stored as u64);
                 let prefix = format!("{path}/");
                 let inside = |other: &String| other.strip_prefix(&prefix).and_then(|rest| rest.split('/').next()).map(str::to_string);
                 let names: BTreeSet<String> = self.files.written.keys().chain(&self.files.directories).filter_map(inside).collect();
@@ -297,12 +348,15 @@ impl Vm {
         if self.stat_file(&parent) != Some(EntryKind::Directory) || self.files.directories.contains(&path) {
             return raise(Exc::FileNotFound, path);
         }
-        let old = self.files.written.get(&path).map(|data| data.len()).unwrap_or(0) as u64;
-        let bytes = self.files.bytes.saturating_sub(old).saturating_add(data.len() as u64);
-        if bytes > self.limits.storage_bytes {
-            return Err(LimitKind::StorageBytes.into());
+        match self.files.written.get(&path).map(|data| data.len() as u64) {
+            Some(old) => self.files.bytes = self.files.bytes.saturating_sub(old),
+            None => {
+                self.files.take_name(&path, &self.limits)?;
+                self.grow(path.len() + 64)?;
+            }
         }
-        self.files.bytes = bytes;
+        self.files.take(data.len() as u64, &self.limits)?;
+        self.heap.grow_shared(data.len() as u64, &self.limits)?;
         self.charge(data.len() / 64);
         self.files.written.insert(path, data.into());
         Ok(())
@@ -318,12 +372,11 @@ impl Vm {
         if !parents && self.stat_file(&parent) != Some(EntryKind::Directory) {
             return Ok(false);
         }
-        // A long path of new directories counts against the storage too.
-        self.files.bytes = self.files.bytes.saturating_add(path.len() as u64);
-        if self.files.bytes > self.limits.storage_bytes {
-            return Err(LimitKind::StorageBytes.into());
-        }
-        self.files.make_directories(&path);
+        let before = self.files.names;
+        self.files.make_directories(&path, &self.limits)?;
+        let names = self.files.names.saturating_sub(before) as usize;
+        self.charge(names / 16);
+        self.grow(names)?;
         Ok(true)
     }
 
@@ -331,10 +384,15 @@ impl Vm {
         let path = self.writable(path)?;
         if let Some(data) = self.files.written.remove(&path) {
             self.files.bytes = self.files.bytes.saturating_sub(data.len() as u64);
+            self.files.drop_name(&path);
             return Ok(true);
         }
         let empty = self.list_files(&path).is_some_and(|names| names.is_empty());
-        Ok(empty && self.files.directories.remove(&path))
+        let is_gone = empty && self.files.directories.remove(&path);
+        if is_gone {
+            self.files.drop_name(&path);
+        }
+        Ok(is_gone)
     }
 
     pub fn rename_file(&mut self, from: &str, to: &str) -> Outcome<bool> {

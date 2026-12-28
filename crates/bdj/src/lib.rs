@@ -30,16 +30,19 @@
 //! # What grows, and what bounds it
 //!
 //! Nothing is reserved at the size of a limit; every structure starts empty.
+//! What is held outside of Java objects counts against `heap_bytes` too: it is
+//! charged when it grows and counted afresh at each collection.
 //!
 //! | Collection | Grows with | Bound |
 //! |---|---|---|
 //! | Java heap | live objects | `heap_bytes`, `heap_objects`; collected when it doubles |
-//! | classes, code, constants | classes the disc loads | `classes`, `jar_entry_bytes` |
-//! | JAR and file cache | files the disc reads | `disc_bytes`, `file_bytes` |
-//! | frames and operand stacks | call depth | `call_depth`, `threads` |
-//! | event queues | undelivered events | `heap_objects`, since each holds a new event object |
+//! | classes, code, constants, names | classes the disc loads or asks for | `classes`, `jar_entry_bytes`, `heap_bytes` |
+//! | JAR and file cache, playlists | files the disc reads | `disc_bytes`, `file_bytes`, `heap_bytes` |
+//! | frames and operand stacks | call depth | `call_depth`, `threads`, `heap_bytes` |
+//! | event queues, timers, listeners | undelivered events, what the disc registers | `heap_bytes` |
+//! | native calls within native calls | how deep objects hold each other | `call_depth`, and a fixed depth that fits a small host stack |
 //! | screen and off-screen buffers | draws still visible | `surface_items` per surface, `drawn_text_units` per text |
-//! | written files | what the disc stores | `storage_bytes` |
+//! | written files, their names | what the disc stores | `storage_bytes`, `heap_bytes` |
 //! | event record | what the disc does | `events` |
 //! | screens a walk reports | different screens found and what is on them | `WalkLimits::screens`, `WalkLimits::labels`, `WalkLimits::all_labels`, `WalkLimits::label_bytes` |
 //! | what a key played | playlists started after it | `WalkLimits::plays_per_step`, `WalkLimits::paths_per_playlist` |

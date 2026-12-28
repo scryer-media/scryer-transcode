@@ -2,7 +2,8 @@
 //!
 //! The table grows with the objects alive and is bounded by
 //! `Limits::heap_objects`; the bytes behind the objects are estimated and
-//! bounded by `Limits::heap_bytes`. Slots are reused after a collection; the
+//! bounded by `Limits::heap_bytes`, together with what the machine holds
+//! outside the objects ([`Held`]). Slots are reused after a collection; the
 //! table itself does not shrink during a run.
 
 use super::class::ClassId;
@@ -12,6 +13,7 @@ use crate::draw::{Component, Pen, Picture};
 use crate::jar::Jar;
 use crate::limits::{LimitKind, Limits};
 use crate::player::media::{ControlRole, PlayerId};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Debug)]
@@ -150,25 +152,28 @@ impl Payload {
         })
     }
 
-    fn bytes(&self) -> u64 {
+    /// Memory it holds, room kept for more included.
+    pub fn bytes(&self) -> u64 {
         let size = match self {
             Payload::Bytes(v) => v.len(),
-            Payload::Chars(v) | Payload::Buffer(v) => v.len() * 2,
+            Payload::Chars(v) => v.len() * 2,
+            Payload::Buffer(v) => v.capacity() * 2,
             Payload::Shorts(v) => v.len() * 2,
             Payload::Ints(v) => v.len() * 4,
             Payload::Longs(v) => v.len() * 8,
             Payload::Floats(v) => v.len() * 4,
             Payload::Doubles(v) => v.len() * 8,
-            Payload::Refs(v) | Payload::List(v) => v.len() * 4,
+            Payload::Refs(v) => v.len() * 4,
+            Payload::List(v) => v.capacity() * 4,
             Payload::Text(v) => v.len() * 2,
-            Payload::Table(table) => 64 + table.rows.len() * 48,
-            Payload::Cursor(cursor) => 48 + if let CursorSource::Fixed(v) = &cursor.source { v.len() * 4 } else { 0 },
+            Payload::Table(table) => 64 + table.rows.capacity() * 16 + table.index.capacity() * 72,
+            Payload::Cursor(cursor) => 48 + if let CursorSource::Fixed(v) = &cursor.source { v.capacity() * 4 } else { 0 },
             Payload::Input { data, .. } => data.len(),
             Payload::Characters { data, .. } => data.len() * 2,
-            Payload::Output { data, .. } => data.len(),
-            Payload::RandomFile(file) => 48 + file.data.len(),
-            Payload::Component(component) => 216 + component.children.len() * 4 + component.listeners.len() * 8,
-            Payload::Picture(picture) => 80 + picture.items.bytes(),
+            Payload::Output { data, path } => data.capacity() + path.as_ref().map_or(0, |path| path.len()),
+            Payload::RandomFile(file) => 48 + file.path.len() + file.data.capacity(),
+            Payload::Component(component) => 216 + component.children.capacity() * 4 + component.listeners.capacity() * 8,
+            Payload::Picture(picture) => 80 + picture.name.as_ref().map_or(0, |name| name.len()) + picture.items.bytes(),
             Payload::Pen(_) => 88,
             Payload::Path(path) => path.len(),
             Payload::None
@@ -244,12 +249,30 @@ impl Object {
 /// or as many as were live then, whichever is more.
 const COLLECT_FROM: u64 = 48 << 20;
 
+/// Memory a machine holds outside its objects: thread stacks, queued calls,
+/// classes and names, files, and what the player keeps.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Held {
+    /// What each copy of the machine has for itself.
+    pub own: u64,
+    /// What its copies share.
+    pub shared: u64,
+    /// The JARs open anywhere, each once. Copies share them too.
+    pub jars: Jars,
+}
+
+/// The size of each JAR, by where it is.
+pub(crate) type Jars = BTreeMap<*const Jar, u64>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Heap {
     slots: Vec<Option<Object>>,
     free: Vec<u32>,
     live: u64,
+    /// The objects and what is held outside them.
     bytes: u64,
+    /// The part of `bytes` that copies of the machine share.
+    shared: u64,
     /// The byte count that asks for a collection.
     trigger: u64,
     /// The object count that does.
@@ -276,6 +299,11 @@ impl Heap {
         self.bytes
     }
 
+    /// What one more copy of the machine takes.
+    pub fn copied_bytes(&self) -> u64 {
+        self.bytes.saturating_sub(self.shared)
+    }
+
     pub fn wants_collection(&self) -> bool {
         self.bytes > self.trigger || self.live > self.object_trigger
     }
@@ -297,15 +325,23 @@ impl Heap {
         Ok(Ref(index))
     }
 
-    /// Counts bytes added to an object that already exists.
+    /// Counts bytes added to an object that already exists, or held outside
+    /// the objects. The next collection counts them again.
     pub fn grow(&mut self, bytes: u64, limits: &Limits) -> Result<(), LimitKind> {
         self.bytes = self.bytes.saturating_add(bytes);
         self.peak_bytes = self.peak_bytes.max(self.bytes);
         if self.bytes > limits.heap_bytes { Err(LimitKind::HeapBytes) } else { Ok(()) }
     }
 
-    /// Drops every object the roots do not reach.
-    pub fn collect(&mut self, mut pending: Vec<Ref>, limits: &Limits) {
+    /// Counts bytes held outside the objects that copies of the machine share.
+    pub fn grow_shared(&mut self, bytes: u64, limits: &Limits) -> Result<(), LimitKind> {
+        self.shared = self.shared.saturating_add(bytes);
+        self.grow(bytes, limits)
+    }
+
+    /// Drops every object the roots do not reach, and counts anew what is
+    /// left and what is held outside the objects.
+    pub fn collect(&mut self, mut pending: Vec<Ref>, mut held: Held, limits: &Limits) {
         let mut marked = vec![false; self.slots.len()];
         while let Some(r) = pending.pop() {
             let index = r.0 as usize;
@@ -325,7 +361,10 @@ impl Heap {
             match slot {
                 Some(object) if *mark => {
                     self.live += 1;
-                    self.bytes += object.bytes();
+                    self.bytes = self.bytes.saturating_add(object.bytes());
+                    if let Payload::Archive(jar) = &object.payload {
+                        held.jars.insert(Rc::as_ptr(jar), jar.bytes() as u64);
+                    }
                 }
                 _ => {
                     *slot = None;
@@ -333,9 +372,11 @@ impl Heap {
                 }
             }
         }
+        self.shared = held.jars.values().fold(held.shared, |sum, bytes| sum.saturating_add(*bytes));
+        self.bytes = self.bytes.saturating_add(held.own).saturating_add(self.shared);
         // Closer to a limit collections come more often, so that garbage is
         // never what reaches it.
-        self.trigger = self.bytes.saturating_mul(2).max(COLLECT_FROM).min(self.bytes + limits.heap_bytes.saturating_sub(self.bytes) / 2);
+        self.trigger = self.bytes.saturating_mul(2).max(COLLECT_FROM).min(self.bytes.saturating_add(limits.heap_bytes.saturating_sub(self.bytes) / 2));
         self.object_trigger = self.live + limits.heap_objects.saturating_sub(self.live) / 2;
         self.collections += 1;
     }

@@ -268,11 +268,13 @@ pub(crate) struct Recorder {
     full: bool,
     missing: BTreeMap<(String, String), u64>,
     refused: BTreeMap<Refusal, u64>,
+    /// What the texts disc code chose take in `missing` and in exceptions.
+    text_bytes: usize,
 }
 
 impl Recorder {
     pub fn new(detail: Detail, limit: usize) -> Self {
-        Recorder { detail, events: Vec::new(), limit, full: false, missing: BTreeMap::new(), refused: BTreeMap::new() }
+        Recorder { detail, events: Vec::new(), limit, full: false, missing: BTreeMap::new(), refused: BTreeMap::new(), text_bytes: 0 }
     }
 
     pub fn is_full(&self) -> bool {
@@ -307,12 +309,25 @@ impl Recorder {
     }
 
     pub fn exception(&mut self, at_ns: u64, class: String, message: String) {
+        if !self.full {
+            self.text_bytes += class.len() + message.len();
+        }
         self.event(at_ns, EventKind::UncaughtException { class, message });
     }
 
     pub fn missing(&mut self, class: &str, member: &str) {
-        let count = self.missing.entry((class.to_string(), member.to_string())).or_default();
+        let mut bytes = 0;
+        let count = self.missing.entry((class.to_string(), member.to_string())).or_insert_with(|| {
+            bytes = class.len() + member.len() + size_of::<(String, String, u64)>();
+            0
+        });
         *count = count.saturating_add(1);
+        self.text_bytes += bytes;
+    }
+
+    /// Memory the record takes.
+    pub fn bytes(&self) -> u64 {
+        (self.text_bytes + self.events.capacity() * size_of::<RunEvent>()) as u64
     }
 
     pub fn refuse(&mut self, at_ns: u64, refusal: Refusal) {

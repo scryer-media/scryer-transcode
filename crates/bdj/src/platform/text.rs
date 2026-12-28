@@ -1,6 +1,6 @@
 //! `String`, `StringBuffer`, number text and the `java.text` formats.
 
-use super::lang::{boxed, bytes_of, is_space, lower, same, span, strings, text_hash, units_of, upper, value_text};
+use super::lang::{append as append_units, boxed, bytes_of, hash_of, is_space, lower, same, span, units_of, upper, value_text};
 use super::{Natives, nothing};
 use crate::classfile::Kind;
 use crate::vm::Vm;
@@ -158,20 +158,55 @@ fn part(vm: &mut Vm, units: &[u16], from: i32, to: i32) -> Outcome {
 
 fn find(vm: &mut Vm, text: &[u16], wanted: &[u16], from: i32) -> i32 {
     let from = usize::try_from(from).unwrap_or(0);
-    vm.charge(text.len() / 8);
+    vm.charge((text.len() + wanted.len()) / 8);
     if wanted.is_empty() {
         return from.min(text.len()) as i32;
     }
-    text.windows(wanted.len()).enumerate().skip(from).find(|(_, window)| *window == wanted).map(|(at, _)| at as i32).unwrap_or(-1)
+    occurrence(text.get(from..).unwrap_or_default(), wanted, false).map(|at| (from + at) as i32).unwrap_or(-1)
+}
+
+/// Where text first, or last, has other text in it. It looks at each
+/// character once, however much of the text nearly matches.
+fn occurrence(text: &[u16], wanted: &[u16], last: bool) -> Option<usize> {
+    if wanted.is_empty() || wanted.len() > text.len() {
+        return None;
+    }
+    // For each start of `wanted`, how long a shorter start also ends there.
+    let mut back: Vec<u32> = Vec::new();
+    let step = |back: &[u32], mut matched: usize, unit: u16| {
+        while matched > 0 && wanted.get(matched) != Some(&unit) {
+            matched = back.get(matched - 1).map(|shorter| *shorter as usize).unwrap_or(0);
+        }
+        matched + usize::from(wanted.get(matched) == Some(&unit))
+    };
+    let mut matched = 0;
+    for (at, unit) in wanted.iter().enumerate() {
+        if at > 0 {
+            matched = step(&back, matched, *unit);
+        }
+        back.push(matched as u32);
+    }
+    let (mut matched, mut found) = (0, None);
+    for (at, unit) in text.iter().enumerate() {
+        matched = step(&back, matched, *unit);
+        if matched == wanted.len() {
+            found = Some(at + 1 - matched);
+            if !last {
+                break;
+            }
+        }
+    }
+    found
 }
 
 fn find_last(vm: &mut Vm, text: &[u16], wanted: &[u16], from: i32) -> i32 {
-    vm.charge(text.len() / 8);
+    vm.charge((text.len() + wanted.len()) / 8);
     let Ok(from) = usize::try_from(from) else { return -1 };
     if wanted.is_empty() {
         return from.min(text.len()) as i32;
     }
-    text.windows(wanted.len()).enumerate().take(from.saturating_add(1)).filter(|(_, window)| *window == wanted).last().map(|(at, _)| at as i32).unwrap_or(-1)
+    let end = from.saturating_add(wanted.len()).min(text.len());
+    occurrence(text.get(..end).unwrap_or_default(), wanted, true).map(|at| at as i32).unwrap_or(-1)
 }
 
 /// What `indexOf` looks for: a character or a string.
@@ -183,13 +218,14 @@ fn sought(vm: &Vm, value: Value) -> Outcome<Vec<u16>> {
     }
 }
 
-fn region(vm: &Vm, a: &[Value], fold: bool, base: usize) -> Outcome {
+fn region(vm: &mut Vm, a: &[Value], fold: bool, base: usize) -> Outcome {
     let (text, other) = (vm.units(a.this())?, wanted(vm, a.at(base + 1))?);
     let slice = |units: &[u16], from: i32, length: i32| units.get(span(units.len(), from, length, Exc::StringIndex).ok()?).map(<[u16]>::to_vec);
     let length = a.int(base + 3);
     if length <= 0 {
         return Ok(Value::of(a.int(base) >= 0 && a.int(base + 2) >= 0));
     }
+    vm.charge(text.len().min(length as usize) / 16);
     let (left, right) = (slice(&text, a.int(base), length), slice(&other, a.int(base + 2), length));
     Ok(Value::of(match (left, right) {
         (Some(left), Some(right)) => left.iter().zip(&right).all(|(x, y)| x == y || (fold && lower(*x) == lower(*y))),
@@ -275,13 +311,23 @@ fn split(vm: &mut Vm, a: &[Value]) -> Outcome {
     // Only plain separators are understood, which is what menus use.
     let (text, separator) = (vm.text(a.this())?, vm.text(a.at(1))?);
     let plain: String = separator.replace('\\', "").chars().filter(|c| !matches!(c, '[' | ']')).collect();
-    let mut parts: Vec<String> =
-        if plain.is_empty() { text.chars().map(String::from).collect() } else { text.split(plain.as_str()).map(String::from).collect() };
-    while parts.last().is_some_and(String::is_empty) && parts.len() > 1 {
+    let mut parts: Vec<&str> = if plain.is_empty() {
+        text.char_indices().filter_map(|(at, c)| text.get(at..at + c.len_utf8())).collect()
+    } else {
+        text.split(plain.as_str()).collect()
+    };
+    while parts.last().is_some_and(|part| part.is_empty()) && parts.len() > 1 {
         parts.pop();
     }
-    vm.charge(text.len() / 4);
-    strings(vm, &parts).map(Value::Ref)
+    vm.work(text.len() / 4)?;
+    let mut texts = Vec::new();
+    for part in parts {
+        texts.extend(match vm.string(part)? {
+            Value::Ref(r) => Some(r),
+            _ => None,
+        });
+    }
+    super::lang::object_array(vm, "java/lang/String", texts).map(Value::Ref)
 }
 
 fn change_case(vm: &mut Vm, r: Ref, change: fn(u16) -> u16) -> Outcome {
@@ -298,6 +344,7 @@ fn char_array(vm: &mut Vm, units: &[u16]) -> Outcome {
 }
 
 fn copy_chars(vm: &mut Vm, a: &[Value]) -> Outcome {
+    vm.charge(usize::try_from(a.int(2).saturating_sub(a.int(1))).unwrap_or(0) / 16);
     let units = vm.units(a.this())?;
     let from = span(units.len(), a.int(1), a.int(2).saturating_sub(a.int(1)), Exc::StringIndex)?;
     let Payload::Chars(target) = vm.payload_mut(a.at(3))? else { return raise(Exc::ArrayStore, "") };
@@ -351,6 +398,12 @@ fn edit(vm: &mut Vm, a: &[Value], change: impl FnOnce(&mut Vec<u16>) -> Outcome<
     Ok(a.value(0))
 }
 
+/// Counts the move of what follows a place in a `StringBuffer`.
+fn shift(vm: &mut Vm, r: Ref) -> Outcome<()> {
+    let length = if let Payload::Buffer(units) = vm.payload(r)? { units.len() } else { 0 };
+    vm.work(length / 64)
+}
+
 fn append(vm: &mut Vm, a: &[Value], letter: char) -> Outcome {
     let text = printed(vm, a, 1, letter)?;
     edit(vm, a, |units| {
@@ -362,6 +415,7 @@ fn append(vm: &mut Vm, a: &[Value], letter: char) -> Outcome {
 fn insert(vm: &mut Vm, a: &[Value], letter: char) -> Outcome {
     let text = argument_text(vm, a.value(2), letter)?;
     let at = a.int(1);
+    shift(vm, a.this())?;
     edit(vm, a, |units| {
         let at = span(units.len(), at, 0, Exc::StringIndex)?.start;
         units.splice(at..at, text.iter().copied());
@@ -386,7 +440,8 @@ fn format_number(value: f64, pattern: &str, fraction: Option<usize>) -> String {
     let end = pattern.rfind(is_digit).map(|at| at + 1).unwrap_or(start);
     let body = pattern.get(start..end).unwrap_or("");
     let (whole, part) = body.split_once('.').unwrap_or((body, ""));
-    let at_least = whole.chars().filter(|c| *c == '0').count();
+    // No number has more digits before the point.
+    let at_least = whole.chars().filter(|c| *c == '0').count().min(309);
     let most = fraction.unwrap_or(part.chars().filter(|c| matches!(c, '0' | '#')).count()).min(32);
     let least = part.chars().filter(|c| *c == '0').count();
     let text = format!("{:.most$}", value.abs());
@@ -422,25 +477,41 @@ fn format(vm: &mut Vm, a: &[Value]) -> Outcome {
     vm.string(&format_number(value, &pattern, fraction))
 }
 
+/// Text with every occurrence of other text in it replaced.
+fn replaced(vm: &mut Vm, text: &str, old: &str, new: &str) -> Outcome<Vec<u16>> {
+    let new = units_of(new);
+    let mut out = Vec::new();
+    let mut from = 0;
+    vm.charge(text.len() / 8);
+    for (at, found) in text.match_indices(old) {
+        append_units(vm, &mut out, &units_of(text.get(from..at).unwrap_or("")))?;
+        append_units(vm, &mut out, &new)?;
+        from = at + found.len();
+    }
+    append_units(vm, &mut out, &units_of(text.get(from..).unwrap_or("")))?;
+    Ok(out)
+}
+
 /// `MessageFormat` with plain `{n}` places.
 fn format_message(vm: &mut Vm, pattern: &str, arguments: Ref) -> Outcome {
     let items = super::lang::elements(vm, arguments)?;
-    let mut out = String::new();
+    let mut out: Vec<u16> = Vec::new();
     let mut rest = pattern;
     while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
+        append_units(vm, &mut out, &units_of(before))?;
         let Some((place, tail)) = after.split_once('}') else {
             rest = after;
             break;
         };
         let index = place.split(',').next().and_then(|index| index.trim().parse::<usize>().ok());
         if let Some(item) = index.and_then(|index| items.get(index)) {
-            out.push_str(&String::from_utf16_lossy(&vm.display(*item)?));
+            let shown = vm.display(*item)?;
+            append_units(vm, &mut out, &shown)?;
         }
         rest = tail;
     }
-    out.push_str(rest);
-    vm.string(&out.replace("''", "'"))
+    append_units(vm, &mut out, &units_of(rest))?;
+    vm.string(&String::from_utf16_lossy(&out).replace("''", "'"))
 }
 
 pub(super) const NATIVES: Natives = &[
@@ -473,9 +544,10 @@ pub(super) const NATIVES: Natives = &[
                     return Ok(Value::Int(0));
                 }
                 let (left, right) = (vm.units(a.this())?, vm.units(a.at(1))?);
+                vm.charge(left.len().min(right.len()) / 16);
                 Ok(Value::of(fold_equal(&left, &right)))
             }),
-            ("hashCode", "", |vm, a| Ok(Value::Int(text_hash(&vm.units(a.this())?)))),
+            ("hashCode", "", |vm, a| hash_of(vm, a.this()).map(Value::Int)),
             ("toString", "", |_, a| Ok(a.value(0))),
             ("intern", "", |vm, a| {
                 let units = vm.units(a.this())?;
@@ -483,11 +555,13 @@ pub(super) const NATIVES: Natives = &[
             }),
             ("compareTo", "", |vm, a| {
                 let (left, right) = (vm.units(a.this())?, wanted(vm, a.at(1))?);
+                vm.charge(left.len().min(right.len()) / 16);
                 Ok(Value::Int(compare(&left, &right)))
             }),
             ("compareToIgnoreCase", "", |vm, a| {
                 let fold = |units: &[u16]| units.iter().map(|unit| lower(*unit)).collect::<Vec<_>>();
                 let (left, right) = (fold(&vm.units(a.this())?), fold(&*wanted(vm, a.at(1))?));
+                vm.charge((left.len() + right.len()) / 16);
                 Ok(Value::Int(compare(&left, &right)))
             }),
             ("indexOf", "", |vm, a| {
@@ -500,9 +574,14 @@ pub(super) const NATIVES: Natives = &[
             }),
             ("startsWith", "", |vm, a| {
                 let (text, start) = (vm.units(a.this())?, wanted(vm, a.at(1))?);
+                vm.charge(start.len() / 16);
                 Ok(Value::of(usize::try_from(a.int(2)).ok().and_then(|from| text.get(from..)).is_some_and(|rest| rest.starts_with(&start))))
             }),
-            ("endsWith", "", |vm, a| Ok(Value::of(vm.units(a.this())?.ends_with(&*wanted(vm, a.at(1))?)))),
+            ("endsWith", "", |vm, a| {
+                let (text, end) = (vm.units(a.this())?, wanted(vm, a.at(1))?);
+                vm.charge(end.len() / 16);
+                Ok(Value::of(text.ends_with(&end)))
+            }),
             ("regionMatches", "(Z", |vm, a| region(vm, a, a.flag(1), 2)),
             ("regionMatches", "", |vm, a| region(vm, a, false, 1)),
             ("substring", "", sub_text),
@@ -518,14 +597,16 @@ pub(super) const NATIVES: Natives = &[
                 vm.string_of(units).map(Value::Ref)
             }),
             ("replaceAll", "", |vm, a| {
-                let text = vm.text(a.this())?.replace(&vm.text(a.at(1))?.replace('\\', ""), &vm.text(a.at(2))?);
-                vm.string(&text)
+                let (text, old, new) = (vm.text(a.this())?, vm.text(a.at(1))?.replace('\\', ""), vm.text(a.at(2))?);
+                let text = replaced(vm, &text, &old, &new)?;
+                vm.string_of(text).map(Value::Ref)
             }),
             ("split", "", split),
             ("toLowerCase", "", |vm, a| change_case(vm, a.this(), lower)),
             ("toUpperCase", "", |vm, a| change_case(vm, a.this(), upper)),
             ("trim", "", |vm, a| {
                 let units = vm.units(a.this())?;
+                vm.charge(units.len() / 16);
                 let start = units.iter().position(|unit| *unit > 32).unwrap_or(units.len());
                 let end = units.iter().rposition(|unit| *unit > 32).map(|at| at + 1).unwrap_or(start);
                 vm.string_of(units.get(start..end).unwrap_or_default()).map(Value::Ref)
@@ -590,6 +671,7 @@ pub(super) const NATIVES: Natives = &[
                 Ok(Value::Nothing)
             }),
             ("delete", "", |vm, a| {
+                shift(vm, a.this())?;
                 edit(vm, a, |units| {
                     let range = loose(units.len(), a.int(1), a.int(2))?;
                     units.drain(range);
@@ -597,6 +679,7 @@ pub(super) const NATIVES: Natives = &[
                 })
             }),
             ("deleteCharAt", "", |vm, a| {
+                shift(vm, a.this())?;
                 edit(vm, a, |units| {
                     let range = span(units.len(), a.int(1), 1, Exc::StringIndex)?;
                     units.drain(range);
@@ -605,6 +688,7 @@ pub(super) const NATIVES: Natives = &[
             }),
             ("replace", "", |vm, a| {
                 let text = wanted(vm, a.at(3))?;
+                shift(vm, a.this())?;
                 edit(vm, a, |units| {
                     let range = loose(units.len(), a.int(1), a.int(2))?;
                     units.splice(range, text.iter().copied());
@@ -612,6 +696,7 @@ pub(super) const NATIVES: Natives = &[
                 })
             }),
             ("reverse", "", |vm, a| {
+                shift(vm, a.this())?;
                 edit(vm, a, |units| {
                     units.reverse();
                     Ok(())
@@ -655,11 +740,12 @@ pub(super) const NATIVES: Natives = &[
             ("countTokens", "", |vm, a| {
                 let mut at = vm.field_int(a.this(), "at") as usize;
                 let mut count = 0;
-                while let Some(range) = token(vm, a.this(), at)? {
+                let tokens = tokens(vm, a.this())?;
+                while let Some(range) = tokens.next(at) {
                     at = range.end;
                     count += 1;
                 }
-                vm.charge(at / 4);
+                vm.charge(tokens.text.len() / 4);
                 Ok(Value::Int(count))
             }),
         ],
@@ -724,37 +810,65 @@ fn set_pattern(vm: &mut Vm, a: &[Value]) -> Outcome {
     Ok(Value::Nothing)
 }
 
-/// The next token at or after a place, without its separators.
-fn token(vm: &Vm, r: Ref, at: usize) -> Outcome<Option<std::ops::Range<usize>>> {
+/// What a tokenizer splits, and where.
+struct Tokens {
+    text: Rc<[u16]>,
+    /// In order, each once.
+    separators: Vec<u16>,
+    returns: bool,
+}
+
+fn tokens(vm: &mut Vm, r: Ref) -> Outcome<Tokens> {
     let text = wanted(vm, vm.field_ref(r, "text"))?;
-    let separators = wanted(vm, vm.field_ref(r, "separators"))?;
-    let returns = vm.field_int(r, "returns") != 0;
-    let mut start = at;
-    if !returns {
-        while text.get(start).is_some_and(|unit| separators.contains(unit)) {
-            start += 1;
+    let mut separators = wanted(vm, vm.field_ref(r, "separators"))?.to_vec();
+    vm.work(separators.len())?;
+    separators.sort_unstable();
+    separators.dedup();
+    Ok(Tokens { text, separators, returns: vm.field_int(r, "returns") != 0 })
+}
+
+impl Tokens {
+    fn splits(&self, unit: u16) -> bool {
+        self.separators.binary_search(&unit).is_ok()
+    }
+
+    /// The next token at or after a place, without its separators.
+    fn next(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        let mut start = at;
+        if !self.returns {
+            while self.text.get(start).is_some_and(|unit| self.splits(*unit)) {
+                start += 1;
+            }
         }
+        let rest = self.text.get(start..).unwrap_or_default();
+        if rest.is_empty() {
+            return None;
+        }
+        let length = match rest.iter().position(|unit| self.splits(*unit)) {
+            Some(0) => 1,
+            Some(length) => length,
+            None => rest.len(),
+        };
+        Some(start..start + length)
     }
-    let rest = text.get(start..).unwrap_or_default();
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    let length = match rest.iter().position(|unit| separators.contains(unit)) {
-        Some(0) => 1,
-        Some(length) => length,
-        None => rest.len(),
-    };
-    Ok(Some(start..start + length))
+}
+
+/// The token a tokenizer is at.
+fn token(vm: &mut Vm, r: Ref) -> Outcome<Option<std::ops::Range<usize>>> {
+    let at = vm.field_int(r, "at") as usize;
+    let tokens = tokens(vm, r)?;
+    let token = tokens.next(at);
+    let end = token.as_ref().map(|range| range.end).unwrap_or(tokens.text.len());
+    vm.work(end.saturating_sub(at) / 4)?;
+    Ok(token)
 }
 
 fn has_token(vm: &mut Vm, a: &[Value]) -> Outcome {
-    let at = vm.field_int(a.this(), "at") as usize;
-    Ok(Value::of(token(vm, a.this(), at)?.is_some()))
+    Ok(Value::of(token(vm, a.this())?.is_some()))
 }
 
 fn next_token(vm: &mut Vm, a: &[Value]) -> Outcome {
-    let at = vm.field_int(a.this(), "at") as usize;
-    let Some(range) = token(vm, a.this(), at)? else { return raise(Exc::NoSuchElement, "") };
+    let Some(range) = token(vm, a.this())? else { return raise(Exc::NoSuchElement, "") };
     vm.set_field(a.this(), "at", Value::Int(range.end as i32));
     let text = vm.units(vm.field_ref(a.this(), "text"))?;
     vm.string_of(text.get(range).unwrap_or_default()).map(Value::Ref)
@@ -768,6 +882,17 @@ pub(super) fn is_comment(line: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_found_where_it_first_and_last_is() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        for (text, wanted) in [("aabaabaaab", "aab"), ("aaaa", "aa"), ("abcabcabd", "abcabd"), ("abab", "bb"), ("ab", "abc"), ("xaaaxaab", "aaab")] {
+            let (text, wanted) = (units(text), units(wanted));
+            let starts: Vec<usize> = (0..text.len()).filter(|at| text[*at..].starts_with(&wanted)).collect();
+            assert_eq!(occurrence(&text, &wanted, false), starts.first().copied());
+            assert_eq!(occurrence(&text, &wanted, true), starts.last().copied());
+        }
+    }
 
     #[test]
     fn numbers_read_as_in_java() {

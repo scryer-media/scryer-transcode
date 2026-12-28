@@ -345,12 +345,53 @@ fn nanoseconds(ticks: u64) -> u64 {
     ticks.saturating_mul(200_000) / 9
 }
 
+/// Why a playlist was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlayListFault {
+    File(FileFault),
+    /// It takes more memory than there is room for.
+    TooLarge,
+}
+
+impl From<FileFault> for PlayListFault {
+    fn from(fault: FileFault) -> Self {
+        PlayListFault::File(fault)
+    }
+}
+
+impl From<Ended> for PlayListFault {
+    fn from(ended: Ended) -> Self {
+        PlayListFault::File(ended.into())
+    }
+}
+
+impl PlayItem {
+    /// Memory it holds, about.
+    fn bytes(&self) -> usize {
+        let languages: usize = self.audio.iter().chain(&self.subtitles).chain(self.entries.iter().map(|entry| &entry.language)).map(String::capacity).sum();
+        size_of::<PlayItem>()
+            + (self.audio.capacity() + self.subtitles.capacity()) * size_of::<String>()
+            + self.entries.capacity() * size_of::<StreamEntry>()
+            + languages
+    }
+}
+
 impl PlayList {
-    pub fn parse(data: &[u8]) -> Result<PlayList, FileFault> {
+    /// Memory it holds, about.
+    pub fn bytes(&self) -> u64 {
+        let items: usize = self.items.iter().map(PlayItem::bytes).sum();
+        (size_of::<PlayList>() + items + self.marks.capacity() * size_of::<PlayMark>()) as u64
+    }
+
+    /// Reads a playlist that takes up to `room` bytes of memory. An item
+    /// lists a stream in two bytes of the file, so that is counted as the
+    /// items are read.
+    pub fn parse(data: &[u8], room: u64) -> Result<PlayList, PlayListFault> {
         let mut head = Reader::new(data);
         if head.take(4)? != b"MPLS" {
-            return Err(FileFault::Signature);
+            return Err(FileFault::Signature.into());
         }
+        let mut taken = 0u64;
         head.skip(4)?;
         let (list, marks) = (head.u32()? as usize, head.u32()? as usize);
         let mut items = Reader::at(data, list)?;
@@ -361,6 +402,10 @@ impl PlayList {
         for _ in 0..count {
             let length = usize::from(items.u16()?);
             let item = play_item(items.take(length)?, playlist.duration)?;
+            taken = taken.saturating_add(item.bytes() as u64);
+            if taken > room {
+                return Err(PlayListFault::TooLarge);
+            }
             playlist.duration = playlist.duration.saturating_add(item.duration);
             playlist.items.push(item);
         }

@@ -741,7 +741,7 @@ struct Walk<'a> {
 
 /// Memory a copy of a run takes on its own.
 fn weight(machine: &Machine) -> u64 {
-    machine.vm().heap.bytes().saturating_add(machine.vm().player.screen.bytes() as u64).saturating_add(1 << 20)
+    machine.vm().heap.copied_bytes().saturating_add(machine.vm().player.screen.bytes() as u64).saturating_add(1 << 20)
 }
 
 /// What one key did.

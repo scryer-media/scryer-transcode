@@ -1,6 +1,7 @@
 //! Runs small programs assembled here on discs made in memory.
 
 mod assemble;
+mod bounds;
 mod drawing;
 mod events;
 mod layout;

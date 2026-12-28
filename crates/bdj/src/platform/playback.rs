@@ -10,7 +10,7 @@ use crate::record::{Rect, StreamKind};
 use crate::vm::flow::{Exc, Outcome, raise};
 use crate::vm::heap::Payload;
 use crate::vm::value::{Arguments, NULL, Ref, Value};
-use crate::vm::{MS, Vm};
+use crate::vm::{MAX_NATIVE_DEPTH, MS, Vm};
 
 const UNBOUNDED: i64 = i64::MAX;
 const UNKNOWN: i64 = i64::MAX - 1;
@@ -384,17 +384,21 @@ const LOCATOR: &[(&str, &str, NativeFn)] = &[
 ];
 
 /// The text of a media locator, disc locator, URL or data source.
-fn locator_text(vm: &Vm, r: Ref) -> Outcome<String> {
-    if r.is_null() {
-        return raise(Exc::NullPointer, "");
+fn locator_text(vm: &Vm, mut r: Ref) -> Outcome<String> {
+    // The locator of a data source can be a data source, or itself.
+    for _ in 0..MAX_NATIVE_DEPTH {
+        if r.is_null() {
+            return raise(Exc::NullPointer, "");
+        }
+        if vm.is_instance(r, "java/net/URL") {
+            return url_text(vm, r);
+        }
+        if !vm.is_instance(r, "javax/media/protocol/DataSource") {
+            return Ok(vm.text_or_empty(vm.field_ref(r, "text")));
+        }
+        r = vm.field_ref(r, "locator");
     }
-    if vm.is_instance(r, "java/net/URL") {
-        return url_text(vm, r);
-    }
-    if vm.is_instance(r, "javax/media/protocol/DataSource") {
-        return locator_text(vm, vm.field_ref(r, "locator"));
-    }
-    Ok(vm.text_or_empty(vm.field_ref(r, "text")))
+    raise(Exc::IllegalArgument, "locator")
 }
 
 /// Makes a player for what a locator names.
@@ -487,6 +491,9 @@ const CONTROLLER: &[(&str, &str, NativeFn)] = &[
         if listener.is_null() {
             return raise(Exc::NullPointer, "");
         }
+        let known = vm.media_player(id)?.listeners.len();
+        vm.work(known / 4)?;
+        vm.grow(size_of::<Ref>())?;
         let listeners = &mut vm.media_player(id)?.listeners;
         listeners.retain(|other| *other != listener);
         listeners.push(listener);
@@ -562,6 +569,11 @@ fn watch(vm: &mut Vm, a: &[Value], watch: Watch, add: bool) -> Outcome {
     let (id, listener) = (vm.player_of(a.this())?, a.at(1));
     if listener.is_null() {
         return Ok(Value::Nothing);
+    }
+    let known = vm.media_player(id)?.watchers.len();
+    vm.work(known / 4)?;
+    if add {
+        vm.grow(size_of::<(Watch, Ref)>())?;
     }
     let watchers = &mut vm.media_player(id)?.watchers;
     watchers.retain(|other| *other != (watch, listener));
