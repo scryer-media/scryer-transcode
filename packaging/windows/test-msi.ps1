@@ -12,13 +12,16 @@ refuses to start where one is. It checks:
   start mode and the MSI recorded as the owner of the installation;
 - an upgrade keeps the recorded start mode, a mode on the command line wins
   over it, and a build without service mode falls back to user;
+- another build of the installed version replaces every program file, the tray
+  with its unchanged file version among them, and leaves one installation;
 - an uninstall removes the programs, the shortcut and both recorded values,
   and leaves files it did not install and the user's folders alone; it asks the
   tray to take back its start at sign-in, an upgrade does not, and a missing
   tray does not fail it.
 
-MsiPath is the MSI to test. The two older versions it upgrades from are built
-here from the same StageDir, with service mode offered.
+MsiPath is the MSI to test. The two older versions it upgrades from, and a
+second build of the newer of them, are built here from StageDir, with service
+mode offered.
 #>
 [CmdletBinding()]
 param(
@@ -90,10 +93,10 @@ function Assert-Owner {
   }
 }
 
-function Assert-Installed {
-  $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force)
+function Assert-Installed([string]$From = $stage) {
+  $files = @(Get-ChildItem -LiteralPath $From -Recurse -File -Force)
   foreach ($file in $files) {
-    $copy = Join-Path $installed $file.FullName.Substring($stage.Length + 1)
+    $copy = Join-Path $installed $file.FullName.Substring($From.Length + 1)
     if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
       throw "$copy is not the staged file."
     }
@@ -118,6 +121,20 @@ $older = Join-Path $work "older.msi"
 $newer = Join-Path $work "newer.msi"
 & "$PSScriptRoot\build-msi.ps1" -StageDir $stage -Version "0.0.1" -OutputPath $older -ServiceModeAvailable
 & "$PSScriptRoot\build-msi.ps1" -StageDir $stage -Version "0.0.2" -OutputPath $newer -ServiceModeAvailable
+
+# Another build of the newer version: its tray has the same file version and
+# other bytes.
+$rebuilt = Join-Path $work "rebuilt.msi"
+$rebuiltStage = Join-Path $work "rebuilt-stage"
+Copy-Item -LiteralPath $stage -Destination $rebuiltStage -Recurse -Force
+$rebuiltTray = Join-Path $rebuiltStage "scryer-transcode-tray.exe"
+$trayVersion = (Get-Item -LiteralPath $rebuiltTray).VersionInfo.FileVersionRaw
+$tray = [System.IO.File]::Open($rebuiltTray, [System.IO.FileMode]::Append)
+try { $tray.Write([byte[]](1, 2, 3, 4), 0, 4) } finally { $tray.Dispose() }
+if (-not $trayVersion -or (Get-Item -LiteralPath $rebuiltTray).VersionInfo.FileVersionRaw -ne $trayVersion) {
+  throw "The rebuilt tray does not carry the staged tray's file version."
+}
+& "$PSScriptRoot\build-msi.ps1" -StageDir $rebuiltStage -Version "0.0.2" -OutputPath $rebuilt -ServiceModeAvailable
 
 # Refusals.
 Assert-ExitCode "refuse-unknown-mode" $installFailure @("/i", "`"$release`"", "STARTMODE=both")
@@ -163,7 +180,14 @@ Remove-Item -LiteralPath $installed
 Assert-ExitCode "install-service-again" $success @("/i", "`"$older`"", "STARTMODE=service")
 Assert-ExitCode "upgrade-to-user" $success @("/i", "`"$newer`"", "STARTMODE=user")
 Assert-StartMode "user"
-Assert-ExitCode "uninstall-newer" $success @("/x", "`"$newer`"")
+Assert-Installed
+
+# Another build of the same version takes the installed one's place.
+Assert-ExitCode "replace-same-version" $success @("/i", "`"$rebuilt`"")
+Assert-CleanupRan "replace-same-version" $false
+Assert-StartMode "user"
+Assert-Installed $rebuiltStage
+Assert-ExitCode "uninstall-rebuilt" $success @("/x", "`"$rebuilt`"")
 Assert-NotInstalled
 Assert-ExitCode "install-default" $success @("/i", "`"$release`"")
 Assert-StartMode "user"
