@@ -1019,6 +1019,16 @@ pub struct PassReport {
     /// the pass ended before the disc was looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<crate::clip_ranges::RangeResult>,
+    /// With a pass that ran: the number of the last status the worker
+    /// gathered before it let the run go. A [`Status`](crate::checkin::Status)
+    /// numbered at or below it may still show the run, whenever it arrives,
+    /// and says nothing of what the worker holds after this report. One
+    /// numbered above it shows the run only while work of the pass lingers.
+    /// 0 for a pass that did not start and from an older worker, so that
+    /// every status is taken as a later one; a core built before it ignores
+    /// it.
+    #[serde(default)]
+    pub last_status: crate::checkin::StatusSeq,
 }
 
 /// Most stream ids [`PassReport::carried`] holds.
@@ -2179,7 +2189,24 @@ mod tests {
             phases: vec![],
             early_previews: None,
             evidence: None,
+            last_status: Default::default(),
         }
+    }
+
+    /// The number of the last status that may show the run travels in the
+    /// report; without one, every numbered status is a later one.
+    #[test]
+    fn the_last_status_of_a_run_travels_in_the_report() {
+        use crate::checkin::StatusSeq;
+        let mut r = report("");
+        r.last_status = StatusSeq(7);
+        let sent = r.encode().unwrap();
+        assert_eq!(PassReport::decode(&sent).unwrap(), r);
+        let mut wire: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(wire["last_status"], 7);
+        wire.as_object_mut().unwrap().remove("last_status");
+        let older = PassReport::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert!(older.last_status < StatusSeq::default().next());
     }
 
     /// What failed in a navigation read travels in its own field; a report

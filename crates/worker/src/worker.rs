@@ -48,8 +48,8 @@ use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
 use scryer_transcode_link::checkin::{
-    self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, WriteFailure,
-    WriteTest,
+    self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, StatusSeq,
+    WriteFailure, WriteTest,
 };
 use scryer_transcode_link::chunks::Resume;
 use scryer_transcode_link::control::RefusalCode;
@@ -302,6 +302,7 @@ fn unfinished(end: PassEnd) -> PassReport {
         phases: vec![],
         early_previews: None,
         evidence: None,
+        last_status: Default::default(),
     }
 }
 
@@ -391,6 +392,8 @@ impl Stuck {
 struct HeldJobs {
     by_resource: BTreeMap<String, Arc<HeldJob>>,
     resource_of: HashMap<String, String>,
+    /// The number of the last status gathered.
+    last_status: StatusSeq,
 }
 
 impl HeldJobs {
@@ -410,7 +413,10 @@ impl HeldJobs {
         true
     }
 
-    fn states(&self) -> (JobState, Vec<JobState>) {
+    /// The number of a new status and the jobs it shows: the encoder's and
+    /// all of them.
+    fn next_status(&mut self) -> (StatusSeq, JobState, Vec<JobState>) {
+        self.last_status = self.last_status.next();
         let mut encoder = JobState::Idle;
         let mut jobs = Vec::with_capacity(self.by_resource.len());
         for (resource, h) in &self.by_resource {
@@ -420,7 +426,7 @@ impl HeldJobs {
             }
             jobs.push(state);
         }
-        (encoder, jobs)
+        (self.last_status, encoder, jobs)
     }
 }
 
@@ -911,13 +917,14 @@ impl Worker {
         let probes_age_s = f.probed_at.map(|at| at.elapsed().as_secs());
         drop(f);
         let spill_bytes = self.caches.locked().values().map(|c| c.spill_bytes()).sum();
-        let (job, jobs) = self.held.locked().states();
+        let (seq, job, jobs) = self.held.locked().next_status();
         let (parked_jobs, parked_total) = {
             let l = self.ledger.locked();
             (l.parked_jobs(), l.parked_total)
         };
         Status {
             checkin_rev: self.rev.load(Ordering::SeqCst),
+            seq,
             uptime_s: self.started.elapsed().as_secs(),
             memory_available_bytes: memory,
             scratch: ScratchStatus {
@@ -2328,6 +2335,7 @@ impl Worker {
                 phases: vec![],
                 early_previews: None,
                 evidence: None,
+                last_status: Default::default(),
             },
         };
         let stuck = h.stuck.locked().take();
@@ -2351,6 +2359,9 @@ impl Worker {
         if lingering.is_none() {
             self.finish_run(&h);
         }
+        // Read after the run was let go: no later status shows it, unless
+        // work of the pass lingers.
+        report.last_status = self.held.locked().last_status;
         if report.end == PassEnd::PassWorkerPanicked {
             // Publish the new parked and held sets together after cleanup.
             self.rev.fetch_add(1, Ordering::SeqCst);
@@ -2544,6 +2555,7 @@ impl Worker {
             phases: vec![],
             early_previews: None,
             evidence: None,
+            last_status: Default::default(),
         }
     }
 
