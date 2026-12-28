@@ -578,3 +578,48 @@ async fn another_file_at_a_mapped_sources_path_fails_the_mapped_read() {
     stop.cancel();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A local log the test can read.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(unix)]
+impl std::io::Write for Written {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.locked().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A scratch root its group can write to is used: the log says so once, and
+/// the health names it without holding jobs back. One that is the worker's
+/// alone is not spoken of.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scratch_root_its_group_can_write_is_used_with_one_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, warned) in [(0o770, true), (0o1770, false), (0o700, false)] {
+        let dir = crate::testutil::temp("group-scratch");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(mode)).unwrap();
+        let (written, stop) = (Written::default(), CancellationToken::new());
+        let log = Logger::new(Level::Warn, Some(Box::new(written.clone())));
+        let cfg = WorkerConfig::new(dir.join("state"), scratch, dir.join("missing-ffmpeg"));
+        let worker = Worker::new(cfg, log.clone(), stop.clone()).await.unwrap();
+        for _ in 0..2 {
+            let health = worker.status().await.health;
+            assert_eq!(health.iter().any(|p| p.code == ProblemCode::ScratchGroupWritable), warned, "{mode:o}");
+        }
+        assert!(worker.blocking_problems().await.iter().all(|p| p.code != ProblemCode::ScratchGroupWritable));
+        assert!(tokio::task::spawn_blocking(move || log.flush_local(REAL_BOUND)).await.unwrap());
+        let text = String::from_utf8(written.0.locked().clone()).unwrap();
+        assert_eq!(text.matches("the group of the scratch folder").count(), usize::from(warned), "{mode:o}: {text}");
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

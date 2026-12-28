@@ -510,6 +510,8 @@ pub struct Worker {
     /// The spellings of the operator's scratch root; a mapped source inside
     /// it is never read.
     scratch_roots: Vec<PathBuf>,
+    /// As its root was at the start ([`crate::fsx::WorkDir`]).
+    scratch_group_writable: bool,
     _scratch_lock: std::fs::File,
 }
 
@@ -684,7 +686,8 @@ impl Worker {
     pub async fn new(mut cfg: WorkerConfig, log: Logger, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
         let root = cfg.scratch.clone();
         let operator_root = root.clone();
-        cfg.scratch = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context(StartFailure::ScratchUnusable)?;
+        let work = tokio::task::spawn_blocking(move || work_dir(&root)).await?.context(StartFailure::ScratchUnusable)?;
+        cfg.scratch = work.path;
         // Every spelling of the operator's scratch root, which holds the
         // worker's folder: a mapped source inside it is refused.
         let mut scratch_roots = Vec::new();
@@ -717,6 +720,12 @@ impl Worker {
                 log.add_scratch_root(plain);
             }
             log.add_scratch_root(&c);
+        }
+        if work.group_writable {
+            log.warn(
+                "worker::scratch",
+                "the group of the scratch folder can write to it, so its members can replace the worker's files; it is used as it is. Take the group's write permission away, or set the sticky bit, to end this warning",
+            );
         }
         // Run folders of a previous process of this worker; this process
         // holds the lock, so nothing uses them. Spill is kept for a job the
@@ -814,6 +823,7 @@ impl Worker {
             control: control::Control::new(paused),
             shutdown,
             scratch_roots,
+            scratch_group_writable: work.group_writable,
             _scratch_lock: lock,
         });
         match &me.inventory {
@@ -873,6 +883,7 @@ impl Worker {
             write_failure: f.write_failure,
             free_bytes: free,
             floor_bytes: self.cfg.scratch_floor_bytes,
+            scratch_group_writable: self.scratch_group_writable,
             clock: *self.clock.locked(),
             source_guard_failed: !self.loopback.guard_ok(),
             probing: f.probed_at.is_none(),

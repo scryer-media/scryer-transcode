@@ -162,28 +162,69 @@ impl HeldDir {
     }
 }
 
+/// Who besides the owner of a folder can rename or replace what others put
+/// in it.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replaceable {
+    ByNobody,
+    ByGroup,
+    ByEveryone,
+}
+
+#[cfg(any(unix, test))]
+impl Replaceable {
+    /// For a folder with these Unix mode bits.
+    fn of(mode: u32) -> Self {
+        if mode & 0o1000 != 0 {
+            Self::ByNobody
+        } else if mode & 0o002 != 0 {
+            Self::ByEveryone
+        } else if mode & 0o020 != 0 {
+            Self::ByGroup
+        } else {
+            Self::ByNobody
+        }
+    }
+}
+
+/// The worker's folder ([`work_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDir {
+    pub path: PathBuf,
+    /// The root's group may write to it and it has no sticky bit: a member
+    /// can replace this folder. Known on Unix only; the root's access list
+    /// is not read on Windows.
+    pub group_writable: bool,
+}
+
 /// The worker's folder inside the operator's scratch `root`, created and
 /// made private. The root itself is created when missing but never
 /// re-permissioned. A root other users may write to is used only when it
 /// has the sticky bit (so nobody else can rename or replace this folder);
-/// either way the folder must be this user's own.
-pub fn work_dir(root: &Path) -> io::Result<PathBuf> {
+/// one only its group may write to is used without it too, and
+/// [`WorkDir::group_writable`] says so. Either way the folder must be this
+/// user's own.
+pub fn work_dir(root: &Path) -> io::Result<WorkDir> {
     std::fs::create_dir_all(root)?;
     let m = std::fs::metadata(root)?;
     if !m.is_dir() {
         return Err(refused(root, "not a folder"));
     }
     #[cfg(unix)]
-    {
+    let group_writable = {
         use std::os::unix::fs::PermissionsExt;
-        let mode = m.permissions().mode();
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-            return Err(refused(root, "writable by every user without the sticky bit"));
+        match Replaceable::of(m.permissions().mode()) {
+            Replaceable::ByNobody => false,
+            Replaceable::ByGroup => true,
+            Replaceable::ByEveryone => return Err(refused(root, "writable by every user without the sticky bit")),
         }
-    }
-    let dir = root.join(WORK_DIR);
-    private_dir(&dir)?;
-    Ok(dir)
+    };
+    #[cfg(not(unix))]
+    let group_writable = false;
+    let path = root.join(WORK_DIR);
+    private_dir(&path)?;
+    Ok(WorkDir { path, group_writable })
 }
 
 #[cfg(unix)]
@@ -469,6 +510,23 @@ mod tests {
     use super::*;
     use crate::testutil::temp;
 
+    #[test]
+    fn who_can_replace_a_folder_in_a_root_follows_its_mode() {
+        for (mode, by) in [
+            (0o700, Replaceable::ByNobody),
+            (0o755, Replaceable::ByNobody),
+            (0o770, Replaceable::ByGroup),
+            (0o775, Replaceable::ByGroup),
+            (0o2775, Replaceable::ByGroup),
+            (0o777, Replaceable::ByEveryone),
+            (0o702, Replaceable::ByEveryone),
+            (0o1770, Replaceable::ByNobody),
+            (0o1777, Replaceable::ByNobody),
+        ] {
+            assert_eq!(Replaceable::of(mode), by, "{mode:o}");
+        }
+    }
+
     /// The folder's DACL is protected and names only this user and SYSTEM
     /// (read back with `icacls`); files in it inherit that; a junction is
     /// refused and its target left alone.
@@ -481,7 +539,7 @@ mod tests {
         };
         let d = temp("fsx-win");
         let root = d.join("root");
-        let w = work_dir(&root).unwrap();
+        let w = work_dir(&root).unwrap().path;
         assert_eq!(w, root.join(WORK_DIR));
         write_private(&w.join("f"), b"x").unwrap();
         let user = std::env::var("USERNAME").unwrap().to_lowercase();
@@ -626,15 +684,20 @@ mod tests {
         let root = d.join("root");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let w = work_dir(&root).unwrap();
+        let WorkDir { path: w, group_writable } = work_dir(&root).unwrap();
         assert_eq!(w, root.join(WORK_DIR));
+        assert!(!group_writable);
         assert_eq!(mode(&root), 0o750);
         assert_eq!(mode(&w), 0o700);
+        // Writable by its group: used as it is, and said.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(work_dir(&root).unwrap(), WorkDir { path: w.clone(), group_writable: true });
+        assert_eq!(mode(&root), 0o770);
         // Writable by all without the sticky bit: refused; with it: used.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(work_dir(&root).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o1777)).unwrap();
-        work_dir(&root).unwrap();
+        assert!(!work_dir(&root).unwrap().group_writable);
         assert_eq!(mode(&root), 0o1777);
         // The worker's folder replaced by a link: refused.
         std::fs::remove_dir(&w).unwrap();

@@ -487,6 +487,7 @@ pub enum ProblemCode {
     FfmpegTooOld,
     Probing,
     Paused,
+    ScratchGroupWritable,
     Other(String),
 }
 
@@ -518,6 +519,11 @@ pub mod codes {
     /// it already holds goes on, passes pushed for it included. A core built
     /// before this code ignores it; the worker refuses the jobs it is sent.
     pub const PAUSED: &str = "WORKER_PAUSED";
+    /// The group of the operator's scratch root can write to it, and it has
+    /// no sticky bit: a member can replace the worker's folder in it. A
+    /// warning: the worker uses the root and takes jobs. A core built before
+    /// this code keeps it as unknown.
+    pub const SCRATCH_GROUP_WRITABLE: &str = "WORKER_SCRATCH_GROUP_WRITABLE";
     pub const ALL: &[&str] = &[
         SCRATCH_NOT_WRITABLE,
         SCRATCH_BELOW_FLOOR,
@@ -529,6 +535,7 @@ pub mod codes {
         FFMPEG_TOO_OLD,
         PROBING,
         PAUSED,
+        SCRATCH_GROUP_WRITABLE,
     ];
 }
 
@@ -544,6 +551,7 @@ impl ProblemCode {
         Self::FfmpegTooOld,
         Self::Probing,
         Self::Paused,
+        Self::ScratchGroupWritable,
     ];
 
     pub fn code(&self) -> &str {
@@ -558,6 +566,7 @@ impl ProblemCode {
             Self::FfmpegTooOld => codes::FFMPEG_TOO_OLD,
             Self::Probing => codes::PROBING,
             Self::Paused => codes::PAUSED,
+            Self::ScratchGroupWritable => codes::SCRATCH_GROUP_WRITABLE,
             Self::Other(c) => c,
         }
     }
@@ -575,7 +584,7 @@ impl ProblemCode {
     /// pass with it; [`Self::Paused`] alone lets the passes of a job it
     /// already holds go on.
     pub fn blocks_jobs(&self) -> bool {
-        !matches!(self, Self::ClockSkew | Self::Other(_))
+        !matches!(self, Self::ClockSkew | Self::ScratchGroupWritable | Self::Other(_))
     }
 }
 
@@ -642,6 +651,8 @@ pub struct HealthInputs {
     pub write_failure: Option<WriteFailure>,
     pub free_bytes: Option<u64>,
     pub floor_bytes: u64,
+    /// The scratch root's group can replace the worker's folder in it.
+    pub scratch_group_writable: bool,
     /// The handshake's clock reading, when there was one.
     pub clock: Option<ClockReading>,
     /// The loopback peer check failed its self-test.
@@ -670,6 +681,9 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
         && free < i.floor_bytes
     {
         out.push(Problem { free_bytes: Some(free), floor_bytes: Some(i.floor_bytes), ..Problem::new(ProblemCode::ScratchBelowFloor) });
+    }
+    if i.scratch_group_writable {
+        out.push(Problem::new(ProblemCode::ScratchGroupWritable));
     }
     if !i.probing {
         if i.ffmpeg_found && !i.ffmpeg_release.is_some_and(FfmpegRelease::meets_floor) {
@@ -2103,6 +2117,13 @@ pub(crate) mod tests {
         assert_eq!(codes_of(&HealthInputs { paused: true, free_bytes: Some(99), ..healthy() }), [ProblemCode::ScratchBelowFloor, ProblemCode::Paused]);
         assert!(ProblemCode::Paused.blocks_jobs());
         assert_eq!(ProblemCode::Paused.code(), "WORKER_PAUSED");
+    }
+
+    #[test]
+    fn a_scratch_root_its_group_can_write_is_a_warning() {
+        assert_eq!(codes_of(&HealthInputs { scratch_group_writable: true, ..healthy() }), [ProblemCode::ScratchGroupWritable]);
+        assert!(!ProblemCode::ScratchGroupWritable.blocks_jobs());
+        assert_eq!(ProblemCode::ScratchGroupWritable.code(), "WORKER_SCRATCH_GROUP_WRITABLE");
     }
 
     #[test]
