@@ -13,10 +13,9 @@
 #
 # Copies ffmpeg unchanged, the VA drivers (Mesa's as links to its
 # libgallium), the Quick Sync runtime where it was built, RADV and the
-# Vulkan loader, then every shared library they need, found from their
-# DT_NEEDED entries: from PREFIX/lib when built here, otherwise from the
-# build stage's Debian system folder unless the base image has it. Each
-# library is copied under its SONAME as a plain file and stripped. No
+# Vulkan loader, then every shared library they need (needed.sh, beside
+# this script): from PREFIX/lib when built here, otherwise from the build
+# stage's Debian system folder unless the base image has it. No
 # headers, static archives, pkg-config files, CMake files or tools. The
 # licence files of every source with code in the image go to
 # /usr/share/licenses/<name>, and so does the copyright file of each Debian
@@ -25,17 +24,10 @@
 set -eu
 
 prefix=$1 ffmpeg=$2 base=$3 stage=$4 src_dir=$5
-multiarch=/usr/lib/$(uname -m)-linux-gnu
+. "$(dirname "$0")/needed.sh"
 
 [ -d "$stage" ] && [ -z "$(ls -A "$stage")" ] || { echo "$stage must be an empty folder" >&2; exit 1; }
-mkdir -p "$stage$prefix/bin" "$stage$prefix/lib/dri" "$stage$multiarch"
-
-copy_elf() {
-    # copy_elf SOURCE DEST: dereferenced, stripped, read-only for all.
-    cp -L "$1" "$2"
-    strip --strip-unneeded "$2"
-    chmod 0644 "$2"
-}
+mkdir -p "$stage$prefix/bin" "$stage$prefix/lib/dri"
 
 # ffmpeg is the released file, byte for byte.
 cp "$ffmpeg" "$stage$prefix/bin/ffmpeg"
@@ -82,38 +74,9 @@ cp "$prefix"/share/vulkan/icd.d/radeon_icd.*.json "$stage$prefix/share/vulkan/ic
 cp "$prefix/share/libdrm/amdgpu.ids" "$stage$prefix/share/libdrm/"
 chmod 0644 "$stage$prefix"/share/vulkan/icd.d/* "$stage$prefix/share/libdrm/amdgpu.ids"
 
-# DT_NEEDED closure.
-queue=$roots
-seen=" "
-while [ -n "$queue" ]; do
-    next=
-    for obj in $queue; do
-        for lib in $(objdump -p "$obj" | awk '$1 == "NEEDED" { print $2 }'); do
-            case "$seen" in *" $lib "*) continue ;; esac
-            seen="$seen$lib "
-            if [ -e "$prefix/lib/$lib" ]; then
-                dest="$stage$prefix/lib/$lib"
-                [ -e "$dest" ] || copy_elf "$prefix/lib/$lib" "$dest"
-            elif [ -e "$base/$lib" ]; then
-                continue
-            elif [ -e "$multiarch/$lib" ]; then
-                dest="$stage$multiarch/$lib"
-                copy_elf "$multiarch/$lib" "$dest"
-                # A library taken from the build stage's Debian comes with
-                # its package's copyright file.
-                pkg=$(dpkg -S "$(readlink -f "$multiarch/$lib")" | head -n 1 | cut -d: -f1)
-                [ -f "/usr/share/doc/$pkg/copyright" ] || { echo "$lib: no copyright file for package $pkg" >&2; exit 1; }
-                mkdir -p "$stage/usr/share/licenses/$pkg"
-                cp "/usr/share/doc/$pkg/copyright" "$stage/usr/share/licenses/$pkg/copyright"
-            else
-                echo "$obj needs $lib, which is nowhere" >&2
-                exit 1
-            fi
-            next="$next $dest"
-        done
-    done
-    queue=$next
-done
+# The libraries all of these need.
+# shellcheck disable=SC2086
+copy_needed "$prefix/lib" "$stage$prefix/lib" "$base" "$stage" $roots
 
 # Licence files of the sources with code in the image: the shipped
 # libraries, and the DirectX GUID archive linked into Mesa's d3d12 driver.

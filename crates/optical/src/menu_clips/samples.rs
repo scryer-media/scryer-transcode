@@ -2,8 +2,8 @@
 //! ([`scryer_transcode_link::early_previews`]), read straight from the disc
 //! before a read has copied anything.
 //!
-//! They are read as the menu's clips are ([`super::helper`]): by the worker's
-//! executable, started again with [`SUBCOMMAND`] and the device, the disc's
+//! They are read as the menu's clips are ([`super::helper`]): by the helper
+//! program, started with [`SUBCOMMAND`] and the device, the disc's
 //! fingerprint, an empty folder, where the start of a decrypted image of the
 //! disc may lie, how many bytes the folder may take, and the library's
 //! candidate paths. It is a process of its own, after the menu's, so a disc

@@ -2,8 +2,8 @@
 //! from the disc and decrypted by MakeMKV's own library, without the rest of
 //! the disc.
 //!
-//! They are read as the menu's clips are ([`super::helper`]): by the worker's
-//! executable, started again with [`SUBCOMMAND`] and the device, the disc's
+//! They are read as the menu's clips are ([`super::helper`]): by the helper
+//! program, started with [`SUBCOMMAND`] and the device, the disc's
 //! fingerprint, a folder of its own and the library's candidate paths. What to
 //! read is a file the worker put in that folder ([`LIST`]).
 //!

@@ -65,22 +65,26 @@ jobs:
         with:
           tool: b3sum
       - run: rustup target add ${{ matrix.target }}
-      - name: Build the worker and its FreeMKV helper
+      - name: Build the worker and its helpers
         run: |
           set -eu
           cargo build --locked --release -p scryer-transcode-worker --target "${{ matrix.target }}"
           cargo build --locked --release -p scryer-optical-freemkv --features library --target "${{ matrix.target }}"
-      - name: Write the helper's third-party notices
+          sh container/makemkv-helper.sh --out built/scryer-optical-makemkv
+      - name: Write the helpers' third-party notices
         run: |
           set -eu
-          cargo metadata --locked --format-version 1 --filter-platform "${{ matrix.target }}" \
+          target="${{ matrix.target }}"
+          cargo metadata --locked --format-version 1 --filter-platform "$target" --filter-platform "${target%musl}gnu" \
             --features scryer-optical-freemkv/library > "$RUNNER_TEMP/metadata.json"
-          python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" \
+            scryer-optical-freemkv scryer-optical-makemkv
       - name: Stage what the image is built from
         run: |
           sh container/prepare.sh --arch "${{ matrix.arch }}" \
             --worker "target/${{ matrix.target }}/release/scryer-transcode-worker" \
             --helper "target/${{ matrix.target }}/release/scryer-optical-freemkv" \
+            --makemkv-helper built/scryer-optical-makemkv \
             --notices "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -93,14 +97,11 @@ jobs:
           # The GPU user space's layers change only with its pins and script.
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
-      - name: Start the worker and ffmpeg from the image
+      - name: Start the worker, ffmpeg and MakeMKV from the image
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           set -eu
           image=scryer-transcode-worker:ci
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-          docker run --rm --network none --read-only \
-            --entrypoint /usr/local/bin/scryer-transcode-worker "$image" --version
-          docker run --rm --network none --read-only \
-            --entrypoint /opt/scryer/bin/ffmpeg "$image" -hide_banner -version
+          sh container/check.sh "$image" "$ARCH"

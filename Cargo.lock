@@ -2088,6 +2088,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scryer-optical-makemkv"
+version = "0.2.5"
+dependencies = [
+ "scryer-transcode-optical",
+]
+
+[[package]]
 name = "scryer-transcode-bdj"
 version = "0.2.5"
 dependencies = [

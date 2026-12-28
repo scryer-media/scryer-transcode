@@ -15,10 +15,11 @@
 //! happens ([`ImageStep`]).
 //!
 //! The library starts `makemkvcon` itself and opening the disc can hang, so
-//! none of it runs in the worker: the worker's executable is started again
-//! as [`helper`] ([`helper::SUBCOMMAND`]) in a process tree of its own,
-//! stopped when its time is up ([`FetchTime`]) and on a stop, and killed when
-//! it does not end by itself or the fetch is dropped. The
+//! none of it runs in the worker: another program, the worker's executable
+//! started again or, on Linux, one beside it ([`program`]), is started as
+//! [`helper`] ([`helper::SUBCOMMAND`]) in a process tree of its own, stopped
+//! when its time is up ([`FetchTime`]) and on a stop, and killed when it does
+//! not end by itself or the fetch is dropped. The
 //! helper opens the device, checks the disc is the one named, finds which
 //! clips the menu opens in the language it is to be drawn in
 //! ([`crate::menu`]) and loads the library
@@ -72,9 +73,11 @@ use crate::reader::makemkv::{ImageRun, MakeMkv};
 
 mod device;
 pub mod helper;
+pub mod program;
 pub mod ranges;
 pub mod samples;
 
+use program::Program;
 use ranges::{RANGES_FOLDER, RangeEvents, RangeFile, RangeTime, RangesEnd, RangesRead};
 use samples::{SAMPLES_FOLDER, Sampled, SamplesEnd, Sampling, sampled};
 
@@ -383,9 +386,9 @@ pub trait MenuClipFetcher: Send + Sync {
 /// [`MenuClipFetcher`] with the installed MakeMKV and the helper.
 #[derive(Clone)]
 pub struct LibraryFetcher {
-    pub makemkv: Arc<MakeMkv>,
-    /// The running worker's own executable.
-    pub worker: PathBuf,
+    makemkv: Arc<MakeMkv>,
+    /// The program that loads the library.
+    program: PathBuf,
 }
 
 impl MenuClipFetcher for LibraryFetcher {
@@ -415,6 +418,12 @@ impl MenuClipFetcher for LibraryFetcher {
 }
 
 impl LibraryFetcher {
+    /// With this system's helper, by `worker`, the running worker's
+    /// executable ([`Program`]).
+    pub fn beside(worker: &Path, makemkv: Arc<MakeMkv>) -> Self {
+        Self { makemkv, program: Program::HERE.path(worker) }
+    }
+
     /// The folder of the installed MakeMKV's programs, the library's paths to
     /// offer the helper, whether there is a registration, and the helper's
     /// environment: the home a read would run with.
@@ -434,11 +443,11 @@ impl LibraryFetcher {
         (offered, registered, env)
     }
 
-    /// The library is looked for where MakeMKV's own build puts it, by file
-    /// metadata only. One that only the system's loader finds is not
+    /// The helper and the library are looked for, the library where MakeMKV's
+    /// own build puts it, by file metadata only. One that only the system's loader finds is not
     /// announced.
     fn reads_ranges_on(&self, supported: bool) -> bool {
-        supported && self.installed().0.iter().any(|library| library.is_absolute() && library.is_file())
+        supported && self.program.is_file() && self.installed().0.iter().any(|library| library.is_absolute() && library.is_file())
     }
 
     fn read_ranges_on(
@@ -467,12 +476,12 @@ impl LibraryFetcher {
         let into = scratch.dir.join(RANGES_FOLDER);
         let first: [OsString; 4] = [ranges::SUBCOMMAND.into(), drive.device.clone().into(), helper::hex(&fingerprint).into(), into.clone().into()];
         let args: Vec<OsString> = first.into_iter().chain(offered.into_iter().map(OsString::from)).collect();
-        let (worker, drive) = (self.worker.clone(), drive.drive.clone());
+        let (program, drive) = (self.program.clone(), drive.drive.clone());
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return RangesEnd::of(RangeOutcome::Stopped);
             }
-            ranges::read(reader_command(&worker, &args, &env, true), Recording::of(&into, &drive), time, &into, files, events, &cancel).await
+            ranges::read(reader_command(&program, &args, &env, true), Recording::of(&into, &drive), time, &into, files, events, &cancel).await
         })
     }
 
@@ -500,12 +509,12 @@ impl LibraryFetcher {
             scratch.room.to_string().into(),
         ];
         let args: Vec<OsString> = first.into_iter().chain(offered.into_iter().map(OsString::from)).collect();
-        let (worker, drive) = (self.worker.clone(), drive.drive.clone());
+        let (program, drive) = (self.program.clone(), drive.drive.clone());
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return SamplesEnd::of(EarlyPreviewFault::Stopped);
             }
-            let mut end = sampled(reader_command(&worker, &args, &env, true), Recording::of(&into, &drive), bound, &into, found, &cancel).await;
+            let mut end = sampled(reader_command(&program, &args, &env, true), Recording::of(&into, &drive), bound, &into, found, &cancel).await;
             if end.ended == Some(EarlyPreviewFault::LibraryMissing) && !registered {
                 end.ended = Some(EarlyPreviewFault::NoRegistration);
             }
@@ -528,10 +537,10 @@ impl LibraryFetcher {
             let offered = offered.iter().map(OsString::from);
             first.iter().cloned().chain([OsString::from(room.to_string()), language.clone()]).chain(offered).collect()
         };
-        let (makemkv, worker, drive) = (self.makemkv.clone(), self.worker.clone(), drive.clone());
+        let (makemkv, program, drive) = (self.makemkv.clone(), self.program.clone(), drive.clone());
         Box::pin(async move {
             let time = FetchTime::start(floor);
-            let help = |room| helped(reader_command(&worker, &args(room), &env, true), Recording::of(&into, &drive.drive), time, &into, &cancel);
+            let help = |room| helped(reader_command(&program, &args(room), &env, true), Recording::of(&into, &drive.drive), time, &into, &cancel);
             let Helped { mut result, mut java, mut told, mut to_fetch, mut said } = help(room).await;
             // What the image takes of the room beside the files.
             let mut imaged = 0;
@@ -1175,7 +1184,7 @@ mod tests {
         std::fs::create_dir_all(&settings).unwrap();
         std::fs::write(settings.join("settings.conf"), "app_Key = \"synthetic-fixture\"\n").unwrap();
         let makemkv = MakeMkv { executable: dir.join("bin/makemkvcon"), home: Some(dir.join("home")), stated_registered: true, keyed: KeyHome::default() };
-        LibraryFetcher { makemkv: Arc::new(makemkv), worker }
+        LibraryFetcher { makemkv: Arc::new(makemkv), program: worker }
     }
 
     /// The disc a stand-in is asked for, with nobody told of an image.
@@ -1515,7 +1524,7 @@ mod tests {
         let (dir, worker) = stand_in("ranges-refused", "touch \"$0.ran\"\n");
         let with = fetcher(&dir, worker);
         let without =
-            LibraryFetcher { makemkv: Arc::new(MakeMkv { home: None, stated_registered: false, ..(*with.makemkv).clone() }), worker: with.worker.clone() };
+            LibraryFetcher { makemkv: Arc::new(MakeMkv { home: None, stated_registered: false, ..(*with.makemkv).clone() }), program: with.program.clone() };
         let stopped = CancellationToken::new();
         stopped.cancel();
         for (by, supported, room, stop, ended) in [
@@ -1702,6 +1711,28 @@ mod tests {
         stopped.cancel();
         assert_eq!(with.fetch_on(true, LONG, &target(), wanted(), scratch(&dir, ROOM), stopped).await.result, Err(FetchEnd::Pass(PassEnd::PassCancelled)));
         assert!(!dir.join("menu-unstarted.sh.ran").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_helper_is_told_of_as_one_that_failed() {
+        let (dir, program) = stand_in("menu-no-helper", "exit 0\n");
+        let with = fetcher(&dir, program);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("lib").join(Install::HERE.library), "a stand-in library").unwrap();
+        assert!(with.reads_ranges_on(true));
+        let gone = LibraryFetcher { program: dir.join("scryer-optical-makemkv"), ..with };
+        assert!(!gone.reads_ranges_on(true));
+
+        let fetched = gone.fetch_on(true, LONG, &target(), wanted(), scratch(&dir, ROOM), CancellationToken::new()).await;
+        assert_eq!(fetched.result, Err(FetchEnd::Fault(MenuClipsFault::HelperFailed)));
+        let (found, _) = mpsc::channel(1);
+        let end = gone.sample_on(true, LONG, &target(), [7; 32], scratch(&dir, ROOM), (found, CancellationToken::new())).await;
+        assert_eq!(end.ended, Some(EarlyPreviewFault::HelperFailed));
+        let events = RangeEvents { read: tokio::sync::watch::channel(0).0, files: mpsc::channel(2).0 };
+        let end = gone.read_ranges_on(true, LONG_READ, &target(), [7; 32], (range_files(), scratch(&dir, 8)), (events, CancellationToken::new())).await;
+        assert_eq!(end.ended, Some(RangeOutcome::HelperFailed));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

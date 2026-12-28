@@ -3,9 +3,9 @@
 //! The core issues it; the worker takes it once. The address is
 //! `host:port` (an IPv6 host in brackets).
 
-use crate::handshake::MAX_TOKEN;
-
 pub const PREFIX: &str = "scryer-tx1";
+/// Largest enrolment token accepted.
+pub const MAX_TOKEN: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enrolment {

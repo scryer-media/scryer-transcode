@@ -1,0 +1,11 @@
+# MakeMKV for the worker image, pinned.
+#
+#   <file> <sha256> <reason>
+#
+# makemkv-fetch.sh downloads each from makemkv.com and fails unless its
+# SHA-256 is the one recorded here. The checksums are those of the release's
+# own list, signed by its publisher:
+# https://www.makemkv.com/download/makemkv-sha-2.1.0.txt
+
+makemkv-bin-2.1.0.tar.gz 4f8b9d23bca6721193faf65be88acfa02513a7a683cb4deaf87cf17170c51b79 makemkvcon as its publisher built it, its data files and its licence
+makemkv-oss-2.1.0.tar.gz 352123e47030b2445817900f4553940935e973490831e5bae10dc724903f3161 source of the libraries and helper programs makemkvcon uses

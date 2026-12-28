@@ -23,7 +23,7 @@ http = { workspace = true }
 # What a title made here is, in the words the core reads of any other file.
 mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
 scryer-transcode-command = { workspace = true }
-scryer-transcode-link = { workspace = true }
+scryer-transcode-link = { workspace = true, features = ["transport"] }
 # Runs and draws a Blu-ray's Java menu.
 scryer-transcode-menu = { workspace = true, features = ["java"] }
 scryer-transcode-optical = { workspace = true }

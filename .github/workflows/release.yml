@@ -7,14 +7,16 @@ name: release
 #
 # Each archive holds the worker, its FreeMKV helper `scryer-optical-freemkv`
 # (built with the `library` feature), LICENSE and THIRD-PARTY-NOTICES.txt,
-# the licences of the crates the helper links for that target, and Scryer's
+# the licences of the crates the helpers link for that target, and Scryer's
 # ffmpeg for the platform in `ffmpeg/`, with its licences and where its source
-# is. That ffmpeg is the release container/ffmpeg-version names, the image's
-# too, verified before it is packed (container/archive.sh). Windows on Arm has
-# no Scryer ffmpeg build, so its archive has none. The manifest
-# `scryer-transcode-worker.json` names every archive with its size, BLAKE3
-# and SHA-256, and the worker's, the helper's and the ffmpeg's size and
-# BLAKE3; it is
+# is. The Linux worker is a static musl build; its archives also hold
+# `scryer-optical-makemkv`, the helper that loads MakeMKV's library, which is
+# linked to glibc (container/makemkv-helper.sh). The archives' ffmpeg is the
+# release container/ffmpeg-version names, the image's too, verified before it
+# is packed (container/archive.sh). Windows on Arm has no Scryer ffmpeg build,
+# so its archive has none. The manifest `scryer-transcode-worker.json` names
+# every archive with its size, BLAKE3 and SHA-256, and the worker's, each
+# helper's and the ffmpeg's size and BLAKE3; it is
 # signed with Sigstore as this workflow at the tag, in
 # `scryer-transcode-worker.json.sigstore.json`. Scryer installs a worker by
 # verifying that bundle against this repository, this workflow file and the
@@ -107,7 +109,7 @@ jobs:
             exit 1
           fi
 
-  # The licences of every crate the helper links, per target, from the
+  # The licences of every crate the helpers link, per target, from the
   # lock file's resolution and each crate's own licence files.
   notices:
     needs: trust
@@ -124,9 +126,16 @@ jobs:
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
                         aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
             mkdir -p "notices/$target"
-            cargo metadata --locked --format-version 1 --filter-platform "$target" \
+            platforms=(--filter-platform "$target")
+            programs=()
+            if [[ $target == *-linux-musl ]]; then
+              platforms+=(--filter-platform "${target%musl}gnu")
+              programs=(scryer-optical-freemkv scryer-optical-makemkv)
+            fi
+            cargo metadata --locked --format-version 1 "${platforms[@]}" \
               --features scryer-optical-freemkv/library > "$RUNNER_TEMP/metadata.json"
-            python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" "notices/$target/THIRD-PARTY-NOTICES.txt"
+            python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" \
+              "notices/$target/THIRD-PARTY-NOTICES.txt" "${programs[@]}"
             test -s "notices/$target/THIRD-PARTY-NOTICES.txt"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -170,7 +179,7 @@ jobs:
           set -eu
           cargo build --locked --release -p scryer-transcode-worker --target "${{ matrix.target }}"
           cargo build --locked --release -p scryer-optical-freemkv --features library --target "${{ matrix.target }}"
-      - name: Keep the two programs
+      - name: Keep the programs
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -180,6 +189,9 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then exe=.exe; fi
           mkdir built
           cp "target/${TARGET}/release/scryer-transcode-worker$exe" "target/${TARGET}/release/scryer-optical-freemkv$exe" built/
+      - name: Build the MakeMKV helper
+        if: contains(matrix.target, 'linux')
+        run: sh container/makemkv-helper.sh --out built/scryer-optical-makemkv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: built-${{ matrix.target }}
@@ -233,8 +245,10 @@ jobs:
           EXE: ${{ matrix.exe }}
         run: |
           set -euo pipefail
+          makemkv=()
+          if [[ $TARGET == *-linux-* ]]; then makemkv=(--makemkv-helper built/scryer-optical-makemkv); fi
           sh container/archive.sh --version "${GITHUB_REF_NAME#v}" --target "$TARGET" \
-            --worker "built/scryer-transcode-worker$EXE" --helper "built/scryer-optical-freemkv$EXE" \
+            --worker "built/scryer-transcode-worker$EXE" --helper "built/scryer-optical-freemkv$EXE" "${makemkv[@]}" \
             --notices "notices/$TARGET/THIRD-PARTY-NOTICES.txt" --out dist | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -324,6 +338,18 @@ jobs:
                 '{ffmpeg: $ffmpeg, ffmpeg_version: $version, ffmpeg_size: $size, ffmpeg_blake3: $blake3}')
               rm -f "$RUNNER_TEMP/shipped-ffmpeg"
             fi
+            # The MakeMKV helper; only the Linux archives have one.
+            makemkv='{}'
+            if [[ $target == *-linux-* ]]; then
+              makemkv_helper=scryer-optical-makemkv
+              tar -xOzf "$archive" "$name/$makemkv_helper" > "$RUNNER_TEMP/$makemkv_helper"
+              test -s "$RUNNER_TEMP/$makemkv_helper"
+              makemkv=$(jq -n --arg helper "$name/$makemkv_helper" \
+                --argjson size "$(stat -c %s "$RUNNER_TEMP/$makemkv_helper")" \
+                --arg blake3 "$(b3sum --no-names "$RUNNER_TEMP/$makemkv_helper")" \
+                '{makemkv_helper: $helper, makemkv_helper_size: $size, makemkv_helper_blake3: $blake3}')
+              rm -f "$RUNNER_TEMP/$makemkv_helper"
+            fi
             "$SYFT" "file:$RUNNER_TEMP/$binary" -o "spdx-json=$name.spdx.json"
             jq -n --arg target "$target" --arg archive "$archive" --arg binary "$name/$binary" \
               --argjson size "$(stat -c %s "$archive")" --arg blake3 "$(b3sum --no-names "$archive")" \
@@ -333,11 +359,11 @@ jobs:
               --arg helper "$name/$helper" \
               --argjson helper_size "$(stat -c %s "$RUNNER_TEMP/$helper")" \
               --arg helper_blake3 "$(b3sum --no-names "$RUNNER_TEMP/$helper")" \
-              --arg notices "$name/$notices" --argjson ffmpeg "$ffmpeg" \
+              --arg notices "$name/$notices" --argjson ffmpeg "$ffmpeg" --argjson makemkv "$makemkv" \
               '{target: $target, archive: $archive, size: $size, blake3: $blake3, sha256: $sha256,
                 binary: $binary, binary_size: $binary_size, binary_blake3: $binary_blake3,
                 helper: $helper, helper_size: $helper_size, helper_blake3: $helper_blake3,
-                notices: $notices} + $ffmpeg' >> "$entries"
+                notices: $notices} + $makemkv + $ffmpeg' >> "$entries"
             rm -f "$RUNNER_TEMP/$binary" "$RUNNER_TEMP/$helper" "$RUNNER_TEMP/$notices"
           done
           jq -s --arg version "$version" --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
@@ -519,7 +545,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INSTALLERS: ${{ needs.prepare.outputs.installers }}
         run: |
-          notes='Download the archive for your worker platform and extract it; it holds the worker, its FreeMKV disc reader and Scryer ffmpeg (GPL-3.0-or-later, licences and source notes in its ffmpeg folder), which the worker finds beside itself. Keep the folder together. The Linux ffmpeg needs glibc 2.28 or later, libva.so.2 and libva-drm.so.2. The Windows on Arm archive ships without ffmpeg: Scryer ffmpeg has no build for it. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode. scryer-transcode-worker.json names each archive with its BLAKE3 and SHA-256 and is signed with Sigstore by this workflow at this tag (scryer-transcode-worker.json.sigstore.json).'
+          notes='Download the archive for your worker platform and extract it; it holds the worker, its disc-reading helpers and Scryer ffmpeg (GPL-3.0-or-later, licences and source notes in its ffmpeg folder), which the worker finds beside itself. Keep the folder together. The Linux ffmpeg needs glibc 2.28 or later, libva.so.2 and libva-drm.so.2; the Linux MakeMKV helper needs glibc 2.28 or later. The Windows on Arm archive ships without ffmpeg: Scryer ffmpeg has no build for it. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode. scryer-transcode-worker.json names each archive with its BLAKE3 and SHA-256 and is signed with Sigstore by this workflow at this tag (scryer-transcode-worker.json.sigstore.json).'
           if [ "$INSTALLERS" = true ]; then
             notes="$notes For a desktop computer, the .msi (Windows x64) and the .dmg (Apple silicon with macOS 26 or later, Intel with macOS 13 or later) install Scryer Transcode, the same worker with a tray and Scryer ffmpeg. The macos-universal.tar.gz is for the app's own updates."
           fi
@@ -575,7 +601,8 @@ jobs:
           name="scryer-transcode-worker-${GITHUB_REF_NAME#v}-$TARGET"
           tar -xzf "dist/$name.tar.gz" -C dist
           sh container/prepare.sh --arch "$ARCH" --worker "dist/$name/scryer-transcode-worker" \
-            --helper "dist/$name/scryer-optical-freemkv" --notices "dist/$name/THIRD-PARTY-NOTICES.txt"
+            --helper "dist/$name/scryer-optical-freemkv" --makemkv-helper "dist/$name/scryer-optical-makemkv" \
+            --notices "dist/$name/THIRD-PARTY-NOTICES.txt"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -603,7 +630,7 @@ jobs:
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
             REVISION=${{ github.sha }}
             JOBS=4
-      - name: Start the worker from the pushed image and keep its digest
+      - name: Start the pushed image's programs and keep its digest
         env:
           ARCH: ${{ matrix.arch }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -611,9 +638,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          docker run --rm --network none --read-only --platform "linux/$ARCH" \
-            --entrypoint /usr/local/bin/scryer-transcode-worker \
-            "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" --version
+          sh container/check.sh "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" "$ARCH"
           mkdir digests
           printf '%s\n' "$DIGEST" > "digests/$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
