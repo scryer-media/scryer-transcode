@@ -3,6 +3,7 @@
 use super::text::{decimal, integer_text, parse_decimal, parse_integer};
 use super::{Natives, Statics, no, nothing, null};
 use crate::classfile::Kind;
+use crate::limits::LimitKind;
 use crate::vm::class::{ClassId, Element, LoaderId, Origin, Target};
 use crate::vm::flow::{Exc, Flow, Invocation, Outcome, Then, raise};
 use crate::vm::heap::Payload;
@@ -31,7 +32,7 @@ pub(super) fn elements(vm: &Vm, array: Ref) -> Outcome<Vec<Ref>> {
 /// A new array of objects of a platform class.
 pub(super) fn object_array(vm: &mut Vm, element: &str, items: Vec<Ref>) -> Outcome<Ref> {
     let class = vm.load(LoaderId(0), element)?;
-    vm.array_size(i32::try_from(items.len()).unwrap_or(i32::MAX))?;
+    vm.array_size(i32::try_from(items.len()).unwrap_or(i32::MAX), size_of::<Ref>())?;
     let class = vm.array_class(class)?;
     vm.allocate(class, Payload::Refs(items))
 }
@@ -100,6 +101,17 @@ pub(super) fn units_of(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
+/// Adds to text that platform code puts together, which ends at the longest
+/// string there can be.
+pub(super) fn append(vm: &mut Vm, text: &mut Vec<u16>, more: &[u16]) -> Outcome<()> {
+    if text.len().saturating_add(more.len()) > vm.limits.string_units {
+        return Err(LimitKind::StringUnits.into());
+    }
+    vm.work(1 + more.len() / 16)?;
+    text.extend_from_slice(more);
+    Ok(())
+}
+
 pub(super) fn text_hash(units: &[u16]) -> i32 {
     units.iter().fold(0i32, |hash, unit| hash.wrapping_mul(31).wrapping_add(i32::from(*unit)))
 }
@@ -153,13 +165,21 @@ pub(super) fn same(vm: &mut Vm, a: Ref, b: Ref) -> Outcome<bool> {
     }
 }
 
+/// The fields a platform class gives an object. What a disc's class below it
+/// adds is not part of the value.
+fn value_fields(vm: &Vm, r: Ref) -> Outcome<Vec<Value>> {
+    let object = vm.object(r)?;
+    let count = vm.class(vm.platform_ancestor(object.class)).fields.len();
+    Ok(object.fields.iter().take(count).copied().collect())
+}
+
 /// `equals` of a platform class that is only its fields.
 pub(super) fn value_equals(vm: &mut Vm, a: &[Value]) -> Outcome {
     let (left, right) = (a.this(), a.at(1));
     if right.is_null() || vm.object(left)?.class != vm.object(right)?.class {
         return Ok(Value::Int(0));
     }
-    let (left, right) = (vm.object(left)?.fields.clone(), vm.object(right)?.fields.clone());
+    let (left, right) = (value_fields(vm, left)?, value_fields(vm, right)?);
     for (x, y) in left.iter().zip(right.iter()) {
         let equal = match (x, y) {
             (Value::Ref(x), Value::Ref(y)) => same(vm, *x, *y)?,
@@ -174,7 +194,7 @@ pub(super) fn value_equals(vm: &mut Vm, a: &[Value]) -> Outcome {
 
 pub(super) fn value_hash(vm: &mut Vm, a: &[Value]) -> Outcome {
     let mut hash = 17i32;
-    for value in vm.object(a.this())?.fields.clone() {
+    for value in value_fields(vm, a.this())? {
         let one = if let Value::Ref(r) = value { hash_of(vm, r)? } else { value_code(value) };
         hash = hash.wrapping_mul(31).wrapping_add(one);
     }

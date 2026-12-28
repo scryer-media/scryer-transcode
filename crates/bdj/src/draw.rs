@@ -174,13 +174,13 @@ pub(crate) struct Item {
 }
 
 impl Item {
-    /// Memory it holds; pieces of one text count it each.
+    /// Memory it holds; pieces of one thing count it each.
     pub fn bytes(&self) -> usize {
         let text = match &*self.drawn {
             Drawn::Text { text, .. } => text.len(),
             Drawn::Image { .. } | Drawn::Fill { .. } => 0,
         };
-        size_of::<Item>() + text
+        size_of::<Item>() + size_of::<Drawn>() + text
     }
 
     /// Whether both are parts of one draw.
@@ -263,8 +263,9 @@ impl Surface {
         self.changes += 1;
     }
 
-    /// Makes an area transparent.
-    pub fn erase(&mut self, area: &Rect) {
+    /// Makes an area transparent. What lies around it is cut into pieces, of
+    /// which the oldest past the limit are dropped.
+    pub fn erase(&mut self, area: &Rect, limit: usize) {
         if area.is_empty() || !self.items.iter().any(|item| !item.seen.meet(area).is_empty()) {
             return;
         }
@@ -280,6 +281,7 @@ impl Surface {
         if self.items.is_empty() {
             self.dropped = 0;
         }
+        self.trim(limit);
         self.changes += 1;
     }
 
@@ -289,7 +291,7 @@ impl Surface {
             return;
         }
         if item.opaque || blend == Blend::Replace {
-            self.erase(&item.seen);
+            self.erase(&item.seen, limit);
         } else {
             // Drawing the same thing twice shows it once.
             self.items.retain(|other| *other != item);
@@ -866,13 +868,24 @@ mod tests {
     }
 
     #[test]
+    fn cutting_holes_makes_no_more_pieces_than_the_limit() {
+        let mut surface = Surface::default();
+        surface.draw(fill(1, Rect::new(0, 0, 1000, 1000)), Blend::Over, 50);
+        for at in 0..100 {
+            surface.erase(&Rect::new(at * 10 + 1, at * 10 + 1, 2, 2), 50);
+            assert!(surface.len() <= 50, "{}", surface.len());
+        }
+        assert!(surface.dropped() > 0);
+    }
+
+    #[test]
     fn dropped_items_are_counted_until_the_surface_is_empty() {
         let mut surface = Surface::default();
         for at in 0..5 {
             surface.draw(fill(1, Rect::new(at * 10, 0, 5, 5)), Blend::Over, 3);
         }
         assert_eq!((surface.len(), surface.dropped()), (3, 2));
-        surface.erase(&Rect::new(0, 0, 100, 100));
+        surface.erase(&Rect::new(0, 0, 100, 100), 3);
         assert_eq!((surface.len(), surface.dropped()), (0, 0));
     }
 }

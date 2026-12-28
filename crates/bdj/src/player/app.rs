@@ -240,8 +240,8 @@ impl Vm {
         }
         self.loaders.push(Loader { path });
         for root in [PERSISTENT_ROOT, BINDING_ROOT] {
-            self.files.make_directories(&format!("{root}/{:x}/{:x}", entry.organization, entry.application));
-            self.files.make_directories(&format!("{root}/{:x}/{}", entry.organization, crate::platform::DISC_ID));
+            self.files.make_directories(&format!("{root}/{:x}/{:x}", entry.organization, entry.application), &self.limits)?;
+            self.files.make_directories(&format!("{root}/{:x}/{}", entry.organization, crate::platform::DISC_ID), &self.limits)?;
         }
         let context = self.make("org/bluray/player/XletContext", &[("app", Value::Int(id.0 as i32))])?;
         self.player.apps.push(App { id, entry, state: AppState::Loaded, xlet: Ref::NULL, context, scene: Ref::NULL, focus: Ref::NULL });
@@ -258,7 +258,7 @@ impl Vm {
         self.player.bindings.retain(|_, (app, _)| *app != id);
         self.player.subscribers.retain(|subscriber| subscriber.app != id);
         if let Some(area) = self.app(id).and_then(|app| self.component(app.scene).ok()).map(|scene| scene.bounds) {
-            self.player.screen.erase(&area);
+            self.player.screen.erase(&area, self.limits.surface_items);
         }
         self.player.apps.retain(|app| app.id != id);
     }

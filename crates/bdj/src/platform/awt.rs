@@ -364,7 +364,8 @@ fn uncover(vm: &mut Vm, r: Ref) -> Outcome<()> {
     if !place.shown {
         return Ok(());
     }
-    vm.player.screen.erase(&place.area);
+    let limit = vm.limits.surface_items;
+    vm.player.screen.erase(&place.area, limit);
     let holder = vm.component(r)?.parent;
     if !holder.is_null() {
         vm.repaint(holder)?;

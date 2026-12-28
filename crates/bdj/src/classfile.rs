@@ -6,6 +6,7 @@
 
 use crate::bytes::{Ended, Reader};
 use crate::error::ClassFault;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub(crate) const ACC_STATIC: u16 = 0x0008;
@@ -79,6 +80,57 @@ pub(crate) struct ClassFile {
     pub fields: Vec<Field>,
     pub methods: Vec<Method>,
     pub pool: Vec<Constant>,
+    /// Memory all of it takes, about.
+    pub bytes: usize,
+}
+
+/// The texts of a constant pool while a class is read. Members share the
+/// text of an entry they all name, and a descriptor is checked once.
+struct Texts<'a> {
+    pool: &'a [Constant],
+    known: BTreeMap<u16, Rc<str>>,
+    /// Whether an entry is the descriptor of a field, or of a method.
+    checked: BTreeMap<(u16, bool), bool>,
+}
+
+impl Texts<'_> {
+    fn text(&mut self, index: u16) -> Result<Rc<str>, ClassFault> {
+        if let Some(text) = self.known.get(&index) {
+            return Ok(text.clone());
+        }
+        let Some(Constant::Text(units)) = self.pool.get(usize::from(index)) else { return Err(ClassFault::PoolIndex) };
+        let decoded = text(units);
+        self.known.insert(index, decoded.clone());
+        Ok(decoded)
+    }
+
+    fn class_name(&mut self, index: u16) -> Result<Rc<str>, ClassFault> {
+        match self.pool.get(usize::from(index)) {
+            Some(Constant::Class(name)) => self.text(*name),
+            _ => Err(ClassFault::PoolIndex),
+        }
+    }
+
+    fn descriptor(&mut self, index: u16, is_method: bool) -> Result<Rc<str>, ClassFault> {
+        let descriptor = self.text(index)?;
+        let is_good = self
+            .checked
+            .entry((index, is_method))
+            .or_insert_with(|| if is_method { Signature::parse(&descriptor).is_some() } else { value_size(&descriptor).is_some() });
+        if *is_good { Ok(descriptor) } else { Err(ClassFault::Descriptor) }
+    }
+
+    fn attribute<'a>(&mut self, reader: &mut Reader<'a>) -> Result<(Rc<str>, Reader<'a>), ClassFault> {
+        // An attribute whose name is damaged is still skipped by its length.
+        let name = self.text(reader.u16()?).unwrap_or_else(|_| "".into());
+        let length = reader.u32()? as usize;
+        Ok((name, Reader::new(reader.take(length)?)))
+    }
+
+    fn bytes(&self) -> usize {
+        let units: usize = self.pool.iter().map(|constant| if let Constant::Text(units) = constant { units.len() * 2 } else { 0 }).sum();
+        size_of_val(self.pool) + units + self.known.values().map(|text| text.len()).sum::<usize>()
+    }
 }
 
 impl From<Ended> for ClassFault {
@@ -116,46 +168,46 @@ impl ClassFile {
             return Err(ClassFault::Version);
         }
         let pool = parse_pool(&mut reader)?;
-        let mut class =
-            ClassFile { access: reader.u16()?, name: "".into(), superclass: None, interfaces: Vec::new(), fields: Vec::new(), methods: Vec::new(), pool };
-        class.name = class.class_name(reader.u16()?)?;
-        let superclass = reader.u16()?;
-        if superclass != 0 {
-            class.superclass = Some(class.class_name(superclass)?);
-        }
+        let mut texts = Texts { pool: &pool, known: BTreeMap::new(), checked: BTreeMap::new() };
+        let access = reader.u16()?;
+        let name = texts.class_name(reader.u16()?)?;
+        let superclass = match reader.u16()? {
+            0 => None,
+            index => Some(texts.class_name(index)?),
+        };
+        let mut interfaces = Vec::new();
         for _ in 0..reader.u16()? {
-            let interface = class.class_name(reader.u16()?)?;
-            class.interfaces.push(interface);
+            interfaces.push(texts.class_name(reader.u16()?)?);
         }
+        let mut fields = Vec::new();
         for _ in 0..reader.u16()? {
-            let (access, name, descriptor) = class.member(&mut reader)?;
+            let (access, name, index) = (reader.u16()?, texts.text(reader.u16()?)?, reader.u16()?);
+            texts.text(index)?;
             let mut constant = None;
             for _ in 0..reader.u16()? {
-                let (attribute, mut body) = class.attribute(&mut reader)?;
+                let (attribute, mut body) = texts.attribute(&mut reader)?;
                 if &*attribute == "ConstantValue" {
                     constant = Some(body.u16()?);
                 }
             }
-            if value_size(&descriptor).is_none() {
-                return Err(ClassFault::Descriptor);
-            }
-            class.fields.push(Field { access, name, descriptor, constant });
+            fields.push(Field { access, name, descriptor: texts.descriptor(index, false)?, constant });
         }
+        let mut methods = Vec::new();
         for _ in 0..reader.u16()? {
-            let (access, name, descriptor) = class.member(&mut reader)?;
+            let (access, name, index) = (reader.u16()?, texts.text(reader.u16()?)?, reader.u16()?);
+            texts.text(index)?;
             let mut body = None;
             for _ in 0..reader.u16()? {
-                let (attribute, mut data) = class.attribute(&mut reader)?;
+                let (attribute, mut data) = texts.attribute(&mut reader)?;
                 if &*attribute == "Code" && body.is_none() {
                     body = Some(parse_body(&mut data)?);
                 }
             }
-            if Signature::parse(&descriptor).is_none() {
-                return Err(ClassFault::Descriptor);
-            }
-            class.methods.push(Method { access, name, descriptor, body });
+            methods.push(Method { access, name, descriptor: texts.descriptor(index, true)?, body });
         }
-        Ok(class)
+        let bodies: usize = methods.iter().filter_map(|method| method.body.as_ref()).map(|body| body.code.len() + size_of_val(&*body.handlers)).sum();
+        let bytes = texts.bytes() + size_of_val(&*fields) + size_of_val(&*methods) + bodies;
+        Ok(ClassFile { access, name, superclass, interfaces, fields, methods, pool, bytes })
     }
 
     pub fn constant(&self, index: u16) -> Option<&Constant> {
@@ -185,17 +237,6 @@ impl ClassFile {
         let Some(Constant::Member { class, name_and_type }) = self.constant(index) else { return Err(ClassFault::PoolIndex) };
         let Some(Constant::NameAndType { name, descriptor }) = self.constant(*name_and_type) else { return Err(ClassFault::PoolIndex) };
         Ok((self.class_name(*class)?, self.text(*name)?, self.text(*descriptor)?))
-    }
-
-    fn member(&self, reader: &mut Reader<'_>) -> Result<(u16, Rc<str>, Rc<str>), ClassFault> {
-        Ok((reader.u16()?, self.text(reader.u16()?)?, self.text(reader.u16()?)?))
-    }
-
-    fn attribute<'a>(&self, reader: &mut Reader<'a>) -> Result<(Rc<str>, Reader<'a>), ClassFault> {
-        // An attribute whose name is damaged is still skipped by its length.
-        let name = self.text(reader.u16()?).unwrap_or_else(|_| "".into());
-        let length = reader.u32()? as usize;
-        Ok((name, Reader::new(reader.take(length)?)))
     }
 }
 

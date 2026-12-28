@@ -22,7 +22,7 @@ use crate::player::Player;
 use crate::record::Recorder;
 use class::{Class, ClassId, InitState, Loader, LoaderId, Origin, Target};
 use flow::{Exc, Flow, Invocation, Outcome, Then, raise};
-use heap::{Heap, Object, Payload};
+use heap::{Heap, Held, Object, Payload};
 use names::{Name, Names};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -32,6 +32,14 @@ use value::{Map, Ref, Value};
 /// Calls from platform code into disc code nest on the host's own stack, so
 /// their depth is bounded apart from Java's.
 const MAX_NESTED_CALLS: u32 = 24;
+
+/// How deep platform code goes into itself on the host's stack: calls that
+/// call the platform again, lists in lists, streams around streams. It also
+/// bounds how often one call hands over to the next. Disc code nests a
+/// handful of these; a container in a container takes two, so this is past
+/// the depth at which the layouts stop measuring. A level takes a few KiB of
+/// a stack of 2 MiB.
+pub(crate) const MAX_NATIVE_DEPTH: u32 = 160;
 
 /// Virtual nanoseconds one instruction takes.
 pub(crate) const INSTRUCTION_NS: u64 = 5;
@@ -73,6 +81,8 @@ pub(crate) struct Vm {
     pub now: u64,
     pub instructions: u64,
     nested: u32,
+    /// How deep platform code is in itself, `nested` calls included.
+    depth: u32,
     /// How many containers in containers are being asked for their size.
     pub measuring: u32,
     /// The operand stack bounds of the frame being run.
@@ -105,6 +115,7 @@ impl Vm {
             pool: Rc::default(),
             codes: Rc::default(),
             mirror: Ref::NULL,
+            shared: 0,
         };
         let heap = Heap::new(&limits);
         Vm {
@@ -129,6 +140,7 @@ impl Vm {
             now: 0,
             instructions: 0,
             nested: 0,
+            depth: 0,
             measuring: 0,
             low: 0,
             high: 0,
@@ -143,6 +155,24 @@ impl Vm {
     /// Counts work done outside bytecode as instructions.
     pub fn charge(&mut self, work: usize) {
         self.instructions = self.instructions.saturating_add(work as u64);
+    }
+
+    /// Counts work of a platform loop whose length disc code chooses, and
+    /// ends it when the instructions are used up.
+    pub fn work(&mut self, work: usize) -> Outcome<()> {
+        self.charge(work);
+        if self.instructions > self.limits.instructions { Err(LimitKind::Instructions.into()) } else { Ok(()) }
+    }
+
+    /// Runs one more level of platform code that may reach itself again.
+    pub fn deeper<T>(&mut self, level: impl FnOnce(&mut Vm) -> Outcome<T>) -> Outcome<T> {
+        if self.depth >= MAX_NATIVE_DEPTH {
+            return Err(LimitKind::CallDepth.into());
+        }
+        self.depth += 1;
+        let result = level(self);
+        self.depth -= 1;
+        result
     }
 
     pub fn time_ms(&self) -> i64 {
@@ -275,6 +305,7 @@ impl Vm {
             return Ok(*r);
         }
         let r = self.string_of(units.clone())?;
+        self.grow(size_of::<(Rc<[u16]>, Ref)>())?;
         self.strings.insert(units, r);
         Ok(r)
     }
@@ -344,7 +375,7 @@ impl Vm {
         all.push(Value::Ref(receiver));
         all.extend_from_slice(arguments);
         let mut given = None;
-        loop {
+        for _ in 0..MAX_NATIVE_DEPTH {
             match self.run_target(target, &all) {
                 // A platform method that hands over to another one.
                 Err(Flow::Invoke(invocation)) => {
@@ -357,6 +388,7 @@ impl Vm {
                 result => return result.map(|value| given.unwrap_or(value)),
             }
         }
+        Err(LimitKind::CallDepth.into())
     }
 
     /// Calls a method without a result on each object in turn, from a
@@ -385,12 +417,12 @@ impl Vm {
                 let floor = self.current.frames.len();
                 self.push_frame(class, method, arguments, Then::Push)?;
                 self.nested += 1;
-                let result = self.run_nested(floor);
+                let result = self.deeper(|vm| vm.run_nested(floor));
                 self.nested -= 1;
                 (self.low, self.high) = bounds;
                 result
             }
-            Target::Native(native) => native(self, arguments),
+            Target::Native(native) => self.deeper(|vm| native(vm, arguments)),
             Target::Missing { class, name, descriptor } => self.missing_member(class, name, descriptor),
             Target::Nothing => Ok(Value::Nothing),
         }
@@ -419,6 +451,17 @@ impl Vm {
 
     // ----- collection -----
 
+    /// What the machine holds outside its objects.
+    fn held(&self) -> Held {
+        let mut held = self.classes_held();
+        let tables = self.strings.len() * size_of::<(Rc<[u16]>, Ref)>() + self.monitors.capacity() * size_of::<(Ref, Monitor)>();
+        held.own = self.threads.values().fold(held.own + tables as u64, |sum, thread| sum.saturating_add(thread.bytes()));
+        held.own = held.own.saturating_add(self.current.bytes()).saturating_add(self.record.bytes());
+        self.files.count(&mut held);
+        self.player.count(&mut held);
+        held
+    }
+
     fn collect(&mut self) {
         let mut roots: Vec<Ref> = Vec::new();
         roots.extend(self.strings.values());
@@ -433,7 +476,8 @@ impl Vm {
         }
         self.player.trace(&mut roots);
         self.charge(self.heap.bytes() as usize / 256);
-        self.heap.collect(roots, &self.limits);
+        let held = self.held();
+        self.heap.collect(roots, held, &self.limits);
     }
 }
 

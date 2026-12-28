@@ -9,7 +9,7 @@ use super::heap::Payload;
 use super::interp::Exit;
 use super::thread::{AppId, Job, QueueKind, Role, State, Thread, ThreadId, Thrown, Ticket, TimerEntry, Work};
 use super::value::{Ref, Value};
-use super::{MS, Monitor, Vm};
+use super::{MAX_NATIVE_DEPTH, MS, Monitor, Vm};
 use crate::classfile::ACC_SYNCHRONIZED;
 use crate::error::BdjError;
 use crate::limits::LimitKind;
@@ -58,10 +58,13 @@ impl Vm {
     pub fn post(&mut self, app: AppId, kind: QueueKind, delay: u64, work: Work) -> Result<(), LimitKind> {
         let due = self.now.saturating_add(delay);
         let id = self.queue(app, kind)?;
-        if let Some(thread) = self.thread_mut(id) {
-            let at = thread.jobs.partition_point(|job| job.due <= due);
-            thread.jobs.insert(at, Job { due, work });
-        }
+        let job = Job { due, work };
+        self.heap.grow(job.bytes() as u64, &self.limits)?;
+        let Some(thread) = self.thread_mut(id) else { return Ok(()) };
+        let at = thread.jobs.partition_point(|job| job.due <= due);
+        let moved = at.min(thread.jobs.len() - at);
+        thread.jobs.insert(at, job);
+        self.charge(moved / 16);
         Ok(())
     }
 
@@ -407,6 +410,9 @@ impl Vm {
             _ => String::new(),
         };
         message.truncate(message.char_indices().nth(200).map(|(at, _)| at).unwrap_or(message.len()));
+        // What this takes is counted here; when it is too much the next thing
+        // to take memory fails.
+        let _ = self.heap.grow((class.len() + message.len()) as u64, &self.limits);
         self.record.exception(self.now, class, message);
     }
 
@@ -511,7 +517,7 @@ impl Vm {
         let mut all = Vec::with_capacity(arguments.len() + 1);
         all.push(Value::Ref(receiver));
         all.extend_from_slice(arguments);
-        loop {
+        for _ in 0..MAX_NATIVE_DEPTH {
             if let Target::Java { class, method } = target {
                 self.push_frame(class, method, &all, Then::Push)?;
                 return Ok(true);
@@ -522,6 +528,7 @@ impl Vm {
                 result => return result.map(|_| false),
             }
         }
+        Err(LimitKind::CallDepth.into())
     }
 
     /// Starts a `java.lang.Thread`: its own `run`, or its target's.
@@ -556,11 +563,13 @@ impl Vm {
         }
     }
 
-    pub fn add_timer(&mut self, id: ThreadId, delay: u64, period: u64, task: Ref) {
+    pub fn add_timer(&mut self, id: ThreadId, delay: u64, period: u64, task: Ref) -> Result<(), LimitKind> {
+        self.heap.grow(size_of::<TimerEntry>() as u64, &self.limits)?;
         let due = self.now.saturating_add(delay.max(MS / 1000));
         if let Some(thread) = self.thread_mut(id) {
             thread.timers.push(TimerEntry { due, period, task });
         }
+        Ok(())
     }
 
     /// Takes a task out of every timer.

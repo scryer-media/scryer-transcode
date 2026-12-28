@@ -14,6 +14,8 @@ use std::rc::Rc;
 pub(crate) struct Jar {
     data: Rc<[u8]>,
     entries: BTreeMap<String, Entry>,
+    /// Memory all of it takes, about.
+    bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +77,13 @@ impl Jar {
                 entries.insert(name, Entry { method, packed, unpacked, header });
             }
         }
-        Ok(Jar { data, entries })
+        let names: usize = entries.keys().map(|name: &String| name.len()).sum();
+        let bytes = data.len() + names + entries.len() * size_of::<(String, Entry)>();
+        Ok(Jar { data, entries, bytes })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn size(&self, name: &str) -> Option<u64> {

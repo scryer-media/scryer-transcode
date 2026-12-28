@@ -3,11 +3,12 @@
 //! The class table grows as classes are first used and is bounded by
 //! `Limits::classes`. An application that restarts gets a new loader and
 //! links its classes again; classes of ended applications stay, so the
-//! bound also covers restarts.
+//! bound also covers restarts. What a class and its decoded code take is
+//! counted with the heap.
 
 use super::Vm;
 use super::flow::{Exc, Flow, Invocation, Outcome, Then, raise};
-use super::heap::{Object, Payload};
+use super::heap::{Held, Jars, Object, Payload};
 use super::names::Name;
 use super::thread::{State, ThreadId};
 use super::value::{Map, NULL, Ref, Value};
@@ -114,6 +115,8 @@ pub(crate) struct Class {
     pub pool: Rc<Vec<Link>>,
     pub codes: Rc<Vec<Option<Rc<Code>>>>,
     pub mirror: Ref,
+    /// Memory behind it that copies of the machine share.
+    pub shared: u64,
 }
 
 /// The body a call runs.
@@ -136,6 +139,15 @@ pub(crate) enum Target {
 
 /// A chain of superclasses longer than this is taken for damage.
 const MAX_ANCESTORS: usize = 256;
+
+/// The most dimensions an array has, as in a real class file.
+const MAX_DIMENSIONS: usize = 255;
+
+/// What a class takes in the tables of each copy of the machine.
+const CLASS_BYTES: u64 = size_of::<Class>() as u64 + 32;
+
+/// What a method found once takes.
+const TARGET_BYTES: usize = size_of::<(ClassId, Name, Name, Target)>() + 8;
 
 pub(crate) fn default_value(kind: Kind) -> Value {
     match kind {
@@ -190,9 +202,43 @@ impl Vm {
             return Err(BdjError::Limit { which: LimitKind::Classes });
         }
         let id = ClassId(self.classes.len() as u32);
+        self.heap.grow(CLASS_BYTES, &self.limits).map_err(|which| BdjError::Limit { which })?;
+        self.heap.grow_shared(class.shared, &self.limits).map_err(|which| BdjError::Limit { which })?;
         self.class_index.insert((class.loader, class.name), id);
         self.classes.push(class);
         Ok(id)
+    }
+
+    /// Counts memory a class holds from now on.
+    fn hold(&mut self, class: ClassId, bytes: usize) -> Outcome<()> {
+        let class = self.class_mut(class);
+        class.shared = class.shared.saturating_add(bytes as u64);
+        Ok(self.heap.grow_shared(bytes as u64, &self.limits)?)
+    }
+
+    /// Interns a name disc code chose, which stays for the whole run.
+    pub fn intern(&mut self, text: &str) -> Outcome<Name> {
+        let before = self.names.bytes();
+        let name = self.names.intern(text);
+        self.heap.grow_shared(self.names.bytes() - before, &self.limits)?;
+        Ok(name)
+    }
+
+    /// What the class tables take.
+    pub(super) fn classes_held(&self) -> Held {
+        let statics: usize = self.classes.iter().map(|class| class.statics.capacity()).sum();
+        let own = self.classes.len() as u64 * CLASS_BYTES + (statics * size_of::<(Name, Value)>() + self.targets.capacity() * TARGET_BYTES) as u64;
+        let mut held = Held { own, shared: self.names.bytes(), jars: Jars::new() };
+        for class in &self.classes {
+            held.shared = held.shared.saturating_add(class.shared);
+        }
+        for loader in &self.loaders {
+            for entry in &loader.path {
+                held.own += (size_of::<PathEntry>() + entry.prefix.capacity()) as u64;
+                held.jars.insert(Rc::as_ptr(&entry.jar), entry.jar.bytes() as u64);
+            }
+        }
+        held
     }
 
     pub fn is_subclass(&self, class: ClassId, of: Name) -> bool {
@@ -263,6 +309,7 @@ impl Vm {
     fn link_disc_class(&mut self, loader: LoaderId, name: &str, data: &[u8]) -> Outcome<ClassId> {
         let damaged = |fault: ClassFault| Flow::from(BdjError::MalformedClass { class: name.to_string(), fault });
         let file = ClassFile::parse(data).map_err(damaged)?;
+        self.charge(data.len() / 16);
         if &*file.name != name {
             return Err(damaged(ClassFault::NameMismatch));
         }
@@ -276,7 +323,7 @@ impl Vm {
         let mut fields = Vec::new();
         let mut statics = Vec::new();
         for field in &file.fields {
-            let field_name = self.names.intern(&field.name);
+            let field_name = self.intern(&field.name)?;
             let kind = field_kind(&field.descriptor);
             if field.access & ACC_STATIC == 0 {
                 fields.push((field_name, kind));
@@ -297,9 +344,10 @@ impl Vm {
         }
         let mut methods = Map::default();
         for (index, method) in file.methods.iter().enumerate() {
-            methods.insert((self.names.intern(&method.name), self.names.intern(&method.descriptor)), index as u32);
+            methods.insert((self.intern(&method.name)?, self.intern(&method.descriptor)?), index as u32);
         }
         let (access, pool, codes) = (file.access, file.pool.len(), file.methods.len());
+        let bytes = file.bytes + pool * size_of::<Link>() + codes * size_of::<Option<Rc<Code>>>() + methods.capacity() * 16;
         let id = self.link(loader, name, parent, interfaces, Origin::Disc(Rc::new(DiscClass { file, methods })), fields)?;
         let class = self.class_mut(id);
         class.statics = statics;
@@ -308,6 +356,7 @@ impl Vm {
         class.init = InitState::Linked;
         class.pool = Rc::new(vec![Link::Open; pool]);
         class.codes = Rc::new(vec![None; codes]);
+        self.hold(id, bytes)?;
         Ok(id)
     }
 
@@ -332,7 +381,7 @@ impl Vm {
         origin: Origin,
         own: Vec<(Name, Kind)>,
     ) -> Outcome<ClassId> {
-        let interned = self.names.intern(name);
+        let interned = self.intern(name)?;
         let mut ancestry = vec![interned];
         let mut fields = Vec::new();
         if let Some(parent) = superclass {
@@ -347,6 +396,7 @@ impl Vm {
             return Err(BdjError::MalformedClass { class: name.to_string(), fault: ClassFault::Hierarchy }.into());
         }
         fields.extend(own);
+        let shared = (name.len() + ancestry.len() * size_of::<Name>() + fields.len() * size_of::<(Name, Kind)>()) as u64;
         let is_interface = matches!(&origin, Origin::Platform(shape) if shape.interface);
         let class = Class {
             name: interned,
@@ -364,6 +414,7 @@ impl Vm {
             pool: Rc::default(),
             codes: Rc::default(),
             mirror: Ref::NULL,
+            shared,
         };
         Ok(self.add_class(class)?)
     }
@@ -371,11 +422,15 @@ impl Vm {
     fn link_array(&mut self, loader: LoaderId, name: &str, element: &str) -> Outcome<Option<ClassId>> {
         let object = self.load(LoaderId(0), "java/lang/Object")?;
         let interfaces = vec![self.load(LoaderId(0), "java/lang/Cloneable")?, self.load(LoaderId(0), "java/io/Serializable")?];
-        // A descriptor nests at most 255 deep, which bounds this recursion.
+        // An element that is an array itself is written without `L`, so each
+        // level takes one `[` and their number bounds this recursion.
+        if name.bytes().take_while(|byte| *byte == b'[').count() > MAX_DIMENSIONS {
+            return Ok(None);
+        }
         let (element, home) = match element.as_bytes().first() {
             Some(b'[' | b'L') => {
                 let inner = element.strip_prefix('L').and_then(|rest| rest.strip_suffix(';')).unwrap_or(element);
-                if name.len() > 256 && name.bytes().take_while(|byte| *byte == b'[').count() > 255 {
+                if inner.starts_with('[') != element.starts_with('[') {
                     return Ok(None);
                 }
                 let id = self.load(loader, inner)?;
@@ -391,11 +446,14 @@ impl Vm {
             for ancestor in self.class(element).ancestry.clone().iter() {
                 let text = self.names.text(*ancestor);
                 let array = if text.starts_with('[') { format!("[{text}") } else { format!("[L{text};") };
-                ancestry.push(self.names.intern(&array));
+                self.work(array.len() / 16)?;
+                ancestry.push(self.intern(&array)?);
             }
             ancestry.sort_unstable();
             ancestry.dedup();
+            let bytes = ancestry.len() * size_of::<Name>();
             self.class_mut(id).ancestry = ancestry.into();
+            self.hold(id, bytes)?;
         }
         Ok(Some(id))
     }
@@ -412,7 +470,13 @@ impl Vm {
     }
 
     pub fn new_array(&mut self, kind: Kind, length: i32) -> Outcome<Ref> {
-        let length = self.array_size(length)?;
+        let width = match kind {
+            Kind::Boolean | Kind::Byte => 1,
+            Kind::Char | Kind::Short => 2,
+            Kind::Int | Kind::Float | Kind::Reference => 4,
+            Kind::Long | Kind::Double => 8,
+        };
+        let length = self.array_size(length, width)?;
         let payload = match kind {
             Kind::Boolean | Kind::Byte => Payload::Bytes(vec![0; length]),
             Kind::Char => Payload::Chars(vec![0; length]),
@@ -428,18 +492,19 @@ impl Vm {
     }
 
     pub fn new_object_array(&mut self, element: ClassId, length: i32) -> Outcome<Ref> {
-        let length = self.array_size(length)?;
+        let length = self.array_size(length, size_of::<Ref>())?;
         let class = self.array_class(element)?;
         self.allocate(class, Payload::Refs(vec![Ref::NULL; length]))
     }
 
-    /// Checks a length before anything is allocated for it.
-    pub fn array_size(&mut self, length: i32) -> Outcome<usize> {
+    /// Checks a length before anything is allocated for it, with the bytes
+    /// one element takes.
+    pub fn array_size(&mut self, length: i32, width: usize) -> Outcome<usize> {
         let Ok(length) = usize::try_from(length) else { return raise(Exc::NegativeArraySize, length.to_string()) };
         if length > self.limits.array_elements {
             return Err(LimitKind::ArrayElements.into());
         }
-        if self.heap.bytes() + length as u64 > self.limits.heap_bytes {
+        if self.heap.bytes().saturating_add((length * width) as u64) > self.limits.heap_bytes {
             return Err(LimitKind::HeapBytes.into());
         }
         self.charge(length / 64);
@@ -546,6 +611,8 @@ impl Vm {
         if let Some(slot) = Rc::make_mut(&mut self.class_mut(class).codes).get_mut(method as usize) {
             *slot = Some(code.clone());
         }
+        self.charge(code.ops.len());
+        self.hold(class, code.bytes())?;
         Ok(code)
     }
 
@@ -555,6 +622,7 @@ impl Vm {
             return Ok(*target);
         }
         let target = self.search_method(class, name, descriptor)?;
+        self.grow(TARGET_BYTES)?;
         self.targets.insert((class, name, descriptor), target);
         Ok(target)
     }
@@ -663,12 +731,13 @@ impl Vm {
         let owner = self.load(loader, &owner)?;
         let call = Rc::new(Call {
             owner,
-            name: self.names.intern(&name),
-            descriptor: self.names.intern(&descriptor),
+            name: self.intern(&name)?,
+            descriptor: self.intern(&descriptor)?,
             arguments: signature.arguments.len(),
             result: signature.result,
         });
         self.set_link(class, index, Link::Call(call.clone()));
+        self.hold(class, size_of::<Call>())?;
         Ok(call)
     }
 
@@ -680,7 +749,7 @@ impl Vm {
         let (owner_name, name, descriptor) = self.file(class)?.file.member_ref(index).map_err(|_| CodeFault::BadConstant)?;
         let loader = self.class(class).loader;
         let owner = self.load(loader, &owner_name)?;
-        let field = self.names.intern(&name);
+        let field = self.intern(&name)?;
         let link = if is_static {
             match self.find_static(owner, field)? {
                 Some((home, slot)) => Link::Static(home, slot),

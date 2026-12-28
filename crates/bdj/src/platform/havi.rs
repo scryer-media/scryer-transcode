@@ -709,8 +709,7 @@ fn listen_for_keys(vm: &mut Vm, listener: Ref, repository: Ref, exclusive: bool)
         .map(|event| crate::player::KeyWish { kind: vm.field_int(event, "kind"), code: vm.field_int(event, "code") })
         .collect();
     let app = vm.current.app;
-    vm.player.subscribe(crate::player::Subscriber { app, topic: Topic::Keys, listener, keys, exclusive });
-    Ok(())
+    vm.subscribe(crate::player::Subscriber { app, topic: Topic::Keys, listener, keys, exclusive })
 }
 
 fn property(vm: &mut Vm, kind: i32) -> Outcome {

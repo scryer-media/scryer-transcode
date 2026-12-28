@@ -12,6 +12,7 @@ use crate::vm::class::{LoaderId, PathEntry, Target};
 use crate::vm::flow::{Exc, Flow, Invocation, Outcome, Then, raise};
 use crate::vm::heap::Payload;
 use crate::vm::value::{Arguments, NULL, Ref, Value};
+use std::rc::Rc;
 
 /// The properties of the player. What is not here is unset.
 const PROPERTIES: &[(&str, &str)] = &[
@@ -302,12 +303,18 @@ fn app_loader(vm: &Vm) -> LoaderId {
 }
 
 pub(super) fn add_archive(vm: &mut Vm, path: &str) -> Outcome<()> {
-    let jar = open_archive(vm, path)?;
+    let path = vm.absolute(path);
+    let jar = open_archive(vm, &path)?;
     let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".jar").to_string();
     let loader = app_loader(vm);
-    if let Some(loader) = vm.loaders.get_mut(loader.0 as usize)
-        && !loader.path.iter().any(|entry| *entry.name == *name)
-    {
+    let Some(found) = vm.loaders.get(loader.0 as usize) else { return Ok(()) };
+    let entries = found.path.len();
+    if found.path.iter().any(|entry| *entry.name == *name || Rc::ptr_eq(&entry.jar, &jar)) {
+        return Ok(());
+    }
+    vm.work(entries)?;
+    vm.grow(size_of::<PathEntry>() + name.len())?;
+    if let Some(loader) = vm.loaders.get_mut(loader.0 as usize) {
         loader.path.push(PathEntry { name: name.into(), jar, prefix: String::new() });
     }
     Ok(())

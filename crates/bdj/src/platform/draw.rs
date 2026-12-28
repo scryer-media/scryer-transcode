@@ -216,8 +216,13 @@ impl Stroke {
 
     fn erase(&self, vm: &mut Vm, area: &Rect) -> Outcome<()> {
         let area = area.meet(&self.clip);
-        self.surface(vm)?.erase(&area);
-        Ok(())
+        let limit = vm.limits.surface_items;
+        let surface = self.surface(vm)?;
+        let before = surface.len();
+        surface.erase(&area, limit);
+        let more = surface.len().saturating_sub(before);
+        vm.charge(before / 8);
+        if self.on_screen { Ok(()) } else { vm.grow(more * size_of::<Item>()) }
     }
 
     /// The pen's colour, with its alpha and that of the stroke together.
@@ -509,6 +514,7 @@ fn copy_area(vm: &mut Vm, a: &[Value]) -> Outcome {
     let from = area_of(a, 1).moved(stroke.x, stroke.y);
     let to = from.moved(a.int(5), a.int(6));
     let items = stroke.surface(vm)?.taken(&from, &to, &stroke.clip);
+    vm.charge(items.len() * 4 + 16);
     stroke.erase(vm, &to)?;
     // A copy is a copy in XOR mode too.
     Stroke { xor: None, ..stroke }.put(vm, items, Blend::Over)?;
@@ -821,10 +827,26 @@ pub(super) fn blank_image(vm: &mut Vm, class: &str, width: i32, height: i32) -> 
     new_image(vm, class, Picture::blank(width, height))
 }
 
+/// A name for content that has none of its own.
+#[derive(Clone, Copy)]
+struct ContentName(u64);
+
+impl ContentName {
+    const EMPTY: ContentName = ContentName(0xcbf2_9ce4_8422_2325);
+
+    fn with(self, data: impl IntoIterator<Item = u8>) -> ContentName {
+        ContentName(data.into_iter().fold(self.0, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)))
+    }
+
+    fn text(self) -> String {
+        format!("image-{:016x}", self.0)
+    }
+}
+
 /// A picture of bytes that have no name of their own.
-fn unnamed(data: &[u8]) -> Picture {
-    let hash = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3));
-    Picture::file(&format!("image-{hash:016x}"), data)
+fn unnamed(vm: &mut Vm, data: &[u8]) -> Picture {
+    vm.charge(data.len() / 4);
+    Picture::file(&ContentName::EMPTY.with(data.iter().copied()).text(), data)
 }
 
 fn load(vm: &mut Vm, source: Ref) -> Outcome<Picture> {
@@ -842,24 +864,75 @@ fn load(vm: &mut Vm, source: Ref) -> Outcome<Picture> {
     }
 }
 
-/// Pixels given as numbers.
-fn pixels(vm: &Vm, array: Ref, width: i32, height: i32) -> Picture {
-    let mut picture = Picture::blank(width, height);
-    let data: Vec<u8> = match vm.payload(array) {
-        Ok(Payload::Ints(pixels)) => pixels.iter().flat_map(|pixel| pixel.to_be_bytes()).collect(),
-        _ => Vec::new(),
-    };
-    if data.iter().any(|byte| *byte != 0) {
-        let name = unnamed(&data).name.unwrap_or_default();
-        let area = picture.area();
-        picture.items.draw(
-            Item { drawn: Rc::new(Drawn::Image { name, source: area, alpha: u8::MAX, xor: 0 }), place: area, seen: area, opaque: false },
-            Blend::Over,
-            1,
-        );
-    }
-    picture
+/// Rows of pixels in an `int[]`: where the first starts, and how far it is
+/// from one to the next.
+#[derive(Clone, Copy)]
+struct Rows {
+    offset: i32,
+    step: i32,
+    width: i32,
+    height: i32,
 }
+
+/// A name for what the rows hold, `None` when all of it is transparent, and
+/// how many pixels were looked at. Only the pixels of the rows are read, and
+/// none twice.
+fn pixel_name(all: &[i32], rows: Rows) -> (Option<String>, usize) {
+    let (Ok(width), Ok(offset)) = (usize::try_from(rows.width), usize::try_from(rows.offset)) else { return (None, 0) };
+    let mut name = ContentName::EMPTY;
+    let (mut any, mut looked) = (false, 0);
+    let mut add = |pixels: &[i32]| {
+        any |= pixels.iter().any(|pixel| *pixel != 0);
+        looked += pixels.len();
+        name = name.with(pixels.iter().flat_map(|pixel| pixel.to_be_bytes()));
+    };
+    let mut start = offset;
+    match usize::try_from(rows.step) {
+        Ok(step) if step >= width && step > 0 => {
+            for _ in 0..rows.height.max(0) {
+                let Some(rest) = all.get(start..).filter(|rest| !rest.is_empty()) else { break };
+                add(rest.get(..width.min(rest.len())).unwrap_or_default());
+                start = start.saturating_add(step);
+            }
+        }
+        // Rows that share pixels, or run backwards: the array and how it is
+        // read say what they hold.
+        _ => {
+            add(all);
+            name = name.with([rows.offset, rows.step, rows.width, rows.height].into_iter().flat_map(i32::to_be_bytes));
+        }
+    }
+    (any.then(|| name.text()), looked)
+}
+
+/// Puts pixels given as numbers on an image.
+fn set_pixels(vm: &mut Vm, a: &[Value]) -> Outcome {
+    let part = area_of(a, 1);
+    let Payload::Picture(target) = vm.payload(a.this())? else { return Ok(Value::Nothing) };
+    let (area, there) = (target.area(), target.items.len());
+    let (name, looked) = match vm.payload(a.at(5)) {
+        Ok(Payload::Ints(all)) => pixel_name(all, Rows { offset: a.int(6), step: a.int(7), width: part.width, height: part.height }),
+        _ => (None, 0),
+    };
+    vm.charge(looked + there / 8);
+    let limit = vm.limits.surface_items;
+    let item = name.map(|name| {
+        let source = Rect::new(0, 0, part.width, part.height);
+        let drawn = Rc::new(Drawn::Image { name: name.into(), source, alpha: u8::MAX, xor: 0 });
+        Item { drawn, place: part, seen: part.meet(&area), opaque: false }
+    });
+    let Payload::Picture(target) = vm.payload_mut(a.this())? else { return Ok(Value::Nothing) };
+    target.items.erase(&part, limit);
+    if let Some(item) = item {
+        target.items.draw(item, Blend::Over, limit);
+    }
+    let more = target.items.len().saturating_sub(there);
+    vm.grow(more * PIXELS_ITEM)?;
+    Ok(Value::Nothing)
+}
+
+/// What an item of pixels takes, its name included.
+const PIXELS_ITEM: usize = size_of::<Item>() + size_of::<Drawn>() + 24;
 
 fn create_image(vm: &mut Vm, a: &[Value]) -> Outcome {
     let source = a.at(1);
@@ -870,7 +943,8 @@ fn create_image(vm: &mut Vm, a: &[Value]) -> Outcome {
         Picture::blank(vm.field_int(source, "width").max(1), vm.field_int(source, "height").max(1))
     } else if let Payload::Bytes(all) = vm.payload(source)? {
         let length = all.len() as i32;
-        unnamed(&if a.len() > 3 { bytes_of(vm, source, a.int(2), a.int(3))? } else { bytes_of(vm, source, 0, length)? })
+        let data = if a.len() > 3 { bytes_of(vm, source, a.int(2), a.int(3))? } else { bytes_of(vm, source, 0, length)? };
+        unnamed(vm, &data)
     } else {
         load(vm, source)?
     };
@@ -913,13 +987,16 @@ fn prepare_image(vm: &mut Vm, a: &[Value]) -> Outcome {
 
 /// A copy of a part of an image, stretched to a size.
 fn copied(vm: &mut Vm, r: Ref, from: Rect, width: i32, height: i32) -> Outcome {
+    let limit = vm.limits.surface_items;
     let source = picture(vm, r)?;
     let mut copy = Picture::blank(width, height);
     let area = copy.area();
-    for item in source.items.taken(&from, &area, &area) {
-        copy.items.draw(item, Blend::Over, usize::MAX);
+    let (items, dropped) = (source.items.taken(&from, &area, &area), source.items.dropped());
+    vm.work(items.len() / 8 * items.len())?;
+    for item in items {
+        copy.items.draw(item, Blend::Over, limit);
     }
-    copy.items.miss(source.items.dropped());
+    copy.items.miss(dropped);
     let class = if vm.is_instance(r, "org/dvb/ui/DVBBufferedImage") { "org/dvb/ui/DVBBufferedImage" } else { "java/awt/image/BufferedImage" };
     new_image(vm, class, copy)
 }
@@ -958,17 +1035,7 @@ const BUFFERED: &[(&str, &str, NativeFn)] = &[
         vm.new_array(crate::classfile::Kind::Int, size).map(Value::Ref)
     }),
     ("setRGB", "(III)", nothing),
-    ("setRGB", "", |vm, a| {
-        let part = area_of(a, 1);
-        let pixels = pixels(vm, a.at(5), part.width, part.height);
-        let limit = vm.limits.surface_items;
-        let Payload::Picture(target) = vm.payload_mut(a.this())? else { return Ok(Value::Nothing) };
-        target.items.erase(&part);
-        for item in pixels.items.taken(&pixels.area(), &part, &target.area()) {
-            target.items.draw(item, Blend::Over, limit);
-        }
-        Ok(Value::Nothing)
-    }),
+    ("setRGB", "", set_pixels),
     ("dispose", "", nothing),
     ("flush", "", nothing),
 ];
@@ -982,6 +1049,7 @@ fn tracked(vm: &mut Vm, r: Ref) -> Outcome<&mut Vec<Ref>> {
 
 fn any_failed(vm: &mut Vm, r: Ref) -> Outcome<bool> {
     let images = tracked(vm, r)?.clone();
+    vm.work(images.len() / 4)?;
     Ok(images.into_iter().any(|image| picture(vm, image).is_ok_and(|picture| picture.state == PictureState::Failed)))
 }
 
@@ -1083,12 +1151,27 @@ pub(super) const NATIVES: Natives = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, fitted, text_end};
+    use super::{Rect, Rows, fitted, pixel_name, text_end};
 
     #[test]
     fn a_long_text_is_not_cut_within_a_character() {
         let units: Vec<u16> = "ab\u{1f600}c".encode_utf16().collect();
         assert_eq!([0, 1, 2, 3, 4, 5, 6].map(|most| text_end(&units, most)), [0, 1, 2, 2, 4, 5, 5]);
+    }
+
+    #[test]
+    fn only_the_pixels_asked_for_are_read() {
+        let all: Vec<i32> = (1..=100).collect();
+        let part = |offset, step, width, height| pixel_name(&all, Rows { offset, step, width, height });
+        assert_eq!(part(5, 10, 1, 1).1, 1);
+        assert_eq!(part(0, 10, 3, 4).1, 12);
+        assert_eq!(part(95, 10, 10, i32::MAX).1, 5);
+        // Rows that share pixels do not read them again and again.
+        assert_eq!(part(0, 0, 100, i32::MAX).1, 100);
+        assert_eq!(part(0, 10, 3, 4).0, pixel_name(&all[..40], Rows { offset: 0, step: 10, width: 3, height: 4 }).0);
+        assert_ne!(part(0, 10, 3, 4).0, part(1, 10, 3, 4).0);
+        assert_eq!(pixel_name(&[0; 10], Rows { offset: 0, step: 10, width: 10, height: 1 }).0, None);
+        assert_eq!(part(-1, 10, 3, 4), (None, 0));
     }
 
     #[test]
