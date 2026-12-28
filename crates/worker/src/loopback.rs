@@ -121,6 +121,21 @@ pub struct Loopback {
     refused: std::sync::atomic::AtomicU64,
 }
 
+/// Each route's ffmpeg by one reading of its pid, and whether any route's
+/// was not known at that reading. A pid may be published at any moment, so a
+/// route is read once: read twice, one published in between would be neither
+/// known nor starting, and its ffmpeg's connection refused.
+fn pids_now(routes: impl Iterator<Item = (String, Option<u32>)>) -> (Vec<(String, u32)>, bool) {
+    let (mut known, mut starting) = (Vec::new(), false);
+    for (id, pid) in routes {
+        match pid {
+            Some(pid) => known.push((id, pid)),
+            None => starting = true,
+        }
+    }
+    (known, starting)
+}
+
 /// A pass's route; dropping it removes the route.
 pub struct RouteHandle {
     lb: Arc<Loopback>,
@@ -251,11 +266,7 @@ impl Loopback {
         let mut waiter = None;
         loop {
             pids.mark_unchanged();
-            let (known, starting) = {
-                let routes = self.routes.locked();
-                let known: Vec<(String, u32)> = routes.iter().filter_map(|(id, r)| r.pid.borrow().map(|p| (id.clone(), p))).collect();
-                (known, routes.values().any(|r| r.pid.borrow().is_none()))
-            };
+            let (known, starting) = pids_now(self.routes.locked().iter().map(|(id, r)| (id.clone(), *r.pid.borrow())));
             if !known.is_empty() {
                 let _slot = tokio::time::timeout_at(deadline.max(tokio::time::Instant::now() + CHECK_WAIT), self.checks.acquire()).await.ok()?.ok()?;
                 let port = self.port;
@@ -406,6 +417,23 @@ mod tests {
         {
             assert_eq!(parse_head(bad), None);
         }
+    }
+
+    /// A pid published while the routes are being read is either known or
+    /// still starting, never neither.
+    #[test]
+    fn a_pid_published_between_two_routes_still_counts_as_starting() {
+        let (first, second) = (watch::channel(None), watch::channel(Some(7)));
+        let read = [("a", &first.1), ("b", &second.1)].into_iter().map(|(id, pid)| {
+            if id == "b" {
+                first.0.send_replace(Some(5));
+            }
+            (id.to_string(), *pid.borrow())
+        });
+        assert_eq!(pids_now(read), (vec![("b".to_string(), 7)], true));
+        let after = [("a", &first.1), ("b", &second.1)].into_iter().map(|(id, pid)| (id.to_string(), *pid.borrow()));
+        assert_eq!(pids_now(after), (vec![("a".to_string(), 5), ("b".to_string(), 7)], false));
+        assert_eq!(pids_now(std::iter::empty()), (vec![], false));
     }
 
     struct Zeros;

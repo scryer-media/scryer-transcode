@@ -2,14 +2,15 @@
 //!
 //! The child is never left behind: on Windows it is in a job that ends it
 //! with this program, elsewhere it learns of this program's end from its
-//! closed standard input. [`Child::end`] waits, then kills, and always reaps.
+//! closed standard input. [`Child::end`] waits, then kills, and reaps; a
+//! child that even then does not go is left to its [`Reaper`].
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,11 @@ use std::time::{Duration, Instant};
 pub const KEPT_STDERR: usize = 8 << 10;
 /// How often an end that was announced is looked for.
 const END_POLL: Duration = Duration::from_millis(50);
+/// How long a killed child is waited for. One the system holds in a call,
+/// on a drive or a share that does not answer, goes only when that call does.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+/// How often a [`Reaper`] looks at what it holds.
+const REAP_POLL: Duration = Duration::from_millis(500);
 
 /// What to run.
 #[derive(Debug, Clone)]
@@ -67,15 +73,96 @@ pub enum End {
     Signal,
     /// It did not end in the time it was given and was killed.
     Killed,
+    /// It was killed too and is still there. Its [`Reaper`] has it now.
+    Stuck,
+}
+
+/// What is needed of a process to end it.
+trait Process: Send + std::fmt::Debug {
+    /// How it ended, if it did, without waiting. It is reaped by that.
+    fn ended(&mut self) -> io::Result<Option<End>>;
+    fn kill(&mut self);
+}
+
+/// A process this program started.
+#[derive(Debug)]
+struct Started {
+    process: std::process::Child,
+    #[cfg(windows)]
+    _job: Option<job::KillOnClose>,
+}
+
+impl Process for Started {
+    fn ended(&mut self) -> io::Result<Option<End>> {
+        Ok(self.process.try_wait()?.map(|status| status.code().map_or(End::Signal, End::Code)))
+    }
+
+    fn kill(&mut self) {
+        // It fails only for one that ended, which `ended` tells.
+        let _ = self.process.kill();
+    }
+}
+
+/// How `process` ended, waiting up to `within` for that.
+fn ended_within(process: &mut dyn Process, within: Duration) -> io::Result<Option<End>> {
+    let until = Instant::now().checked_add(within);
+    loop {
+        match process.ended()? {
+            None if until.is_none_or(|t| Instant::now() < t) => std::thread::sleep(END_POLL),
+            ended => return Ok(ended),
+        }
+    }
+}
+
+/// Holds the killed children that did not go yet, and reaps each once it
+/// does. Its one thread runs only while it holds any, and ends by itself soon
+/// after the last clone of this is dropped; what it still held is let go then,
+/// which on Windows ends the child's job.
+#[derive(Debug, Clone, Default)]
+pub struct Reaper(Arc<Mutex<Held>>);
+
+#[derive(Debug, Default)]
+struct Held {
+    processes: Vec<Box<dyn Process>>,
+    /// The thread is there.
+    running: bool,
+}
+
+impl Reaper {
+    fn take(&self, process: Box<dyn Process>) {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.processes.push(process);
+        if !held.running {
+            let of = Arc::downgrade(&self.0);
+            // Without a thread it is looked for again with the next child.
+            held.running = std::thread::Builder::new().name("reaper".into()).spawn(move || reap(&of)).is_ok();
+        }
+    }
+}
+
+fn reap(of: &Weak<Mutex<Held>>) {
+    while let Some(held) = of.upgrade() {
+        {
+            let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+            // One that cannot be asked about is not there to wait for.
+            held.processes.retain_mut(|process| matches!(process.ended(), Ok(None)));
+            if held.processes.is_empty() {
+                held.running = false;
+                return;
+            }
+        }
+        drop(held);
+        std::thread::sleep(REAP_POLL);
+    }
 }
 
 /// A running child, without its pipes.
 #[derive(Debug)]
 pub struct Child {
-    process: std::process::Child,
+    /// `None` once the reaper has it.
+    process: Option<Box<dyn Process>>,
     stderr: Option<Stderr>,
-    #[cfg(windows)]
-    _job: Option<job::KillOnClose>,
+    reaper: Reaper,
 }
 
 /// The child's two pipes. Closing `input` tells it that this program is done
@@ -87,7 +174,8 @@ pub struct Pipes {
 }
 
 impl Child {
-    pub fn start(program: &Program) -> Result<(Self, Pipes), StartError> {
+    /// Start `program`. Should it not go when it is killed, `reaper` gets it.
+    pub fn start(program: &Program, reaper: &Reaper) -> Result<(Self, Pipes), StartError> {
         let mut command = Command::new(&program.exe);
         command.args(&program.args).current_dir(&program.dir);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -102,35 +190,43 @@ impl Child {
         #[cfg(windows)]
         let job = job::KillOnClose::holding(&process).ok();
         let (input, output, stderr) = (process.stdin.take(), process.stdout.take(), process.stderr.take());
-        let mut child = Self {
+        let process = Started {
             process,
-            stderr: stderr.and_then(Stderr::keep),
             #[cfg(windows)]
             _job: job,
         };
+        let child = Self { process: Some(Box::new(process)), stderr: stderr.and_then(Stderr::keep), reaper: reaper.clone() };
         match (input, output) {
             (Some(input), Some(output)) => Ok((child, Pipes { input, output })),
-            _ => {
-                child.end(Duration::ZERO);
-                Err(StartError::Os(io::Error::from(io::ErrorKind::BrokenPipe)))
-            }
+            // Dropping the child ends it.
+            _ => Err(StartError::Os(io::Error::from(io::ErrorKind::BrokenPipe))),
         }
     }
 
     /// Wait up to `wait` for the child to end by itself, kill it after that,
-    /// and reap it. Blocks for that long.
+    /// and reap it. Blocks for that long and, where it had to be killed, for a
+    /// few seconds more at most.
     pub fn end(&mut self, wait: Duration) -> End {
-        let until = Instant::now().checked_add(wait);
-        loop {
-            match self.process.try_wait() {
-                Ok(Some(status)) => return status.code().map_or(End::Signal, End::Code),
-                Ok(None) if until.is_none_or(|t| Instant::now() < t) => std::thread::sleep(END_POLL),
-                Ok(None) | Err(_) => break,
+        self.end_within(wait, KILL_WAIT)
+    }
+
+    fn end_within(&mut self, wait: Duration, after_kill: Duration) -> End {
+        let Some(mut process) = self.process.take() else { return End::Stuck };
+        if let Ok(Some(end)) = ended_within(process.as_mut(), wait) {
+            self.process = Some(process);
+            return end;
+        }
+        process.kill();
+        match ended_within(process.as_mut(), after_kill) {
+            Ok(Some(_)) | Err(_) => {
+                self.process = Some(process);
+                End::Killed
+            }
+            Ok(None) => {
+                self.reaper.take(process);
+                End::Stuck
             }
         }
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-        End::Killed
     }
 
     /// The last of what the child wrote to its standard error; call it after
@@ -141,8 +237,16 @@ impl Child {
 }
 
 impl Drop for Child {
+    /// Ends the child without waiting for it.
     fn drop(&mut self) {
-        self.end(Duration::ZERO);
+        let Some(mut process) = self.process.take() else { return };
+        if let Ok(Some(_)) = process.ended() {
+            return;
+        }
+        process.kill();
+        if let Ok(None) = process.ended() {
+            self.reaper.take(process);
+        }
     }
 }
 
@@ -275,6 +379,9 @@ mod job {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
     use super::*;
 
     #[test]
@@ -290,10 +397,82 @@ mod tests {
         assert_eq!(b.count(), 0);
     }
 
+    /// A process that takes no notice of being killed until `gone`, and says
+    /// when it is let go and whether it was gone by then.
+    #[derive(Debug)]
+    struct Stubborn {
+        gone: Arc<AtomicBool>,
+        killed: Arc<AtomicBool>,
+        let_go: Sender<bool>,
+    }
+
+    impl Process for Stubborn {
+        fn ended(&mut self) -> io::Result<Option<End>> {
+            Ok(self.gone.load(Ordering::SeqCst).then_some(End::Signal))
+        }
+
+        fn kill(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Stubborn {
+        fn drop(&mut self) {
+            let _ = self.let_go.send(self.gone.load(Ordering::SeqCst));
+        }
+    }
+
+    struct Rig {
+        child: Child,
+        reaper: Reaper,
+        gone: Arc<AtomicBool>,
+        killed: Arc<AtomicBool>,
+        let_go: Receiver<bool>,
+    }
+
+    fn held() -> Rig {
+        let (gone, killed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (sender, let_go) = channel();
+        let reaper = Reaper::default();
+        let process = Stubborn { gone: gone.clone(), killed: killed.clone(), let_go: sender };
+        Rig { child: Child { process: Some(Box::new(process)), stderr: None, reaper: reaper.clone() }, reaper, gone, killed, let_go }
+    }
+
+    /// A failure bound only.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_child_that_does_not_go_when_killed_is_left_to_the_reaper() {
+        let mut rig = held();
+        assert_eq!(rig.child.end_within(Duration::ZERO, Duration::ZERO), End::Stuck);
+        assert!(rig.killed.load(Ordering::SeqCst));
+        assert_eq!(rig.child.end(LIMIT), End::Stuck, "nothing is left to wait for");
+        assert_eq!(rig.let_go.try_recv(), Err(TryRecvError::Empty), "it is still held");
+        // It goes after all: it is reaped, and only then let go.
+        rig.gone.store(true, Ordering::SeqCst);
+        assert_eq!(rig.let_go.recv_timeout(LIMIT), Ok(true));
+        // The thread ended with that; the next one held gets a new one.
+        let (sender, let_go) = channel();
+        rig.reaper.take(Box::new(Stubborn { gone: rig.gone.clone(), killed: rig.killed.clone(), let_go: sender }));
+        assert_eq!(let_go.recv_timeout(LIMIT), Ok(true));
+    }
+
+    #[test]
+    fn a_dropped_child_is_killed_and_not_waited_for() {
+        let Rig { child, reaper, gone, killed, let_go } = held();
+        drop(child);
+        assert!(killed.load(Ordering::SeqCst));
+        assert_eq!(let_go.try_recv(), Err(TryRecvError::Empty));
+        // The reaper's thread does not outlive its owner.
+        drop(reaper);
+        assert_eq!(let_go.recv_timeout(LIMIT), Ok(false));
+        assert!(!gone.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn a_program_that_is_not_there_is_missing() {
         let program = Program { exe: "/nonexistent/program".into(), args: Vec::new(), dir: std::env::temp_dir() };
-        assert!(matches!(Child::start(&program), Err(StartError::Missing)));
+        assert!(matches!(Child::start(&program, &Reaper::default()), Err(StartError::Missing)));
     }
 
     #[cfg(unix)]
@@ -302,21 +481,22 @@ mod tests {
         use std::io::Write;
         let sh = |script: &str| Program { exe: "/bin/sh".into(), args: vec!["-c".into(), script.into()], dir: "/".into() };
         let limit = Duration::from_secs(60);
+        let reaper = Reaper::default();
 
-        let (mut child, mut pipes) = Child::start(&sh("read x; echo \"$x\"; echo why >&2; exit 7")).unwrap();
+        let (mut child, mut pipes) = Child::start(&sh("read x; echo \"$x\"; echo why >&2; exit 7"), &reaper).unwrap();
         pipes.input.write_all(b"hello\n").unwrap();
         let mut said = String::new();
         pipes.output.read_to_string(&mut said).unwrap();
         assert_eq!((said.as_str(), child.end(limit), child.last_words().as_str()), ("hello\n", End::Code(7), "why"));
 
-        let (mut child, pipes) = Child::start(&sh("cat; exit 3")).unwrap();
+        let (mut child, pipes) = Child::start(&sh("cat; exit 3"), &reaper).unwrap();
         drop(pipes.input);
         assert_eq!(child.end(limit), End::Code(3));
 
-        let (mut child, _pipes) = Child::start(&sh("kill -9 $$")).unwrap();
+        let (mut child, _pipes) = Child::start(&sh("kill -9 $$"), &reaper).unwrap();
         assert_eq!(child.end(limit), End::Signal);
 
-        let (mut child, _pipes) = Child::start(&sh("exec cat")).unwrap();
+        let (mut child, _pipes) = Child::start(&sh("exec cat"), &reaper).unwrap();
         assert_eq!(child.end(Duration::ZERO), End::Killed);
     }
 
@@ -325,7 +505,7 @@ mod tests {
     fn only_the_end_of_a_long_standard_error_is_kept() {
         let script = "i=0; while [ $i -lt 2000 ]; do echo 0123456789 >&2; i=$((i+1)); done; echo last >&2";
         let program = Program { exe: "/bin/sh".into(), args: vec!["-c".into(), script.into()], dir: "/".into() };
-        let (mut child, _pipes) = Child::start(&program).unwrap();
+        let (mut child, _pipes) = Child::start(&program, &Reaper::default()).unwrap();
         assert_eq!(child.end(Duration::from_secs(60)), End::Code(0));
         let words = child.last_words();
         assert!(words.ends_with("last") && words.len() <= KEPT_STDERR, "{}", words.len());

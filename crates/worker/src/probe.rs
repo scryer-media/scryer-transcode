@@ -106,34 +106,87 @@ pub async fn run(ffmpeg: &Path, args: &[String], timeout: Duration) -> Result<Ra
 /// at most the pass's probe limits of it.
 pub const PRESENCE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How much of ffmpeg's log is taken at a time.
+const PRESENCE_PART: usize = 16 * 1024;
+
+/// How much of one log line is kept; the rest of a longer line is dropped.
+/// What a stream or input line says of it comes first.
+const PRESENCE_LINE: usize = 4 * 1024;
+
+/// What the log of `scryer_transcode_command::translate_presence`'s command
+/// said so far, read line by line, so the length of the log does not
+/// matter. It holds one line, which grows up to [`PRESENCE_LINE`], and the
+/// ids found, as many as the streams ffmpeg opens.
+#[derive(Default)]
+struct PresenceLog {
+    line: Vec<u8>,
+    /// The input was opened: ffmpeg lists its streams only then.
+    opened: bool,
+    ids: Vec<u32>,
+}
+
+impl PresenceLog {
+    fn take(&mut self, mut part: &[u8]) {
+        while let Some(end) = part.iter().position(|b| *b == b'\n') {
+            let (rest_of_line, after) = part.split_at(end);
+            self.keep(rest_of_line);
+            self.end_line();
+            part = after.get(1..).unwrap_or_default();
+        }
+        self.keep(part);
+    }
+
+    fn keep(&mut self, text: &[u8]) {
+        let room = PRESENCE_LINE.saturating_sub(self.line.len());
+        self.line.extend_from_slice(text.get(..room).unwrap_or(text));
+    }
+
+    fn end_line(&mut self) {
+        self.opened |= self.line.starts_with(b"Input #0,");
+        for id in scryer_transcode_command::present_streams(&self.line) {
+            if !self.ids.contains(&id) {
+                self.ids.push(id);
+            }
+        }
+        self.line.clear();
+    }
+}
+
 /// The stream ids ffmpeg finds in a pass's source, from
 /// `scryer_transcode_command::translate_presence`'s command run to its end
 /// within [`PRESENCE_TIMEOUT`]. ffmpeg exits non-zero, as the command has
-/// no output; what counts is the stream list it logged, of which at most
-/// [`scryer_transcode_command::MAX_PRESENCE_LOG`] bytes are kept and the
-/// rest dropped so ffmpeg never stalls on a full pipe. `started` is given
-/// ffmpeg's pid as soon as it runs: the worker's loopback link serves a
-/// source only to the ffmpeg registered for it.
+/// no output; what counts is the stream list it logged, read whole
+/// ([`PresenceLog`]). A log without an opened input lists nothing, which
+/// says nothing of the source: that is a failure, never an empty list.
+/// `started` is given ffmpeg's pid as soon as it runs: the worker's
+/// loopback link serves a source only to the ffmpeg registered for it.
 pub async fn presence(ffmpeg: &Path, args: &[String], started: impl FnOnce(u32)) -> Result<Vec<u32>, ProbeFailure> {
-    let mut child = ffmpeg_command(ffmpeg).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|_| ProbeFailure::SpawnFailed)?;
-    let _ = scryer_transcode_run::child::after_spawn(&child);
+    let mut command = ffmpeg_command(ffmpeg);
+    command.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = scryer_transcode_run::process::start(&mut command).map_err(|_| ProbeFailure::SpawnFailed)?;
     if let Some(pid) = child.id() {
         started(pid);
     }
     let mut pipe = child.stderr.take();
     let finish = async {
-        let mut log = Vec::new();
+        let mut log = PresenceLog::default();
         if let Some(pipe) = pipe.as_mut() {
-            (&mut *pipe).take(scryer_transcode_command::MAX_PRESENCE_LOG as u64).read_to_end(&mut log).await?;
-            tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
+            let mut part = Vec::with_capacity(PRESENCE_PART);
+            while pipe.read_buf(&mut part).await? > 0 {
+                log.take(&part);
+                part.clear();
+            }
+            // A last line without its end.
+            log.end_line();
         }
-        child.wait().await?;
-        Ok::<_, std::io::Error>(log)
+        Ok::<_, std::io::Error>((child.wait().await?, log))
     };
     match tokio::time::timeout(PRESENCE_TIMEOUT, finish).await {
         Err(_) => Err(ProbeFailure::Timeout),
         Ok(Err(_)) => Err(ProbeFailure::SpawnFailed),
-        Ok(Ok(log)) => Ok(scryer_transcode_command::present_streams(&log)),
+        Ok(Ok((_, log))) if log.opened => Ok(log.ids),
+        Ok(Ok((status, _))) if status.success() => Err(ProbeFailure::NoOutput),
+        Ok(Ok(_)) => Err(ProbeFailure::ExitedNonZero),
     }
 }
 
@@ -226,8 +279,8 @@ async fn run_to(
     if let Some(route) = route {
         route.starting();
     }
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
-    let _ = scryer_transcode_run::child::after_spawn(&child);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = scryer_transcode_run::process::start(&mut command).map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
     if let (Some(route), Some(pid)) = (route, child.id()) {
         route.set_pid(pid);
     }
@@ -379,10 +432,10 @@ fn family_row_id(family: HwFamily) -> Option<&'static str> {
 }
 
 /// List what passed with no device: NVENC, VideoToolbox, Vulkan and AMF
-/// probe without a render node, and so does every family where the system
-/// has none (macOS, Windows). A family goes on the one found device of its
-/// maker; with none or several, it gets a row of its own, named for the
-/// family, that is no render node.
+/// probe without a render node everywhere, and Quick Sync does off Linux;
+/// VAAPI never does ([`needs_node`]). A family goes on the one found device
+/// of its maker; with none or several, it gets a row of its own, named for
+/// the family, that is no render node.
 fn list_deviceless(devices: &mut Vec<GpuDevice>, probes: &[HwProbe]) {
     for pr in probes.iter().filter(|p| p.passed() && p.device.is_none()) {
         let vendor = family_vendor(pr.family);
@@ -425,8 +478,36 @@ pub fn render_nodes() -> Vec<(String, String)> {
     nodes.into_iter().enumerate().map(|(i, p)| (format!("gpu{i}"), p)).collect()
 }
 
-fn needs_node(f: HwFamily) -> bool {
-    matches!(f, HwFamily::Vaapi | HwFamily::Qsv)
+/// Whether a family is reached through a render node on `os`. Quick Sync is
+/// on Linux, where it runs over VAAPI; elsewhere it finds its own device.
+fn needs_node(f: HwFamily, os: Os) -> bool {
+    match f {
+        HwFamily::Vaapi => true,
+        HwFamily::Qsv => match os {
+            Os::Linux => true,
+            Os::Macos | Os::Windows | Os::Unknown => false,
+        },
+        HwFamily::Nvenc | HwFamily::Videotoolbox | HwFamily::Vulkan | HwFamily::Amf | HwFamily::Unknown => false,
+    }
+}
+
+/// The family whose passes decode through the listed hwaccel `accel` on
+/// `os`, if the worker knows one. D3D11VA decodes on any maker's GPU, so it
+/// is AMF's only where one of AMF's encoders is `proven`: a pass decodes
+/// through it for those alone.
+fn decode_family(accel: &str, os: Os, proven: &[ProvenEncoder]) -> Option<HwFamily> {
+    match accel {
+        "vaapi" => Some(HwFamily::Vaapi),
+        "qsv" => Some(HwFamily::Qsv),
+        "cuda" => Some(HwFamily::Nvenc),
+        "videotoolbox" => Some(HwFamily::Videotoolbox),
+        "vulkan" => Some(HwFamily::Vulkan),
+        "d3d11va" => match os {
+            Os::Windows => proven.iter().any(|(_, family, _)| *family == HwFamily::Amf).then_some(HwFamily::Amf),
+            Os::Linux | Os::Macos | Os::Unknown => None,
+        },
+        _ => None,
+    }
 }
 
 /// Device set-up arguments and the filter that puts software frames on the
@@ -521,10 +602,10 @@ fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
-async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily, node: Option<(&str, &str)>, depth: ProbeDepth) -> HwProbe {
+async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily, node: Option<(&str, &str)>, depth: ProbeDepth, os: Os) -> HwProbe {
     let out = dir.join(format!("enc-{encoder}-{}-{depth:?}.mkv", node.map_or("none", |n| n.0)));
     let _ = std::fs::remove_file(&out);
-    let failure = if needs_node(family) && node.is_none() {
+    let failure = if needs_node(family, os) && node.is_none() {
         Some(ProbeFailure::DeviceMissing)
     } else {
         match run(ffmpeg, &probe_encode_args(encoder, family, node.map(|n| n.1), depth, &out), PROBE_TIMEOUT).await {
@@ -540,6 +621,7 @@ async fn probe_encode(ffmpeg: &Path, dir: &Path, encoder: &str, family: HwFamily
 /// Decode a sample on the device and require the frames to arrive there:
 /// `hwdownload` only accepts hardware frames, so a silent fallback to
 /// software decode fails the probe. The output must not be empty.
+#[allow(clippy::too_many_arguments)]
 async fn probe_decode(
     ffmpeg: &Path,
     dir: &Path,
@@ -548,10 +630,11 @@ async fn probe_decode(
     family: HwFamily,
     node: Option<(&str, &str)>,
     sample: &Path,
+    os: Os,
 ) -> HwProbe {
     let out = dir.join(format!("dec-{codec}-{family:?}.mkv"));
     let _ = std::fs::remove_file(&out);
-    let failure = match (dialect.and_then(|d| d.hwaccel(family)), needs_node(family) && node.is_none()) {
+    let failure = match (dialect.and_then(|d| d.hwaccel(family)), needs_node(family, os) && node.is_none()) {
         (_, true) => Some(ProbeFailure::DeviceMissing),
         (None, _) => Some(ProbeFailure::Unknown),
         (Some(Hwaccel { name: accel, output_format: outfmt }), false) => {
@@ -783,7 +866,8 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     };
     // Passes and probes are spelled for the release; one older than the
     // floor is spelled as the floor.
-    let dialect = version.dialect(Os::this_build());
+    let os = Os::this_build();
+    let dialect = version.dialect(os);
     let Assembled { ffmpeg: facts, hwaccels } = read_listings(ffmpeg, source, &version, dialect.as_ref()).await;
     let listed: Vec<(MediaKind, String)> = facts.capabilities.encoders.iter().map(|e| (e.kind, e.name.clone())).collect();
     let names: Vec<String> = listed.iter().map(|(_, n)| n.clone()).collect();
@@ -815,12 +899,12 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
         if *kind != MediaKind::Video || !OUTPUT_CODECS.contains(&enc.split('_').next().unwrap_or("")) {
             continue;
         }
-        if needs_node(family) && !nodes.is_empty() {
+        if needs_node(family, os) && !nodes.is_empty() {
             for (id, path) in &nodes {
-                probes.push(probe_encode(ffmpeg, dir, enc, family, Some((id, path)), ProbeDepth::Eight).await);
+                probes.push(probe_encode(ffmpeg, dir, enc, family, Some((id, path)), ProbeDepth::Eight, os).await);
             }
         } else {
-            probes.push(probe_encode(ffmpeg, dir, enc, family, None, ProbeDepth::Eight).await);
+            probes.push(probe_encode(ffmpeg, dir, enc, family, None, ProbeDepth::Eight, os).await);
         }
     }
     let proven: Vec<ProvenEncoder> = probes
@@ -846,7 +930,7 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
         };
         if claims_ten(enc, details.iter().find(|d| &d.name == enc)) {
             let node = node.as_ref().map(|(id, path)| (id.as_str(), path.as_str()));
-            match probe_encode(ffmpeg, dir, enc, *family, node, ProbeDepth::Ten).await.failure {
+            match probe_encode(ffmpeg, dir, enc, *family, node, ProbeDepth::Ten, os).await.failure {
                 None => depths.bit_depths.push(10),
                 f => depths.ten_bit_failure = f,
             }
@@ -872,22 +956,15 @@ pub async fn probe_all(ffmpeg: &Path, source: FfmpegSource, dir: &Path) -> Probe
     // Decode probes: every hardware decode path of a family the worker
     // knows, spelled as passes will spell it.
     for accel in &hwaccels {
-        let family = match accel.as_str() {
-            "vaapi" => HwFamily::Vaapi,
-            "qsv" => HwFamily::Qsv,
-            "cuda" => HwFamily::Nvenc,
-            "videotoolbox" => HwFamily::Videotoolbox,
-            "vulkan" => HwFamily::Vulkan,
-            _ => continue,
-        };
+        let Some(family) = decode_family(accel, os, &proven) else { continue };
         for codec in DECODE_CODECS {
             let Some(sample) = make_sample(ffmpeg, dir, codec, &names, &proven).await else { continue };
-            if needs_node(family) && !nodes.is_empty() {
+            if needs_node(family, os) && !nodes.is_empty() {
                 for (id, path) in &nodes {
-                    probes.push(probe_decode(ffmpeg, dir, dialect.as_ref(), codec, family, Some((id, path)), &sample).await);
+                    probes.push(probe_decode(ffmpeg, dir, dialect.as_ref(), codec, family, Some((id, path)), &sample, os).await);
                 }
             } else {
-                probes.push(probe_decode(ffmpeg, dir, dialect.as_ref(), codec, family, None, &sample).await);
+                probes.push(probe_decode(ffmpeg, dir, dialect.as_ref(), codec, family, None, &sample, os).await);
             }
         }
     }
@@ -1089,6 +1166,102 @@ esac
         // The same ffmpeg reads the same: a recheck sees no change.
         let again = probe_all(&ffmpeg, FfmpegSource::Operator, &d.join("p")).await;
         assert_eq!(again.ffmpeg, p.ffmpeg);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A stand-in ffmpeg in `dir` that runs `script`.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let ffmpeg = dir.join("ffmpeg");
+        std::fs::write(&ffmpeg, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ffmpeg
+    }
+
+    /// Quick Sync finds its own device off Linux, so its probe runs there
+    /// with no render node; on Linux, and VAAPI anywhere, none is a missing
+    /// device and nothing runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quick_sync_needs_a_render_node_on_linux_only() {
+        let d = temp("probe-qsv-node");
+        // Writes its last argument, the output, as a probe that passes does.
+        let ffmpeg = stand_in(&d, "for out; do :; done\necho frames > \"$out\"\n");
+        let dialect = Dialect::for_build(Some(scryer_transcode_command::FFMPEG_FLOOR), Os::Windows).unwrap();
+        let missing = Some(ProbeFailure::DeviceMissing);
+        for (family, os, failure) in [
+            (HwFamily::Qsv, Os::Windows, None),
+            (HwFamily::Qsv, Os::Linux, missing),
+            (HwFamily::Vaapi, Os::Windows, missing),
+            (HwFamily::Vaapi, Os::Linux, missing),
+            (HwFamily::Nvenc, Os::Linux, None),
+        ] {
+            let p = probe_encode(&ffmpeg, &d, "hevc_probe", family, None, ProbeDepth::Eight, os).await;
+            assert_eq!((p.failure, p.device), (failure, None), "encode, {family:?} on {os:?}");
+            let p = probe_decode(&ffmpeg, &d, Some(&dialect), "hevc", family, None, &d.join("sample"), os).await;
+            assert_eq!((p.failure, p.device), (failure, None), "decode, {family:?} on {os:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn d3d11va_is_amf_s_decode_on_windows_where_amf_encodes() {
+        let amf: ProvenEncoder = ("hevc_amf".into(), HwFamily::Amf, None);
+        let nvenc: ProvenEncoder = ("hevc_nvenc".into(), HwFamily::Nvenc, None);
+        assert_eq!(decode_family("d3d11va", Os::Windows, &[nvenc.clone(), amf.clone()]), Some(HwFamily::Amf));
+        // Another maker's GPU decodes through it too: no AMF is made of that.
+        assert_eq!(decode_family("d3d11va", Os::Windows, &[nvenc]), None);
+        assert_eq!(decode_family("d3d11va", Os::Linux, &[amf]), None);
+        for (accel, family) in [
+            ("vaapi", Some(HwFamily::Vaapi)),
+            ("qsv", Some(HwFamily::Qsv)),
+            ("cuda", Some(HwFamily::Nvenc)),
+            ("videotoolbox", Some(HwFamily::Videotoolbox)),
+            ("vulkan", Some(HwFamily::Vulkan)),
+            ("dxva2", None),
+        ] {
+            assert_eq!(decode_family(accel, Os::Windows, &[]), family, "{accel}");
+        }
+    }
+
+    /// The whole log is read: a stream listed after more than 256 KiB of
+    /// warnings, and one after a line longer than is kept, are found.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stream_listed_after_a_long_log_is_present() {
+        let d = temp("probe-presence-long");
+        let ffmpeg = stand_in(
+            &d,
+            "head -c 300000 /dev/zero | tr '\\0' '\\n' >&2\n\
+             echo \"Input #0, mpeg, from 'x':\" >&2\n\
+             echo '  Stream #0:0[0x1e0]: Video: mpeg2video' >&2\n\
+             head -c 100000 /dev/zero | tr '\\0' 'x' >&2\n\
+             printf '\\n  Stream #0:1[0x80]: Audio: ac3\\n  Stream #0:1[0x80]: Audio: ac3\\n  Stream #0:2[0x20]: Subtitle: dvd_subtitle' >&2\n\
+             exit 1\n",
+        );
+        let mut pid = None;
+        assert_eq!(presence(&ffmpeg, &[], |p| pid = Some(p)).await, Ok(vec![0x1e0, 0x80, 0x20]));
+        assert!(pid.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An input that was not opened says nothing of its streams; one that
+    /// was opened and names none lists none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_input_that_was_not_opened_is_a_failure_not_an_empty_list() {
+        let d = temp("probe-presence-unopened");
+        let refused = "echo 'Error opening input: Input/output error' >&2\n";
+        for (script, found) in [
+            (format!("{refused}exit 1\n"), Err(ProbeFailure::ExitedNonZero)),
+            (format!("{refused}exit 0\n"), Err(ProbeFailure::NoOutput)),
+            ("echo \"Input #0, mpeg, from 'x':\" >&2\nexit 1\n".to_string(), Ok(vec![])),
+        ] {
+            let ffmpeg = stand_in(&d, &script);
+            assert_eq!(presence(&ffmpeg, &[], drop).await, found, "{script}");
+        }
+        assert_eq!(presence(&d.join("no-such-ffmpeg"), &[], drop).await, Err(ProbeFailure::SpawnFailed));
         let _ = std::fs::remove_dir_all(&d);
     }
 

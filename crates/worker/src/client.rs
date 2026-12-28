@@ -433,6 +433,13 @@ impl Link {
     /// reads an answer: `Settled::Done` ends with that value,
     /// `Settled::Refused` is a refusal that sending again will not change,
     /// `Settled::Again` sends again.
+    ///
+    /// Once `stop` is set nothing more is sent, whether or not a link is up,
+    /// and a send under way is dropped. Dropping one resets its stream; the
+    /// core may have taken it all the same, as it may when a connection ends
+    /// before the answer. That loses nothing: the core settles blocks by
+    /// their offset, chunks by their hash and a finish by what it has
+    /// committed, so a later send of the same thing is answered.
     async fn resend<T, F: Future<Output = anyhow::Result<Answer>>>(
         links: &Links,
         stop: &CancellationToken,
@@ -441,8 +448,16 @@ impl Link {
         mut settled: impl FnMut(&Answer) -> Settled<T>,
     ) -> Result<T, SendError> {
         loop {
+            if stop.is_cancelled() {
+                return Err(SendError::Stopped);
+            }
             let Some(link) = links.up(stop).await else { return Err(SendError::Stopped) };
-            let last = match send(link).await {
+            let sent = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(SendError::Stopped),
+                sent = send(link) => sent,
+            };
+            let last = match sent {
                 Ok(a) => match settled(&a) {
                     Settled::Done(value) => return Ok(value),
                     Settled::Refused => return Err(SendError::Refused(a.refusal())),
@@ -692,6 +707,9 @@ impl Links {
         let mut puts = JoinSet::new();
         loop {
             while puts.len() < UPLOADS_IN_FLIGHT && offset < size {
+                if stop.is_cancelled() {
+                    return Err(UploadError::block(offset, SendError::Stopped));
+                }
                 let len = (UPLOAD_BLOCK as u64).min(size - offset) as usize;
                 let (f, mut buf, at) = (file.clone(), spare.pop().unwrap_or_default(), offset);
                 let (buf, next_digest) = tokio::task::spawn_blocking(move || {
@@ -721,6 +739,9 @@ impl Links {
                 None => break,
                 Some(r) => spare.extend(r.map_err(|_| UploadError::block(offset, SendError::Internal))??),
             }
+        }
+        if stop.is_cancelled() {
+            return Err(UploadError { sending: Sending::Finish(size), error: SendError::Stopped });
         }
         let blake3 = digest.map(|hash| *hash.finalize().as_bytes());
         self.finish_with(job, target, UploadFinish { size, crc, blake3 }, stop, limit).await
@@ -919,6 +940,13 @@ impl Links {
     /// Returns whether the core accepted it.
     pub async fn report(&self, job: &str, run: u32, body: Bytes, stop: &CancellationToken) -> anyhow::Result<bool> {
         let route = Route::Report { job: job.into(), run };
+        // A pass that ended as the worker stops: one try, on the link that is up.
+        if stop.is_cancelled() {
+            return Ok(match self.current() {
+                Some(link) => link.call(&route, &[], body, SMALL_ANSWER).await.is_ok_and(|a| a.ok()),
+                None => false,
+            });
+        }
         // Patience without end: only the answer or `stop` ends it.
         let mut patience = Patience::new(Duration::MAX);
         let send = |link: Link| {
@@ -1364,6 +1392,91 @@ mod tests {
         let e = links.finish("silent", target, 4, 0, &stop, REQUEST).await.unwrap_err();
         assert_eq!(e.error, SendError::Stopped);
         server.abort();
+    }
+
+    /// With the link up and `stop` already set nothing leaves the worker: no
+    /// block, no finish (an empty file has only that) and no report. The
+    /// first request the core sees is the one sent afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_once_stopped_even_with_a_link_up() {
+        let dir = crate::testutil::temp("client-stopped");
+        let (full, empty) = (dir.join("full"), dir.join("empty"));
+        std::fs::write(&full, vec![7u8; 1000]).unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        let (link, mut rx) = pair(REQUEST).await;
+        let links = Arc::new(Links::default());
+        links.set(Some(link));
+        let (stop, target) = (CancellationToken::new(), Target::Video { run: 1, index: 0 });
+        stop.cancel();
+        let stopped = |sending| UploadError { sending, error: SendError::Stopped };
+        let data = Bytes::from_static(b"data");
+        let block = Block { offset: 0, crc: crc64(&data), data };
+        assert_eq!(links.put_block("job_1", target, block, &stop, REQUEST).await.unwrap_err(), stopped(Sending::Block(0)));
+        assert_eq!(links.finish("job_1", target, 4, 0, &stop, REQUEST).await.unwrap_err(), stopped(Sending::Finish(4)));
+        assert_eq!(links.upload("job_1", target, &full, &stop, REQUEST).await.unwrap_err(), stopped(Sending::Block(0)));
+        assert_eq!(links.upload("job_1", target, &empty, &stop, REQUEST).await.unwrap_err(), stopped(Sending::Finish(0)));
+
+        let server = tokio::spawn(async move {
+            let (req, mut r) = rx.recv().await.unwrap();
+            let path = req.uri().path().to_string();
+            let _ = body_of(req.into_body()).await;
+            r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+            // Its connection is served until the answer is out.
+            (path, rx)
+        });
+        links.finish("after", target, 4, 0, &CancellationToken::new(), REQUEST).await.unwrap();
+        let (first, _rx) = server.await.unwrap();
+        assert!(first.contains("/after/"), "{first}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A block the core has taken and not answered ends as stopped when
+    /// `stop` comes, not at the request's own bound, and no finish follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_is_tried_once_when_already_stopped() {
+        let links = Arc::new(Links::default());
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert!(!links.report("job_1", 1, Bytes::from_static(b"{}"), &stop).await.unwrap());
+        let (link, mut rx) = pair(REQUEST).await;
+        links.set(Some(link));
+        let server = tokio::spawn(async move {
+            let (req, mut r) = rx.recv().await.unwrap();
+            let path = req.uri().path().to_string();
+            let _ = body_of(req.into_body()).await;
+            r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+            (path, rx)
+        });
+        assert!(links.report("job_1", 1, Bytes::from_static(b"{}"), &stop).await.unwrap());
+        let (path, _rx) = server.await.unwrap();
+        assert!(path.contains("/job_1/"), "{path}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_block_under_way_and_sends_no_finish() {
+        let dir = crate::testutil::temp("client-stop-block");
+        let path = dir.join("seg");
+        std::fs::write(&path, vec![7u8; 1000]).unwrap();
+        let (link, mut rx) = pair(REQUEST).await;
+        let links = Arc::new(Links::default());
+        links.set(Some(link));
+        let stop = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let (l, p, s) = (links.clone(), path.clone(), stop.clone());
+        let upload = tokio::spawn(async move { l.upload("job_1", Target::Video { run: 1, index: 0 }, &p, &s, REQUEST).await });
+        let (req, _unanswered) = rx.recv().await.unwrap();
+        assert_eq!(body_of(req.into_body()).await.len(), 1000);
+        stop.cancel();
+        assert_eq!(upload.await.unwrap().unwrap_err(), UploadError { sending: Sending::Block(0), error: SendError::Stopped });
+        assert!(start.elapsed() < REQUEST);
+
+        let l = links.clone();
+        let after = tokio::spawn(async move { l.finish("after", Target::Video { run: 1, index: 0 }, 4, 0, &CancellationToken::new(), REQUEST).await });
+        let (req, mut r) = rx.recv().await.unwrap();
+        assert!(req.uri().path().contains("/after/"), "{}", req.uri().path());
+        r.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
+        after.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A pass report the core answers as busy is sent again until it is

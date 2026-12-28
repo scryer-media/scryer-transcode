@@ -123,6 +123,8 @@ pub struct Tray {
     update_asked: bool,
     /// The step last taken, until another is due.
     step: Step,
+    /// The engine's count of steps the worker did not do, as last seen.
+    steps_failed: u64,
     profile: Profile,
     log: Log,
     words: Words,
@@ -182,6 +184,7 @@ impl Tray {
             updater,
             update_asked: false,
             step: Step::Nothing,
+            steps_failed: 0,
             log: profile.log(),
             desktop: profile.desktop(),
             words,
@@ -351,6 +354,10 @@ impl Tray {
         }
         if self.quitting {
             return;
+        }
+        if self.now.steps_failed != self.steps_failed {
+            self.steps_failed = self.now.steps_failed;
+            self.step = std::mem::replace(&mut self.step, Step::Nothing).not_done_by_the_worker();
         }
         let step = Step::next(&self.update, Hands::of(&self.now), &self.desktop, self.update_asked);
         if step == self.step {
@@ -708,7 +715,7 @@ impl Tray {
         }
         self.quitting = true;
         self.pairing = Pairing::Idle;
-        self.ask(Command::Quit { within: STOP });
+        self.engine.quit(STOP);
     }
 
     fn chosen(&mut self, choice: Choice, shell: &Shell<'_>) {

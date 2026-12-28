@@ -61,7 +61,7 @@ fn compose(dir: &Path) -> Composed {
     let ms = |t: i64| (frames.seconds(t) * 1000.0).round() as i64;
     let want = (0..=b.len()).map(|j| ms(frames.pts[j * per])).collect();
     let origin = segment_origin(&frames, &b, 0);
-    let spec = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), opus.as_ref());
+    let spec = pass_args(&preset, &shape, &b, origin, &Restart::first(&shape), opus.as_ref()).unwrap();
     Composed { src, side, spec, want }
 }
 
@@ -165,8 +165,8 @@ fn side_codecs(dir: &Path, files: &[(Target, Vec<u8>)]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
-    not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
-    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+    not(all(under_test_floor, under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and an ffmpeg under test at the worker's floor with a video encoder (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
 )]
 async fn navigation_finishes_while_the_encoder_is_uploading() {
     use scryer_transcode_command::PassKind;
@@ -358,8 +358,8 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
-    not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
-    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+    not(all(under_test_floor, under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and an ffmpeg under test at the worker's floor with a video encoder (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
 )]
 async fn a_composed_pass_runs_end_to_end() {
     let dir = temp("e2e");
@@ -438,8 +438,8 @@ async fn a_composed_pass_runs_end_to_end() {
 /// pass runs again reading less from the core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
-    not(all(under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
-    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+    not(all(under_test_floor, under_test_video, fixture_has = "libx264", fixture_has = "ac3")),
+    ignore = "needs the fixture ffmpeg's libx264 and ac3 encoders, and an ffmpeg under test at the worker's floor with a video encoder (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
 )]
 async fn spill_outlives_the_link_and_the_process() {
     let dir = temp("e2e-restart");

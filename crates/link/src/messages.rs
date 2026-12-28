@@ -588,9 +588,11 @@ pub enum PassEnd {
     /// The worker could not start or watch ffmpeg.
     PassWorkerError,
     /// ffmpeg exited 0, but a source read it asked for failed, so what it
-    /// wrote may be cut short. Nothing of the pass is finished. Reading a
-    /// mapped source, also: the file failed or went away during the pass,
-    /// whatever ffmpeg's exit ([`crate::mapped::codes::READ_FAILED`]).
+    /// wrote may be cut short. Video segments ffmpeg had closed may already
+    /// be finished and are safe to resume from; the side stream is not
+    /// finished. Reading a mapped source, also: the file failed or went away
+    /// during the pass, whatever ffmpeg's exit
+    /// ([`crate::mapped::codes::READ_FAILED`]).
     PassSourceFailed,
     /// The scratch fell below its floor while the pass ran; ffmpeg stopped
     /// before the disk filled.
