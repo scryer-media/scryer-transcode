@@ -158,13 +158,12 @@ jobs:
           fi
           grep -q "never built into an optimized binary" guard.log
 
+  # A short pass over every target, 15 minutes of fuzzing in all; fuzz.yml
+  # is the long one.
   fuzz:
     runs-on: ubuntu-26.04
-    # Every target at FUZZ_SECONDS, plus the build.
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
-      # Seconds each target runs.
-      FUZZ_SECONDS: "120"
       # A dated nightly, so a new nightly cannot break the job unannounced.
       NIGHTLY: nightly-2026-08-12
       # The sanitizer needs the glibc target; the installed cargo-fuzz
@@ -174,24 +173,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$NIGHTLY" --profile minimal
-      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+      - uses: ./.github/actions/fuzz
         with:
-          tool: cargo-fuzz
-      # cargo-fuzz has no --locked; this fails first if fuzz/Cargo.lock is stale.
-      - run: cargo +"$NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
-      - run: cargo +"$NIGHTLY" fuzz build -O --target "$FUZZ_TARGET"
-      - name: Run every target for its time budget
-        run: |
-          set -eu
-          for t in $(cargo +"$NIGHTLY" fuzz list); do
-            echo "::group::$t"
-            cargo +"$NIGHTLY" fuzz run -O --target "$FUZZ_TARGET" "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048
-            echo "::endgroup::"
-          done
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-artifacts
-          path: fuzz/artifacts
-          if-no-files-found: ignore
+          seconds: 900

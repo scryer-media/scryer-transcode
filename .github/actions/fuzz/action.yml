@@ -1,0 +1,43 @@
+name: Fuzz
+description: Runs every fuzz target, sharing one time budget equally between them.
+
+inputs:
+  seconds:
+    description: Seconds of fuzzing in all, shared between the targets
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup toolchain install "$NIGHTLY" --profile minimal
+    - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+      with:
+        tool: cargo-fuzz
+    # cargo-fuzz has no --locked; this fails first if fuzz/Cargo.lock is stale.
+    - shell: bash
+      run: cargo +"$NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
+    - shell: bash
+      run: cargo +"$NIGHTLY" fuzz build -O --target "$FUZZ_TARGET"
+    - name: Run every target for its share of the budget
+      shell: bash
+      env:
+        FUZZ_BUDGET: ${{ inputs.seconds }}
+      run: |
+        set -eu
+        targets=$(cargo +"$NIGHTLY" fuzz list)
+        count=$(printf '%s\n' "$targets" | grep -c .)
+        each=$((FUZZ_BUDGET / count))
+        if [ "$each" -lt 1 ]; then each=1; fi
+        echo "$count targets, $each seconds each"
+        for t in $targets; do
+          echo "::group::$t"
+          cargo +"$NIGHTLY" fuzz run -O --target "$FUZZ_TARGET" "$t" -- -max_total_time="$each" -rss_limit_mb=2048
+          echo "::endgroup::"
+        done
+    - if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: fuzz-artifacts
+        path: fuzz/artifacts
+        if-no-files-found: ignore
