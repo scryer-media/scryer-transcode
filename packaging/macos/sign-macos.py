@@ -218,6 +218,9 @@ def privacy(app):
     # compares it by.
     prefix = os.fsencode(Path("/home") / "linuxbrew" / ".linuxbrew") + b"/"
     head, tail = prefix[:16], prefix[-16:]
+    # Two roots of the Blu-ray Java player's own file tree, which a build may
+    # lay end to end: neither is a path on any machine.
+    player = b"/home" + b"/persistent"
     for path in app.rglob("*"):
         name = path.relative_to(app).as_posix()
         if path.is_symlink() or path.suffix.lower() in {".key", ".pem", ".p8", ".p12", ".pfx"}:
@@ -229,6 +232,8 @@ def privacy(app):
             for match in re.finditer(rb"(?:/Users|/home)/(?!runner/|Shared/)[\w.-]+/", data):
                 start = match.start()
                 if executable and data[start:start + len(prefix)] == prefix:
+                    continue
+                if executable and data[start:start + len(player)] == player:
                     continue
                 if executable and data[start:start + 16] == head and tail in (
                         data[max(start - 16, 0):start], data[start + 16:start + 32]):
