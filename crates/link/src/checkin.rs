@@ -11,6 +11,12 @@
 //! names the check-in revision it belongs to, so the core can tell when it
 //! missed a check-in.
 //!
+//! Every [`Status`] has a number ([`StatusSeq`]), and a pass's report names
+//! the last one that may still show its run
+//! ([`PassReport::last_status`](crate::messages::PassReport::last_status)).
+//! A status and a report travel on requests of their own, so the core may
+//! take them in either order; the number says which came first.
+//!
 //! Privacy: no host name (the worker name is sent only when the operator
 //! set one), no user names, no paths (scratch is described by an optional
 //! operator label and devices by ids the worker gives them), no
@@ -487,6 +493,7 @@ pub enum ProblemCode {
     FfmpegTooOld,
     Probing,
     Paused,
+    ScratchGroupWritable,
     Other(String),
 }
 
@@ -518,6 +525,11 @@ pub mod codes {
     /// it already holds goes on, passes pushed for it included. A core built
     /// before this code ignores it; the worker refuses the jobs it is sent.
     pub const PAUSED: &str = "WORKER_PAUSED";
+    /// The group of the operator's scratch root can write to it, and it has
+    /// no sticky bit: a member can replace the worker's folder in it. A
+    /// warning: the worker uses the root and takes jobs. A core built before
+    /// this code keeps it as unknown.
+    pub const SCRATCH_GROUP_WRITABLE: &str = "WORKER_SCRATCH_GROUP_WRITABLE";
     pub const ALL: &[&str] = &[
         SCRATCH_NOT_WRITABLE,
         SCRATCH_BELOW_FLOOR,
@@ -529,6 +541,7 @@ pub mod codes {
         FFMPEG_TOO_OLD,
         PROBING,
         PAUSED,
+        SCRATCH_GROUP_WRITABLE,
     ];
 }
 
@@ -544,6 +557,7 @@ impl ProblemCode {
         Self::FfmpegTooOld,
         Self::Probing,
         Self::Paused,
+        Self::ScratchGroupWritable,
     ];
 
     pub fn code(&self) -> &str {
@@ -558,6 +572,7 @@ impl ProblemCode {
             Self::FfmpegTooOld => codes::FFMPEG_TOO_OLD,
             Self::Probing => codes::PROBING,
             Self::Paused => codes::PAUSED,
+            Self::ScratchGroupWritable => codes::SCRATCH_GROUP_WRITABLE,
             Self::Other(c) => c,
         }
     }
@@ -575,7 +590,7 @@ impl ProblemCode {
     /// pass with it; [`Self::Paused`] alone lets the passes of a job it
     /// already holds go on.
     pub fn blocks_jobs(&self) -> bool {
-        !matches!(self, Self::ClockSkew | Self::Other(_))
+        !matches!(self, Self::ClockSkew | Self::ScratchGroupWritable | Self::Other(_))
     }
 }
 
@@ -642,6 +657,8 @@ pub struct HealthInputs {
     pub write_failure: Option<WriteFailure>,
     pub free_bytes: Option<u64>,
     pub floor_bytes: u64,
+    /// The scratch root's group can replace the worker's folder in it.
+    pub scratch_group_writable: bool,
     /// The handshake's clock reading, when there was one.
     pub clock: Option<ClockReading>,
     /// The loopback peer check failed its self-test.
@@ -671,6 +688,9 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
     {
         out.push(Problem { free_bytes: Some(free), floor_bytes: Some(i.floor_bytes), ..Problem::new(ProblemCode::ScratchBelowFloor) });
     }
+    if i.scratch_group_writable {
+        out.push(Problem::new(ProblemCode::ScratchGroupWritable));
+    }
     if !i.probing {
         if i.ffmpeg_found && !i.ffmpeg_release.is_some_and(FfmpegRelease::meets_floor) {
             out.push(Problem { ffmpeg_release: i.ffmpeg_release, ffmpeg_floor: Some(FFMPEG_FLOOR), ..Problem::new(ProblemCode::FfmpegTooOld) });
@@ -699,6 +719,21 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
     out
 }
 
+/// The place of a [`Status`] among those its worker process gathered: each
+/// is one above the last, from 1, across connections. It starts again with
+/// the process. 0, what an older worker's absent number decodes to, comes
+/// before every status that has one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StatusSeq(pub u64);
+
+impl StatusSeq {
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
 /// What changes while the worker runs. Sent in every check-in and
 /// heartbeat; gathering it reads counters and asks the OS for free space
 /// and memory, and writes nothing.
@@ -706,6 +741,11 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
 pub struct Status {
     /// The check-in revision these facts go with.
     pub checkin_rev: u64,
+    /// This status's number, taken together with `job` and `jobs`: they show
+    /// what the worker held at that number. 0 from an older worker; a core
+    /// built before it ignores it.
+    #[serde(default)]
+    pub seq: StatusSeq,
     pub uptime_s: u64,
     #[serde(default)]
     pub memory_available_bytes: Option<u64>,
@@ -1463,6 +1503,20 @@ pub(crate) mod tests {
         assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
     }
 
+    /// A status without a number is an older worker's, and comes before
+    /// every one that has one.
+    #[test]
+    fn a_status_number_travels_and_an_absent_one_comes_first() {
+        let status = sample().status;
+        let mut wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["seq"], 4);
+        assert_eq!(serde_json::from_value::<Status>(wire.clone()).unwrap(), status);
+        wire.as_object_mut().unwrap().remove("seq");
+        let older = serde_json::from_value::<Status>(wire).unwrap();
+        assert_eq!(older.seq, StatusSeq::default());
+        assert!(older.seq < StatusSeq::default().next() && status.seq < status.seq.next());
+    }
+
     #[test]
     fn a_readers_registration_source_travels_and_older_peers_still_decode() {
         let reader = |registration| Reader {
@@ -1753,6 +1807,7 @@ pub(crate) mod tests {
             key_files_held: None,
             status: Status {
                 checkin_rev: 1,
+                seq: StatusSeq(4),
                 uptime_s: 3,
                 memory_available_bytes: Some(1 << 33),
                 scratch: ScratchStatus {
@@ -2103,6 +2158,13 @@ pub(crate) mod tests {
         assert_eq!(codes_of(&HealthInputs { paused: true, free_bytes: Some(99), ..healthy() }), [ProblemCode::ScratchBelowFloor, ProblemCode::Paused]);
         assert!(ProblemCode::Paused.blocks_jobs());
         assert_eq!(ProblemCode::Paused.code(), "WORKER_PAUSED");
+    }
+
+    #[test]
+    fn a_scratch_root_its_group_can_write_is_a_warning() {
+        assert_eq!(codes_of(&HealthInputs { scratch_group_writable: true, ..healthy() }), [ProblemCode::ScratchGroupWritable]);
+        assert!(!ProblemCode::ScratchGroupWritable.blocks_jobs());
+        assert_eq!(ProblemCode::ScratchGroupWritable.code(), "WORKER_SCRATCH_GROUP_WRITABLE");
     }
 
     #[test]

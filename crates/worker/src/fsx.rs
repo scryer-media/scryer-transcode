@@ -6,7 +6,9 @@
 //!
 //! A private folder is never reached through a symbolic link (or a Windows
 //! junction) and, on Unix, is owned by the worker's user: an existing one
-//! that is not is refused, never adopted or re-permissioned. The operator's
+//! that is not is refused, never adopted or re-permissioned. On Windows the
+//! state folder and what is in it are held to that too
+//! ([`check_trusted_owner`]). The operator's
 //! scratch root is never re-permissioned: the worker works in a folder of
 //! its own inside it ([`work_dir`]).
 
@@ -72,6 +74,14 @@ pub fn check_private_dir(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Check that `path` belongs to this user, the administrators or the system.
+/// Another account that owns a file or folder can give itself access to it
+/// again whatever its DACL says, and may have put there what it holds.
+#[cfg(windows)]
+pub fn check_trusted_owner(path: &Path) -> io::Result<()> {
+    if windows_acl::is_trusted(&windows_acl::owner_sid(path)?, &windows_acl::user_sid()?) { Ok(()) } else { Err(refused(path, "owned by another user")) }
 }
 
 /// A private folder held open: names in it are reached relative to the
@@ -152,28 +162,69 @@ impl HeldDir {
     }
 }
 
+/// Who besides the owner of a folder can rename or replace what others put
+/// in it.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replaceable {
+    ByNobody,
+    ByGroup,
+    ByEveryone,
+}
+
+#[cfg(any(unix, test))]
+impl Replaceable {
+    /// For a folder with these Unix mode bits.
+    fn of(mode: u32) -> Self {
+        if mode & 0o1000 != 0 {
+            Self::ByNobody
+        } else if mode & 0o002 != 0 {
+            Self::ByEveryone
+        } else if mode & 0o020 != 0 {
+            Self::ByGroup
+        } else {
+            Self::ByNobody
+        }
+    }
+}
+
+/// The worker's folder ([`work_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDir {
+    pub path: PathBuf,
+    /// The root's group may write to it and it has no sticky bit: a member
+    /// can replace this folder. Known on Unix only; the root's access list
+    /// is not read on Windows.
+    pub group_writable: bool,
+}
+
 /// The worker's folder inside the operator's scratch `root`, created and
 /// made private. The root itself is created when missing but never
 /// re-permissioned. A root other users may write to is used only when it
 /// has the sticky bit (so nobody else can rename or replace this folder);
-/// either way the folder must be this user's own.
-pub fn work_dir(root: &Path) -> io::Result<PathBuf> {
+/// one only its group may write to is used without it too, and
+/// [`WorkDir::group_writable`] says so. Either way the folder must be this
+/// user's own.
+pub fn work_dir(root: &Path) -> io::Result<WorkDir> {
     std::fs::create_dir_all(root)?;
     let m = std::fs::metadata(root)?;
     if !m.is_dir() {
         return Err(refused(root, "not a folder"));
     }
     #[cfg(unix)]
-    {
+    let group_writable = {
         use std::os::unix::fs::PermissionsExt;
-        let mode = m.permissions().mode();
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-            return Err(refused(root, "writable by every user without the sticky bit"));
+        match Replaceable::of(m.permissions().mode()) {
+            Replaceable::ByNobody => false,
+            Replaceable::ByGroup => true,
+            Replaceable::ByEveryone => return Err(refused(root, "writable by every user without the sticky bit")),
         }
-    }
-    let dir = root.join(WORK_DIR);
-    private_dir(&dir)?;
-    Ok(dir)
+    };
+    #[cfg(not(unix))]
+    let group_writable = false;
+    let path = root.join(WORK_DIR);
+    private_dir(&path)?;
+    Ok(WorkDir { path, group_writable })
 }
 
 #[cfg(unix)]
@@ -325,11 +376,12 @@ mod windows_acl {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY,
-        TOKEN_USER, TokenUser,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -337,8 +389,67 @@ mod windows_acl {
         s.encode_wide().chain(Some(0)).collect()
     }
 
+    /// `sid` as text (`S-1-5-21-...`).
+    ///
+    /// # Safety
+    /// `sid` must point to a valid SID.
+    unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+        // SAFETY: the caller's SID is valid; the text the call allocates is
+        // NUL-ended and freed with LocalFree as the API requires.
+        unsafe {
+            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(sid, &mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut n = 0usize;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            Ok(sid)
+        }
+    }
+
+    /// Whether what `owner` owns is as good as the user's own: theirs, the
+    /// administrators' group's (which owns what an elevated program makes)
+    /// or the system's.
+    pub fn is_trusted(owner: &str, user: &str) -> bool {
+        const SYSTEM: &str = "S-1-5-18";
+        const ADMINISTRATORS: &str = "S-1-5-32-544";
+        owner == user || owner == SYSTEM || owner == ADMINISTRATORS
+    }
+
+    /// The SID of the owner of the file or folder at `path`, as text.
+    pub fn owner_sid(path: &Path) -> io::Result<String> {
+        let path = wide(path.as_os_str());
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated and the out-pointers valid; the
+        // owner lies in the security descriptor, which is freed with
+        // LocalFree only after it was read.
+        unsafe {
+            let e = GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if e != 0 {
+                return Err(io::Error::from_raw_os_error(e as i32));
+            }
+            let text = if owner.is_null() { Err(io::ErrorKind::InvalidData.into()) } else { sid_text(owner) };
+            LocalFree(sd.cast());
+            text
+        }
+    }
+
     /// The current user's SID as text (`S-1-5-21-...`).
-    fn user_sid() -> io::Result<String> {
+    pub fn user_sid() -> io::Result<String> {
         // SAFETY: plain Win32 calls with valid out-pointers; every handle and
         // allocation is released before returning.
         unsafe {
@@ -356,17 +467,7 @@ mod windows_acl {
                 return Err(io::Error::last_os_error());
             }
             let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut n = 0usize;
-            while *text.add(n) != 0 {
-                n += 1;
-            }
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(text.cast());
-            Ok(sid)
+            sid_text(user.User.Sid)
         }
     }
 
@@ -409,6 +510,23 @@ mod tests {
     use super::*;
     use crate::testutil::temp;
 
+    #[test]
+    fn who_can_replace_a_folder_in_a_root_follows_its_mode() {
+        for (mode, by) in [
+            (0o700, Replaceable::ByNobody),
+            (0o755, Replaceable::ByNobody),
+            (0o770, Replaceable::ByGroup),
+            (0o775, Replaceable::ByGroup),
+            (0o2775, Replaceable::ByGroup),
+            (0o777, Replaceable::ByEveryone),
+            (0o702, Replaceable::ByEveryone),
+            (0o1770, Replaceable::ByNobody),
+            (0o1777, Replaceable::ByNobody),
+        ] {
+            assert_eq!(Replaceable::of(mode), by, "{mode:o}");
+        }
+    }
+
     /// The folder's DACL is protected and names only this user and SYSTEM
     /// (read back with `icacls`); files in it inherit that; a junction is
     /// refused and its target left alone.
@@ -421,7 +539,7 @@ mod tests {
         };
         let d = temp("fsx-win");
         let root = d.join("root");
-        let w = work_dir(&root).unwrap();
+        let w = work_dir(&root).unwrap().path;
         assert_eq!(w, root.join(WORK_DIR));
         write_private(&w.join("f"), b"x").unwrap();
         let user = std::env::var("USERNAME").unwrap().to_lowercase();
@@ -449,6 +567,26 @@ mod tests {
         assert_eq!(check_private_dir(&j).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(icacls(&target), before);
         let _ = std::fs::remove_dir(&j);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What this user made is trusted, and what the administrators or the
+    /// system own; another account's is not. The system's own folder belongs
+    /// to its installer, which is none of them.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_of_another_account_is_not_trusted() {
+        let me = "S-1-5-21-1-2-3-1001";
+        for (owner, trusted) in
+            [(me, true), ("S-1-5-18", true), ("S-1-5-32-544", true), ("S-1-5-21-1-2-3-1002", false), ("S-1-5-32-545", false), ("S-1-1-0", false)]
+        {
+            assert_eq!(windows_acl::is_trusted(owner, me), trusted, "{owner}");
+        }
+        let d = temp("fsx-owner");
+        std::fs::create_dir_all(&d).unwrap();
+        check_trusted_owner(&d).unwrap();
+        let system = std::env::var_os("SystemRoot").unwrap();
+        assert_eq!(check_trusted_owner(Path::new(&system)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -546,15 +684,20 @@ mod tests {
         let root = d.join("root");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let w = work_dir(&root).unwrap();
+        let WorkDir { path: w, group_writable } = work_dir(&root).unwrap();
         assert_eq!(w, root.join(WORK_DIR));
+        assert!(!group_writable);
         assert_eq!(mode(&root), 0o750);
         assert_eq!(mode(&w), 0o700);
+        // Writable by its group: used as it is, and said.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(work_dir(&root).unwrap(), WorkDir { path: w.clone(), group_writable: true });
+        assert_eq!(mode(&root), 0o770);
         // Writable by all without the sticky bit: refused; with it: used.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(work_dir(&root).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o1777)).unwrap();
-        work_dir(&root).unwrap();
+        assert!(!work_dir(&root).unwrap().group_writable);
         assert_eq!(mode(&root), 0o1777);
         // The worker's folder replaced by a link: refused.
         std::fs::remove_dir(&w).unwrap();

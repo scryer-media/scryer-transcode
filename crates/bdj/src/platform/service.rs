@@ -32,7 +32,7 @@ const PROTECTION_REGISTER: usize = 104;
 fn subscribe(vm: &mut Vm, topic: Topic, listener: Ref) -> Outcome {
     if !listener.is_null() {
         let app = vm.current.app;
-        vm.player.subscribe(Subscriber { app, topic, listener, keys: Vec::new(), exclusive: false });
+        vm.subscribe(Subscriber { app, topic, listener, keys: Vec::new(), exclusive: false })?;
     }
     Ok(Value::Nothing)
 }
@@ -472,7 +472,7 @@ fn bind(vm: &mut Vm, a: &[Value], again: bool) -> Outcome {
     if !again && vm.player.bindings.contains_key(&name) {
         return raise(Exc::AlreadyBound, name);
     }
-    vm.grow(name.len())?;
+    vm.grow(crate::player::binding_bytes(&name))?;
     vm.player.bindings.insert(name, (app, a.at(2)));
     Ok(Value::Nothing)
 }
@@ -584,7 +584,7 @@ fn schedule_alarm(vm: &mut Vm, a: &[Value]) -> Outcome {
     let task = vm.make("org/bluray/player/AlarmTask", &[("timer", Value::Ref(timer)), ("spec", Value::Ref(spec))])?;
     vm.set_field(spec, "task", Value::Ref(task));
     let id = vm.spawn(vm.current.app, Role::Timer, Ref::NULL)?;
-    vm.add_timer(id, delay, period, task);
+    vm.add_timer(id, delay, period, task)?;
     Ok(Value::Ref(spec))
 }
 

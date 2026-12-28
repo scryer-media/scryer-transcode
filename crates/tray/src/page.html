@@ -158,6 +158,7 @@ footer p { flex: 1; min-width: 12em; margin: 0; }
     </div>
     <div class="row">
       <button class="first" id="pair" type="button"></button>
+      <button class="first" id="match" type="button" data-w="pair_match" hidden></button>
       <button id="back" type="button" data-w="cancel" hidden></button>
     </div>
     <div id="nearby" hidden>
@@ -365,6 +366,8 @@ function draw() {
   }
   put($("pair-failed"), failed);
   $("pair").hidden = !!code;
+  $("match").hidden = !code || !code.plain;
+  $("match").disabled = !code || code.confirmed;
   $("pair").textContent = busy || words.connect;
   $("pair").disabled = !!busy || !$("address").value.trim();
   $("address").disabled = !!busy;
@@ -445,6 +448,7 @@ const pair = () => { if (!$("pair").disabled) send({ do: "pair", address: $("add
 $("address").addEventListener("input", () => { $("pair").disabled = !$("address").value.trim(); });
 $("address").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) pair(); });
 on("pair", pair);
+on("match", () => { if (view.pairing.code) send({ do: "codes_match", digits: view.pairing.code.digits }); });
 on("search", () => send({ do: "search" }));
 on("back", () => send({ do: view.pairing.busy || view.pairing.code ? "cancel_pairing" : "back" }));
 on("reconnect", () => send({ do: "reconnect" }));

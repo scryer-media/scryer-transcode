@@ -27,8 +27,8 @@
 //! ```
 //!
 //! `optical.makemkv_registered = true` states that MakeMKV is registered,
-//! for macOS alone; elsewhere the worker finds that out and the key has no
-//! effect.
+//! for macOS, where the worker finds that out only from MakeMKV's settings
+//! file; where it takes a key itself (Linux, Windows) the key has no effect.
 //!
 //! Every key but `version` may be left out. Paths are taken as the flags
 //! take them: a relative one is relative to the folder the worker is

@@ -9,6 +9,7 @@ use crate::vm::flow::{Exc, Outcome, Then, raise};
 use crate::vm::heap::Payload;
 use crate::vm::thread::{QueueKind, Role, Work};
 use crate::vm::value::{Arguments, Ref, Value};
+use std::collections::BTreeMap;
 
 const MULTICASTER: &str = "java/awt/AWTEventMulticaster";
 const PROCESS_EVENT: &str = "(Ljava/awt/AWTEvent;)V";
@@ -292,7 +293,13 @@ fn chained(vm: &mut Vm, first: Ref, second: Ref) -> Outcome<Ref> {
 
 /// A chain without a listener. A chain that does not hold it is handed back
 /// as it is.
-fn without(vm: &mut Vm, chain: Ref, listener: Ref, depth: usize) -> Outcome<Ref> {
+fn without(vm: &mut Vm, chain: Ref, listener: Ref) -> Outcome<Ref> {
+    without_in(vm, chain, listener, 0, &mut BTreeMap::new())
+}
+
+/// `done` has what became of each chain already seen: disc code can build one
+/// that reaches the same chain in very many ways.
+fn without_in(vm: &mut Vm, chain: Ref, listener: Ref, depth: usize, done: &mut BTreeMap<Ref, Ref>) -> Outcome<Ref> {
     if chain == listener || chain.is_null() {
         return Ok(Ref::NULL);
     }
@@ -302,7 +309,10 @@ fn without(vm: &mut Vm, chain: Ref, listener: Ref, depth: usize) -> Outcome<Ref>
     if depth >= DEEPEST_CHAIN {
         return Err(LimitKind::CallDepth.into());
     }
-    vm.charge(4);
+    if let Some(left) = done.get(&chain) {
+        return Ok(*left);
+    }
+    vm.work(4)?;
     let (first, second) = (vm.field_ref(chain, "a"), vm.field_ref(chain, "b"));
     if listener == first {
         return Ok(second);
@@ -310,9 +320,11 @@ fn without(vm: &mut Vm, chain: Ref, listener: Ref, depth: usize) -> Outcome<Ref>
     if listener == second {
         return Ok(first);
     }
-    let left = without(vm, first, listener, depth + 1)?;
-    let right = without(vm, second, listener, depth + 1)?;
-    if left == first && right == second { Ok(chain) } else { chained(vm, left, right) }
+    let left = without_in(vm, first, listener, depth + 1, done)?;
+    let right = without_in(vm, second, listener, depth + 1, done)?;
+    let rest = if left == first && right == second { chain } else { chained(vm, left, right)? };
+    done.insert(chain, rest);
+    Ok(rest)
 }
 
 /// The listeners of a chain in the order they are called.
@@ -350,10 +362,10 @@ macro_rules! chain {
             ("addInternal", "", |vm: &mut Vm, a: &[Value]| chained(vm, a.at(0), a.at(1)).map(Value::Ref)),
             ("remove", "(Ljava/util/EventListener;)", |vm: &mut Vm, a: &[Value]| {
                 // A chain is not a listener of its own.
-                if a.at(1) == a.this() { Ok(a.value(0)) } else { without(vm, a.this(), a.at(1), 0).map(Value::Ref) }
+                if a.at(1) == a.this() { Ok(a.value(0)) } else { without(vm, a.this(), a.at(1)).map(Value::Ref) }
             }),
-            ("remove", "", |vm: &mut Vm, a: &[Value]| without(vm, a.at(0), a.at(1), 0).map(Value::Ref)),
-            ("removeInternal", "", |vm: &mut Vm, a: &[Value]| without(vm, a.at(0), a.at(1), 0).map(Value::Ref)),
+            ("remove", "", |vm: &mut Vm, a: &[Value]| without(vm, a.at(0), a.at(1)).map(Value::Ref)),
+            ("removeInternal", "", |vm: &mut Vm, a: &[Value]| without(vm, a.at(0), a.at(1)).map(Value::Ref)),
             $($(($name, "", |vm: &mut Vm, a: &[Value]| {
                 let links = links(vm, a.this());
                 vm.call_each(&links, $name, concat!("(Ljava/awt/event/", $event, ";)V"), a.value(1))

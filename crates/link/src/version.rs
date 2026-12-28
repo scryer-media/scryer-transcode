@@ -106,8 +106,11 @@ impl Semver {
         if it.next().is_some() {
             return None;
         }
+        // A numeric identifier has no leading zero, as the main numbers have
+        // none: `01` and `1` would order as equal and not be equal.
+        let padded = |id: &str| id.len() > 1 && id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit());
         if let Some(p) = pre
-            && (p.is_empty() || p.split('.').any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
+            && p.split('.').any(|id| id.is_empty() || padded(id) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         {
             return None;
         }
@@ -326,12 +329,20 @@ mod tests {
 
     #[test]
     fn versions_parse_strictly_and_order_by_semver() {
-        for bad in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.3-", "1.2.3+build", "1.2.x", "1.2.3-a..b", "v1.2.3"] {
+        for bad in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.3-", "1.2.3+build", "1.2.x", "1.2.3-a..b", "v1.2.3", "1.2.3-01", "1.2.3-rc.00", "1.2.3-0.01.a"] {
             assert_eq!(Semver::parse(bad), None, "{bad}");
         }
         let order = ["0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.10.0"];
         for w in order.windows(2) {
             assert!(v(w[0]) < v(w[1]), "{} < {}", w[0], w[1]);
+        }
+        // Two accepted forms order as equal only when they are equal. A
+        // leading zero is refused in a number alone, not in text.
+        let forms = ["1.0.0-0", "1.0.0-1", "1.0.0-10", "1.0.0-0a", "1.0.0-01a", "1.0.0-0-1", "1.0.0-1.0", "1.0.0-a.0", "1.0.0"];
+        for a in forms {
+            for b in forms {
+                assert_eq!(v(a).cmp(&v(b)) == Ordering::Equal, v(a) == v(b), "{a} and {b}");
+            }
         }
         assert_eq!(v("1.0.0-rc.1").to_string(), "1.0.0-rc.1");
         assert_eq!(serde_json::to_string(&v("2.3.4")).unwrap(), "\"2.3.4\"");

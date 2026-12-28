@@ -86,7 +86,7 @@ impl Worker {
             }
             Err(end) => end,
         };
-        let end = self.disc_explains(&p.inv, &p.source, end, &mut why).await;
+        let end = self.disc_explains(h, &p.inv, &p.source, end, &mut why).await;
         let cause = why.as_ref().filter(|_| end != PassEnd::PassDone).map(Why::cause);
         report.tried.push(ReaderAttempt::new(kind, end).because(cause));
         if end != PassEnd::PassDone {
@@ -153,7 +153,7 @@ impl Worker {
                 end
             }
         };
-        let end = self.disc_explains(&p.inv, &p.source, end, &mut why).await;
+        let end = self.disc_explains(h, &p.inv, &p.source, end, &mut why).await;
         let mut cause = None;
         if end != PassEnd::PassDone {
             // What ended the pass before or after its titles, else the
@@ -217,19 +217,28 @@ impl Worker {
     }
 
     /// A disc taken out or swapped explains any end but the worker's own.
-    pub(super) async fn disc_explains(&self, inv: &Inventory, source: &DriveSource, end: PassEnd, why: &mut Option<Why>) -> PassEnd {
+    pub(super) async fn disc_explains(&self, h: &HeldJob, inv: &Inventory, source: &DriveSource, end: PassEnd, why: &mut Option<Why>) -> PassEnd {
         if matches!(end, PassEnd::PassCancelled | PassEnd::PassUploadFailed | PassEnd::PassWorkerError | PassEnd::PassStopTimedOut) {
             return end;
         }
-        let (inv, source) = (inv.clone(), source.clone());
-        match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
+        match self.same_disc(h, inv, source).await {
             Ok(Ok(())) => end,
             Ok(Err(disc)) => {
                 *why = Some(Why::Disc { before: end });
                 disc
             }
-            Err(_) => PassEnd::PassWorkerError,
+            Err(stopped) => stopped,
         }
+    }
+
+    /// Whether the disc of `source` is still in its drive, or how a pass
+    /// ends that finds it is not. The look is supervised as the pass's other
+    /// work is, since a drive may never answer: `Err` is how the pass ends
+    /// then, and a look that lingers keeps the drive held until it is over.
+    pub(super) async fn same_disc(&self, h: &HeldJob, inv: &Inventory, source: &DriveSource) -> Result<Result<(), PassEnd>, PassEnd> {
+        let (inv, source) = (inv.clone(), source.clone());
+        let work = Work::blocking(move |_| inv.check_disc(&source));
+        self.supervise_work(h, "the look whether the disc is still in the drive", work, &CancellationToken::new(), None, || [0, 0]).await
     }
 
     /// MakeMKV's scan into a fresh folder of the run folder, supervised.

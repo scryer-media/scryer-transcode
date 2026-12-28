@@ -1425,8 +1425,21 @@ pub trait Handler: Send + Sync + 'static {
     }
 }
 
+/// How long the whole body of a park report or a metrics snapshot may take
+/// to arrive. The larger bound, 4 MiB, needs 35 KB a second for this; real
+/// ones are a few KB.
+const WORKER_REPORT_WITHIN: Duration = Duration::from_secs(120);
+
+/// A small report's body, whole within [`WORKER_REPORT_WITHIN`].
+async fn read_report(body: &mut h2::RecvStream, max: usize) -> Result<Bytes, LinkError> {
+    match tokio::time::timeout(WORKER_REPORT_WITHIN, crate::body::read_body(body, max)).await {
+        Ok(read) => read,
+        Err(_) => Err(LinkError::new(ErrorKind::Timeout, format!("the body did not arrive within {WORKER_REPORT_WITHIN:?}"))),
+    }
+}
+
 /// For [`Authorized::Park`] and [`Authorized::Metrics`]: read and decode the
-/// body within its bound and hand it to [`Handler::parked`] or
+/// body within its bound of bytes and of time and hand it to [`Handler::parked`] or
 /// [`Handler::metrics`] with the worker's identity. `None` for any other
 /// request. `Ok(())` is answered 204; an error is a refusal with its code.
 pub async fn take_worker_report<H: Handler + ?Sized>(
@@ -1438,7 +1451,7 @@ pub async fn take_worker_report<H: Handler + ?Sized>(
     Some(match authorized {
         Authorized::Park { job } => {
             async {
-                let r = ParkReport::decode(&crate::body::read_body(body, MAX_PARK_REPORT).await?)?;
+                let r = ParkReport::decode(&read_report(body, MAX_PARK_REPORT).await?)?;
                 if r.job != *job {
                     return Err(LinkError::new(ErrorKind::Protocol, "the park report names another job than its path"));
                 }
@@ -1446,7 +1459,7 @@ pub async fn take_worker_report<H: Handler + ?Sized>(
             }
             .await
         }
-        Authorized::Metrics => async { handler.metrics(who, MetricsSnapshot::decode(&crate::body::read_body(body, MAX_METRICS_BODY).await?)?) }.await,
+        Authorized::Metrics => async { handler.metrics(who, MetricsSnapshot::decode(&read_report(body, MAX_METRICS_BODY).await?)?) }.await,
         Authorized::CheckIn
         | Authorized::Heartbeat
         | Authorized::Log
@@ -2604,6 +2617,55 @@ mod tests {
                 let mut tx = respond.send_response(http::Response::new(()), false).unwrap();
                 let _ = crate::body::send_all(&mut tx, vec![1u8; 1 << 20].into(), true).await;
             })
+        }
+    }
+
+    /// A small report whose body never ends is refused in the end, though
+    /// the connection stays alive and bytes keep coming.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_whose_body_never_ends_is_refused() {
+        use crate::version::{Distribution, HelloFacts, Platform, ProtocolRange, Semver};
+        struct Nothing;
+        impl Handler for Nothing {
+            fn request(self: Arc<Self>, _: Arc<Accepted>, _: http::Request<h2::RecvStream>, _: h2::server::SendResponse<Bytes>) -> BoxFuture {
+                Box::pin(async {})
+            }
+        }
+        let who = Accepted {
+            worker_id: W.into(),
+            name: "w".into(),
+            enrolled_now: false,
+            protocol: 1,
+            worker_range: ProtocolRange { current: 1, min: 1 },
+            facts: HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: Distribution::Standalone },
+        };
+        for authorized in [Authorized::Park { job: "job-1".into() }, Authorized::Metrics] {
+            let (worker_io, core_io) = tokio::io::duplex(64 * 1024);
+            let sends = async {
+                let (mut send, conn) = h2::client::handshake(worker_io).await.unwrap();
+                let (_answer, mut tx) = send.send_request(http::Request::post("https://core/x").body(()).unwrap(), false).unwrap();
+                let trickle = async {
+                    loop {
+                        tx.send_data(Bytes::from_static(b" "), false).unwrap();
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                };
+                tokio::join!(conn, trickle).0.unwrap();
+            };
+            let takes = async {
+                let mut conn = h2::server::handshake(core_io).await.unwrap();
+                let (request, _respond) = conn.accept().await.unwrap().unwrap();
+                let mut body = request.into_body();
+                tokio::select! {
+                    taken = take_worker_report(&Nothing, &who, &authorized, &mut body) => taken,
+                    _ = conn.accept() => panic!("the connection ended"),
+                }
+            };
+            let taken = tokio::select! {
+                taken = tokio::time::timeout(WORKER_REPORT_WITHIN * 10, takes) => taken.expect("the read is given up"),
+                () = sends => panic!("the connection ended"),
+            };
+            assert_eq!(taken.unwrap().unwrap_err().kind(), ErrorKind::Timeout, "{authorized:?}");
         }
     }
 

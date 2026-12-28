@@ -4,9 +4,10 @@
 //! iteration repeatable; sorted maps are sorted arrays. All of them grow
 //! with what disc code puts in and count against the heap limit.
 
-use super::lang::{boxed, elements, hash_of, milliseconds, object_array, same, units_of};
+use super::lang::{append, boxed, elements, hash_of, milliseconds, object_array, same, units_of};
 use super::text::is_comment;
 use super::{Natives, Statics, nothing, null};
+use crate::limits::LimitKind;
 use crate::vm::Vm;
 use crate::vm::flow::{Exc, Outcome, raise};
 use crate::vm::heap::{Cursor, CursorSource, Payload, Table, ViewPart};
@@ -25,7 +26,9 @@ fn compare(vm: &mut Vm, comparator: Ref, a: Ref, b: Ref) -> Outcome<Ordering> {
         return raise(Exc::NullPointer, "");
     }
     if let (Payload::Text(x), Payload::Text(y)) = (vm.payload(a)?, vm.payload(b)?) {
-        return Ok(x.cmp(y));
+        let (order, looked) = (x.cmp(y), x.len().min(y.len()) / 16);
+        vm.work(looked)?;
+        return Ok(order);
     }
     if !vm.is_instance(a, "java/lang/Comparable") {
         return raise(Exc::ClassCast, vm.class_text(a).replace('/', "."));
@@ -98,7 +101,12 @@ fn find(vm: &mut Vm, map: Ref, key: Ref) -> Outcome<Option<usize>> {
         return Ok(search(vm, map, key)?.ok());
     }
     let hash = hash_of(vm, key)?;
-    for row in table(vm, map)?.index.get(&hash).cloned().unwrap_or_default() {
+    // Disc code can give every key the same hash, and change the map while
+    // its `equals` runs.
+    let mut at = 0;
+    while let Some(row) = table(vm, map)?.index.get(&hash).and_then(|rows| rows.get(at)).copied() {
+        at += 1;
+        vm.work(1)?;
         if let Some((other, _)) = table(vm, map)?.rows.get(row as usize).copied().flatten()
             && same(vm, key, other)?
         {
@@ -126,6 +134,8 @@ pub(super) fn put(vm: &mut Vm, map: Ref, key: Ref, value: Ref) -> Outcome<Option
         let at = match search(vm, map, key)? {
             Ok(at) | Err(at) => at,
         };
+        let moved = table(vm, map)?.rows.len().saturating_sub(at);
+        vm.charge(moved / 32);
         let table = table_mut(vm, map)?;
         table.rows.insert(at.min(table.rows.len()), Some((key, value)));
         table.live += 1;
@@ -163,12 +173,16 @@ fn compact(table: &mut Table) {
 fn remove_row(vm: &mut Vm, map: Ref, row: usize) -> Outcome<Option<(Ref, Ref)>> {
     let Some((key, value)) = table(vm, map)?.rows.get(row).copied().flatten() else { return Ok(None) };
     if table(vm, map)?.sorted {
+        let moved = table(vm, map)?.rows.len().saturating_sub(row);
+        vm.charge(moved / 32);
         let table = table_mut(vm, map)?;
         table.rows.remove(row);
         table.live = table.live.saturating_sub(1);
         return Ok(Some((key, value)));
     }
     let hash = hash_of(vm, key)?;
+    let looked = table(vm, map)?.index.get(&hash).map(Vec::len).unwrap_or(0);
+    vm.charge(looked / 8);
     let table = table_mut(vm, map)?;
     if let Some(rows) = table.index.get_mut(&hash) {
         rows.retain(|other| *other as usize != row);
@@ -293,17 +307,27 @@ fn sorted_from(vm: &mut Vm, a: &[Value], fill: fn(&mut Vm, Ref, Ref) -> Outcome)
     fill(vm, a.this(), a.at(1))
 }
 
+/// Adds the text of a member of a collection. One that is the collection
+/// itself is only named.
+fn append_member(vm: &mut Vm, text: &mut Vec<u16>, whole: Ref, member: Ref, itself: &str) -> Outcome<()> {
+    if member == whole {
+        return append(vm, text, &units_of(itself));
+    }
+    let shown = vm.display(member)?;
+    append(vm, text, &shown)
+}
+
 fn map_text(vm: &mut Vm, a: &[Value]) -> Outcome {
     let mut text = units_of("{");
     for (at, (key, value)) in rows(vm, a.this())?.into_iter().enumerate() {
         if at > 0 {
-            text.extend(units_of(", "));
+            append(vm, &mut text, &units_of(", "))?;
         }
-        text.extend_from_slice(&*vm.display(key)?);
-        text.push(u16::from(b'='));
-        text.extend_from_slice(&*vm.display(value)?);
+        append_member(vm, &mut text, a.this(), key, "(this Map)")?;
+        append(vm, &mut text, &units_of("="))?;
+        append_member(vm, &mut text, a.this(), value, "(this Map)")?;
     }
-    text.push(u16::from(b'}'));
+    append(vm, &mut text, &units_of("}"))?;
     vm.string_of(text).map(Value::Ref)
 }
 
@@ -465,9 +489,10 @@ pub(super) fn items_of(vm: &mut Vm, collection: Ref) -> Outcome<Vec<Ref>> {
 fn add_all(vm: &mut Vm, r: Ref, other: Ref) -> Outcome {
     let items = items_of(vm, other)?;
     let mut changed = false;
-    if let Payload::List(own) = vm.payload_mut(r)? {
-        own.extend_from_slice(&items);
+    if let Payload::List(_) = vm.payload(r)? {
+        vm.charge(items.len() / 16);
         vm.grow(items.len() * 4)?;
+        list_mut(vm, r)?.extend_from_slice(&items);
         return Ok(Value::of(!items.is_empty()));
     }
     for item in items {
@@ -581,11 +606,11 @@ fn collection_text(vm: &mut Vm, a: &[Value]) -> Outcome {
     let mut text = units_of("[");
     for (at, item) in items_of(vm, a.this())?.into_iter().enumerate() {
         if at > 0 {
-            text.extend(units_of(", "));
+            append(vm, &mut text, &units_of(", "))?;
         }
-        text.extend_from_slice(&*vm.display(item)?);
+        append_member(vm, &mut text, a.this(), item, "(this Collection)")?;
     }
-    text.push(u16::from(b']'));
+    append(vm, &mut text, &units_of("]"))?;
     vm.string_of(text).map(Value::Ref)
 }
 
@@ -733,6 +758,9 @@ fn list_cursor(vm: &mut Vm, r: Ref, at: i32) -> Outcome {
         if let Value::Ref(item) = vm.call(r, "get", "(I)Ljava/lang/Object;", &[Value::Int(index)])? {
             items.push(item);
         }
+        if items.len() > vm.limits.array_elements {
+            return Err(LimitKind::ArrayElements.into());
+        }
     }
     cursor(vm, CursorSource::Fixed(items), at)
 }
@@ -753,7 +781,10 @@ fn peek(vm: &mut Vm, r: Ref) -> Outcome<Option<(usize, Ref)>> {
         CursorSource::Fixed(items) => Ok(items.get(from).map(|item| (from, *item))),
         CursorSource::Map(map, part) => {
             let (map, part) = (*map, *part);
-            let found = table(vm, map)?.rows.iter().enumerate().skip(from).find_map(|(at, row)| row.map(|row| (at, row)));
+            let rows = &table(vm, map)?.rows;
+            let found = rows.iter().enumerate().skip(from).find_map(|(at, row)| row.map(|row| (at, row)));
+            let end = found.map(|(at, _)| at).unwrap_or(rows.len());
+            vm.work(end.saturating_sub(from) / 4)?;
             match found {
                 Some((at, row)) => Ok(Some((at, shown(vm, map, part, row)?))),
                 None => Ok(None),
@@ -772,11 +803,17 @@ fn move_cursor(vm: &mut Vm, r: Ref, to: usize, last: Option<usize>) -> Outcome<(
 
 fn has_next(vm: &mut Vm, a: &[Value]) -> Outcome {
     let cursor = cursor_of(vm, a.this())?;
-    Ok(Value::of(match &cursor.source {
-        CursorSource::List(items) => cursor.at < list(vm, *items)?.len(),
-        CursorSource::Fixed(items) => cursor.at < items.len(),
-        CursorSource::Map(map, _) => table(vm, *map)?.rows.iter().skip(cursor.at).any(Option::is_some),
-    }))
+    let from = cursor.at;
+    let map = match &cursor.source {
+        CursorSource::List(items) => return Ok(Value::of(from < list(vm, *items)?.len())),
+        CursorSource::Fixed(items) => return Ok(Value::of(from < items.len())),
+        CursorSource::Map(map, _) => *map,
+    };
+    let rows = &table(vm, map)?.rows;
+    let empty = rows.iter().skip(from).take_while(|row| row.is_none()).count();
+    let more = from.saturating_add(empty) < rows.len();
+    vm.work(empty / 4)?;
+    Ok(Value::of(more))
 }
 
 fn next(vm: &mut Vm, a: &[Value]) -> Outcome {
@@ -984,7 +1021,11 @@ fn store_properties(vm: &mut Vm, a: &[Value]) -> Outcome {
     };
     for (name, value) in rows(vm, a.this())? {
         let (name, value) = (vm.text_or_empty(name), vm.text_or_empty(value));
+        vm.work((name.len() + value.len()) / 2)?;
         out.push_str(&format!("{}={}\n", escape(name, true), escape(value, false)));
+        if out.len() > vm.limits.string_units {
+            return Err(LimitKind::StringUnits.into());
+        }
     }
     let data = super::lang::byte_array(vm, out.as_bytes())?;
     vm.call(a.at(1), "write", "([B)V", &[Value::Ref(data)])?;
@@ -1009,8 +1050,7 @@ fn schedule(vm: &mut Vm, a: &[Value], delay: i64, period: i64) -> Outcome {
     if !vm.is_alive(id) {
         return raise(Exc::IllegalState, "timer cancelled");
     }
-    vm.grow(32)?;
-    vm.add_timer(id, delay, period, a.at(1));
+    vm.add_timer(id, delay, period, a.at(1))?;
     Ok(Value::Nothing)
 }
 
@@ -1061,12 +1101,12 @@ fn bits(vm: &mut Vm, r: Ref) -> Outcome<&mut Vec<i64>> {
 
 fn set_bit(vm: &mut Vm, r: Ref, at: i32, on: bool) -> Outcome<()> {
     let Ok(at) = usize::try_from(at) else { return raise(Exc::IndexOutOfBounds, at.to_string()) };
-    let words = bits(vm, r)?;
-    let old = words.len();
+    let old = bits(vm, r)?.len();
     if on && at / 64 >= old {
-        words.resize(at / 64 + 1, 0);
-        let added = words.len() - old;
+        let added = at / 64 + 1 - old;
+        vm.charge(added / 4);
         vm.grow(added * 8)?;
+        bits(vm, r)?.resize(at / 64 + 1, 0);
     }
     if let Some(word) = bits(vm, r)?.get_mut(at / 64) {
         let mask = 1i64 << (at % 64);
@@ -1081,7 +1121,9 @@ fn bit(vm: &mut Vm, r: Ref, at: i32) -> Outcome<bool> {
 }
 
 fn combine(vm: &mut Vm, a: &[Value], merge: fn(i64, i64) -> i64) -> Outcome {
-    let other = bits(vm, a.at(1))?.clone();
+    let other = counted_bits(vm, a.at(1))?.clone();
+    let old = counted_bits(vm, a.this())?.len();
+    vm.grow(other.len().saturating_sub(old) * 8)?;
     let own = bits(vm, a.this())?;
     if own.len() < other.len() {
         own.resize(other.len(), 0);
@@ -1089,18 +1131,35 @@ fn combine(vm: &mut Vm, a: &[Value], merge: fn(i64, i64) -> i64) -> Outcome {
     for (at, word) in own.iter_mut().enumerate() {
         *word = merge(*word, other.get(at).copied().unwrap_or(0));
     }
-    vm.grow(other.len() * 8)?;
     Ok(Value::Nothing)
 }
 
 fn next_bit(vm: &mut Vm, a: &[Value], on: bool) -> Outcome {
-    let end = bits(vm, a.this())?.len() as i32 * 64;
-    let mut at = a.int(1).max(0);
-    while at < end && bit(vm, a.this(), at)? != on {
-        at += 1;
-    }
-    vm.charge(at as usize / 32);
-    Ok(Value::Int(if at < end || !on { at } else { -1 }))
+    let from = a.int(1).max(0) as usize;
+    let words = bits(vm, a.this())?;
+    let found = words.iter().enumerate().skip(from / 64).find_map(|(at, word)| {
+        let wanted = if on { *word } else { !*word };
+        let wanted = if at == from / 64 { wanted & (-1i64 << (from % 64)) } else { wanted };
+        (wanted != 0).then(|| at * 64 + wanted.trailing_zeros() as usize)
+    });
+    let end = words.len() * 64;
+    vm.work(found.unwrap_or(end).saturating_sub(from) / 256)?;
+    Ok(match found {
+        Some(at) => bit_count(at),
+        None if on => Value::Int(-1),
+        None => bit_count(end.max(from)),
+    })
+}
+
+/// The words of a set for a look at all of them.
+fn counted_bits(vm: &mut Vm, r: Ref) -> Outcome<&Vec<i64>> {
+    let words = bits(vm, r)?.len();
+    vm.work(words / 4)?;
+    Ok(bits(vm, r)?)
+}
+
+fn bit_count(bits: usize) -> Value {
+    Value::Int(i32::try_from(bits).unwrap_or(i32::MAX))
 }
 
 // ----- dates -----
@@ -1383,8 +1442,9 @@ pub(super) const NATIVES: Natives = &[
             ("toString", "", |vm, a| {
                 let Payload::Entry { key, value, .. } = vm.payload(a.this())?.clone() else { return Ok(NULL) };
                 let mut text = vm.display(key)?.to_vec();
-                text.push(u16::from(b'='));
-                text.extend_from_slice(&*vm.display(value)?);
+                append(vm, &mut text, &units_of("="))?;
+                let value = vm.display(value)?;
+                append(vm, &mut text, &value)?;
                 vm.string_of(text).map(Value::Ref)
             }),
         ],
@@ -1412,8 +1472,10 @@ pub(super) const NATIVES: Natives = &[
             }),
             ("setElementAt", "", |vm, a| set_item(vm, a.this(), a.int(2), a.at(1)).map(|_| Value::Nothing)),
             ("setSize", "", |vm, a| {
-                let size = vm.array_size(a.int(1))?;
-                vm.grow(size * 4)?;
+                let size = vm.array_size(a.int(1), size_of::<Ref>())?;
+                let more = size.saturating_sub(list(vm, a.this())?.len());
+                vm.charge(more / 16);
+                vm.grow(more * size_of::<Ref>())?;
                 list_mut(vm, a.this())?.resize(size, Ref::NULL);
                 Ok(Value::Nothing)
             }),
@@ -1642,14 +1704,14 @@ pub(super) const NATIVES: Natives = &[
                 bits(vm, a.this())?.clear();
                 Ok(Value::Nothing)
             }),
-            ("cardinality", "", |vm, a| Ok(Value::Int(bits(vm, a.this())?.iter().map(|word| word.count_ones()).sum::<u32>() as i32))),
-            ("isEmpty", "", |vm, a| Ok(Value::of(bits(vm, a.this())?.iter().all(|word| *word == 0)))),
+            ("cardinality", "", |vm, a| Ok(bit_count(counted_bits(vm, a.this())?.iter().map(|word| word.count_ones() as usize).sum()))),
+            ("isEmpty", "", |vm, a| Ok(Value::of(counted_bits(vm, a.this())?.iter().all(|word| *word == 0)))),
             ("length", "", |vm, a| {
-                let top =
-                    bits(vm, a.this())?.iter().enumerate().rev().find(|(_, word)| **word != 0).map(|(at, word)| at * 64 + 64 - word.leading_zeros() as usize);
-                Ok(Value::Int(top.unwrap_or(0) as i32))
+                let words = counted_bits(vm, a.this())?;
+                let top = words.iter().enumerate().rev().find(|(_, word)| **word != 0).map(|(at, word)| at * 64 + 64 - word.leading_zeros() as usize);
+                Ok(bit_count(top.unwrap_or(0)))
             }),
-            ("size", "", |vm, a| Ok(Value::Int(bits(vm, a.this())?.len() as i32 * 64))),
+            ("size", "", |vm, a| Ok(bit_count(bits(vm, a.this())?.len() * 64))),
             ("nextSetBit", "", |vm, a| next_bit(vm, a, true)),
             ("nextClearBit", "", |vm, a| next_bit(vm, a, false)),
             ("or", "", |vm, a| combine(vm, a, |x, y| x | y)),

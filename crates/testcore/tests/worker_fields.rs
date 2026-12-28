@@ -204,6 +204,7 @@ fn mpeg2(dir: &Path, name: &str, rate: &str, n: u32, after: &str, progressive: b
 #[cfg_attr(
     not(all(
         fixture_has = "mpeg2video",
+        under_test_floor,
         under_test_video,
         under_test_filter = "idet",
         under_test_filter = "metadata",
@@ -215,7 +216,7 @@ fn mpeg2(dir: &Path, name: &str, rate: &str, n: u32, after: &str, progressive: b
         under_test_filter = "setpts",
         under_test_filter = "trim"
     )),
-    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and a video encoder and the field filters in the ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and an ffmpeg under test at the worker's floor with a video encoder and the field filters"
 )]
 async fn a_measured_pass_treats_each_class_of_source_by_its_samples() {
     require(&["mpeg2video"], &[]);
@@ -291,6 +292,7 @@ async fn fields_line(core: &TestCore, job: &str) -> String {
 #[cfg_attr(
     not(all(
         fixture_has = "mpeg2video",
+        under_test_floor,
         under_test_video,
         under_test_filter = "idet",
         under_test_filter = "metadata",
@@ -299,7 +301,7 @@ async fn fields_line(core: &TestCore, job: &str) -> String {
         under_test_filter = "fps",
         under_test_filter = "trim"
     )),
-    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and a video encoder, idet, metadata, settb, setpts, fps and trim in the ffmpeg under test"
+    ignore = "needs the fixture ffmpeg's mpeg2video encoder, and an ffmpeg under test at the worker's floor with a video encoder, idet, metadata, settb, setpts, fps and trim"
 )]
 async fn a_soft_telecine_goes_to_films_rate_when_asked_and_every_frame_fits() {
     require(&["mpeg2video"], &[]);

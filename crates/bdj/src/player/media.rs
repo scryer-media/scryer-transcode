@@ -2,11 +2,12 @@
 //! events they send. Nothing is decoded; a playlist passes on the virtual
 //! clock.
 
-use super::formats::{PlayList, Still};
+use super::formats::{PlayList, PlayListFault, Still};
 use crate::error::{BdjError, DiscFileKind};
+use crate::limits::LimitKind;
 use crate::record::{EventKind, PlayListSelection, StreamKind};
 use crate::vm::flow::{Exc, Flow, Outcome, raise};
-use crate::vm::heap::Payload;
+use crate::vm::heap::{Held, Payload};
 use crate::vm::thread::{AppId, QueueKind};
 use crate::vm::value::{Ref, Value};
 use crate::vm::{MS, Vm};
@@ -249,6 +250,9 @@ pub(crate) struct MediaPlayer {
     pub level: f32,
 }
 
+/// What a playlist takes in the list of those read.
+const LIST_ENTRY: usize = 32;
+
 /// How long a sound effect plays.
 const SOUND: u64 = 500 * MS;
 
@@ -309,7 +313,8 @@ impl MediaPlayer {
 }
 
 /// Every player made in a run. The list grows with each one disc code asks
-/// for, and each costs instructions, which are bounded.
+/// for; a closed one keeps its place, as its object may still be asked. All
+/// of it is counted with the heap.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Media {
     players: Vec<MediaPlayer>,
@@ -340,6 +345,20 @@ impl Media {
 
     pub fn get_mut(&mut self, id: PlayerId) -> Option<&mut MediaPlayer> {
         self.players.get_mut(id.0 as usize)
+    }
+
+    /// Adds what the players and playlists take in memory.
+    pub fn count(&self, held: &mut Held) {
+        let mut own = self.players.capacity() * size_of::<MediaPlayer>() + self.lists.len() * LIST_ENTRY;
+        for player in &self.players {
+            own += player.controls.capacity() * size_of::<(ControlRole, Ref)>();
+            own += player.listeners.capacity() * size_of::<Ref>();
+            own += player.watchers.capacity() * size_of::<(Watch, Ref)>();
+        }
+        held.own = held.own.saturating_add(own as u64);
+        for list in self.lists.values().flatten() {
+            held.shared = held.shared.saturating_add(list.bytes());
+        }
     }
 
     pub fn trace(&self, visit: &mut Vec<Ref>) {
@@ -398,17 +417,25 @@ impl Vm {
         if let Some(list) = self.player.media.lists.get(&number) {
             return Ok(list.clone());
         }
-        let mut found = None;
-        if number <= 99_999 {
-            for directory in ["BDMV/PLAYLIST", "BDMV/BACKUP/PLAYLIST"] {
-                let path = format!("{directory}/{number:05}.mpls");
-                let Some(data) = self.read_disc(&path)? else { continue };
-                self.charge(data.len());
-                let list = PlayList::parse(&data).map_err(|fault| BdjError::MalformedFile { file: DiscFileKind::PlayList, path, fault })?;
-                found = Some(Rc::new(list));
-                break;
-            }
+        // No file has a longer number, so there is nothing to remember.
+        if number > 99_999 {
+            return Ok(None);
         }
+        let mut found = None;
+        for directory in ["BDMV/PLAYLIST", "BDMV/BACKUP/PLAYLIST"] {
+            let path = format!("{directory}/{number:05}.mpls");
+            let Some(data) = self.read_disc(&path)? else { continue };
+            self.charge(data.len());
+            let room = self.limits.heap_bytes.saturating_sub(self.heap.bytes());
+            let list = PlayList::parse(&data, room).map_err(|fault| match fault {
+                PlayListFault::File(fault) => Flow::from(BdjError::MalformedFile { file: DiscFileKind::PlayList, path, fault }),
+                PlayListFault::TooLarge => LimitKind::HeapBytes.into(),
+            })?;
+            self.heap.grow_shared(list.bytes(), &self.limits)?;
+            found = Some(Rc::new(list));
+            break;
+        }
+        self.grow(LIST_ENTRY)?;
         self.player.media.lists.insert(number, found.clone());
         Ok(found)
     }
@@ -417,6 +444,7 @@ impl Vm {
         self.charge(10_000);
         let id = PlayerId(self.player.media.players.len() as u32);
         let class = if plays_lists { "org/bluray/player/PlayListPlayer" } else { "org/bluray/player/SoundPlayer" };
+        self.grow(size_of::<MediaPlayer>())?;
         let object = self.make_with(class, Payload::Player(id))?;
         self.player.media.players.push(MediaPlayer {
             object,
@@ -906,6 +934,7 @@ impl Vm {
                 self.end_media(id)?;
                 return Ok(None);
             };
+            self.charge(list.marks.len() / 4);
             for (number, mark) in list.marks.iter().enumerate() {
                 if mark.at > from && mark.at <= next {
                     self.signal(id, Signal::Mark(number as i32))?;

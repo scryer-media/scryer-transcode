@@ -18,7 +18,12 @@
       Version="$(var.ProductVersion)"
       UpgradeCode="$(var.UpgradeCode)"
       Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Scryer Transcode is already installed." />
+    <!-- An installed build of the same version is removed first, like an
+         older one. Beside it, Windows Installer would keep that build's tray
+         program, which carries the same file version. -->
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of Scryer Transcode is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="ProductIcon" SourceFile="$(sys.SOURCEFILEDIR)scryer-transcode.ico" />
     <Property Id="ARPPRODUCTICON" Value="ProductIcon" />

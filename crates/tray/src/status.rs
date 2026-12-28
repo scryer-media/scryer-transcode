@@ -190,6 +190,7 @@ impl Attention {
             Self::Problem(problem) => match problem {
                 ProblemCode::ScratchNotWritable => &w.scratch_not_writable,
                 ProblemCode::ScratchBelowFloor => &w.scratch_low,
+                ProblemCode::ScratchGroupWritable => &w.scratch_group,
                 ProblemCode::FfmpegMissing => &w.ffmpeg_missing,
                 ProblemCode::FfmpegTooOld => &w.ffmpeg_old,
                 ProblemCode::NoUsableEncoder => &w.no_encoder,

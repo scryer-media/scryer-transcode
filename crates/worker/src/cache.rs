@@ -77,6 +77,9 @@ pub struct CacheBounds {
     /// there again, so none is written to scratch and nothing is held for a
     /// restart.
     pub local: bool,
+    /// Bytes the operator keeps free on the scratch volume: a unit that would
+    /// go under it is not written there, and is read again when needed.
+    pub floor_bytes: u64,
 }
 
 /// Kept source-cache spill lives in `<scratch>/.scry-tx/<key>/` (0700), key
@@ -96,12 +99,12 @@ fn spill_file(dir: &Path, u: u64) -> PathBuf {
     dir.join(format!("{u:x}"))
 }
 
-/// A spilled unit's bytes, or `None` when it is unreadable or longer than
-/// one unit (never read past `UNIT + 1` bytes).
-fn read_capped(path: &Path) -> Option<Vec<u8>> {
+/// A spilled unit's bytes, `None` when the file is longer than one unit
+/// (never read past `UNIT + 1` bytes), or why it could not be read.
+fn read_capped(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut v = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, UNIT + 1), &mut v).ok()?;
-    (v.len() as u64 <= UNIT).then_some(v)
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path)?, UNIT + 1), &mut v)?;
+    Ok((v.len() as u64 <= UNIT).then_some(v))
 }
 
 fn write_unit(dir: &Path, u: u64, data: &[u8]) -> std::io::Result<()> {
@@ -233,6 +236,13 @@ struct CacheInner {
     hold_blocked: bool,
     /// Pinned units already written to scratch.
     pinned_on_disk: HashSet<u64>,
+    /// Pinned units that could not be written there since the last take.
+    unwritten: HashSet<u64>,
+    /// Units written there while pinned that no take pins any more and the
+    /// window has no room for: their files are to go.
+    leaving: Vec<u64>,
+    /// The task that writes the pinned units runs.
+    pin_writer: bool,
     /// Units a reader is blocked on, with the number of readers. The window
     /// does not drop them when they land below its floor: a reader the
     /// window has left behind (a loopback connection still filling its
@@ -280,6 +290,14 @@ impl CacheInner {
         self.units.len() - self.pinned.len()
     }
 
+    /// A pinned unit that is not on scratch yet and should be.
+    fn next_pin(&self) -> Option<(u64, Bytes)> {
+        self.pinned
+            .iter()
+            .filter(|k| !self.pinned_on_disk.contains(k) && !self.unwritten.contains(k))
+            .find_map(|k| self.units.get(k).map(|u| (*k, u.data.clone())))
+    }
+
     /// Unpinned units present, in RAM or on scratch.
     fn held(&self) -> usize {
         self.loose() + self.spilled.len()
@@ -313,6 +331,7 @@ pub struct JobCache {
     hold_cap: usize,
     data_wait: Duration,
     local: bool,
+    floor_bytes: u64,
     pub peak_held: AtomicU64,
     pub hold_released: AtomicU64,
     spill: PathBuf,
@@ -362,6 +381,7 @@ impl JobCache {
             hold_cap: hold_cap(cap, slice),
             data_wait: bounds.data_wait,
             local: bounds.local,
+            floor_bytes: bounds.floor_bytes,
             peak_held: AtomicU64::new(0),
             hold_released: AtomicU64::new(0),
             spill,
@@ -504,41 +524,65 @@ impl JobCache {
     }
 
     /// Write the pinned pre-fetch units to scratch once, so a restarted
-    /// worker has them without the core sending them again.
+    /// worker has them without the core sending them again, and remove those
+    /// an earlier take left there that are not kept. One task at a time does
+    /// it, and takes what a later take adds.
     /// Refused once the cache is closed, so a write cannot recreate the
     /// folder a close is deleting; the write task checks again before
     /// creating the folder and before each unit.
     pub(crate) fn persist_pinned(self: &Arc<Self>) {
-        let todo: Vec<(u64, Bytes)> = {
-            let mut guard = self.inner.locked();
-            let inner = &mut *guard;
-            if inner.closed {
+        {
+            let mut inner = self.inner.locked();
+            if inner.closed || inner.pin_writer || (inner.leaving.is_empty() && inner.next_pin().is_none()) {
                 return;
             }
-            let t: Vec<(u64, Bytes)> =
-                inner.pinned.iter().filter(|k| !inner.pinned_on_disk.contains(k)).filter_map(|k| inner.units.get(k).map(|u| (*k, u.data.clone()))).collect();
-            inner.pinned_on_disk.extend(t.iter().map(|(k, _)| *k));
-            if !t.is_empty() {
-                inner.writers += 1;
-            }
-            t
-        };
-        if todo.is_empty() {
-            return;
+            inner.pin_writer = true;
+            inner.writers += 1;
         }
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
             let _writer = WriterGuard(&me);
-            if me.is_closed() || private_dir(&me.spill).is_err() {
-                return;
-            }
-            for (k, b) in todo {
-                if me.is_closed() {
+            me.write_pins();
+        });
+    }
+
+    /// [`Self::persist_pinned`]'s work. Blocks.
+    fn write_pins(&self) {
+        loop {
+            let (gone, next) = {
+                let mut inner = self.inner.locked();
+                let next = inner.next_pin();
+                if inner.closed || (inner.leaving.is_empty() && next.is_none()) {
+                    inner.pin_writer = false;
                     return;
                 }
-                let _ = write_unit(&me.spill, k, &b);
+                let mut gone = std::mem::take(&mut inner.leaving);
+                // The file may have been written again since, for the window.
+                gone.retain(|k| !inner.pinned_on_disk.contains(k) && !inner.spilled.contains_key(k) && !inner.units.get(k).is_some_and(|u| u.spilling));
+                (gone, next)
+            };
+            for k in gone {
+                let _ = std::fs::remove_file(spill_file(&self.spill, k));
             }
-        });
+            let Some((k, data)) = next else { continue };
+            let written = private_dir(&self.spill).is_ok() && self.has_room(data.len() as u64) && write_unit(&self.spill, k, &data).is_ok();
+            let mut inner = self.inner.locked();
+            if !written {
+                // Served from RAM all the same; the next take tries again.
+                inner.unwritten.insert(k);
+            } else if inner.pinned.contains(&k) {
+                inner.pinned_on_disk.insert(k);
+            } else {
+                inner.leaving.push(k);
+            }
+        }
+    }
+
+    /// Whether the scratch volume stays above the operator's floor with
+    /// `need` bytes more. One whose free space cannot be told takes them.
+    /// Blocks.
+    fn has_room(&self, need: u64) -> bool {
+        crate::sysinfo::disk_space(&self.spill).is_none_or(|(_, free)| free >= self.floor_bytes.saturating_add(need))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -656,7 +700,7 @@ impl JobCache {
         let mut read: HashMap<u64, Vec<u8>> = if want.is_empty() {
             HashMap::new()
         } else {
-            tokio::task::spawn_blocking(move || want.into_iter().filter_map(|u| read_capped(&spill_file(&dir, u)).map(|v| (u, v))).collect())
+            tokio::task::spawn_blocking(move || want.into_iter().filter_map(|u| read_capped(&spill_file(&dir, u)).ok().flatten().map(|v| (u, v))).collect())
                 .await
                 .unwrap_or_default()
         };
@@ -712,7 +756,8 @@ impl JobCache {
     /// Pin the pre-fetch a take of the job carries. It replaces the pinned
     /// set: units pinned by an earlier take and not listed now are unpinned
     /// and leave RAM (one already written to scratch stays there as an
-    /// ordinary spilled unit, which the window keeps or drops).
+    /// ordinary spilled unit, which the window keeps or drops, while the
+    /// units there are fewer than the scratch bound; past it, it goes).
     pub(crate) fn add_prefetch(&self, units: &[PrefetchUnit], data: &Bytes) -> usize {
         let mut inner = self.inner.locked();
         let listed: HashSet<u64> = units.iter().map(|u| u.index).collect();
@@ -720,15 +765,22 @@ impl JobCache {
         for k in unpin {
             inner.pinned.remove(&k);
             let unit = inner.units.remove(&k);
-            if inner.pinned_on_disk.remove(&k)
-                && let Some(unit) = unit
-                && !inner.spilled.contains_key(&k)
+            if !inner.pinned_on_disk.remove(&k) || inner.spilled.contains_key(&k) {
+                continue;
+            }
+            // Nothing else bounds them: the window moves only with a reader,
+            // and a job can be taken again and again before it has one.
+            if let Some(unit) = unit
+                && inner.spilled.len() < self.hold_cap
             {
                 let len = unit.data.len() as u64;
                 inner.spilled.insert(k, Spilled { len, crc: crc64(&unit.data) });
                 inner.spill_bytes += len;
+            } else {
+                inner.leaving.push(k);
             }
         }
+        inner.unwritten.clear();
         let mut at = 0usize;
         let mut kept = 0;
         for u in units {
@@ -1000,7 +1052,8 @@ impl JobCache {
                     let _ = std::fs::remove_file(spill_file(&dir, k));
                 }
                 // A closed job's folder is not created again.
-                let ready = !take.is_empty() && !w.is_closed() && private_dir(&dir).is_ok();
+                let bytes = take.iter().map(|(_, b)| b.len() as u64).sum();
+                let ready = !take.is_empty() && !w.is_closed() && private_dir(&dir).is_ok() && w.has_room(bytes);
                 take.into_iter()
                     .map(|(k, b)| {
                         if !delay.is_zero() {
@@ -1112,6 +1165,12 @@ impl JobCache {
         }
     }
 
+    /// Unit `u`'s spill file ([`read_capped`]), read off the async runtime.
+    async fn read_spilled(&self, u: u64) -> std::io::Result<Option<Vec<u8>>> {
+        let path = spill_file(&self.spill, u);
+        tokio::task::spawn_blocking(move || read_capped(&path)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+    }
+
     /// The unit's bytes, fetching it (and read-ahead) when missing.
     pub async fn get(self: &Arc<Self>, u: u64) -> anyhow::Result<Bytes> {
         let deadline = tokio::time::Instant::now() + self.data_wait;
@@ -1153,14 +1212,15 @@ impl JobCache {
             let from_ram = ram.is_some();
             let found = match (ram, on_disk) {
                 (Some(b), _) => Some(b),
-                (None, Some(s)) => match tokio::fs::read(spill_file(&self.spill, u)).await {
-                    Ok(v) if v.len() as u64 == s.len && crc64(&v) == s.crc => {
+                (None, Some(s)) => match self.read_spilled(u).await {
+                    Ok(Some(v)) if v.len() as u64 == s.len && crc64(&v) == s.crc => {
                         self.spill_hits.fetch_add(1, Ordering::Relaxed);
                         Some(Bytes::from(v))
                     }
                     r => {
-                        // Short or failing its CRC: dropped and fetched like any
-                        // miss. Missing: it left the window under us.
+                        // Of the wrong length or failing its CRC: dropped and
+                        // fetched like any miss. Missing: it left the window
+                        // under us.
                         if r.is_ok() {
                             self.crc_dropped.fetch_add(1, Ordering::Relaxed);
                             self.trace("crc", u, u + 1);
@@ -1227,7 +1287,7 @@ mod tests {
     }
 
     fn bounds(slice_units: u64) -> CacheBounds {
-        CacheBounds { cap_units: MIN_CACHE_UNITS, slice_units, data_wait: Duration::from_secs(120), local: false }
+        CacheBounds { cap_units: MIN_CACHE_UNITS, slice_units, data_wait: Duration::from_secs(120), local: false, floor_bytes: 0 }
     }
 
     // ------------------------------------------------------------ job cache
@@ -1306,6 +1366,68 @@ mod tests {
         assert!(src.read.load(Ordering::Relaxed) > before, "the damaged unit came over the source again");
         cache.close(true).unwrap().await.unwrap();
         assert!(!spill.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A spill file's length that no read may follow. Where a file grows
+    /// without using the disk it is longer than any memory.
+    const TOO_LONG: u64 = if cfg!(unix) { 1 << 40 } else { 4 * UNIT };
+
+    /// A spill file is read up to one byte past a unit, whatever its size;
+    /// too long is told apart from not there.
+    #[test]
+    fn a_spill_file_is_read_to_one_unit_at_most() {
+        let d = temp("cache-capped");
+        let file = d.join("1");
+        for (len, read) in [(0, Some(0)), (UNIT, Some(UNIT)), (UNIT + 1, None)] {
+            std::fs::write(&file, vec![1u8; len as usize]).unwrap();
+            assert_eq!(read_capped(&file).unwrap().map(|v| v.len() as u64), read, "{len} bytes");
+        }
+        std::fs::File::create(&file).unwrap().set_len(TOO_LONG).unwrap();
+        assert_eq!(read_capped(&file).unwrap(), None);
+        assert_eq!(read_capped(&d.join("2")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A spilled unit whose file is too long or too short is dropped and
+    /// fetched again, counted as damaged; one whose file is gone is fetched
+    /// again and is not. Its neighbours' files stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spilled_unit_of_the_wrong_length_is_fetched_again() {
+        enum Now {
+            Longer,
+            Short,
+            Gone,
+        }
+        let d = temp("cache-length");
+        let size = 80 * UNIT + 100;
+        for (now, dropped) in [(Now::Longer, 1), (Now::Short, 1), (Now::Gone, 0)] {
+            let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+            let spill = d.join(SPILL_ROOT).join(spill_key("sample-job"));
+            let cache = JobCache::new("sample-job", "h", size, bounds(16), spill.clone(), src.clone(), Logger::quiet());
+            for u in 0..40 {
+                cache.get(u).await.unwrap();
+            }
+            wait_for(&cache, |i| settled(i) && i.spilled.len() > 1).await;
+            let (victim, neighbour) = {
+                let inner = cache.inner.locked();
+                let mut spilled = inner.spilled.keys().copied();
+                (spilled.next().unwrap(), spilled.next().unwrap())
+            };
+            let file = spill_file(&spill, victim);
+            match now {
+                // Its first unit is right: only the length tells.
+                Now::Longer => std::fs::File::options().write(true).open(&file).unwrap().set_len(TOO_LONG).unwrap(),
+                Now::Short => std::fs::File::options().write(true).open(&file).unwrap().set_len(UNIT - 1).unwrap(),
+                Now::Gone => std::fs::remove_file(&file).unwrap(),
+            }
+            let before = src.read.load(Ordering::Relaxed);
+            assert_eq!(cache.get(victim).await.unwrap().as_ref(), expect_unit(size, victim, 0).as_slice());
+            assert_eq!(cache.crc_dropped.load(Ordering::Relaxed), dropped);
+            assert!(src.read.load(Ordering::Relaxed) > before, "the unit came over the source again");
+            assert_eq!(std::fs::read(spill_file(&spill, neighbour)).unwrap(), expect_unit(size, neighbour, 0));
+            cache.close(true).unwrap().await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1691,6 +1813,58 @@ mod tests {
             cache.add_prefetch(&list, &data);
         }
         assert_eq!(cache.inner.locked().pinned, HashSet::from([3, 4]));
+        cache.close(true).unwrap().await.unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A job taken again and again with another pre-fetch each time, and no
+    /// reader, keeps no more on scratch than the bound, in what it counts and
+    /// in files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_fetches_of_many_takes_do_not_pile_up_on_scratch() {
+        let d = temp("cache-retakes");
+        let size = 400 * UNIT;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let spill = d.join(SPILL_ROOT).join(spill_key("sample-job"));
+        let cache = JobCache::new("sample-job", "h", size, bounds(1), spill.clone(), src, Logger::quiet());
+        for u in 0..400 {
+            let (list, data) = push_of(size, &[u]);
+            assert_eq!(cache.add_prefetch(&list, &data), 1);
+            cache.persist_pinned();
+            wait_for(&cache, |i| i.writers == 0).await;
+        }
+        assert!(cache.hold_cap < 400);
+        assert_eq!(cache.inner.locked().spilled.len(), cache.hold_cap);
+        // Those, and the one pinned now.
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), cache.hold_cap + 1);
+        cache.close(true).unwrap().await.unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Under the operator's floor nothing is written to scratch, pinned or
+    /// not, and every unit is served all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_written_under_the_scratch_floor() {
+        let d = temp("cache-floor");
+        let size = 80 * UNIT;
+        let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+        let spill = d.join(SPILL_ROOT).join(spill_key("sample-job"));
+        let cache = JobCache::new("sample-job", "h", size, CacheBounds { floor_bytes: u64::MAX, ..bounds(16) }, spill.clone(), src, Logger::quiet());
+        let (list, data) = push_of(size, &[0, 1]);
+        assert_eq!(cache.add_prefetch(&list, &data), 2);
+        cache.persist_pinned();
+        wait_for(&cache, |i| i.writers == 0).await;
+        assert!(cache.inner.locked().pinned_on_disk.is_empty());
+        // Unpinned, a unit that never got there is not taken for one that did.
+        let (list, data) = push_of(size, &[1]);
+        assert_eq!(cache.add_prefetch(&list, &data), 1);
+        assert!(cache.inner.locked().spilled.is_empty());
+        for u in 0..60 {
+            assert_eq!(cache.get(u).await.unwrap().as_ref(), expect_unit(size, u, 0).as_slice(), "unit {u}");
+        }
+        wait_for(&cache, |i| settled(i) && i.writers == 0).await;
+        assert!(cache.inner.locked().spilled.is_empty());
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0);
         cache.close(true).unwrap().await.unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }

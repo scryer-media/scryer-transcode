@@ -4,7 +4,7 @@
 //! counted against the heap; streams around it only move a position. What
 //! disc code writes goes to storage that lives in memory for the run.
 
-use super::lang::{all_bytes, byte_array, bytes_of, object_array, span, strings, units_of};
+use super::lang::{all_bytes, append, byte_array, bytes_of, object_array, span, strings, units_of};
 use super::text::{Encoding, argument_text, by_type, decode_text, encode_text, encoding, printed};
 use super::{Natives, Statics, no, nothing, yes};
 use crate::classfile::Kind;
@@ -59,6 +59,8 @@ fn end_of(vm: &Vm, mut r: Ref) -> Outcome<End> {
                     return Ok(End::Own(r));
                 }
             }
+            // An archive read as a stream leads to the entry it is at.
+            Payload::Archive(_) if !vm.field_ref(r, "current").is_null() => r = vm.field_ref(r, "current"),
             _ => return Ok(End::Here(r)),
         }
     }
@@ -71,10 +73,6 @@ fn end_of(vm: &Vm, mut r: Ref) -> Outcome<End> {
 fn read_some(vm: &mut Vm, r: Ref, max: usize) -> Outcome<Option<Vec<u8>>> {
     match end_of(vm, r)? {
         End::Here(r) => {
-            let entry = vm.field_ref(r, "current");
-            if !entry.is_null() && entry != r {
-                return read_some(vm, entry, max);
-            }
             let taken = match vm.payload_mut(r)? {
                 Payload::Input { data, at, .. } => {
                     let part = data.get(*at..).unwrap_or_default();
@@ -90,7 +88,7 @@ fn read_some(vm: &mut Vm, r: Ref, max: usize) -> Outcome<Option<Vec<u8>>> {
                 }
                 _ => return Ok(None),
             };
-            vm.charge(taken.len() / 32);
+            vm.charge(1 + taken.len() / 32);
             Ok(if taken.is_empty() && max > 0 { None } else { Some(taken) })
         }
         End::Own(r) => {
@@ -116,18 +114,29 @@ pub(super) fn drain(vm: &mut Vm, r: Ref) -> Outcome<Vec<u8>> {
             if part.is_empty() {
                 break;
             }
-            all.extend(part);
+            gather(vm, &mut all, part)?;
         }
         return Ok(all);
     }
     let array = vm.new_array(Kind::Byte, 8192)?;
     while let Value::Int(count @ 0..) = vm.call(r, "read", "([BII)I", &[Value::Ref(array), Value::Int(0), Value::Int(8192)])? {
-        all.extend(bytes_of(vm, array, 0, count.min(8192))?);
-        if count == 0 || all.len() as u64 > vm.limits.file_bytes {
+        if count == 0 {
             break;
         }
+        let part = bytes_of(vm, array, 0, count.min(8192))?;
+        gather(vm, &mut all, part)?;
     }
     Ok(all)
+}
+
+/// Adds a part to what was read of a stream, which may never end.
+fn gather(vm: &mut Vm, all: &mut Vec<u8>, part: Vec<u8>) -> Outcome<()> {
+    if (all.len() + part.len()) as u64 > vm.limits.file_bytes {
+        return Err(LimitKind::FileBytes.into());
+    }
+    vm.grow(part.len())?;
+    all.extend(part);
+    Ok(())
 }
 
 /// Exactly `count` bytes, or an end-of-file exception.
@@ -191,11 +200,7 @@ fn read_array(vm: &mut Vm, a: &[Value]) -> Outcome {
 
 /// The position of a stream over data that is all here.
 fn with_input<T>(vm: &mut Vm, r: Ref, change: impl FnOnce(usize, &mut usize, &mut usize) -> T) -> Outcome<Option<T>> {
-    let End::Here(mut r) = end_of(vm, r)? else { return Ok(None) };
-    let entry = vm.field_ref(r, "current");
-    if !entry.is_null() {
-        r = entry;
-    }
+    let End::Here(r) = end_of(vm, r)? else { return Ok(None) };
     Ok(if let Payload::Input { data, at, mark } = vm.payload_mut(r)? { Some(change(data.len(), at, mark)) } else { None })
 }
 
@@ -281,7 +286,7 @@ fn read_line(vm: &mut Vm, a: &[Value]) -> Outcome {
         match read_some(vm, a.this(), 1)?.and_then(|bytes| bytes.first().copied()) {
             Some(b'\n') => break,
             Some(b'\r') => {}
-            Some(byte) => line.push(u16::from(byte)),
+            Some(byte) => append(vm, &mut line, &[u16::from(byte)])?,
             None if line.is_empty() => return Ok(NULL),
             None => break,
         }
@@ -324,9 +329,20 @@ pub(super) fn write_bytes(vm: &mut Vm, r: Ref, bytes: &[u8]) -> Outcome {
             vm.call(r, "write", "([BII)V", &[Value::Ref(array), Value::Int(0), Value::Int(bytes.len() as i32)])
         }
         End::Here(r) => {
-            vm.charge(bytes.len() / 16);
-            vm.grow(bytes.len())?;
             let limit = vm.limits.file_bytes;
+            // A write past the end of a file fills the space up to it.
+            let more = match vm.payload(r)? {
+                Payload::RandomFile(file) => {
+                    let end = file.at.saturating_add(bytes.len());
+                    if end as u64 > limit {
+                        return Err(LimitKind::FileBytes.into());
+                    }
+                    end.saturating_sub(file.data.len())
+                }
+                _ => bytes.len(),
+            };
+            vm.charge(more.max(bytes.len()) / 16);
+            vm.grow(more)?;
             let through = match vm.payload_mut(r)? {
                 Payload::Output { data, path } => {
                     data.extend_from_slice(bytes);
@@ -340,9 +356,6 @@ pub(super) fn write_bytes(vm: &mut Vm, r: Ref, bytes: &[u8]) -> Outcome {
                         return raise(Exc::Io, "opened for reading");
                     }
                     let end = file.at.saturating_add(bytes.len());
-                    if end as u64 > limit {
-                        return Err(LimitKind::FileBytes.into());
-                    }
                     if file.data.len() < end {
                         file.data.resize(end, 0);
                     }
@@ -427,6 +440,7 @@ fn open_input(vm: &mut Vm, a: &[Value]) -> Outcome {
 /// The state of a stream that writes a file; the file exists from here on.
 fn output_file(vm: &mut Vm, path: &str, append: bool) -> Outcome<Payload> {
     let old = if append && vm.stat_file(path).is_some() { vm.read_file(path)?.to_vec() } else { Vec::new() };
+    vm.grow(old.len())?;
     vm.write_file(path, &old)?;
     Ok(Payload::Output { data: old, path: Some(vm.absolute(path).into()) })
 }
@@ -502,7 +516,7 @@ fn read_text_line(vm: &mut Vm, a: &[Value]) -> Outcome {
         match read_units(vm, a.this(), 1)?.and_then(|units| units.first().copied()) {
             Some(10) => break,
             Some(13) => {}
-            Some(unit) => line.push(unit),
+            Some(unit) => append(vm, &mut line, &[unit])?,
             None if line.is_empty() => return Ok(NULL),
             None => break,
         }
@@ -561,32 +575,40 @@ const READER: &[(&str, &str, super::NativeFn)] = &[
     ("close", "", nothing),
 ];
 
-fn write_units(vm: &mut Vm, r: Ref, units: &[u16]) -> Outcome {
-    let inner = match vm.payload(r)? {
-        Payload::Buffer(_) => {
-            vm.grow(units.len() * 2)?;
-            let limit = vm.limits.string_units;
-            if let Payload::Buffer(buffer) = vm.payload_mut(r)? {
-                buffer.extend_from_slice(units);
-                if buffer.len() > limit {
+fn write_units(vm: &mut Vm, mut r: Ref, units: &[u16]) -> Outcome {
+    for _ in 0..DEEPEST_WRAP {
+        let inner = match vm.payload(r)? {
+            Payload::Buffer(buffer) => {
+                if buffer.len() + units.len() > vm.limits.string_units {
                     return Err(LimitKind::StringUnits.into());
                 }
+                vm.charge(units.len() / 16);
+                vm.grow(units.len() * 2)?;
+                if let Payload::Buffer(buffer) = vm.payload_mut(r)? {
+                    buffer.extend_from_slice(units);
+                }
+                return Ok(Value::Nothing);
             }
+            Payload::Wrapped(inner) => *inner,
+            _ => return Ok(Value::Nothing),
+        };
+        if inner.is_null() || units.is_empty() {
             return Ok(Value::Nothing);
         }
-        Payload::Wrapped(inner) => *inner,
-        _ => return Ok(Value::Nothing),
-    };
-    if inner.is_null() || units.is_empty() {
-        return Ok(Value::Nothing);
+        if vm.is_instance(inner, "java/io/OutputStream") || !is_platform(vm, inner) {
+            return write_out(vm, r, inner, units);
+        }
+        r = inner;
     }
+    raise(Exc::Io, "writers wrapped too deeply")
+}
+
+/// Passes text from a writer to the stream or the disc's own writer in it.
+fn write_out(vm: &mut Vm, r: Ref, inner: Ref, units: &[u16]) -> Outcome {
     if vm.is_instance(inner, "java/io/OutputStream") {
         let encoding = if vm.field_int(r, "utf8") != 0 { Encoding::Utf8 } else { Encoding::Latin };
         // The stream may be the disc's own class.
         return write_through(vm, inner, &encode_text(units, encoding));
-    }
-    if is_platform(vm, inner) {
-        return write_units(vm, inner, units);
     }
     let text = vm.string_of(units)?;
     vm.call(inner, "write", "(Ljava/lang/String;)V", &[Value::Ref(text)])
@@ -874,7 +896,15 @@ pub(super) fn open_archive(vm: &mut Vm, path: &str) -> Outcome<Rc<Jar>> {
         };
     }
     let data = vm.read_file(&path)?;
-    Jar::open(data, &vm.limits).map(Rc::new).map_err(|fault| jar_fault(&path, fault))
+    index_archive(vm, data, &path)
+}
+
+/// Reads the list of an archive that is not one of the disc's.
+fn index_archive(vm: &mut Vm, data: Rc<[u8]>, name: &str) -> Outcome<Rc<Jar>> {
+    let jar = Jar::open(data, &vm.limits).map_err(|fault| jar_fault(name, fault))?;
+    vm.charge(usize::try_from(jar.bytes() / 64).unwrap_or(usize::MAX));
+    vm.heap.grow_shared(jar.bytes() as u64, &vm.limits)?;
+    Ok(Rc::new(jar))
 }
 
 fn archive(vm: &Vm, r: Ref) -> Outcome<Rc<Jar>> {
@@ -923,7 +953,8 @@ fn all_entries(vm: &mut Vm, jar: &Rc<Jar>, class: &str) -> Outcome {
 
 /// Unpacks a whole compressed stream, whose size the entry limit bounds.
 fn inflate(vm: &mut Vm, data: &[u8], zlib: bool) -> Outcome<Vec<u8>> {
-    let limit = usize::try_from(vm.limits.jar_entry_bytes).unwrap_or(usize::MAX);
+    let room = vm.limits.heap_bytes.saturating_sub(vm.heap.bytes());
+    let limit = usize::try_from(vm.limits.jar_entry_bytes.min(room)).unwrap_or(usize::MAX);
     let unpacked = if zlib {
         miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit)
     } else {
@@ -932,9 +963,12 @@ fn inflate(vm: &mut Vm, data: &[u8], zlib: bool) -> Outcome<Vec<u8>> {
     match unpacked {
         Ok(data) => {
             vm.charge(data.len() / 64);
+            vm.grow(data.len())?;
             Ok(data)
         }
-        Err(error) if error.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => Err(LimitKind::JarEntryBytes.into()),
+        Err(error) if error.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            Err(if room < vm.limits.jar_entry_bytes { LimitKind::HeapBytes } else { LimitKind::JarEntryBytes }.into())
+        }
         Err(_) => raise(Exc::Io, "bad compressed data"),
     }
 }
@@ -1072,7 +1106,9 @@ pub(super) const NATIVES: Natives = &[
                 if size as u64 > vm.limits.file_bytes {
                     return Err(LimitKind::FileBytes.into());
                 }
-                vm.grow(size)?;
+                let more = size.saturating_sub(random_file(vm, a.this())?.data.len());
+                vm.charge(more / 16);
+                vm.grow(more)?;
                 let file = random_file(vm, a.this())?;
                 file.data.resize(size, 0);
                 file.at = file.at.min(size);
@@ -1201,7 +1237,7 @@ pub(super) const NATIVES: Natives = &[
         &[
             ("<init>", "", |vm, a| {
                 let data = drain(vm, a.at(1))?;
-                let jar = Jar::open(data.into(), &vm.limits).map(Rc::new).map_err(|fault| jar_fault("zip", fault))?;
+                let jar = index_archive(vm, data.into(), "zip")?;
                 let entries = all_entries(vm, &jar, ENTRY_CLASS)?;
                 *vm.payload_mut(a.this())? = Payload::Archive(jar);
                 vm.set_field(a.this(), "entries", entries);

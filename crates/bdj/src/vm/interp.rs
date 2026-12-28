@@ -8,7 +8,7 @@ use super::flow::{Exc, Flow, Outcome, Then, raise};
 use super::heap::Payload;
 use super::thread::{Frame, State, Thread};
 use super::value::{NULL, Ref, Value};
-use super::{INSTRUCTION_NS, Monitor, Vm};
+use super::{INSTRUCTION_NS, MAX_NATIVE_DEPTH, Monitor, Vm};
 use crate::classfile::{ACC_STATIC, ACC_SYNCHRONIZED, Constant, Kind};
 use crate::code::{Bits, Code, Cond, Conversion, Jumps, Math, Op};
 use crate::error::{BdjError, CodeFault};
@@ -112,6 +112,20 @@ impl Vm {
             // When the lock is held elsewhere the caller runs its call again
             // once it is free.
             self.enter(lock)?;
+        }
+        // The stack grows by whole frames, counted before they take memory.
+        let needed = self.current.values.len() + arguments.len() * 2 + code.max_locals + code.max_stack;
+        let room = self.current.values.capacity();
+        if needed > room {
+            let room_then = needed.max(room.saturating_mul(2));
+            self.grow((room_then - room) * size_of::<Value>())?;
+            self.current.values.reserve_exact(room_then - self.current.values.len());
+        }
+        let frames = self.current.frames.capacity();
+        if self.current.frames.len() == frames {
+            let more = frames.max(4);
+            self.grow(more * size_of::<Frame>())?;
+            self.current.frames.reserve_exact(more);
         }
         let values = &mut self.current.values;
         let locals = values.len();
@@ -783,7 +797,18 @@ impl Vm {
         self.invoke_with(target, arguments, Then::Push, base, call.result.is_some())
     }
 
-    fn invoke_with(&mut self, target: Target, arguments: Vec<Value>, then: Then, base: usize, has_result: bool) -> StepResult {
+    fn invoke_with(&mut self, mut target: Target, mut arguments: Vec<Value>, mut then: Then, base: usize, has_result: bool) -> StepResult {
+        for _ in 0..MAX_NATIVE_DEPTH {
+            match self.invoke_one(target, arguments, then, base, has_result) {
+                // A platform method that hands over to another one.
+                Err(Flow::Invoke(next)) => (target, arguments, then) = (next.target, next.arguments, next.then),
+                result => return result,
+            }
+        }
+        Err(LimitKind::CallDepth.into())
+    }
+
+    fn invoke_one(&mut self, target: Target, arguments: Vec<Value>, then: Then, base: usize, has_result: bool) -> StepResult {
         if let Target::Java { class, method } = target {
             self.push_frame(class, method, &arguments, then)?;
             // The arguments were copied above the caller's operand stack;
@@ -798,8 +823,7 @@ impl Vm {
         }
         let result = match self.run_target(target, &arguments) {
             Ok(result) => result,
-            Err(Flow::Invoke(invocation)) => return self.invoke_with(invocation.target, invocation.arguments, invocation.then, base, has_result),
-            Err(flow @ (Flow::Park | Flow::Retry | Flow::Fail(_) | Flow::Fault(_))) => return Err(flow),
+            Err(flow @ (Flow::Invoke(_) | Flow::Park | Flow::Retry | Flow::Fail(_) | Flow::Fault(_))) => return Err(flow),
             Err(flow @ (Flow::Throw(_) | Flow::Raise(..) | Flow::Block)) => {
                 self.current.values.truncate(base);
                 return Err(flow);
@@ -848,15 +872,22 @@ impl Vm {
             super::class::Element::Primitive(kind) => return self.new_array(kind, *length),
             super::class::Element::Class(inner) => inner,
         };
-        let length = self.array_size(*length)?;
-        let mut parts = vec![Ref::NULL; length];
+        let length = self.array_size(*length, size_of::<Ref>())?;
+        // The outer array is on the heap before its parts are made, so each
+        // is counted by the time the next takes memory.
+        let array = self.allocate(class, Payload::Refs(vec![Ref::NULL; length]))?;
         if !rest.is_empty() {
-            for part in &mut parts {
-                self.charge(1);
-                *part = self.nested_array(inner, rest)?;
+            for at in 0..length {
+                self.work(1)?;
+                let part = self.nested_array(inner, rest)?;
+                if let Payload::Refs(parts) = self.payload_mut(array)?
+                    && let Some(place) = parts.get_mut(at)
+                {
+                    *place = part;
+                }
             }
         }
-        self.allocate(class, Payload::Refs(parts))
+        Ok(array)
     }
 
     fn array_load(&self, array: Ref, index: i32, kind: Kind) -> Outcome {

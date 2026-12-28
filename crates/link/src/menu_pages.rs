@@ -168,7 +168,7 @@ const _: () = {
     // and every index its u16.
     assert!(MAX_MENU_PAGES_BYTES <= crate::api::MAX_OUTPUT_BYTES);
     assert!(MAX_JSON_BYTES as u64 <= u32::MAX as u64);
-    assert!(MAX_PICTURES <= u16::MAX as usize && MAX_PAGES <= u16::MAX as usize);
+    assert!(MAX_PICTURES <= u16::MAX as usize);
 };
 
 /// How long `length` bytes are in padded base64. Only for lengths checked

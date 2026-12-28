@@ -15,7 +15,7 @@ use crate::detected;
 use crate::discovery::{self, Search};
 use crate::engine::{Command, Edit, Engine, Outcome, STOP, Shown, Snapshot};
 use crate::page::{CodeView, DetectedView, Fact, FromPage, MakemkvView, NearbyView, PairingView, RoomView, Screen, UpdateView, View, Went};
-use crate::pairing::{self, Address, Ask, Attempt, Refused};
+use crate::pairing::{self, Address, Ask, Attempt, Check, Refused};
 use crate::policy::{self, Hands, Step};
 use crate::profile::{Desktop, Log, Profile, UpdateMode};
 use crate::status::{Failure, Status, drive_denied};
@@ -123,6 +123,8 @@ pub struct Tray {
     update_asked: bool,
     /// The step last taken, until another is due.
     step: Step,
+    /// The engine's count of steps the worker did not do, as last seen.
+    steps_failed: u64,
     profile: Profile,
     log: Log,
     words: Words,
@@ -182,6 +184,7 @@ impl Tray {
             updater,
             update_asked: false,
             step: Step::Nothing,
+            steps_failed: 0,
             log: profile.log(),
             desktop: profile.desktop(),
             words,
@@ -317,8 +320,13 @@ impl Tray {
             Pairing::Idle => PairingView::default(),
             Pairing::Key { .. } => busy(&w.asking, true),
             Pairing::Asking(attempt) => match attempt.standing() {
-                pairing::Standing::Code { code, address, plain } => {
-                    PairingView { code: Some(CodeView { digits: code.to_string(), address, plain }), stops: true, ..PairingView::default() }
+                pairing::Standing::Code { code, address, check } => {
+                    let (plain, confirmed) = match check {
+                        Check::NotNeeded => (false, false),
+                        Check::Awaited { .. } => (true, false),
+                        Check::Confirmed => (true, true),
+                    };
+                    PairingView { code: Some(CodeView { digits: code.to_string(), address, plain, confirmed }), stops: true, ..PairingView::default() }
                 }
                 pairing::Standing::Approved => busy(&w.connecting, true),
                 pairing::Standing::Asking | pairing::Standing::Ended(_) => busy(&w.asking, true),
@@ -351,6 +359,10 @@ impl Tray {
         }
         if self.quitting {
             return;
+        }
+        if self.now.steps_failed != self.steps_failed {
+            self.steps_failed = self.now.steps_failed;
+            self.step = std::mem::replace(&mut self.step, Step::Nothing).not_done_by_the_worker();
         }
         let step = Step::next(&self.update, Hands::of(&self.now), &self.desktop, self.update_asked);
         if step == self.step {
@@ -708,7 +720,7 @@ impl Tray {
         }
         self.quitting = true;
         self.pairing = Pairing::Idle;
-        self.ask(Command::Quit { within: STOP });
+        self.engine.quit(STOP);
     }
 
     fn chosen(&mut self, choice: Choice, shell: &Shell<'_>) {
@@ -760,6 +772,11 @@ impl Tray {
             FromPage::CancelPairing => {
                 if !matches!(self.pairing, Pairing::Enrolling { .. }) {
                     self.pairing = Pairing::Idle;
+                }
+            }
+            FromPage::CodesMatch { digits } => {
+                if let Pairing::Asking(attempt) = &self.pairing {
+                    attempt.confirm(&digits);
                 }
             }
             FromPage::Search => self.search.asked(),

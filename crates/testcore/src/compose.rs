@@ -362,9 +362,15 @@ fn micros(s: f64) -> u64 {
     (s * 1e6).round().max(0.0) as u64
 }
 
-/// The pass, as the core sends it to the worker.
-pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &Restart, opus: Option<&OpusFacts>) -> PassSpec {
-    let video = (!shape.video_copy).then(|| VideoEncode {
+/// The video of a pass that starts at segment `r.vj`; `None` past the last
+/// segment, which starts at the last cut.
+fn video_args(preset: &Preset, b: &[f64], origin_s: f64, r: &Restart) -> Option<VideoEncode> {
+    let cuts = b.get(r.vj..)?;
+    let trim_us = match r.vj.checked_sub(1) {
+        Some(cut) => Some(micros(*b.get(cut)?)),
+        None => None,
+    };
+    Some(VideoEncode {
         encoder: preset.encoder,
         stream: None,
         stream_id: None,
@@ -379,11 +385,11 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         colour: None,
         hdr: None,
         bit_depth: scryer_transcode_command::BitDepth::Source,
-        trim_us: (r.vj > 0).then(|| micros(b[r.vj - 1])),
+        trim_us,
         // Key frames are forced at source times; cut times count from the
         // first frame this pass writes (`segment_origin`).
         key_frames_us: b.iter().map(|x| micros(*x)).collect(),
-        cuts_us: b[r.vj.min(b.len())..].iter().map(|x| micros(*x - origin_s)).collect(),
+        cuts_us: cuts.iter().map(|x| micros(*x - origin_s)).collect(),
         first_segment: r.vj as u32,
         cut_every_us: None,
         crop_even: false,
@@ -393,7 +399,14 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         fields: None,
         dolby_vision: false,
         expert: None,
-    });
+    })
+}
+
+/// The pass, as the core sends it to the worker; `None` where the video is
+/// encoded and the core holds every segment of it already, of which there is
+/// one more than cuts in `b`.
+pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &Restart, opus: Option<&OpusFacts>) -> Option<PassSpec> {
+    let video = if shape.video_copy { None } else { Some(video_args(preset, b, origin_s, r)?) };
     let tracks = shape
         .side
         .iter()
@@ -437,7 +450,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
             }
         })
         .collect();
-    PassSpec {
+    Some(PassSpec {
         threads: None,
         source: Some(Source { format: shape.input_format, seek_cs: (r.ss * 100.0).round() as u32, probe: None, video_codec: None }),
         disc_read: None,
@@ -454,7 +467,7 @@ pub fn pass_args(preset: &Preset, shape: &Shape, b: &[f64], origin_s: f64, r: &R
         audio_arguments: Vec::new(),
         length_us: None,
         compare: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -463,6 +476,26 @@ mod tests {
 
     fn packets(list: &[(Option<i64>, bool)]) -> Vec<Packet> {
         list.iter().map(|(pts, key)| Packet { pts: *pts, key: *key, discard: false }).collect()
+    }
+
+    /// A restart may start at any segment up to the last, which has no cut
+    /// after it; past that no video is left, with cuts and without.
+    #[test]
+    fn a_restart_past_the_last_segment_has_no_video_left() {
+        let preset = Preset { encoder: VideoEncoder::X265, decode: Decode::Software, quality: Quality::default(), audio: AudioMode::Copy, video_copy: false };
+        let shape = |video_copy| Shape { video_copy, side: vec![], input_format: SourceFormat::Matroska };
+        let pass = |video_copy, b: &[f64], vj| pass_args(&preset, &shape(video_copy), b, 0.0, &Restart { vj, ..Restart::first(&shape(video_copy)) }, None);
+        let video = |b: &[f64], vj| pass(false, b, vj).map(|p| p.video.map(|v| (v.first_segment, v.trim_us, v.cuts_us)).unwrap());
+        let cuts = [2.0, 4.0];
+        assert_eq!(video(&cuts, 0), Some((0, None, vec![2_000_000, 4_000_000])));
+        assert_eq!(video(&cuts, 1), Some((1, Some(2_000_000), vec![4_000_000])));
+        assert_eq!(video(&cuts, 2), Some((2, Some(4_000_000), vec![])));
+        assert_eq!(video(&cuts, 3), None);
+        assert_eq!(video(&cuts, 4), None);
+        assert_eq!(video(&[], 0), Some((0, None, vec![])));
+        assert_eq!(video(&[], 1), None);
+        // Copied video has no segments.
+        assert_eq!(pass(true, &[], 1).map(|p| p.video.is_none()), Some(true));
     }
 
     #[test]

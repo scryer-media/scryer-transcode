@@ -7,8 +7,10 @@
 //! that differs without reading, and otherwise reads the head and tail
 //! sample windows through one bounded buffer and compares their BLAKE3 with
 //! the core's. Any difference refuses the file with a code and the pass
-//! reads over the link. After ffmpeg ends, [`Opened::still_whole`] asks the same
-//! handle again whether the file was removed or changed size meanwhile.
+//! reads over the link. Once ffmpeg has opened the path,
+//! [`Opened::still_named`] asks whether it still leads to the file that was
+//! checked. After ffmpeg ends, [`Opened::still_whole`] asks the same handle
+//! again whether the file was removed or changed size meanwhile.
 //!
 //! The file is the operator's library file. The worker only ever reads it:
 //! it is opened read-only and never written, renamed, truncated or deleted,
@@ -70,6 +72,65 @@ impl Opened {
             return no(MappedFault::ReadFailed, format!("the file changed size during the pass ({} bytes, was {})", meta.len(), self.size));
         }
         Ok(())
+    }
+}
+
+impl Opened {
+    /// The path still leads to the file that was checked: what opens it now,
+    /// or opened it since the check, has the same file.
+    pub fn still_named(&self) -> Result<(), Refused> {
+        let of =
+            |file: std::io::Result<Identity>| file.or_else(|e| no(MappedFault::ReadFailed, format!("the file could not be looked up again ({:?})", e.kind())));
+        if of(Identity::of(&self.file))? != of(Identity::at(Path::new(&self.path)))? {
+            return no(MappedFault::ReadFailed, "another file took the path after the check");
+        }
+        Ok(())
+    }
+}
+
+/// Which file on this host a file is, whatever its name.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity {
+    /// The device it is on; on Windows, the volume's serial number.
+    volume: u64,
+    /// Its inode; on Windows, its file index.
+    file: u64,
+}
+
+#[cfg(unix)]
+impl Identity {
+    fn of(file: &File) -> std::io::Result<Self> {
+        file.metadata().map(|meta| Self::from_metadata(&meta))
+    }
+
+    fn at(path: &Path) -> std::io::Result<Self> {
+        std::fs::metadata(path).map(|meta| Self::from_metadata(&meta))
+    }
+
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { volume: meta.dev(), file: meta.ino() }
+    }
+}
+
+#[cfg(windows)]
+impl Identity {
+    fn of(file: &File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut told = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` is open for the length of the call, and `told` is a
+        // BY_HANDLE_FILE_INFORMATION to write.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut told) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { volume: u64::from(told.dwVolumeSerialNumber), file: (u64::from(told.nFileIndexHigh) << 32) | u64::from(told.nFileIndexLow) })
+    }
+
+    /// Opened only to ask what it is: with no access to its data.
+    fn at(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        Self::of(&std::fs::OpenOptions::new().access_mode(0).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS).open(path)?)
     }
 }
 
@@ -161,12 +222,12 @@ pub fn open(m: &MappedSource, job_size: u64, scratch_roots: &[PathBuf]) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::temp;
     use scryer_transcode_link::mapped::SAMPLE_WINDOW;
 
-    fn describe(p: &Path) -> MappedSource {
+    pub(crate) fn describe(p: &Path) -> MappedSource {
         let mut f = File::open(p).unwrap();
         let size = f.metadata().unwrap().len();
         let (sample_bytes, sample_blake3) = read_sample(&mut f, size, &mut [0u8; 4096]).unwrap();
@@ -188,6 +249,25 @@ mod tests {
             assert_eq!(o.path(), m.path);
             assert_eq!(o.still_whole(), Ok(()));
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another file at the path is told from the one that was checked, even
+    /// one with the same bytes; the handle alone cannot tell.
+    #[test]
+    fn another_file_at_the_path_is_told() {
+        let d = temp("mapped-named");
+        let (p, other) = (d.join("src.mkv"), d.join("other.mkv"));
+        std::fs::write(&p, data(1000)).unwrap();
+        std::fs::write(&other, data(1000)).unwrap();
+        let o = open(&describe(&p), 1000, &[]).unwrap();
+        assert_eq!(o.still_named(), Ok(()));
+        // The checked file goes on under another name.
+        std::fs::rename(&p, d.join("moved.mkv")).unwrap();
+        assert_eq!(o.still_named().unwrap_err().fault, MappedFault::ReadFailed);
+        std::fs::rename(&other, &p).unwrap();
+        assert_eq!(o.still_named().unwrap_err().fault, MappedFault::ReadFailed);
+        assert_eq!(o.still_whole(), Ok(()));
         let _ = std::fs::remove_dir_all(&d);
     }
 

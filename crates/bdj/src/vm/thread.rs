@@ -1,7 +1,8 @@
 //! Green threads.
 //!
 //! A thread's value stack holds the locals and operands of all its frames
-//! and grows with them; `Limits::call_depth` bounds the frames.
+//! and grows with them; `Limits::call_depth` bounds the frames and
+//! `Limits::heap_bytes` what they and the queued calls take.
 
 use super::class::ClassId;
 use super::flow::{Exc, Then};
@@ -142,8 +143,8 @@ pub(crate) struct Thread {
     pub interrupted: bool,
     /// Thrown when the thread next runs.
     pub pending: Option<Thrown>,
-    /// Grows with events the application has not handled yet; bounded with
-    /// the heap, as every job holds an event object.
+    /// Grows with events the application has not handled yet; counted with
+    /// the heap.
     pub jobs: VecDeque<Job>,
     pub timers: Vec<TimerEntry>,
     /// The application step the running job belongs to.
@@ -152,7 +153,27 @@ pub(crate) struct Thread {
     pub handed: Option<Ticket>,
 }
 
+impl Job {
+    /// Memory it holds.
+    pub fn bytes(&self) -> usize {
+        let arguments = if let Work::Call { arguments, .. } = &self.work { arguments.capacity() } else { 0 };
+        size_of::<Job>() + arguments * size_of::<Value>()
+    }
+}
+
 impl Thread {
+    /// Memory it holds, room kept for more included.
+    pub fn bytes(&self) -> u64 {
+        let arguments: usize = self.jobs.iter().map(|job| job.bytes() - size_of::<Job>()).sum();
+        let bytes = size_of::<Thread>()
+            + self.frames.capacity() * size_of::<Frame>()
+            + self.values.capacity() * size_of::<Value>()
+            + self.jobs.capacity() * size_of::<Job>()
+            + arguments
+            + self.timers.capacity() * size_of::<TimerEntry>();
+        bytes as u64
+    }
+
     pub fn trace(&self, visit: &mut Vec<Ref>) {
         visit.push(self.object);
         visit.extend(self.values.iter().filter_map(|value| if let Value::Ref(r) = value { Some(*r) } else { None }));

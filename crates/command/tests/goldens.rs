@@ -2935,6 +2935,19 @@ fn a_remux_pass_copies_every_stream_by_id_into_matroska() {
     assert!(!c.argv.iter().any(|a| a == "-fflags" || a == "-max_error_rate" || a == "-xerror"));
 }
 
+/// A remux copies each stream once, and no more streams than a source can
+/// hold.
+#[test]
+fn a_remux_pass_of_too_many_or_repeated_streams_is_refused() {
+    let most = u32::try_from(MAX_REMUX_TRACKS).unwrap();
+    assert_eq!(remux((0..most).map(by_id).collect()).validate(), Ok(()));
+    assert_eq!(remux((0..=most).map(by_id).collect()).validate().unwrap_err().code, codes::BOUNDS);
+    let mut spec = remux((0..most).map(by_id).collect());
+    *spec.tracks.last_mut().unwrap() = by_id(7);
+    let refused = spec.validate().unwrap_err();
+    assert_eq!((refused.code, refused.stream), (codes::REMUX, Some(7)));
+}
+
 /// An LPCM track is the one conversion: `flac`, between copies, and only
 /// where this ffmpeg lists the `pcm_bluray` decoder and the `flac` encoder.
 #[test]

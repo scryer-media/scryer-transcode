@@ -210,7 +210,7 @@ pub(super) fn say(line: &str) {
 
 /// Fetch into the named folder, giving back what must still be closed.
 fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<crate::decrypt::library::Mmbd>, End> {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
 
     use mediaprobe::DiscReader;
@@ -254,12 +254,12 @@ fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<cr
     let (disc, span, given) = opened.map_err(unreadable(NavigationFaultKind::DeviceNotOpened))?;
     let disc = DiscReader::open(disc, 0).map_err(unreadable(NavigationFaultKind::FileSystemNotRead))?;
     let open = || Mmbd::open(&libraries, &drive).inspect_err(|fault| eprintln!("the library did not open the disc: {fault:?}"));
+    let out = Out { folder: &into, room: Cell::new(room), create: device::create, tell: &tell };
     let java = |disc: &RefCell<DiscReader<_>>| {
         let Some(listed) = java_files::listed(disc) else { return };
-        let copied = listed.map_err(NoPage::from).and_then(|files| {
-            let file = device::create(&into.with_file_name(super::JAVA_FILE)).map_err(|_| MenuPagesFault::Other)?;
-            java_files::copy(disc, &files, &mut std::io::BufWriter::new(file))
-        });
+        let copied = listed
+            .map_err(NoPage::from)
+            .and_then(|files| java_files::copy_within(disc, &files, &out.room, &into.with_file_name(super::JAVA_FILE), device::create));
         say(&java_line(copied.map_err(|NoPage { fault, file }| {
             if let Some(file) = file {
                 tell(Told::JavaFault(file));
@@ -267,7 +267,6 @@ fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<cr
             fault
         })));
     };
-    let out = Out { folder: &into, room, create: device::create, tell: &tell };
     let asked = Asked { fingerprint, language: language.as_deref() };
     fetch(disc, (&span, &given), asked, |disc| device::navigation(&drive, disc), open, java, &out).map_err(|end| match end {
         // What the image holds is decrypted, and there is no other way.
@@ -417,8 +416,9 @@ mod fetching {
     pub(crate) struct Out<'a> {
         /// An empty folder of its own.
         pub(crate) folder: &'a Path,
-        /// The most bytes it may put there.
-        pub(crate) room: u64,
+        /// The most bytes it may put there. What the copy of the Java menu's
+        /// files takes beside the folder is off it.
+        pub(crate) room: Cell<u64>,
         /// Makes a new file, to be written and read.
         pub(crate) create: fn(&Path) -> io::Result<File>,
         /// Hears of each file fetched and of each fault; the last of those
@@ -666,7 +666,7 @@ mod fetching {
 
         /// Whether a clip of `length` bytes may still be fetched.
         fn fits(&self, length: u64) -> bool {
-            self.got.len() < MAX_CLIPS && self.bytes.saturating_add(length) <= MAX_MENU_FILES_BYTES.min(self.out.room)
+            self.got.len() < MAX_CLIPS && self.bytes.saturating_add(length) <= MAX_MENU_FILES_BYTES.min(self.out.room.get())
         }
 
         /// Make sure, by their listed lengths, that the files at `paths` may
@@ -685,7 +685,7 @@ mod fetching {
                 self.told = bytes;
                 (self.out.tell)(Told::ToFetch(bytes));
             }
-            if bytes > self.out.room { Err(MenuClipsFault::NoRoom) } else { Ok(()) }
+            if bytes > self.out.room.get() { Err(MenuClipsFault::NoRoom) } else { Ok(()) }
         }
 
         /// How much of the file at `path` is fetched.
@@ -931,7 +931,7 @@ mod tests {
 
         fn out<'a>(&'a self, room: u64, tell: &'a dyn Fn(Told)) -> Out<'a> {
             let create = |path: &Path| std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path);
-            Out { folder: &self.0, room, create, tell }
+            Out { folder: &self.0, room: Cell::new(room), create, tell }
         }
 
         /// The files `told` names, each as it was told, and no other there.

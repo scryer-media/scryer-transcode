@@ -512,11 +512,11 @@ impl Worker {
             return end;
         }
         // A disc taken out or swapped explains any reader's end.
-        let (inv, source) = (inv.clone(), source.clone());
-        let end = match tokio::task::spawn_blocking(move || inv.check_disc(&source)).await {
+        let end = match self.same_disc(h, inv, source).await {
             Ok(Ok(())) => end,
             Ok(Err(disc)) => c.fail(disc, Why::Disc { before: end }),
-            Err(_) => PassEnd::PassWorkerError,
+            // Not known to be the job's disc: nothing of it is kept.
+            Err(stopped) => return stopped,
         };
         self.keep_finished(h, run, end, c, report).await
     }

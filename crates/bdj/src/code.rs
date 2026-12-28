@@ -176,6 +176,19 @@ impl From<Ended> for CodeFault {
 }
 
 impl Code {
+    /// Memory it holds.
+    pub fn bytes(&self) -> usize {
+        let jumps = |switch: &Switch| match &switch.jumps {
+            Jumps::Table { targets, .. } => size_of_val(&**targets),
+            Jumps::Lookup(pairs) => size_of_val(&**pairs),
+        };
+        size_of::<Code>()
+            + self.ops.capacity() * size_of::<Op>()
+            + size_of_val(&*self.handlers)
+            + size_of_val(&*self.switches)
+            + self.switches.iter().map(jumps).sum::<usize>()
+    }
+
     pub fn decode(body: &Body) -> Result<Code, Located> {
         let size = body.code.len();
         let mut decoder = Decoder { reader: Reader::new(&body.code), start: 0, locals: usize::from(body.max_locals), switches: Vec::new() };

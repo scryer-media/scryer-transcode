@@ -11,7 +11,7 @@ use crate::words::Locale;
 
 /// A failure bound only.
 const LIMIT: Duration = Duration::from_secs(120);
-const QUICK: Rests = Rests { waits: Duration::ZERO, starts: Duration::ZERO, failure: Duration::ZERO };
+const QUICK: Rests = Rests { waits: Duration::ZERO, starts: Duration::ZERO, failure: Duration::ZERO, confirm: LIMIT };
 const WORKER: [u8; 32] = [0x11; 32];
 const CORE: [u8; 32] = [0x22; 32];
 const CORE_NONCE: [u8; 32] = [0x33; 32];
@@ -153,6 +153,12 @@ fn approved() -> Answer {
     ok(json!({ "state": "APPROVED", "enrolment": enrolment(&CORE) }))
 }
 
+/// The stand-in listens on this computer, where no click is needed. This has
+/// it judged as a Scryer on another one, by the same rule.
+fn as_if_elsewhere(_: &Url) -> Check {
+    Check::of(&Url::parse("http://scryer.example").unwrap())
+}
+
 struct Run {
     attempt: Attempt,
     changed: Receiver<Standing>,
@@ -160,10 +166,14 @@ struct Run {
 
 impl Run {
     fn at(typed: &str) -> Self {
+        Self::judged(typed, QUICK, as_if_elsewhere)
+    }
+
+    fn judged(typed: &str, rests: Rests, check: fn(&Url) -> Check) -> Self {
         let ask = Ask { address: Address::parse(typed).unwrap(), worker_key: WORKER, name: "Attic".into() };
         let (tell, woken) = channel();
         let (every, changed) = channel();
-        let attempt = Attempt::run(ask, QUICK, move || {
+        let attempt = Attempt::run(ask, rests, check, move || {
             let _ = tell.send(());
         });
         let shared = attempt.shared.clone();
@@ -183,6 +193,19 @@ impl Run {
                 return now;
             }
         }
+    }
+
+    /// Wait until an approval is here and only the person's word is missing.
+    fn held(&self) -> Code {
+        match self.until(|s| matches!(s, Standing::Code { check: Check::Awaited { approved: true }, .. })) {
+            Standing::Code { code, .. } => code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Say that the codes match once the approval is here.
+    fn agree(&self) {
+        self.attempt.confirm(&self.held().to_string());
     }
 
     fn end(&self) -> Refused {
@@ -214,12 +237,119 @@ fn an_approved_computer_gets_its_enrolment_once() {
     let run = Run::at(&server.typed());
     asked.recv_timeout(LIMIT).unwrap();
     let shown = codes.recv_timeout(LIMIT).unwrap();
-    assert_eq!(run.attempt.standing(), Standing::Code { code: shown, address: format!("http://{}", server.at), plain: true });
+    let stands = |check| Standing::Code { code: shown, address: format!("http://{}", server.at), check };
+    assert_eq!(run.attempt.standing(), stands(Check::Awaited { approved: false }));
+    assert!(run.attempt.take_enrolment().is_none());
+    release.send(()).unwrap();
+    // Approved in Scryer, which is not enough over HTTP.
+    assert_eq!(run.held(), shown);
+    run.attempt.confirm("another code");
+    assert_eq!(run.attempt.standing(), stands(Check::Awaited { approved: true }));
+    assert!(run.attempt.take_enrolment().is_none());
+    run.attempt.confirm(&shown.to_string());
+    run.until(|s| *s == Standing::Approved);
+    assert_eq!(run.attempt.take_enrolment().unwrap().expose(), enrolment(&CORE));
+    assert!(run.attempt.take_enrolment().is_none());
+}
+
+/// A server whose first wait is answered only when the test says so: what
+/// tells that it was asked, and what releases it.
+fn gated(mut scryer: Scryer) -> (Standin, Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (tell, asked) = channel();
+    let (release, released) = channel::<()>();
+    let mut first = true;
+    let server = Standin::new(move |path, body| {
+        if path.ends_with("/wait") && std::mem::take(&mut first) {
+            tell.send(()).unwrap();
+            released.recv_timeout(LIMIT).unwrap();
+        }
+        scryer.answer(path, body)
+    });
+    (server, asked, release)
+}
+
+#[test]
+fn codes_that_match_may_be_confirmed_before_the_approval() {
+    let (scryer, codes) = Scryer::new(vec![approved()]);
+    let (server, asked, release) = gated(scryer);
+    let run = Run::at(&server.typed());
+    asked.recv_timeout(LIMIT).unwrap();
+    run.attempt.confirm(&codes.recv_timeout(LIMIT).unwrap().to_string());
+    assert!(matches!(run.attempt.standing(), Standing::Code { check: Check::Confirmed, .. }));
     assert!(run.attempt.take_enrolment().is_none());
     release.send(()).unwrap();
     run.until(|s| *s == Standing::Approved);
     assert_eq!(run.attempt.take_enrolment().unwrap().expose(), enrolment(&CORE));
+}
+
+#[test]
+fn a_confirmed_code_that_ran_out_does_not_confirm_the_next() {
+    let (scryer, codes) = Scryer::new(vec![ok(json!({ "state": "EXPIRED" })), approved()]);
+    let (server, asked, release) = gated(scryer);
+    let run = Run::at(&server.typed());
+    asked.recv_timeout(LIMIT).unwrap();
+    run.attempt.confirm(&codes.recv_timeout(LIMIT).unwrap().to_string());
+    release.send(()).unwrap();
+    assert_eq!(run.held(), codes.recv_timeout(LIMIT).unwrap());
     assert!(run.attempt.take_enrolment().is_none());
+}
+
+#[test]
+fn an_approval_over_http_that_nobody_confirms_here_is_not_used() {
+    let (mut scryer, _codes) = Scryer::new(vec![approved()]);
+    let server = Standin::new(move |path, body| scryer.answer(path, body));
+    let run = Run::judged(&server.typed(), Rests { confirm: Duration::ZERO, ..QUICK }, as_if_elsewhere);
+    assert_eq!(run.end(), Refused::NotConfirmed);
+    assert!(run.attempt.take_enrolment().is_none());
+    let words = Locale::En.words().unwrap();
+    assert_eq!(Refused::NotConfirmed.said(&words), words.pair_unconfirmed);
+}
+
+#[test]
+fn only_https_and_this_computer_need_no_word_from_the_person() {
+    let check = |base: &str| Check::of(&Url::parse(base).unwrap());
+    for safe in [
+        "https://scryer.example",
+        "https://192.168.1.10",
+        "http://127.0.0.1:8080",
+        "http://127.9.9.9",
+        "http://[::1]:8080",
+        "http://localhost:8080",
+        "http://LOCALHOST",
+        "http://localhost.:8080",
+    ] {
+        assert_eq!(check(safe), Check::NotNeeded, "{safe}");
+    }
+    for open in [
+        "http://scryer.example",
+        "http://192.168.1.10",
+        "http://0.0.0.0",
+        "http://[::]",
+        "http://localhost.example",
+        "http://127.0.0.1.example",
+        "http://notlocalhost",
+    ] {
+        assert_eq!(check(open), Check::Awaited { approved: false }, "{open}");
+    }
+}
+
+#[test]
+fn an_approval_from_this_computer_is_used_at_once() {
+    let (mut scryer, _codes) = Scryer::new(vec![approved()]);
+    let server = Standin::new(move |path, body| scryer.answer(path, body));
+    // Nobody confirms, and no time is given for it.
+    let run = Run::judged(&server.typed(), Rests { confirm: Duration::ZERO, ..QUICK }, Check::of);
+    run.until(|s| matches!(s, Standing::Approved | Standing::Ended(_)));
+    assert_eq!(run.attempt.standing(), Standing::Approved);
+    assert_eq!(run.attempt.take_enrolment().unwrap().expose(), enrolment(&CORE));
+}
+
+#[test]
+fn an_approval_over_https_is_used_at_once() {
+    let code = code(Kind::TranscodeWorker, &WORKER, &CORE, &[0x44; 32], &CORE_NONCE);
+    let standing = Standing::Code { code, address: "https://scryer.example".into(), check: Check::NotNeeded };
+    let board = Board { shared: Arc::new(Mutex::new(Shared { standing, enrolment: None })), confirmed: Arc::default(), changed: Box::new(|| ()) };
+    assert!(board.settled(code));
 }
 
 #[test]
@@ -234,6 +364,7 @@ fn a_code_that_ran_out_is_followed_by_another() {
     let (mut scryer, codes) = Scryer::new(vec![ok(json!({ "state": "EXPIRED" })), approved()]);
     let server = Standin::new(move |path, body| scryer.answer(path, body));
     let run = Run::at(&format!("http://{}", server.at));
+    run.agree();
     run.until(|s| *s == Standing::Approved);
     let (first, second) = (codes.recv_timeout(LIMIT).unwrap(), codes.recv_timeout(LIMIT).unwrap());
     // Fresh numbers each time; one in a million would be the same.
@@ -257,6 +388,7 @@ fn a_wait_that_is_lost_or_put_off_is_asked_again() {
     let (mut scryer, codes) = Scryer::new(vec![bad_gateway, busy, approved()]);
     let server = Standin::new(move |path, body| scryer.answer(path, body));
     let run = Run::at(&server.typed());
+    run.agree();
     run.until(|s| *s == Standing::Approved);
     drop(server);
     assert_eq!(codes.iter().count(), 1);

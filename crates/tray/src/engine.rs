@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use scryer_desktop_shell::child::{Backoff, Child, End, Pipes, Program, StartError};
+use scryer_desktop_shell::child::{Backoff, Child, End, Pipes, Program, Reaper, StartError};
 use scryer_desktop_shell::files;
 use scryer_transcode_link::control::{
     CONTROL_PROTOCOL, ConfigSettings, Frame, FrameReader, Message, RefusalCode, Reply, Request, SecretText, TakesEffect, WorkerStatus, decode_reply,
@@ -70,10 +70,6 @@ pub enum Command {
     TakeJobs,
     /// Stop the worker and start none until asked to: the app is replaced.
     MakeWay,
-    /// Stop the worker, then end. `within` is the time there is.
-    Quit {
-        within: Duration,
-    },
 }
 
 /// A change of the settings the window shows. The rest of the file stays as
@@ -184,6 +180,10 @@ pub struct Snapshot {
     /// Changes of the settings that went well since the start.
     pub saved: u64,
     pub key: Outcome,
+    /// How often the worker did not do as it was asked for an update: to take
+    /// no new job, or to take jobs again. Raised a while after it happened, so
+    /// what asks again on it does not do so without a pause.
+    pub steps_failed: u64,
     /// Something was written that the running worker does not follow yet.
     pub restart_needed: bool,
     pub room: Option<Room>,
@@ -207,6 +207,7 @@ impl Snapshot {
             save: Outcome::None,
             saved: 0,
             key: Outcome::None,
+            steps_failed: 0,
             restart_needed: false,
             room: None,
             over: false,
@@ -236,12 +237,19 @@ enum Input {
     Garbled(u64),
     Closed(u64),
     Room(Room),
+    /// Something is in the slot of its own that [`Engine::quit`] has.
+    Quit,
 }
+
+/// By when everything has to be over, once the engine was told to quit. It
+/// is beside the queue, so that it is never refused for what waits there.
+type Quit = Arc<Mutex<Option<Instant>>>;
 
 /// The engine, for the window's thread. Dropping it does not end it.
 pub struct Engine {
     input: SyncSender<Input>,
     shared: Arc<Mutex<Snapshot>>,
+    quit: Quit,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -249,14 +257,22 @@ impl Engine {
     /// Start the worker `exe` on the settings of `profile`. `changed` is
     /// called from the engine's thread.
     pub fn start(exe: PathBuf, profile: &Profile, changed: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        Self::start_paced(exe, profile, changed, ASK_AGAIN)
+    }
+
+    /// `step_pause` is what lies between a failure and its count in
+    /// [`Snapshot::steps_failed`].
+    fn start_paced(exe: PathBuf, profile: &Profile, changed: impl Fn() + Send + 'static, step_pause: Duration) -> std::io::Result<Self> {
         let (input, inputs) = sync_channel(MAX_INPUTS);
         let shared = Arc::new(Mutex::new(Snapshot::new()));
+        let quit = Quit::default();
         let runner = Runner {
             exe,
             dir: profile.dir().to_path_buf(),
             log: profile.log(),
             input: input.clone(),
             shared: shared.clone(),
+            quit: quit.clone(),
             changed: Box::new(changed),
             now: Snapshot::new(),
             phase: Phase::Held,
@@ -268,14 +284,30 @@ impl Engine {
             pause: false,
             looker: None,
             look_next: None,
+            step_pause,
+            step_failed: None,
+            reaper: Reaper::default(),
         };
         let thread = std::thread::Builder::new().name("engine".into()).spawn(move || runner.run(&inputs))?;
-        Ok(Self { input, shared, thread: Some(thread) })
+        Ok(Self { input, shared, quit, thread: Some(thread) })
     }
 
     /// Ask something; false when too much is waiting, and it was not taken.
     pub fn ask(&self, command: Command) -> bool {
         self.input.try_send(Input::Command(command)).is_ok()
+    }
+
+    /// Stop the worker, then end; `within` is the time there is. This is
+    /// always taken, however much is waiting, and the earliest end counts.
+    pub fn quit(&self, within: Duration) {
+        let until = Instant::now() + within;
+        {
+            let mut quit = self.quit.lock().unwrap_or_else(PoisonError::into_inner);
+            *quit = Some(quit.map_or(until, |already| already.min(until)));
+        }
+        // The engine looks after everything it takes from the queue, so a
+        // full one wakes it as well.
+        let _ = self.input.try_send(Input::Quit);
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -287,13 +319,8 @@ impl Engine {
     pub fn end(&mut self, within: Duration) {
         let Some(thread) = self.thread.take() else { return };
         let until = Instant::now() + within + Duration::from_millis(500);
-        let mut command = Some(Command::Quit { within });
+        self.quit(within);
         while !thread.is_finished() && Instant::now() < until {
-            if let Some(again) = command.take()
-                && let Err(TrySendError::Full(Input::Command(again))) = self.input.try_send(Input::Command(again))
-            {
-                command = Some(again);
-            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -309,6 +336,10 @@ enum Purpose {
     ReadFor(Edit),
     Write,
     Key,
+    /// Take no new job, for an update.
+    Drain,
+    /// Take jobs again after that.
+    TakeJobs,
     /// Pause, resume, stop: the next status says how it went.
     Plain,
 }
@@ -383,6 +414,7 @@ struct Runner {
     log: Log,
     input: SyncSender<Input>,
     shared: Arc<Mutex<Snapshot>>,
+    quit: Quit,
     changed: Box<dyn Fn() + Send>,
     now: Snapshot,
     phase: Phase,
@@ -393,6 +425,11 @@ struct Runner {
     pause: bool,
     looker: Option<SyncSender<PathBuf>>,
     look_next: Option<PathBuf>,
+    step_pause: Duration,
+    /// When a step that failed is counted, while one is to be.
+    step_failed: Option<Instant>,
+    /// Has the workers that did not go when killed.
+    reaper: Reaper,
 }
 
 impl Runner {
@@ -418,11 +455,24 @@ impl Runner {
                         self.look(next);
                     }
                 }
-                None => {}
+                // Looked at below, after whatever came.
+                Some(Input::Quit) | None => {}
             }
+            self.quit_if_told();
             self.on_time();
         }
         self.publish();
+    }
+
+    fn quit_if_told(&mut self) {
+        let Some(until) = self.quit.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        match self.phase {
+            Phase::Running(_) => self.stop(until.saturating_duration_since(Instant::now()), Next::Quit),
+            Phase::Waiting(_) | Phase::Held => {
+                self.phase = Phase::Held;
+                self.now.over = true;
+            }
+        }
     }
 
     /// Hand the window what it has not seen.
@@ -448,6 +498,11 @@ impl Runner {
 
     /// How long nothing has to be done if nothing comes.
     fn next_look(&self) -> Duration {
+        let worker = self.next_look_at_the_worker();
+        self.step_failed.map_or(worker, |at| at.saturating_duration_since(Instant::now()).min(worker))
+    }
+
+    fn next_look_at_the_worker(&self) -> Duration {
         let at = match &self.phase {
             Phase::Running(run) => match run.stopping {
                 Some((until, _)) => until,
@@ -465,6 +520,9 @@ impl Runner {
 
     fn on_time(&mut self) {
         let now = Instant::now();
+        if self.step_failed.take_if(|at| now >= *at).is_some() {
+            self.now.steps_failed += 1;
+        }
         match &mut self.phase {
             Phase::Running(run) => {
                 let until = run.stopping.map(|(until, _)| until).or_else(|| (!run.greeted).then(|| run.started + HELLO));
@@ -498,7 +556,7 @@ impl Runner {
             args.extend(["--scratch".into(), folder.into()]);
         }
         let program = Program { exe: self.exe.clone(), args, dir: self.dir.clone() };
-        let started = Child::start(&program).and_then(|(child, Pipes { input, output })| {
+        let started = Child::start(&program, &self.reaper).and_then(|(child, Pipes { input, output })| {
             let to_worker = write_to(input)?;
             read_from(output, number, self.input.clone())?;
             Ok((child, to_worker))
@@ -569,7 +627,7 @@ impl Runner {
         }
         let code = match end {
             End::Code(code) => Some(code),
-            End::Signal | End::Killed => None,
+            End::Signal | End::Killed | End::Stuck => None,
         };
         match Follow::after(code) {
             Follow::Again => self.wait(ran, false),
@@ -608,7 +666,7 @@ impl Runner {
                 Command::Identity => Some(Purpose::Identity),
                 Command::Save(_) => Some(Purpose::Write),
                 Command::MakemkvKey(_) => Some(Purpose::Key),
-                Command::Pause(_) | Command::Look(_) | Command::Restart | Command::Drain | Command::TakeJobs | Command::MakeWay | Command::Quit { .. } => None,
+                Command::Pause(_) | Command::Look(_) | Command::Restart | Command::Drain | Command::TakeJobs | Command::MakeWay => None,
             };
             if let Some(purpose) = purpose {
                 return self.failed(&purpose, Failure::NoWorker);
@@ -653,21 +711,17 @@ impl Runner {
                     self.start(None);
                 }
             },
-            Command::Drain => self.send(Request::Drain, Purpose::Plain),
+            Command::Drain => self.send(Request::Drain, Purpose::Drain),
             // Resuming would end a pause too, and a paused worker takes no
             // job either way; the end of its pause ends the drain.
             Command::TakeJobs if self.now.paused() => {}
-            Command::TakeJobs => self.send(Request::Resume, Purpose::Plain),
+            Command::TakeJobs => self.send(Request::Resume, Purpose::TakeJobs),
             Command::MakeWay => match self.phase {
                 Phase::Running(_) => self.stop(STOP, Next::MakeWay),
                 Phase::Waiting(_) | Phase::Held => {
                     self.phase = Phase::Held;
                     self.now.status = Status::Updating;
                 }
-            },
-            Command::Quit { within } => match self.phase {
-                Phase::Running(_) => self.stop(within, Next::Quit),
-                Phase::Waiting(_) | Phase::Held => self.now.over = true,
             },
         }
     }
@@ -710,6 +764,10 @@ impl Runner {
             Purpose::Identity => self.identified(Err(why)),
             Purpose::ReadFor(_) | Purpose::Write => self.now.save = Outcome::Failed(why),
             Purpose::Key => self.now.key = Outcome::Failed(why),
+            Purpose::Drain | Purpose::TakeJobs => {
+                let at = Instant::now() + self.step_pause;
+                self.step_failed.get_or_insert(at);
+            }
             Purpose::Hello | Purpose::Read | Purpose::Plain => {}
         }
     }
@@ -790,7 +848,10 @@ impl Runner {
                     self.failed(&purpose, Failure::Refused(Box::new(refusal)));
                 }
             }
-            (Message::Done, None | Some(Purpose::Hello | Purpose::Read | Purpose::ReadFor(_) | Purpose::Write | Purpose::Plain)) => {}
+            (
+                Message::Done,
+                None | Some(Purpose::Hello | Purpose::Read | Purpose::ReadFor(_) | Purpose::Write | Purpose::Drain | Purpose::TakeJobs | Purpose::Plain),
+            ) => {}
             (Message::Done, Some(Purpose::Identity)) => self.identified(Err(Failure::Unexpected)),
             (Message::Hello { .. } | Message::Identity { .. } | Message::Unknown, purpose) => {
                 if let Some(purpose) = purpose {
@@ -942,6 +1003,10 @@ mod run_tests {
 
     impl Rig {
         fn new(name: &str, script: &str) -> Self {
+            Self::paced(name, script, ASK_AGAIN)
+        }
+
+        fn paced(name: &str, script: &str, step_pause: Duration) -> Self {
             let dir = std::env::temp_dir().join(format!("tray-engine-{name}-{}", std::process::id()));
             let profile = Profile::find(Some(dir.clone())).unwrap();
             profile.prepare().unwrap();
@@ -949,10 +1014,10 @@ mod run_tests {
             std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
             let (wake, woken) = sync_channel(1);
-            let engine = Engine::start(exe, &profile, move || {
+            let changed = move || {
                 let _ = wake.try_send(());
-            })
-            .unwrap();
+            };
+            let engine = Engine::start_paced(exe, &profile, changed, step_pause).unwrap();
             Self { dir, engine, woken }
         }
 
@@ -1011,21 +1076,83 @@ mod run_tests {
         rig.end();
     }
 
+    fn length(id: u64, request: Request) -> usize {
+        encode_request(id, &request).unwrap().len()
+    }
+
+    /// Script that reads exactly what is asked, then answers `id`.
+    fn answer(read: usize, id: u64, message: Message) -> String {
+        let reply = scryer_transcode_link::control::encode_reply(&Reply { id: Some(id), message }).unwrap();
+        let octal: String = reply.iter().map(|b| format!("\\{b:03o}")).collect();
+        format!("dd bs=1 count={read} > /dev/null 2>&1; printf '{octal}'")
+    }
+
+    /// Script that answers the first request.
+    fn hello() -> String {
+        let message = Message::Hello { protocol: CONTROL_PROTOCOL, speaks: 1, worker_version: Semver::this_build() };
+        answer(length(1, Request::Hello { protocol: CONTROL_PROTOCOL }), 1, message)
+    }
+
+    fn refused() -> Message {
+        Message::Refused { refusal: RefusalCode::UnknownRequest.into() }
+    }
+
+    /// What the worker did not do for an update is counted, whichever of the
+    /// two it was.
+    #[test]
+    fn a_step_of_an_update_the_worker_refuses_is_counted() {
+        let drain = answer(length(2, Request::ReadConfig) + length(3, Request::Drain), 3, refused());
+        let take_jobs = answer(length(4, Request::Resume), 4, refused());
+        // Nothing comes after the refusal, so the engine wakes for the count.
+        let rig = Rig::paced("steps", &format!("{}; {drain}; {take_jobs}; exec cat > /dev/null", hello()), Duration::from_millis(1));
+        assert!(rig.engine.ask(Command::Drain));
+        rig.until(|s| s.steps_failed == 1);
+        assert!(rig.engine.ask(Command::TakeJobs));
+        rig.until(|s| s.steps_failed == 2);
+        rig.end();
+    }
+
+    #[test]
+    fn a_refused_step_is_counted_only_after_a_pause() {
+        let drain = answer(length(2, Request::ReadConfig) + length(3, Request::Drain), 3, refused());
+        let identity = answer(length(4, Request::Identity), 4, refused());
+        let rig = Rig::paced("steps-pause", &format!("{}; {drain}; {identity}; exec cat > /dev/null", hello()), Duration::from_secs(3600));
+        assert!(rig.engine.ask(Command::Drain));
+        assert!(rig.engine.ask(Command::Identity));
+        // The answer after the refusal is in.
+        assert_eq!(rig.until(|s| s.identified == 1).steps_failed, 0);
+        rig.end();
+    }
+
+    /// Quitting is taken however much waits, and ends the engine.
+    #[test]
+    fn quitting_is_taken_when_too_much_is_waiting() {
+        let dir = std::env::temp_dir().join(format!("tray-engine-full-{}", std::process::id()));
+        let profile = Profile::find(Some(dir.clone())).unwrap();
+        profile.prepare().unwrap();
+        let (wake, woken) = sync_channel(1);
+        let (gate, shut) = sync_channel::<()>(0);
+        // The engine stands still in its first change until the gate opens.
+        let mut engine = Engine::start(dir.join("not-there"), &profile, move || {
+            let _ = shut.recv();
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        while engine.ask(Command::Pause(true)) {}
+        engine.quit(LIMIT);
+        assert!(!engine.ask(Command::Pause(true)), "the queue is still full");
+        drop(gate);
+        while !engine.snapshot().over {
+            woken.recv_timeout(LIMIT).unwrap();
+        }
+        engine.end(LIMIT);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_worker_that_does_not_know_a_request_says_so() {
-        use scryer_transcode_link::control::{encode_reply, encode_request};
-        let length = |id, request: Request| encode_request(id, &request).unwrap().len();
-        // Read exactly what is asked, then answer.
-        let answer = |read: usize, id, message| {
-            let reply = encode_reply(&Reply { id: Some(id), message }).unwrap();
-            let octal: String = reply.iter().map(|b| format!("\\{b:03o}")).collect();
-            format!("dd bs=1 count={read} > /dev/null 2>&1; printf '{octal}'")
-        };
-        let hello = Message::Hello { protocol: CONTROL_PROTOCOL, speaks: 1, worker_version: Semver::this_build() };
-        let first = length(1, Request::Hello { protocol: CONTROL_PROTOCOL });
         let asked = length(2, Request::ReadConfig) + length(3, Request::Identity);
-        let refused = Message::Refused { refusal: RefusalCode::UnknownRequest.into() };
-        let rig = Rig::new("older", &format!("{}; {}; exec cat > /dev/null", answer(first, 1, hello), answer(asked, 3, refused)));
+        let rig = Rig::new("older", &format!("{}; {}; exec cat > /dev/null", hello(), answer(asked, 3, refused())));
         assert!(rig.engine.ask(Command::Identity));
         let now = rig.until(|s| s.identified == 1);
         assert!(matches!(now.identity, Some(Err(Failure::Refused(refusal))) if refusal.code == RefusalCode::UnknownRequest));

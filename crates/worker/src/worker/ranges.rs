@@ -156,7 +156,7 @@ impl Worker {
         }
         let total = files.iter().map(|range| range.length).fold(0, u64::saturating_add);
         let (mut end, mut why, done) = self.missing_read(h, run, &p, &missing, (total.saturating_sub(need), total), dir, reading, results, report).await;
-        end = self.disc_explains(&p.inv, &p.source, end, &mut why).await;
+        end = self.disc_explains(h, &p.inv, &p.source, end, &mut why).await;
         let mut attempt = ReaderAttempt::new(READER, end).having_read(done, total);
         if end != PassEnd::PassDone {
             attempt = attempt.because(why.as_ref().map(Why::cause));
@@ -376,8 +376,14 @@ impl Worker {
                 continue;
             }
             // Nothing read while the disc was swapped is taken for the job's.
-            let (inv, source) = (p.inv.clone(), p.source.clone());
-            let same = tokio::task::spawn_blocking(move || inv.check_disc(&source)).await.map_err(|_| (PassEnd::PassWorkerError, None))?;
+            let same = match self.same_disc(h, &p.inv, &p.source).await {
+                Ok(same) => same,
+                Err(end) => {
+                    result.outcome = stopped_by(end);
+                    results.insert(index, result);
+                    return Err((end, None));
+                }
+            };
             if let Err(end) = same {
                 result.outcome = RangeOutcome::DiscChanged;
                 results.insert(index, result);

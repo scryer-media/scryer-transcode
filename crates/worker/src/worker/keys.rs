@@ -94,6 +94,27 @@ pub(super) enum Missed {
     Fetch,
     Mismatch,
     Write,
+    /// The scratch volume would be left under the operator's floor.
+    NoRoom,
+}
+
+/// Whether the scratch volume takes this many bytes more. Asks the system,
+/// so it blocks.
+pub(super) type Room = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+/// The key file work of this process: one task at a time does it, and what
+/// waits is the newest of what was asked for, never a line of it.
+#[derive(Default)]
+pub(super) struct KeyWork {
+    next: Option<KeyTask>,
+    running: bool,
+}
+
+enum KeyTask {
+    /// Bring the folder to this set, announced as this generation.
+    Sync { files: Vec<KeyFile>, generation: u64 },
+    /// Disc reading is off: remove what an earlier process was handed.
+    Clear,
 }
 
 /// Bring `dir` to the announced `files`: what is not named goes, what is
@@ -106,6 +127,7 @@ pub(super) async fn sync(
     files: &[KeyFile],
     fetch: &dyn FetchKeys,
     verified: &Mutex<HashSet<String>>,
+    room: &Room,
 ) -> (Vec<(String, PathBuf)>, Vec<(String, Missed)>) {
     let mut held = Vec::new();
     let mut missed = Vec::new();
@@ -114,7 +136,7 @@ pub(super) async fn sync(
         let path = dir.join(&name);
         let present = tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file() && m.len() == f.length);
         let checked = present && (verified.locked().contains(&name) || matches_digest(&path, f).await);
-        let got = if checked { Ok(()) } else { fetch_one(&path, f, fetch).await };
+        let got = if checked { Ok(()) } else { fetch_one(&path, f, fetch, room).await };
         match got {
             Ok(()) => {
                 verified.locked().insert(name);
@@ -143,11 +165,11 @@ async fn matches_digest(path: &Path, f: &KeyFile) -> bool {
     matches!(hashed, Ok(Ok(Some(h))) if h.to_hex().as_str() == digest)
 }
 
-async fn fetch_one(path: &Path, f: &KeyFile, fetch: &dyn FetchKeys) -> Result<(), Missed> {
+async fn fetch_one(path: &Path, f: &KeyFile, fetch: &dyn FetchKeys, room: &Room) -> Result<(), Missed> {
     let mut part = path.as_os_str().to_owned();
     part.push(PART);
     let part = PathBuf::from(part);
-    let got = fetch_to(&part, f, fetch).await;
+    let got = fetch_to(&part, f, fetch, room).await;
     let got = match got {
         Ok(()) => tokio::fs::rename(&part, path).await.map_err(|_| Missed::Write),
         Err(why) => Err(why),
@@ -161,13 +183,17 @@ async fn fetch_one(path: &Path, f: &KeyFile, fetch: &dyn FetchKeys) -> Result<()
     got
 }
 
-async fn fetch_to(part: &Path, f: &KeyFile, fetch: &dyn FetchKeys) -> Result<(), Missed> {
+async fn fetch_to(part: &Path, f: &KeyFile, fetch: &dyn FetchKeys, room: &Room) -> Result<(), Missed> {
     let file = private_options().create(true).truncate(true).open(part).map_err(|_| Missed::Write)?;
     let mut file = tokio::fs::File::from_std(file);
     let mut hasher = blake3::Hasher::new();
     let mut offset = 0;
     while offset < f.length {
         let length = KEY_FILE_CHUNK.min(f.length - offset);
+        let asked = room.clone();
+        if !tokio::task::spawn_blocking(move || asked(length)).await.unwrap_or(false) {
+            return Err(Missed::NoRoom);
+        }
         let chunk = fetch.fetch(&f.id, offset, length).await.map_err(|_| Missed::Fetch)?;
         if chunk.len() as u64 != length {
             return Err(Missed::Fetch);
@@ -214,7 +240,8 @@ impl Worker {
     }
 
     /// [`Push::KeyFiles`]: only with disc reading on. The newest set wins;
-    /// one still being fetched is finished first.
+    /// one still being fetched is finished first, and one waiting for that
+    /// is dropped.
     pub(super) fn take_key_files(self: &Arc<Self>, files: Vec<KeyFile>) {
         if self.inventory.is_none() {
             self.log.debug("worker::keys", "key files were announced while disc reading is off; none are taken");
@@ -225,7 +252,7 @@ impl Worker {
         let mut set = self.key_set.locked();
         let held = set.take().and_then(|k| k.held).map(|h| h.into_iter().filter(|id| files.iter().any(|f| &f.id == id)).collect());
         *set = Some(KeySet { files: files.clone(), held, failed: 0, links: 0 });
-        drop(set);
+        // Under the lock, so a retry of the old set cannot come after it.
         self.sync_key_files(files);
     }
 
@@ -233,14 +260,50 @@ impl Worker {
     /// check-in says so (`optical_off`): remove any an earlier process with
     /// disc reading on left, by the names this worker builds.
     pub(super) fn remove_key_files_while_off(self: &Arc<Self>) {
+        let mut work = self.key_work.locked();
+        work.next = Some(KeyTask::Clear);
+        self.run_key_work(&mut work);
+    }
+
+    async fn clear_key_files(&self) {
+        let scratch = self.cfg.scratch.clone();
+        match tokio::task::spawn_blocking(move || remove_all(&scratch)).await {
+            Ok(Ok(0)) | Err(_) => {}
+            Ok(Ok(n)) => self.log.info("worker::keys", format!("disc reading is off: removed {n} key files Scryer handed earlier")),
+            Ok(Err(e)) => self.log.warn("worker::keys", format!("disc reading is off, and the key file folder could not be cleared: {e}")),
+        }
+    }
+
+    /// Start the task that does the key file work, unless it runs: then it
+    /// takes what waits when it is done with what it does. It ends when
+    /// nothing waits, or at shutdown; a partial file it leaves then goes at
+    /// the next sync.
+    fn run_key_work(self: &Arc<Self>, work: &mut KeyWork) {
+        if std::mem::replace(&mut work.running, true) {
+            return;
+        }
         let me = self.clone();
         tokio::spawn(async move {
-            let _one = me.key_sync.lock().await;
-            let scratch = me.cfg.scratch.clone();
-            match tokio::task::spawn_blocking(move || remove_all(&scratch)).await {
-                Ok(Ok(0)) | Err(_) => {}
-                Ok(Ok(n)) => me.log.info("worker::keys", format!("disc reading is off: removed {n} key files Scryer handed earlier")),
-                Ok(Err(e)) => me.log.warn("worker::keys", format!("disc reading is off, and the key file folder could not be cleared: {e}")),
+            loop {
+                let task = {
+                    let mut work = me.key_work.locked();
+                    let next = work.next.take().filter(|_| !me.shutdown.is_cancelled());
+                    let Some(task) = next else {
+                        work.running = false;
+                        return;
+                    };
+                    task
+                };
+                let done = async {
+                    match task {
+                        KeyTask::Sync { files, generation } => me.sync_key_set(files, generation).await,
+                        KeyTask::Clear => me.clear_key_files().await,
+                    }
+                };
+                tokio::select! {
+                    () = done => {}
+                    _ = me.shutdown.cancelled() => {}
+                }
             }
         });
     }
@@ -248,56 +311,60 @@ impl Worker {
     /// At each link to the core: fetch again what the last set is missing,
     /// when [`KeySet::due`]. Nothing runs between links.
     pub(super) fn retry_key_files(self: &Arc<Self>) {
-        let files = {
-            let mut set = self.key_set.locked();
-            let Some(k) = set.as_mut() else { return };
-            k.links = k.links.saturating_add(1);
-            if !k.due() {
-                return;
-            }
-            k.links = 0;
-            k.files.clone()
-        };
+        let mut set = self.key_set.locked();
+        let Some(k) = set.as_mut() else { return };
+        k.links = k.links.saturating_add(1);
+        if !k.due() {
+            return;
+        }
+        k.links = 0;
         self.log.debug("worker::keys", "fetching the missing key files again");
-        self.sync_key_files(files);
+        self.sync_key_files(k.files.clone());
     }
 
+    /// Sync to `files` next, in place of any set still waiting.
     fn sync_key_files(self: &Arc<Self>, files: Vec<KeyFile>) {
+        let mut work = self.key_work.locked();
         let generation = self.key_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let me = self.clone();
-        tokio::spawn(async move {
-            let _one = me.key_sync.lock().await;
-            if me.key_generation.load(Ordering::SeqCst) != generation {
-                return;
+        work.next = Some(KeyTask::Sync { files, generation });
+        self.run_key_work(&mut work);
+    }
+
+    /// Whether the scratch volume stays above the operator's floor with this
+    /// many bytes more. One whose free space cannot be told takes them.
+    fn key_room(&self) -> Room {
+        let (scratch, floor) = (self.cfg.scratch.clone(), self.cfg.scratch_floor_bytes);
+        Arc::new(move |need| sysinfo::disk_space(&scratch).is_none_or(|(_, free)| free >= floor.saturating_add(need)))
+    }
+
+    async fn sync_key_set(&self, files: Vec<KeyFile>, generation: u64) {
+        let dir = self.cfg.scratch.join(KEYS_ROOT);
+        let keep: HashSet<String> = files.iter().map(file_name).collect();
+        let prepared = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || private_dir(&dir).and_then(|()| prune(&dir, &keep))).await
+        };
+        let (held, missed) = match prepared {
+            Ok(Ok(_)) => sync(&dir, &files, &*self.links, &self.key_verified, &self.key_room()).await,
+            Ok(Err(e)) => {
+                self.log.warn("worker::keys", format!("the key file folder is not usable: {e}"));
+                (Vec::new(), files.iter().map(|f| (f.id.clone(), Missed::Write)).collect())
             }
-            let dir = me.cfg.scratch.join(KEYS_ROOT);
-            let keep: HashSet<String> = files.iter().map(file_name).collect();
-            let prepared = {
-                let dir = dir.clone();
-                tokio::task::spawn_blocking(move || private_dir(&dir).and_then(|()| prune(&dir, &keep))).await
-            };
-            let (held, missed) = match prepared {
-                Ok(Ok(_)) => sync(&dir, &files, &*me.links, &me.key_verified).await,
-                Ok(Err(e)) => {
-                    me.log.warn("worker::keys", format!("the key file folder is not usable: {e}"));
-                    (Vec::new(), files.iter().map(|f| (f.id.clone(), Missed::Write)).collect())
-                }
-                Err(_) => return,
-            };
-            for (_, why) in &missed {
-                me.log.warn("worker::keys", format!("a key file Scryer handed was not taken: {why:?}"));
-            }
-            me.log.info("worker::keys", format!("holds {} of the {} key files Scryer handed", held.len(), files.len()));
-            let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
-            if let Some(k) = me.key_set.locked().as_mut()
-                && me.key_generation.load(Ordering::SeqCst) == generation
-            {
-                k.held = Some(ids.clone());
-                k.failed = if missed.is_empty() { 0 } else { k.failed.saturating_add(1) };
-            }
-            me.handed_keys.set(held.into_iter().map(|(_, p)| p).collect());
-            me.notify(Notice::KeyFilesHeld { ids });
-        });
+            Err(_) => return,
+        };
+        for (_, why) in &missed {
+            self.log.warn("worker::keys", format!("a key file Scryer handed was not taken: {why:?}"));
+        }
+        self.log.info("worker::keys", format!("holds {} of the {} key files Scryer handed", held.len(), files.len()));
+        let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+        if let Some(k) = self.key_set.locked().as_mut()
+            && self.key_generation.load(Ordering::SeqCst) == generation
+        {
+            k.held = Some(ids.clone());
+            k.failed = if missed.is_empty() { 0 } else { k.failed.saturating_add(1) };
+        }
+        self.handed_keys.set(held.into_iter().map(|(_, p)| p).collect());
+        self.notify(Notice::KeyFilesHeld { ids });
     }
 }
 
@@ -331,6 +398,11 @@ mod tests {
         (Served { files, corrupt: corrupt.iter().map(|s| s.to_string()).collect(), fetches: AtomicUsize::new(0) }, announced)
     }
 
+    /// A volume with room for everything.
+    fn roomy() -> Room {
+        Arc::new(|_| true)
+    }
+
     fn listing(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
@@ -343,7 +415,7 @@ mod tests {
         // Larger than one chunk, so it takes three fetches.
         let big: Vec<u8> = (0..(2 * KEY_FILE_CHUNK + 5)).map(|i| (i % 251) as u8).collect();
         let (served, announced) = served(&[("k-1", b"synthetic key file one".to_vec()), ("k-2", big.clone())], &[]);
-        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default()).await;
+        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default(), &roomy()).await;
         assert!(missed.is_empty());
         assert_eq!(held.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["k-1", "k-2"]);
         assert_eq!(served.fetches.load(Ordering::SeqCst), 4);
@@ -359,7 +431,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&held[0].1).unwrap().permissions().mode() & 0o777, 0o600);
         }
         // Held files are not fetched again.
-        let (again, _) = sync(&dir, &announced, &served, &Mutex::default()).await;
+        let (again, _) = sync(&dir, &announced, &served, &Mutex::default(), &roomy()).await;
         assert_eq!(again, held);
         assert_eq!(served.fetches.load(Ordering::SeqCst), 4);
         let _ = std::fs::remove_dir_all(dir);
@@ -369,10 +441,77 @@ mod tests {
     async fn a_corrupt_transfer_is_refused_and_leaves_nothing() {
         let dir = crate::testutil::temp("keys-corrupt");
         let (served, announced) = served(&[("k-1", b"synthetic key file one".to_vec()), ("k-2", b"synthetic key file two".to_vec())], &["k-1"]);
-        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default()).await;
+        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default(), &roomy()).await;
         assert_eq!(missed, [("k-1".to_string(), Missed::Mismatch)]);
         assert_eq!(held.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["k-2"]);
         assert_eq!(listing(&dir), [file_name(&announced[1])], "no partial or unverified file is left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_would_go_under_the_floor_is_dropped_part_way() {
+        let dir = crate::testutil::temp("keys-floor");
+        let big = vec![7u8; 2 * KEY_FILE_CHUNK as usize + 5];
+        let (served, announced) = served(&[("k-1", big), ("k-2", b"small".to_vec())], &[]);
+        // Room for one chunk and the small file.
+        let left = Mutex::new(KEY_FILE_CHUNK + 5);
+        let room: Room = Arc::new(move |need| {
+            let mut left = left.locked();
+            let fits = need <= *left;
+            if fits {
+                *left -= need;
+            }
+            fits
+        });
+        let (held, missed) = sync(&dir, &announced, &served, &Mutex::default(), &room).await;
+        assert_eq!(missed, [("k-1".to_string(), Missed::NoRoom)]);
+        assert_eq!(held.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["k-2"]);
+        assert_eq!(served.fetches.load(Ordering::SeqCst), 2, "nothing is fetched that cannot be kept");
+        assert_eq!(listing(&dir), [file_name(&announced[1])], "the partial file is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sets_announced_while_one_is_fetched_leave_only_the_newest_waiting() {
+        use crate::worker::lifecycle_tests::{answer, link_pair, worker};
+        const BOUND: Duration = Duration::from_secs(120);
+        let (worker, mut notices, stop, dir) = worker("keys-newest", |cfg| cfg.scratch_floor_bytes = 0).await;
+        // Disc reading is off here: let the clearing at the start end.
+        let idle = async {
+            while worker.key_work.locked().running {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(BOUND, idle).await.unwrap();
+        let (link, mut asked) = link_pair().await;
+        worker.links.set(Some(link));
+        let set = |n: u32| vec![KeyFile::new(format!("k-{n}"), b"x")];
+        worker.sync_key_files(set(0));
+        let (first, respond) = tokio::time::timeout(BOUND, asked.recv()).await.unwrap().unwrap();
+        assert!(first.uri().path().contains("k-0"), "{}", first.uri());
+        for n in 1..=500 {
+            worker.sync_key_files(set(n));
+        }
+        {
+            let work = worker.key_work.locked();
+            assert!(work.running && matches!(&work.next, Some(KeyTask::Sync { files, .. }) if *files == set(500)));
+        }
+        answer(respond, 404);
+        let (last, respond) = tokio::time::timeout(BOUND, asked.recv()).await.unwrap().unwrap();
+        assert!(last.uri().path().contains("k-500"), "{}", last.uri());
+        answer(respond, 404);
+        for _ in 0..2 {
+            tokio::time::timeout(BOUND, notices.recv()).await.unwrap().unwrap();
+        }
+        tokio::time::timeout(BOUND, async {
+            while worker.key_work.locked().running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(asked.try_recv().is_err() && notices.try_recv().is_err());
+        stop.cancel();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -384,18 +523,18 @@ mod tests {
         // Left by an earlier process: the right name and length, other bytes.
         std::fs::write(&path, b"synthetic key file ONE").unwrap();
         let verified = Mutex::default();
-        let (held, missed) = sync(&dir, &announced, &served, &verified).await;
+        let (held, missed) = sync(&dir, &announced, &served, &verified, &roomy()).await;
         assert!(missed.is_empty());
         assert_eq!(held[0].1, path);
         assert_eq!(std::fs::read(&path).unwrap(), b"synthetic key file one", "fetched again");
         assert_eq!(served.fetches.load(Ordering::SeqCst), 1);
         // A process that starts again checks it once, and fetches nothing.
         let verified = Mutex::default();
-        sync(&dir, &announced, &served, &verified).await;
+        sync(&dir, &announced, &served, &verified, &roomy()).await;
         assert_eq!(served.fetches.load(Ordering::SeqCst), 1);
         // Once verified in this process, it is not read again.
         std::fs::write(&path, b"synthetic key file TWO").unwrap();
-        sync(&dir, &announced, &served, &verified).await;
+        sync(&dir, &announced, &served, &verified, &roomy()).await;
         assert_eq!(served.fetches.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(&path).unwrap(), b"synthetic key file TWO");
         let _ = std::fs::remove_dir_all(dir);

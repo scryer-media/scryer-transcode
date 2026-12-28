@@ -355,6 +355,8 @@ pub(crate) struct MkvReader<R> {
     seg_end: Option<u64>,
     cluster_end: Option<u64>,
     in_cluster: bool,
+    /// File offset of the last cluster entered, its element header included.
+    cluster_at: u64,
     cluster_ts: Option<i64>,
     /// The input ended cleanly while reading the header.
     ended: bool,
@@ -411,6 +413,7 @@ impl<R: Read> MkvReader<R> {
             seg_end: None,
             cluster_end: None,
             in_cluster: false,
+            cluster_at: 0,
             cluster_ts: None,
             ended: false,
             last_pos: 0,
@@ -450,11 +453,17 @@ impl<R: Read> MkvReader<R> {
             seg_end: state.seg_end,
             cluster_end: state.cluster_end,
             in_cluster: state.in_cluster,
+            cluster_at: state.pos,
             cluster_ts: state.cluster_ts,
             ended: false,
             last_pos: state.pos,
             only_track: None,
         }
+    }
+
+    /// File offset of the cluster entered last, at its element header.
+    pub(crate) fn cluster_at(&self) -> u64 {
+        self.cluster_at
     }
 
     /// File offset of the payload of the block [`Self::next_block`] returned
@@ -550,7 +559,7 @@ impl<R: Read> MkvReader<R> {
             let bad = RawErr::Malformed { at, what: Malformation::BadHeader };
             match eid {
                 id::CLUSTER => {
-                    self.enter_cluster(size);
+                    self.enter_cluster(size, at);
                     break;
                 }
                 id::INFO => {
@@ -647,7 +656,8 @@ impl<R: Read> MkvReader<R> {
         }
     }
 
-    fn enter_cluster(&mut self, size: u64) {
+    fn enter_cluster(&mut self, size: u64, at: u64) {
+        self.cluster_at = at;
         self.in_cluster = true;
         self.cluster_ts = None;
         self.cluster_end = (size != UNKNOWN_SIZE).then(|| self.src.pos + size);
@@ -684,7 +694,7 @@ impl<R: Read> MkvReader<R> {
                 self.in_cluster = false;
                 self.check_fits(size, at, self.seg_end, eid == id::CLUSTER)?;
                 if eid == id::CLUSTER {
-                    self.enter_cluster(size);
+                    self.enter_cluster(size, at);
                 } else {
                     self.src.skip(size, at)?;
                 }

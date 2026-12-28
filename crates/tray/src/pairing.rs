@@ -1,6 +1,8 @@
 //! Asks a Scryer to take this computer as a worker: the person types its
 //! address, both sides show a code, and an administrator who sees the same
-//! code there approves it.
+//! code there approves it. Over HTTP from another computer the person also
+//! says here that the codes match ([`Attempt::confirm`]), and an approval is
+//! not used before that: one in between could have sent it.
 //!
 //! One thread per [`Attempt`] runs the exchange to its end over Scryer's
 //! ordinary web address; dropping the attempt ends it at its next step, with
@@ -13,6 +15,7 @@
 //! The nonce, the poll secret and the enrolment string are zeroed when
 //! dropped here; the HTTP client keeps buffers of its own.
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,8 +26,8 @@ use scryer_transcode_link::enrol::Enrolment;
 use scryer_transcode_link::pairing::{Code, Kind, PAIRING_PROTOCOL, code, commitment};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::sync::{Notify, oneshot};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::update::{ASKER, on_network};
@@ -92,6 +95,20 @@ fn shown(base: &Url) -> String {
     base.as_str().trim_end_matches('/').to_string()
 }
 
+/// Whether the address names this computer itself: a loopback address, or
+/// `localhost`. No name is looked up, so one that only leads here does not
+/// count.
+fn on_this_computer(base: &Url) -> bool {
+    // The parser wrote the host in its one form: a name in small letters, an
+    // IPv4 address as four numbers, an IPv6 address in brackets.
+    let Some(host) = base.host_str() else { return false };
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.strip_suffix('.').unwrap_or(host) == "localhost",
+    }
+}
+
 /// The address of one call. `None` for an address without a path to add to,
 /// which [`Address::parse`] lets none through.
 fn endpoint(base: &Url, last: &[&str]) -> Option<Url> {
@@ -121,6 +138,9 @@ pub enum Refused {
     Denied,
     /// The approval names another Scryer than the one the code was for.
     KeyMismatch,
+    /// Approved over HTTP by another computer, and nobody here said that the
+    /// codes match.
+    NotConfirmed,
     /// This system gave no random numbers, or no thread.
     System,
 }
@@ -140,9 +160,31 @@ impl Refused {
             Self::Unknown => return fill(&w.pair_failed, "code", "UNKNOWN"),
             Self::Denied => &w.pair_denied,
             Self::KeyMismatch => &w.pair_mismatch,
+            Self::NotConfirmed => &w.pair_unconfirmed,
             Self::System => &w.failed,
         };
         text.clone()
+    }
+}
+
+/// Whether the person here has to say that the codes match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The approval comes from the Scryer at the address: over HTTPS, or over
+    /// HTTP that does not leave this computer.
+    NotNeeded,
+    /// Over any other HTTP they have to, and did not yet.
+    Awaited {
+        /// The approval is here and waits for it.
+        approved: bool,
+    },
+    Confirmed,
+}
+
+impl Check {
+    /// For a code from the Scryer at `base`.
+    fn of(base: &Url) -> Self {
+        if base.scheme() == "https" || on_this_computer(base) { Self::NotNeeded } else { Self::Awaited { approved: false } }
     }
 }
 
@@ -156,8 +198,7 @@ pub enum Standing {
         code: Code,
         /// The Scryer that answered, with the scheme it answered on.
         address: String,
-        /// Over HTTP.
-        plain: bool,
+        check: Check,
     },
     /// Approved: the enrolment string can be taken.
     Approved,
@@ -183,9 +224,12 @@ struct Rests {
     starts: Duration,
     /// After a wait that failed on its way.
     failure: Duration,
+    /// The longest an approval over HTTP waits for the person here.
+    confirm: Duration,
 }
 
-const RESTS: Rests = Rests { waits: Duration::from_secs(1), starts: Duration::from_secs(10), failure: Duration::from_secs(3) };
+const RESTS: Rests =
+    Rests { waits: Duration::from_secs(1), starts: Duration::from_secs(10), failure: Duration::from_secs(3), confirm: Duration::from_secs(10 * 60) };
 
 struct Shared {
     standing: Standing,
@@ -195,6 +239,8 @@ struct Shared {
 /// One attempt, until it is dropped.
 pub struct Attempt {
     shared: Arc<Mutex<Shared>>,
+    /// Rung when the person confirmed a code.
+    confirmed: Arc<Notify>,
     /// Dropped with the attempt, which is how the thread hears of it.
     _cancel: oneshot::Sender<()>,
 }
@@ -202,18 +248,20 @@ pub struct Attempt {
 impl Attempt {
     /// `changed` is called from the attempt's thread.
     pub fn start(ask: Ask, changed: impl Fn() + Send + 'static) -> Self {
-        Self::run(ask, RESTS, changed)
+        Self::run(ask, RESTS, Check::of, changed)
     }
 
-    fn run(ask: Ask, rests: Rests, changed: impl Fn() + Send + 'static) -> Self {
+    /// `check` judges the address that answered.
+    fn run(ask: Ask, rests: Rests, check: fn(&Url) -> Check, changed: impl Fn() + Send + 'static) -> Self {
         let shared = Arc::new(Mutex::new(Shared { standing: Standing::Asking, enrolment: None }));
         let (cancel, cancelled) = oneshot::channel();
-        let board = Board { shared: shared.clone(), changed: Box::new(changed) };
+        let confirmed = Arc::new(Notify::new());
+        let board = Board { shared: shared.clone(), confirmed: confirmed.clone(), changed: Box::new(changed) };
         let thread = std::thread::Builder::new().name("pairing".into()).spawn(move || {
             let ended = on_network(async {
                 tokio::select! {
                     _ = cancelled => None,
-                    ended = pair(&ask, rests, &board) => Some(ended),
+                    ended = pair(&ask, rests, check, &board) => Some(ended),
                 }
             });
             match ended {
@@ -226,11 +274,23 @@ impl Attempt {
         if thread.is_err() {
             shared.lock().unwrap_or_else(PoisonError::into_inner).standing = Standing::Ended(Refused::System);
         }
-        Self { shared, _cancel: cancel }
+        Self { shared, confirmed, _cancel: cancel }
     }
 
     pub fn standing(&self) -> Standing {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner).standing.clone()
+    }
+
+    /// The person says that Scryer shows the code with these digits. They
+    /// stand for no other code: one that ran out meanwhile is not confirmed.
+    pub fn confirm(&self, digits: &str) {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Standing::Code { code, check: check @ Check::Awaited { .. }, .. } = &mut shared.standing
+            && code.to_string() == digits
+        {
+            *check = Check::Confirmed;
+            self.confirmed.notify_one();
+        }
     }
 
     /// The enrolment string, once, after [`Standing::Approved`].
@@ -242,6 +302,7 @@ impl Attempt {
 /// Where the thread says how it stands.
 struct Board {
     shared: Arc<Mutex<Shared>>,
+    confirmed: Arc<Notify>,
     changed: Box<dyn Fn() + Send>,
 }
 
@@ -249,6 +310,31 @@ impl Board {
     fn put(&self, standing: Standing) {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner).standing = standing;
         (self.changed)();
+    }
+
+    /// Wait until the approval of `code` may be used, for `limit` at most.
+    /// Says whether it may.
+    async fn may_use(&self, code: Code, limit: Duration) -> bool {
+        let settled = async {
+            while !self.settled(code) {
+                self.confirmed.notified().await;
+            }
+        };
+        timeout(limit, settled).await.is_ok()
+    }
+
+    /// Whether nothing is missing here for the approval of `code`; where the
+    /// person's word is, the standing says so.
+    fn settled(&self, code: Code) -> bool {
+        match &mut self.shared.lock().unwrap_or_else(PoisonError::into_inner).standing {
+            Standing::Code { code: shown, check, .. } if *shown == code => match check {
+                Check::NotNeeded | Check::Confirmed => return true,
+                Check::Awaited { approved } => *approved = true,
+            },
+            Standing::Code { .. } | Standing::Asking | Standing::Approved | Standing::Ended(_) => return false,
+        }
+        (self.changed)();
+        false
     }
 
     fn approved(&self, enrolment: SecretText) {
@@ -390,8 +476,13 @@ impl From<Miss> for Refused {
 
 /// The updater's client takes HTTPS only and follows redirects. This one
 /// takes both schemes and follows none: the address is the person's to give.
-fn client() -> Result<Client, Refused> {
-    Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT).user_agent(ASKER).build().map_err(|_| Refused::System)
+/// What is for this computer goes through no proxy, as it would leave it.
+fn client(address: &Address) -> Result<Client, Refused> {
+    let mut client = Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT).user_agent(ASKER);
+    if address.bases.iter().all(on_this_computer) {
+        client = client.no_proxy();
+    }
+    client.build().map_err(|_| Refused::System)
 }
 
 async fn call<T: DeserializeOwned>(client: &Client, url: Url, body: &impl Serialize, within: Duration) -> Result<T, Miss> {
@@ -436,13 +527,13 @@ enum Round {
 
 /// One code after another until someone decides or it cannot go on. There
 /// is no bound on the codes: the window shows each and has a way to stop.
-async fn pair(ask: &Ask, rests: Rests, board: &Board) -> Result<SecretText, Refused> {
-    let client = client()?;
+async fn pair(ask: &Ask, rests: Rests, check: fn(&Url) -> Check, board: &Board) -> Result<SecretText, Refused> {
+    let client = client(&ask.address)?;
     let mut bases = ask.address.bases.clone();
     let mut forgotten = 0;
     loop {
         let started = Instant::now();
-        match round(ask, &mut bases, &client, rests, board).await? {
+        match round(ask, &mut bases, &client, rests, check, board).await? {
             Round::Approved(enrolment) => return Ok(enrolment),
             Round::Expired => forgotten = 0,
             Round::Forgotten => {
@@ -457,7 +548,7 @@ async fn pair(ask: &Ask, rests: Rests, board: &Board) -> Result<SecretText, Refu
     }
 }
 
-async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, board: &Board) -> Result<Round, Refused> {
+async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, check: fn(&Url) -> Check, board: &Board) -> Result<Round, Refused> {
     let mut nonce = Zeroizing::new([0u8; 32]);
     aws_lc_rs::rand::fill(nonce.as_mut_slice()).map_err(|_| Refused::System)?;
     let start = StartOut {
@@ -490,11 +581,8 @@ async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, b
     let shown_nonce = Zeroizing::new(hex(nonce.as_slice()));
     let reveal = RevealOut { poll: &answer.poll, worker_nonce: &shown_nonce };
     call::<RevealIn>(client, endpoint(&base, &[&answer.pairing, "reveal"]).ok_or(Refused::NotScryer)?, &reveal, ANSWER).await?;
-    board.put(Standing::Code {
-        code: code(Kind::TranscodeWorker, &ask.worker_key, &core_key, &nonce, &core_nonce),
-        address: shown(&base),
-        plain: base.scheme() == "http",
-    });
+    let code = code(Kind::TranscodeWorker, &ask.worker_key, &core_key, &nonce, &core_nonce);
+    board.put(Standing::Code { code, address: shown(&base), check: check(&base) });
 
     let wait = endpoint(&base, &[&answer.pairing, "wait"]).ok_or(Refused::NotScryer)?;
     while started.elapsed() < life {
@@ -502,7 +590,10 @@ async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, b
         match call::<WaitIn>(client, wait.clone(), &WaitOut { poll: &answer.poll }, WAIT).await {
             Ok(WaitIn { state: PairingState::Waiting, .. }) => sleep_until(asked + rests.waits).await,
             Ok(WaitIn { state: PairingState::Approved, enrolment: Some(enrolment) }) => {
-                return if names(&enrolment, &core_key) { Ok(Round::Approved(enrolment)) } else { Err(Refused::KeyMismatch) };
+                if !names(&enrolment, &core_key) {
+                    return Err(Refused::KeyMismatch);
+                }
+                return if board.may_use(code, rests.confirm).await { Ok(Round::Approved(enrolment)) } else { Err(Refused::NotConfirmed) };
             }
             Ok(WaitIn { state: PairingState::Denied, .. }) => return Err(Refused::Denied),
             Ok(WaitIn { state: PairingState::Expired, .. }) => return Ok(Round::Expired),

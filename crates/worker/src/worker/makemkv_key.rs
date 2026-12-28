@@ -992,13 +992,13 @@ mod tests {
             let (dir, w, stop, captured) = worker("makemkv-key-full-queue", false, true, true).await;
             w.take_makemkv_key(Some(key())).await;
             assert!(settings(&dir).exists());
-            while w.queue.try_send((Push::Retain { jobs: Vec::new() }, Bytes::new())).is_ok() {}
-            w.on_push(Push::MakeMkvKey { key: Some(MakeMkvKey::parse("T-synthetic-fixture-other").unwrap()) }, Bytes::new());
-            w.on_push(Push::MakeMkvKey { key: None }, Bytes::new());
+            while w.queue.try_send(Queued { push: Push::Retain { jobs: Vec::new() }, att: Bytes::new(), _room: None }).is_ok() {}
+            w.on_push(Push::MakeMkvKey { key: Some(MakeMkvKey::parse("T-synthetic-fixture-other").unwrap()) }, Bytes::new(), 0);
+            w.on_push(Push::MakeMkvKey { key: None }, Bytes::new(), 0);
             assert!(!captured.text().contains("a push was dropped"));
             assert!(matches!(*w.makemkv_pending.locked(), Some(None)), "the latest push wins");
             // A malformed one is refused and leaves the pending one.
-            w.on_push(Push::MakeMkvKey { key: Some(key()) }, Bytes::from_static(b"x"));
+            w.on_push(Push::MakeMkvKey { key: Some(key()) }, Bytes::from_static(b"x"), 1);
             assert!(matches!(*w.makemkv_pending.locked(), Some(None)));
 
             let rx = w.queue_rx.locked().take().unwrap();
