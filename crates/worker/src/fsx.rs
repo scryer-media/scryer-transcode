@@ -6,7 +6,9 @@
 //!
 //! A private folder is never reached through a symbolic link (or a Windows
 //! junction) and, on Unix, is owned by the worker's user: an existing one
-//! that is not is refused, never adopted or re-permissioned. The operator's
+//! that is not is refused, never adopted or re-permissioned. On Windows the
+//! state folder and what is in it are held to that too
+//! ([`check_trusted_owner`]). The operator's
 //! scratch root is never re-permissioned: the worker works in a folder of
 //! its own inside it ([`work_dir`]).
 
@@ -72,6 +74,14 @@ pub fn check_private_dir(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Check that `path` belongs to this user, the administrators or the system.
+/// Another account that owns a file or folder can give itself access to it
+/// again whatever its DACL says, and may have put there what it holds.
+#[cfg(windows)]
+pub fn check_trusted_owner(path: &Path) -> io::Result<()> {
+    if windows_acl::is_trusted(&windows_acl::owner_sid(path)?, &windows_acl::user_sid()?) { Ok(()) } else { Err(refused(path, "owned by another user")) }
 }
 
 /// A private folder held open: names in it are reached relative to the
@@ -325,11 +335,12 @@ mod windows_acl {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY,
-        TOKEN_USER, TokenUser,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -337,8 +348,67 @@ mod windows_acl {
         s.encode_wide().chain(Some(0)).collect()
     }
 
+    /// `sid` as text (`S-1-5-21-...`).
+    ///
+    /// # Safety
+    /// `sid` must point to a valid SID.
+    unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+        // SAFETY: the caller's SID is valid; the text the call allocates is
+        // NUL-ended and freed with LocalFree as the API requires.
+        unsafe {
+            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(sid, &mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut n = 0usize;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            Ok(sid)
+        }
+    }
+
+    /// Whether what `owner` owns is as good as the user's own: theirs, the
+    /// administrators' group's (which owns what an elevated program makes)
+    /// or the system's.
+    pub fn is_trusted(owner: &str, user: &str) -> bool {
+        const SYSTEM: &str = "S-1-5-18";
+        const ADMINISTRATORS: &str = "S-1-5-32-544";
+        owner == user || owner == SYSTEM || owner == ADMINISTRATORS
+    }
+
+    /// The SID of the owner of the file or folder at `path`, as text.
+    pub fn owner_sid(path: &Path) -> io::Result<String> {
+        let path = wide(path.as_os_str());
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated and the out-pointers valid; the
+        // owner lies in the security descriptor, which is freed with
+        // LocalFree only after it was read.
+        unsafe {
+            let e = GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if e != 0 {
+                return Err(io::Error::from_raw_os_error(e as i32));
+            }
+            let text = if owner.is_null() { Err(io::ErrorKind::InvalidData.into()) } else { sid_text(owner) };
+            LocalFree(sd.cast());
+            text
+        }
+    }
+
     /// The current user's SID as text (`S-1-5-21-...`).
-    fn user_sid() -> io::Result<String> {
+    pub fn user_sid() -> io::Result<String> {
         // SAFETY: plain Win32 calls with valid out-pointers; every handle and
         // allocation is released before returning.
         unsafe {
@@ -356,17 +426,7 @@ mod windows_acl {
                 return Err(io::Error::last_os_error());
             }
             let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut n = 0usize;
-            while *text.add(n) != 0 {
-                n += 1;
-            }
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(text.cast());
-            Ok(sid)
+            sid_text(user.User.Sid)
         }
     }
 
@@ -449,6 +509,26 @@ mod tests {
         assert_eq!(check_private_dir(&j).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(icacls(&target), before);
         let _ = std::fs::remove_dir(&j);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What this user made is trusted, and what the administrators or the
+    /// system own; another account's is not. The system's own folder belongs
+    /// to its installer, which is none of them.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_of_another_account_is_not_trusted() {
+        let me = "S-1-5-21-1-2-3-1001";
+        for (owner, trusted) in
+            [(me, true), ("S-1-5-18", true), ("S-1-5-32-544", true), ("S-1-5-21-1-2-3-1002", false), ("S-1-5-32-545", false), ("S-1-1-0", false)]
+        {
+            assert_eq!(windows_acl::is_trusted(owner, me), trusted, "{owner}");
+        }
+        let d = temp("fsx-owner");
+        std::fs::create_dir_all(&d).unwrap();
+        check_trusted_owner(&d).unwrap();
+        let system = std::env::var_os("SystemRoot").unwrap();
+        assert_eq!(check_trusted_owner(Path::new(&system)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         let _ = std::fs::remove_dir_all(&d);
     }
 

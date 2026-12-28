@@ -8,7 +8,7 @@
 //! [`EdgeLimits::tail_max`] until every wanted track has a block in it. A
 //! track not settled within the limits is left out: unknown, not a fact.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read};
 
 use crate::join::ebml::id;
@@ -127,21 +127,78 @@ pub fn track_edges<S: RangeSource + ?Sized>(source: &S, tracks: &[u64], limits: 
     Ok(edges)
 }
 
+/// What [`last_blocks`] may read of a tail over all its attempts, as a
+/// multiple of the tail and a floor under it. A whole file's first cluster
+/// reads to the end, once; the rest is room for a damaged one.
+const TAIL_ATTEMPTS: u64 = 8;
+const TAIL_ATTEMPTS_FLOOR: u64 = 1 << 20;
+
+/// What one attempt costs beside the bytes it reads.
+const ATTEMPT_COST: u64 = 1 << 10;
+
+/// Bytes read again and again against one allowance. Past it a read is an
+/// error, never an end: an end could pass for a source that reads cleanly.
+struct Metered<'a> {
+    bytes: &'a [u8],
+    left: &'a mut u64,
+}
+
+impl Read for Metered<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.bytes.read(buf)?;
+        match self.left.checked_sub(n as u64) {
+            Some(left) => *self.left = left,
+            None => {
+                *self.left = 0;
+                return Err(io::ErrorKind::QuotaExceeded.into());
+            }
+        }
+        Ok(n)
+    }
+}
+
 /// The highest timestamp of each track from the first cluster that starts
 /// at or after `from` and reads cleanly to the end, and the bytes read.
 fn tail<S: RangeSource + ?Sized>(source: &S, from: u64, header: &ReaderState, limits: &JoinLimits) -> io::Result<(BTreeMap<u64, i64>, u64)> {
     let mut bytes = Vec::new();
     source.open_at(from)?.read_to_end(&mut bytes)?;
     let read = bytes.len() as u64;
+    let mut left = read.saturating_mul(TAIL_ATTEMPTS).saturating_add(TAIL_ATTEMPTS_FLOOR);
+    Ok((last_blocks(&bytes, from, header, limits, &mut left), read))
+}
+
+/// The highest timestamp of each track from the first cluster in `bytes`,
+/// which start at `from` in their source, that reads cleanly to the end.
+/// Empty when there is none, or when the attempts took all of `left`.
+fn last_blocks(bytes: &[u8], from: u64, header: &ReaderState, limits: &JoinLimits, left: &mut u64) -> BTreeMap<u64, i64> {
+    // Clusters an attempt that failed went through: reading from one of
+    // them comes to the same failure.
+    let mut failed: HashSet<u64> = HashSet::new();
     let cluster = id::CLUSTER.to_be_bytes();
     let starts = bytes.windows(4).enumerate().filter(|(_, w)| *w == cluster).map(|(at, _)| at);
     for at in starts {
-        let state = ReaderState { pos: from + at as u64, cluster_end: None, in_cluster: false, cluster_ts: None, ..header.clone() };
-        let mut reader = MkvReader::resume(&bytes[at..], limits, &state);
+        let pos = from + at as u64;
+        if failed.contains(&pos) {
+            continue;
+        }
+        *left = left.saturating_sub(ATTEMPT_COST);
+        if *left == 0 {
+            break;
+        }
+        let state = ReaderState { pos, cluster_end: None, in_cluster: false, cluster_ts: None, ..header.clone() };
+        let source = Metered { bytes: bytes.get(at..).unwrap_or_default(), left: &mut *left };
+        let mut reader = MkvReader::resume(source, limits, &state);
         let mut last = BTreeMap::new();
+        let mut inside = None;
         let clean = loop {
             match reader.next_block() {
                 Ok(Some(block)) => {
+                    if inside != Some(reader.cluster_at()) {
+                        inside = Some(reader.cluster_at());
+                        if !failed.insert(reader.cluster_at()) {
+                            break false;
+                        }
+                    }
                     let ts = last.entry(block.track).or_insert(block.ts);
                     *ts = (*ts).max(block.ts);
                 }
@@ -150,10 +207,10 @@ fn tail<S: RangeSource + ?Sized>(source: &S, from: u64, header: &ReaderState, li
             }
         };
         if clean && !last.is_empty() {
-            return Ok((last, read));
+            return last;
         }
     }
-    Ok((BTreeMap::new(), read))
+    BTreeMap::new()
 }
 
 /// [`track_edges`] for an MP4 source, from its sample tables and edit lists
@@ -327,6 +384,49 @@ mod tests {
         // Not Matroska: nothing is settled.
         let edges = track_edges(&vec![0u8; 64], &[1], &JoinLimits::default(), &small).unwrap();
         assert!(edges.first.is_empty() && edges.last.is_empty());
+    }
+
+    /// The state a tail is read with, for a source of unknown size.
+    fn tail_state() -> ReaderState {
+        ReaderState { timestamp_scale: 1_000_000, track_numbers: vec![1], seg_end: None, cluster_end: None, in_cluster: false, cluster_ts: None, pos: 0 }
+    }
+
+    /// A cluster of unknown size at `ts` with one block of track 1.
+    fn open_cluster(ts: u64) -> Vec<u8> {
+        let mut b = id::CLUSTER.to_be_bytes().to_vec();
+        b.push(0xFF);
+        crate::join::ebml::put_uint(&mut b, id::CLUSTER_TIMESTAMP, ts);
+        crate::join::ebml::put_elem(&mut b, id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 7]);
+        b
+    }
+
+    #[test]
+    fn a_damaged_tail_of_many_clusters_is_read_once() {
+        let limits = JoinLimits::default();
+        let mut bytes: Vec<u8> = (0..5000).flat_map(open_cluster).collect();
+        // No element starts with a zero byte.
+        bytes.push(0);
+        let allowance = 1u64 << 40;
+        let mut left = allowance;
+        assert_eq!(last_blocks(&bytes, 0, &tail_state(), &limits, &mut left), BTreeMap::new());
+        assert!(allowance - left <= bytes.len() as u64 + ATTEMPT_COST, "{} read for {}", allowance - left, bytes.len());
+
+        // Whole clusters after the damage are still found.
+        bytes.extend((6000..6003).flat_map(open_cluster));
+        let mut left = allowance;
+        assert_eq!(last_blocks(&bytes, 0, &tail_state(), &limits, &mut left), BTreeMap::from([(1, 6002)]));
+    }
+
+    #[test]
+    fn a_tail_that_takes_the_whole_allowance_is_unsettled() {
+        let limits = JoinLimits::default();
+        let bytes: Vec<u8> = (0..100).flat_map(open_cluster).collect();
+        let mut enough = bytes.len() as u64 + ATTEMPT_COST;
+        assert_eq!(last_blocks(&bytes, 0, &tail_state(), &limits, &mut enough), BTreeMap::from([(1, 99)]));
+        // Stopped between two clusters, where an end would look clean.
+        let mut short = open_cluster(0).len() as u64 * 10 + ATTEMPT_COST;
+        assert_eq!(last_blocks(&bytes, 0, &tail_state(), &limits, &mut short), BTreeMap::new());
+        assert_eq!(short, 0);
     }
 
     #[test]

@@ -70,8 +70,11 @@ impl Saved {
 }
 
 /// The state folder may be trusted: a real folder (not a link), owned by
-/// this user and, on Unix, closed to every other user. On Windows its
-/// protected DACL is applied again. A missing folder is `Ok(false)`.
+/// this user and, on Unix, closed to every other user. On Windows it and the
+/// identity in it may be the administrators' or the system's too, and its
+/// protected DACL is applied again: a folder another account made beforehand
+/// could hold a key and a core of its choosing. A missing folder is
+/// `Ok(false)`.
 fn check_state_dir(dir: &Path) -> anyhow::Result<bool> {
     match check_private_dir(dir) {
         Ok(()) => {}
@@ -81,8 +84,30 @@ fn check_state_dir(dir: &Path) -> anyhow::Result<bool> {
         }
     }
     #[cfg(windows)]
-    private_dir(dir)?;
+    {
+        use crate::fsx::check_trusted_owner;
+        use anyhow::Context;
+        const WHY: &str = "the state folder and its files must belong to this user, the administrators or the system";
+        check_trusted_owner(dir).context(WHY)?;
+        private_dir(dir)?;
+        // Nothing is added by another account from here on.
+        for file in ["worker.key", CORE_FILE, "core.pub", "core.addr", "enrol.mac"] {
+            match check_trusted_owner(&dir.join(file)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                checked => checked.context(WHY)?,
+            }
+        }
+    }
     Ok(true)
+}
+
+/// The state folder, made when missing, to write into.
+fn make_state_dir(dir: &Path) -> anyhow::Result<()> {
+    private_dir(dir)?;
+    // One made between the look for it and now may be another account's.
+    #[cfg(windows)]
+    crate::fsx::check_trusted_owner(dir)?;
+    Ok(())
 }
 
 pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
@@ -121,7 +146,7 @@ fn load_older_layout(dir: &Path) -> anyhow::Result<(Option<PinnedCore>, Option<S
 }
 
 pub fn save_key(dir: &Path, id: &Identity) -> anyhow::Result<()> {
-    private_dir(dir)?;
+    make_state_dir(dir)?;
     write_private(&dir.join("worker.key"), hex(id.seed()).as_bytes())?;
     Ok(())
 }
@@ -141,7 +166,7 @@ pub fn load_or_make(dir: &Path) -> anyhow::Result<Saved> {
 }
 
 pub fn save_core(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &str) -> anyhow::Result<()> {
-    private_dir(dir)?;
+    make_state_dir(dir)?;
     let unit = CoreFile { addr: addr.to_string(), core_pub: hex(core_public), enrol_mac: enrol_mac.to_string() };
     write_private(&dir.join(CORE_FILE), &serde_json::to_vec(&unit)?)?;
     write_older_layout(dir, core_public, addr, enrol_mac)
@@ -177,7 +202,7 @@ pub fn load_paused(dir: &Path) -> anyhow::Result<bool> {
 
 /// Blocking.
 pub fn save_paused(dir: &Path, paused: bool) -> anyhow::Result<()> {
-    private_dir(dir)?;
+    make_state_dir(dir)?;
     write_private(&dir.join(PAUSED_FILE), &serde_json::to_vec(&PausedFile { paused })?)?;
     Ok(())
 }

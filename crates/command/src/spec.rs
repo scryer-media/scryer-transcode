@@ -4,6 +4,8 @@
 //! an older worker decodes the pass and refuses it with a code instead of
 //! failing the push.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::codes::{self, Refusal, no};
@@ -12,6 +14,10 @@ use crate::codes::{self, Refusal, no};
 /// demuxer names. Pinned, so ffmpeg never probes the source into a
 /// demuxer that opens other files or devices.
 pub const SOURCE_FORMATS: &[&str] = &["matroska", "mov", "mpegts", "avi", "flv", "asf", "ogg", "mxf", "mpeg"];
+
+/// The most tracks a remux pass may copy. Each names its own stream, and an
+/// MPEG-TS source has no more ids than this; a disc's clip has a few dozen.
+pub const MAX_REMUX_TRACKS: usize = 8192;
 
 /// Segments a job may have: the link's upload routes name segment numbers
 /// below this.
@@ -2241,7 +2247,10 @@ impl PassSpec {
         if self.attachments || self.covers {
             return refuse("carries no attachments or covers");
         }
-        let mut ids = Vec::with_capacity(self.tracks.len());
+        if self.tracks.len() > MAX_REMUX_TRACKS {
+            return no(codes::BOUNDS, format!("{} tracks in a remux pass, at most {MAX_REMUX_TRACKS}", self.tracks.len()));
+        }
+        let mut ids = HashSet::new();
         for t in &self.tracks {
             let stream = t.source_stream().unwrap_or_default();
             let why = match t {
@@ -2256,11 +2265,8 @@ impl PassSpec {
             if let Some(why) = why {
                 return Err(Refusal::new(codes::REMUX, format!("a remux pass {why}")).with_stream(stream));
             }
-            if t.stream_id().is_some() {
-                if ids.contains(&stream) {
-                    return Err(Refusal::new(codes::REMUX, "a remux pass copies each stream once").with_stream(stream));
-                }
-                ids.push(stream);
+            if t.stream_id().is_some() && !ids.insert(stream) {
+                return Err(Refusal::new(codes::REMUX, "a remux pass copies each stream once").with_stream(stream));
             }
         }
         Ok(())

@@ -8,7 +8,8 @@
 //! left its files in a folder gives them from there ([`JavaFiles::in_folder`]),
 //! within the same bounds.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
@@ -112,6 +113,32 @@ pub(crate) fn copy<R: Read + Seek>(disc: &RefCell<DiscReader<R>>, files: &[(Stri
         }
     }
     out.flush().map_err(unwritten)?;
+    Ok(())
+}
+
+/// How many bytes [`copy`] writes for `files`.
+fn copied_length(files: &[(String, u64)]) -> u64 {
+    // The count, then each one's two lengths, path and bytes.
+    files.iter().fold(4, |sum: u64, (path, length)| sum.saturating_add(2 + 8 + path.len() as u64).saturating_add(*length))
+}
+
+/// [`copy`] `files` of `disc` to a new file `at`, which `create` makes, and
+/// take what it is long off `room`. Refused before the file is made when it
+/// is longer than that. A copy that does not come whole is removed again.
+pub(crate) fn copy_within<R: Read + Seek>(
+    disc: &RefCell<DiscReader<R>>,
+    files: &[(String, u64)],
+    room: &Cell<u64>,
+    at: &Path,
+    create: fn(&Path) -> io::Result<File>,
+) -> Result<(), NoPage> {
+    let left = room.get().checked_sub(copied_length(files)).ok_or(MenuPagesFault::LimitReached)?;
+    let file = create(at).map_err(|_| MenuPagesFault::Other)?;
+    copy(disc, files, &mut io::BufWriter::new(file)).inspect_err(|_| {
+        // Its own, made above; the writer has closed it.
+        let _ = std::fs::remove_file(at);
+    })?;
+    room.set(left);
     Ok(())
 }
 
@@ -273,6 +300,35 @@ mod tests {
         assert_eq!(files, expected.map(|(path, bytes)| (path.to_owned(), bytes.as_bytes().to_vec())));
         std::fs::File::create(folder.join("BDMV/JAR/00002.jar")).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
         assert_eq!(JavaFiles::in_folder(&folder).unwrap().unwrap_err(), MenuPagesFault::LimitReached.into());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_made_only_within_the_room_and_takes_its_length_off_it() {
+        let mut image = crate::menu_fixture::java_files();
+        image.extend([("BDMV/BDJO/00000.bdjo", b"object".to_vec()), ("BDMV/JAR/00000.jar", vec![7; 600_000])]);
+        let disc = RefCell::new(DiscReader::open(io::Cursor::new(crate::iso_fixture::iso(&image)), 0).unwrap());
+        let files = listed(&disc).unwrap().unwrap();
+        let folder = std::env::temp_dir().join(format!("java-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).unwrap();
+        let at = folder.join("copy");
+        let create: fn(&Path) -> io::Result<File> = |path| std::fs::OpenOptions::new().write(true).create_new(true).open(path);
+        let need = copied_length(&files);
+
+        let room = Cell::new(need - 1);
+        assert_eq!(copy_within(&disc, &files, &room, &at, create), Err(MenuPagesFault::LimitReached.into()));
+        assert!(!at.exists() && room.get() == need - 1);
+
+        // A file that ends before its listed length.
+        let mut long = files.clone();
+        long[0].1 += 1;
+        let room = Cell::new(need + 9);
+        assert!(copy_within(&disc, &long, &room, &at, create).is_err());
+        assert!(!at.exists() && room.get() == need + 9, "what was written of it is gone");
+
+        copy_within(&disc, &files, &room, &at, create).unwrap();
+        assert_eq!((std::fs::metadata(&at).unwrap().len(), room.get()), (need, 9));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

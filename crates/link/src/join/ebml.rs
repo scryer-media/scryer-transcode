@@ -356,6 +356,11 @@ pub(crate) fn without_crc32(b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The most masters [`clamp_chapter_ends`] holds open: the payload, an
+/// edition, and chapters within chapters. Discs and authoring tools nest a
+/// handful; each open level costs one CRC-32 over what it holds.
+const MAX_OPEN_CHAPTER_MASTERS: usize = 64;
+
 /// A master of a Chapters payload being read by [`clamp_chapter_ends`].
 struct ChapterMaster {
     from: usize,
@@ -377,12 +382,15 @@ struct ChapterMaster {
 /// chapter's times are another file's and stay. The element keeps its size,
 /// so nothing else moves, and the CRC-32 of an edition or chapter that
 /// holds a changed one is made again. Reading stops at bytes that are not
-/// well formed, which stay as they are. Returns whether anything changed.
+/// well formed, which stay as they are, and so do chapters nested deeper
+/// than [`MAX_OPEN_CHAPTER_MASTERS`]. Returns whether anything changed.
 pub(crate) fn clamp_chapter_ends(b: &mut [u8], duration_ns: u64) -> bool {
     let master = |from, end| ChapterMaster { from, pos: from, end, crc_end: None, start_ns: 0, end_at: None, elsewhere: false, changed: false };
     let mut open = vec![master(0, b.len())];
     let mut any = false;
-    while let Some(m) = open.last_mut() {
+    loop {
+        let room = open.len() < MAX_OPEN_CHAPTER_MASTERS;
+        let Some(m) = open.last_mut() else { break };
         if m.pos < m.end {
             let parsed = (|| {
                 let rest = b.get(m.pos..m.end)?;
@@ -399,7 +407,7 @@ pub(crate) fn clamp_chapter_ends(b: &mut [u8], duration_ns: u64) -> bool {
             let first = m.pos == m.from;
             m.pos = to;
             match eid {
-                id::EDITION_ENTRY | id::CHAPTER_ATOM => open.push(master(from, to)),
+                id::EDITION_ENTRY | id::CHAPTER_ATOM if room => open.push(master(from, to)),
                 id::CRC32 if first && to == m.from + CRC32_ELEMENT_LEN => m.crc_end = Some(to),
                 id::CHAPTER_TIME_START => m.start_ns = b.get(from..to).and_then(parse_uint).unwrap_or(0),
                 id::CHAPTER_TIME_END => m.end_at = Some((from, to)),
@@ -491,6 +499,47 @@ mod tests {
             assert_eq!(eid, id::VOID);
             assert_eq!(il + sl + size as usize, n);
         }
+    }
+
+    /// A chapter from 0 to `end_ns`, with a CRC-32, around `inner`.
+    fn chapter(end_ns: u64, inner: &[u8]) -> Vec<u8> {
+        let mut payload = vec![];
+        put_uint(&mut payload, id::CHAPTER_TIME_START, 0);
+        put_elem(&mut payload, id::CHAPTER_TIME_END, &end_ns.to_be_bytes());
+        payload.extend_from_slice(inner);
+        let mut out = vec![];
+        put_master_crc(&mut out, id::CHAPTER_ATOM, &payload);
+        out
+    }
+
+    /// The ends of a chain of chapters within chapters, outermost first,
+    /// each chapter's CRC-32 checked on the way.
+    fn chain_ends(b: &[u8]) -> Vec<u64> {
+        let mut ends = vec![];
+        let mut at = b.to_vec();
+        while let Some(payload) = child(&at, id::CHAPTER_ATOM).unwrap().map(<[u8]>::to_vec) {
+            let (crc, covered) = payload.split_at(CRC32_ELEMENT_LEN);
+            assert_eq!(crc, crc32_element(crc32(covered)), "chapter {}", ends.len());
+            ends.push(parse_uint(child(&payload, id::CHAPTER_TIME_END).unwrap().unwrap()).unwrap());
+            at = payload;
+        }
+        ends
+    }
+
+    #[test]
+    fn chapters_nested_past_the_limit_stay_and_the_ones_above_still_check_out() {
+        let deep = 200;
+        let mut b = vec![];
+        for _ in 0..deep {
+            b = chapter(9_000, &b);
+        }
+        let len = b.len();
+        assert!(clamp_chapter_ends(&mut b, 5_000));
+        assert_eq!(b.len(), len);
+        // The payload itself is one of the open masters.
+        let clamped = MAX_OPEN_CHAPTER_MASTERS - 1;
+        let expected: Vec<u64> = (0..deep).map(|i| if i < clamped { 5_000 } else { 9_000 }).collect();
+        assert_eq!(chain_ends(&b), expected);
     }
 
     #[test]

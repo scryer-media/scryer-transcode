@@ -284,6 +284,92 @@ async fn a_job_more_than_a_check_in_can_say_is_refused() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn pass_push(job: &str, run: u32) -> Push {
+    let spec = serde_json::from_str(r#"{"kind":"disc_navigation"}"#).unwrap();
+    Push::Pass {
+        title: None,
+        job: job.into(),
+        run,
+        spec: Box::new(spec),
+        keep_from: None,
+        mapped: None,
+        resume: None,
+        menu_language: None,
+        early_previews: false,
+    }
+}
+
+/// Pushes wait for the job queue within a bound of bytes, whatever their
+/// number, and one that does not fit is answered. The bytes come back when a
+/// push has been taken.
+#[tokio::test]
+async fn pushes_waiting_for_the_job_queue_are_bounded_in_bytes() {
+    let (worker, mut notices, stop, dir) = worker("queue-bytes", |_| ()).await;
+    let job = |n: usize| Push::Job {
+        job: format!("job-{n}"),
+        handle: "source".into(),
+        size: 0,
+        prefetch: vec![],
+        slice_units: None,
+        resource: None,
+        drive: None,
+        kept: None,
+        title: None,
+    };
+    for n in 0..8 {
+        worker.on_push(job(n), Bytes::new(), JOB_QUEUE_BYTES / 8);
+    }
+    assert!(notices.try_recv().is_err());
+    worker.on_push(job(8), Bytes::new(), 1);
+    assert_eq!(refused(&mut notices), Notice::JobRefused { job: "job-8".into(), reason: JobRefusal::ResourceUnavailable, held: None });
+    // Each of the eight is refused for its size, and so has been taken.
+    let queue = tokio::spawn(worker.clone().job_queue(worker.queue_rx.locked().take().unwrap()));
+    let all = u32::try_from(JOB_QUEUE_BYTES).unwrap();
+    drop(tokio::time::timeout(REAL_BOUND, worker.queue_room.acquire_many(all)).await.unwrap().unwrap());
+    for n in 0..8 {
+        assert_eq!(refused(&mut notices), Notice::JobRefused { job: format!("job-{n}"), reason: JobRefusal::SourceSizeOutOfRange, held: None });
+    }
+    stop.cancel();
+    tokio::time::timeout(REAL_BOUND, queue).await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Passes that have ended but whose reports do not get through count toward
+/// a bound; at it, the next pass is answered and not begun.
+#[tokio::test]
+async fn a_pass_past_the_most_still_ending_is_answered_and_not_begun() {
+    let (worker, _notices, stop, dir) = worker("most-passes", |_| ()).await;
+    let (link, mut asked) = link_pair().await;
+    worker.links.set(Some(link));
+    let h = worker.hold_drive("slot", "disc");
+    worker.passes.send_replace(MOST_PASSES);
+    worker.on_job_push(pass_push("disc", 1), Bytes::new()).await;
+    assert!(!h.running() && worker.holds(&h) && !h.cancel.is_cancelled());
+    assert_eq!(*worker.passes.borrow(), MOST_PASSES);
+    let (request, respond) = tokio::time::timeout(REAL_BOUND, asked.recv()).await.unwrap().unwrap();
+    assert_eq!(request.uri().path(), Route::Report { job: "disc".into(), run: 1 }.path());
+    answer(respond, 204);
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Answers to passes that did not start are bounded, and end at shutdown.
+#[tokio::test]
+async fn refused_passes_wait_for_their_answer_within_a_bound() {
+    let (worker, _notices, stop, dir) = worker("refusals", |_| ()).await;
+    // A core that answers nothing.
+    let (link, _asked) = link_pair().await;
+    worker.links.set(Some(link));
+    for run in 0..=u32::try_from(MOST_REFUSALS).unwrap() {
+        worker.not_started("gone".into(), run, PassEnd::PassNotHeld);
+    }
+    assert_eq!(worker.refusals.available_permits(), 0);
+    stop.cancel();
+    let all = u32::try_from(MOST_REFUSALS).unwrap();
+    drop(tokio::time::timeout(REAL_BOUND, worker.refusals.acquire_many(all)).await.unwrap().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A check-in the core did not take is sent again before the next heartbeat,
 /// and not once more after it was taken.
 #[tokio::test(start_paused = true)]

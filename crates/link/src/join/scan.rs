@@ -52,6 +52,34 @@ pub struct SegmentSpan {
 /// than any encoder's reorder delay, so the frame shown last is among them.
 const SEGMENT_TAIL_BLOCKS: usize = 64;
 
+/// What one cluster holds of each track, kept per track and not per block:
+/// a cluster may hold any number of blocks.
+#[derive(Debug, Default)]
+struct ClusterTracks {
+    /// The latest timestamp of any block.
+    latest: Option<i64>,
+    tracks: HashMap<u64, TrackInCluster>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackInCluster {
+    /// The latest timestamp of its blocks.
+    latest: i64,
+    /// The timestamp of its last key block, in file order.
+    last_key: Option<i64>,
+}
+
+impl ClusterTracks {
+    fn add(&mut self, track: u64, ts: i64, key: bool) {
+        self.latest = Some(self.latest.map_or(ts, |l| l.max(ts)));
+        let seen = self.tracks.entry(track).or_insert(TrackInCluster { latest: ts, last_key: None });
+        seen.latest = seen.latest.max(ts);
+        if key {
+            seen.last_key = Some(ts);
+        }
+    }
+}
+
 /// Where each track of a killed run's side piece ends.
 ///
 /// `starts` names, per track, where the run's piece of it began (see
@@ -80,34 +108,27 @@ pub fn side_piece_ends<R: Read + Seek>(r: R, starts: &[(u64, Option<Boundary>)],
     let mut last_ts: Option<i64> = None;
     let mut idle_settled = false;
     for &(payload, end) in walk.clusters.iter().rev() {
-        let mut blocks: Vec<(u64, i64, bool)> = Vec::new();
-        walk.blocks(&mut buf, payload, end, input, limits, |b| {
-            blocks.push((b.track, b.ts, b.key));
-        })?;
-        let max_ts = blocks.iter().map(|b| b.1).max();
+        let mut held = ClusterTracks::default();
+        walk.blocks(&mut buf, payload, end, input, limits, |b| held.add(b.track, b.ts, b.key))?;
+        let max_ts = held.latest;
         if last_ts.is_none() {
             last_ts = max_ts;
             idle_from = max_ts.map(|x| x.saturating_sub(idle));
         }
-        let mut keys: HashMap<u64, i64> = HashMap::new();
-        let mut seen: HashSet<u64> = HashSet::new();
-        for &(track, ts, key) in &blocks {
-            seen.insert(track);
-            if key {
-                keys.insert(track, ts);
-            }
-            if idle_from.is_some_and(|f| ts >= f) {
-                active.insert(track);
-            }
+        if let Some(f) = idle_from {
+            active.extend(held.tracks.iter().filter(|(_, seen)| seen.latest >= f).map(|(track, _)| *track));
         }
         for t in &numbers {
             if last_key.contains_key(t) {
                 continue;
             }
-            if let Some(k) = keys.get(t) {
-                last_key.insert(*t, *k);
+            let Some(seen) = held.tracks.get(t) else {
+                continue;
+            };
+            if let Some(k) = seen.last_key {
+                last_key.insert(*t, k);
                 busy.remove(t);
-            } else if seen.contains(t) && active.contains(t) {
+            } else if active.contains(t) {
                 busy.insert(*t);
             }
         }
@@ -289,4 +310,35 @@ fn element_header<R: Read + Seek>(buf: &mut BufReader<R>, pos: u64, len: u64) ->
         return Ok(None);
     };
     Ok(Some((eid, size, (il + sl) as u64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::join::synth::{SynthFile, SynthPacket, SynthTrack};
+
+    #[test]
+    fn a_cluster_of_many_blocks_is_held_as_one_entry_a_track() {
+        let mut held = ClusterTracks::default();
+        for i in 0..200_000i64 {
+            held.add(1 + (i % 2) as u64, i, i % 1000 == 0);
+        }
+        // A frame shown before the key block stored ahead of it.
+        held.add(2, 5, true);
+        assert_eq!(held.latest, Some(199_999));
+        assert_eq!(
+            held.tracks,
+            HashMap::from([(1, TrackInCluster { latest: 199_998, last_key: Some(199_000) }), (2, TrackInCluster { latest: 199_999, last_key: Some(5) })])
+        );
+    }
+
+    #[test]
+    fn a_piece_of_many_tiny_blocks_ends_where_its_last_key_blocks_are() {
+        let file = SynthFile { tracks: vec![SynthTrack::video(1, 11), SynthTrack::opus(2, 12)], ..SynthFile::default() };
+        let packets: Vec<SynthPacket> =
+            (0..4000i64).flat_map(|i| [SynthPacket::simple(1, i, i % 1500 == 0, vec![0]), SynthPacket::simple(2, i, true, vec![0])]).collect();
+        let bytes = file.to_bytes(&packets);
+        let ends = side_piece_ends(io::Cursor::new(bytes), &[], 1_000_000_000, &JoinLimits::default()).unwrap();
+        assert_eq!(ends.tracks, vec![TrackEnd { track: 1, end: Some(Boundary::KeyAt(3000)) }, TrackEnd { track: 2, end: Some(Boundary::KeyAt(3999)) }]);
+    }
 }

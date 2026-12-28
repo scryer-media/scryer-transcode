@@ -558,8 +558,13 @@ impl Worker {
     ) -> Option<(usize, u32)> {
         let read = Arc::new(KeptRead::new(source));
         read.take_open(Some(files));
-        let bounds =
-            CacheBounds { cap_units: self.cfg.cache_units, slice_units: DEFAULT_SLICE_UNITS.max(1), data_wait: self.cfg.timeouts.data_wait, local: true };
+        let bounds = CacheBounds {
+            cap_units: self.cfg.cache_units,
+            slice_units: DEFAULT_SLICE_UNITS.max(1),
+            data_wait: self.cfg.timeouts.data_wait,
+            local: true,
+            floor_bytes: self.cfg.scratch_floor_bytes,
+        };
         let cache = JobCache::new(&h.job, "title", size, bounds, self.spill_dir(&h.job), read.clone(), self.log.clone());
         *title.reading.locked() = Some(cache.clone());
         let part = Arc::new(HeldJob {

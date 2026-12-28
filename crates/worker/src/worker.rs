@@ -77,7 +77,7 @@ use scryer_transcode_run::stderr::{LineCut, read_log};
 use scryer_transcode_run::supervise::{Supervision, Work, supervise_within};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 /// A failure the worker's exit code names (see
@@ -181,6 +181,15 @@ const SIDE_MAX_AGE: Duration = Duration::from_secs(1);
 const SEGMENT_POLL: Duration = Duration::from_millis(250);
 /// Pushes waiting for the job queue. Far more than a core ever sends at once.
 const JOB_QUEUE: usize = 1024;
+/// Bytes of pushes, as they came, waiting for the job queue or being taken
+/// by it: eight jobs with the largest prefetch the link carries (64 MiB),
+/// where a core sends one job at a time and other pushes are a few KB.
+const JOB_QUEUE_BYTES: usize = 512 << 20;
+/// Pass tasks at once, those waiting to get their report through included.
+/// A job runs one pass at a time, so this many are of passes that ended.
+const MOST_PASSES: usize = 64;
+/// Answers to passes that did not start, on their way to the core at once.
+const MOST_REFUSALS: usize = 256;
 /// Largest answer to a request that carries no data back.
 const SMALL_ANSWER: usize = 4096;
 /// Notices waiting for the control stream.
@@ -432,9 +441,9 @@ pub struct Worker {
     inventory: Option<Inventory>,
     /// The key files Scryer handed, given to FreeMKV after the worker's own.
     handed_keys: scryer_transcode_optical::reader::freemkv::HandedKeys,
-    /// The newest key file announcement, and the one sync running.
+    /// The newest key file announcement, and the work under way for it.
     key_generation: AtomicU64,
-    key_sync: tokio::sync::Mutex<()>,
+    key_work: Mutex<keys::KeyWork>,
     /// The last set Scryer announced, what of it is held, and its retries.
     key_set: Mutex<Option<keys::KeySet>>,
     /// The names of the key files verified in this process.
@@ -487,8 +496,12 @@ pub struct Worker {
     ledger: Mutex<JobLedger>,
     /// Job, pass, cancel, retain and release pushes, in order, for the job
     /// queue: the control stream only reads and hands them on.
-    queue: mpsc::Sender<(Push, Bytes)>,
-    queue_rx: Mutex<Option<mpsc::Receiver<(Push, Bytes)>>>,
+    queue: mpsc::Sender<Queued>,
+    queue_rx: Mutex<Option<mpsc::Receiver<Queued>>>,
+    /// Permits for [`JOB_QUEUE_BYTES`].
+    queue_room: Arc<Semaphore>,
+    /// Permits for [`MOST_REFUSALS`].
+    refusals: Arc<Semaphore>,
     /// Pass tasks still running (their report included).
     passes: watch::Sender<usize>,
     /// What a program on this machine told the worker, and what it is told.
@@ -498,6 +511,14 @@ pub struct Worker {
     /// it is never read.
     scratch_roots: Vec<PathBuf>,
     _scratch_lock: std::fs::File,
+}
+
+/// A push for the job queue, and its share of [`JOB_QUEUE_BYTES`], given
+/// back when the push has been taken.
+struct Queued {
+    push: Push,
+    att: Bytes,
+    _room: Option<OwnedSemaphorePermit>,
 }
 
 /// The folder under scratch that holds trial folders, one per trial, named
@@ -762,7 +783,7 @@ impl Worker {
             makemkv_pending: Mutex::new(None),
             makemkv_key_now: Notify::new(),
             key_generation: AtomicU64::new(0),
-            key_sync: tokio::sync::Mutex::new(()),
+            key_work: Mutex::default(),
             key_set: Mutex::new(None),
             key_verified: Mutex::default(),
             refresh_drives: Notify::new(),
@@ -787,6 +808,8 @@ impl Worker {
             ledger: Mutex::new(ledger),
             queue,
             queue_rx: Mutex::new(Some(queue_rx)),
+            queue_room: Arc::new(Semaphore::new(JOB_QUEUE_BYTES)),
+            refusals: Arc::new(Semaphore::new(MOST_REFUSALS)),
             passes: watch::channel(0).0,
             control: control::Control::new(paused),
             shutdown,
@@ -1363,8 +1386,10 @@ impl Worker {
             let chunk = chunk?;
             let _ = body.flow_control().release_capacity(chunk.len());
             reader.feed(&chunk);
-            while let Some((push, att)) = reader.next_push()? {
-                self.on_push(push, att);
+            loop {
+                let before = reader.buffered();
+                let Some((push, att)) = reader.next_push()? else { break };
+                self.on_push(push, att, before.saturating_sub(reader.buffered()));
             }
         }
         Err(anyhow!("control stream ended"))
@@ -1522,12 +1547,22 @@ impl Worker {
     /// Tell the core at once that a pass did not run, rather than leaving it
     /// to wait for the pass's timeout.
     /// Report a pass that did not start: `PassNotHeld`, or `PassRefused`
-    /// for a malformed push.
+    /// for a malformed push. With [`MOST_REFUSALS`] still on their way, the
+    /// core is left to its timeout.
     fn not_started(&self, job: String, run: u32, end: PassEnd) {
         let report = unfinished(end);
         let Some(link) = self.links.current() else { return };
+        let Ok(permit) = self.refusals.clone().try_acquire_owned() else {
+            return self.log.job(Level::Warn, "worker::job", &job, Some(run), "too many refused passes wait to be reported; this one is not");
+        };
+        let stop = self.shutdown.clone();
         tokio::spawn(async move {
-            let _ = link.post_json(&Route::Report { job, run }, &report, SMALL_ANSWER).await;
+            let _permit = permit;
+            let route = Route::Report { job, run };
+            tokio::select! {
+                _ = link.post_json(&route, &report, SMALL_ANSWER) => {}
+                _ = stop.cancelled() => {}
+            }
         });
     }
 
@@ -1617,8 +1652,10 @@ impl Worker {
     }
 
     /// The control stream only reads: pushes that touch jobs, files or the
-    /// network go to the job queue, in order.
-    fn on_push(&self, push: Push, att: Bytes) {
+    /// network go to the job queue, in order. `len` is the length of the
+    /// push as it came, which counts against [`JOB_QUEUE_BYTES`] until the
+    /// push has been taken.
+    fn on_push(&self, push: Push, att: Bytes, len: usize) {
         m::control_pushes(push_kind(&push)).inc();
         match push {
             Push::Recheck => {
@@ -1629,14 +1666,42 @@ impl Worker {
             Push::Unknown => self.log.debug("worker::link", "a push this build does not know; ignored"),
             Push::MakeMkvKey { key } => self.hold_makemkv_key(key, &att),
             other => {
-                if self.queue.try_send((other, att)).is_err() {
-                    self.log.error("worker::link", "the job queue is full; a push was dropped");
-                }
+                let len = u32::try_from(len).unwrap_or(u32::MAX);
+                let refused = match self.queue_room.clone().try_acquire_many_owned(len) {
+                    Ok(room) => match self.queue.try_send(Queued { push: other, att, _room: Some(room) }) {
+                        Ok(()) => return,
+                        Err(mpsc::error::TrySendError::Full(q) | mpsc::error::TrySendError::Closed(q)) => q.push,
+                    },
+                    Err(_) => other,
+                };
+                self.log.error("worker::link", "the job queue is full; a push was dropped");
+                self.refuse_push(refused, PassEnd::PassNotHeld, EjectRefusal::DriveBusy);
             }
         }
     }
 
-    async fn job_queue(self: Arc<Self>, mut rx: mpsc::Receiver<(Push, Bytes)>) {
+    /// Answer a push that is not taken, where it has an answer; the refusal
+    /// is logged by the caller.
+    fn refuse_push(&self, push: Push, end: PassEnd, eject: EjectRefusal) {
+        match push {
+            Push::Job { job, .. } => self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None }),
+            Push::Pass { job, run, .. } => self.not_started(job, run, end),
+            Push::Eject { request, .. } => self.notify(Notice::ejected(request, Err(eject))),
+            Push::KeyFiles { .. }
+            | Push::MakeMkvKey { .. }
+            | Push::Cancel { .. }
+            | Push::Retain { .. }
+            | Push::Recheck
+            | Push::LogLevel { .. }
+            | Push::ReleaseParked { .. }
+            | Push::ReleaseReads { .. }
+            | Push::Trial { .. }
+            | Push::CancelTrial { .. }
+            | Push::Unknown => {}
+        }
+    }
+
+    async fn job_queue(self: Arc<Self>, mut rx: mpsc::Receiver<Queued>) {
         loop {
             let next = tokio::select! {
                 n = rx.recv() => n,
@@ -1646,7 +1711,7 @@ impl Worker {
                 }
                 _ = self.shutdown.cancelled() => None,
             };
-            let Some((push, att)) = next else { return };
+            let Some(Queued { push, att, _room }) = next else { return };
             // A key pushed before this push is taken before it runs.
             self.take_pending_makemkv_key().await;
             self.on_job_push(push, att).await;
@@ -1656,23 +1721,7 @@ impl Worker {
     async fn on_job_push(self: &Arc<Self>, push: Push, att: Bytes) {
         if let Err(e) = scryer_transcode_link::messages::validate_push(&push, &att) {
             self.log.warn("worker::job", format!("a malformed push was refused: {e}"));
-            return match push {
-                Push::Job { job, .. } => self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None }),
-                Push::Pass { job, run, .. } => self.not_started(job, run, PassEnd::PassRefused),
-                Push::Eject { request, .. } => self.notify(Notice::ejected(request, Err(EjectRefusal::DriveNotFound))),
-                // Nothing to answer: the refusal is logged.
-                Push::KeyFiles { .. }
-                | Push::MakeMkvKey { .. }
-                | Push::Cancel { .. }
-                | Push::Retain { .. }
-                | Push::Recheck
-                | Push::LogLevel { .. }
-                | Push::ReleaseParked { .. }
-                | Push::ReleaseReads { .. }
-                | Push::Trial { .. }
-                | Push::CancelTrial { .. }
-                | Push::Unknown => {}
-            };
+            return self.refuse_push(push, PassEnd::PassRefused, EjectRefusal::DriveNotFound);
         }
         match push {
             Push::Job { job, handle, size, prefetch, slice_units, resource, drive, kept, title } => {
@@ -1713,6 +1762,11 @@ impl Worker {
                 };
                 if h.running() {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass while another pass of the job runs");
+                    return self.not_started(job, run, PassEnd::PassNotHeld);
+                }
+                // Passes whose report has not got through still hold it.
+                if *self.passes.borrow() >= MOST_PASSES {
+                    self.log.job(Level::Warn, "worker::job", &job, Some(run), format!("a pass while {MOST_PASSES} others have not ended"));
                     return self.not_started(job, run, PassEnd::PassNotHeld);
                 }
                 // An earlier pass gave the drive up while it drew the menu.
@@ -1975,6 +2029,7 @@ impl Worker {
             slice_units: slice_units.map_or(DEFAULT_SLICE_UNITS, u64::from).max(1),
             data_wait: self.cfg.timeouts.data_wait,
             local: kept.is_some(),
+            floor_bytes: self.cfg.scratch_floor_bytes,
         };
         if let Some((kept, title)) = kept {
             // The job again on a new connection goes on; anything else of it
@@ -3981,7 +4036,7 @@ mod tests {
             let gone = [read(1), read(2)];
             crate::fault::set_free(&scratch, move || free + 3 * gone.iter().filter(|r| !r.exists()).count() as u64);
 
-            let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
+            let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false, floor_bytes: 0 };
             let cache = JobCache::new("job-1", "h", UNIT, bounds, scratch.join("s"), Arc::new(NoSource), Logger::quiet());
             let (links, stop, abort, watch) = (Arc::new(Links::default()), CancellationToken::new(), CancellationToken::new(), PassWatch::default());
             let site =
@@ -4021,7 +4076,7 @@ mod tests {
         let scratch = crate::testutil::temp("hold-without-segments");
         let run = scratch.join("run");
         std::fs::create_dir_all(&run).unwrap();
-        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false };
+        let bounds = CacheBounds { cap_units: 16, slice_units: 16, data_wait: Duration::from_secs(30), local: false, floor_bytes: 0 };
         let units = 2 * crate::cache::hold_cap(bounds.cap_units, bounds.slice_units) as u64;
         let cache = JobCache::new("job-1", "h", units * UNIT, bounds, scratch.join("s"), Arc::new(Zeros), Logger::quiet());
         cache.set_hold_byte(Some(0));

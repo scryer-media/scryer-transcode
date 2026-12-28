@@ -1128,7 +1128,7 @@ mod fake_disc {
                 |disc| Mounted { volume: Tree { root: root.to_path_buf() }, disc },
                 || -> Result<Clear, OpenFault> { Ok(Clear) },
                 |_| {},
-                &Out { folder: into, room, create, tell: &tell },
+                &Out { folder: into, room: room.into(), create, tell: &tell },
             );
             (end.map(|_| ()), told.into_inner())
         };
