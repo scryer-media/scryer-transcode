@@ -40,6 +40,8 @@
   "clock": "Ceasul acestui computer nu corespunde cu cel al Scryer.",
   "source_guard": "Fișierele sursă nu pot fi protejate pe acest computer.",
   "drive_trouble": "O unitate de disc nu poate fi citită.",
+  "drive_not_allowed": "Accesul la discuri nu a fost permis. Permite-l în Configurări sistem > Intimitate și securitate > Fișiere și dosare, la Scryer Transcode.",
+  "drive_no_rights": "Acest cont nu are permisiunea de a deschide unitatea de disc.",
   "problem": "Problemă raportată: {{code}}",
   "settings_broken": "Fișierul de setări worker.toml conține o eroare. Jurnalul arată unde.",
   "data_folder": "Dosarul de date al aplicației nu poate fi folosit.",

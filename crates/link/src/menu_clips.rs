@@ -97,6 +97,9 @@ pub enum MenuClipsFault {
     NotSupported,
     /// MakeMKV's library is not installed beside it, or lacks a function.
     LibraryMissing,
+    /// MakeMKV's library is there and the system would not load it: it is for
+    /// another processor, damaged, or not signed as the system asks.
+    LibraryNotLoaded,
     /// The library could not open the disc.
     OpenFailed,
     /// It did not finish in time and was stopped.
@@ -134,6 +137,7 @@ impl MenuClipsFault {
         Self::NoRegistration,
         Self::NotSupported,
         Self::LibraryMissing,
+        Self::LibraryNotLoaded,
         Self::OpenFailed,
         Self::TimedOut,
         Self::Stalled,
@@ -154,6 +158,7 @@ impl MenuClipsFault {
             Self::NoRegistration => "MENU_CLIPS_NO_REGISTRATION",
             Self::NotSupported => "MENU_CLIPS_NOT_SUPPORTED",
             Self::LibraryMissing => "MENU_CLIPS_LIBRARY_MISSING",
+            Self::LibraryNotLoaded => "MENU_CLIPS_LIBRARY_NOT_LOADED",
             Self::OpenFailed => "MENU_CLIPS_OPEN_FAILED",
             Self::TimedOut => "MENU_CLIPS_TIMED_OUT",
             Self::Stalled => "MENU_CLIPS_STALLED",
@@ -178,7 +183,7 @@ impl MenuClipsFault {
     pub fn end(self) -> PassEnd {
         match self {
             Self::NoRegistration => PassEnd::PassReaderRegistrationRequired,
-            Self::NotSupported | Self::LibraryMissing => PassEnd::PassReaderUnavailable,
+            Self::NotSupported | Self::LibraryMissing | Self::LibraryNotLoaded => PassEnd::PassReaderUnavailable,
             Self::OpenFailed => PassEnd::PassReaderCannotOpen,
             Self::TooLarge => PassEnd::PassDiscTooLarge,
             Self::NoRoom => PassEnd::PassScratchLow,

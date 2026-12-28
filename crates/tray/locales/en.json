@@ -40,6 +40,8 @@
   "clock": "This computer's clock does not match Scryer's.",
   "source_guard": "Source files cannot be protected on this computer.",
   "drive_trouble": "A disc drive cannot be read.",
+  "drive_not_allowed": "Disc access was not allowed. Allow it in System Settings > Privacy & Security > Files & Folders, under Scryer Transcode.",
+  "drive_no_rights": "This account is not allowed to open the disc drive.",
   "problem": "Problem reported: {{code}}",
   "settings_broken": "The settings file worker.toml has an error. The log says where.",
   "data_folder": "The app's data folder cannot be used.",

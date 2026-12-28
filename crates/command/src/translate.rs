@@ -823,6 +823,7 @@ pub fn translate_compare(
         length_us: spec.length_us,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -874,6 +875,11 @@ const STILL_RUN_TAIL_US: u64 = 1_000_000;
 /// after each time whenever a key frame lies within it: Blu-ray and
 /// broadcast streams put one at least every second or two.
 pub const STILL_RUN_PREROLL_US: u64 = 3_000_000;
+/// How far [`translate_sample`] reads into its piece at most. A piece may
+/// start with sound, or with the end of pictures that cannot be decoded, so
+/// its first frame may come later than [`STILL_RUN_TAIL_US`]; the piece is a
+/// few seconds long.
+pub const STILL_SAMPLE_TAIL_US: u64 = 30_000_000;
 /// The pre-roll of a stills run's one retry, after its seek landed past its
 /// first time: a key frame interval this long or longer is rare (x264's
 /// default longest interval is about 10 s).
@@ -956,18 +962,44 @@ pub fn translate_preview_retries(spec: &PassSpec, dialect: &Dialect, ctx: &PassC
     Ok(preview_steps(spec, dialect, ctx, muxers, Attempt::Wide)?.into_iter().map(|(c, retried)| retried.then_some(c)).collect())
 }
 
+/// The still of a [`PassKind::Stills`] pass whose source is a piece cut out of
+/// a clip where its video can be decoded from: one frame, the first the piece
+/// gives, written to [`still_file`]`(0)` in the run's folder. The same
+/// picture [`translate_preview`] makes; only how far it reads differs, for
+/// the piece's own length ends the run ([`STILL_SAMPLE_TAIL_US`]). `spec`
+/// asks for one frame, at 0, untiled.
+pub fn translate_sample(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: Option<&[String]>) -> Result<Command, Refusal> {
+    if !spec.stills.as_ref().is_some_and(|s| s.frames == [0] && s.tile.is_none()) {
+        return no(codes::SPEC, "a sample is one frame, the first");
+    }
+    match preview_steps(spec, dialect, ctx, muxers, Attempt::Sample)?.pop() {
+        Some((command, _)) => Ok(command),
+        None => no(codes::SPEC, "a sample is one run"),
+    }
+}
+
 /// Which try of a preview's runs [`preview_steps`] writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attempt {
     First,
     Wide,
+    /// The one run of [`translate_sample`].
+    Sample,
 }
 
 impl Attempt {
     fn preroll(self) -> u64 {
         match self {
-            Self::First => STILL_RUN_PREROLL_US,
+            Self::First | Self::Sample => STILL_RUN_PREROLL_US,
             Self::Wide => STILL_RUN_WIDE_PREROLL_US,
+        }
+    }
+
+    /// How far past its last time a run reads.
+    fn tail(self) -> u64 {
+        match self {
+            Self::First | Self::Wide => STILL_RUN_TAIL_US,
+            Self::Sample => STILL_SAMPLE_TAIL_US,
         }
     }
 }
@@ -1032,7 +1064,7 @@ fn preview_steps(spec: &PassSpec, dialect: &Dialect, ctx: &PassContext, muxers: 
             head(&mut out);
             let retried = seeks && times[0] > STILL_RUN_PREROLL_US;
             let from = if seeks { times[0].saturating_sub(attempt.preroll()) } else { 0 };
-            read(&mut out, from, times[times.len() - 1] - from + STILL_RUN_TAIL_US)?;
+            read(&mut out, from, times[times.len() - 1] - from + attempt.tail())?;
             out.all(["-an", "-sn", "-dn"]);
             // The first frame at or after each time, once, as the run's
             // times count from where it seeks.

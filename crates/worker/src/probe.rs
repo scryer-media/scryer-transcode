@@ -180,6 +180,14 @@ pub async fn field_read(
     Ok(out)
 }
 
+/// `args` run by `ffmpeg` in the folder `dir`, which it writes its files to.
+/// It ends as [`field_read_to`] does.
+pub async fn made_in(ffmpeg: &Path, args: &[String], dir: &Path, cancel: &CancellationToken, deadline: tokio::time::Instant) -> Result<(), FieldReadStop> {
+    let mut command = ffmpeg_command(ffmpeg);
+    command.args(args).current_dir(dir);
+    run_to(command, None, cancel, deadline, |_| ControlFlow::Continue(())).await
+}
+
 /// The output of one field read's command, given to `take` as it arrives,
 /// to its end or until `take` breaks: ffmpeg is then ended and the read is
 /// done.
@@ -200,13 +208,25 @@ pub async fn field_read_to(
     route: Option<&crate::loopback::RouteHandle>,
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
+    take: impl FnMut(&[u8]) -> ControlFlow<()>,
+) -> Result<(), FieldReadStop> {
+    let mut command = ffmpeg_command(ffmpeg);
+    command.args(args);
+    run_to(command, route, cancel, deadline, take).await
+}
+
+/// [`field_read_to`] with its command made.
+async fn run_to(
+    mut command: tokio::process::Command,
+    route: Option<&crate::loopback::RouteHandle>,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
     mut take: impl FnMut(&[u8]) -> ControlFlow<()>,
 ) -> Result<(), FieldReadStop> {
     if let Some(route) = route {
         route.starting();
     }
-    let mut child =
-        ffmpeg_command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| FieldReadStop::Failed(ProbeFailure::SpawnFailed))?;
     let _ = scryer_transcode_run::child::after_spawn(&child);
     if let (Some(route), Some(pid)) = (route, child.id()) {
         route.set_pid(pid);

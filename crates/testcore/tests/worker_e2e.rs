@@ -108,7 +108,17 @@ fn job_push(handle: &str, data: &Bytes) -> (Push, Vec<u8>) {
 
 /// Runs `run` and collects its uploads and report.
 async fn run_pass(core: &TestCore, c: &Composed, run: u32, keep_from: Option<u64>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
-    let pass = Push::Pass { menu_language: None, job: "job-1".into(), run, spec: Box::new(c.spec.clone()), keep_from, mapped: None, resume: None, title: None };
+    let pass = Push::Pass {
+        menu_language: None,
+        early_previews: false,
+        job: "job-1".into(),
+        run,
+        spec: Box::new(c.spec.clone()),
+        keep_from,
+        mapped: None,
+        resume: None,
+        title: None,
+    };
     core.push(&pass, &[]).await.unwrap();
     let mut files = vec![];
     let report = core
@@ -172,7 +182,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
     // The encode is real; the drive's pass is taken from Scryer's build alone.
     let ffmpeg = disc_ffmpeg_of(&dir, &ffmpeg_under_test().unwrap());
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.enrol = Some(core.enrolment());
     cfg.core = Some(core.addr.to_string());
@@ -192,7 +202,17 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
         let (job, att) = job_push("src-1", &data);
         core.push(&job, &att).await.unwrap();
         core.push(
-            &Push::Pass { menu_language: None, title: None, job: "job-1".into(), run: 1, spec: Box::new(c.spec), keep_from: None, mapped: None, resume: None },
+            &Push::Pass {
+                menu_language: None,
+                early_previews: false,
+                title: None,
+                job: "job-1".into(),
+                run: 1,
+                spec: Box::new(c.spec),
+                keep_from: None,
+                mapped: None,
+                resume: None,
+            },
             &[],
         )
         .await
@@ -239,6 +259,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
         };
         let navigation = |job: &str, run| Push::Pass {
             menu_language: None,
+            early_previews: false,
             title: None,
             job: job.into(),
             run,
@@ -258,6 +279,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
                 length_us: None,
                 disc_read: None,
                 title_read: None,
+                range_read: None,
                 stills: None,
                 preview_clip: None,
                 menu_text: None,
@@ -371,6 +393,7 @@ async fn a_composed_pass_runs_end_to_end() {
     core.push(
         &Push::Pass {
             menu_language: None,
+            early_previews: false,
             title: None,
             job: "job-2".into(),
             run: 7,

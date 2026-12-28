@@ -40,6 +40,8 @@
   "clock": "Klokken på denne datamaskinen stemmer ikke med Scryers.",
   "source_guard": "Kildefiler kan ikke beskyttes på denne datamaskinen.",
   "drive_trouble": "En platestasjon kan ikke leses.",
+  "drive_not_allowed": "Tilgang til plater ble ikke tillatt. Tillat det i Systeminnstillinger > Personvern og sikkerhet > Filer og mapper, under Scryer Transcode.",
+  "drive_no_rights": "Denne kontoen har ikke lov til å åpne platestasjonen.",
   "problem": "Rapportert problem: {{code}}",
   "settings_broken": "Innstillingsfilen worker.toml har en feil. Loggen viser hvor.",
   "data_folder": "Appens datamappe kan ikke brukes.",

@@ -43,9 +43,13 @@
 //! the value and writing it are two steps: a registration made between them
 //! is not seen.
 //!
+//! So a key is all MakeMKV needs on either: it counts as registered while
+//! one is there, and nobody has to say so. Told not to use MakeMKV
+//! (`--no-makemkv`), the worker gives it no key and takes back one of its
+//! own.
+//!
 //! On macOS where MakeMKV keeps its key has not been checked, so none is
-//! taken and `--makemkv-registered` stands, as it does on Windows where no
-//! key is found. The key never shows in a log line.
+//! taken and `--makemkv-registered` stands. The key never shows in a log line.
 
 use super::*;
 use scryer_transcode_link::checkin::Registration;
@@ -504,6 +508,11 @@ fn task_end(e: &tokio::task::JoinError) -> &'static str {
 }
 
 impl Worker {
+    /// Whether a key is of use: discs are read, and with MakeMKV.
+    fn uses_makemkv(&self) -> bool {
+        self.inventory.is_some() && !self.cfg.optical.no_makemkv
+    }
+
     /// At start-up: with disc reading on, where a key is taken, MakeMKV is
     /// given the worker's own; otherwise any key an earlier process gave it
     /// is taken back.
@@ -526,7 +535,7 @@ impl Worker {
     /// earlier process gave it.
     async fn give_own_makemkv_key(&self) {
         let own = self.makemkv_own.locked().clone();
-        let on = self.inventory.is_some();
+        let on = self.uses_makemkv();
         let takes = self.cfg.optical.makemkv_takes_key();
         if on && own.is_some() && !takes {
             self.log.warn(
@@ -657,8 +666,8 @@ impl Worker {
 
     /// [`Worker::take_makemkv_key`], with `makemkv_settling` held.
     async fn settle_handed_makemkv_key(&self, key: Option<MakeMkvKey>) {
-        if self.inventory.is_none() {
-            self.log.debug("worker::makemkv", "a MakeMKV key was handed while disc reading is off; it is not taken");
+        if !self.uses_makemkv() {
+            self.log.debug("worker::makemkv", "a MakeMKV key was handed while disc reading or MakeMKV is off; it is not taken");
         } else if !self.cfg.optical.makemkv_takes_key() {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed; on this platform none is taken");
             return;
@@ -666,7 +675,7 @@ impl Worker {
             self.log.debug("worker::makemkv", "a MakeMKV key was handed; the worker's own wins and it is not taken");
             return;
         }
-        let key = key.filter(|_| self.inventory.is_some());
+        let key = key.filter(|_| self.uses_makemkv());
         // The reader stops using the old key before its file goes.
         if key.is_none() {
             self.makemkv_keyed.set(None);
@@ -719,6 +728,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DiscReading;
 
     const SYNTHETIC: &str = "T-synthetic-fixture-key";
 
@@ -915,7 +925,7 @@ mod tests {
         let dir = crate::testutil::temp(name);
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         cfg.optical.makemkv_takes_key_here = Some(linux);
-        cfg.optical.enabled = optical;
+        cfg.optical.reading = DiscReading::of(Some(optical));
         cfg.optical.fake = Some(dir.join("slot"));
         cfg.optical.makemkv = Some(dir.join("makemkvcon"));
         cfg.optical.makemkv_key = own.then(key);
@@ -1075,7 +1085,7 @@ mod tests {
             let dir = crate::testutil::temp("makemkv-key-restart");
             write(&dir.join("state"), &key()).unwrap();
             let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
-            cfg.optical.enabled = true;
+            cfg.optical.reading = DiscReading::On;
             cfg.optical.fake = Some(dir.join("slot"));
             let stop = CancellationToken::new();
             let w = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
@@ -1275,7 +1285,7 @@ mod tests {
             let start = async |store: &Arc<FakeStore>, own: bool, optical: bool| {
                 let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
                 cfg.optical.makemkv_registry_here = Some(store.clone());
-                cfg.optical.enabled = optical;
+                cfg.optical.reading = DiscReading::of(Some(optical));
                 cfg.optical.fake = Some(dir.join("slot"));
                 cfg.optical.makemkv_key = own.then(key);
                 let (log, captured) = Captured::logger();
@@ -1322,6 +1332,40 @@ mod tests {
         .expect("the keys were settled");
     }
 
+    /// Told not to use MakeMKV, a worker applies neither its own key nor one
+    /// Scryer hands, takes back what an earlier start applied, and leaves
+    /// the operator's registration.
+    #[tokio::test]
+    async fn without_makemkv_no_key_is_given_to_it() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let dir = crate::testutil::temp("makemkv-not-wanted");
+            let start = async |store: &Arc<FakeStore>, no_makemkv: bool| {
+                let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+                cfg.optical.makemkv_registry_here = Some(store.clone());
+                cfg.optical.reading = DiscReading::On;
+                cfg.optical.no_makemkv = no_makemkv;
+                cfg.optical.fake = Some(dir.join("slot"));
+                cfg.optical.makemkv_key = Some(key());
+                let stop = CancellationToken::new();
+                (Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap(), stop.drop_guard())
+            };
+            let store = Arc::new(FakeStore::default());
+            drop(start(&store, false).await);
+            assert_eq!(store.text().as_deref(), Some(SYNTHETIC), "a key alone registers MakeMKV");
+            let (w, stop) = start(&store, true).await;
+            assert_eq!(store.text(), None);
+            w.take_makemkv_key(Some(other())).await;
+            assert_eq!(store.text(), None);
+            drop((w, stop));
+            let theirs = FakeStore::holding(OPERATORS);
+            drop(start(&theirs, true).await);
+            assert_eq!((theirs.text().as_deref(), theirs.changes()), (Some(OPERATORS), 0));
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await
+        .expect("the keys were settled");
+    }
+
     /// A key given over the control channel: applied at once as the worker's
     /// own, kept over a restart, and let go again. Never over the operator's
     /// registration, and only by a worker started with no key and a channel.
@@ -1332,7 +1376,7 @@ mod tests {
             let start = async |store: &Arc<FakeStore>, own: bool, channel: bool| {
                 let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
                 cfg.optical.makemkv_registry_here = Some(store.clone());
-                cfg.optical.enabled = true;
+                cfg.optical.reading = DiscReading::On;
                 cfg.optical.fake = Some(dir.join("slot"));
                 cfg.optical.makemkv_key = own.then(other);
                 cfg.control = channel.then(Default::default);

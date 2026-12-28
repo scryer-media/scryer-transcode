@@ -40,6 +40,8 @@
   "clock": "Tämän tietokoneen kello ei täsmää Scryerin kelloon.",
   "source_guard": "Lähdetiedostoja ei voi suojata tällä tietokoneella.",
   "drive_trouble": "Levyasemaa ei voi lukea.",
+  "drive_not_allowed": "Levyjen käyttöä ei sallittu. Salli se kohdassa Järjestelmäasetukset > Tietosuoja ja suojaus > Tiedostot ja kansiot, Scryer Transcoden kohdalla.",
+  "drive_no_rights": "Tällä tilillä ei ole oikeutta avata levyasemaa.",
   "problem": "Ilmoitettu ongelma: {{code}}",
   "settings_broken": "Asetustiedostossa worker.toml on virhe. Loki kertoo missä.",
   "data_folder": "Sovelluksen tietokansiota ei voi käyttää.",

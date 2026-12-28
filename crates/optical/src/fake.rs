@@ -1,6 +1,7 @@
 //! Explicit test backend. The directory itself is the medium. Rename a
 //! complete fixture into place to insert it and move it away to remove it.
-//! Poll only the root's identity, never the disc's contents.
+//! Poll only the root's identity. The disc's contents are looked at once per
+//! insertion, for its kind.
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use scryer_transcode_command::{DiscFile, ReaderKind};
-use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Reader, ReaderMissing};
+use scryer_transcode_link::checkin::{DiscFormat, DiscKind, Drive, DriveState, Reader, ReaderMissing};
 use scryer_transcode_link::messages::EjectRefusal;
 use scryer_transcode_link::messages::PassEnd::{self, PassDiscUnreadable as Invalid};
 use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind as Fault};
@@ -40,6 +41,8 @@ struct State {
     /// counts them for the drive's state and never refuses one.
     open: u32,
     ejected: bool,
+    /// The kind of the disc that is in, looked at when it came.
+    kind: Option<DiscKind>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -101,6 +104,7 @@ impl Fake {
             state.stamp = stamp;
             state.generation += 1;
             state.ejected = false;
+            state.kind = state.stamp.as_ref().and_then(|_| crate::disc_kind::look(&self.root).kind);
             self.notify();
         }
         if state.stamp.is_none() || state.ejected {
@@ -114,6 +118,12 @@ impl Fake {
 }
 
 impl DriveBackend for Fake {
+    /// The folder a medium is put into is the drive: without it there is
+    /// none, and with it an empty one.
+    fn present(&self) -> bool {
+        self.root.parent().is_none_or(|folder| folder.as_os_str().is_empty() || folder.is_dir())
+    }
+
     fn list(&self) -> Vec<Drive> {
         self.state(ID).into_iter().collect()
     }
@@ -123,9 +133,11 @@ impl DriveBackend for Fake {
             return None;
         }
         let mut state = self.lock();
+        let now = self.refresh(&mut state);
         Some(Drive {
             id: ID.into(),
-            state: self.refresh(&mut state),
+            disc_kind: state.kind.clone().filter(|_| matches!(now, DriveState::Ready | DriveState::Reading)),
+            state: now,
             generation: state.generation,
             formats: vec![DiscFormat::BluRay, DiscFormat::Uhd, DiscFormat::Dvd],
             label: None,

@@ -133,6 +133,10 @@ pub enum ReadCauseKind {
     /// such `file`, `count` of `of`. Neither read is to be trusted for it;
     /// the report's `accepted` marks each.
     ReadsDisagree,
+    /// Parts of clips were not read ([`crate::clip_ranges`]): `count` of `of`
+    /// files of the pass's `range_read`, the first of them `file`; the
+    /// report's `ranges` says why of each.
+    RangesNotRead,
     /// The disc is no longer the one the job reads, as the attempt's end
     /// says; the reader had ended `before`.
     DiscNotHeld,
@@ -194,6 +198,7 @@ impl ReadCauseKind {
         Self::Damaged,
         Self::Unvouched,
         Self::ReadsDisagree,
+        Self::RangesNotRead,
         Self::DiscNotHeld,
         Self::TitleNotSent,
         Self::TitleNotMapped,
@@ -242,6 +247,7 @@ impl ReadCauseKind {
             Self::Damaged => "READ_DAMAGED",
             Self::Unvouched => "READ_UNVOUCHED",
             Self::ReadsDisagree => "READ_READS_DISAGREE",
+            Self::RangesNotRead => "READ_RANGES_NOT_READ",
             Self::DiscNotHeld => "READ_DISC_NOT_HELD",
             Self::TitleNotSent => "READ_TITLE_NOT_SENT",
             Self::TitleNotMapped => "READ_TITLE_NOT_MAPPED",
@@ -352,8 +358,8 @@ mod link_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadCause {
     pub kind: ReadCauseKind,
-    /// A listed file's index in the pass's `disc_read.files`: the first one
-    /// affected.
+    /// A listed file's index in the pass's `disc_read.files`, or a file's in
+    /// what its `range_read` merges to: the first one affected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<u32>,
     /// A request's index in the pass's `title_read.titles`: the first one

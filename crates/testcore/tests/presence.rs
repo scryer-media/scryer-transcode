@@ -66,6 +66,7 @@ fn remux() -> PassSpec {
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -169,7 +170,17 @@ async fn the_worker_lists_a_linked_title_s_streams() {
     };
     core.push(&job, &head).await.unwrap();
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: "dvd".into(), run: 0, spec: Box::new(remux()), keep_from: Some(0), mapped: None, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: "dvd".into(),
+            run: 0,
+            spec: Box::new(remux()),
+            keep_from: Some(0),
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await

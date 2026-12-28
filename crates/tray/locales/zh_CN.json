@@ -40,6 +40,8 @@
   "clock": "此计算机的时钟与 Scryer 不一致。",
   "source_guard": "无法在此计算机上保护源文件。",
   "drive_trouble": "无法读取光驱。",
+  "drive_not_allowed": "未允许访问光盘。请在“系统设置”>“隐私与安全性”>“文件与文件夹”中的 Scryer Transcode 下允许访问。",
+  "drive_no_rights": "此账户无权打开光驱。",
   "problem": "报告的问题：{{code}}",
   "settings_broken": "设置文件 worker.toml 有错误。日志中有具体位置。",
   "data_folder": "无法使用应用的数据文件夹。",

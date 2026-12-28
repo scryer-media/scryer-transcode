@@ -121,6 +121,7 @@ fn pass(format: SourceFormat, seek_cs: u32, video: Option<VideoEncode>, tracks: 
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,

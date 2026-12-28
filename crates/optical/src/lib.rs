@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-use scryer_transcode_command::DiscFile;
+use scryer_transcode_command::{DiscFile, RangeRead};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, OPTICAL_CONTRACT, Optical};
 use scryer_transcode_link::messages::{DriveSource, EjectRefusal, PassEnd};
 use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKind as Fault};
@@ -15,16 +15,16 @@ use tokio::sync::watch;
 #[cfg(all(feature = "optical-fake", not(debug_assertions)))]
 compile_error!("the optical-fake feature is for test builds only and is never built into an optimized binary");
 
+pub mod access_points;
 #[cfg(any(test, feature = "optical-fake"))]
 mod fake;
 #[cfg(any(test, feature = "optical-fake"))]
 pub use fake::{FakeFaults, FakeGate, FakeReader};
 #[cfg(any(test, feature = "optical-fake"))]
-pub use menu_clips::{FakeDisc, FakeMenuClips};
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
+pub use menu_clips::{FakeDisc, FakeMenuClips, FakeRanges};
 mod decrypt;
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod device_folder;
+mod disc_kind;
 pub mod dvd_sectors;
 pub mod java_files;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -42,8 +42,7 @@ pub mod reader;
 mod unread;
 pub use navigation::Noted;
 pub use unread::{Unread, io_fault};
-#[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "the fake drive uses only the tree walk here"))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "only the tree walk is used where the system does not mount the disc"))]
 mod volume;
 #[cfg(any(windows, test))]
 mod windows;
@@ -61,6 +60,9 @@ pub trait DiscFolder {
 }
 
 pub trait DriveBackend: Send + Sync {
+    /// Whether a drive this backend may use is attached now. It looks at no
+    /// disc and starts nothing.
+    fn present(&self) -> bool;
     fn list(&self) -> Vec<Drive>;
     fn state(&self, drive: &str) -> Option<Drive>;
     /// [`DriveBackend::state`], with what the system answered when that is
@@ -160,6 +162,12 @@ impl Inventory {
         left.iter().any(|r| r.drive == drive)
     }
 
+    /// Whether a drive is attached: none is spun up, and no disc is looked
+    /// at. Blocking.
+    pub fn has_drive(&self) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.present())
+    }
+
     /// The adapter for a reader kind.
     pub fn reader(&self, kind: scryer_transcode_command::ReaderKind) -> Option<Arc<dyn reader::ReaderAdapter>> {
         self.readers.iter().find(|r| r.kind() == kind).cloned()
@@ -172,6 +180,9 @@ impl Inventory {
             hold_reads: true,
             title_builds: Some(scryer_transcode_link::checkin::TitleBuilds { analysis: mediaprobe::ANALYSIS_REVISION }),
             menu_clips: self.menu_clips.is_some(),
+            // By the same helper, from the same open disc.
+            early_previews: self.menu_clips.is_some(),
+            clip_ranges: self.menu_clips.as_ref().is_some_and(|m| m.reads_ranges()),
             // A menu is drawn from the files fetched for it, or from a read's.
             menu_pages: self.menu_clips.is_some() || !self.readers.is_empty(),
             drives: self
@@ -203,20 +214,53 @@ impl Inventory {
         cancelled: impl Fn() -> bool,
         noted: impl Fn(Noted<'_>),
     ) -> Result<(reader::DriveTarget, Vec<u8>), Unread> {
-        if source.fingerprint.is_none() || files.is_empty() {
+        let as_listed = |streams: &[(&str, u64)]| streams.iter().copied().eq(files.iter().map(|f| (f.path.as_str(), f.length)));
+        self.prepare_streams(source, !files.is_empty(), as_listed, files.iter().map(|f| f.length).sum(), &cancelled, noted)
+    }
+
+    /// [`Inventory::prepare_read`] for a read of parts of clips: the disc
+    /// lists each clip of `read` with the length named there. The clips the
+    /// read leaves out are not looked for.
+    pub fn prepare_ranges(
+        &self,
+        source: &DriveSource,
+        read: &RangeRead,
+        cancelled: impl Fn() -> bool,
+        noted: impl Fn(Noted<'_>),
+    ) -> Result<reader::DriveTarget, Unread> {
+        let files = read.merged().ok_or(PassEnd::PassRefused)?;
+        let as_listed = |streams: &[(&str, u64)]| {
+            let listed: std::collections::HashMap<String, u64> = streams.iter().map(|(path, length)| (path.to_ascii_uppercase(), *length)).collect();
+            read.ranges.iter().all(|r| listed.get(&r.path.to_ascii_uppercase()) == Some(&r.clip_length))
+        };
+        self.prepare_streams(source, true, as_listed, files.iter().map(|f| f.length).sum(), &cancelled, noted).map(|(target, _)| target)
+    }
+
+    /// The disc is the one the job names and its stream files, by path and
+    /// length, are `as_listed`; a reader is to read `bytes` of them.
+    fn prepare_streams(
+        &self,
+        source: &DriveSource,
+        asked: bool,
+        as_listed: impl Fn(&[(&str, u64)]) -> bool,
+        bytes: u64,
+        cancelled: &dyn Fn() -> bool,
+        noted: impl Fn(Noted<'_>),
+    ) -> Result<(reader::DriveTarget, Vec<u8>), Unread> {
+        if source.fingerprint.is_none() || !asked {
             return Err(PassEnd::PassRefused.into());
         }
-        let frame = self.navigation_noting(source, &cancelled, noted)?;
+        let frame = self.navigation_noting(source, cancelled, noted)?;
         let nav = navigation::decode(&frame).map_err(|end| Unread::new(end, Fault::FrameNotDecoded))?;
         let streams = nav.entries.iter().filter(|e| scryer_transcode_command::disc_stream_file(&e.path));
-        if !streams.map(|e| (e.path.as_str(), e.length)).eq(files.iter().map(|f| (f.path.as_str(), f.length))) {
+        if !as_listed(&streams.map(|e| (e.path.as_str(), e.length)).collect::<Vec<_>>()) {
             return Err(Unread::new(PassEnd::PassDiscChanged, Fault::StreamsDiffer));
         }
         if self.held_by_left_reader(&source.drive) {
             return Err(held());
         }
         let mut target = self.backend.as_ref().ok_or_else(gone)?.target(&source.drive, source.generation)?;
-        target.listed_bytes = files.iter().map(|f| f.length).sum();
+        target.listed_bytes = bytes;
         target.listed = nav.entries.iter().map(|e| reader::ListedFile { path: e.path.clone(), length: e.length }).collect();
         drop(nav);
         Ok((target, frame))

@@ -3,14 +3,20 @@
 //! the drive, so the process that loads the library owns whatever that
 //! starts: it is watched while units are decrypted and ended before this
 //! process ends for any reason it can act on. On Linux they are known by the
-//! ids of this process's own children. On Windows this process puts itself
+//! ids of this process's own children, and so they are on macOS, where the
+//! library puts its `makemkvcon` in a process group of its own: what ends
+//! this process's group does not reach it. On Windows this process puts itself
 //! in a job object, which whatever it starts is in too and which the system
 //! ends with the last of its processes' handles: this one's.
 //!
-//! The process holds nothing else: every child it has is the library's.
+//! The process holds nothing else: every child it has is the library's. How
+//! processes are listed, asked and killed is the system's own ([`system`]);
+//! what is done with them is the same on all.
+use std::io::Read;
+use std::time::{Duration, Instant};
 
-/// One process, as Linux's list has it.
-#[cfg(any(target_os = "linux", test))]
+/// One process, as the system has it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Process {
     pid: u32,
@@ -50,282 +56,92 @@ fn below(root: u32, all: &[Process]) -> Vec<Process> {
     all.iter().filter(|p| p.pid != root && !p.ended && family.contains(&p.pid)).copied().collect()
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::io::Read;
-    use std::time::{Duration, Instant};
-
-    use super::*;
-
-    /// How long the library's processes may take to go once killed.
-    const END_WAIT: Duration = Duration::from_secs(5);
-
-    fn process(pid: u32) -> Option<Process> {
-        parse(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+/// The running processes `root` started, or that they did, and those of
+/// `seen` that still run, with what they started: one whose parent has ended
+/// is no longer found below `root`. At most [`MOST`].
+#[cfg(any(target_os = "macos", test))]
+fn followed(root: u32, seen: &[Process], children: impl Fn(u32) -> Vec<u32>, process: impl Fn(u32) -> Option<Process>) -> Vec<Process> {
+    let mut found: Vec<Process> = seen.iter().filter(|p| process(p.pid).is_some_and(|now| now.start == p.start && !now.ended)).copied().collect();
+    let mut known: std::collections::HashSet<u32> = found.iter().map(|p| p.pid).chain([root]).collect();
+    let mut parents: Vec<u32> = known.iter().copied().collect();
+    while let Some(parent) = parents.pop() {
+        for pid in children(parent) {
+            // Looked at once more: still that parent's.
+            let Some(child) = process(pid).filter(|p| p.parent == parent && !p.ended) else { continue };
+            if found.len() < MOST && known.insert(pid) {
+                found.push(child);
+                parents.push(pid);
+            }
+        }
     }
+    found
+}
 
-    /// Those the library started that run now.
-    fn started() -> Vec<Process> {
-        let all: Vec<Process> =
-            std::fs::read_dir("/proc").into_iter().flatten().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok()).filter_map(process).collect();
-        below(std::process::id(), &all)
+/// The most processes that are followed. The library starts one or two.
+#[cfg(any(target_os = "macos", test))]
+const MOST: usize = 1024;
+
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), path = "started/unix.rs")]
+#[cfg_attr(all(windows, target_pointer_width = "64"), path = "started/windows.rs")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", all(windows, target_pointer_width = "64"))), path = "started/other.rs")]
+mod system;
+
+/// How long the library's processes may take to go once killed.
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// Take responsibility for what the library will start, before it is loaded:
+/// this process ends it all once its standard input closes, which the worker
+/// holds and which closes with it.
+pub(crate) fn own() -> bool {
+    if !system::adopt() {
+        return false;
     }
-
-    /// Take responsibility for what the library will start, before it is
-    /// loaded: a process whose own parent ended becomes this one's child,
-    /// and this process ends them all once its standard input closes, which
-    /// the worker holds and which closes with it.
-    pub(crate) fn own() -> bool {
-        // SAFETY: prctl with these options takes and changes only this
-        // process's own attributes.
-        let set = unsafe {
-            // The worker's end is told by the pipe instead: killed outright
-            // this process could end nothing.
-            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0 && libc::prctl(libc::PR_SET_PDEATHSIG, 0, 0, 0, 0) == 0
-        };
-        set && std::thread::Builder::new()
-            .name("worker-gone".into())
-            .spawn(|| {
-                let mut nothing = [0; 64];
-                let mut input = std::io::stdin().lock();
-                loop {
-                    match input.read(&mut nothing) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-                end();
-                // The library may be in a call that never returns, so this
-                // process ends without running anything of the library's.
-                // SAFETY: _exit has no preconditions and does not return.
-                unsafe { libc::_exit(1) }
-            })
-            .is_ok()
-    }
-
-    /// Kill everything the library started and wait until it is gone, for
-    /// at most [`END_WAIT`].
-    pub(crate) fn end() {
-        let deadline = Instant::now() + END_WAIT;
+    let Some(mut input) = system::input() else { return false };
+    let wait = move || {
+        let mut nothing = [0; 64];
         loop {
-            let left = started();
-            if left.is_empty() || Instant::now() >= deadline {
-                return;
+            match input.read(&mut nothing) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
-            for p in left {
-                // Checked again just before: still that process.
-                if process(p.pid).is_some_and(|now| now.start == p.start && !now.ended) {
-                    // SAFETY: only sends a signal, to a process this one or
-                    // its children started and that ran just above.
-                    unsafe { libc::kill(p.pid as libc::pid_t, libc::SIGKILL) };
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
-    }
+        end();
+        // The library may be in a call that never returns.
+        system::leave();
+    };
+    std::thread::Builder::new().name("worker-gone".into()).spawn(wait).is_ok()
+}
 
-    /// What the library had started once it was open.
-    pub(crate) struct Watch(Vec<Process>);
-
-    impl Watch {
-        pub(crate) fn begin() -> Self {
-            Self(started())
+/// Kill everything the library started and wait until it is gone, for at most
+/// [`END_WAIT`].
+pub(crate) fn end() {
+    let deadline = Instant::now() + END_WAIT;
+    loop {
+        let left = system::started();
+        if left.is_empty() || Instant::now() >= deadline {
+            return;
         }
-
-        /// Whether all of it still runs. False when there was nothing: then
-        /// its end could not be seen.
-        pub(crate) fn alive(&self) -> bool {
-            !self.0.is_empty() && self.0.iter().all(|p| process(p.pid).is_some_and(|now| now.start == p.start && !now.ended))
-        }
+        left.iter().for_each(system::kill);
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-#[cfg(all(windows, target_pointer_width = "64"))]
-mod windows {
-    use std::io::Read;
-    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
+/// What the library had started once it was open.
+pub(crate) struct Watch(Vec<system::Held>);
 
-    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-    use windows_sys::Win32::System::Console::{STD_INPUT_HANDLE, SetStdHandle};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
-    };
-
-    /// How long the library's processes may take to go once killed.
-    const END_WAIT: Duration = Duration::from_secs(5);
-
-    /// The most processes of the job that are listed. The library starts
-    /// one or two; with more than these none is seen, and nothing it
-    /// decrypts is taken.
-    const MOST: usize = 1023;
-
-    /// The job this process and all it starts are in. Never closed: that
-    /// would end this process. The system closes it when the process ends.
-    static JOB: OnceLock<OwnedHandle> = OnceLock::new();
-
-    /// A new job whose processes end when its handle is closed.
-    fn kill_on_close() -> Option<OwnedHandle> {
-        // SAFETY: no security attributes, so the handle is not inherited,
-        // and no name.
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        // SAFETY: a handle just made, checked and owned by nothing else.
-        let job = unsafe { OwnedHandle::from_raw_handle(job) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: a live job handle, and the structure this class takes with
-        // its size.
-        let set = unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        (set != 0).then_some(job)
+impl Watch {
+    pub(crate) fn begin() -> Self {
+        Self(system::started())
     }
 
-    /// The process `pid` when it is one of `job`'s and runs. While the
-    /// handle is open its id is not given to another.
-    fn process(job: &OwnedHandle, pid: u32) -> Option<OwnedHandle> {
-        // SAFETY: plain values; the handle is checked and owned.
-        let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if process.is_null() {
-            return None;
-        }
-        // SAFETY: a handle just opened, checked and owned by nothing else.
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        let mut inside = 0;
-        // SAFETY: two live handles and a place for the answer.
-        let asked = unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside) };
-        (asked != 0 && inside != 0 && runs(&process)).then_some(process)
-    }
-
-    fn runs(process: &OwnedHandle) -> bool {
-        // SAFETY: a live handle opened to be waited for; it is only asked.
-        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
-    }
-
-    /// Those the library started that run now.
-    fn started() -> Vec<OwnedHandle> {
-        let Some(job) = JOB.get() else { return Vec::new() };
-        // A JOBOBJECT_BASIC_PROCESS_ID_LIST: two 32-bit counts, of which the
-        // second is of the ids listed, and the ids, each as wide as a
-        // pointer.
-        let mut list = [0u64; MOST + 1];
-        // SAFETY: a live job handle and a buffer of the stated size, aligned
-        // as the structure is; the length returned is not asked for.
-        let asked = unsafe {
-            QueryInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectBasicProcessIdList,
-                list.as_mut_ptr().cast(),
-                std::mem::size_of_val(&list) as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if asked == 0 {
-            return Vec::new();
-        }
-        let [counts, ids @ ..] = &list;
-        // Windows is little-endian: the second count is the high half.
-        let listed = usize::try_from(counts >> 32).unwrap_or(usize::MAX);
-        let ids = ids.iter().take(listed).filter_map(|&id| u32::try_from(id).ok());
-        ids.filter(|&id| id != std::process::id()).filter_map(|id| process(job, id)).collect()
-    }
-
-    /// Take responsibility for what the library will start, before it is
-    /// loaded: it is in this process's job, and this process ends it all
-    /// once its standard input closes, which the worker holds and which
-    /// closes with it.
-    pub(crate) fn own() -> bool {
-        let Some(job) = kill_on_close() else { return false };
-        // Kept before this process is in it, so it is never closed after.
-        let job = JOB.get_or_init(|| job);
-        // SAFETY: a live job handle and this process's own.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
-            return false;
-        }
-        // The pipe is read for as long as this process runs, and until that
-        // read ends any other question about it waits too. So neither the
-        // library nor what it starts may find it as its standard input.
-        let Ok(input) = std::io::stdin().as_handle().try_clone_to_owned() else { return false };
-        // SAFETY: only takes this process's standard input away; nothing
-        // here reads it by that name after.
-        if unsafe { SetStdHandle(STD_INPUT_HANDLE, std::ptr::null_mut()) } == 0 {
-            return false;
-        }
-        std::thread::Builder::new()
-            .name("worker-gone".into())
-            .spawn(move || {
-                let mut nothing = [0; 64];
-                let mut input = std::fs::File::from(input);
-                loop {
-                    match input.read(&mut nothing) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-                end();
-                // The library may be in a call that never returns, so this
-                // process ends without running anything of the library's.
-                // SAFETY: ends only this process.
-                unsafe { TerminateProcess(GetCurrentProcess(), 1) };
-            })
-            .is_ok()
-    }
-
-    /// Kill everything the library started and wait until it is gone, for
-    /// at most [`END_WAIT`]. What is left then ends with this process.
-    pub(crate) fn end() {
-        let deadline = Instant::now() + END_WAIT;
-        loop {
-            let left = started();
-            if left.is_empty() || Instant::now() >= deadline {
-                return;
-            }
-            for process in left {
-                // SAFETY: a live handle, opened to be ended, of a process in
-                // this one's job, which only what it started is in.
-                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// What the library had started once it was open.
-    pub(crate) struct Watch(Vec<OwnedHandle>);
-
-    impl Watch {
-        pub(crate) fn begin() -> Self {
-            Self(started())
-        }
-
-        /// Whether all of it still runs. False when there was nothing: then
-        /// its end could not be seen.
-        pub(crate) fn alive(&self) -> bool {
-            !self.0.is_empty() && self.0.iter().all(runs)
-        }
+    /// Whether all of it still runs. False when there was nothing: then its
+    /// end could not be seen.
+    pub(crate) fn alive(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(system::runs)
     }
 }
-
-#[cfg(target_os = "linux")]
-pub(crate) use linux::*;
-#[cfg(all(windows, target_pointer_width = "64"))]
-pub(crate) use windows::*;
 
 #[cfg(test)]
 mod tests {
@@ -351,5 +167,44 @@ mod tests {
         let all = [p(1, 0, false), p(12, 11, false), p(10, 1, false), p(11, 10, true), p(20, 1, false), p(21, 20, false), p(13, 10, false)];
         assert_eq!(below(10, &all).iter().map(|p| p.pid).collect::<Vec<_>>(), [12, 13]);
         assert_eq!(below(13, &all), []);
+    }
+
+    #[test]
+    fn what_was_seen_is_followed_after_its_parent_ended() {
+        let p = |pid, parent, start| Process { pid, parent, start, ended: false };
+        let look = |seen: &[Process], all: &[Process]| {
+            let children = |parent| all.iter().filter(|p| p.parent == parent).map(|p| p.pid).collect();
+            let mut found = followed(10, seen, children, |pid| all.iter().find(|p| p.pid == pid).copied());
+            found.sort_by_key(|p| p.pid);
+            found
+        };
+        let (reader, its) = (p(11, 10, 1), p(12, 11, 2));
+        let first = look(&[], &[p(1, 0, 0), p(10, 1, 0), reader, its, p(20, 1, 0)]);
+        assert_eq!(first, [reader, its]);
+        // The reader is gone, and what it started was handed on and started
+        // another. Its old id is another's, which is none of ours.
+        let (orphan, later) = (p(12, 1, 2), p(13, 12, 3));
+        let second = look(&first, &[p(1, 0, 0), p(10, 1, 0), p(11, 1, 9), orphan, later]);
+        assert_eq!(second.iter().map(|p| p.pid).collect::<Vec<_>>(), [12, 13]);
+        assert_eq!(look(&second, &[p(1, 0, 0), p(10, 1, 0)]), []);
+        // One that ended and is not reaped runs no more.
+        assert_eq!(look(&[reader], &[Process { ended: true, ..reader }]), []);
+    }
+
+    /// The library starts its program in a process group of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_in_a_group_of_its_own_is_seen_until_it_ends() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // It runs until its standard input closes.
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0).spawn().unwrap();
+        let seen = system::started().into_iter().find(|p| p.pid == child.id()).expect("the child is seen");
+        assert_eq!((seen.parent, seen.ended), (std::process::id(), false));
+        assert_eq!(system::process(child.id()), Some(seen));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_ne!(system::process(child.id()), Some(seen));
+        assert!(!system::started().contains(&seen));
     }
 }

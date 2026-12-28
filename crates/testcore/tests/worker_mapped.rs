@@ -58,6 +58,7 @@ fn spec(seek_cs: u32) -> PassSpec {
         source: Some(Source { format: SourceFormat::Matroska, seek_cs, probe: None, video_codec: None }),
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -132,7 +133,17 @@ async fn take_job(core: &TestCore, job: &str, data: &Bytes) {
 /// Push a pass and collect its uploads and report.
 async fn run_pass(core: &TestCore, job: &str, run: u32, seek_cs: u32, mapped: Option<MappedSource>) -> (Box<PassReport>, Vec<(Target, Vec<u8>)>) {
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec(seek_cs)), keep_from: None, mapped, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: job.into(),
+            run,
+            spec: Box::new(spec(seek_cs)),
+            keep_from: None,
+            mapped,
+            resume: None,
+        },
         &[],
     )
     .await
@@ -380,6 +391,7 @@ async fn a_mapped_file_lost_mid_pass_sends_the_job_over_the_link() {
         core.push(
             &Push::Pass {
                 menu_language: None,
+                early_previews: false,
                 title: None,
                 job: job.clone(),
                 run: 0,
@@ -540,6 +552,7 @@ async fn clean_ups_never_touch_the_mapped_file() {
     core.push(
         &Push::Pass {
             menu_language: None,
+            early_previews: false,
             title: None,
             job: "job-2".into(),
             run: 0,

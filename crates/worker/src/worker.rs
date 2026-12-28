@@ -156,6 +156,7 @@ use crate::probe::{self, Probed};
 use crate::state::{self, JobLedger};
 use crate::sysinfo;
 use control::{Phase, Presents};
+use early_previews::MenuAsked;
 use kept_source::KeptRead;
 use kept_title::{SideOutput, TitleWork};
 use reading::Reading;
@@ -188,6 +189,7 @@ const MAX_CRC_ANSWER: usize = MAX_JSON_BODY;
 
 mod control;
 mod early;
+mod early_previews;
 mod in_tree;
 mod java_menu;
 mod kept;
@@ -198,6 +200,7 @@ pub(crate) mod makemkv_key;
 mod menu_pages;
 mod menu_work;
 mod optical;
+mod ranges;
 mod read;
 mod reader_progress;
 mod reading;
@@ -275,12 +278,14 @@ fn unfinished(end: PassEnd) -> PassReport {
         title_scan: None,
         menu_text: None,
         titles: vec![],
+        ranges: vec![],
         kept: None,
         accepted: vec![],
         menu_clips: None,
         menu_pages: None,
         title: None,
         phases: vec![],
+        early_previews: None,
         evidence: None,
     }
 }
@@ -669,8 +674,10 @@ impl Worker {
             Some(registry) => scryer_transcode_optical::reader::makemkv::KeyHome::in_registry(registry.clone()),
             None => scryer_transcode_optical::reader::makemkv::KeyHome::default(),
         };
+        let inventory = optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed);
+        let inventory = optical::where_wanted(cfg.optical.reading, inventory, &log).await;
         let me = Arc::new(Self {
-            inventory: optical::inventory(&cfg.optical, &handed_keys, &makemkv_keyed),
+            inventory,
             handed_keys,
             makemkv_keyed,
             makemkv_registry,
@@ -884,7 +891,7 @@ impl Worker {
             _ = self.shutdown.cancelled(), if controlled => return Ok(()),
         }
         if let Some(inv) = &self.inventory {
-            self.refresh_inventory(inv).await;
+            self.first_look(inv).await;
         }
         self.start_loops();
         // The key is on disk before the first dial: a Welcome lost after the
@@ -1544,7 +1551,7 @@ impl Worker {
                 let result = self.eject(drive, generation).await;
                 self.notify(Notice::ejected(request, result));
             }
-            Push::Pass { job, run, spec, keep_from, mapped, resume, title, menu_language } => {
+            Push::Pass { job, run, spec, keep_from, mapped, resume, title, menu_language, early_previews } => {
                 let held = self.held.locked().job(&job);
                 let Some(h) = held.filter(|h| !h.cancel.is_cancelled()) else {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker does not hold");
@@ -1565,7 +1572,7 @@ impl Worker {
                 }
                 self.passes.send_modify(|n| *n += 1);
                 let me = self.clone();
-                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume, title, menu_language).await });
+                tokio::spawn(async move { me.pass(h, run, *spec, mapped, resume, title, MenuAsked { language: menu_language, early_previews }).await });
             }
             Push::Cancel { job } => {
                 self.drop_job(&job).await;
@@ -2039,7 +2046,7 @@ impl Worker {
         mapped: Option<MappedSource>,
         resume: Option<Resume>,
         title: Option<TitleUse>,
-        menu_language: Option<DiscLanguage>,
+        menu: MenuAsked,
     ) {
         let ends_job = spec.kind != PassKind::TitleBuild;
         if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
@@ -2061,7 +2068,7 @@ impl Worker {
                 report.end = PassEnd::PassCancelled;
                 return report;
             }
-            me.run_pass(&hh, run, &spec, (mapped, resume, title, menu_language), &d, &mut report, &left).await;
+            me.run_pass(&hh, run, &spec, (mapped, resume, title, menu), &d, &mut report, &left).await;
             report
         })
         .await;
@@ -2100,12 +2107,14 @@ impl Worker {
                 title_scan: None,
                 menu_text: None,
                 titles: vec![],
+                ranges: vec![],
                 kept: None,
                 accepted: vec![],
                 menu_clips: None,
                 menu_pages: None,
                 title: None,
                 phases: vec![],
+                early_previews: None,
                 evidence: None,
             },
         };
@@ -2300,12 +2309,14 @@ impl Worker {
             title_scan: None,
             menu_text: None,
             titles: vec![],
+            ranges: vec![],
             kept: None,
             accepted: vec![],
             menu_clips: None,
             menu_pages: None,
             title: None,
             phases: vec![],
+            early_previews: None,
             evidence: None,
         }
     }
@@ -2381,7 +2392,7 @@ impl Worker {
         h: &Arc<HeldJob>,
         run: u32,
         spec: &PassSpec,
-        (mapped, resume, title_use, menu_language): (Option<MappedSource>, Option<Resume>, Option<TitleUse>, Option<DiscLanguage>),
+        (mapped, resume, title_use, menu): (Option<MappedSource>, Option<Resume>, Option<TitleUse>, MenuAsked),
         dir: &Path,
         report: &mut PassReport,
         left: &Mutex<Option<Reading>>,
@@ -2406,7 +2417,7 @@ impl Worker {
                 } else {
                     match spec.kind {
                         PassKind::DiscNavigation => self.navigate(h, source.clone(), run, report).await,
-                        PassKind::DiscMenuClips => self.menu_ahead(h, run, source, menu_language.clone(), dir, report).await,
+                        PassKind::DiscMenuClips => self.menu_ahead(h, run, source, menu, dir, report).await,
                         PassKind::DiscRead => match &spec.disc_read {
                             Some(read) => self.read_disc(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
@@ -2414,6 +2425,10 @@ impl Worker {
                         PassKind::DiscTitleScan => self.scan_titles(h, run, dir, report).await,
                         PassKind::DiscTitleRead => match &spec.title_read {
                             Some(read) => self.read_titles(h, run, read, dir, &mut reading, report).await,
+                            None => PassEnd::PassRefused,
+                        },
+                        PassKind::DiscRangeRead => match &spec.range_read {
+                            Some(read) => self.read_ranges(h, run, read, dir, &mut reading, report).await,
                             None => PassEnd::PassRefused,
                         },
                         // A drive job runs disc passes only.
@@ -2428,7 +2443,7 @@ impl Worker {
                     }
                 };
                 if matches!(spec.kind, PassKind::DiscRead | PassKind::DiscTitleRead) {
-                    self.menu_after_read(h, run, source, spec, menu_language, dir, reading.as_ref(), report).await;
+                    self.menu_after_read(h, run, source, spec, menu.language, dir, reading.as_ref(), report).await;
                 }
                 report.kept = reading.as_mut().map(|r| r.ended(report.end));
                 if let Some(reading) = reading.as_mut() {
@@ -2734,6 +2749,7 @@ impl Worker {
             | PassKind::DiscRead
             | PassKind::DiscTitleScan
             | PassKind::DiscTitleRead
+            | PassKind::DiscRangeRead
             | PassKind::TitleBuild
             | PassKind::Unknown => guard::resolve_pass(spec, &dialect, &ctx, self.cfg.hardware_only).map(Resolved::Pass),
         };
@@ -3855,7 +3871,7 @@ mod tests {
             for kind in ["stills", "disc_navigation", "title_build"] {
                 let spec: PassSpec = serde_json::from_value(serde_json::json!({"kind": kind})).unwrap();
                 let mut report = unfinished(PassEnd::PassWorkerError);
-                worker.run_pass(&held, 1, &spec, (None, None, None, None), &dir.join("run"), &mut report, &Mutex::default()).await;
+                worker.run_pass(&held, 1, &spec, (None, None, None, MenuAsked::default()), &dir.join("run"), &mut report, &Mutex::default()).await;
                 let refused = (PassEnd::PassRefused, Some(scryer_transcode_command::codes::FFMPEG_BUILD));
                 assert_eq!((report.end, report.guard.as_deref()), refused, "{kind}");
             }
@@ -3894,6 +3910,7 @@ mod tests {
                 compare: None,
                 disc_read: None,
                 title_read: None,
+                range_read: None,
                 stills: None,
                 preview_clip: None,
                 menu_text: None,
@@ -3907,6 +3924,7 @@ mod tests {
                 crate::fault::inject(job, crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
                 let pass = Push::Pass {
                     menu_language: None,
+                    early_previews: false,
                     title: None,
                     job: job.into(),
                     run,
@@ -3984,6 +4002,7 @@ mod tests {
                 compare: None,
                 disc_read: None,
                 title_read: None,
+                range_read: None,
                 stills: None,
                 preview_clip: None,
                 menu_text: None,
@@ -3993,6 +4012,7 @@ mod tests {
             crate::fault::inject("encode", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
             let pass = Push::Pass {
                 menu_language: None,
+                early_previews: false,
                 title: None,
                 job: "encode".into(),
                 run: 1,

@@ -577,9 +577,18 @@ impl TestCore {
                     self.shared.end_job(&worker, job);
                     self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
-                if spec.kind == scryer_transcode_command::PassKind::DiscMenuClips {
+                if let Some(read) = &spec.range_read {
+                    let output_budget = read.merged().unwrap_or_default().iter().map(|f| f.length).sum();
                     self.shared.end_job(&worker, job);
-                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget: pages });
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
+                }
+                if spec.kind == scryer_transcode_command::PassKind::DiscMenuClips {
+                    let output_budget = {
+                        let checkin = self.shared.checkin.lock().unwrap();
+                        checkin.as_ref().and_then(|c| c.optical.as_ref()).map_or(0, scryer_transcode_link::accept::output_budget)
+                    };
+                    self.shared.end_job(&worker, job);
+                    self.shared.leases.grant(&worker, JobGrant { job: job.clone(), handle: String::new(), size: 0, output_budget });
                 }
                 let c = self.shared.checkin.lock().unwrap();
                 // A read that stays with the worker sends nothing but its report.

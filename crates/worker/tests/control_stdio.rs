@@ -74,7 +74,7 @@ esac
 fn command(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_scryer-transcode-worker"));
     c.arg("--state").arg(dir.join("state")).arg("--scratch").arg(dir.join("scratch")).arg("--ffmpeg").arg(dir.join("ffmpeg"));
-    c.args(["--scratch-floor-gib", "0", "--cache-mib", "1", "--no-nice", "--log-level", "trace"]);
+    c.args(["--scratch-floor-gib", "0", "--cache-mib", "1", "--no-nice", "--no-optical", "--log-level", "trace"]);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
     c
 }
@@ -250,6 +250,7 @@ async fn push_pass(core: &TestCore, job: &str) {
         source: Some(Source { format: SourceFormat::Matroska, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -262,7 +263,17 @@ async fn push_pass(core: &TestCore, job: &str) {
         length_us: None,
         compare: None,
     };
-    let push = Push::Pass { menu_language: None, title: None, job: job.into(), run: 0, spec: Box::new(spec), keep_from: None, mapped: None, resume: None };
+    let push = Push::Pass {
+        menu_language: None,
+        early_previews: false,
+        title: None,
+        job: job.into(),
+        run: 0,
+        spec: Box::new(spec),
+        keep_from: None,
+        mapped: None,
+        resume: None,
+    };
     core.push(&push, &[]).await.unwrap();
 }
 

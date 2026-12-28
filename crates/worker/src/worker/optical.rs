@@ -2,7 +2,7 @@
 use super::why::{Why, unread_line};
 use super::*;
 use crate::client::UploadError;
-use crate::config::OpticalConfig;
+use crate::config::{DiscReading, OpticalConfig};
 use scryer_transcode_link::checkin::{DiscFormat, Drive, DriveState, Optical};
 use scryer_transcode_optical::menu_clips::{LibraryFetcher, MenuClipFetcher};
 use scryer_transcode_optical::reader::freemkv::HandedKeys;
@@ -55,22 +55,56 @@ fn open_drive(device: &std::path::Path) -> Option<std::fs::File> {
     file.metadata().ok()?.file_type().is_block_device().then_some(file)
 }
 
+/// `inventory` where `reading` was chosen, or was left to the worker and a
+/// drive is attached now; otherwise none, so no disc is read until the next
+/// start. No disc is looked at.
+pub(super) async fn where_wanted(reading: DiscReading, inventory: Option<Inventory>, log: &Logger) -> Option<Inventory> {
+    let inventory = inventory?;
+    match reading {
+        DiscReading::On => return Some(inventory),
+        DiscReading::Off => return None,
+        DiscReading::WhereADriveIs => {}
+    }
+    let looked = inventory.clone();
+    match tokio::task::spawn_blocking(move || looked.has_drive()).await {
+        Ok(true) => {
+            log.info("worker::optical", "this machine has an optical drive: disc reading is on");
+            Some(inventory)
+        }
+        Ok(false) => {
+            log.info("worker::optical", "no optical drive found: disc reading is off until the next start");
+            None
+        }
+        Err(e) => {
+            log.warn("worker::optical", format!("whether there is an optical drive could not be told; disc reading is off: {e}"));
+            None
+        }
+    }
+}
+
+/// The drives and readers of `config`; none where discs are not to be read.
 pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &KeyHome) -> Option<Inventory> {
-    if !config.enabled {
-        return None;
+    match config.reading {
+        DiscReading::Off => return None,
+        DiscReading::On | DiscReading::WhereADriveIs => {}
     }
     #[cfg(any(test, feature = "optical-fake"))]
     if let Some(root) = &config.fake {
         if !config.drives.is_empty() && !config.drives.contains(root) {
             return Some(Inventory::default());
         }
-        let titles = config.fake_title_reader.clone().map(|m| Arc::new(m) as Arc<dyn scryer_transcode_optical::reader::titles::TitleReader>);
+        let titles = config
+            .fake_title_reader
+            .clone()
+            .filter(|_| !config.no_makemkv)
+            .map(|m| Arc::new(m) as Arc<dyn scryer_transcode_optical::reader::titles::TitleReader>);
         let fake = Inventory::fake(root.clone(), config.fake_gate.clone()).with_title_reader(titles);
         let menu_clips = config.fake_menu_clips.clone().map(|m| Arc::new(m) as Arc<dyn MenuClipFetcher>);
         let fake = fake.with_menu_clips(menu_clips);
         return Some(match &config.fake_readers {
             Some(readers) => {
-                fake.with_readers(readers.iter().map(|r| Arc::new(r.clone()) as Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>).collect())
+                let readers = readers.iter().map(|r| Arc::new(r.clone()) as Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>);
+                fake.with_readers(readers.filter(|r| !config.no_makemkv || r.kind() != scryer_transcode_command::ReaderKind::MakeMkv).collect())
             }
             None => fake,
         });
@@ -90,7 +124,13 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
     // The menu's files are read, through MakeMKV's library where they have
     // to be, in this executable, started again.
     let menu_clips = worker.map(|worker| Arc::new(LibraryFetcher { makemkv: makemkv.clone(), worker }) as Arc<dyn MenuClipFetcher>);
-    Some(native.with_readers(readers).with_title_reader(Some(makemkv)).with_menu_clips(menu_clips))
+    let titles = (!config.no_makemkv).then_some(makemkv);
+    Some(
+        native
+            .with_readers(readers)
+            .with_title_reader(titles.map(|m| m as Arc<dyn scryer_transcode_optical::reader::titles::TitleReader>))
+            .with_menu_clips(menu_clips),
+    )
 }
 
 /// The real readers: FreeMKV's helper beside the worker's executable, with
@@ -98,7 +138,9 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
 /// `makemkv`, named by `--makemkv` or found ([`crate::discover::makemkv`]),
 /// with the worker's MakeMKV home once a key is written there; a missing
 /// one is reported missing. Neither is started here. MakeMKV is the reader
-/// of chosen titles too.
+/// of chosen titles too. Where the operator wants no MakeMKV it is no reader,
+/// and the adapter returned, which a menu's fetch goes by, has no
+/// registration, so its library is not used either.
 fn readers(
     config: &OpticalConfig,
     worker: Option<&std::path::Path>,
@@ -110,6 +152,9 @@ fn readers(
     let mut readers: Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> = Vec::new();
     if let Some(worker) = worker {
         readers.push(Arc::new(FreeMkv::beside(worker, config.keydb.clone(), handed.clone())));
+    }
+    if config.no_makemkv {
+        return (readers, Arc::new(MakeMkv { executable: makemkv, home: None, stated_registered: false, keyed: KeyHome::default() }));
     }
     // HOME is the worker's own: the settings file read for the
     // registration is the one MakeMKV is then given.
@@ -171,6 +216,20 @@ impl Worker {
             for drive in current.drives.iter().filter(|drive| inserted(before.as_ref(), drive)) {
                 self.log.info("worker::optical", insertion_line(drive));
             }
+        }
+    }
+
+    /// The first look at the drives, before the first dial, so that the
+    /// first check-in has them. One that takes too long, as while macOS
+    /// waits for the person to allow it, is not waited for: the worker
+    /// dials, and [`Worker::watch_drives`] looks again.
+    pub(super) async fn first_look(&self, inventory: &Inventory) {
+        let looked = tokio::select! {
+            looked = tokio::time::timeout(self.cfg.timeouts.first_look, self.refresh_inventory(inventory)) => looked,
+            _ = self.shutdown.cancelled() => return,
+        };
+        if looked.is_err() {
+            self.log.warn("worker::optical", "the drives have not answered yet; the worker goes on without them until they do");
         }
     }
 
@@ -401,13 +460,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn left_to_the_worker_discs_are_read_where_a_drive_is() {
+        use DiscReading::{Off, On, WhereADriveIs};
+        for (reading, drive, on) in
+            [(On, true, true), (On, false, true), (Off, true, false), (Off, false, false), (WhereADriveIs, true, true), (WhereADriveIs, false, false)]
+        {
+            let dir = crate::testutil::temp("disc-reading-choice");
+            let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+            cfg.optical.reading = reading;
+            // An empty drive, or no drive.
+            cfg.optical.fake = Some(if drive { dir.join("slot") } else { dir.join("no-drive").join("slot") });
+            let stop = CancellationToken::new();
+            let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
+            assert_eq!(worker.inventory.is_some(), on, "{reading:?}, drive: {drive}");
+            assert_eq!(worker.checkin().await.optical_off, !on, "{reading:?}, drive: {drive}");
+            stop.cancel();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn makemkv_that_is_not_wanted_is_no_reader_and_nothing_overrides_that() {
+        use scryer_transcode_command::ReaderKind;
+        let dir = crate::testutil::temp("no-makemkv");
+        let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
+        cfg.optical.makemkv_registered = true;
+        let keyed = KeyHome::default();
+        keyed.set(Some((dir.clone(), scryer_transcode_link::checkin::Registration::Core)));
+        for no_makemkv in [false, true] {
+            cfg.optical.no_makemkv = no_makemkv;
+            let (found, makemkv) = readers(&cfg.optical, Some(&dir.join("worker")), &HandedKeys::default(), &keyed, dir.join("makemkvcon"));
+            assert_eq!(found.iter().any(|r| r.kind() == ReaderKind::MakeMkv), !no_makemkv);
+            if no_makemkv {
+                assert!(!makemkv.registered(), "its library is not used for a menu either");
+            }
+        }
+        // Nor does the check-in name it.
+        cfg.optical.reading = DiscReading::On;
+        cfg.optical.fake = Some(dir.join("slot"));
+        cfg.optical.fake_readers = Some([ReaderKind::FreeMkv, ReaderKind::MakeMkv].map(crate::config::FakeReader::new).to_vec());
+        let said = inventory(&cfg.optical, &HandedKeys::default(), &keyed).unwrap().checkin();
+        assert_eq!(said.readers.iter().map(|r| r.kind).collect::<Vec<_>>(), [ReaderKind::FreeMkv]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn optical_requires_both_opt_in_and_an_allowed_drive_and_idle_checks_are_quiet() {
         let dir = crate::testutil::temp("inventory");
         let slot = dir.join("slot");
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
         cfg.optical.fake = Some(slot.clone());
         assert!(inventory(&cfg.optical, &HandedKeys::default(), &KeyHome::default()).is_none());
-        cfg.optical.enabled = true;
+        cfg.optical.reading = DiscReading::On;
         cfg.optical.drives.push(dir.join("other"));
         assert!(inventory(&cfg.optical, &HandedKeys::default(), &KeyHome::default()).unwrap().checkin().drives.is_empty());
         cfg.optical.drives.push(slot.clone());
@@ -449,7 +553,7 @@ mod tests {
         let slot = dir.join("slot");
         std::fs::create_dir_all(slot.join("BDMV")).unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
-        cfg.optical.enabled = true;
+        cfg.optical.reading = DiscReading::On;
         cfg.optical.fake = Some(slot);
         let stop = CancellationToken::new();
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -517,7 +621,7 @@ mod tests {
         let refused = std::fs::canonicalize(&video).unwrap().join("bad.");
         std::fs::write(&refused, b"").unwrap();
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
-        cfg.optical.enabled = true;
+        cfg.optical.reading = DiscReading::On;
         cfg.optical.fake = Some(slot);
         let stop = CancellationToken::new();
         let log = Logger::quiet();
@@ -563,7 +667,14 @@ mod tests {
 
     #[test]
     fn a_disc_is_inserted_once_for_each_generation() {
-        let drive = |state, generation| Drive { id: "slot".into(), state, generation, formats: vec![DiscFormat::Dvd], label: Some("SYNTHETIC".into()) };
+        let drive = |state, generation| Drive {
+            id: "slot".into(),
+            state,
+            generation,
+            formats: vec![DiscFormat::Dvd],
+            label: Some("SYNTHETIC".into()),
+            disc_kind: None,
+        };
         let had = |drive| Optical { drives: vec![drive], ..Inventory::default().checkin() };
         let ready = drive(DriveState::Ready, 2);
         assert!(inserted(None, &ready));
@@ -595,7 +706,7 @@ mod tests {
         refuse(names[0]);
         refuse(names[3]);
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
-        cfg.optical.enabled = true;
+        cfg.optical.reading = DiscReading::On;
         cfg.optical.fake = Some(slot);
         let stop = CancellationToken::new();
         let log = Logger::quiet();
@@ -670,7 +781,7 @@ mod tests {
         let dir = crate::testutil::temp("drive-poll");
         let slot = dir.join("slot");
         let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
-        cfg.optical.enabled = true;
+        cfg.optical.reading = DiscReading::On;
         cfg.optical.fake = Some(slot.clone());
         cfg.intervals.drive_poll = Duration::from_millis(10);
         let stop = CancellationToken::new();

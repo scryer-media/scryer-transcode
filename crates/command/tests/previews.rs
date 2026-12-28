@@ -37,6 +37,7 @@ fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills,
         preview_clip,
         menu_text: None,
@@ -485,4 +486,46 @@ fn a_preview_is_refused_by_what_the_build_lacks() {
     other.kind = PassKind::Transcode;
     other.preview_clip = None;
     assert!(translate_preview(&other, &d, &ctx, None).is_err());
+}
+
+/// A piece cut out of a clip gives its first frame, wherever in the piece it
+/// comes, as the same still a stills pass writes.
+#[test]
+fn a_sample_is_the_first_frame_of_its_piece() {
+    let d = HashMap::new();
+    let (filters, encoders, decoders) = (names(FILTERS), names(ENCODERS), names(&["mpeg2video"]));
+    let ctx = PassContext {
+        input: Input::Link(URL),
+        devices: &d,
+        filters: Filters::Listed(&filters),
+        decoders: Codecs::Listed(&decoders),
+        encoders: Codecs::Listed(&encoders),
+        fork: None,
+    };
+    let dialect = Dialect::for_build(Some(RELEASES[1]), Os::Linux).unwrap();
+    let sample = |spec: &PassSpec, muxers: &[String]| translate_sample(spec, &dialect, &ctx, Some(muxers));
+    let ts = stills(vec![0], None, Some(480));
+    let mut dvd = ts.clone();
+    dvd.source = Some(Source { format: SourceFormat::Mpeg, seek_cs: 0, probe: None, video_codec: Some(InputVideoCodec::Mpeg2video) });
+    for spec in [&ts, &dvd] {
+        let made = sample(spec, &names(MUXERS)).unwrap();
+        assert_eq!(after(&made.argv, "-t"), "30.000000");
+        let steps = translate_preview(spec, &dialect, &ctx, Some(&names(MUXERS))).unwrap();
+        let [step] = steps.as_slice() else { panic!("one run") };
+        let mut same = step.argv.clone();
+        let t = same.iter().position(|a| a == "-t").unwrap();
+        same[t + 1] = "30.000000".into();
+        assert_eq!(made.argv, same, "but for how far it reads, the stills pass");
+        assert!(!made.argv.iter().any(|a| a == "-ss"));
+    }
+    assert_eq!(sample(&ts, &without(MUXERS, "avif")).unwrap_err().code, codes::MUXER);
+    // A program stream's codec is named, so its decoder has to be listed; for
+    // the stills pass as well.
+    let unlisted = PassContext { decoders: Codecs::Unknown, ..ctx };
+    assert_eq!(translate_sample(&dvd, &dialect, &unlisted, Some(&names(MUXERS))).unwrap_err().code, codes::VIDEO_DECODER);
+    assert_eq!(translate_preview(&dvd, &dialect, &unlisted, Some(&names(MUXERS))).unwrap_err().code, codes::VIDEO_DECODER);
+    let not_one_frame = [stills(vec![S], None, None), stills(vec![0, S], Some(2), None), stills(vec![0], Some(1), None), clip(0, S, None)];
+    for spec in &not_one_frame {
+        assert_eq!(sample(spec, &names(MUXERS)).unwrap_err().code, codes::SPEC);
+    }
 }

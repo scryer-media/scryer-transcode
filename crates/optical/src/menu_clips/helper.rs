@@ -50,7 +50,7 @@ use super::FetchedClip;
 pub const SUBCOMMAND: &str = "menu-clips-helper";
 
 /// MakeMKV's library, by the name its build for this system installs.
-pub const LIBRARY: &str = if cfg!(windows) { "libmmbd64.dll" } else { "libmmbd.so.0" };
+pub const LIBRARY: &str = super::Install::HERE.library;
 
 const DONE: &str = "MENU_CLIPS_DONE";
 /// The Java menu's files are copied.
@@ -104,10 +104,6 @@ pub(super) fn told(line: &str) -> Option<Told> {
 }
 
 /// The line [`told`] reads `told` from.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
 fn told_line(told: &Told) -> Option<String> {
     match told {
         // Its JSON is one line: it has no text but a name that can be shown.
@@ -147,10 +143,6 @@ pub(super) fn said(line: &str) -> Option<End> {
 }
 
 /// The line [`said`] reads `end` from.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
 fn line(end: End) -> String {
     match end {
         End::Done => DONE.to_owned(),
@@ -173,10 +165,6 @@ pub(super) fn said_java(line: &str) -> Option<Result<(), MenuPagesFault>> {
 }
 
 /// The line [`said_java`] reads `copied` from.
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
 fn java_line(copied: Result<(), MenuPagesFault>) -> String {
     match copied {
         Ok(()) => JAVA_COPIED.to_owned(),
@@ -188,11 +176,7 @@ pub(super) fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg_attr(
-    not(any(target_os = "linux", all(windows, target_pointer_width = "64"), test)),
-    allow(dead_code, reason = "the helper runs on Linux and 64-bit Windows only")
-)]
-fn from_hex(text: &str) -> Option<[u8; 32]> {
+pub(super) fn from_hex(text: &str) -> Option<[u8; 32]> {
     let mut bytes = [0; 32];
     if text.len() != 64 || !text.is_ascii() {
         return None;
@@ -205,28 +189,19 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 
 /// Run the helper with the arguments after [`SUBCOMMAND`].
 pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
-    #[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
-    {
-        use crate::decrypt::started;
-        let (end, disc, code) = match if started::own() { fetch_to_folder(args) } else { Err(MenuClipsFault::HelperFailed.into()) } {
-            Ok(disc) => (End::Done, disc, ExitCode::SUCCESS),
-            Err(end) => (end, None, ExitCode::FAILURE),
-        };
-        // The files are written; closing the disc comes after it is said.
-        say(&line(end));
-        drop(disc);
-        started::end();
-        code
-    }
-    #[cfg(not(any(target_os = "linux", all(windows, target_pointer_width = "64"))))]
-    {
-        drop(args);
-        say(MenuClipsFault::NotSupported.code());
-        ExitCode::FAILURE
-    }
+    use crate::decrypt::started;
+    let (end, disc, code) = match if started::own() { fetch_to_folder(args) } else { Err(MenuClipsFault::HelperFailed.into()) } {
+        Ok(disc) => (End::Done, disc, ExitCode::SUCCESS),
+        Err(end) => (end, None, ExitCode::FAILURE),
+    };
+    // The files are written; closing the disc comes after it is said.
+    say(&line(end));
+    drop(disc);
+    started::end();
+    code
 }
 
-fn say(line: &str) {
+pub(super) fn say(line: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     // With nobody to tell, there is nothing more to do.
@@ -234,7 +209,6 @@ fn say(line: &str) {
 }
 
 /// Fetch into the named folder, giving back what must still be closed.
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64")))]
 fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<crate::decrypt::library::Mmbd>, End> {
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -302,10 +276,8 @@ fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<cr
     })
 }
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 pub(super) use fetching::*;
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), all(any(test, feature = "optical-fake"), unix)))]
 mod fetching {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -406,7 +378,7 @@ mod fetching {
 
     /// Whether the drive would not hand out what the disc's protection
     /// covers.
-    fn refused(fault: &RangeFault) -> bool {
+    pub(crate) fn refused(fault: &RangeFault) -> bool {
         matches!(fault, RangeFault::DiscUnreadable(DriveFault { io: Some(IoFault { kind: IoFaultKind::CopyProtected, .. }), .. }))
     }
 
@@ -417,14 +389,15 @@ mod fetching {
             // A disc's own clips are of whole units.
             RangeFault::NotWholeUnits | RangeFault::DiscUnreadable(_) => MenuClipsFault::DiscUnreadable,
             RangeFault::Open(OpenFault::LibraryMissing) => MenuClipsFault::LibraryMissing,
+            RangeFault::Open(OpenFault::LibraryNotLoaded) => MenuClipsFault::LibraryNotLoaded,
             RangeFault::Open(OpenFault::NotOpened(_)) => MenuClipsFault::OpenFailed,
-            RangeFault::DecryptFailed => MenuClipsFault::DecryptFailed,
+            RangeFault::DecryptFailed { .. } | RangeFault::SyncLost { .. } => MenuClipsFault::DecryptFailed,
             RangeFault::HelperEnded => MenuClipsFault::HelperFailed,
         }
     }
 
     /// How a fetch that could not write a file ended.
-    fn not_written(error: io::Error) -> MenuClipsFault {
+    pub(crate) fn not_written(error: io::Error) -> MenuClipsFault {
         match error.kind() {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge => MenuClipsFault::NoRoom,
             _ => MenuClipsFault::HelperFailed,
@@ -652,7 +625,7 @@ mod fetching {
                 RangeFault::NotOnDisc => self.tell_of(path, Kind::FileNotOpened, None, Some(IoFault { kind: IoFaultKind::NotFound, code: None })),
                 RangeFault::DiscUnreadable(DriveFault { at, io: None }) => self.tell_of(path, Kind::FileCutShort, Some(at), None),
                 RangeFault::DiscUnreadable(DriveFault { at, io }) => self.tell_of(path, Kind::FileNotRead, Some(at), io),
-                RangeFault::NotWholeUnits | RangeFault::DecryptFailed => self.tell_of(path, Kind::FileNotRead, None, None),
+                RangeFault::NotWholeUnits | RangeFault::DecryptFailed { .. } | RangeFault::SyncLost { .. } => self.tell_of(path, Kind::FileNotRead, None, None),
                 // The library's own, and no file's.
                 RangeFault::Open(_) | RangeFault::HelperEnded => {}
             }
@@ -1066,7 +1039,11 @@ mod tests {
     #[test]
     fn each_failure_is_its_own_fault() {
         let disc = menu_disc(300, 1);
-        for (open, fault) in [(OpenFault::LibraryMissing, MenuClipsFault::LibraryMissing), (OpenFault::NotOpened(None), MenuClipsFault::OpenFailed)] {
+        for (open, fault) in [
+            (OpenFault::LibraryMissing, MenuClipsFault::LibraryMissing),
+            (OpenFault::LibraryNotLoaded, MenuClipsFault::LibraryNotLoaded),
+            (OpenFault::NotOpened(None), MenuClipsFault::OpenFailed),
+        ] {
             assert_eq!(fetched(&disc, || Err(open)), (Err(fault.into()), 1));
         }
         assert_eq!(fetched(&disc, || Ok(Stand { ended: true, ..good()? })).0, Err(MenuClipsFault::HelperFailed.into()));

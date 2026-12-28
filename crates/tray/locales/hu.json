@@ -40,6 +40,8 @@
   "clock": "A számítógép órája eltér a Scryerétől.",
   "source_guard": "A forrásfájlok nem védhetők ezen a számítógépen.",
   "drive_trouble": "Egy lemezmeghajtó nem olvasható.",
+  "drive_not_allowed": "A lemezekhez való hozzáférés nem lett engedélyezve. Engedélyezd a Rendszerbeállítások > Adatvédelem és biztonság > Fájlok és mappák részen, a Scryer Transcode alatt.",
+  "drive_no_rights": "Ennek a fióknak nincs joga megnyitni a lemezmeghajtót.",
   "problem": "Jelentett probléma: {{code}}",
   "settings_broken": "A worker.toml beállításfájlban hiba van. A napló megmutatja, hol.",
   "data_folder": "Az alkalmazás adatmappája nem használható.",

@@ -27,7 +27,7 @@ async fn navigate() -> Result<()> {
     std::fs::create_dir(&dir)?;
     let core = TestCore::start().await?;
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(&dir));
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.drives = vec![std::env::args_os().nth(1).context("missing device")?.into()];
     cfg.scratch_floor_bytes = 0;
     cfg.core = Some(core.addr.to_string());
@@ -57,6 +57,7 @@ async fn navigate() -> Result<()> {
     };
     let pass = Push::Pass {
         menu_language: None,
+        early_previews: false,
         title: None,
         job: "nav".into(),
         run: 1,
@@ -76,6 +77,7 @@ async fn navigate() -> Result<()> {
             length_us: None,
             disc_read: None,
             title_read: None,
+            range_read: None,
             stills: None,
             preview_clip: None,
             menu_text: None,

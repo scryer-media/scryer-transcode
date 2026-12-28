@@ -54,7 +54,7 @@ fn the_worker_starts_with_no_environment_in_a_read_only_folder() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_scryer-transcode-worker"))
             .env_clear()
             .current_dir(&cwd)
-            .args(["--state".as_ref(), state.as_os_str(), "--scratch".as_ref(), scratch.as_os_str()])
+            .args(["--state".as_ref(), state.as_os_str(), "--scratch".as_ref(), scratch.as_os_str(), "--no-optical".as_ref()])
             // An absolute path that does not exist: the check-in reports it
             // missing; nothing is searched.
             .args(["--ffmpeg".as_ref(), base.join("no-ffmpeg").as_os_str(), "--enrol-file".as_ref(), enrol.as_os_str()])

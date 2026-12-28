@@ -40,6 +40,8 @@
   "clock": "Den här datorns klocka stämmer inte med Scryers.",
   "source_guard": "Källfiler kan inte skyddas på den här datorn.",
   "drive_trouble": "En skivenhet kan inte läsas.",
+  "drive_not_allowed": "Åtkomst till skivor tilläts inte. Tillåt den i Systeminställningar > Integritet och säkerhet > Filer och mappar, under Scryer Transcode.",
+  "drive_no_rights": "Det här kontot får inte öppna skivenheten.",
   "problem": "Rapporterat problem: {{code}}",
   "settings_broken": "Inställningsfilen worker.toml innehåller ett fel. Loggen visar var.",
   "data_folder": "Appens datamapp kan inte användas.",

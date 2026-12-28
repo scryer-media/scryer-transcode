@@ -123,6 +123,7 @@ fn spec(stream: Option<u32>) -> PassSpec {
         source: Some(Source { format: SourceFormat::Mov, seek_cs: 0, probe: None, video_codec: None }),
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,

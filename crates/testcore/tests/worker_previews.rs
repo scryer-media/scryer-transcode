@@ -36,6 +36,7 @@ fn spec(kind: PassKind, stills: Option<Stills>, preview_clip: Option<PreviewClip
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills,
         preview_clip,
         menu_text: None,
@@ -69,9 +70,22 @@ async fn run(core: &TestCore, source: &str, run: u32, data: &Bytes, spec: PassSp
     let job = job.as_str();
     self::job(core, job, source, Some("preview"), data).await;
     core.wait_taken(LIMIT, job).await.expect("the preview job is held");
-    core.push(&Push::Pass { menu_language: None, title: None, job: job.into(), run, spec: Box::new(spec), keep_from: None, mapped: None, resume: None }, &[])
-        .await
-        .unwrap();
+    core.push(
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: job.into(),
+            run,
+            spec: Box::new(spec),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
+        &[],
+    )
+    .await
+    .unwrap();
     let mut uploads = Vec::new();
     let report = core
         .wait_for(LIMIT, |e| match e {
@@ -162,6 +176,7 @@ async fn previews_run_on_their_resource_while_an_encode_holds_the_encoder() {
     core.push(
         &Push::Pass {
             menu_language: None,
+            early_previews: false,
             title: None,
             job: "encode".into(),
             run: 0,

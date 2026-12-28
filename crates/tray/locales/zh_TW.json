@@ -40,6 +40,8 @@
   "clock": "這部電腦的時鐘與 Scryer 不一致。",
   "source_guard": "無法在這部電腦上保護來源檔案。",
   "drive_trouble": "無法讀取光碟機。",
+  "drive_not_allowed": "未允許取用光碟。請在「系統設定」>「隱私權與安全性」>「檔案與檔案夾」的 Scryer Transcode 下允許取用。",
+  "drive_no_rights": "這個帳號沒有開啟光碟機的權限。",
   "problem": "回報的問題：{{code}}",
   "settings_broken": "設定檔 worker.toml 有錯誤。記錄檔中有確切位置。",
   "data_folder": "無法使用應用程式的資料資料夾。",

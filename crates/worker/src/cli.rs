@@ -30,14 +30,16 @@
 //! `--config FILE` names a file holding the settings that are no secret
 //! ([`crate::config_file`]); without it no file is read. A flag wins over
 //! it. A switch can only be turned the way its flag says, so what a file
-//! turns on stays on. Every refusal, of a flag or of the file, is a
+//! turns on stays on; disc reading has a flag for each way (`--optical`,
+//! `--no-optical`), the last one given counts, and with neither it is on
+//! where a drive is attached ([`DiscReading`]). Every refusal, of a flag or of the file, is a
 //! [`ConfigError`].
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::config::{ControlConfig, OpticalConfig, WorkerConfig};
+use crate::config::{ControlConfig, DiscReading, OpticalConfig, WorkerConfig};
 use crate::config_error::{ConfigError, Conflict, Flag, KeySource, Origin, Secret};
 use crate::config_file::{self, Settings};
 use crate::control_pipe;
@@ -48,17 +50,19 @@ use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::checkin::FfmpegSource;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::keys::MakeMkvKey;
-use scryer_transcode_optical::menu_clips::helper;
+use scryer_transcode_optical::menu_clips::{helper, ranges, samples};
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
 pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--log-file NAME] [--image] [--config FILE] [--control-stdio]
-  [--optical [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--makemkv-registered]
-    [--makemkv-key-file FILE|-] [--optical-keep-menu DIR]]
+  [--optical|--no-optical] [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--no-makemkv]
+  [--makemkv-registered] [--makemkv-key-file FILE|-] [--optical-keep-menu DIR]
   --config reads the settings from a TOML file; a flag wins over it, and it may hold --state and --scratch
   --log-file writes the log to that file in the state folder's logs folder instead of to standard error
+  --optical reads discs, --no-optical does not; with neither, discs are read if a drive is found at the start
+  --makemkv-registered is for macOS only: elsewhere the worker finds MakeMKV's registration itself
   --control-stdio is for a program that starts and runs the worker: it speaks to it on standard input and output
   --optical-keep-menu is a development aid: the files fetched for a disc's menu are also copied to a new folder in DIR
   environment: SCRYER_TRANSCODE_MAKEMKV_KEY, the MakeMKV registration key (or --makemkv-key-file)
@@ -190,6 +194,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             Flag::ControlStdio => control = true,
             Flag::CoreFingerprint => core_fingerprint = Some(text_after(flag, &mut it)?),
             Flag::Optical => flags.optical = Some(true),
+            Flag::NoOptical => flags.optical = Some(false),
             Flag::OpticalDrive => flags.drives.get_or_insert_default().push(path_after(flag, &mut it)?),
             Flag::Keydb => {
                 let files = flags.key_files.get_or_insert_default();
@@ -201,6 +206,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             }
             Flag::Makemkv => flags.makemkv = Some(path_after(flag, &mut it)?),
             Flag::MakemkvRegistered => flags.makemkv_registered = Some(true),
+            Flag::NoMakemkv => flags.use_makemkv = Some(false),
             Flag::MakemkvKeyFile => key_file = Some(text_after(flag, &mut it)?),
             Flag::OpticalKeepMenu => keep_menu = Some(path_after(flag, &mut it)?),
             #[cfg(any(test, feature = "optical-fake"))]
@@ -272,10 +278,11 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         cfg = cfg.image();
     }
     cfg.optical = OpticalConfig {
-        enabled: s.optical.unwrap_or(false),
+        reading: DiscReading::of(s.optical),
         drives: s.drives.unwrap_or_default(),
         keydb: s.key_files.unwrap_or_default(),
         makemkv: s.makemkv,
+        no_makemkv: s.use_makemkv == Some(false),
         makemkv_registered: s.makemkv_registered.unwrap_or(false),
         makemkv_key,
         keep_menu,
@@ -328,11 +335,18 @@ fn read_enrolment(path: &str) -> Result<String, ConfigError> {
 /// from a process's `main`, never from inside an async runtime.
 ///
 /// With [`helper::SUBCOMMAND`] as the first argument this process is not a
-/// worker but the helper one started, and ends with the fetch it was given.
+/// worker but the helper one started, and ends with the fetch it was given;
+/// so too with [`samples::SUBCOMMAND`] and [`ranges::SUBCOMMAND`].
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter().peekable();
     if args.next_if(|first| first == helper::SUBCOMMAND).is_some() {
         return helper::main(args);
+    }
+    if args.next_if(|first| first == samples::SUBCOMMAND).is_some() {
+        return samples::main(args);
+    }
+    if args.next_if(|first| first == ranges::SUBCOMMAND).is_some() {
+        return ranges::main(args);
     }
     // MAKEMKV_KEY_ENV stays in the process environment: removing it is
     // sound only while no other thread reads the environment, which a
@@ -447,14 +461,19 @@ mod tests {
     }
 
     #[test]
-    fn optical_requires_an_explicit_switch_and_accepts_multiple_devices() {
+    fn disc_reading_is_chosen_or_left_to_the_worker_and_accepts_multiple_devices() {
         let (c, _, _) = parse_(args("--state s --scratch t --optical-drive a")).unwrap().unwrap();
-        assert!(!c.optical.enabled);
+        assert_eq!(c.optical.reading, DiscReading::WhereADriveIs);
+        for (flags, reading) in [("--no-optical", DiscReading::Off), ("--optical --no-optical", DiscReading::Off), ("--no-optical --optical", DiscReading::On)]
+        {
+            let (c, _, _) = parse_(args(&format!("--state s --scratch t {flags}"))).unwrap().unwrap();
+            assert_eq!(c.optical.reading, reading, "{flags}");
+        }
         let (c, _, _) = parse_(args("--state s --scratch t --optical --optical-drive a --optical-drive b")).unwrap().unwrap();
-        assert!(c.optical.enabled);
+        assert_eq!(c.optical.reading, DiscReading::On);
         assert_eq!(c.optical.drives, [PathBuf::from("a"), PathBuf::from("b")]);
         assert!(parse_(args("--state s --scratch t --optical-drive")).is_err());
-        assert!(c.optical.keydb.is_empty() && c.optical.makemkv.is_none() && !c.optical.makemkv_registered);
+        assert!(c.optical.keydb.is_empty() && c.optical.makemkv.is_none() && !c.optical.makemkv_registered && !c.optical.no_makemkv);
         let (c, _, _) =
             parse_(args("--state s --scratch t --optical --keydb keys/keydb.cfg --keydb keys/more.cfg --makemkv bin/makemkvcon --makemkv-registered"))
                 .unwrap()
@@ -477,7 +496,7 @@ mod tests {
             Some(ConfigError::TooMany { origin: Origin::Flag(Flag::Keydb), most: MAX_OWN_KEY_FILES })
         );
         let (c, _, _) = parse_(args("--state s --scratch t --optical-fake fixture")).unwrap().unwrap();
-        assert!(!c.optical.enabled);
+        assert_eq!(c.optical.reading, DiscReading::WhereADriveIs);
         assert_eq!(c.optical.fake, Some(PathBuf::from("fixture")));
         assert!(c.optical.fake_readers.is_none());
     }
@@ -537,13 +556,15 @@ mod tests {
     }
 
     #[test]
-    fn a_stdio_worker_reads_discs_only_when_switched_on() {
+    fn a_stdio_worker_takes_the_choice_of_disc_reading_too() {
         let (c, _, mode) = parse_(args("--link-stdio --core-fingerprint abc --scratch t")).unwrap().unwrap();
         assert_eq!(mode, Mode::Stdio { core: "abc".into() });
-        assert!(!c.optical.enabled);
+        assert_eq!(c.optical.reading, DiscReading::WhereADriveIs);
+        let (c, _, _) = parse_(args("--link-stdio --core-fingerprint abc --scratch t --no-optical")).unwrap().unwrap();
+        assert_eq!(c.optical.reading, DiscReading::Off);
         let (c, _, mode) = parse_(args("--link-stdio --core-fingerprint abc --scratch t --optical")).unwrap().unwrap();
         assert_eq!(mode, Mode::Stdio { core: "abc".into() });
-        assert!(c.optical.enabled);
+        assert_eq!(c.optical.reading, DiscReading::On);
         assert!(c.optical.drives.is_empty() && c.optical.keydb.is_empty() && c.optical.makemkv.is_none());
     }
 
@@ -629,10 +650,12 @@ mod tests {
             ("--log-level trace", "log_level = 'trace'"),
             ("--log-file worker.log", "log_file = 'worker.log'"),
             ("--optical", "optical.enabled = true"),
+            ("--no-optical", "optical.enabled = false"),
             ("--optical-drive a --optical-drive b", "optical.drives = ['a', 'b']"),
             ("--keydb a.cfg --keydb b.cfg", "optical.key_files = ['a.cfg', 'b.cfg']"),
             ("--makemkv bin/makemkvcon", "optical.makemkv = 'bin/makemkvcon'"),
             ("--makemkv-registered", "optical.makemkv_registered = true"),
+            ("--no-makemkv", "optical.use_makemkv = false"),
         ] {
             // The two required folders, unless they are what is tested.
             let folders = |skip: &str| ["--state s", "--scratch t"].into_iter().filter(|f| f.split(' ').next() != Some(skip)).collect::<Vec<_>>().join(" ");
@@ -667,7 +690,7 @@ key_files = ['a.cfg', 'b.cfg']
         assert!(search && mode == Mode::Dial, "the file alone starts a worker");
         assert_eq!((c.state, c.scratch), (PathBuf::from("s"), PathBuf::from("t")));
         assert_eq!((c.name.as_deref(), c.cache_units), (Some("from-file"), 512));
-        assert!(c.nice && !c.optical.enabled, "what the file does not say is the default");
+        assert!(c.nice && c.optical.reading == DiscReading::WhereADriveIs, "what the file does not say is the default");
         // Wherever on the line the file is named.
         a.splice(0..0, args("--name by-flag --optical-drive c"));
         a.extend(args("--cache-mib 1 --keydb c.cfg --scratch u"));
@@ -677,6 +700,21 @@ key_files = ['a.cfg', 'b.cfg']
         assert_eq!(c.optical.keydb, [PathBuf::from("c.cfg")]);
         assert_eq!((c.scratch_label.as_deref(), c.local_log_level), (Some("kept"), scryer_transcode_link::log::Level::Debug));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file written when disc reading was off unless switched on, and
+    /// MakeMKV's registration was stated by hand: what it says is kept.
+    #[test]
+    fn an_older_file_keeps_what_it_says() {
+        for (enabled, reading) in [(true, DiscReading::On), (false, DiscReading::Off)] {
+            for registered in [true, false] {
+                let text = format!("version = 1\nstate = 's'\nscratch.path = 't'\n[optical]\nenabled = {enabled}\nmakemkv_registered = {registered}\n");
+                let (dir, a) = with_file("cli-config-older", &text);
+                let (c, _, _) = parse_(a).unwrap().unwrap();
+                assert_eq!((c.optical.reading, c.optical.makemkv_registered, c.optical.no_makemkv), (reading, registered, false));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     #[test]

@@ -64,6 +64,7 @@ fn spec(kind: PassKind) -> PassSpec {
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -85,7 +86,17 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, run: u32, spec: PassSpec) -> Push {
-    Push::Pass { menu_language: None, title: None, job: job.into(), run, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+    Push::Pass {
+        menu_language: None,
+        early_previews: false,
+        title: None,
+        job: job.into(),
+        run,
+        keep_from: None,
+        mapped: None,
+        resume: None,
+        spec: Box::new(spec),
+    }
 }
 
 /// Every upload of `job` until its report.
@@ -169,7 +180,7 @@ async fn a_disc_is_checked_in_keyed_listed_read_previewed_and_ejected() {
     let scratch = dir.join("scratch");
     let ffmpeg = ffmpeg_under_test().filter(|_| can_preview).map_or_else(|| disc_ffmpeg(&dir), |real| disc_ffmpeg_of(&dir, &real));
     let mut cfg = WorkerConfig::new(dir.join("state"), scratch.clone(), ffmpeg);
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;

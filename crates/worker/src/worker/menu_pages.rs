@@ -25,8 +25,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use mediaprobe::{DiscFolder, DiscFolderEntry, DiscMenu, DiscMenuStatus, DiscMetadata, DiscSelection, ProbeOptions, probe_disc_folder};
 use scryer_transcode_command::menu_frames::{FrameMatrix, MenuFrameRead, translate_menu_frame};
 use scryer_transcode_command::menu_text::{MAX_MENU_FRAME_MS, MAX_MENU_FRAMES, MAX_MENU_PICTURES, MenuArea, MenuFrame, MenuLanguage, MenuText, Reel, Rgba};
-use scryer_transcode_command::{Source, Tonemap, TonemapSource};
+use scryer_transcode_command::{InputVideoCodec, Source, SourceFormat, Stills, Tonemap, TonemapSource, translate_sample};
 use scryer_transcode_link::checkin::ProbeFailure;
+use scryer_transcode_link::early_previews::{EarlyPreviewFault, STILL_WIDTH};
 use scryer_transcode_link::menu_clips::MENU_WORK_BOUND;
 use scryer_transcode_link::menu_pages::{MenuPagesFault, MenuPagesSource, MenuPagesState, NoPage};
 use scryer_transcode_link::navigation_fault::{IoFault, IoFaultKind, NavigationFault, NavigationFaultKind};
@@ -37,12 +38,13 @@ use scryer_transcode_menu::dvd_walk::{Bound, Outcome, Walked, walk};
 use scryer_transcode_menu::{ColourMatrix, MenuRect, Picture};
 use scryer_transcode_optical::io_fault;
 use scryer_transcode_optical::menu::read_menu;
+use scryer_transcode_optical::menu_clips::samples::SampleStream;
 
 use super::*;
 
 pub(super) const LOG: &str = "worker::optical::menu_pages";
-/// How long one page's frame may take.
-const FRAME_BOUND: Duration = Duration::from_secs(30);
+/// How long one page's frame, or one early preview's still, may take.
+pub(super) const FRAME_BOUND: Duration = Duration::from_secs(30);
 /// How long all the pages' frames may take. What is past it is not decoded,
 /// and those pages come without their frame.
 const FRAMES_BOUND: Duration = Duration::from_secs(300);
@@ -116,6 +118,28 @@ pub(super) struct Tools {
     conversions: Vec<probe::DeviceConversion>,
 }
 
+/// A pass over the file `source`, as it is.
+fn over(source: Source, kind: PassKind) -> guard::PassSpec {
+    guard::PassSpec {
+        source: Some(source),
+        threads: None,
+        video: None,
+        tracks: vec![],
+        attachments: false,
+        covers: false,
+        kind,
+        audio_arguments: vec![],
+        length_us: None,
+        disc_read: None,
+        title_read: None,
+        range_read: None,
+        stills: None,
+        preview_clip: None,
+        menu_text: None,
+        compare: None,
+    }
+}
+
 impl Tools {
     fn context<'a>(&'a self, path: &'a str, filters: Option<&'a [String]>) -> PassContext<'a> {
         PassContext {
@@ -152,26 +176,43 @@ impl Tools {
     /// file at `path`.
     pub(super) async fn text(&self, path: &Path, text: MenuText, cancel: &CancellationToken, bound: Duration) -> Result<Vec<PictureText>, Measured> {
         let path = path.to_str().ok_or(Measured::Failed(ProbeFailure::SpawnFailed))?;
-        let spec = guard::PassSpec {
-            source: Some(Source { format: Reel::FORMAT, seek_cs: 0, probe: None, video_codec: None }),
-            threads: None,
-            video: None,
-            tracks: vec![],
-            attachments: false,
-            covers: false,
-            kind: PassKind::MenuText,
-            audio_arguments: vec![],
-            length_us: None,
-            disc_read: None,
-            title_read: None,
-            stills: None,
-            preview_clip: None,
-            menu_text: Some(text),
-            compare: None,
-        };
+        let reel = Source { format: Reel::FORMAT, seek_cs: 0, probe: None, video_codec: None };
+        let spec = guard::PassSpec { menu_text: Some(text), ..over(reel, PassKind::MenuText) };
         let dialect = Dialect::for_build(self.release, Platform::this_build().os).map_err(Measured::Refused)?;
         let filters = self.filters.as_ref().map(|listed| probe::pass_filters(listed, &dialect, &spec, &self.conversions));
         read_menu_text(&self.ffmpeg, &spec, &self.context(path, filters.as_deref()), self.muxers.as_deref(), None, cancel, bound).await
+    }
+
+    /// The first picture of the piece of a title in the file at `path`, left
+    /// in the folder `into` as a preview sheet's still is
+    /// ([`scryer_transcode_command::still_file`]`(0)`).
+    pub(super) async fn sample(
+        &self,
+        path: &Path,
+        into: &Path,
+        stream: SampleStream,
+        tonemap: Option<Tonemap>,
+        cancel: &CancellationToken,
+        by: tokio::time::Instant,
+    ) -> Result<(), EarlyPreviewFault> {
+        use EarlyPreviewFault as Fault;
+        // ffmpeg runs in another folder. An argument of its is text.
+        let path = std::path::absolute(path).map_err(|_| Fault::HelperFailed)?;
+        let path = path.to_str().ok_or(Fault::HelperFailed)?;
+        let (format, video_codec) = match stream {
+            SampleStream::Transport => (SourceFormat::Mpegts, None),
+            SampleStream::Program => (SourceFormat::Mpeg, Some(InputVideoCodec::Mpeg2video)),
+        };
+        let stills = Stills { frames: vec![0], tile: None, width: Some(STILL_WIDTH), tonemap };
+        let spec = guard::PassSpec { stills: Some(stills), ..over(Source { format, seek_cs: 0, probe: None, video_codec }, PassKind::Stills) };
+        let dialect = Dialect::for_build(self.release, Platform::this_build().os).map_err(|_| Fault::NotSupported)?;
+        let filters = self.filters.as_ref().map(|listed| probe::pass_filters(listed, &dialect, &spec, &self.conversions));
+        let command = translate_sample(&spec, &dialect, &self.context(path, filters.as_deref()), self.muxers.as_deref()).map_err(|_| Fault::NotSupported)?;
+        probe::made_in(&self.ffmpeg, &command.argv, into, cancel, by).await.map_err(|ended| match ended {
+            probe::FieldReadStop::Cancelled => Fault::Stopped,
+            probe::FieldReadStop::OutOfTime => Fault::TimedOut,
+            probe::FieldReadStop::Failed(_) => Fault::NotDecoded,
+        })
     }
 }
 
@@ -289,6 +330,11 @@ impl Decoder<'_> {
         }
         self.tonemaps.get(name).copied().flatten().map(|source| Tonemap { source, peak_nits: None })
     }
+}
+
+/// How the video in the file at `path` is mapped to SDR, if it has to be.
+pub(super) fn tonemap_of(path: &Path) -> Option<Tonemap> {
+    transfer(path).map(|source| Tonemap { source, peak_nits: None })
 }
 
 /// The HDR transfer of the video in the file at `path`; none when it has

@@ -580,7 +580,9 @@ impl Handler for Core {
             drives: vec![],
             menu_clips: false,
             menu_pages: false,
+            early_previews: false,
             hold_reads: false,
+            clip_ranges: false,
             title_builds: None,
         };
         let ffmpeg = Ffmpeg { found: true, fork: Some(ForkLevel::DISC_AND_MENU_WORK), ..Ffmpeg::missing(FfmpegSource::Bundled) };

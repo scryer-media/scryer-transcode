@@ -1,6 +1,6 @@
 use scryer_transcode_command::{
-    DiscFile, MAX_DISC_NUMBER, MAX_READ_TITLES, MAX_TITLE_CLIPS, MAX_TITLE_READ_BYTES, PassKind, PassSpec, ReaderKind, Source, SourceFormat, TitleRead,
-    TitleRequest, TitleSource, Tonemap, TonemapSource, codes,
+    CLIP_UNIT, ClipRange, DiscFile, MAX_CLIP_RANGES, MAX_DISC_NUMBER, MAX_READ_TITLES, MAX_TITLE_CLIPS, MAX_TITLE_READ_BYTES, PassKind, PassSpec, RangeRead,
+    ReaderKind, Source, SourceFormat, TitleRead, TitleRequest, TitleSource, Tonemap, TonemapSource, codes,
 };
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ fn only_drive_passes_omit_the_file_source() {
     let scan = pass(json!({"kind":"disc_title_scan"}));
     valid_roundtrip(&scan);
     assert!(scan.kind.is_drive());
-    for kind in ["transcode", "remux", "compare", "stills", "preview_clip", "disc_read", "disc_title_read", "future"] {
+    for kind in ["transcode", "remux", "compare", "stills", "preview_clip", "disc_read", "disc_title_read", "disc_range_read", "future"] {
         assert!(pass(json!({"kind":kind})).validate().is_err());
     }
 }
@@ -113,6 +113,68 @@ fn a_title_read_names_bounded_distinct_titles_by_source_and_clips() {
     let later = pass(json!({"kind":"disc_title_read","title_read":{"titles":[{"source":{"kind":"later","number":1},"clips":[1],"max_bytes":1}]}}));
     assert_eq!(later.title_read.as_ref().unwrap().titles[0].source, TitleSource::Unknown);
     assert!(later.validate().is_err());
+}
+
+/// Units of a clip 100 units long.
+fn part(clip: u32, start: u64, end: u64) -> ClipRange {
+    ClipRange { path: format!("BDMV/STREAM/{clip:05}.m2ts"), clip_length: 100 * CLIP_UNIT, offset: start, length: end - start }
+}
+
+#[test]
+fn a_range_read_is_of_whole_units_and_shares_those_two_parts_need() {
+    let u = CLIP_UNIT;
+    let files = |ranges: Vec<ClipRange>| {
+        let files = RangeRead { ranges }.merged().unwrap();
+        files.into_iter().map(|f| (f.path, f.offset / u, f.length / u)).collect::<Vec<_>>()
+    };
+    let name = |clip: u32| format!("BDMV/STREAM/{clip:05}.m2ts");
+    // One play item of a clip that holds several.
+    assert_eq!(files(vec![part(1, 10 * u + 192, 20 * u - 192)]), [(name(1), 10, 10)]);
+    // Two that share a unit, two that only touch, and one apart, in any order.
+    assert_eq!(files(vec![part(1, 20 * u - 192, 30 * u), part(1, 10 * u, 20 * u - 192)]), [(name(1), 10, 20)]);
+    assert_eq!(files(vec![part(1, 5 * u, 6 * u), part(1, 4 * u, 5 * u)]), [(name(1), 4, 2)]);
+    assert_eq!(
+        files(vec![part(2, 0, u), part(1, 50 * u, 60 * u), part(1, 0, u), part(1, 55 * u, 56 * u)]),
+        [(name(1), 0, 1), (name(1), 50, 10), (name(2), 0, 1)]
+    );
+    // The same part twice is read once.
+    assert_eq!(files(vec![part(1, 0, 1); 2]), [(name(1), 0, 1)]);
+    let file = &RangeRead { ranges: vec![part(1, 10 * u + 192, 20 * u)] }.merged().unwrap()[0];
+    assert_eq!(file.position("bdmv/stream/00001.M2TS", 10 * u + 192), Some(192));
+    assert_eq!([file.position(&name(1), 10 * u - 1), file.position(&name(1), 20 * u), file.position(&name(2), 10 * u)], [None; 3]);
+}
+
+#[test]
+fn a_range_read_names_bounded_parts_of_numbered_clips() {
+    let read = pass(json!({"kind":"disc_range_read","range_read":{"ranges":[
+        {"path":"BDMV/STREAM/00001.m2ts","clip_length":614400,"offset":192,"length":7000}]}}));
+    valid_roundtrip(&read);
+    assert!(read.kind.is_drive());
+    let bounds = |f: &dyn Fn(&mut Vec<ClipRange>)| {
+        let mut bad = read.clone();
+        f(&mut bad.range_read.as_mut().unwrap().ranges);
+        assert_eq!(bad.validate().unwrap_err().code, codes::BOUNDS);
+    };
+    bounds(&|r| r.clear());
+    bounds(&|r| *r = vec![r[0].clone(); MAX_CLIP_RANGES + 1]);
+    bounds(&|r| r[0].length = 0);
+    bounds(&|r| r[0].offset = 614_400);
+    bounds(&|r| r[0].length = 614_400);
+    bounds(&|r| r[0].offset = u64::MAX);
+    bounds(&|r| r[0].length = u64::MAX);
+    // The last unit is not whole.
+    bounds(&|r| (r[0].clip_length, r[0].offset) = (614_401, 614_400));
+    bounds(&|r| r[0] = ClipRange { clip_length: u64::MAX - u64::MAX % CLIP_UNIT, offset: 0, length: MAX_TITLE_READ_BYTES + 1, ..r[0].clone() });
+    bounds(&|r| r.push(ClipRange { clip_length: 614_400 + CLIP_UNIT, ..r[0].clone() }));
+    bounds(&|r| r.push(ClipRange { path: "BDMV/STREAM/00001.M2TS".into(), ..r[0].clone() }));
+    for path in
+        ["VIDEO_TS/VTS_01_1.VOB", "BDMV/STREAM/x.m2ts", "BDMV/STREAM/000001.m2ts", "BDMV/STREAM/+0001.m2ts", "BDMV/STREAM/SSIF/00001.m2ts", "00001.m2ts", ""]
+    {
+        bounds(&|r| r[0].path = path.into());
+    }
+    let mut misplaced = read.clone();
+    misplaced.kind = PassKind::DiscTitleScan;
+    assert!(misplaced.validate().is_err());
 }
 
 #[test]

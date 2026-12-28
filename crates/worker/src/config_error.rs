@@ -33,10 +33,12 @@ pub enum Flag {
     CoreFingerprint,
     ControlStdio,
     Optical,
+    NoOptical,
     OpticalDrive,
     Keydb,
     Makemkv,
     MakemkvRegistered,
+    NoMakemkv,
     MakemkvKeyFile,
     OpticalKeepMenu,
     #[cfg(any(test, feature = "optical-fake"))]
@@ -69,10 +71,12 @@ impl Flag {
         Self::CoreFingerprint,
         Self::ControlStdio,
         Self::Optical,
+        Self::NoOptical,
         Self::OpticalDrive,
         Self::Keydb,
         Self::Makemkv,
         Self::MakemkvRegistered,
+        Self::NoMakemkv,
         Self::MakemkvKeyFile,
         Self::OpticalKeepMenu,
         #[cfg(any(test, feature = "optical-fake"))]
@@ -106,10 +110,12 @@ impl Flag {
             Self::CoreFingerprint => "--core-fingerprint",
             Self::ControlStdio => "--control-stdio",
             Self::Optical => "--optical",
+            Self::NoOptical => "--no-optical",
             Self::OpticalDrive => "--optical-drive",
             Self::Keydb => "--keydb",
             Self::Makemkv => "--makemkv",
             Self::MakemkvRegistered => "--makemkv-registered",
+            Self::NoMakemkv => "--no-makemkv",
             Self::MakemkvKeyFile => "--makemkv-key-file",
             Self::OpticalKeepMenu => "--optical-keep-menu",
             #[cfg(any(test, feature = "optical-fake"))]
@@ -149,6 +155,7 @@ pub enum Key {
     OpticalKeyFiles,
     OpticalMakemkv,
     OpticalMakemkvRegistered,
+    OpticalUseMakemkv,
 }
 
 impl Key {
@@ -172,6 +179,7 @@ impl Key {
         Self::OpticalKeyFiles,
         Self::OpticalMakemkv,
         Self::OpticalMakemkvRegistered,
+        Self::OpticalUseMakemkv,
     ];
 
     /// The key with its table, as TOML writes it dotted.
@@ -196,6 +204,7 @@ impl Key {
             Self::OpticalKeyFiles => "optical.key_files",
             Self::OpticalMakemkv => "optical.makemkv",
             Self::OpticalMakemkvRegistered => "optical.makemkv_registered",
+            Self::OpticalUseMakemkv => "optical.use_makemkv",
         }
     }
 

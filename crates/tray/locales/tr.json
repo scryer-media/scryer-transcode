@@ -40,6 +40,8 @@
   "clock": "Bu bilgisayarın saati Scryer'ınkiyle uyuşmuyor.",
   "source_guard": "Kaynak dosyalar bu bilgisayarda korunamıyor.",
   "drive_trouble": "Bir disk sürücüsü okunamıyor.",
+  "drive_not_allowed": "Disk erişimine izin verilmedi. Sistem Ayarları > Gizlilik ve Güvenlik > Dosyalar ve Klasörler bölümünde Scryer Transcode için izin verin.",
+  "drive_no_rights": "Bu hesabın disk sürücüsünü açma izni yok.",
   "problem": "Bildirilen sorun: {{code}}",
   "settings_broken": "Ayar dosyası worker.toml bir hata içeriyor. Yeri günlükte yazıyor.",
   "data_folder": "Uygulamanın veri klasörü kullanılamıyor.",

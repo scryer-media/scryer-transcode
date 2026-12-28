@@ -93,6 +93,7 @@ fn spec(kind: PassKind, title_read: Option<TitleRead>) -> PassSpec {
         length_us: None,
         disc_read: None,
         title_read,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: None,
@@ -114,12 +115,23 @@ fn drive_job(id: &str, source: DriveSource) -> Push {
 }
 
 fn pass(job: &str, spec: PassSpec) -> Push {
-    Push::Pass { menu_language: None, title: None, job: job.into(), run: 1, keep_from: None, mapped: None, resume: None, spec: Box::new(spec) }
+    Push::Pass {
+        menu_language: None,
+        early_previews: false,
+        title: None,
+        job: job.into(),
+        run: 1,
+        keep_from: None,
+        mapped: None,
+        resume: None,
+        spec: Box::new(spec),
+    }
 }
 
 fn resumed(job: &str, spec: PassSpec) -> Push {
     Push::Pass {
         menu_language: None,
+        early_previews: false,
         title: None,
         job: job.into(),
         run: 1,
@@ -186,7 +198,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
 
     let core = TestCore::start().await.unwrap();
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), disc_ffmpeg(dir));
-    cfg.optical.enabled = true;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::MakeMkv)]);
     cfg.optical.fake_title_reader = Some(MakeMkv { executable: exe, home: Some(home), stated_registered: true, keyed: KeyHome::default() });

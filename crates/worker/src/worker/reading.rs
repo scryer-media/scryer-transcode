@@ -8,7 +8,9 @@
 //! the core holds of it was checked there.
 //!
 //! A title is read alone, and leaves this worker's disk as soon as the core
-//! has accepted it, so a pass needs room for one title at a time. A whole-disc
+//! has accepted it, so a pass needs room for one title at a time. A part of a
+//! clip ([`super::ranges`]) leaves it as soon, but the next is read meanwhile. A
+//! whole-disc
 //! reader reads every file whatever is missing, so its files stay until all of
 //! them are accepted. When some are missing it reads the whole disc again, and
 //! the files kept are compared with what it then reads ([`super::read`]).
@@ -36,7 +38,7 @@ use scryer_transcode_optical::reader::format_of;
 use super::kept::{Compared, Damage, KeptCopy, KeptError, KeptFile, NotTaken, Standing, take_in};
 use super::why::{Fault, Why};
 use crate::client::{SendError, Sending, Tally, UploadError};
-use scryer_transcode_command::ReaderKind;
+use scryer_transcode_command::{RangeRead, ReaderKind};
 
 /// Why a kept file did not reach the core.
 pub(super) enum Unsent {
@@ -106,6 +108,11 @@ impl Reading {
     /// The core asked for the menu's files ahead of the rest.
     pub fn menu_first(&self) -> bool {
         self.menu_first
+    }
+
+    /// The read stays with this worker: its files are not removed.
+    pub fn stays(&self) -> bool {
+        self.hold
     }
 
     /// The read's own folder.
@@ -323,15 +330,18 @@ impl Worker {
         };
         // A file fits its request by its length, and its reader is one the
         // pass may use.
-        let (of, usable) = match (&spec.disc_read, &spec.title_read) {
-            (Some(read), _) => (read.files.len(), copy.reader().is_some_and(|r| read.readers.contains(&r))),
-            (None, Some(read)) => (read.titles.len(), true),
-            (None, None) => return Err(PassEnd::PassRefused),
+        let ranges = spec.range_read.as_ref().and_then(RangeRead::merged);
+        let (of, usable) = match (&spec.disc_read, &spec.title_read, &ranges) {
+            (Some(read), _, _) => (read.files.len(), copy.reader().is_some_and(|r| read.readers.contains(&r))),
+            (None, Some(read), _) => (read.titles.len(), true),
+            (None, None, Some(files)) => (files.len(), true),
+            (None, None, None) => return Err(PassEnd::PassRefused),
         };
-        let fits = |index: u32, size: u64| match (&spec.disc_read, &spec.title_read) {
-            (Some(read), _) => read.files.get(index as usize).is_some_and(|f| f.length == size),
-            (None, Some(read)) => read.titles.get(index as usize).is_some_and(|t| size <= t.max_bytes),
-            (None, None) => false,
+        let fits = |index: u32, size: u64| match (&spec.disc_read, &spec.title_read, &ranges) {
+            (Some(read), _, _) => read.files.get(index as usize).is_some_and(|f| f.length == size),
+            (None, Some(read), _) => read.titles.get(index as usize).is_some_and(|t| size <= t.max_bytes),
+            (None, None, Some(files)) => files.get(index as usize).is_some_and(|f| f.length == size),
+            (None, None, None) => false,
         };
         let unfit: Vec<u32> = copy.files().iter().filter(|(i, f)| !usable || !fits(**i, f.size)).map(|(i, _)| *i).collect();
         let title_video = match &spec.disc_read {
@@ -355,7 +365,7 @@ impl Worker {
             accepted: BTreeMap::new(),
             unverified: false,
             read: false,
-            one_by_one: spec.title_read.is_some(),
+            one_by_one: spec.title_read.is_some() || spec.range_read.is_some(),
             menu_first: resume.menu_first,
             hold: resume.hold,
             title_video,

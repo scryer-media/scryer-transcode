@@ -7,7 +7,7 @@ use std::time::Duration;
 use scryer_desktop_shell::autostart::{self, Autostart};
 use scryer_desktop_shell::relaunch;
 use scryer_desktop_shell::ui::{App, Event, MenuEntry, Question, Shell, Waker};
-use scryer_transcode_link::checkin::ReaderMissing;
+use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, RefusalCode, WorkerState};
 
 use crate::TITLE;
@@ -18,7 +18,7 @@ use crate::page::{CodeView, DetectedView, Fact, FromPage, MakemkvView, NearbyVie
 use crate::pairing::{self, Address, Ask, Attempt, Refused};
 use crate::policy::{self, Hands, Step};
 use crate::profile::{Desktop, Log, Profile, UpdateMode};
-use crate::status::{Failure, Status};
+use crate::status::{Failure, Status, drive_denied};
 use crate::update::{self, NotHere, Offer, Order, Standing, Trouble, Unseen, Updater};
 use crate::words::{Words, fill, size};
 
@@ -573,6 +573,7 @@ impl Tray {
             nearby: self.search.look().map(|look| NearbyView { looking: look.state() == discovery::State::Looking, found: look.found() }),
             scryer_here: self.scryer_here,
             settings: now.settings.as_ref().map(|s| Shown::of(s, self.profile.dir())),
+            optical_on: now.worker.as_ref().is_some_and(|s| s.optical_on),
             reading: now.settings_read,
             save: went(&now.save),
             restart_needed: now.restart_needed,
@@ -586,6 +587,7 @@ impl Tray {
             key: went(&now.key),
             key_taken: key.is_some_and(|k| k.taken),
             key_held: key.is_some_and(|k| k.held),
+            ask_registered: key.is_some_and(|k| !k.taken),
             update_mode: self.desktop.update,
             update: self.update_view(),
             detected: self.detected(),
@@ -651,14 +653,26 @@ impl Tray {
         match &worker.optical {
             Some(optical) => {
                 let drives: Vec<&str> = optical.drives.iter().map(|d| d.id.as_str()).collect();
-                fact(&w.drives, if drives.is_empty() { w.none_found.clone() } else { drives.join(", ") });
+                let mut text = if drives.is_empty() { w.none_found.clone() } else { drives.join(", ") };
+                if optical.drives.iter().any(|d| d.state == DriveState::PermissionDenied) {
+                    text.push_str(". ");
+                    text.push_str(drive_denied(w));
+                }
+                fact(&w.drives, text);
                 if let Some(makemkv) = &optical.makemkv {
                     fact("MakeMKV", self.makemkv(makemkv).text);
                 }
             }
             None => {
-                let off = self.now.settings.as_ref().is_some_and(|s| s.optical_enabled != Some(true));
-                fact(&w.drives, if off { &w.discs_off } else { &w.not_checked }.clone());
+                let chosen = self.now.settings.as_ref().and_then(|s| s.optical_enabled);
+                let text = match (worker.optical_on, chosen) {
+                    (false, Some(false)) => &w.discs_off,
+                    // It looked for one when it started.
+                    (false, None) => &w.none_found,
+                    // The choice waits for a restart, or the look is not over.
+                    (false, Some(true)) | (true, _) => &w.not_checked,
+                };
+                fact(&w.drives, text.clone());
             }
         }
         DetectedView::Found(facts)

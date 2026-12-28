@@ -27,7 +27,8 @@ words! {
     starting, probing, not_connected, connecting, connecting_to, ready, working, paused, draining, drained, attention, refused, stopping, stopped,
     crashed, unknown,
     // What needs a person.
-    scratch_not_writable, scratch_low, ffmpeg_missing, ffmpeg_old, no_encoder, no_hardware, clock, source_guard, drive_trouble, problem,
+    scratch_not_writable, scratch_low, ffmpeg_missing, ffmpeg_old, no_encoder, no_hardware, clock, source_guard, drive_trouble, drive_not_allowed, drive_no_rights,
+    problem,
     settings_broken, data_folder, scratch_unusable, scratch_in_use, worker_missing, worker_blocked, incompatible, ended_with,
     // Why Scryer was not reached, or said no.
     approval_lapsed, removed, not_expected, app_too_old, scryer_too_old, unreachable, scryer_busy, link_failed,

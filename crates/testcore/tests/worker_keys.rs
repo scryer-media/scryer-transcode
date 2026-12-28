@@ -47,7 +47,7 @@ async fn worker(core: &TestCore, dir: &Path, optical: bool) -> (CancellationToke
     let slot = dir.join("slot");
     fs::create_dir_all(&slot).unwrap();
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
-    cfg.optical.enabled = optical;
+    cfg.optical.reading = scryer_transcode_worker::config::DiscReading::of(Some(optical));
     cfg.optical.fake = Some(slot);
     cfg.core = Some(core.addr.to_string());
     cfg.enrol = Some(core.enrolment());

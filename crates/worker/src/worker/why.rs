@@ -8,6 +8,7 @@ use std::io;
 
 use scryer_transcode_command::ReaderKind;
 use scryer_transcode_link::checkin::DriveState;
+use scryer_transcode_link::clip_ranges::RangeOutcome;
 use scryer_transcode_link::log::Level;
 use scryer_transcode_link::menu_clips::MenuClipsFault;
 use scryer_transcode_link::menu_pages::{MenuPagesState, NoPage};
@@ -192,6 +193,9 @@ pub(super) enum Why {
     /// Sectors a title plays failed their check in `count` of `of` files, the
     /// first of them `index`; the disc is to be read once more.
     SectorsBad { index: u32, count: usize, of: usize },
+    /// `count` of the `of` files of a read of clip ranges were not read, the
+    /// first of them `index`, for this.
+    Ranges { index: u32, outcome: RangeOutcome, count: usize, of: usize },
     /// The disc is not the job's any more; the reader had ended `before`.
     Disc { before: PassEnd },
     /// The title's MKV is, or by MakeMKV's estimate would be, over the cap.
@@ -240,6 +244,9 @@ impl fmt::Display for Why {
             }
             Self::SectorsBad { index, count, of } => {
                 write!(f, "sectors its titles play failed their check in {count} of {of} files, first listed file {index}; the disc is to be read once more")
+            }
+            Self::Ranges { index, outcome, count, of } => {
+                write!(f, "{count} of {of} parts of clips were not read, the first of them part {index}: {}", outcome.code())
             }
             Self::Disc { before } => write!(f, "the disc is no longer the one this job reads; the reader had ended {}", before.code()),
             Self::TooLarge { bytes, max, estimate: true } => write!(f, "MakeMKV estimates {bytes} bytes and at most {max} were asked for"),
@@ -309,6 +316,9 @@ impl Why {
             }
             Self::SectorsBad { index, count, of: all } => {
                 ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::Damaged) }
+            }
+            Self::Ranges { index, count, of: all, .. } => {
+                ReadCause { file: Some(*index), count: Some(counted(*count)), of: Some(counted(*all)), ..of(ReadCauseKind::RangesNotRead) }
             }
             Self::Disc { before } => ReadCause { before: Some(*before), ..of(ReadCauseKind::DiscNotHeld) },
             Self::TooLarge { bytes, max, estimate } => {
@@ -613,6 +623,10 @@ mod tests {
             (Why::Damage { known: 1, bytes: 4096, unknown: 2 }, ReadCause { count: Some(3), ..of(ReadCauseKind::Damaged) }),
             (Why::Unvouched { count: 2 }, ReadCause { count: Some(2), ..of(ReadCauseKind::Unvouched) }),
             (Why::SectorsBad { index: 3, count: 1, of: 4 }, ReadCause { file: Some(3), count: Some(1), of: Some(4), ..of(ReadCauseKind::Damaged) }),
+            (
+                Why::Ranges { index: 1, outcome: RangeOutcome::SyncLost, count: 2, of: 4 },
+                ReadCause { file: Some(1), count: Some(2), of: Some(4), ..of(ReadCauseKind::RangesNotRead) },
+            ),
             (Why::Disc { before: PassEnd::PassReaderFailed }, ReadCause { before: Some(PassEnd::PassReaderFailed), ..of(ReadCauseKind::DiscNotHeld) }),
             (
                 Why::TooLarge { bytes: 9, max: 8, estimate: true },

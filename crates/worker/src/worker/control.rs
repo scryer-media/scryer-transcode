@@ -380,6 +380,7 @@ impl Worker {
             },
             problems: t.problems.clone(),
             optical,
+            optical_on: self.inventory.is_some(),
             ffmpeg,
             makemkv_key: Some(makemkv_key),
             detected,

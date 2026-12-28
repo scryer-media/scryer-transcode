@@ -68,6 +68,7 @@ fn spec(menu_text: MenuText) -> PassSpec {
         length_us: None,
         disc_read: None,
         title_read: None,
+        range_read: None,
         stills: None,
         preview_clip: None,
         menu_text: Some(menu_text),
@@ -94,7 +95,17 @@ async fn read(core: &TestCore, job: &str, data: Vec<u8>, menu_text: MenuText) ->
     core.push(&push, &head).await.unwrap();
     core.wait_taken(LIMIT, job).await.expect("the job is held");
     core.push(
-        &Push::Pass { menu_language: None, title: None, job: job.into(), run: 0, spec: Box::new(spec(menu_text)), keep_from: None, mapped: None, resume: None },
+        &Push::Pass {
+            menu_language: None,
+            early_previews: false,
+            title: None,
+            job: job.into(),
+            run: 0,
+            spec: Box::new(spec(menu_text)),
+            keep_from: None,
+            mapped: None,
+            resume: None,
+        },
         &[],
     )
     .await

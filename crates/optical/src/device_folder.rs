@@ -60,13 +60,11 @@ impl<R: Read + Seek + 'static> DiscFolder for Folder<R> {
 /// read from the device. Where the system mounts the disc its navigation was
 /// taken from the volume, and the disc's fingerprint covers the letter case
 /// of the names there, which the device's reader does not keep.
-#[cfg(any(all(windows, target_pointer_width = "64"), test, all(feature = "optical-fake", unix)))]
 pub(crate) struct Mounted<R> {
     pub(crate) volume: crate::volume::Tree,
     pub(crate) disc: Folder<R>,
 }
 
-#[cfg(any(all(windows, target_pointer_width = "64"), test, all(feature = "optical-fake", unix)))]
 impl<R: Read + Seek + 'static> DiscFolder for Mounted<R> {
     fn list(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<DiscFile>, Unread> {
         self.volume.list(cancelled)

@@ -35,7 +35,12 @@
 //! them unscrambled, so they are read as they are: they need neither the
 //! library nor a registration, and come whatever became of the clips.
 //!
-//! What it fetches has the bytes a backup of the disc has, and is still
+//! After it, and whatever became of it, the same way brings the pieces of the
+//! disc's titles that its early previews are made from ([`samples`]), and,
+//! for a pass of its own, the parts of clips the chosen titles play
+//! ([`ranges`]): those are files of a read, and vouched for by the library.
+//!
+//! What it fetches for a menu has the bytes a backup of the disc has, and is still
 //! never one of a read's files: there is no read yet to give it to, a long
 //! clip is cut to its start, and a read's files are only what its own
 //! reader wrote and its end verified.
@@ -49,11 +54,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scryer_transcode_link::checkin::Registration;
+use scryer_transcode_link::clip_ranges::RangeOutcome;
+use scryer_transcode_link::early_previews::{EarlyPreviewFault, PREVIEWS_BOUND};
 use scryer_transcode_link::menu_clips::{FETCH_BOUND, FETCH_STEP_BOUND, MAX_CLIPS, MAX_MENU_FILES_BYTES, MenuClipsFault, SLOWEST_DRIVE};
 use scryer_transcode_link::menu_pages::{DiscLanguage, MenuPagesFault, NoPage};
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::navigation_fault::NavigationFault;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -62,12 +70,70 @@ use crate::reader::DriveTarget;
 use crate::reader::child::{Ran, Recording, reader_command, run_asked_to_end};
 use crate::reader::makemkv::{ImageRun, MakeMkv};
 
-#[cfg(any(target_os = "linux", all(windows, target_pointer_width = "64"), test))]
 mod device;
 pub mod helper;
+pub mod ranges;
+pub mod samples;
 
-/// Whether the helper runs on this system.
-const SUPPORTED: bool = cfg!(any(target_os = "linux", all(windows, target_pointer_width = "64")));
+use ranges::{RANGES_FOLDER, RangeEvents, RangeFile, RangeTime, RangesEnd, RangesRead};
+use samples::{SAMPLES_FOLDER, Sampled, SamplesEnd, Sampling, sampled};
+
+/// Whether this system has the helper's own needs of it ([`device`],
+/// [`crate::decrypt::started`]): every one MakeMKV is built for does.
+const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", all(windows, target_pointer_width = "64")));
+
+/// What differs from system to system in how MakeMKV is installed. Nothing
+/// else about it does here.
+struct Install {
+    /// The library's file name.
+    library: &'static str,
+    /// The library's folder, from the one `makemkvcon` is in.
+    folder: &'static str,
+    /// The library by name alone, where the system's loader has folders of
+    /// its own a package may have put it in.
+    searched: &'static [&'static str],
+    /// The system's programs, on the search path beside `makemkvcon`.
+    programs: &'static [&'static str],
+}
+
+impl Install {
+    const LINUX: Self = Self { library: "libmmbd.so.0", folder: "../lib", searched: &["libmmbd.so.0"], programs: &["/usr/bin", "/bin"] };
+    /// The app bundle: `Contents/MacOS` and `Contents/lib`.
+    const MACOS: Self = Self { library: "libmmbd_new.dylib", folder: "../lib", searched: &[], programs: &["/usr/bin", "/bin"] };
+    const WINDOWS: Self = Self { library: "libmmbd64.dll", folder: "", searched: &[], programs: &[] };
+    /// This system's.
+    const HERE: Self = if cfg!(windows) {
+        Self::WINDOWS
+    } else if cfg!(target_os = "macos") {
+        Self::MACOS
+    } else {
+        Self::LINUX
+    };
+
+    /// Where the library may be, by where its `makemkvcon` is: from the
+    /// folder that is in, and from the one a link to it leads to, as a
+    /// package manager makes. Only from a full path, and none where the
+    /// library could not be told the program ([`MAX_PROGRAM_PATH`]).
+    fn libraries(&self, makemkvcon: &Path) -> Vec<PathBuf> {
+        if makemkvcon.as_os_str().len() > MAX_PROGRAM_PATH {
+            return vec![];
+        }
+        let folder = makemkvcon.parent().filter(|folder| folder.is_absolute());
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        let linked = folder.and_then(|folder| real(makemkvcon).filter(|program| program.parent() != real(folder).as_deref()));
+        let linked = linked.as_deref().and_then(Path::parent);
+        let beside = folder.into_iter().chain(linked).map(|folder| folder.join(self.folder).join(self.library));
+        beside.chain(self.searched.iter().map(PathBuf::from)).collect()
+    }
+}
+
+/// The variable MakeMKV's library takes the path of the `makemkvcon` it
+/// starts from.
+const MAKEMKVCON: &str = "MAKEMKVCON";
+
+/// The longest path given in [`MAKEMKVCON`]: the library copies it to a
+/// place of about a kilobyte without looking at its length.
+const MAX_PROGRAM_PATH: usize = 1000;
 
 /// How long an image may stay as long as it is before it is given up. A drive
 /// tries a bad sector for up to a minute or so, and MakeMKV asks for it again
@@ -168,6 +234,9 @@ pub struct Wanted {
     /// Hears of a decrypted image, if one has to be written. It is called on
     /// the runtime and must not wait.
     pub image: Arc<dyn Fn(ImageStep) + Send + Sync>,
+    /// Leave a decrypted image that was made in the run's folder, for
+    /// [`MenuClipFetcher::sample`]. It goes with the folder.
+    pub keep_image: bool,
 }
 
 /// How MakeMKV's decrypted image of a DVD's start comes along.
@@ -284,6 +353,31 @@ pub trait MenuClipFetcher: Send + Sync {
     /// Ends within [`FETCH_BOUND`] and what stopping takes, and soon after
     /// `cancel`.
     fn fetch(&self, drive: &DriveTarget, wanted: Wanted, scratch: Scratch, cancel: CancellationToken) -> Fetch;
+
+    /// Read the samples of the titles of the disc with this `fingerprint`,
+    /// telling of each through `found` as it comes. It ends within
+    /// [`PREVIEWS_BOUND`] and what stopping takes, and soon after `cancel`;
+    /// `found` is dropped then. `scratch` is the folder a fetch had before it,
+    /// if there was one.
+    fn sample(&self, drive: &DriveTarget, fingerprint: [u8; 32], scratch: Scratch, found: mpsc::Sender<Sampled>, cancel: CancellationToken) -> Sampling;
+
+    /// Whether this can read parts of clips: MakeMKV's library is here and
+    /// may be used.
+    fn reads_ranges(&self) -> bool;
+
+    /// Read `files` of the disc with this `fingerprint` into
+    /// [`RANGES_FOLDER`] in `scratch`, telling of each through `events`. It ends
+    /// within [`ranges::time_for`] them and what stopping takes, and soon after
+    /// `cancel`; `events` is dropped then.
+    fn read_ranges(
+        &self,
+        drive: &DriveTarget,
+        fingerprint: [u8; 32],
+        files: Vec<RangeFile>,
+        scratch: Scratch,
+        events: RangeEvents,
+        cancel: CancellationToken,
+    ) -> RangesRead;
 }
 
 /// [`MenuClipFetcher`] with the installed MakeMKV and the helper.
@@ -298,34 +392,142 @@ impl MenuClipFetcher for LibraryFetcher {
     fn fetch(&self, drive: &DriveTarget, wanted: Wanted, scratch: Scratch, cancel: CancellationToken) -> Fetch {
         self.fetch_on(SUPPORTED, FETCH_STEP_BOUND, drive, wanted, scratch, cancel)
     }
+
+    fn sample(&self, drive: &DriveTarget, fingerprint: [u8; 32], scratch: Scratch, found: mpsc::Sender<Sampled>, cancel: CancellationToken) -> Sampling {
+        self.sample_on(SUPPORTED, PREVIEWS_BOUND, drive, fingerprint, scratch, (found, cancel))
+    }
+
+    fn reads_ranges(&self) -> bool {
+        self.reads_ranges_on(SUPPORTED)
+    }
+
+    fn read_ranges(
+        &self,
+        drive: &DriveTarget,
+        fingerprint: [u8; 32],
+        files: Vec<RangeFile>,
+        scratch: Scratch,
+        events: RangeEvents,
+        cancel: CancellationToken,
+    ) -> RangesRead {
+        self.read_ranges_on(SUPPORTED, RangeTime::of(&files), drive, fingerprint, (files, scratch), (events, cancel))
+    }
 }
 
 impl LibraryFetcher {
+    /// The folder of the installed MakeMKV's programs, the library's paths to
+    /// offer the helper, whether there is a registration, and the helper's
+    /// environment: the home a read would run with.
+    fn installed(&self) -> (Vec<PathBuf>, bool, Vec<(&'static str, PathBuf)>) {
+        // The rule a read goes by.
+        let (home, source) = self.makemkv.registration();
+        let registered = source != Registration::None;
+        let folder = self.makemkv.executable.parent().map(Path::to_path_buf).unwrap_or_default();
+        // Without a registration the library is not offered, and is missed
+        // only where a clip has to be decrypted.
+        let offered = if registered { Install::HERE.libraries(&self.makemkv.executable) } else { vec![] };
+        // The library starts `makemkvcon` itself: the one a read runs, by its
+        // variable, and by its name where that is all that is known of it.
+        let named = self.makemkv.executable.is_absolute().then(|| (MAKEMKVCON, self.makemkv.executable.clone()));
+        let path = std::env::join_paths(std::iter::once(folder.as_path()).chain(Install::HERE.programs.iter().map(Path::new))).unwrap_or_default();
+        let env = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).chain(named).collect();
+        (offered, registered, env)
+    }
+
+    /// The library is looked for where MakeMKV's own build puts it, by file
+    /// metadata only. One that only the system's loader finds is not
+    /// announced.
+    fn reads_ranges_on(&self, supported: bool) -> bool {
+        supported && self.installed().0.iter().any(|library| library.is_absolute() && library.is_file())
+    }
+
+    fn read_ranges_on(
+        &self,
+        supported: bool,
+        time: RangeTime,
+        drive: &DriveTarget,
+        fingerprint: [u8; 32],
+        (files, scratch): (Vec<RangeFile>, Scratch),
+        (events, cancel): (RangeEvents, CancellationToken),
+    ) -> RangesRead {
+        let (offered, registered, env) = self.installed();
+        let need = files.iter().map(|file| file.range.length).fold(0, u64::saturating_add);
+        let refused = if !supported {
+            Some(RangeOutcome::LibraryMissing)
+        } else if !registered {
+            Some(RangeOutcome::NoRegistration)
+        } else if need > scratch.room {
+            Some(RangeOutcome::NoRoom)
+        } else {
+            None
+        };
+        if let Some(outcome) = refused {
+            return Box::pin(async move { RangesEnd::of(outcome) });
+        }
+        let into = scratch.dir.join(RANGES_FOLDER);
+        let first: [OsString; 4] = [ranges::SUBCOMMAND.into(), drive.device.clone().into(), helper::hex(&fingerprint).into(), into.clone().into()];
+        let args: Vec<OsString> = first.into_iter().chain(offered.into_iter().map(OsString::from)).collect();
+        let (worker, drive) = (self.worker.clone(), drive.drive.clone());
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return RangesEnd::of(RangeOutcome::Stopped);
+            }
+            ranges::read(reader_command(&worker, &args, &env, true), Recording::of(&into, &drive), time, &into, files, events, &cancel).await
+        })
+    }
+
+    fn sample_on(
+        &self,
+        supported: bool,
+        bound: Duration,
+        drive: &DriveTarget,
+        fingerprint: [u8; 32],
+        scratch: Scratch,
+        (found, cancel): (mpsc::Sender<Sampled>, CancellationToken),
+    ) -> Sampling {
+        if !supported {
+            return Box::pin(async { SamplesEnd::of(EarlyPreviewFault::NotSupported) });
+        }
+        let (offered, registered, env) = self.installed();
+        let into = scratch.dir.join(SAMPLES_FOLDER);
+        let image = scratch.dir.join(IMAGE_FILE);
+        let first: [OsString; 6] = [
+            samples::SUBCOMMAND.into(),
+            drive.device.clone().into(),
+            helper::hex(&fingerprint).into(),
+            into.clone().into(),
+            image.into(),
+            scratch.room.to_string().into(),
+        ];
+        let args: Vec<OsString> = first.into_iter().chain(offered.into_iter().map(OsString::from)).collect();
+        let (worker, drive) = (self.worker.clone(), drive.drive.clone());
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return SamplesEnd::of(EarlyPreviewFault::Stopped);
+            }
+            let mut end = sampled(reader_command(&worker, &args, &env, true), Recording::of(&into, &drive), bound, &into, found, &cancel).await;
+            if end.ended == Some(EarlyPreviewFault::LibraryMissing) && !registered {
+                end.ended = Some(EarlyPreviewFault::NoRegistration);
+            }
+            end
+        })
+    }
+
     fn fetch_on(&self, supported: bool, floor: Duration, drive: &DriveTarget, wanted: Wanted, scratch: Scratch, cancel: CancellationToken) -> Fetch {
         if !supported {
             return Box::pin(async { Fetched::fault(MenuClipsFault::NotSupported) });
         }
-        // The rule a read goes by, and the home it would run with.
-        let (home, source) = self.makemkv.registration();
-        let registered = source != Registration::None;
+        let (offered, registered, env) = self.installed();
         let Scratch { dir, room } = scratch;
         let (into, image) = (dir.join(CLIPS_FOLDER), dir.join(IMAGE_FILE));
-        let folder = self.makemkv.executable.parent().map(Path::to_path_buf).unwrap_or_default();
-        let Wanted { fingerprint, language, image: step } = wanted;
+        let Wanted { fingerprint, language, image: step, keep_image } = wanted;
         let language = OsString::from(language.map_or(ANY_LANGUAGE.to_owned(), String::from));
         let first: [OsString; 5] =
             [helper::SUBCOMMAND.into(), drive.device.clone().into(), helper::hex(&fingerprint).into(), into.clone().into(), image.clone().into()];
-        // Without a registration the library is not offered, and is missed
-        // only where a clip has to be decrypted.
-        let offered = if registered { libraries(&folder) } else { vec![] };
         let args = move |room: u64| -> Vec<OsString> {
             let offered = offered.iter().map(OsString::from);
             first.iter().cloned().chain([OsString::from(room.to_string()), language.clone()]).chain(offered).collect()
         };
-        // The library starts `makemkvcon` by name, beside the one a read runs.
-        let system: &[&str] = if cfg!(windows) { &[] } else { &["/usr/bin", "/bin"] };
-        let path = std::env::join_paths(std::iter::once(folder.as_path()).chain(system.iter().map(Path::new))).unwrap_or_default();
-        let env: Vec<(&'static str, PathBuf)> = home.into_iter().map(|h| ("HOME", h)).chain([("PATH", PathBuf::from(path))]).collect();
         let (makemkv, worker, drive) = (self.makemkv.clone(), self.worker.clone(), drive.clone());
         Box::pin(async move {
             let time = FetchTime::start(floor);
@@ -353,6 +555,8 @@ impl LibraryFetcher {
                     (result, said)
                 };
                 said.push_str(&more);
+                // Without all of it, it is of no use to the samples either.
+                let kept = keep_image && started.is_ok();
                 result = match started {
                     Ok(()) => {
                         imaged = tokio::fs::metadata(&image).await.map_or(reach, |image| image.len());
@@ -364,7 +568,9 @@ impl LibraryFetcher {
                     }
                     Err(end) => Err(Unfetched::Ended(end)),
                 };
-                let _ = tokio::fs::remove_file(&image).await;
+                if !kept {
+                    let _ = tokio::fs::remove_file(&image).await;
+                }
             }
             let result = result.map_err(|end| match end {
                 Unfetched::Ended(FetchEnd::Fault(MenuClipsFault::LibraryMissing)) if !registered => FetchEnd::Fault(MenuClipsFault::NoRegistration),
@@ -377,12 +583,6 @@ impl LibraryFetcher {
             Fetched { result, java, told, said }
         })
     }
-}
-
-/// Where MakeMKV's library may be, its `makemkvcon` being in `folder`. On
-/// Windows both lie together, and the library is loaded from nowhere else.
-fn libraries(folder: &Path) -> Vec<PathBuf> {
-    if cfg!(windows) { vec![folder.join(helper::LIBRARY)] } else { vec![folder.join("../lib").join(helper::LIBRARY), helper::LIBRARY.into()] }
 }
 
 /// Why one run of the helper brought nothing.
@@ -568,7 +768,7 @@ fn digest(path: &Path, stop: &CancellationToken) -> Option<[u8; 32]> {
 }
 
 #[cfg(any(test, feature = "optical-fake"))]
-pub use fake::{FakeDisc, FakeMenuClips};
+pub use fake::{FakeDisc, FakeMenuClips, FakeRanges};
 
 #[cfg(any(test, feature = "optical-fake"))]
 mod fake {
@@ -596,6 +796,22 @@ mod fake {
         pub gate: Option<FakeGate>,
         /// How many fetches were started.
         pub runs: Arc<AtomicU64>,
+        /// Rung once this many samples were told of, and then waited for.
+        pub sample_gate: Option<(usize, FakeGate)>,
+        /// Reads parts of clips, which it cannot without.
+        pub ranges: Option<FakeRanges>,
+    }
+
+    /// How the test fetcher reads parts of clips: by the helper's own code,
+    /// from an image of the drive's folder with its clips clear.
+    #[derive(Debug, Clone, Default)]
+    pub struct FakeRanges {
+        /// The units it says it could not decrypt, by clip and place.
+        pub refused: Vec<(u32, u64)>,
+        /// Rung once this many files were told of, and then waited for.
+        pub gate: Option<(usize, FakeGate)>,
+        /// Every unit it was given, by clip and place.
+        pub given: Arc<std::sync::Mutex<Vec<(u32, u64)>>>,
     }
 
     /// How a synthetic disc has its menu.
@@ -622,6 +838,102 @@ mod fake {
                 }
                 fetched
             })
+        }
+
+        /// From an image of the drive's folder, by the helper's own code.
+        fn sample(&self, drive: &DriveTarget, fingerprint: [u8; 32], scratch: Scratch, found: mpsc::Sender<Sampled>, cancel: CancellationToken) -> Sampling {
+            #[cfg(unix)]
+            {
+                let (gate, root, into) = (self.sample_gate.clone(), drive.device.clone(), scratch.dir.join(SAMPLES_FOLDER));
+                let on = tokio::runtime::Handle::current();
+                Box::pin(async move {
+                    let read = tokio::task::spawn_blocking(move || {
+                        let told = std::cell::Cell::new(0);
+                        let tell = |sampled: &Sampled| {
+                            let _ = found.try_send(sampled.clone());
+                            told.set(told.get() + 1);
+                            if let Some((after, gate)) = &gate
+                                && told.get() == *after
+                            {
+                                gate.reached.notify_one();
+                                on.block_on(async {
+                                    tokio::select! {
+                                        () = cancel.cancelled() => {}
+                                        () = gate.open.notified() => {}
+                                    }
+                                });
+                            }
+                        };
+                        super::fake_disc::sampled(&root, fingerprint, &into, scratch.room, &tell, &|| cancel.is_cancelled())
+                    });
+                    match read.await {
+                        Ok(end) => SamplesEnd { ended: end.err(), said: String::new() },
+                        Err(_) => SamplesEnd::of(EarlyPreviewFault::HelperFailed),
+                    }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                drop((drive.clone(), fingerprint, scratch, found, cancel));
+                Box::pin(async { SamplesEnd::of(EarlyPreviewFault::NotSupported) })
+            }
+        }
+
+        fn reads_ranges(&self) -> bool {
+            self.ranges.is_some()
+        }
+
+        fn read_ranges(
+            &self,
+            drive: &DriveTarget,
+            fingerprint: [u8; 32],
+            files: Vec<RangeFile>,
+            scratch: Scratch,
+            events: RangeEvents,
+            cancel: CancellationToken,
+        ) -> RangesRead {
+            #[cfg(unix)]
+            {
+                use super::ranges::Told as Line;
+                let Some(fake) = self.ranges.clone() else { return Box::pin(async { RangesEnd::of(RangeOutcome::LibraryMissing) }) };
+                let (root, into) = (drive.device.clone(), scratch.dir.join(RANGES_FOLDER));
+                let on = tokio::runtime::Handle::current();
+                Box::pin(async move {
+                    let read = tokio::task::spawn_blocking(move || {
+                        let (told, speed) = (std::cell::Cell::new(0), std::cell::Cell::new(None));
+                        let tell = |line: &Line| match line {
+                            Line::Read(bytes) => {
+                                events.read.send_replace(*bytes);
+                            }
+                            Line::Speed(of) => speed.set(Some(*of)),
+                            Line::Ended(_) => {}
+                            Line::File(result) => {
+                                let _ = events.files.try_send(result.clone());
+                                told.set(told.get() + 1);
+                                if let Some((after, gate)) = &fake.gate
+                                    && told.get() == *after
+                                {
+                                    gate.reached.notify_one();
+                                    on.block_on(async {
+                                        tokio::select! {
+                                            () = cancel.cancelled() => {}
+                                            () = gate.open.notified() => {}
+                                        }
+                                    });
+                                }
+                            }
+                        };
+                        let ended = super::fake_disc::ranges(&root, fingerprint, &files, &into, &fake, &tell, &|| cancel.is_cancelled());
+                        RangesEnd { ended, speed: speed.get(), said: String::new() }
+                    });
+                    read.await.unwrap_or_else(|_| RangesEnd::of(RangeOutcome::HelperFailed))
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                drop((drive.clone(), fingerprint, files, scratch, events, cancel));
+                Box::pin(async { RangesEnd::of(RangeOutcome::LibraryMissing) })
+            }
         }
     }
 
@@ -708,6 +1020,47 @@ mod fake_disc {
         }
     }
 
+    /// [`Clear`], but for the units it refuses; it notes each it is given.
+    struct Noting(FakeRanges);
+
+    impl Decryptor for Noting {
+        fn decrypt(&mut self, clip: u32, offset: u64, _: &mut [u8; UNIT]) -> bool {
+            self.0.given.lock().unwrap().push((clip, offset));
+            !self.0.refused.contains(&(clip, offset))
+        }
+
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    /// Read `files` of the disc in the folder `root` into `into`.
+    pub(super) fn ranges(
+        root: &Path,
+        fingerprint: [u8; 32],
+        files: &[RangeFile],
+        into: &Path,
+        fake: &FakeRanges,
+        tell: &dyn Fn(&ranges::Told),
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<RangeOutcome> {
+        let mut found = Vec::new();
+        self::files(root, "", &mut found);
+        found.sort();
+        let found: Vec<_> = found.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+        std::fs::create_dir(into).unwrap();
+        let create = |path: &Path| std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path);
+        let (end, _) = ranges::read_files(
+            DiscReader::open(Cursor::new(iso(&found)), 0).unwrap(),
+            fingerprint,
+            files,
+            |disc| Mounted { volume: Tree { root: root.to_path_buf() }, disc },
+            || -> Result<Noting, OpenFault> { Ok(Noting(fake.clone())) },
+            &ranges::Out { folder: into, create, tell, stopped },
+        );
+        end
+    }
+
     /// The files below `folder`, which is `path` on the disc.
     fn files(folder: &Path, path: &str, into: &mut Vec<(String, Vec<u8>)>) {
         for entry in std::fs::read_dir(folder).unwrap().map(Result::unwrap) {
@@ -719,6 +1072,32 @@ mod fake_disc {
                 into.push((path, std::fs::read(entry.path()).unwrap()));
             }
         }
+    }
+
+    /// Sample the disc in the folder `root`, its titles clear, into `into`.
+    pub(super) fn sampled(
+        root: &Path,
+        fingerprint: [u8; 32],
+        into: &Path,
+        room: u64,
+        tell: &dyn Fn(&Sampled),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(), EarlyPreviewFault> {
+        let mut found = Vec::new();
+        files(root, "", &mut found);
+        found.sort();
+        let found: Vec<_> = found.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+        std::fs::create_dir(into).unwrap();
+        let disc = Overlaid::new(Cursor::new(iso(&found)), None::<Cursor<Vec<u8>>>).unwrap();
+        let create = |path: &Path| std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path);
+        let (end, _) = samples::sample(
+            DiscReader::open(disc, 0).unwrap(),
+            fingerprint,
+            |disc| Mounted { volume: Tree { root: root.to_path_buf() }, disc },
+            || -> Result<Clear, OpenFault> { Ok(Clear) },
+            &samples::Out { folder: into, room, create, tell, stopped },
+        );
+        end
     }
 
     pub(super) fn fetched(disc: FakeDisc, root: &Path, wanted: &Wanted, into: &Path, room: u64, stop: &CancellationToken) -> Fetched {
@@ -801,7 +1180,7 @@ mod tests {
 
     /// The disc a stand-in is asked for, with nobody told of an image.
     fn wanted() -> Wanted {
-        Wanted { fingerprint: [7; 32], language: None, image: Arc::new(|_| {}) }
+        Wanted { fingerprint: [7; 32], language: None, image: Arc::new(|_| {}), keep_image: false }
     }
 
     /// The run's folder `dir`, with `room`.
@@ -852,7 +1231,7 @@ mod tests {
     async fn the_helpers_files_are_taken_where_it_wrote_them() {
         let clips = [clip(0, "BDMV/STREAM/00001.m2ts", b"clip"), clip(2, "BDMV/STREAM/00002.m2ts", b"second")];
         let body = format!(
-            "printf '%s\\n' \"$@\" \"$HOME\" \"$PATH\" > \"$0.args\"\nprintf clip > \"$4/0\"\nprintf second > \"$4/2\"\necho noise\n{}{}echo MENU_CLIPS_DONE\n",
+            "printf '%s\\n' \"$@\" \"$HOME\" \"$PATH\" \"${{MAKEMKVCON-}}\" > \"$0.args\"\nprintf clip > \"$4/0\"\nprintf second > \"$4/2\"\necho noise\n{}{}echo MENU_CLIPS_DONE\n",
             tells(&clips[0]),
             tells(&clips[1])
         );
@@ -862,7 +1241,7 @@ mod tests {
         assert_eq!(names(&dir.join("run")), ["menu-clips"], "its record is gone");
         let args = std::fs::read_to_string(dir.join("menu-done.sh.args")).unwrap();
         let bin = dir.join("bin").display().to_string();
-        let expected = [
+        let mut expected = vec![
             helper::SUBCOMMAND.to_owned(),
             "/dev/sr-synthetic-fixture".into(),
             "07".repeat(32),
@@ -870,11 +1249,10 @@ mod tests {
             dir.join("run/menu-image").display().to_string(),
             ROOM.to_string(),
             "-".into(),
-            format!("{bin}/../lib/libmmbd.so.0"),
-            "libmmbd.so.0".into(),
-            dir.join("home").display().to_string(),
-            format!("{bin}:/usr/bin:/bin"),
         ];
+        expected.push(format!("{bin}/../lib/{}", helper::LIBRARY));
+        expected.extend(Install::HERE.searched.iter().map(|name| name.to_string()));
+        expected.extend([dir.join("home").display().to_string(), format!("{bin}:/usr/bin:/bin"), format!("{bin}/makemkvcon")]);
         assert_eq!(args.lines().collect::<Vec<_>>(), expected);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -996,6 +1374,213 @@ mod tests {
         let (fetched, ()) = tokio::time::timeout(LONG, async { tokio::join!(fetch, begun) }).await.expect("the fetch is stopped");
         assert_eq!(fetched.result, Err(FetchEnd::Pass(PassEnd::PassCancelled)));
         assert_eq!(names(&run), ["neighbour"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Sample with a helper that runs `body`; the run's folder is `run`.
+    async fn sample(name: &str, body: &str, bound: Duration) -> (SamplesEnd, usize) {
+        let (dir, worker) = stand_in(name, body);
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let (found, mut heard) = mpsc::channel(scryer_transcode_link::early_previews::MAX_PREVIEWS);
+        let end = fetcher(&dir, worker).sample_on(true, bound, &target(), [7; 32], scratch(&run, ROOM), (found, CancellationToken::new())).await;
+        let mut count = 0;
+        while heard.recv().await.is_some() {
+            count += 1;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        (end, count)
+    }
+
+    const MISSING: &str = "echo 'EARLY_PREVIEW_SAMPLE {\"missing\":{\"title\":1,\"sample\":0,\"fault\":\"EARLY_PREVIEW_CLIP_UNREADABLE\"}}'\n";
+
+    #[tokio::test]
+    async fn a_sampling_ends_as_the_helper_says() {
+        use EarlyPreviewFault as Fault;
+        let many = MISSING.repeat(scryer_transcode_link::early_previews::MAX_PREVIEWS + 1);
+        for (name, body, bound, ended) in [
+            (
+                "samples-done",
+                format!("test \"$1 $2 $6\" = \"early-previews-helper /dev/sr-synthetic-fixture {ROOM}\" && test -d \"$4\" && echo EARLY_PREVIEWS_DONE\n"),
+                LONG,
+                None,
+            ),
+            ("samples-limit", "echo EARLY_PREVIEW_TITLE_LIMIT\n".into(), LONG, Some(Fault::TitleLimit)),
+            ("samples-died", "exit 9\n".into(), LONG, Some(Fault::HelperFailed)),
+            ("samples-late", "cat > /dev/null\n".into(), Duration::ZERO, Some(Fault::TimedOut)),
+            ("samples-many", format!("{many}echo EARLY_PREVIEWS_DONE\n"), LONG, Some(Fault::HelperFailed)),
+        ] {
+            assert_eq!(sample(name, &body, bound).await.0.ended, ended, "{name}");
+        }
+    }
+
+    /// The helper waits for its end; what it told of before is there.
+    #[tokio::test]
+    async fn a_stopped_sampling_keeps_what_was_told() {
+        let (dir, worker) = stand_in("samples-stopped", &format!("{MISSING}cat > /dev/null\n"));
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let ((found, mut heard), stop) = (mpsc::channel(4), CancellationToken::new());
+        let sampling = fetcher(&dir, worker).sample_on(true, LONG, &target(), [7; 32], scratch(&run, ROOM), (found, stop.clone()));
+        let hearing = async {
+            let first = heard.recv().await;
+            stop.cancel();
+            (first, heard.recv().await)
+        };
+        let (end, (first, second)) = tokio::time::timeout(LONG, async { tokio::join!(sampling, hearing) }).await.expect("the sampling is stopped");
+        assert_eq!(end.ended, Some(EarlyPreviewFault::Stopped));
+        assert!(matches!(first, Some(Sampled::Missing(_))) && second.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two files of six units, as a helper is asked for them.
+    fn range_files() -> Vec<RangeFile> {
+        let range = |offset| scryer_transcode_command::MergedRange { path: "BDMV/STREAM/00001.m2ts".into(), offset, length: 4 };
+        (0..2).map(|index| RangeFile { index, range: range(u64::from(index) * 100) }).collect()
+    }
+
+    /// The line of a script that tells of file `index`.
+    fn tells_range(index: u32, outcome: RangeOutcome) -> String {
+        let range = &range_files()[(index % 2) as usize].range;
+        let result = scryer_transcode_link::clip_ranges::RangeResult::new(index, range, outcome);
+        format!("echo 'CLIP_RANGE {}'\n", serde_json::to_string(&result).unwrap())
+    }
+
+    /// Read [`range_files`] with a helper that runs `body`: the end, how many
+    /// bytes were told of, and the files told of.
+    async fn ranges_by(name: &str, body: &str, time: RangeTime, stop: CancellationToken) -> (RangesEnd, u64, Vec<u32>) {
+        let (dir, worker) = stand_in(name, body);
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("neighbour"), b"kept").unwrap();
+        let (read, told) = tokio::sync::watch::channel(0);
+        let (files, mut heard) = mpsc::channel(2);
+        let events = RangeEvents { read, files };
+        let end = fetcher(&dir, worker).read_ranges_on(true, time, &target(), [7; 32], (range_files(), scratch(&run, 8)), (events, stop)).await;
+        let mut files = Vec::new();
+        while let Some(result) = heard.recv().await {
+            files.push(result.index);
+        }
+        let mut left = names(&run);
+        left.sort();
+        assert_eq!(left, ["clip-ranges", "neighbour"], "{name}: its record is gone and nothing else is");
+        std::fs::remove_dir_all(dir).unwrap();
+        (end, *told.borrow(), files)
+    }
+
+    const LONG_READ: RangeTime = RangeTime { bound: LONG, first: LONG, stall: LONG };
+
+    #[tokio::test]
+    async fn a_read_of_ranges_ends_as_the_helper_says() {
+        use RangeOutcome as Of;
+        let both = [tells_range(0, Of::VouchedByReader), tells_range(1, Of::SyncLost)].concat();
+        // Until it is asked to stop.
+        let hangs = "cat > /dev/null\n";
+        let now = Duration::from_millis(1);
+        for (name, body, time, ended, files) in [
+            (
+                "ranges-done",
+                format!(
+                    "test \"$1 $2\" = \"clip-ranges-helper /dev/sr-synthetic-fixture\" && grep -q 00001.m2ts \"$4/list.json\" || exit 1\n{both}echo CLIP_RANGES_READ 8\necho CLIP_RANGES_READ 4\necho CLIP_RANGES_DONE\n"
+                ),
+                LONG_READ,
+                None,
+                vec![0, 1],
+            ),
+            ("ranges-one-untold", format!("{}echo CLIP_RANGES_DONE\n", tells_range(0, Of::VouchedByReader)), LONG_READ, Some(Of::HelperFailed), vec![0]),
+            (
+                "ranges-not-asked",
+                format!("{both}{}echo CLIP_RANGES_DONE\n", tells_range(2, Of::VouchedByReader)),
+                LONG_READ,
+                Some(Of::HelperFailed),
+                vec![0, 1],
+            ),
+            ("ranges-twice", format!("{both}{both}echo CLIP_RANGES_DONE\n"), LONG_READ, Some(Of::HelperFailed), vec![0, 1]),
+            ("ranges-ended", format!("{}echo RANGE_LIBRARY_ENDED\n", tells_range(0, Of::LibraryEnded)), LONG_READ, Some(Of::LibraryEnded), vec![0]),
+            ("ranges-died", "exit 9\n".into(), LONG_READ, Some(Of::HelperFailed), vec![]),
+            ("ranges-never-begun", hangs.into(), RangeTime { first: now, ..LONG_READ }, Some(Of::TimedOut), vec![]),
+            ("ranges-stalled", format!("echo CLIP_RANGES_READ 1\n{hangs}"), RangeTime { stall: now, ..LONG_READ }, Some(Of::TimedOut), vec![]),
+            ("ranges-too-long", hangs.into(), RangeTime { bound: now, ..LONG_READ }, Some(Of::TimedOut), vec![]),
+        ] {
+            let (end, read, told) = ranges_by(name, &body, time, CancellationToken::new()).await;
+            assert_eq!((end.ended, told), (ended, files), "{name}");
+            if name == "ranges-done" {
+                assert_eq!(read, 8, "what was read does not go back");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_of_ranges_that_cannot_be_is_not_begun() {
+        let (dir, worker) = stand_in("ranges-refused", "touch \"$0.ran\"\n");
+        let with = fetcher(&dir, worker);
+        let without =
+            LibraryFetcher { makemkv: Arc::new(MakeMkv { home: None, stated_registered: false, ..(*with.makemkv).clone() }), worker: with.worker.clone() };
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        for (by, supported, room, stop, ended) in [
+            (&with, false, 8, CancellationToken::new(), RangeOutcome::LibraryMissing),
+            (&without, true, 8, CancellationToken::new(), RangeOutcome::NoRegistration),
+            (&with, true, 7, CancellationToken::new(), RangeOutcome::NoRoom),
+            (&with, true, 8, stopped, RangeOutcome::Stopped),
+        ] {
+            let events = RangeEvents { read: tokio::sync::watch::channel(0).0, files: mpsc::channel(2).0 };
+            let end = by.read_ranges_on(supported, LONG_READ, &target(), [7; 32], (range_files(), scratch(&dir, room)), (events, stop)).await;
+            assert_eq!(end, RangesEnd::of(ended));
+        }
+        assert!(!dir.join("ranges-refused.sh.ran").exists() && !dir.join("clip-ranges").exists());
+
+        // It is announced with the library in its place only.
+        assert!(!with.reads_ranges_on(true));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("lib").join(helper::LIBRARY), b"library").unwrap();
+        assert!(with.reads_ranges_on(true));
+        assert!(!with.reads_ranges_on(false) && !without.reads_ranges_on(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_library_is_looked_for_where_each_system_has_it() {
+        let paths = |install: Install, program: &str| install.libraries(Path::new(program)).iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(paths(Install::LINUX, "/synthetic/bin/makemkvcon"), ["/synthetic/bin/../lib/libmmbd.so.0", "libmmbd.so.0"]);
+        assert_eq!(paths(Install::WINDOWS, "/synthetic/makemkvcon64.exe"), ["/synthetic/libmmbd64.dll"]);
+        assert_eq!(
+            paths(Install::MACOS, "/synthetic/MakeMKV.app/Contents/MacOS/makemkvcon"),
+            ["/synthetic/MakeMKV.app/Contents/MacOS/../lib/libmmbd_new.dylib"]
+        );
+        // A program known by its name only has no folder to look beside.
+        for program in ["makemkvcon", ""] {
+            assert_eq!(paths(Install::LINUX, program), ["libmmbd.so.0"]);
+            assert_eq!(paths(Install::MACOS, program), Vec::<String>::new());
+        }
+        // The library could not take this one's path.
+        let long = format!("/{}/makemkvcon", "x".repeat(MAX_PROGRAM_PATH));
+        for install in [Install::LINUX, Install::MACOS, Install::WINDOWS] {
+            assert_eq!(paths(install, &long), Vec::<String>::new());
+        }
+    }
+
+    /// The bundle's library is found and announced beside the program in it,
+    /// and through a link to that program from elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_bundles_library_is_found_through_a_link_to_its_program() {
+        let (dir, _) = stand_in("menu-bundle", "");
+        let (contents, elsewhere) = (dir.join("MakeMKV.app/Contents"), dir.join("elsewhere"));
+        for folder in [contents.join("MacOS"), contents.join("lib"), elsewhere.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let (program, library) = (contents.join("MacOS/makemkvcon"), contents.join("lib").join(Install::MACOS.library));
+        std::fs::write(&program, b"program").unwrap();
+        let link = elsewhere.join("makemkvcon");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        let found = |program: &Path| Install::MACOS.libraries(program).into_iter().find(|library| library.is_file());
+        assert_eq!([found(&program), found(&link)], [None, None], "there is none yet");
+        std::fs::write(&library, b"library").unwrap();
+        for program in [&program, &link] {
+            assert_eq!(std::fs::canonicalize(found(program).unwrap()).unwrap(), std::fs::canonicalize(&library).unwrap());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

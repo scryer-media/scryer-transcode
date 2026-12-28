@@ -294,6 +294,11 @@ pub struct PassSpec {
     /// refuses the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_read: Option<TitleRead>,
+    /// The parts of clips a [`PassKind::DiscRangeRead`] pass reads; set on
+    /// that kind only. A worker that does not know the field ignores it, and
+    /// refuses the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_read: Option<RangeRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stills: Option<Stills>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +469,105 @@ impl TitleRead {
     }
 }
 
+/// The unit a Blu-ray's clips are encrypted by, in bytes: 32 packets of 192.
+/// Nothing smaller can be decrypted alone.
+pub const CLIP_UNIT: u64 = 6144;
+/// The most parts of clips one [`RangeRead`] names: ten titles of the most
+/// play items a playlist has.
+pub const MAX_CLIP_RANGES: usize = 10_000;
+
+/// `length` bytes from `offset` of one clip of a Blu-ray, as a title plays
+/// them. They need not start or end on a [`CLIP_UNIT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipRange {
+    /// The clip as the disc's listing names it, `BDMV/STREAM/<number>.m2ts`.
+    pub path: String,
+    /// The clip's whole length as the listing has it.
+    pub clip_length: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// A read of parts of a Blu-ray's clips and of nothing else on the disc: what
+/// the chosen titles play. The clips are decrypted by MakeMKV's library, a
+/// [`CLIP_UNIT`] at a time, so what is read is [`merged`](Self::merged): each
+/// of those is one file of the read, and its place there is the file's index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeRead {
+    pub ranges: Vec<ClipRange>,
+}
+
+/// One file of a [`RangeRead`]: whole units of one clip.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MergedRange {
+    pub path: String,
+    /// Where in the clip the file starts.
+    pub offset: u64,
+    /// How long the file is.
+    pub length: u64,
+}
+
+impl MergedRange {
+    /// Where byte `at` of the clip at `path` lies in this file.
+    pub fn position(&self, path: &str, at: u64) -> Option<u64> {
+        at.checked_sub(self.offset).filter(|n| *n < self.length && self.path.eq_ignore_ascii_case(path))
+    }
+}
+
+/// `BDMV/STREAM/<number>.m2ts`, compared without case, of a number the
+/// library can be asked for.
+fn clip_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let digits = name.split_once('.').filter(|(_, kind)| kind.eq_ignore_ascii_case("m2ts")).map(|(digits, _)| digits);
+    let numbered = digits.is_some_and(|d| d.len() == 5 && d.bytes().all(|b| b.is_ascii_digit()));
+    numbered && disc_stream_file(path)
+}
+
+impl RangeRead {
+    /// The files of the read, in order: by clip, compared without case, then
+    /// by where they start. Each range is widened to whole units, and those of
+    /// one clip that then touch or overlap are one file. Every byte asked for
+    /// lies in exactly one of them. `None` when the read is not within its
+    /// bounds: 1 to [`MAX_CLIP_RANGES`] ranges, each of a numbered Blu-ray
+    /// clip, not empty and inside the clip once widened, one spelling and one
+    /// length to a clip, and at most [`MAX_TITLE_READ_BYTES`] in all.
+    pub fn merged(&self) -> Option<Vec<MergedRange>> {
+        if self.ranges.is_empty() || self.ranges.len() > MAX_CLIP_RANGES {
+            return None;
+        }
+        let mut clips = std::collections::BTreeMap::<String, (&str, u64, Vec<(u64, u64)>)>::new();
+        for r in &self.ranges {
+            let start = r.offset - r.offset % CLIP_UNIT;
+            let end = r.offset.checked_add(r.length)?.checked_next_multiple_of(CLIP_UNIT)?;
+            if !clip_file(&r.path) || r.length == 0 || end > r.clip_length {
+                return None;
+            }
+            let (path, length, parts) = clips.entry(r.path.to_ascii_uppercase()).or_insert_with(|| (&r.path, r.clip_length, Vec::new()));
+            if *path != r.path || *length != r.clip_length {
+                return None;
+            }
+            parts.push((start, end));
+        }
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for (path, _, mut parts) in clips.into_values() {
+            parts.sort_unstable();
+            let mut whole: Vec<(u64, u64)> = Vec::new();
+            for (start, end) in parts {
+                match whole.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => whole.push((start, end)),
+                }
+            }
+            for (start, end) in whole {
+                total = total.checked_add(end - start).filter(|n| *n <= MAX_TITLE_READ_BYTES)?;
+                files.push(MergedRange { path: path.to_owned(), offset: start, length: end - start });
+            }
+        }
+        Some(files)
+    }
+}
+
 /// The largest output a pass may upload, in bytes (the link's own bound).
 pub const MAX_TITLE_READ_BYTES: u64 = 1 << 44;
 
@@ -578,6 +682,9 @@ pub enum PassKind {
     /// The titles [`PassSpec::title_read`] names, each read by MakeMKV as
     /// one MKV remux.
     DiscTitleRead,
+    /// The parts of a Blu-ray's clips [`PassSpec::range_read`] names, read
+    /// from the disc and decrypted by MakeMKV's library.
+    DiscRangeRead,
     /// The clips a Blu-ray's menu is drawn from, decrypted ahead of any read
     /// of the disc and sent as a source for its menu alone, never as files
     /// of a read; no data on the spec.
@@ -600,7 +707,12 @@ impl PassKind {
     /// file source.
     pub fn is_drive(self) -> bool {
         match self {
-            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => true,
+            PassKind::DiscNavigation
+            | PassKind::DiscRead
+            | PassKind::DiscTitleScan
+            | PassKind::DiscTitleRead
+            | PassKind::DiscRangeRead
+            | PassKind::DiscMenuClips => true,
             PassKind::Transcode
             | PassKind::Remux
             | PassKind::Compare
@@ -1826,6 +1938,7 @@ impl PassSpec {
             compare: None,
             disc_read: None,
             title_read: None,
+            range_read: None,
             stills: None,
             preview_clip: None,
             menu_text: None,
@@ -1877,6 +1990,11 @@ impl PassSpec {
             && !read.within()
         {
             return no(codes::BOUNDS, "disc titles out of bounds, unknown or repeated");
+        }
+        if let Some(read) = &self.range_read
+            && read.merged().is_none()
+        {
+            return no(codes::BOUNDS, "parts of clips out of bounds");
         }
         if let Some(stills) = &self.stills {
             if stills.frames.is_empty()
@@ -1932,6 +2050,7 @@ impl PassSpec {
     pub fn validate(&self) -> Result<(), Refusal> {
         if self.disc_read.is_some() != (self.kind == PassKind::DiscRead)
             || self.title_read.is_some() != (self.kind == PassKind::DiscTitleRead)
+            || self.range_read.is_some() != (self.kind == PassKind::DiscRangeRead)
             || self.stills.is_some() != (self.kind == PassKind::Stills)
             || self.preview_clip.is_some() != (self.kind == PassKind::PreviewClip)
             || self.menu_text.is_some() != (self.kind == PassKind::MenuText)
@@ -1966,7 +2085,12 @@ impl PassSpec {
                 }
                 return self.validate_optical();
             }
-            PassKind::DiscNavigation | PassKind::DiscRead | PassKind::DiscTitleScan | PassKind::DiscTitleRead | PassKind::DiscMenuClips => {
+            PassKind::DiscNavigation
+            | PassKind::DiscRead
+            | PassKind::DiscTitleScan
+            | PassKind::DiscTitleRead
+            | PassKind::DiscRangeRead
+            | PassKind::DiscMenuClips => {
                 return no(codes::SPEC, "unexpected drive pass");
             }
             PassKind::TitleBuild => return no(codes::SPEC, "unexpected title build"),

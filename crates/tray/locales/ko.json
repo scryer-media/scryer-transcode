@@ -40,6 +40,8 @@
   "clock": "이 컴퓨터의 시계가 Scryer의 시계와 맞지 않습니다.",
   "source_guard": "이 컴퓨터에서는 원본 파일을 보호할 수 없습니다.",
   "drive_trouble": "디스크 드라이브를 읽을 수 없습니다.",
+  "drive_not_allowed": "디스크 접근이 허용되지 않았습니다. 시스템 설정 > 개인정보 보호 및 보안 > 파일 및 폴더의 Scryer Transcode에서 허용하세요.",
+  "drive_no_rights": "이 계정에는 디스크 드라이브를 열 권한이 없습니다.",
   "problem": "보고된 문제: {{code}}",
   "settings_broken": "설정 파일 worker.toml에 오류가 있습니다. 위치는 로그에 있습니다.",
   "data_folder": "앱의 데이터 폴더를 사용할 수 없습니다.",

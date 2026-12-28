@@ -109,6 +109,8 @@ pub struct Media {
     pub tray: Option<Tray>,
     pub blu_ray: bool,
     pub dvd: bool,
+    /// A CD of audio tracks and no other.
+    pub audio_cd: bool,
     pub label: Option<String>,
 }
 
@@ -172,7 +174,7 @@ impl LinuxDrive {
             Access::Allowed => self.generic.as_deref().map_or(Access::Unavailable, access_to),
             other => other,
         };
-        let mut media = Media { generation, access, present: None, tray: None, label: None, blu_ray: false, dvd: false };
+        let mut media = Media { generation, access, present: None, tray: None, label: None, blu_ray: false, dvd: false, audio_cd: false };
         // A drive can report a nonzero sector count while empty. Only use
         // the kernel change sequence and the media-specific udev properties.
         if let Ok(file) = fs::File::open(format!("/run/udev/data/b{dev}")) {
@@ -191,6 +193,7 @@ impl Media {
     fn properties(&mut self, record: &str) {
         let mut identified = false;
         let mut present = false;
+        let (mut audio, mut data) = (false, false);
         let mut label = None;
         for line in record.lines() {
             match line {
@@ -198,6 +201,9 @@ impl Media {
                 "E:ID_CDROM_MEDIA=1" => present = true,
                 _ if line.starts_with("E:ID_CDROM_MEDIA_BD") && line.ends_with("=1") => self.blu_ray = true,
                 _ if line.starts_with("E:ID_CDROM_MEDIA_DVD") && line.ends_with("=1") => self.dvd = true,
+                // udev writes neither for a count of none.
+                _ if line.starts_with("E:ID_CDROM_MEDIA_TRACK_COUNT_AUDIO=") => audio = true,
+                _ if line.starts_with("E:ID_CDROM_MEDIA_TRACK_COUNT_DATA=") => data = true,
                 _ => {
                     if let Some(value) = line.strip_prefix("E:ID_FS_LABEL=")
                         && !value.is_empty()
@@ -213,6 +219,7 @@ impl Media {
         self.label = label.filter(|_| self.present == Some(true));
         self.blu_ray &= self.present == Some(true);
         self.dvd &= self.present == Some(true);
+        self.audio_cd = self.present == Some(true) && audio && !data;
     }
 }
 
@@ -223,7 +230,7 @@ mod tests {
 
     #[test]
     fn media_is_independent_of_drive_capabilities_and_permissions() {
-        let mut media = Media { generation: 42, access: Access::Denied, present: None, tray: None, label: None, blu_ray: false, dvd: false };
+        let mut media = Media { generation: 42, access: Access::Denied, present: None, tray: None, label: None, blu_ray: false, dvd: false, audio_cd: false };
         media.properties("E:ID_CDROM=1\nE:ID_CDROM_BD=1\nE:ID_FS_LABEL=old");
         assert_eq!(media.present, Some(false));
         assert!(!media.blu_ray);
@@ -233,6 +240,10 @@ mod tests {
         assert_eq!(media.label.as_deref(), Some("TEST"));
         assert!(media.blu_ray && !media.dvd);
         assert_eq!(media.access, Access::Denied);
+        for (tracks, audio) in [("AUDIO=12", true), ("AUDIO=12\nE:ID_CDROM_MEDIA_TRACK_COUNT_DATA=1", false), ("DATA=1", false)] {
+            media.properties(&format!("E:ID_CDROM=1\nE:ID_CDROM_MEDIA=1\nE:ID_CDROM_MEDIA_TRACK_COUNT_{tracks}"));
+            assert_eq!(media.audio_cd, audio, "{tracks}");
+        }
         media.properties("E:ID_CDROM=1");
         assert!(!media.blu_ray && media.label.is_none());
     }

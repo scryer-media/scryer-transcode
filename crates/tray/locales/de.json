@@ -40,6 +40,8 @@
   "clock": "Die Uhr dieses Computers weicht von der von Scryer ab.",
   "source_guard": "Quelldateien können auf diesem Computer nicht geschützt werden.",
   "drive_trouble": "Ein Disc-Laufwerk kann nicht gelesen werden.",
+  "drive_not_allowed": "Der Zugriff auf Discs wurde nicht erlaubt. Erlaube ihn in den Systemeinstellungen > Datenschutz & Sicherheit > Dateien & Ordner unter Scryer Transcode.",
+  "drive_no_rights": "Dieses Konto darf das Disc-Laufwerk nicht öffnen.",
   "problem": "Gemeldetes Problem: {{code}}",
   "settings_broken": "Die Einstellungsdatei worker.toml enthält einen Fehler. Im Protokoll steht, wo.",
   "data_folder": "Der Datenordner der App kann nicht verwendet werden.",
