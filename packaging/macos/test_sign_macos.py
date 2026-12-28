@@ -15,6 +15,19 @@ spec = importlib.util.spec_from_file_location("sign_macos", Path(__file__).with_
 sign = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sign)
 
+WORKER_HOLDS = plistlib.dumps({"com.apple.security.cs.disable-library-validation": True})
+
+
+def tool(details):
+    """A stand-in for `run`: `details` for a signature, and for a program's
+    entitlements the ones it is to have."""
+    def answer(*args, **_):
+        if "--display" in args and "--entitlements" in args:
+            return WORKER_HOLDS if args[-1].name == sign.WORKER else b""
+        return details(args).encode()
+    return answer
+
+
 RUNTIME = "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+0 location=embedded\n"
 SIGNED = RUNTIME + (f"Authority=Developer ID Application: {sign.ORG} ({sign.TEAM})\n"
                     f"Timestamp=1 Jan 2026 at 00:00:00\nTeamIdentifier={sign.TEAM}\n")
@@ -40,7 +53,7 @@ class SigningPolicy(unittest.TestCase):
         return str(caught.exception)
 
     def test_every_program_is_signed_and_the_bundle_last(self):
-        with patch.object(sign, "run", return_value=RUNTIME.encode()) as run, redirect_stdout(io.StringIO()):
+        with patch.object(sign, "run", side_effect=tool(lambda _: RUNTIME)) as run, redirect_stdout(io.StringIO()):
             sign.sign_app(self.app, ["--sign", "-"], sign.Identity.AD_HOC)
         calls = [call.args for call in run.call_args_list if "--force" in call.args]
         folder = self.app / "Contents/MacOS"
@@ -49,16 +62,32 @@ class SigningPolicy(unittest.TestCase):
         self.assertEqual(calls[-1][-1], self.app)
         for args in calls:
             self.assertIn("runtime", args)
-            self.assertNotIn("--entitlements", args)
-        shown = [call.args[-1] for call in run.call_args_list if "--display" in call.args]
+            self.assertEqual("--entitlements" in args, args[-1].name == sign.WORKER)
+        shown = [call.args[-1] for call in run.call_args_list
+                 if "--display" in call.args and "--entitlements" not in call.args]
         self.assertEqual(shown, [folder / name for name in sign.programs()])
+
+    def test_only_the_worker_holds_an_entitlement_and_only_its_own(self):
+        self.assertEqual(plistlib.loads(WORKER_HOLDS), sign.entitled(Path(sign.WORKER)))
+        for name in sign.programs():
+            if name != sign.WORKER:
+                self.assertEqual(sign.entitled(Path(name)), {})
+        more = plistlib.dumps({**plistlib.loads(WORKER_HOLDS), "com.apple.security.cs.allow-jit": True})
+        for wrong, holds in [(sign.WORKER, b""), (sign.WORKER, more), (sign.programs()[0], WORKER_HOLDS)]:
+            def answer(*args, wrong=wrong, holds=holds, **_):
+                if "--entitlements" in args:
+                    return holds if args[-1].name == wrong else tool(None)(*args)
+                return RUNTIME.encode()
+            with patch.object(sign, "run", side_effect=answer):
+                self.assertIn(wrong, self.refused(
+                    sign.Refusal.ENTITLEMENTS, sign.verify_app, self.app, sign.Identity.AD_HOC))
 
     def test_the_signature_of_every_slice_is_read(self):
         both = list(sign.slices.Architecture)
         for bad in both:
             with patch.object(sign.slices, "architectures", return_value=both), \
-                    patch.object(sign, "run", side_effect=lambda *args, **_: (
-                        RUNTIME if bad.name in args else SIGNED).encode()):
+                    patch.object(sign, "run", side_effect=tool(
+                        lambda args: RUNTIME if bad.name in args else SIGNED)):
                 self.assertIn(bad.name, self.refused(
                     sign.Refusal.NOT_DEVELOPER_ID, sign.verify_app, self.app, sign.Identity.DEVELOPER_ID))
 

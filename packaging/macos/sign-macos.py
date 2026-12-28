@@ -13,9 +13,11 @@ keychain of its own that is deleted at the end; it is for a CI runner.
 `credentials` only checks that all of them work.
 
 Every program files.json lists is signed with the hardened runtime, inside
-out, with no entitlements. A bundle that lacks one of them, or holds an
-executable the list does not name, is refused. Afterwards every program's own
-signature is checked again.
+out. The worker alone gets an entitlement, the one in worker.entitlements: it
+loads the library of a MakeMKV the user installed, which another developer
+signed. A bundle that lacks one of the programs, or holds an executable the
+list does not name, is refused. Afterwards every program's own signature and
+entitlements are checked again.
 """
 
 import argparse
@@ -52,6 +54,10 @@ MACH_O = {bytes.fromhex(m) for m in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
 # CS_RUNTIME in a code directory's flags.
 RUNTIME_FLAG = 0x10000
+# The one program that loads a library another developer signed, and what
+# lets it.
+WORKER = "scryer-transcode-worker"
+WORKER_ENTITLEMENTS = Path(__file__).with_name("worker.entitlements")
 
 
 class Identity(enum.Enum):
@@ -65,6 +71,7 @@ class Refusal(enum.Enum):
     PROGRAM_UNLISTED = "the bundle holds an executable files.json does not list"
     LINK_OR_CREDENTIAL = "the bundle holds a link or a credential file"
     NO_RUNTIME = "a program was not signed with the hardened runtime"
+    ENTITLEMENTS = "a program's entitlements are not the ones it is to have"
     NOT_DEVELOPER_ID = "a program does not carry the organization's timestamped signature"
     HOME_PATH = "a file may name a home directory (value suppressed)"
     PRIVATE_KEY = "a file may hold a private key (value suppressed)"
@@ -121,14 +128,25 @@ def identifier(program):
     return f"{BUNDLE_ID}.{program.name}"
 
 
+def entitled(program):
+    """The entitlements a program is to be signed with."""
+    if program.name != WORKER:
+        return {}
+    with WORKER_ENTITLEMENTS.open("rb") as stream:
+        return plistlib.load(stream)
+
+
 def sign_app(app, arguments, identity):
     listed = check_programs(app)
     sign = ["codesign", *arguments, "--force", "--options", "runtime"]
     with (app / "Contents/Info.plist").open("rb") as stream:
         main = app / "Contents/MacOS" / plistlib.load(stream)["CFBundleExecutable"]
+    if entitled(main):
+        raise SigningError(Refusal.ENTITLEMENTS, main.name)
     for program in listed:
         if program != main:
-            run(*sign, "--identifier", identifier(program), program)
+            extra = ["--entitlements", WORKER_ENTITLEMENTS] if entitled(program) else []
+            run(*sign, *extra, "--identifier", identifier(program), program)
     # Signing the bundle signs its main program and seals the rest.
     run(*sign, "--identifier", BUNDLE_ID, app)
     verify_app(app, identity)
@@ -156,6 +174,9 @@ def verify_app(app, identity):
             problem = signature_problem(details.decode(errors="replace"), identity)
             if problem:
                 raise SigningError(problem, " ".join([program.name, *choice[1:]]))
+            held = run("codesign", "--display", "--entitlements", "-", "--xml", *choice, program)
+            if (plistlib.loads(held) if held.strip() else {}) != entitled(program):
+                raise SigningError(Refusal.ENTITLEMENTS, " ".join([program.name, *choice[1:]]))
     run("codesign", "--verify", "--deep", "--strict", app)
     print(f"{len(programs())} programs and the bundle are signed ({identity.value})", flush=True)
 
