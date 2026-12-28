@@ -11,6 +11,12 @@
 //! names the check-in revision it belongs to, so the core can tell when it
 //! missed a check-in.
 //!
+//! Every [`Status`] has a number ([`StatusSeq`]), and a pass's report names
+//! the last one that may still show its run
+//! ([`PassReport::last_status`](crate::messages::PassReport::last_status)).
+//! A status and a report travel on requests of their own, so the core may
+//! take them in either order; the number says which came first.
+//!
 //! Privacy: no host name (the worker name is sent only when the operator
 //! set one), no user names, no paths (scratch is described by an optional
 //! operator label and devices by ids the worker gives them), no
@@ -699,6 +705,21 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
     out
 }
 
+/// The place of a [`Status`] among those its worker process gathered: each
+/// is one above the last, from 1, across connections. It starts again with
+/// the process. 0, what an older worker's absent number decodes to, comes
+/// before every status that has one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StatusSeq(pub u64);
+
+impl StatusSeq {
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
 /// What changes while the worker runs. Sent in every check-in and
 /// heartbeat; gathering it reads counters and asks the OS for free space
 /// and memory, and writes nothing.
@@ -706,6 +727,11 @@ pub fn assess(i: &HealthInputs) -> Vec<Problem> {
 pub struct Status {
     /// The check-in revision these facts go with.
     pub checkin_rev: u64,
+    /// This status's number, taken together with `job` and `jobs`: they show
+    /// what the worker held at that number. 0 from an older worker; a core
+    /// built before it ignores it.
+    #[serde(default)]
+    pub seq: StatusSeq,
     pub uptime_s: u64,
     #[serde(default)]
     pub memory_available_bytes: Option<u64>,
@@ -1463,6 +1489,20 @@ pub(crate) mod tests {
         assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
     }
 
+    /// A status without a number is an older worker's, and comes before
+    /// every one that has one.
+    #[test]
+    fn a_status_number_travels_and_an_absent_one_comes_first() {
+        let status = sample().status;
+        let mut wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["seq"], 4);
+        assert_eq!(serde_json::from_value::<Status>(wire.clone()).unwrap(), status);
+        wire.as_object_mut().unwrap().remove("seq");
+        let older = serde_json::from_value::<Status>(wire).unwrap();
+        assert_eq!(older.seq, StatusSeq::default());
+        assert!(older.seq < StatusSeq::default().next() && status.seq < status.seq.next());
+    }
+
     #[test]
     fn a_readers_registration_source_travels_and_older_peers_still_decode() {
         let reader = |registration| Reader {
@@ -1753,6 +1793,7 @@ pub(crate) mod tests {
             key_files_held: None,
             status: Status {
                 checkin_rev: 1,
+                seq: StatusSeq(4),
                 uptime_s: 3,
                 memory_available_bytes: Some(1 << 33),
                 scratch: ScratchStatus {

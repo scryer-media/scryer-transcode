@@ -353,6 +353,40 @@ async fn a_pass_past_the_most_still_ending_is_answered_and_not_begun() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The core may take a status gathered before a run was let go after the
+/// run's report. The report names the last such status: that one shows the
+/// run and is not numbered above it, and the next one is, without the run.
+#[tokio::test]
+async fn a_report_names_the_last_status_that_shows_its_run() {
+    let (worker, _notices, stop, dir) = worker("last-status", |_| ()).await;
+    let (link, mut asked) = link_pair().await;
+    worker.links.set(Some(link));
+    let h = worker.hold_drive("slot", "last-status");
+    let started = Arc::new(Notify::new());
+    crate::fault::inject("last-status", crate::fault::Fault::HoldUntilCancelled(started.clone()), 1);
+    worker.on_job_push(pass_push("last-status", 1), Bytes::new()).await;
+    tokio::time::timeout(REAL_BOUND, started.notified()).await.unwrap();
+    let before = worker.status().await;
+    assert_eq!(before.jobs, [JobState::Running { job: "last-status".into(), run: Some(1) }]);
+    h.cancel.cancel();
+    let (request, respond) = tokio::time::timeout(REAL_BOUND, asked.recv()).await.unwrap().unwrap();
+    assert_eq!(request.uri().path(), Route::Report { job: "last-status".into(), run: 1 }.path());
+    // Gathered before the core has answered the report.
+    let after = worker.status().await;
+    let mut body = request.into_body();
+    let mut sent = Vec::new();
+    while let Some(part) = tokio::time::timeout(REAL_BOUND, body.data()).await.unwrap() {
+        sent.extend_from_slice(&part.unwrap());
+    }
+    let report = PassReport::decode(&sent).unwrap();
+    assert_eq!(report.end, PassEnd::PassCancelled);
+    assert_eq!(report.last_status, before.seq);
+    assert!(after.seq > report.last_status && after.jobs.is_empty());
+    answer(respond, 204);
+    stop.cancel();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Answers to passes that did not start are bounded, and end at shutdown.
 #[tokio::test]
 async fn refused_passes_wait_for_their_answer_within_a_bound() {
