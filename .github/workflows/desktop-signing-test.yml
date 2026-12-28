@@ -24,7 +24,7 @@ jobs:
       github.actor_id == vars.RELEASE_OWNER_ID && github.triggering_actor == github.actor
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    environment: windows-release
+    environment: windows-signing-test
     permissions:
       contents: read
       id-token: write
