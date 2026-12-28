@@ -145,6 +145,19 @@ fn text_after(flag: Flag, it: &mut std::vec::IntoIter<OsString>) -> Result<Strin
     it.next().ok_or(ConfigError::FlagValueMissing(flag))?.into_string().map_err(|_| ConfigError::FlagNotText(flag))
 }
 
+/// ffmpeg's path as it holds in any folder: some of its runs start in a
+/// folder of their own. A relative path into a folder is counted from where
+/// the worker started, links in it left as they are; a bare name is looked
+/// up in `PATH` and stays one. Only a worker whose own folder is gone cannot
+/// fix the path; it stays as given and ffmpeg is reported as not found.
+fn wherever_run(ffmpeg: PathBuf) -> PathBuf {
+    let in_a_folder = ffmpeg.parent().is_some_and(|folder| !folder.as_os_str().is_empty());
+    if !in_a_folder || ffmpeg.is_absolute() {
+        return ffmpeg;
+    }
+    std::path::absolute(&ffmpeg).unwrap_or(ffmpeg)
+}
+
 /// The refusal of argument `at`. Only what looks like a flag is shown, and
 /// of `--flag=value` only the flag: anything else may be a secret.
 fn unknown_flag(at: usize, arg: &str) -> ConfigError {
@@ -273,7 +286,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         None => {}
     }
     let search = s.ffmpeg.is_none();
-    let mut cfg = WorkerConfig::new(state, scratch, s.ffmpeg.unwrap_or_default());
+    let mut cfg = WorkerConfig::new(state, scratch, s.ffmpeg.map(wherever_run).unwrap_or_default());
     if image {
         cfg = cfg.image();
     }
@@ -525,6 +538,29 @@ mod tests {
         assert!(parse_(args(&format!("{fake} --optical-fake-damage"))).is_err());
     }
 
+    /// ffmpeg also runs in folders of the worker's own, so a path into a
+    /// folder is fixed to where the worker started, from the flag and from
+    /// the file alike. A bare name is still looked up in `PATH`.
+    #[test]
+    fn an_ffmpeg_in_a_folder_is_the_same_one_wherever_it_runs() {
+        let here = std::env::current_dir().unwrap();
+        let elsewhere = std::path::absolute("/opt/ff/ffmpeg").unwrap();
+        for (given, run) in [
+            ("./bin/ffmpeg", here.join("bin/ffmpeg")),
+            ("bin/ffmpeg", here.join("bin/ffmpeg")),
+            ("./ffmpeg", here.join("ffmpeg")),
+            ("ffmpeg", PathBuf::from("ffmpeg")),
+            (elsewhere.to_str().unwrap(), elsewhere.clone()),
+        ] {
+            let (c, search, _) = parse_(args(&format!("--state s --scratch t --ffmpeg {given}"))).unwrap().unwrap();
+            assert_eq!((c.ffmpeg, search), (run.clone(), false), "--ffmpeg {given}");
+            let (dir, from_file) = with_file("ffmpeg-path", &format!("version = 1\nstate = 's'\nffmpeg = '{given}'\n[scratch]\npath = 't'\n"));
+            let (c, search, _) = parse_(from_file).unwrap().unwrap();
+            assert_eq!((c.ffmpeg, search), (run, false), "ffmpeg = '{given}'");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn the_command_line_is_bounded() {
         let (c, search, mode) = parse_(args("--state s --scratch t --cache-mib 64 --hardware-only --image --name box-1")).unwrap().unwrap();
@@ -535,7 +571,7 @@ mod tests {
         assert_eq!(c.name.as_deref(), Some("box-1"));
         let (c, search, _) = parse_(args("--state s --scratch t --ffmpeg /opt/ff/ffmpeg")).unwrap().unwrap();
         assert!(!search, "an operator's path wins");
-        assert_eq!((c.ffmpeg, c.ffmpeg_source), (PathBuf::from("/opt/ff/ffmpeg"), FfmpegSource::Operator));
+        assert_eq!((c.ffmpeg, c.ffmpeg_source), (std::path::absolute("/opt/ff/ffmpeg").unwrap(), FfmpegSource::Operator));
         assert!(parse_(args("--state s")).is_err());
         assert!(parse_(args("--state s --scratch t --cache-mib 0")).is_err());
         assert!(parse_(args("--state s --scratch t --name has/slash")).is_err());

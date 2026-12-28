@@ -96,12 +96,12 @@ fn spill_file(dir: &Path, u: u64) -> PathBuf {
     dir.join(format!("{u:x}"))
 }
 
-/// A spilled unit's bytes, or `None` when it is unreadable or longer than
-/// one unit (never read past `UNIT + 1` bytes).
-fn read_capped(path: &Path) -> Option<Vec<u8>> {
+/// A spilled unit's bytes, `None` when the file is longer than one unit
+/// (never read past `UNIT + 1` bytes), or why it could not be read.
+fn read_capped(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut v = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, UNIT + 1), &mut v).ok()?;
-    (v.len() as u64 <= UNIT).then_some(v)
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path)?, UNIT + 1), &mut v)?;
+    Ok((v.len() as u64 <= UNIT).then_some(v))
 }
 
 fn write_unit(dir: &Path, u: u64, data: &[u8]) -> std::io::Result<()> {
@@ -656,7 +656,7 @@ impl JobCache {
         let mut read: HashMap<u64, Vec<u8>> = if want.is_empty() {
             HashMap::new()
         } else {
-            tokio::task::spawn_blocking(move || want.into_iter().filter_map(|u| read_capped(&spill_file(&dir, u)).map(|v| (u, v))).collect())
+            tokio::task::spawn_blocking(move || want.into_iter().filter_map(|u| read_capped(&spill_file(&dir, u)).ok().flatten().map(|v| (u, v))).collect())
                 .await
                 .unwrap_or_default()
         };
@@ -1112,6 +1112,12 @@ impl JobCache {
         }
     }
 
+    /// Unit `u`'s spill file ([`read_capped`]), read off the async runtime.
+    async fn read_spilled(&self, u: u64) -> std::io::Result<Option<Vec<u8>>> {
+        let path = spill_file(&self.spill, u);
+        tokio::task::spawn_blocking(move || read_capped(&path)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+    }
+
     /// The unit's bytes, fetching it (and read-ahead) when missing.
     pub async fn get(self: &Arc<Self>, u: u64) -> anyhow::Result<Bytes> {
         let deadline = tokio::time::Instant::now() + self.data_wait;
@@ -1153,14 +1159,15 @@ impl JobCache {
             let from_ram = ram.is_some();
             let found = match (ram, on_disk) {
                 (Some(b), _) => Some(b),
-                (None, Some(s)) => match tokio::fs::read(spill_file(&self.spill, u)).await {
-                    Ok(v) if v.len() as u64 == s.len && crc64(&v) == s.crc => {
+                (None, Some(s)) => match self.read_spilled(u).await {
+                    Ok(Some(v)) if v.len() as u64 == s.len && crc64(&v) == s.crc => {
                         self.spill_hits.fetch_add(1, Ordering::Relaxed);
                         Some(Bytes::from(v))
                     }
                     r => {
-                        // Short or failing its CRC: dropped and fetched like any
-                        // miss. Missing: it left the window under us.
+                        // Of the wrong length or failing its CRC: dropped and
+                        // fetched like any miss. Missing: it left the window
+                        // under us.
                         if r.is_ok() {
                             self.crc_dropped.fetch_add(1, Ordering::Relaxed);
                             self.trace("crc", u, u + 1);
@@ -1306,6 +1313,68 @@ mod tests {
         assert!(src.read.load(Ordering::Relaxed) > before, "the damaged unit came over the source again");
         cache.close(true).unwrap().await.unwrap();
         assert!(!spill.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A spill file's length that no read may follow. Where a file grows
+    /// without using the disk it is longer than any memory.
+    const TOO_LONG: u64 = if cfg!(unix) { 1 << 40 } else { 4 * UNIT };
+
+    /// A spill file is read up to one byte past a unit, whatever its size;
+    /// too long is told apart from not there.
+    #[test]
+    fn a_spill_file_is_read_to_one_unit_at_most() {
+        let d = temp("cache-capped");
+        let file = d.join("1");
+        for (len, read) in [(0, Some(0)), (UNIT, Some(UNIT)), (UNIT + 1, None)] {
+            std::fs::write(&file, vec![1u8; len as usize]).unwrap();
+            assert_eq!(read_capped(&file).unwrap().map(|v| v.len() as u64), read, "{len} bytes");
+        }
+        std::fs::File::create(&file).unwrap().set_len(TOO_LONG).unwrap();
+        assert_eq!(read_capped(&file).unwrap(), None);
+        assert_eq!(read_capped(&d.join("2")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A spilled unit whose file is too long or too short is dropped and
+    /// fetched again, counted as damaged; one whose file is gone is fetched
+    /// again and is not. Its neighbours' files stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spilled_unit_of_the_wrong_length_is_fetched_again() {
+        enum Now {
+            Longer,
+            Short,
+            Gone,
+        }
+        let d = temp("cache-length");
+        let size = 80 * UNIT + 100;
+        for (now, dropped) in [(Now::Longer, 1), (Now::Short, 1), (Now::Gone, 0)] {
+            let src = Arc::new(FakeSource { size, salt: 0, read: AtomicU64::new(0) });
+            let spill = d.join(SPILL_ROOT).join(spill_key("sample-job"));
+            let cache = JobCache::new("sample-job", "h", size, bounds(16), spill.clone(), src.clone(), Logger::quiet());
+            for u in 0..40 {
+                cache.get(u).await.unwrap();
+            }
+            wait_for(&cache, |i| settled(i) && i.spilled.len() > 1).await;
+            let (victim, neighbour) = {
+                let inner = cache.inner.locked();
+                let mut spilled = inner.spilled.keys().copied();
+                (spilled.next().unwrap(), spilled.next().unwrap())
+            };
+            let file = spill_file(&spill, victim);
+            match now {
+                // Its first unit is right: only the length tells.
+                Now::Longer => std::fs::File::options().write(true).open(&file).unwrap().set_len(TOO_LONG).unwrap(),
+                Now::Short => std::fs::File::options().write(true).open(&file).unwrap().set_len(UNIT - 1).unwrap(),
+                Now::Gone => std::fs::remove_file(&file).unwrap(),
+            }
+            let before = src.read.load(Ordering::Relaxed);
+            assert_eq!(cache.get(victim).await.unwrap().as_ref(), expect_unit(size, victim, 0).as_slice());
+            assert_eq!(cache.crc_dropped.load(Ordering::Relaxed), dropped);
+            assert!(src.read.load(Ordering::Relaxed) > before, "the unit came over the source again");
+            assert_eq!(std::fs::read(spill_file(&spill, neighbour)).unwrap(), expect_unit(size, neighbour, 0));
+            cache.close(true).unwrap().await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -58,9 +58,14 @@ impl Gauge {
 
 struct Hist {
     bounds: &'static [f64],
+    /// Under one lock, so a snapshot's sum is of the values it counts.
+    seen: Mutex<Seen>,
+}
+
+struct Seen {
     /// One per bound, then `+Inf`; not cumulative.
-    counts: Vec<AtomicU64>,
-    sum: Mutex<f64>,
+    counts: Vec<u64>,
+    sum: f64,
 }
 
 #[derive(Clone)]
@@ -69,8 +74,11 @@ pub struct Histogram(Arc<Hist>);
 impl Histogram {
     pub fn observe(&self, v: f64) {
         let i = self.0.bounds.iter().position(|b| v <= *b).unwrap_or(self.0.bounds.len());
-        self.0.counts[i].fetch_add(1, Ordering::Relaxed);
-        *self.0.sum.lock().unwrap_or_else(|e| e.into_inner()) += v;
+        let mut seen = self.0.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = seen.counts.get_mut(i) {
+            *count += 1;
+            seen.sum += v;
+        }
     }
 }
 
@@ -150,8 +158,10 @@ impl Registry {
     }
 
     pub fn histogram(&self, name: &'static str, help: &'static str, bounds: &'static [f64], l: &[(&'static str, &str)]) -> Histogram {
-        let make =
-            || Value::Histogram(Histogram(Arc::new(Hist { bounds, counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(), sum: Mutex::new(0.0) })));
+        let make = || {
+            let seen = Mutex::new(Seen { counts: vec![0; bounds.len() + 1], sum: 0.0 });
+            Value::Histogram(Histogram(Arc::new(Hist { bounds, seen })))
+        };
         let (s, key) = self.get_or_add(name, help, l, make);
         match &s[&key].value {
             Value::Histogram(h) => h.clone(),
@@ -176,14 +186,14 @@ impl Registry {
                 Value::Counter(c) => sample(name, MetricKind::Counter, s.help, l, c.get() as f64),
                 Value::Gauge(g) => sample(name, MetricKind::Gauge, s.help, l, g.get() as f64),
                 Value::Histogram(h) => {
+                    let seen = h.0.seen.lock().unwrap_or_else(|e| e.into_inner());
                     let mut total = 0;
-                    let mut buckets = Vec::with_capacity(h.0.counts.len());
-                    for (i, c) in h.0.counts.iter().enumerate() {
-                        total += c.load(Ordering::Relaxed);
+                    let mut buckets = Vec::with_capacity(seen.counts.len());
+                    for (i, count) in seen.counts.iter().enumerate() {
+                        total += count;
                         buckets.push(Bucket { le: h.0.bounds.get(i).copied(), count: total });
                     }
-                    let sum = *h.0.sum.lock().unwrap_or_else(|e| e.into_inner());
-                    Sample { buckets, count: Some(total), ..sample(name, MetricKind::Histogram, s.help, l, sum) }
+                    Sample { buckets, count: Some(total), ..sample(name, MetricKind::Histogram, s.help, l, seen.sum) }
                 }
             });
         }
@@ -399,5 +409,26 @@ mod tests {
         assert!(find(&s2, "t_events_total", Some("a")).value > find(&s1, "t_events_total", Some("a")).value);
         assert_ne!(Registry::new().boot_id(), r.boot_id(), "each start has its own boot id");
         assert_eq!(MetricsSnapshot::decode(&s2.encode().unwrap()).unwrap(), s2);
+    }
+
+    /// Every snapshot taken while values come in has a sum of exactly the
+    /// values it counts: each is 1, so the two are the same number.
+    #[test]
+    fn a_histogram_s_sum_is_of_the_values_its_count_counts() {
+        const VALUES: u64 = 100_000;
+        let r = Registry::new();
+        let h = r.histogram("t_wait_seconds", "Wait.", &[0.1, 1.0], &[]);
+        let taken = || {
+            let s = r.snapshot().samples.into_iter().find(|x| x.name == "t_wait_seconds").unwrap();
+            (s.count.unwrap(), s.value)
+        };
+        std::thread::scope(|scope| {
+            let observing = scope.spawn(|| (0..VALUES).for_each(|_| h.observe(1.0)));
+            while !observing.is_finished() {
+                let (count, sum) = taken();
+                assert_eq!(count as f64, sum);
+            }
+        });
+        assert_eq!(taken(), (VALUES, VALUES as f64));
     }
 }
