@@ -50,7 +50,7 @@ use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::checkin::FfmpegSource;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::keys::MakeMkvKey;
-use scryer_transcode_optical::menu_clips::{helper, ranges, samples};
+use scryer_transcode_optical::menu_clips::program::{self, Program};
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
@@ -347,19 +347,16 @@ fn read_enrolment(path: &str) -> Result<String, ConfigError> {
 /// [`scryer_transcode_link::exit`]. Blocks until the worker ends; call it
 /// from a process's `main`, never from inside an async runtime.
 ///
-/// With [`helper::SUBCOMMAND`] as the first argument this process is not a
-/// worker but the helper one started, and ends with the fetch it was given;
-/// so too with [`samples::SUBCOMMAND`] and [`ranges::SUBCOMMAND`].
+/// Where the worker is its own MakeMKV helper ([`Program::Worker`]) and the
+/// first argument is one of the helper's ([`program::main`]), this process is
+/// not a worker but the helper one started, and ends with the fetch it was
+/// given.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter().peekable();
-    if args.next_if(|first| first == helper::SUBCOMMAND).is_some() {
-        return helper::main(args);
-    }
-    if args.next_if(|first| first == samples::SUBCOMMAND).is_some() {
-        return samples::main(args);
-    }
-    if args.next_if(|first| first == ranges::SUBCOMMAND).is_some() {
-        return ranges::main(args);
+    if Program::HERE == Program::Worker
+        && let Some(ended) = program::main(&mut args)
+    {
+        return ended;
     }
     // MAKEMKV_KEY_ENV stays in the process environment: removing it is
     // sound only while no other thread reads the environment, which a

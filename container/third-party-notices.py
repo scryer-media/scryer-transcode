@@ -4,12 +4,13 @@
     third-party-notices.py METADATA OUT [PROGRAM...]
 
 PROGRAM names workspace crates, scryer-optical-freemkv alone by default, which
-is what the worker archives and the image get. The desktop installers name
-every program they hold.
+is what the macOS and Windows worker archives get. The Linux ones and the image
+name scryer-optical-makemkv too, and the desktop installers every program they
+hold.
 
 METADATA is `cargo metadata --locked --format-version 1 --filter-platform
-<target> --features scryer-optical-freemkv/library` for one target; OUT
-gets each crate the programs depend on (normal dependencies only, since build
+<target> --features scryer-optical-freemkv/library`, with a --filter-platform
+for each target the programs are built for; OUT gets each crate the programs depend on (normal dependencies only, since build
 scripts and dev tools are not shipped) with its version, licence, source and
 the licence files it ships. A crate that ships none stops the script, with two
 exceptions when programs are named: a crate from a git repository takes the

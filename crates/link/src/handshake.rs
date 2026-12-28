@@ -33,7 +33,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub use crate::checkin::ClockReading;
+use crate::checkin::MAX_WORKER_NAME;
 use crate::crypto::{Identity, fingerprint, hex, random, verify, worker_id};
+pub use crate::enrol::MAX_TOKEN;
 use crate::error::{ErrorKind, LinkError};
 use crate::record::{Direction, SecureStream};
 use crate::version::{HelloFacts, ProtocolRange, negotiate};
@@ -45,9 +48,8 @@ const KDF_W2C: &str = "scryer-media transcode-link/1 2026-12-04 record key worke
 const KDF_C2W: &str = "scryer-media transcode-link/1 2026-12-04 record key core to worker";
 /// Largest handshake frame either side reads.
 pub const MAX_HANDSHAKE_FRAME: usize = 32 * 1024;
-/// Largest worker name and enrolment token accepted in a Finish.
-pub const MAX_NAME: usize = 256;
-pub const MAX_TOKEN: usize = 256;
+/// Largest worker name accepted in a Finish.
+pub const MAX_NAME: usize = MAX_WORKER_NAME;
 /// ML-KEM-1024 encapsulation key and ciphertext sizes.
 pub const EK_LEN: usize = 1568;
 pub const CT_LEN: usize = 1568;
@@ -164,32 +166,6 @@ pub fn parse_reply(reply: &[u8]) -> Result<Reply<'_>, LinkError> {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-/// The worker's clock against the core's, read from the reply: the core's
-/// time lies within `offset_ms ± uncertainty_ms` of the worker's (half the
-/// round trip either way).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockReading {
-    /// Core time minus worker time at the moment the core answered.
-    pub offset_ms: i64,
-    pub uncertainty_ms: u64,
-}
-
-impl ClockReading {
-    /// The reading for a reply stamped `core_time_ms`, to a hello sent at
-    /// `sent_wall_ms` (worker clock) that took `rtt_ms` to answer. An
-    /// offset past what an `i64` holds saturates.
-    pub fn new(core_time_ms: u64, sent_wall_ms: u64, rtt_ms: u64) -> Self {
-        let midpoint = i128::from(sent_wall_ms) + i128::from(rtt_ms / 2);
-        let offset = (i128::from(core_time_ms) - midpoint).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
-        Self { offset_ms: offset as i64, uncertainty_ms: rtt_ms.div_ceil(2) }
-    }
-
-    /// The least the clocks can be apart, given the uncertainty.
-    pub fn least_skew_ms(self) -> u64 {
-        self.offset_ms.unsigned_abs().saturating_sub(self.uncertainty_ms)
-    }
 }
 
 /// The worker's Finish, parsed (not yet verified).

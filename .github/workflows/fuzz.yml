@@ -1,0 +1,48 @@
+name: fuzz
+
+# The long fuzz run: every target, two hours of fuzzing in all, each night,
+# or by hand for a chosen time. ci.yml runs the short one.
+
+on:
+  schedule:
+    # 08:00 UTC.
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds of fuzzing in all, shared between the targets
+        type: number
+        default: 7200
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # As ci.yml builds AWS-LC.
+  AWS_LC_SYS_USE_SYSTEM: "0"
+  AWS_LC_SYS_STATIC: "1"
+  AWS_LC_SYS_SMALL: "0"
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  AWS_LC_SYS_PREBUILT_NASM: "0"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-26.04
+    # The budget, plus the build.
+    timeout-minutes: 180
+    env:
+      # A dated nightly, so a new nightly cannot break the job unannounced.
+      NIGHTLY: nightly-2026-08-12
+      # The sanitizer needs the glibc target; the installed cargo-fuzz
+      # otherwise builds for musl.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/fuzz
+        with:
+          # A scheduled run has no inputs.
+          seconds: ${{ inputs.seconds || 7200 }}

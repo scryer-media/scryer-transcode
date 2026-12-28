@@ -6,5 +6,7 @@
 /.worktrees
 /container/bin
 /container/ffmpeg
+/container/makemkv
 /container/rootfs
 /container/src
+/container/sysroot

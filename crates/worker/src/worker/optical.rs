@@ -122,8 +122,9 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
     let worker = std::env::current_exe().ok();
     let (readers, makemkv) = readers(config, worker.as_deref(), handed, keyed, makemkv);
     // The menu's files are read, through MakeMKV's library where they have
-    // to be, in this executable, started again.
-    let menu_clips = worker.map(|worker| Arc::new(LibraryFetcher { makemkv: makemkv.clone(), worker }) as Arc<dyn MenuClipFetcher>);
+    // to be, by the helper: this executable, started again, or on Linux the
+    // program beside it.
+    let menu_clips = worker.map(|worker| Arc::new(LibraryFetcher::beside(&worker, makemkv.clone())) as Arc<dyn MenuClipFetcher>);
     let titles = (!config.no_makemkv).then_some(makemkv);
     Some(
         native

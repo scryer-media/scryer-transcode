@@ -29,22 +29,30 @@
 //! the core calls [`handshake::server_handshake`] with its own
 //! [`handshake::ServerPolicy`]. Every error carries an [`ErrorKind`] with a
 //! stable code.
+//!
+//! The connection itself ([`handshake`], [`record`], [`body`], [`accept`])
+//! and the cryptography under it are the `transport` feature, on by default. A
+//! program that only shares the wire types builds without it.
 
+#[cfg(feature = "transport")]
 pub mod accept;
 pub mod api;
 pub mod attachments;
+#[cfg(feature = "transport")]
 pub mod body;
 pub mod capabilities;
 pub mod checkin;
 pub mod chunks;
 pub mod clip_ranges;
 pub mod control;
+#[cfg(feature = "transport")]
 pub mod crypto;
 pub mod early_previews;
 pub mod enrol;
 pub mod error;
 pub mod evidence;
 pub mod exit;
+#[cfg(feature = "transport")]
 pub mod handshake;
 pub mod join;
 pub mod kept;
@@ -63,13 +71,15 @@ pub mod pairing;
 pub mod park;
 pub mod pass;
 pub mod read_cause;
+#[cfg(feature = "transport")]
 pub mod record;
 pub mod text;
 pub mod titles;
-#[cfg(test)]
+#[cfg(all(test, feature = "transport"))]
 mod vectors;
 pub mod version;
 
+#[cfg(feature = "transport")]
 pub use crypto::{Identity, crc64, fingerprint, worker_id};
 pub use error::{ErrorKind, LinkError};
 pub use version::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
