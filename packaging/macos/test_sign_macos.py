@@ -179,6 +179,19 @@ class SigningPolicy(unittest.TestCase):
         (self.app / "Contents/Resources/text").write_bytes(prefix)
         self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
 
+    def test_player_roots_laid_end_to_end_exempt_no_other_home_path(self):
+        worker = self.app / "Contents/MacOS" / sign.programs()[-1]
+        roots = b"/home" + b"/persistent"
+        worker.write_bytes(b"x" * 64 + roots + b"BDMV/index.bdmv")
+        sign.privacy(self.app)
+        home = b"/home"
+        for refused in (home + b"/persisten/", home + b"/other/persistent/"):
+            worker.write_bytes(refused)
+            self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
+        worker.write_bytes(b"")
+        (self.app / "Contents/Resources/text").write_bytes(roots + b"BDMV/")
+        self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
+
     def test_notarization_needs_explicit_acceptance(self):
         submission = "00000000-0000-4000-8000-000000000001"
         for status, code in [("Accepted", 0), ("Invalid", 0), ("In Progress", 1), ("Accepted", 1)]:

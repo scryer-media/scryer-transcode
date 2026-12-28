@@ -87,7 +87,7 @@ jobs:
     if: ${{ inputs.sign && !inputs.skip }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
-    environment: windows-release
+    environment: ${{ inputs.release && 'windows-release' || 'windows-signing-test' }}
     outputs:
       ready: ${{ steps.check.outputs.ready }}
     steps:
@@ -310,7 +310,7 @@ jobs:
     if: needs.windows-signing.outputs.ready == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 20
-    environment: windows-release
+    environment: ${{ inputs.release && 'windows-release' || 'windows-signing-test' }}
     permissions:
       contents: read
       id-token: write
@@ -441,7 +441,7 @@ jobs:
       needs.windows-sign-programs.result == 'success'
     runs-on: windows-2025-vs2026
     timeout-minutes: 20
-    environment: windows-release
+    environment: ${{ inputs.release && 'windows-release' || 'windows-signing-test' }}
     permissions:
       contents: read
       id-token: write
