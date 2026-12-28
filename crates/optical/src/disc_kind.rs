@@ -56,10 +56,9 @@ pub(crate) fn of_reader<R: io::Read + io::Seek>(disc: &mut mediaprobe::DiscReade
     Some(if dvd { DiscKind::DvdVideo } else { DiscKind::Other })
 }
 
-#[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
 pub(crate) use mounted::look;
 
-#[cfg(any(target_os = "macos", windows, test, feature = "optical-fake"))]
+#[cfg_attr(not(any(target_os = "macos", windows, test, feature = "optical-fake")), allow(dead_code, reason = "only reached where the system mounts the disc"))]
 mod mounted {
     use std::ffi::OsStr;
     use std::fs::{self, DirEntry, File};
