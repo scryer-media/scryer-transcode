@@ -42,7 +42,7 @@ fn guarded(spec: &PassSpec) {
 /// command line, to see what ffmpeg's filter sees; a pass cannot say it.
 fn copy_run(src: &Path, dir: &Path, cut_ms: Option<i64>, drop: Option<&str>) -> Vec<i64> {
     let r = Restart { ss: 0.0, vj: 0, copy_from_ms: vec![cut_ms], opus_kept: 0 };
-    let args = pass_args(&preset(), &copy_only_shape(), &[], 0.0, &r, None);
+    let args = pass_args(&preset(), &copy_only_shape(), &[], 0.0, &r, None).unwrap();
     assert!(args.video.is_none());
     guarded(&args);
     let side = dir.join("side.mkv");
@@ -120,9 +120,16 @@ fn a_restart_keeps_copied_packets_that_have_no_pts() {
 
 struct OpusCheck {
     snap: Result<ResumeGrid, String>,
-    /// Sample offset of the restart's audio against the first run's.
-    offset: i64,
-    error: f64,
+    /// The restart's audio against the first run's; `None` when either is
+    /// too short to compare.
+    found: Option<Match>,
+}
+
+impl OpusCheck {
+    /// The restart goes on with the same audio, on the sample.
+    fn lands(&self) -> bool {
+        self.snap.is_ok() && self.found.is_some_and(|m| m.offset == 0 && m.is_same_audio())
+    }
 }
 
 /// A first run and a restart holding `kept` Opus packets: where the
@@ -149,7 +156,7 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     let keys = frames.as_ref().map(|f| f.key_seconds()).unwrap_or_default();
     let dir = temp("opus");
     let run = |r: &Restart, tag: &str| {
-        let args = pass_args(&preset, &shape, &[], 0.0, r, Some(&facts));
+        let args = pass_args(&preset, &shape, &[], 0.0, r, Some(&facts)).unwrap();
         guarded(&args);
         let side = dir.join(format!("{tag}.mkv"));
         run_under_test(&local_argv(&args, src, &dir, &side));
@@ -171,9 +178,9 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
     // keeps, so its decoded sample j is the first run's decoded sample
     // kept * 960 + j: both carry the same pre-skip.
     let x = (kept * 960) as usize;
-    let (offset, error) = best_offset(&whole, &part, x, 24000, 4800, 2048);
+    let found = best_offset(&whole, &part, x, 24000, 4800, 2048);
     let _ = std::fs::remove_dir_all(&dir);
-    OpusCheck { snap, offset, error }
+    OpusCheck { snap, found }
 }
 
 /// One case of [`opus_restarts_land_on_the_sample`]: a source of the
@@ -182,8 +189,8 @@ fn opus_restart_offset(src: &Path, kept: u64) -> OpusCheck {
 fn opus_case(dir: &Path, name: &str, audio: &[&str], sr: u32, container: &str) -> bool {
     let src = av_source(dir, name, audio, sr, container);
     let c = opus_restart_offset(&src, 600);
-    eprintln!("OPUS {name}: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
-    c.snap.is_ok() && c.offset == 0
+    eprintln!("OPUS {name}: snap {:?}, restart found {:?}", c.snap, c.found);
+    c.lands()
 }
 
 /// After a restart the Opus input must continue exactly where
@@ -236,8 +243,8 @@ fn opus_restarts_land_on_the_sample() {
     let laced = dir.join("laced.mkv");
     laced_mkv(&laced, "A_TRUEHD", 48000.0, 2, &truehd_frames(&dir, 20), 40, 8);
     let c = opus_restart_offset(&laced, 600);
-    eprintln!("OPUS laced truehd: snap {:?}, restart offset {} samples (mean error {:.1})", c.snap, c.offset, c.error);
-    if c.snap.is_err() || c.offset != 0 {
+    eprintln!("OPUS laced truehd: snap {:?}, restart found {:?}", c.snap, c.found);
+    if !c.lands() {
         bad.push("laced truehd");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -312,13 +319,13 @@ fn segments_start_on_their_boundary_frames() {
     let first = Restart::first(&shape);
 
     let origin = segment_origin(&frames, &b, 0);
-    let args = pass_args(&preset, &shape, &b, origin, &first, None);
+    let args = pass_args(&preset, &shape, &b, origin, &first, None).unwrap();
     guarded(&args);
     let got = segment_starts(&args, &src);
     // With the earliest pts as the origin, discarded frames included, the cuts miss.
     let earliest = crate::facts::FrameList::new(source.video().unwrap(), source.start_s, true);
     let old_origin = earliest.seconds(earliest.pts[0]);
-    let old_args = pass_args(&preset, &shape, &b, old_origin, &first, None);
+    let old_args = pass_args(&preset, &shape, &b, old_origin, &first, None).unwrap();
     let old = segment_starts(&old_args, &src);
     // Without `-avoid_negative_ts disabled`, B-frame timestamps shift.
     let shifted = segment_starts_with(&args, &src, without_segment_avoid_negative_ts);
@@ -334,7 +341,7 @@ fn segments_start_on_their_boundary_frames() {
     let ledger = [TrackLedger { track: 2, packets: 1, keep: 1, resume_ts: Some((b[1] * 1000.0) as i64) }];
     let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: o2, format: shape.input_format };
     let r = Restart::after(&first, Some(&ledger), 2, &shape, None, &seek);
-    let args = pass_args(&preset, &shape, &b, o2, &r, None);
+    let args = pass_args(&preset, &shape, &b, o2, &r, None).unwrap();
     guarded(&args);
     let got = segment_starts(&args, &src);
     eprintln!("restart at segment 2 with -ss {}: segments start at {got:?}", r.ss);
@@ -352,8 +359,8 @@ fn segments_start_on_their_boundary_frames() {
 /// too, and must cut elsewhere.
 #[test]
 #[cfg_attr(
-    not(all(under_test_video, fixture_has = "libx264", fixture_has = "aac")),
-    ignore = "needs the fixture ffmpeg's libx264 and aac encoders, and a video encoder in the ffmpeg under test (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
+    not(all(under_test_floor, under_test_video, fixture_has = "libx264", fixture_has = "aac")),
+    ignore = "needs the fixture ffmpeg's libx264 and aac encoders, and an ffmpeg under test at the worker's floor with a video encoder (libx265, libsvtav1, hevc_videotoolbox, hevc_nvenc or av1_nvenc, or SCRYER_TX_E2E_ENCODER)"
 )]
 fn restart_segments_cut_on_their_boundaries() {
     require(&["libx264", "aac"], &[]);
@@ -384,7 +391,7 @@ fn restart_segments_cut_on_their_boundaries() {
     let keys = frames.key_seconds();
     eprintln!("restart cuts: boundaries {b:?}; key frames {keys:?}; boundary frames {want:?}");
     let first = Restart::first(&shape);
-    let args = pass_args(&preset, &shape, &b, segment_origin(&frames, &b, 0), &first, None);
+    let args = pass_args(&preset, &shape, &b, segment_origin(&frames, &b, 0), &first, None).unwrap();
     guarded(&args);
     let got = segment_starts(&args, &src);
     eprintln!("restart cuts: first pass segments start at {got:?}");
@@ -397,13 +404,13 @@ fn restart_segments_cut_on_their_boundaries() {
         let seek = SeekFacts { start_s: frames.format_start_s, keys_s: &keys, video_from_s: origin, format: shape.input_format };
         let r = Restart::after(&first, Some(&ledger), vj, &shape, None, &seek);
         assert!(r.ss > 0.0 && r.ss < origin, "the restart seeks before its first segment");
-        let args = pass_args(&preset, &shape, &b, origin, &r, None);
+        let args = pass_args(&preset, &shape, &b, origin, &r, None).unwrap();
         guarded(&args);
         let got = segment_starts(&args, &src);
         // The same pass with its cut times counted from zero, and from -ss.
-        let zero = pass_args(&preset, &shape, &b, 0.0, &r, None);
+        let zero = pass_args(&preset, &shape, &b, 0.0, &r, None).unwrap();
         let from_zero = segment_starts(&zero, &src);
-        let at_ss = pass_args(&preset, &shape, &b, r.ss, &r, None);
+        let at_ss = pass_args(&preset, &shape, &b, r.ss, &r, None).unwrap();
         let from_ss = segment_starts(&at_ss, &src);
         eprintln!(
             "restart cuts: at segment {vj}, -ss {:.2}, origin {origin}: segments start at {got:?}; cut times from zero {from_zero:?}; from -ss {from_ss:?}; planned {:?}",
@@ -452,7 +459,7 @@ fn drift_case(dir: &Path, name: &str, audio: &[&str], sr: u32, container: &str, 
     let opus_at = shape.side.iter().position(|t| t.kind == SideKind::Opus).unwrap();
     let ai = shape.side[opus_at].source_index;
     let facts = OpusFacts::new(&source, ai).unwrap();
-    let args = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts));
+    let args = pass_args(&preset, &shape, &[], 0.0, &Restart::first(&shape), Some(&facts)).unwrap();
     guarded(&args);
     let side = dir.join(format!("{name}-side.mkv"));
     run_under_test(&local_argv(&args, &src, dir, &side));
@@ -480,7 +487,10 @@ fn drift_case(dir: &Path, name: &str, audio: &[&str], sr: u32, container: &str, 
     // 0.2 s either side.
     let offset_at = |w: &[i16], t: f64| {
         let reference: Vec<i16> = (0..len + 2 * 9600).map(|i| chirp(t - 0.2 + i as f64 / 48_000.0, secs)).collect();
-        best_offset(&reference, w, 9600, 4800, 24_000, 9600)
+        let found = best_offset(&reference, w, 9600, 4800, 24_000, 9600);
+        let found = found.unwrap_or_else(|| panic!("{name}: {} samples at {t} s are too few to compare", w.len()));
+        assert!(found.is_same_audio(), "{name}: the source's audio is not within 0.2 s of {t} s: {found:?}");
+        (found.offset, found.error)
     };
     let (early, e1) = offset_at(&d.windows[0], early_s);
     let (late, e2) = offset_at(&d.windows[1], late_s);
@@ -598,7 +608,10 @@ fn numbered_avi(dir: &Path) -> std::path::PathBuf {
 /// (the first run writes frames 0-48, 49-73, 74-149), and a restart's trim
 /// keeps frames the held segments already hold.
 #[test]
-#[cfg_attr(not(all(under_test_video, fixture_has = "mpeg4")), ignore = "needs the fixture ffmpeg's mpeg4 encoder and a video encoder in the ffmpeg under test")]
+#[cfg_attr(
+    not(all(under_test_floor, under_test_video, fixture_has = "mpeg4")),
+    ignore = "needs the fixture ffmpeg's mpeg4 encoder, and an ffmpeg under test at the worker's floor with a video encoder"
+)]
 fn avi_b_frame_restarts_keep_every_frame_once_on_decoded_times() {
     let encoder = video_encoder_under_test();
     let dir = temp("avi-bf");
@@ -619,14 +632,14 @@ fn avi_b_frame_restarts_keep_every_frame_once_on_decoded_times() {
 
     let index = plan(0);
     let b = boundaries(&index, 25);
-    let args = pass_args(&preset, &shape, &b, segment_origin(&index, &b, 0), &first, None);
+    let args = pass_args(&preset, &shape, &b, segment_origin(&index, &b, 0), &first, None).unwrap();
     let on_index = segment_frame_numbers(&args, &src);
     eprintln!("index times: segments hold {:?}", on_index.iter().map(|s| (s[0], s.len())).collect::<Vec<_>>());
     assert_ne!(on_index, planned, "a plan on index times cuts elsewhere on this source");
 
     let decoded = plan(1);
     let b = boundaries(&decoded, 25);
-    let args = pass_args(&preset, &shape, &b, segment_origin(&decoded, &b, 0), &first, None);
+    let args = pass_args(&preset, &shape, &b, segment_origin(&decoded, &b, 0), &first, None).unwrap();
     guarded(&args);
     let one = segment_frame_numbers(&args, &src);
     assert_eq!(one, planned, "first run");
@@ -637,7 +650,7 @@ fn avi_b_frame_restarts_keep_every_frame_once_on_decoded_times() {
     let seek = SeekFacts { start_s: 0.0, keys_s: &keys, video_from_s: origin, format: SourceFormat::Avi };
     let r = Restart::after(&first, None, vj, &shape, None, &seek);
     assert!(r.ss > 0.0, "the restart seeks");
-    let args = pass_args(&preset, &shape, &b, origin, &r, None);
+    let args = pass_args(&preset, &shape, &b, origin, &r, None).unwrap();
     guarded(&args);
     let two = segment_frame_numbers(&args, &src);
     assert_eq!(two, planned[vj..], "restart at segment {vj}, -ss {}", r.ss);
@@ -651,7 +664,10 @@ fn avi_b_frame_restarts_keep_every_frame_once_on_decoded_times() {
 /// where decoded times run a frame behind the index, that segment holds every
 /// frame once, in order, so nothing in the pass depends on either time base.
 #[test]
-#[cfg_attr(not(all(under_test_video, fixture_has = "mpeg4")), ignore = "needs the fixture ffmpeg's mpeg4 encoder and a video encoder in the ffmpeg under test")]
+#[cfg_attr(
+    not(all(under_test_floor, under_test_video, fixture_has = "mpeg4")),
+    ignore = "needs the fixture ffmpeg's mpeg4 encoder, and an ffmpeg under test at the worker's floor with a video encoder"
+)]
 fn avi_b_frame_source_from_its_start_writes_every_frame_once() {
     let encoder = video_encoder_under_test();
     let dir = temp("avi-bf-whole");
@@ -659,7 +675,7 @@ fn avi_b_frame_source_from_its_start_writes_every_frame_once() {
     let preset = Preset { quality: quality(encoder), encoder, decode: Decode::Software, audio: AudioMode::Copy, video_copy: false };
     let shape = Shape { video_copy: false, side: vec![], input_format: SourceFormat::Avi };
     let first = Restart::first(&shape);
-    let args = pass_args(&preset, &shape, &[], 0.0, &first, None);
+    let args = pass_args(&preset, &shape, &[], 0.0, &first, None).unwrap();
     let video = args.video.as_ref().unwrap();
     assert_eq!((video.trim_us, video.key_frames_us.len(), video.cuts_us.len(), args.source.as_ref().unwrap().seek_cs), (None, 0, 0, 0));
     guarded(&args);

@@ -585,19 +585,41 @@ pub fn opus_decode(file: &Path, stream: usize, windows: &[(usize, usize)]) -> Op
     OpusDecoded { windows: out, samples: at, pre_skip, packets }
 }
 
+/// Where `part` was found by [`best_offset`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Match {
+    /// Samples away from where it was looked for.
+    pub offset: i64,
+    /// The mean difference of a sample there.
+    pub error: f64,
+}
+
+/// The mean difference below which two stretches of the full-scale test
+/// chirp are the same audio, coded or not. A full-scale sine's mean level is
+/// 20 900; a chirp against another stretch of itself differs by as much.
+pub const SAME_AUDIO: f64 = 2_000.0;
+
+impl Match {
+    /// The audio there is the same, not only the least different.
+    pub fn is_same_audio(&self) -> bool {
+        self.error < SAME_AUDIO
+    }
+}
+
 /// The offset `d` (samples) at which `part` best matches `whole[start + d..]`,
-/// over `part[skip..skip + len]`, searched within ±`reach`.
-pub fn best_offset(whole: &[i16], part: &[i16], start: usize, skip: usize, len: usize, reach: i64) -> (i64, f64) {
-    let mut best = (0, f64::INFINITY);
-    for d in -reach..=reach {
-        let at = start as i64 + skip as i64 + d;
-        if at < 0 || at as usize + len > whole.len() || skip + len > part.len() {
-            continue;
-        }
-        let w = &whole[at as usize..at as usize + len];
-        let e: f64 = w.iter().zip(&part[skip..skip + len]).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / len as f64;
-        if e < best.1 {
-            best = (d, e);
+/// over `part[skip..skip + len]`, searched within ±`reach`. `None` when there
+/// is nothing to compare: `part` is too short, or `whole` is everywhere in
+/// reach. The best match may still be a bad one: see
+/// [`Match::is_same_audio`].
+pub fn best_offset(whole: &[i16], part: &[i16], start: usize, skip: usize, len: usize, reach: i64) -> Option<Match> {
+    let part = part.get(skip..skip + len).filter(|p| !p.is_empty())?;
+    let mut best: Option<Match> = None;
+    for offset in -reach..=reach {
+        let window = usize::try_from((start + skip) as i64 + offset).ok().and_then(|at| whole.get(at..at + len));
+        let Some(window) = window else { continue };
+        let error = window.iter().zip(part).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / len as f64;
+        if best.is_none_or(|b| error < b.error) {
+            best = Some(Match { offset, error });
         }
     }
     best
@@ -660,4 +682,35 @@ pub fn ac3_frames(dir: &Path, seconds: u32) -> Vec<Vec<u8>> {
     let frames: Vec<Vec<u8>> = data.chunks(768).map(<[u8]>::to_vec).collect();
     assert!(frames.iter().all(|f| f.len() == 768 && f[0] == 0x0B && f[1] == 0x77), "constant-size AC-3 frames");
     frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second of the test chirp.
+    fn chirp(samples: usize) -> Vec<i16> {
+        let at = |i: usize| i as f64 / 48_000.0;
+        (0..samples).map(|i| ((2.0 * std::f64::consts::PI * (200.0 + 400.0 * at(i)) * at(i)).sin() * 32_767.0) as i16).collect()
+    }
+
+    #[test]
+    fn audio_is_found_where_it_is_and_nowhere_when_too_short() {
+        let whole = chirp(48_000);
+        for offset in [-300, 0, 7] {
+            let part = &whole[(10_000 + offset) as usize..];
+            let found = best_offset(&whole, part, 10_000, 1000, 4800, 512).unwrap();
+            assert_eq!(found, Match { offset, error: 0.0 });
+            assert!(found.is_same_audio());
+        }
+        // Too short a part, or none of the whole in reach, matches nothing.
+        assert_eq!(best_offset(&whole, &whole[..5799], 0, 1000, 4800, 512), None);
+        assert_eq!(best_offset(&whole, &[], 0, 0, 0, 512), None);
+        assert_eq!(best_offset(&whole, &whole, 48_000, 0, 4800, 512), None);
+        // The least different of what is in reach is not the same audio.
+        let elsewhere = best_offset(&whole, &whole[30_000..], 0, 0, 4800, 512).unwrap();
+        assert!(!elsewhere.is_same_audio(), "{elsewhere:?}");
+        let silence = best_offset(&whole, &[0; 4800], 0, 0, 4800, 512).unwrap();
+        assert!(!silence.is_same_audio(), "{silence:?}");
+    }
 }
