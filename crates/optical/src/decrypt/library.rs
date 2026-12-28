@@ -1,6 +1,6 @@
 //! `libmmbd`, the library MakeMKV installs beside `makemkvcon`, loaded when
-//! it is needed and by its own published interface. It is never linked,
-//! shipped or changed. It runs only in a process of its own
+//! it is needed and by its own published interface. It is never linked or
+//! changed, and only the worker image ships it. It runs only in a process of its own
 //! ([`crate::menu_clips::helper`]), on that process's main thread.
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};

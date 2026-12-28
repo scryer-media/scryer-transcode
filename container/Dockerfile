@@ -1,6 +1,6 @@
-# The all-in-one worker image: the worker, Scryer's ffmpeg as released, and
-# the GPU user space ffmpeg loads at run time. Distroless: no shell, no
-# package manager.
+# The all-in-one worker image: the worker, Scryer's ffmpeg as released, the
+# GPU user space ffmpeg loads at run time, and MakeMKV. Distroless: no shell,
+# no package manager.
 #
 # Before the build, prepare.sh puts in this folder, for one architecture:
 #
@@ -9,20 +9,32 @@
 #                the archive's checksums
 #   fetch.sh     fetches the GPU user space's pinned sources (sources.txt)
 #                into src/
-#   bin/<arch>/  holds the worker, the release's static musl build, its
-#                FreeMKV helper scryer-optical-freemkv and the helper's
-#                THIRD-PARTY-NOTICES.txt, and bin/LICENSE the worker's
-#                licence; rootfs/ the empty state and scratch folders
+#   makemkv-fetch.sh  fetches MakeMKV's pinned archives (makemkv.txt) into
+#                makemkv/
+#   bin/<arch>/  holds the worker, linked to glibc (worker.sh), its FreeMKV
+#                helper scryer-optical-freemkv, the release's static musl
+#                build, and the helper's THIRD-PARTY-NOTICES.txt, and
+#                bin/LICENSE the worker's licence; rootfs/ the empty state
+#                and scratch folders
 #
-# The build stage has no network. It builds the GPU user space with Debian
-# 13's compiler (gpu.sh), so its C++ libraries need only the libstdc++ the
-# distroless base carries, and installs it at /opt/scryer, its path in the
-# image: libva and libdrm, Mesa's VA drivers (AMD radeonsi, and d3d12 for
-# WSL2: two names for one libgallium) and RADV, the Vulkan loader, and on
-# amd64 Intel's iHD VA driver and Quick Sync runtime. ffmpeg is the released
-# file unchanged. It names no library folder of its own, so the image sets
-# LD_LIBRARY_PATH to /opt/scryer/lib: the loader finds libva there, and
-# ffmpeg's Quick Sync dispatcher the runtime.
+# The build stages compile without network. The first builds the GPU user
+# space with Debian 13's compiler (gpu.sh), so its C++ libraries need
+# only the libstdc++ the distroless base carries, and installs it at
+# /opt/scryer, its path in the image: libva and libdrm, Mesa's VA drivers
+# (AMD radeonsi, and d3d12 for WSL2: two names for one libgallium) and
+# RADV, the Vulkan loader, and on amd64 Intel's iHD VA driver and Quick
+# Sync runtime. ffmpeg is the released file unchanged. It names no
+# library folder of its own, so the image sets LD_LIBRARY_PATH to
+# /opt/scryer/lib: the loader finds libva there, and ffmpeg's Quick Sync
+# dispatcher the runtime.
+#
+# The other stage (makemkv.sh) puts MakeMKV where its own installer does:
+# makemkvcon, unchanged, in /usr/bin, where the worker finds it on PATH; its
+# data in /usr/share/MakeMKV; and the libraries built from its source in
+# /usr/lib. One of those, libmmbd, the worker loads into a process of its
+# own, so the worker is linked to glibc: a static program cannot load a
+# library. There is no Java runtime in the image. A read needs a
+# registration and the drive's device nodes, which arrive at run time.
 #
 # GPUs arrive at run time from the container engine: /dev/dri/renderD* for
 # Intel and AMD; NVIDIA's driver libraries through NVIDIA's container
@@ -42,6 +54,23 @@ ARG DEBIAN=debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07
 ARG DISTROLESS=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 
 FROM ${DISTROLESS} AS base
+
+FROM ${DEBIAN} AS makemkv
+# Debian's ffmpeg source package comes with the packages, so the build itself
+# needs no network.
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential pkgconf libexpat1-dev libssl-dev zlib1g-dev libcurl4t64 \
+    && mkdir /ffmpeg-source && cd /ffmpeg-source \
+    && apt-get source --download-only ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+ARG JOBS=8
+COPY --from=base /usr/lib /base-usr-lib
+RUN --network=none --mount=type=bind,source=makemkv,target=/makemkv \
+    --mount=type=bind,source=makemkv.sh,target=/makemkv.sh \
+    --mount=type=bind,source=needed.sh,target=/needed.sh \
+    sh /makemkv.sh /makemkv /ffmpeg-source "/base-usr-lib/$(uname -m)-linux-gnu" /stage "$JOBS"
 
 FROM ${DEBIAN} AS build
 RUN apt-get update \
@@ -70,6 +99,7 @@ RUN --network=none --mount=type=bind,source=src,target=/src --mount=type=bind,so
 
 COPY --from=base /usr/lib /base-usr-lib
 RUN --network=none --mount=type=bind,source=stage.sh,target=/stage.sh \
+    --mount=type=bind,source=needed.sh,target=/needed.sh \
     --mount=type=bind,source=src,target=/src \
     --mount=type=bind,source=ffmpeg/${TARGETARCH}/ffmpeg,target=/ffmpeg \
     mkdir /stage && sh /stage.sh "$PREFIX" /ffmpeg "/base-usr-lib/$(uname -m)-linux-gnu" /stage /src
@@ -86,6 +116,7 @@ LABEL org.opencontainers.image.title="scryer-transcode-worker" \
       org.opencontainers.image.revision="${REVISION}"
 
 COPY --from=build /stage/ /
+COPY --from=makemkv /stage/ /
 # ffmpeg's licence, the licences of the libraries linked into it, and where
 # its source is.
 COPY --chmod=0644 ffmpeg/${TARGETARCH}/COPYING.GPLv3 ffmpeg/${TARGETARCH}/SOURCE.txt \

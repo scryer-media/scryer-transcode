@@ -9,7 +9,9 @@ name: release
 # (built with the `library` feature), LICENSE and THIRD-PARTY-NOTICES.txt,
 # the licences of the crates the helper links for that target, and Scryer's
 # ffmpeg for the platform in `ffmpeg/`, with its licences and where its source
-# is. That ffmpeg is the release container/ffmpeg-version names, the image's
+# is. The archives' worker is a static musl build; the image's is linked to
+# glibc, because it loads MakeMKV's library (container/worker.sh). The
+# archives' ffmpeg is the release container/ffmpeg-version names, the image's
 # too, verified before it is packed (container/archive.sh). Windows on Arm has
 # no Scryer ffmpeg build, so its archive has none. The manifest
 # `scryer-transcode-worker.json` names every archive with its size, BLAKE3
@@ -529,10 +531,39 @@ jobs:
             --notes "$notes" \
             dist/* provenance/scryer-transcode-worker-provenance.intoto.jsonl
 
+  # The image's worker, which is linked to glibc and not the archives' static
+  # build (container/worker.sh).
+  image-worker:
+    needs: trust
+    name: image worker (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-26.04
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add ${{ matrix.target }}
+      - name: Build
+        run: sh container/worker.sh --out built/scryer-transcode-worker
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-worker-${{ matrix.arch }}
+          path: built/*
+          if-no-files-found: error
+
   # Each architecture is built on a runner of its own and pushed by digest
   # alone. No release tag names the image before verify-image has passed.
   image-build:
-    needs: package
+    needs: [package, image-worker]
     name: image (${{ matrix.arch }})
     strategy:
       matrix:
@@ -566,6 +597,10 @@ jobs:
         with:
           name: worker-${{ matrix.target }}
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-worker-${{ matrix.arch }}
+          path: built
       - name: Stage what the image is built from
         env:
           ARCH: ${{ matrix.arch }}
@@ -574,7 +609,7 @@ jobs:
           set -eu
           name="scryer-transcode-worker-${GITHUB_REF_NAME#v}-$TARGET"
           tar -xzf "dist/$name.tar.gz" -C dist
-          sh container/prepare.sh --arch "$ARCH" --worker "dist/$name/scryer-transcode-worker" \
+          sh container/prepare.sh --arch "$ARCH" --worker built/scryer-transcode-worker \
             --helper "dist/$name/scryer-optical-freemkv" --notices "dist/$name/THIRD-PARTY-NOTICES.txt"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -603,7 +638,7 @@ jobs:
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
             REVISION=${{ github.sha }}
             JOBS=4
-      - name: Start the worker from the pushed image and keep its digest
+      - name: Start the pushed image's programs and keep its digest
         env:
           ARCH: ${{ matrix.arch }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -611,9 +646,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          docker run --rm --network none --read-only --platform "linux/$ARCH" \
-            --entrypoint /usr/local/bin/scryer-transcode-worker \
-            "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" --version
+          sh container/check.sh "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" "$ARCH"
           mkdir digests
           printf '%s\n' "$DIGEST" > "digests/$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

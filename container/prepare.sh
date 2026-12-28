@@ -4,14 +4,14 @@
 #   container/prepare.sh --arch amd64|arm64 --worker FILE --helper FILE
 #                        --notices FILE
 #
-# --worker is the worker's static musl build for that architecture,
-# --helper its FreeMKV helper scryer-optical-freemkv from the same release
-# archive, which the worker finds beside itself, and --notices that
-# archive's THIRD-PARTY-NOTICES.txt, the licences of the crates the helper
-# links. Gets the
-# released ffmpeg (ffmpeg.sh) and the GPU user space's pinned sources
-# (fetch.sh), each verified, then lays out bin/ and rootfs/ as the
-# Dockerfile describes. Needs what those two scripts need.
+# --worker is the worker built for the image (worker.sh) for that
+# architecture, --helper its FreeMKV helper scryer-optical-freemkv, the
+# static musl build of the release archive, which the worker finds beside
+# itself, and --notices that archive's THIRD-PARTY-NOTICES.txt, the licences
+# of the crates the helper links. Gets the released ffmpeg (ffmpeg.sh), the
+# GPU user space's pinned sources (fetch.sh) and MakeMKV's pinned archives
+# (makemkv-fetch.sh), each verified, then lays out bin/ and rootfs/ as the
+# Dockerfile describes. Needs what those three scripts need.
 
 set -eu
 
@@ -41,6 +41,7 @@ esac
 
 sh "$here/ffmpeg.sh" --arch "$arch"
 sh "$here/fetch.sh" --arch "$machine"
+sh "$here/makemkv-fetch.sh"
 mkdir -p "$here/bin/$arch" "$here/rootfs/var/lib/scryer-transcode/state" "$here/rootfs/scratch"
 cp "$worker" "$here/bin/$arch/scryer-transcode-worker"
 cp "$helper" "$here/bin/$arch/scryer-optical-freemkv"
