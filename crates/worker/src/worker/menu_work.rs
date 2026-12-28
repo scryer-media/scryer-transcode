@@ -581,9 +581,14 @@ impl Worker {
             Err(FetchEnd::Fault(fault)) => {
                 // Told beside the fault, which stays the end: a drive may
                 // count one insertion more with nobody at it.
-                let (inv, source) = (self.inventory.clone(), source.clone());
-                let looked = tokio::task::spawn_blocking(move || inv.map(|inv| inv.check_disc(&source))).await;
-                let changed = matches!(looked, Ok(Some(Err(PassEnd::PassDiscChanged))));
+                let looked = match &self.inventory {
+                    Some(inv) => self.same_disc(h, inv, source).await,
+                    None => Ok(Ok(())),
+                };
+                if let Err(PassEnd::PassCancelled) = looked {
+                    return Err((PassEnd::PassCancelled, None));
+                }
+                let changed = matches!(looked, Ok(Err(PassEnd::PassDiscChanged)));
                 (vec![], Some(Clipless { unread: told.fault, exit: told.exit, room: told.room, ..Clipless::new(fault) }.reinserted(changed)))
             }
         };
@@ -631,9 +636,13 @@ impl Worker {
     }
 
     /// The pass of `h` needs its drive no more: another job may have it. `h`
-    /// is held on under a key of its own.
+    /// is held on under a key of its own. Work that lingers may still use the
+    /// drive: it is kept then.
     fn let_drive_go(&self, h: &Arc<HeldJob>) {
         let JobSource::Drive(source) = &h.source else { return };
+        if h.stuck.locked().is_some() {
+            return;
+        }
         if self.held.locked().rekey(h, menu_key(&h.job), &drive_key(&source.drive)) {
             self.drives_changed();
         }
@@ -680,6 +689,26 @@ fn menu_key(job: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::lifecycle_tests::{gated, worker};
+
+    /// Work of the pass that has not ended may still use the drive: it is
+    /// not given up for the menu to be drawn.
+    #[tokio::test]
+    async fn a_drive_that_lingering_work_uses_is_not_given_up() {
+        let (worker, _notices, stop, dir) = worker("menu-drive", |_| ()).await;
+        let h = worker.hold_drive("slot", "disc");
+        let (open, stuck) = gated("the look at the disc");
+        h.linger(stuck);
+        worker.let_drive_go(&h);
+        assert_eq!(worker.held.locked().by_resource.keys().collect::<Vec<_>>(), [&drive_key("slot")]);
+        let stuck = h.stuck.locked().take().unwrap();
+        open.send(()).unwrap();
+        stuck.ended.await;
+        worker.let_drive_go(&h);
+        assert_eq!(worker.held.locked().by_resource.keys().collect::<Vec<_>>(), [&menu_key("disc")]);
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_disc_without_a_menu_is_no_failure_of_its_pages() {

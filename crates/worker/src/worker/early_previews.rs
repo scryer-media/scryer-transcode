@@ -128,8 +128,8 @@ impl Worker {
     }
 
     /// Make a still of each sample `heard` of and send it, until there are no
-    /// more or `stop`. An upload that fails ends it, and by `abort` the
-    /// reading.
+    /// more or `stop`. An upload that fails, or that is not through `by`
+    /// then, ends it, and by `abort` the reading.
     async fn samples_sent(
         &self,
         h: &HeldJob,
@@ -169,14 +169,24 @@ impl Worker {
                     continue;
                 }
             };
-            if self.upload_bytes(h, Target::EarlyPreview { run, index: made.sent }, Bytes::from(frame)).await.is_err() {
-                made.ended = Some(Fault::UploadFailed);
+            if let Err(fault) = self.preview_sent(h, Target::EarlyPreview { run, index: made.sent }, Bytes::from(frame), by).await {
+                made.ended = Some(fault);
                 abort.cancel();
                 break;
             }
             made.sent += 1;
         }
         made
+    }
+
+    /// Send one early preview, at the latest `by`. An upload that is dropped
+    /// then leaves the core a part it was never told is whole.
+    async fn preview_sent(&self, h: &HeldJob, target: Target, frame: Bytes, by: tokio::time::Instant) -> Result<(), Fault> {
+        match tokio::time::timeout_at(by, self.upload_bytes(h, target, frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(Fault::UploadFailed),
+            Err(_) => Err(Fault::TimedOut),
+        }
     }
 }
 
@@ -208,5 +218,36 @@ impl Tools {
             still
         });
         read.await.map_err(|_| Fault::NotDecoded)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::lifecycle_tests::{answer, link_pair, worker};
+
+    /// A preview whose upload the core never confirms ends when the time of
+    /// the previews is over, not when the pass would stall.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_preview_ends_with_the_time_of_the_previews() {
+        const LEFT: Duration = Duration::from_secs(5);
+        let (worker, _notices, stop, dir) = worker("preview-late", |cfg| cfg.timeouts.pass_stall = Duration::from_secs(3600)).await;
+        let h = worker.hold_drive("slot", "disc");
+        let (link, mut asked) = link_pair().await;
+        worker.links.set(Some(link));
+        let core = async {
+            let (_, block) = asked.recv().await.unwrap();
+            answer(block, 204);
+            // The finish is held, and never answered.
+            asked.recv().await.unwrap()
+        };
+        let begun = tokio::time::Instant::now();
+        let target = Target::EarlyPreview { run: 1, index: 0 };
+        let (sent, _held) = tokio::join!(worker.preview_sent(&h, target, Bytes::from_static(b"a still"), begun + LEFT), core);
+        assert_eq!(sent, Err(Fault::TimedOut));
+        assert!(begun.elapsed() < LEFT + Duration::from_secs(1), "{:?}", begun.elapsed());
+        assert!(!h.cancel.is_cancelled(), "the pass goes on");
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

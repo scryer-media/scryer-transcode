@@ -70,6 +70,7 @@ use scryer_transcode_link::park::ParkReason;
 use scryer_transcode_link::pass::{Activity, Around, Ended, PassWatch, end_of};
 use scryer_transcode_link::version::{HelloFacts, Platform, ProtocolRange, Semver};
 use scryer_transcode_optical::Inventory;
+use scryer_transcode_optical::reader::leftover::Recorded;
 use scryer_transcode_run::process::{self, StartError};
 use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch_segments};
 use scryer_transcode_run::stderr::{LineCut, read_log};
@@ -196,6 +197,8 @@ mod kept;
 mod kept_source;
 mod kept_title;
 mod keys;
+#[cfg(test)]
+mod lifecycle_tests;
 pub(crate) mod makemkv_key;
 mod menu_pages;
 mod menu_work;
@@ -219,6 +222,9 @@ struct Facts {
 }
 
 const ENCODER: &str = "encoder";
+
+/// The most jobs held at once: what a check-in can list.
+const MOST_HELD: usize = scryer_transcode_link::checkin::MAX_DEVICES + 2;
 /// Stills and preview clips: ffmpeg only, beside the encoder.
 const PREVIEW: &str = "preview";
 
@@ -318,6 +324,26 @@ impl HeldJob {
     fn running(&self) -> bool {
         self.run.borrow().is_some() || self.replaced.as_ref().is_some_and(|old| old.run.borrow().is_some())
     }
+
+    /// No pass of this job, nor of the job it replaced, is running any more.
+    /// Waits only: dropping it changes nothing.
+    async fn idle(&self) {
+        // The senders live as long as the jobs held here: neither wait fails.
+        let _ = self.run.subscribe().wait_for(Option::is_none).await;
+        if let Some(old) = &self.replaced {
+            let _ = old.run.subscribe().wait_for(Option::is_none).await;
+        }
+    }
+
+    /// `work` was stopped and has not ended. Work of the same pass that
+    /// lingers already still holds the job's resource too.
+    fn linger(&self, work: Stuck) {
+        let mut stuck = self.stuck.locked();
+        *stuck = Some(match stuck.take() {
+            Some(first) => first.and(work),
+            None => work,
+        });
+    }
 }
 
 /// Work of a pass that was stopped and did not end within the stop bound.
@@ -334,6 +360,17 @@ impl Stuck {
             what,
             ended: Box::pin(async move {
                 let _ = child.wait().await;
+            }),
+        }
+    }
+
+    /// Both this work and `other`: ended when both have.
+    fn and(self, other: Self) -> Self {
+        Self {
+            what: format!("{} and {}", self.what, other.what),
+            ended: Box::pin(async move {
+                self.ended.await;
+                other.ended.await;
             }),
         }
     }
@@ -426,6 +463,10 @@ pub struct Worker {
     /// Job caches by job id; they outlive a connection (spill included).
     caches: Mutex<HashMap<String, Arc<JobCache>>>,
     held: Mutex<HeldJobs>,
+    /// Disc readers a previous process left running that could not be ended,
+    /// by the [`spill_key`] of their job: its run folder is kept while they
+    /// run.
+    left_readers: Mutex<Vec<(String, Recorded)>>,
     /// A trial of Expert arguments is running.
     trialing: AtomicBool,
     /// The running trial: what stops it, and its task. An encoder job stops it.
@@ -519,6 +560,38 @@ fn rel_dir(scratch: &Path, job: &str) -> PathBuf {
     scratch.join("jobs").join(spill_key(job))
 }
 
+/// `name` is a [`spill_key`]: 12 lowercase hex digits.
+fn is_job_key(name: &str) -> bool {
+    name.len() == 12 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `name` is a run folder's, `run-` and the pass's number.
+fn is_run_folder(name: &str) -> bool {
+    name.strip_prefix("run-").is_some_and(|run| !run.is_empty() && run.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Remove the spill folders in `root` of jobs not `listed`, by the job id
+/// each names in its `id`. The worker makes a folder before it writes that,
+/// so one without it goes too. Only inside a spill root that is private to
+/// this user, and only real folders named exactly like a key. Returns how
+/// many were removed.
+fn remove_unlisted_spill(root: &Path, listed: &HashSet<String>) -> usize {
+    if check_private_dir(root).is_err() {
+        return 0;
+    }
+    let mut n = 0;
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !e.file_name().to_str().is_some_and(is_job_key) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let id = std::fs::read_to_string(e.path().join("id")).ok();
+        if id.is_none_or(|id| !listed.contains(&id)) && std::fs::remove_dir_all(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Remove the run folders `jobs/<key>` of jobs not in `keep` (keys of
 /// [`spill_key`]). Only inside a `jobs` folder that is a real folder of
 /// this user, and only entries that are themselves real folders of this
@@ -532,8 +605,7 @@ fn remove_unlisted_job_dirs(jobs: &Path, keep: &HashSet<String>) -> usize {
     for e in std::fs::read_dir(jobs).into_iter().flatten().flatten() {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_key = name.len() == 12 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !is_key || keep.contains(name) || check_owned_dir(&e.path()).is_err() {
+        if !is_job_key(name) || keep.contains(name) || check_owned_dir(&e.path()).is_err() {
             continue;
         }
         if std::fs::remove_dir_all(e.path()).is_ok() {
@@ -544,20 +616,23 @@ fn remove_unlisted_job_dirs(jobs: &Path, keep: &HashSet<String>) -> usize {
 }
 
 /// Remove the run folders a previous process of this worker left under
-/// `jobs`, only real folders of this user, never through a link. A disc
-/// reader one recorded as still running is ended first; one that cannot be
-/// ended keeps its run folder, and is returned so its drive is refused
-/// while it runs.
-fn remove_run_folders(jobs: &Path, log: &Logger) -> Vec<scryer_transcode_optical::reader::leftover::Recorded> {
+/// `jobs`, only real folders of this user with the names the worker gives
+/// them (`<key>/run-<n>`), never through a link. A disc reader one recorded
+/// as still running is ended first; one that cannot be ended keeps its run
+/// folder, and is returned with its job's key so that its drive is refused
+/// and the folder kept while it runs.
+fn remove_run_folders(jobs: &Path, log: &Logger) -> Vec<(String, Recorded)> {
     use scryer_transcode_optical::reader::leftover::{Left, end_left_reader};
     let mut running = Vec::new();
     let Ok(rd) = check_owned_dir(jobs).and_then(|()| std::fs::read_dir(jobs)) else { return running };
     for job in rd.flatten() {
+        let key = job.file_name();
+        let Some(key) = key.to_str().filter(|key| is_job_key(key)) else { continue };
         if check_owned_dir(&job.path()).is_err() {
             continue;
         }
         for e in std::fs::read_dir(job.path()).into_iter().flatten().flatten() {
-            if !(e.file_name().to_string_lossy().starts_with("run-") && e.file_type().is_ok_and(|t| t.is_dir())) {
+            if !(e.file_name().to_str().is_some_and(is_run_folder) && e.file_type().is_ok_and(|t| t.is_dir())) {
                 continue;
             }
             match end_left_reader(&e.path()) {
@@ -566,7 +641,7 @@ fn remove_run_folders(jobs: &Path, log: &Logger) -> Vec<scryer_transcode_optical
                         "worker::optical",
                         format!("a disc reader left by the previous process (pid {}) could not be ended; its drive is unavailable while it runs", r.pid),
                     );
-                    running.push(r);
+                    running.push((key.to_owned(), r));
                     continue;
                 }
                 Left::Ended(r) => log.warn("worker::optical", format!("ended a disc reader left running by the previous process (pid {})", r.pid)),
@@ -700,6 +775,7 @@ impl Worker {
             clock: Mutex::new(None),
             caches: Mutex::new(HashMap::new()),
             held: Mutex::new(HeldJobs::default()),
+            left_readers: Mutex::new(left_readers.clone()),
             trialing: AtomicBool::new(false),
             trial: Mutex::new(None),
             busy: watch::channel(false).0,
@@ -718,7 +794,7 @@ impl Worker {
             _scratch_lock: lock,
         });
         match &me.inventory {
-            Some(inv) => inv.hold_for_left_readers(left_readers),
+            Some(inv) => inv.hold_for_left_readers(left_readers.into_iter().map(|(_, reader)| reader).collect()),
             None => me.remove_key_files_while_off(),
         }
         me.settle_makemkv_key().await;
@@ -885,10 +961,12 @@ impl Worker {
         // has.
         let controlled = self.cfg.control.is_some();
         self.control.enter(Phase::Probing);
+        // Whoever stops the worker does not wait for its probes: dropped,
+        // they stop the ffmpeg they run.
         tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return Ok(()),
             _ = self.recheck() => {}
-            // The program that runs the worker does not wait for its probes.
-            _ = self.shutdown.cancelled(), if controlled => return Ok(()),
         }
         if let Some(inv) = &self.inventory {
             self.first_look(inv).await;
@@ -1119,7 +1197,10 @@ impl Worker {
                 _ = busy.wait_for(|b| !*b) => {}
                 _ = self.shutdown.cancelled() => return,
             }
-            self.recheck().await;
+            tokio::select! {
+                _ = self.recheck() => {}
+                _ = self.shutdown.cancelled() => return,
+            }
         }
     }
 
@@ -1311,19 +1392,40 @@ impl Worker {
         let _ = tokio::time::timeout(self.cfg.timeouts.request, self.flush_logs(link)).await;
     }
 
+    /// A heartbeat every interval, and the check-in again when a fact in it
+    /// changed. A check-in the core did not take is sent again until it
+    /// does, each time after a longer wait: a heartbeat does not carry what
+    /// changed. The next session starts with one of its own.
     async fn heartbeats(&self, link: &Link, session: &CancellationToken) {
         let mut seq = 0u64;
+        // When a check-in the core did not take is sent again.
+        let mut owed: Option<tokio::time::Instant> = None;
+        let mut backoff = self.cfg.intervals.backoff_min;
         let mut tick = tokio::time::interval(self.cfg.intervals.heartbeat);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
         loop {
+            let retry = async {
+                match owed {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            // Each of these may be dropped before it is ready: a tick, a
+            // change and a time that is due are found again.
             let resend = tokio::select! {
                 _ = tick.tick() => false,
                 _ = self.facts_changed.notified() => true,
+                () = retry => true,
                 _ = session.cancelled() => return,
             };
             let r = if resend {
-                self.send_checkin(link).await
+                let r = self.send_checkin(link).await;
+                (owed, backoff) = match &r {
+                    Ok(()) => (None, self.cfg.intervals.backoff_min),
+                    Err(_) => (Some(tokio::time::Instant::now() + jitter(backoff)), backoff.saturating_mul(2).min(self.cfg.intervals.backoff_max)),
+                };
+                r
             } else {
                 seq += 1;
                 let hb = Heartbeat { seq, status: self.status().await };
@@ -1351,7 +1453,9 @@ impl Worker {
     }
 
     /// Batches from the ring. Never waits on a job: records the gate does
-    /// not admit, or the core refuses, are dropped and counted.
+    /// not admit, or the core refuses, are dropped and counted. A batch that
+    /// did not get through is sent again while the session is up, each time
+    /// after a longer wait; the ring keeps its records meanwhile.
     async fn send_logs(&self, link: &Link, session: &CancellationToken) {
         let mut gate = RateGate::default();
         loop {
@@ -1374,8 +1478,13 @@ impl Worker {
                     self.log.shed(&batch);
                     break;
                 }
-                if !self.send_batch(link, batch).await {
-                    return;
+                let mut backoff = self.cfg.intervals.backoff_min;
+                while !self.send_batch(link, &batch).await {
+                    tokio::select! {
+                        _ = tokio::time::sleep(jitter(backoff)) => {}
+                        _ = session.cancelled() => return,
+                    }
+                    backoff = backoff.saturating_mul(2).min(self.cfg.intervals.backoff_max);
                 }
             }
         }
@@ -1383,18 +1492,18 @@ impl Worker {
 
     /// Send one batch; false when the link is in trouble (the ring keeps
     /// the records).
-    async fn send_batch(&self, link: &Link, batch: scryer_transcode_link::log::Batch) -> bool {
+    async fn send_batch(&self, link: &Link, batch: &scryer_transcode_link::log::Batch) -> bool {
         let body = match batch.encode() {
             Ok(b) => b,
             Err(_) => {
-                self.log.shed(&batch);
+                self.log.shed(batch);
                 return true;
             }
         };
         match link.post(&Route::Log, body).await {
-            Ok(a) if a.status == 204 => self.log.sent(&batch),
+            Ok(a) if a.status == 204 => self.log.sent(batch),
             // Refused for a bound: these records will not go.
-            Ok(a) if (400..500).contains(&a.status) => self.log.shed(&batch),
+            Ok(a) if (400..500).contains(&a.status) => self.log.shed(batch),
             _ => return false,
         }
         true
@@ -1404,7 +1513,7 @@ impl Worker {
     async fn flush_logs(&self, link: &Link) {
         loop {
             let batch = self.log.peek_batch();
-            if batch.records.is_empty() || !self.send_batch(link, batch).await {
+            if batch.records.is_empty() || !self.send_batch(link, &batch).await {
                 return;
             }
         }
@@ -1454,12 +1563,57 @@ impl Worker {
         }
     }
 
-    /// A cancel may have timed out waiting for this particular child.
+    /// Mark `h` as running its pass `run`: only while it is the job held,
+    /// is not cancelled and runs none. One step under the lock the end of a
+    /// job takes ([`Self::end_job`]).
+    fn start_run(&self, h: &Arc<HeldJob>, run: u32) -> bool {
+        let held = self.held.locked();
+        let free = held.job(&h.job).is_some_and(|current| Arc::ptr_eq(&current, h)) && !h.cancel.is_cancelled() && !h.running();
+        if free {
+            h.run.send_replace(Some(run));
+        }
+        free
+    }
+
+    /// A cancel may have timed out waiting for this particular child: the
+    /// job is released here then, and so is the one that replaced it.
     fn finish_run(&self, h: &Arc<HeldJob>) {
         h.run.send_replace(None);
         if h.cancel.is_cancelled() {
             self.release_resource(h);
         }
+        let waited = |next: &Arc<HeldJob>| next.cancel.is_cancelled() && !next.running() && next.replaced.as_ref().is_some_and(|old| Arc::ptr_eq(old, h));
+        let next = self.held.locked().job(&h.job).filter(waited);
+        if let Some(next) = next {
+            self.release_resource(&next);
+        }
+    }
+
+    /// The keys of the jobs whose run folder a reader left by a previous
+    /// process still writes into.
+    async fn left_reader_jobs(&self) -> HashSet<String> {
+        let left = self.left_readers.locked().clone();
+        if left.is_empty() {
+            return HashSet::new();
+        }
+        // Asks the system of each process.
+        let looked = left.clone();
+        let running = tokio::task::spawn_blocking(move || looked.into_iter().filter(|(_, reader)| reader.alive()).collect::<Vec<_>>()).await;
+        // Not known to have ended: kept.
+        let running = running.unwrap_or(left);
+        let keys = running.iter().map(|(key, _)| key.clone()).collect();
+        *self.left_readers.locked() = running;
+        keys
+    }
+
+    /// Remove the folder of `job`'s runs, unless a reader left by a previous
+    /// process still writes into it.
+    async fn remove_job_dir(&self, job: &str) {
+        if self.left_reader_jobs().await.contains(&spill_key(job)) {
+            self.log.job(Level::Warn, "worker::job", job, None, "a disc reader left by the previous process still runs; the job's run folder is kept");
+            return;
+        }
+        let _ = tokio::fs::remove_dir_all(self.job_dir(job)).await;
     }
 
     /// The control stream only reads: pushes that touch jobs, files or the
@@ -1566,7 +1720,11 @@ impl Worker {
                     self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a drive another job has taken");
                     return self.not_started(job, run, PassEnd::PassNotHeld);
                 }
-                h.run.send_replace(Some(run));
+                // The end of the job's last pass took it first.
+                if !self.start_run(&h, run) {
+                    self.log.job(Level::Warn, "worker::job", &job, Some(run), "a pass for a job this worker is done with");
+                    return self.not_started(job, run, PassEnd::PassNotHeld);
+                }
                 if let Some(cache) = h.source.cache() {
                     cache.set_hold_byte(keep_from);
                 }
@@ -1716,14 +1874,14 @@ impl Worker {
         })
     }
 
-    /// Stop the job's ffmpeg, wait for its pass to let go of its folders and
-    /// for the cache's spill writers, then delete its spill and run folders.
+    /// Stop the job's ffmpeg, wait for its pass, and for one of the job it
+    /// replaced, to let go of its folders and for the cache's spill writers,
+    /// then delete its spill and run folders.
     async fn drop_job(&self, job: &str) {
         let held = self.held.locked().job(job);
         if let Some(h) = held {
             h.cancel.cancel();
-            let mut run = h.run.subscribe();
-            if tokio::time::timeout(self.cfg.timeouts.request, run.wait_for(Option::is_none)).await.is_err() {
+            if tokio::time::timeout(self.cfg.timeouts.request, h.idle()).await.is_err() {
                 self.log.job(Level::Warn, "worker::job", job, None, "the pass did not stop in time; its folders are kept");
                 return;
             }
@@ -1737,7 +1895,7 @@ impl Worker {
             let _ = c.close_settled().await;
         }
         let _ = tokio::fs::remove_dir_all(self.spill_dir(job)).await;
-        let _ = tokio::fs::remove_dir_all(self.job_dir(job)).await;
+        self.remove_job_dir(job).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1771,6 +1929,12 @@ impl Worker {
             let held = self.held.locked();
             if held.resource_of.get(&job).is_some_and(|r| r != resource) {
                 return self.notify(Notice::JobRefused { job, reason: JobRefusal::ResourceUnavailable, held: None });
+            }
+            // One more could not be told in a check-in.
+            if !held.by_resource.contains_key(resource) && held.by_resource.len() >= MOST_HELD {
+                drop(held);
+                self.log.job(Level::Warn, "worker::job", &job, None, format!("job refused: this worker holds {MOST_HELD} jobs, the most it can"));
+                return self.notify(Notice::JobRefused { job, reason: JobRefusal::WorkerHoldsAnother, held: None });
             }
             held.by_resource.get(resource).cloned()
         };
@@ -1922,27 +2086,10 @@ impl Worker {
         for c in gone {
             let _ = c.close_settled().await;
         }
-        let listed_keys: HashSet<String> = listed.iter().map(|j| spill_key(j)).collect();
+        let mut listed_keys: HashSet<String> = listed.iter().map(|j| spill_key(j)).collect();
+        listed_keys.extend(self.left_reader_jobs().await);
         let root = self.cfg.scratch.join(SPILL_ROOT);
-        let removed = tokio::task::spawn_blocking(move || {
-            let mut n = 0;
-            // Only a spill root that is ours, and only real folders in it.
-            if check_private_dir(&root).is_err() {
-                return 0;
-            }
-            for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-                if !e.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let id = std::fs::read_to_string(e.path().join("id")).ok();
-                if id.is_none_or(|id| !listed.contains(&id)) && std::fs::remove_dir_all(e.path()).is_ok() {
-                    n += 1;
-                }
-            }
-            n
-        })
-        .await
-        .unwrap_or(0);
+        let removed = tokio::task::spawn_blocking(move || remove_unlisted_spill(&root, &listed)).await.unwrap_or(0);
         let jobs = self.cfg.scratch.join("jobs");
         let runs = tokio::task::spawn_blocking(move || remove_unlisted_job_dirs(&jobs, &listed_keys)).await.unwrap_or(0);
         if !self.trialing.load(Ordering::SeqCst) {
@@ -2052,8 +2199,7 @@ impl Worker {
         if let Err(e) = self.ledger.locked().begin(&self.cfg.state, &h.job, run) {
             self.log.warn("worker::state", format!("the job ledger could not be saved: {e:#}"));
         }
-        let jd = self.job_dir(&h.job);
-        let dir = jd.join(format!("run-{run}"));
+        let dir = self.job_dir(&h.job).join(format!("run-{run}"));
         let started = Instant::now();
         let (me, hh, d) = (self.clone(), h.clone(), dir.clone());
         // What the pass read, kept past its report when not all was delivered.
@@ -2119,13 +2265,13 @@ impl Worker {
             },
         };
         let stuck = h.stuck.locked().take();
-        let lingers = stuck.is_some();
-        match stuck {
-            Some(stuck) => self.wait_out(&h, run, stuck, dir.clone()),
+        let lingering = match stuck {
+            Some(stuck) => Some(self.wait_out(&h, run, stuck, dir.clone())),
             None => {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
+                None
             }
-        }
+        };
         report.wall_ms = started.elapsed().as_millis() as u64;
         if let Some(title) = h.source.title() {
             report.cache = title.facts();
@@ -2136,7 +2282,7 @@ impl Worker {
         // make the text fit the report's bounds.
         report.detail = self.log.clean(&report.detail);
         report.scrub();
-        if !lingers {
+        if lingering.is_none() {
             self.finish_run(&h);
         }
         if report.end == PassEnd::PassWorkerPanicked {
@@ -2194,17 +2340,31 @@ impl Worker {
             let _ = tokio::task::spawn_blocking(move || read.close(accepted)).await;
         }
         // The encodes of a title made here read its file.
-        if done && accepted && ends_job {
-            self.forget(&h);
-            let _ = tokio::fs::remove_dir_all(&jd).await;
+        self.settle(&h, run, lingering, done && accepted && ends_job).await;
+    }
+
+    /// The pass `run` of `h` is reported: it counts no more, and with
+    /// `ends_job` the job ends, once the work of the pass that is
+    /// `lingering` has ended too.
+    async fn settle(&self, h: &Arc<HeldJob>, run: u32, lingering: Option<tokio::task::JoinHandle<()>>, ends_job: bool) {
+        if ends_job && lingering.is_none() {
+            self.end_job(h, run).await;
         }
         self.passes.send_modify(|n| *n = n.saturating_sub(1));
         self.control.changed();
+        // Work that lingers still uses the drive and the folders: the job is
+        // held and listed until it has ended.
+        if ends_job
+            && let Some(lingering) = lingering
+            && lingering.await.is_ok()
+        {
+            self.end_job(h, run).await;
+        }
     }
 
     /// Reserve this resource until the stopped work of `h`'s pass `run` has
     /// ended, then remove its run folder and mark the job idle.
-    fn wait_out(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, stuck: Stuck, dir: PathBuf) {
+    fn wait_out(self: &Arc<Self>, h: &Arc<HeldJob>, run: u32, stuck: Stuck, dir: PathBuf) -> tokio::task::JoinHandle<()> {
         let Stuck { what, ended } = stuck;
         self.log.job(Level::Warn, "worker::pass", &h.job, Some(run), format!("{what} did not end after it was stopped; its resource stays busy until it has"));
         let (me, h) = (self.clone(), h.clone());
@@ -2213,7 +2373,7 @@ impl Worker {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             me.finish_run(&h);
             me.log.job(Level::Info, "worker::pass", &h.job, Some(run), format!("{what} has ended; passes are taken again"));
-        });
+        })
     }
 
     /// Supervise `work` of a pass of `h` as ffmpeg is supervised: stopped
@@ -2247,7 +2407,7 @@ impl Worker {
             Ended::WaitFailed(_) | Ended::Aborted => PassEnd::PassWorkerError,
         };
         if supervised.lingering {
-            *h.stuck.locked() = Some(Stuck { what: what.to_string(), ended: Box::pin(work.into_ended()) });
+            h.linger(Stuck { what: what.to_string(), ended: Box::pin(work.into_ended()) });
             return Err(lingering_end(end, stop_wait).0);
         }
         Err(end)
@@ -2339,14 +2499,33 @@ impl Worker {
         }
     }
 
-    /// Drop a job the worker is done with (only if it is still this job).
-    fn forget(&self, h: &Arc<HeldJob>) {
-        self.release_resource(h);
+    /// Drop the job the worker is done with, its pass `run` accepted as the
+    /// last, and remove its folder. The core may push the job's next pass
+    /// before it answers a report: one that started uses all of it, and
+    /// nothing is dropped. Otherwise the job counts as running again until
+    /// its folder is gone, so that no pass and no job starts in between.
+    async fn end_job(&self, h: &Arc<HeldJob>, run: u32) {
+        let ours = {
+            let held = self.held.locked();
+            if h.run.borrow().is_some() {
+                return;
+            }
+            let ours = held.job(&h.job).is_some_and(|current| Arc::ptr_eq(&current, h));
+            if ours {
+                h.run.send_replace(Some(run));
+            }
+            ours
+        };
         h.cancel.cancel();
         if let Some(title) = h.source.title() {
             title.let_go();
         }
         self.close_cache(h, true);
+        // A job that took its place has the folder.
+        if ours {
+            self.remove_job_dir(&h.job).await;
+            self.finish_run(h);
+        }
     }
 
     fn close_cache(&self, h: &HeldJob, done: bool) {
@@ -2381,9 +2560,30 @@ impl Worker {
     /// answering during the pass (asked of the open handle, off the async
     /// runtime, within the stall bound).
     async fn mapped_changed(&self, o: &Arc<mapped::Opened>) -> bool {
+        !self.mapped_holds(o, mapped::Opened::still_whole).await
+    }
+
+    /// Whether `check` of the open mapped source holds: asked off the async
+    /// runtime, within the stall bound.
+    async fn mapped_holds(&self, o: &Arc<mapped::Opened>, check: fn(&mapped::Opened) -> Result<(), mapped::Refused>) -> bool {
         let o = o.clone();
         let bound = self.cfg.timeouts.pass_stall.max(Duration::from_secs(1));
-        !matches!(tokio::time::timeout(bound, tokio::task::spawn_blocking(move || o.still_whole())).await, Ok(Ok(Ok(()))))
+        matches!(tokio::time::timeout(bound, tokio::task::spawn_blocking(move || check(&o))).await, Ok(Ok(Ok(()))))
+    }
+
+    /// Once ffmpeg has `opened` its input: whether the path of a mapped
+    /// source leads to another file than the one checked, so that ffmpeg may
+    /// be reading that one. It is stopped by `abort` then. `false` when
+    /// something else stopped the pass first, which cancels `quit`. Never
+    /// cancelled here: it is joined with ffmpeg, whose end sets `opened` too.
+    async fn mapped_replaced(&self, source: &PassSource, opened: &CancellationToken, quit: &CancellationToken, abort: &CancellationToken) -> bool {
+        let PassSource::Mapped(o) = source else { return false };
+        opened.cancelled().await;
+        if quit.is_cancelled() || self.mapped_holds(o, mapped::Opened::still_named).await || abort.is_cancelled() {
+            return false;
+        }
+        abort.cancel();
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3056,6 +3256,8 @@ impl Worker {
             }
         };
         let stop_wait = self.cfg.timeouts.stop_wait;
+        // ffmpeg writes and reports nothing before it has opened its input.
+        let opened = CancellationToken::new();
         let main = async {
             let mut encoded = EncodedReport::default();
             let watching = Supervision { cancel: &h.cancel, abort: &abort, quit: &quit, watch: &watch, stall, warmup: None };
@@ -3065,6 +3267,9 @@ impl Worker {
                 stop_wait,
                 || watch.activity(cache.served_bytes.load(Ordering::Relaxed)),
                 || {
+                    if watch.activity(0) != Activity::default() {
+                        opened.cancel();
+                    }
                     let (at, total_bytes) = match &h.side {
                         SideOutput::Core => (watch.furthest().out_time_us, None),
                         SideOutput::Piece(piece) => {
@@ -3080,12 +3285,13 @@ impl Worker {
                 },
             )
             .await;
+            opened.cancel();
             if s.lingering {
                 cut.cancel();
             }
             s
         };
-        let (side_r, seg_r, tail, supervised) = tokio::join!(side, segments, errors, main);
+        let (side_r, seg_r, tail, supervised, replaced) = tokio::join!(side, segments, errors, main, self.mapped_replaced(source, &opened, &quit, &abort));
         let reached = watch.furthest();
         let end = supervised.ended;
         report.peak_scratch_bytes = watch.peak_scratch.load(Ordering::Relaxed);
@@ -3109,9 +3315,10 @@ impl Worker {
             PassSource::Link { route, .. } => route.source_failed(),
             PassSource::Mapped(o) => {
                 // ffmpeg logged a failed read (it may still exit 0 with a
-                // short output), the pass stalled, or the file was removed
-                // or changed size: the mapped read failed.
-                let failed = watch.input_read_failed.load(Ordering::SeqCst) || matches!(end, Ended::Stalled) || self.mapped_changed(o).await;
+                // short output), the pass stalled, the path leads to another
+                // file, or the file was removed or changed size: the mapped
+                // read failed.
+                let failed = replaced || watch.input_read_failed.load(Ordering::SeqCst) || matches!(end, Ended::Stalled) || self.mapped_changed(o).await;
                 if failed {
                     h.mapped_failed.store(true, Ordering::SeqCst);
                     m::mapped_fallbacks(MappedFault::ReadFailed).inc();
@@ -3130,13 +3337,29 @@ impl Worker {
             }
         };
         let seek_failed = watch.fault.get().copied() == Some(scryer_transcode_command::faults::INPUT_SEEK_FAILED);
-        let around = Around { scratch_low, upload_failed: side_r.is_err() || seg_r.is_err(), source_failed, seek_failed };
+        // Stopped for its source, ffmpeg was not stopped for an upload, and
+        // the uploads that stopped with it did not fail.
+        let (end, upload_failed) = match end {
+            Ended::Aborted if replaced => (Ended::Exited { success: false, code: None }, false),
+            end => (end, side_r.is_err() || seg_r.is_err()),
+        };
+        let around = Around { scratch_low, upload_failed, source_failed, seek_failed };
         let (mut end, mut note) = end_of(end, around, stall);
         if supervised.lingering {
             let (e, n) = lingering_end(end, stop_wait);
             end = e;
             note.push_str(&n);
-            *h.stuck.locked() = Some(Stuck::ffmpeg(child));
+            h.linger(Stuck::ffmpeg(child));
+        }
+        if end == PassEnd::PassDone
+            && let Some(list) = list
+        {
+            let folder = dir.to_path_buf();
+            let looked = tokio::task::spawn_blocking(move || all_segments_sent(&folder, list)).await;
+            if let Err(left) = looked.unwrap_or(Err(SegmentsLeft::NotLooked)) {
+                end = PassEnd::PassWorkerError;
+                note.push_str(&format!("{left}\n"));
+            }
         }
         report.end = end;
         if report.end == PassEnd::PassFfmpegFailed {
@@ -3442,6 +3665,51 @@ impl SegmentSite for UploadSegments<'_> {
         let (kept, scratch) = (self.kept.clone(), self.scratch.to_path_buf());
         tokio::task::spawn_blocking(move || kept.make_room(need, || sysinfo::disk_space(&scratch).map(|s| s.1))).await.ok().flatten()
     }
+}
+
+/// Why the segments of an ffmpeg that ended well are not known to be with
+/// the core, all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentsLeft {
+    /// The segment list cannot be read.
+    List(std::io::ErrorKind),
+    /// The segment list ends within a row.
+    ListCut,
+    /// The run folder cannot be read.
+    Folder(std::io::ErrorKind),
+    /// This segment is still in the run folder.
+    Unsent(u32),
+    /// The look itself stopped.
+    NotLooked,
+}
+
+impl std::fmt::Display for SegmentsLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::List(kind) => write!(f, "ffmpeg ended, and its segment list could not be read: {kind:?}"),
+            Self::ListCut => f.write_str("ffmpeg ended, and the last row of its segment list is not whole"),
+            Self::Folder(kind) => write!(f, "ffmpeg ended, and its run folder could not be read: {kind:?}"),
+            Self::Unsent(index) => write!(f, "ffmpeg ended, and segment {index} was not in its list and not sent"),
+            Self::NotLooked => f.write_str("ffmpeg ended, and its run folder could not be looked at"),
+        }
+    }
+}
+
+/// After ffmpeg ended well and what `list` names was sent and removed from
+/// the run folder `dir`: the list is whole, and no segment is left. Blocking.
+fn all_segments_sent(dir: &Path, list: &str) -> Result<(), SegmentsLeft> {
+    let rows = std::fs::read(dir.join(list)).map_err(|e| SegmentsLeft::List(e.kind()))?;
+    if rows.last().is_some_and(|last| *last != b'\n') {
+        return Err(SegmentsLeft::ListCut);
+    }
+    let folder = |e: std::io::Error| SegmentsLeft::Folder(e.kind());
+    for entry in std::fs::read_dir(dir).map_err(folder)? {
+        let name = entry.map_err(folder)?.file_name();
+        if let Some(index) = name.to_str().and_then(scryer_transcode_command::segments::segment_index) {
+            return Err(SegmentsLeft::Unsent(index));
+        }
+    }
+    Ok(())
 }
 
 /// Cancel `token` on SIGTERM, Ctrl-C, or (on Windows) the console's close,

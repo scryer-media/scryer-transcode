@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use scryer_transcode_command::{DiscFile, MAX_DISC_FILES};
 use scryer_transcode_link::checkin::{DiscFormat, DiscKind, Drive, DriveState, MAX_DEVICES};
@@ -148,11 +148,30 @@ struct Track {
     formats: Vec<DiscFormat>,
     label: Option<String>,
     kind: Option<DiscKind>,
+    /// Held by whoever looks at the volume: others who ask of this drive
+    /// wait for that look, and it is not done twice.
+    looking: Arc<Mutex<()>>,
+}
+
+/// What one look at a volume found.
+struct Look {
+    access: DriveState,
+    unlisted: Option<IoFault>,
+    /// What it holds, when it is readable.
+    found: Option<Found>,
+}
+
+struct Found {
+    formats: Vec<DiscFormat>,
+    label: Option<String>,
+    kind: Option<DiscKind>,
 }
 
 pub(crate) struct Volumes<P> {
     platform: P,
     allowed: Vec<String>,
+    /// Never held while a volume is looked at: one drive that does not
+    /// answer keeps nobody from the others.
     tracks: Mutex<HashMap<String, Track>>,
     changes: watch::Sender<u64>,
 }
@@ -209,35 +228,46 @@ impl<P: Platform> Volumes<P> {
         self.allowed.is_empty() || name.is_some_and(|n| self.allowed.iter().any(|a| same_name(a, n)))
     }
 
-    fn current(&self) -> Vec<Current> {
+    /// The drives present that the operator lets be used.
+    fn seen(&self) -> Vec<Seen> {
         let mut seen: Vec<Seen> = self.platform.drives();
         seen.retain(|s| self.allows(s.name.as_deref()));
         seen.truncate(MAX_DEVICES);
-        let mut tracks = self.lock();
-        let before = tracks.values().map(|t| t.generation).sum::<u64>();
-        let out = seen.into_iter().map(|s| self.describe(&mut tracks, s)).collect();
-        if tracks.values().map(|t| t.generation).sum::<u64>() != before {
+        seen
+    }
+
+    /// The current state of each drive in `seen`. Rings when a disc went in.
+    fn current(&self, seen: Vec<Seen>) -> Vec<Current> {
+        let mut inserted = false;
+        let out = seen.into_iter().map(|s| self.describe(s, &mut inserted)).collect();
+        if inserted {
             self.changes.send_modify(|rev| *rev = rev.wrapping_add(1));
         }
         out
     }
 
-    fn describe(&self, tracks: &mut HashMap<String, Track>, seen: Seen) -> Current {
+    /// The state of one drive; `inserted` is set when its disc is new.
+    fn describe(&self, seen: Seen, inserted: &mut bool) -> Current {
         let id = opaque_id(seen.key.as_bytes());
-        let track = tracks.entry(seen.key.clone()).or_default();
-        let mut drive = Drive { id, state: DriveState::Unavailable, generation: track.generation, formats: Vec::new(), label: None, disc_kind: None };
+        let mut drive = Drive { id, state: DriveState::Unavailable, generation: 0, formats: Vec::new(), label: None, disc_kind: None };
         let mut mounted = None;
         let mut why = seen.io.map(|io| NavigationFault { io: Some(io), ..NavigationFault::new(Fault::DriveNotReady) });
         let insertion = match &seen.medium {
             Medium::Mounted { insertion, .. } => Some(*insertion),
             Medium::Empty | Medium::Loading | Medium::Faulted | Medium::PermissionDenied | Medium::Unavailable => None,
         };
-        if insertion.is_some() && insertion != track.insertion {
-            track.generation += 1;
-            track.access = None;
-        }
-        track.insertion = insertion;
-        drive.generation = track.generation;
+        let (generation, looking) = {
+            let mut tracks = self.lock();
+            let track = tracks.entry(seen.key.clone()).or_default();
+            if insertion.is_some() && insertion != track.insertion {
+                track.generation += 1;
+                track.access = None;
+                *inserted = true;
+            }
+            track.insertion = insertion;
+            (track.generation, track.looking.clone())
+        };
+        drive.generation = generation;
         drive.state = match seen.medium {
             Medium::Empty => DriveState::Empty,
             Medium::Loading => DriveState::Loading,
@@ -245,39 +275,74 @@ impl<P: Platform> Volumes<P> {
             Medium::PermissionDenied => DriveState::PermissionDenied,
             Medium::Unavailable => DriveState::Unavailable,
             Medium::Mounted { root, device, formats, label, .. } => {
-                // Only a readable volume is remembered: one not there yet,
-                // or not readable yet, is looked at again next time.
-                if track.access != Some(DriveState::Ready) {
-                    let (state, unlisted) = access(&root);
-                    if state == DriveState::Ready {
-                        let look = crate::disc_kind::look(&root);
-                        track.formats = formats.unwrap_or(look.formats);
-                        track.kind = look.kind;
-                        track.label =
-                            label.or_else(|| self.platform.label(&root)).filter(|l| !l.is_empty() && l.len() <= 256 && !l.chars().any(char::is_control));
+                self.look_once(&seen.key, generation, &looking, &root, formats, label);
+                let tracks = self.lock();
+                match tracks.get(&seen.key) {
+                    Some(track) if track.generation == generation => {
+                        why = track.unlisted.map(|io| NavigationFault { io: Some(io), ..NavigationFault::new(Fault::FolderNotListed) });
+                        match track.access {
+                            Some(DriveState::Ready) => {
+                                drive.formats = track.formats.clone();
+                                drive.label = track.label.clone();
+                                drive.disc_kind = track.kind.clone();
+                                mounted = Some((root, device));
+                                DriveState::Ready
+                            }
+                            Some(state) => state,
+                            None => DriveState::Loading,
+                        }
                     }
-                    track.access = Some(state);
-                    track.unlisted = unlisted;
-                }
-                why = track.unlisted.map(|io| NavigationFault { io: Some(io), ..NavigationFault::new(Fault::FolderNotListed) });
-                match track.access {
-                    Some(DriveState::Ready) => {
-                        drive.formats = track.formats.clone();
-                        drive.label = track.label.clone();
-                        drive.disc_kind = track.kind.clone();
-                        mounted = Some((root, device));
-                        DriveState::Ready
+                    // Another disc went in meanwhile: that one is looked at
+                    // next time.
+                    newer => {
+                        drive.generation = newer.map_or(generation, |track| track.generation);
+                        DriveState::Loading
                     }
-                    Some(state) => state,
-                    None => DriveState::Loading,
                 }
             }
         };
         Current { drive, why, key: seen.key, mounted }
     }
 
+    /// Look at the volume at `root`, the disc `generation` of the drive
+    /// `key`, unless that was done: only a readable volume is remembered, and
+    /// one not there yet, or not readable yet, is looked at again next time.
+    fn look_once(&self, key: &str, generation: u64, looking: &Mutex<()>, root: &Path, formats: Option<Vec<DiscFormat>>, label: Option<String>) {
+        let _one = looking.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lock().get(key).is_none_or(|track| track.generation != generation || track.access == Some(DriveState::Ready)) {
+            return;
+        }
+        let Look { access, unlisted, found } = self.look_at(root, formats, label);
+        let mut tracks = self.lock();
+        let Some(track) = tracks.get_mut(key).filter(|track| track.generation == generation) else { return };
+        track.access = Some(access);
+        track.unlisted = unlisted;
+        if let Some(Found { formats, label, kind }) = found {
+            track.formats = formats;
+            track.label = label;
+            track.kind = kind;
+        }
+    }
+
+    /// The volume at `root`, with what the platform told of it already. May
+    /// wait for the drive as long as the system does.
+    fn look_at(&self, root: &Path, formats: Option<Vec<DiscFormat>>, label: Option<String>) -> Look {
+        let (access, unlisted) = access(root);
+        let found = (access == DriveState::Ready).then(|| {
+            let look = crate::disc_kind::look(root);
+            Found {
+                formats: formats.unwrap_or(look.formats),
+                kind: look.kind,
+                label: label.or_else(|| self.platform.label(root)).filter(|l| !l.is_empty() && l.len() <= 256 && !l.chars().any(char::is_control)),
+            }
+        });
+        Look { access, unlisted, found }
+    }
+
+    /// The current state of `drive`; no other drive's volume is looked at.
     fn find(&self, drive: &str) -> Option<Current> {
-        self.current().into_iter().find(|c| c.drive.id == drive)
+        let seen = self.seen().into_iter().find(|s| opaque_id(s.key.as_bytes()) == drive)?;
+        self.current(vec![seen]).pop()
     }
 
     fn mounted(&self, drive: &str, generation: u64) -> Result<(PathBuf, PathBuf), Unread> {
@@ -293,7 +358,7 @@ impl<P: Platform> DriveBackend for Volumes<P> {
     }
 
     fn list(&self) -> Vec<Drive> {
-        self.current().into_iter().map(|c| c.drive).collect()
+        self.current(self.seen()).into_iter().map(|c| c.drive).collect()
     }
 
     fn state(&self, drive: &str) -> Option<Drive> {
@@ -327,7 +392,6 @@ impl<P: Platform> DriveBackend for Volumes<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[derive(Default)]
     struct Synthetic {
@@ -335,6 +399,9 @@ mod tests {
         labels: Mutex<u32>,
         ejected: Mutex<Vec<String>>,
         eject_error: Mutex<Option<ErrorKind>>,
+        /// Whose label is asked for, told on the first, and waits for the
+        /// second to go.
+        blocked: Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     impl Platform for Arc<Synthetic> {
@@ -344,7 +411,12 @@ mod tests {
         fn drives(&self) -> Vec<Seen> {
             self.drives.lock().unwrap().clone()
         }
-        fn label(&self, _root: &Path) -> Option<String> {
+        fn label(&self, root: &Path) -> Option<String> {
+            let blocked = self.blocked.lock().unwrap().take_if(|(at, ..)| at == root);
+            if let Some((_, reached, open)) = blocked {
+                reached.send(()).unwrap();
+                let _ = open.recv();
+            }
             *self.labels.lock().unwrap() += 1;
             Some("SYNTHETIC_LABEL".into())
         }
@@ -429,6 +501,38 @@ mod tests {
         // A swap between two polls changes the serial.
         platform.drives.lock().unwrap()[0].medium = mounted(8, &disc);
         assert_eq!(volumes.state(&id).unwrap().generation, 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A volume that does not answer keeps only its own drive waiting.
+    #[test]
+    fn a_volume_that_does_not_answer_holds_up_no_other_drive() {
+        use std::sync::mpsc;
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+        let dir = temp("blocked");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        for disc in [&first, &second] {
+            fs::create_dir_all(disc.join("VIDEO_TS")).unwrap();
+        }
+        let platform = Arc::new(Synthetic::default());
+        *platform.drives.lock().unwrap() = vec![seen("a", None, mounted(1, &first)), seen("b", None, mounted(1, &second))];
+        let ((reached, blocked), (open, gate)) = (mpsc::channel(), mpsc::channel());
+        *platform.blocked.lock().unwrap() = Some((second, reached, gate));
+        let volumes = Volumes::new(platform, Vec::new(), watch::Sender::default());
+        std::thread::scope(|threads| {
+            let both = threads.spawn(|| volumes.list());
+            blocked.recv_timeout(BOUND).expect("the second volume is looked at");
+            let (tell, told) = mpsc::channel();
+            let state = &volumes;
+            threads.spawn(move || tell.send(state.state(&opaque_id(b"a"))));
+            let one = told.recv_timeout(BOUND);
+            // Before any assertion: the threads end whatever it says.
+            drop(open);
+            let one = one.expect("the first drive answered beside it").unwrap();
+            assert_eq!((one.state, one.generation), (DriveState::Ready, 1));
+            let both = both.join().unwrap();
+            assert_eq!(both.iter().map(|drive| (drive.state, drive.generation)).collect::<Vec<_>>(), [(DriveState::Ready, 1); 2]);
+        });
         fs::remove_dir_all(dir).unwrap();
     }
 

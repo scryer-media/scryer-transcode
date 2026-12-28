@@ -574,7 +574,10 @@ impl Worker {
             side,
         });
         self.run_file_pass(&part, run, spec, None, dir, report).await;
-        *h.stuck.locked() = part.stuck.locked().take();
+        let stuck = part.stuck.locked().take();
+        if let Some(stuck) = stuck {
+            h.linger(stuck);
+        }
         cache.close(true);
         if let (SideOutput::Piece(piece), PassEnd::PassUploadFailed) = (&part.side, report.end) {
             let kind = piece.failed.locked().take();
