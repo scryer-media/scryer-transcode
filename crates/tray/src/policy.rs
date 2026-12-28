@@ -110,6 +110,17 @@ impl Step {
     }
 }
 
+impl Step {
+    /// This step, remembered as taken, once the worker did not do as it was
+    /// asked: what was asked of the worker is due again, the rest stays taken.
+    pub fn not_done_by_the_worker(self) -> Self {
+        match self {
+            Self::Drain | Self::TakeJobs => Self::Nothing,
+            Self::Nothing | Self::Fetch | Self::MakeWay | Self::Install | Self::Relaunch(_) | Self::Restart => self,
+        }
+    }
+}
+
 /// Whether `offer` is to be installed: asked for, or by the person's
 /// standing choice unless it failed before. Never one whose worker could not
 /// speak to their Scryer.
@@ -182,6 +193,16 @@ mod tests {
             assert_eq!(next(Hands::Free), Step::Nothing);
         }
         assert_eq!(Step::next(&Standing::Installing(offer().version), Hands::Away, &desktop, false), Step::Nothing);
+    }
+
+    #[test]
+    fn only_what_the_worker_did_not_do_is_due_again() {
+        for step in [Step::Drain, Step::TakeJobs] {
+            assert_eq!(step.not_done_by_the_worker(), Step::Nothing);
+        }
+        for step in [Step::Nothing, Step::Fetch, Step::MakeWay, Step::Install, Step::Relaunch("/app".into()), Step::Restart] {
+            assert_eq!(step.clone().not_done_by_the_worker(), step);
+        }
     }
 
     #[test]
