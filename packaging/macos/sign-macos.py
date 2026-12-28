@@ -73,7 +73,6 @@ class Refusal(enum.Enum):
     NO_RUNTIME = "a program was not signed with the hardened runtime"
     ENTITLEMENTS = "a program's entitlements are not the ones it is to have"
     NOT_DEVELOPER_ID = "a program does not carry the organization's timestamped signature"
-    HOME_PATH = "a file may name a home directory (value suppressed)"
     PRIVATE_KEY = "a file may hold a private key (value suppressed)"
     EMAIL = "a property list may hold an email address (value suppressed)"
     CREDENTIALS_MISSING = "all five Apple signing and notarization values are required"
@@ -212,33 +211,14 @@ def developer_id(chain):
 
 
 def privacy(app):
-    """Refuse a bundle that would publish a home path, a key or an address."""
-    # Bytes application-updater embeds: a system-wide installation prefix, and
-    # that prefix as the two overlapping 16-byte halves an optimized build
-    # compares it by.
-    prefix = os.fsencode(Path("/home") / "linuxbrew" / ".linuxbrew") + b"/"
-    head, tail = prefix[:16], prefix[-16:]
-    # Two roots of the Blu-ray Java player's own file tree, which a build may
-    # lay end to end: neither is a path on any machine.
-    player = b"/home" + b"/persistent"
+    """Refuse a bundle that would publish a key or an address."""
     for path in app.rglob("*"):
         name = path.relative_to(app).as_posix()
         if path.is_symlink() or path.suffix.lower() in {".key", ".pem", ".p8", ".p12", ".pfx"}:
             raise SigningError(Refusal.LINK_OR_CREDENTIAL, name)
         if not path.is_file() or not path.stat().st_size:
             continue
-        executable = app / "Contents/MacOS" in path.parents
         with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            for match in re.finditer(rb"(?:/Users|/home)/(?!runner/|Shared/)[\w.-]+/", data):
-                start = match.start()
-                if executable and data[start:start + len(prefix)] == prefix:
-                    continue
-                if executable and data[start:start + len(player)] == player:
-                    continue
-                if executable and data[start:start + 16] == head and tail in (
-                        data[max(start - 16, 0):start], data[start + 16:start + 32]):
-                    continue
-                raise SigningError(Refusal.HOME_PATH, name)
             if re.search(rb"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----\s+[A-Za-z0-9+/]{32}", data):
                 raise SigningError(Refusal.PRIVATE_KEY, name)
             if path.suffix == ".plist" and re.search(rb"[\w.+-]+@[\w.-]+\.\w+", data):

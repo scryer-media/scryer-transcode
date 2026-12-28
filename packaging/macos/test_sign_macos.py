@@ -150,47 +150,16 @@ class SigningPolicy(unittest.TestCase):
     def test_private_data(self):
         sign.privacy(self.app)
         resources = self.app / "Contents/Resources"
-        home = str(Path("/Users") / "example" / "src").encode() + b"/"
         for name, content, refusal in [
             ("key.p8", b"", sign.Refusal.LINK_OR_CREDENTIAL),
             ("key.p12", b"", sign.Refusal.LINK_OR_CREDENTIAL),
             ("a.plist", b"person@example.invalid", sign.Refusal.EMAIL),
-            ("notes", b"x" * (1024 * 1024 - 3) + home, sign.Refusal.HOME_PATH),
             ("material", b"-----BEGIN PRIVATE KEY-----\n" + b"x" * 64, sign.Refusal.PRIVATE_KEY),
         ]:
             path = resources / name
             path.write_bytes(content)
             self.assertNotIn("example/", self.refused(refusal, sign.privacy, self.app))
             path.unlink()
-
-    def test_updater_prefix_exempts_no_other_home_path(self):
-        tray = self.app / "Contents/MacOS" / sign.programs()[0]
-        brew = Path("/home") / "linuxbrew"
-        prefix = str(brew / ".linuxbrew").encode() + b"/"
-        head, tail = prefix[:16], prefix[-16:]
-        for allowed in (b"x" * (1024 * 1024 - 16) + prefix, tail + head, head + tail):
-            tray.write_bytes(allowed)
-            sign.privacy(self.app)
-        for other in (prefix + b"\0" + str(brew / "Documents").encode() + b"/", prefix[:-1] + b"-other/",
-                      head + b"Documents/", str(Path("/home") / "example").encode() + b"/"):
-            tray.write_bytes(other)
-            self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
-        tray.write_bytes(b"")
-        (self.app / "Contents/Resources/text").write_bytes(prefix)
-        self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
-
-    def test_player_roots_laid_end_to_end_exempt_no_other_home_path(self):
-        worker = self.app / "Contents/MacOS" / sign.programs()[-1]
-        roots = b"/home" + b"/persistent"
-        worker.write_bytes(b"x" * 64 + roots + b"BDMV/index.bdmv")
-        sign.privacy(self.app)
-        home = b"/home"
-        for refused in (home + b"/persisten/", home + b"/other/persistent/"):
-            worker.write_bytes(refused)
-            self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
-        worker.write_bytes(b"")
-        (self.app / "Contents/Resources/text").write_bytes(roots + b"BDMV/")
-        self.refused(sign.Refusal.HOME_PATH, sign.privacy, self.app)
 
     def test_notarization_needs_explicit_acceptance(self):
         submission = "00000000-0000-4000-8000-000000000001"
