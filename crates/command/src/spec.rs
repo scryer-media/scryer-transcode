@@ -384,7 +384,9 @@ pub struct DiscFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscRead {
     /// The readers to try, these and no others, in this order. One that the
-    /// worker's check-in does not name must not be here.
+    /// worker's check-in does not name must not be here. FreeMKV or MakeMKV
+    /// alone, or both in either order; of a DVD libdvdcss may come before
+    /// them, or be the only one. Each is named once.
     pub readers: Vec<ReaderKind>,
     pub files: Vec<DiscFile>,
 }
@@ -1992,7 +1994,8 @@ impl PassSpec {
                 others => (false, others),
             };
             let in_order = match others {
-                [ReaderKind::FreeMkv] | [ReaderKind::MakeMkv] | [ReaderKind::FreeMkv, ReaderKind::MakeMkv] => true,
+                [ReaderKind::FreeMkv] | [ReaderKind::MakeMkv] => true,
+                [ReaderKind::FreeMkv, ReaderKind::MakeMkv] | [ReaderKind::MakeMkv, ReaderKind::FreeMkv] => true,
                 [] => dvd_css,
                 _ => false,
             };

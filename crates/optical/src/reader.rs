@@ -260,17 +260,46 @@ pub fn format_of<'a>(paths: impl IntoIterator<Item = &'a str>) -> DiscFormat {
 /// keys (FreeMKV opens a Blu-ray with key files, not with the vendor's
 /// host certificate), and nothing says the disc is damaged. A drive one
 /// reader could not name in its own terms is still a drive another reader
-/// can address by its device.
+/// can address by its device. A registration is MakeMKV's own need.
 pub fn falls_back(end: PassEnd) -> bool {
-    matches!(
-        end,
+    match end {
         PassEnd::PassReaderUnavailable
-            | PassEnd::PassReaderKeysMissing
-            | PassEnd::PassReaderCannotOpen
-            | PassEnd::PassReaderFailed
-            | PassEnd::PassReaderAuthRefused
-            | PassEnd::PassReaderDriveUnresolved
-    )
+        | PassEnd::PassReaderKeysMissing
+        | PassEnd::PassReaderRegistrationRequired
+        | PassEnd::PassReaderCannotOpen
+        | PassEnd::PassReaderFailed
+        | PassEnd::PassReaderAuthRefused
+        | PassEnd::PassReaderDriveUnresolved => true,
+        // The disc is damaged, gone or another.
+        PassEnd::PassReaderReadError | PassEnd::PassReaderHashMismatch | PassEnd::PassDiscUnreadable | PassEnd::PassDiscRemoved | PassEnd::PassDiscChanged => {
+            false
+        }
+        // Not an end of the reader's own, or of no whole-disc read.
+        PassEnd::PassDone
+        | PassEnd::PassRefused
+        | PassEnd::PassFfmpegFailed
+        | PassEnd::PassStalled
+        | PassEnd::PassUploadFailed
+        | PassEnd::PassWorkerError
+        | PassEnd::PassSourceFailed
+        | PassEnd::PassScratchLow
+        | PassEnd::PassCancelled
+        | PassEnd::PassWorkerPanicked
+        | PassEnd::PassNotHeld
+        | PassEnd::PassStopTimedOut
+        | PassEnd::PassDiscTooLarge
+        | PassEnd::PassFieldScanTimedOut
+        | PassEnd::PassMenuTextTimedOut
+        | PassEnd::PassTitleNotMapped
+        | PassEnd::PassTitleTooLarge
+        | PassEnd::PassKeptGone
+        | PassEnd::PassKeptDamaged
+        | PassEnd::PassTitleChanged
+        | PassEnd::PassTitleNoRoom
+        | PassEnd::PassTitleJoinFailed
+        | PassEnd::PassAudioPhase
+        | PassEnd::Unknown => false,
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -322,6 +351,7 @@ mod tests {
         for end in [
             PassEnd::PassReaderUnavailable,
             PassEnd::PassReaderKeysMissing,
+            PassEnd::PassReaderRegistrationRequired,
             PassEnd::PassReaderCannotOpen,
             PassEnd::PassReaderFailed,
             PassEnd::PassReaderAuthRefused,
@@ -336,7 +366,6 @@ mod tests {
             PassEnd::PassDiscUnreadable,
             PassEnd::PassReaderReadError,
             PassEnd::PassReaderHashMismatch,
-            PassEnd::PassReaderRegistrationRequired,
             PassEnd::PassCancelled,
             PassEnd::PassStalled,
             PassEnd::PassUploadFailed,

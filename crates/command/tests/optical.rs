@@ -88,6 +88,37 @@ fn libdvdcss_is_named_first_and_only_for_a_dvd() {
 }
 
 #[test]
+fn freemkv_and_makemkv_come_alone_or_in_either_order() {
+    let allowed = [json!(["free_mkv"]), json!(["make_mkv"]), json!(["free_mkv", "make_mkv"]), json!(["make_mkv", "free_mkv"])];
+    for readers in allowed {
+        valid_roundtrip(&disc(readers.clone(), DVD));
+        valid_roundtrip(&disc(readers.clone(), BLU_RAY));
+        let mut led = readers;
+        led.as_array_mut().unwrap().insert(0, json!("dvd_css"));
+        valid_roundtrip(&disc(led.clone(), DVD));
+        assert_eq!(disc(led.clone(), BLU_RAY).validate().unwrap_err().code, codes::SPEC, "{led}");
+    }
+    let refused = [
+        json!([]),
+        json!(["free_mkv", "free_mkv"]),
+        json!(["make_mkv", "make_mkv"]),
+        json!(["make_mkv", "free_mkv", "make_mkv"]),
+        json!(["free_mkv", "make_mkv", "free_mkv"]),
+        json!(["dvd_css", "make_mkv", "make_mkv"]),
+        json!(["make_mkv", "dvd_css", "free_mkv"]),
+        json!(["make_mkv", "free_mkv", "dvd_css"]),
+        json!(["later_mkv"]),
+        json!(["make_mkv", "later_mkv"]),
+        json!(["later_mkv", "free_mkv"]),
+    ];
+    for readers in refused {
+        for path in [DVD, BLU_RAY] {
+            assert_eq!(disc(readers.clone(), path).validate().unwrap_err().code, codes::SPEC, "{readers}");
+        }
+    }
+}
+
+#[test]
 fn the_reader_kinds_travel_and_an_unknown_one_still_decodes() {
     for (kind, code) in [(ReaderKind::DvdCss, "dvd_css"), (ReaderKind::FreeMkv, "free_mkv"), (ReaderKind::MakeMkv, "make_mkv")] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(code));

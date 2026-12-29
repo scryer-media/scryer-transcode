@@ -13,7 +13,7 @@ use scryer_transcode_command::{CLIP_UNIT, ClipRange, RangeRead};
 use scryer_transcode_command::{DiscFile, DiscRead, PassKind, PassSpec, ReaderKind};
 use scryer_transcode_link::api::Target;
 use scryer_transcode_link::blake3_digest;
-use scryer_transcode_link::checkin::DriveState;
+use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, KeptUse, ReadId, Resume};
 #[cfg(unix)]
 use scryer_transcode_link::clip_ranges::{self, RangeOutcome};
@@ -1687,6 +1687,185 @@ async fn a_later_pass_hands_a_read_libdvdcss_failed_to_the_next_reader() {
     assert_eq!(tried, [(ReaderKind::DvdCss, Some(ReadCauseKind::DvdChecksFailed)), (ReaderKind::FreeMkv, None)]);
     assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (2, 1));
     assert!(uploads == [(Target::Disc { run: 1, index: 0 }, video)], "other bytes than the disc's");
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// A MakeMKV whose files are taken when it ends, as the real one's are. Its
+/// first stream is not the disc's, so any of it shows.
+fn makemkv() -> FakeReader {
+    let mut make = FakeReader::new(ReaderKind::MakeMkv);
+    let altered = Some("BDMV/STREAM/00001.m2ts".to_owned());
+    make.faults = FakeFaults { no_file_events: true, altered, ..FakeFaults::default() };
+    make
+}
+
+impl Rig {
+    /// Start the worker anew, its first reader, MakeMKV, without a
+    /// registration.
+    async fn unregister_makemkv(&mut self) {
+        self.stop().await;
+        let make = &mut self.cfg.optical.fake_readers.as_mut().unwrap()[0];
+        assert_eq!(make.kind, ReaderKind::MakeMkv);
+        (make.ready, make.missing) = (false, ReaderMissing::Registration);
+        self.start().await;
+    }
+}
+
+/// The three streams of [`Rig::three`]'s disc.
+fn three() -> Vec<(Target, Vec<u8>)> {
+    let mut all = whole();
+    all.push((Target::Disc { run: 1, index: 2 }, THIRD_DATA.to_vec()));
+    all
+}
+
+/// Who was tried in `report`, how each ended and why.
+fn tried(report: &PassReport) -> Vec<(ReaderKind, PassEnd, Option<ReadCauseKind>)> {
+    report.tried.iter().map(|t| (t.reader, t.end, t.cause.as_ref().map(|c| c.kind))).collect()
+}
+
+/// MakeMKV, named before FreeMKV, sends as it reads: the menu's file and a
+/// finished stream are with the core while it is still at the disc. No other
+/// reader follows it then, whatever its own end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makemkv_named_first_sends_while_it_reads_and_nothing_follows_it() {
+    const LAST: &str = "BDMV/STREAM/00900.m2ts";
+    for fails in [None, Some(PassEnd::PassReaderFailed)] {
+        let tag = format!("makemkv-sends-{}", fails.is_some());
+        let mut files = menu_disc(100, 4);
+        files.push((LAST, THIRD_DATA.to_vec()));
+        let (mut make, free, last) = (FakeReader::new(ReaderKind::MakeMkv), reader(), gate(LAST));
+        make.faults = FakeFaults { gate: Some(last.clone()), ..FakeFaults::default() };
+        make.faults.end_before = fails.map(|end| (LAST.to_owned(), end));
+        let next = free.runs.clone();
+        let rig = Rig::disc(&tag, vec![make, free], &files, None).await;
+        rig.push("read", MENU_FIRST).await;
+        reached(&last).await;
+        assert_eq!(rig.uploaded("read").await, (MENU, menu_clip(100)), "{tag}");
+        assert_eq!(rig.uploaded("read").await, (EPISODE, episode()), "{tag}");
+        last.open.notify_one();
+        let (report, uploads) = rig.rest("read").await;
+        assert_eq!((report.end, report.reader), (fails.unwrap_or(PassEnd::PassDone), Some(ReaderKind::MakeMkv)), "{tag}: {}", report.detail);
+        assert_eq!(tried(&report), [(ReaderKind::MakeMkv, report.end, None)], "{tag}");
+        assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (1, 0), "{tag}");
+        let rest = (Target::Disc { run: 1, index: 2 }, THIRD_DATA.to_vec());
+        assert_eq!(uploads, if fails.is_some() { vec![] } else { vec![rest] }, "{tag}");
+        rig.end().await;
+    }
+}
+
+/// The look at the sectors of a DVD MakeMKV read fails, with FreeMKV named
+/// after it: MakeMKV reads the disc once more, as when it is the only one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_makemkv_read_badly_is_mended_by_makemkv() {
+    let untold = FakeFaults { unknown_damage: true, no_file_events: true, ..FakeFaults::default() };
+    let spoiled = Some(("VIDEO_TS/VTS_01_1.VOB".to_owned(), 20 * SECTOR as u64..30 * SECTOR as u64));
+    let (mut make, free, disc) = (FakeReader::new(ReaderKind::MakeMkv), reader(), dvd());
+    make.script = vec![FakeFaults { spoiled, ..untold.clone() }];
+    make.faults = untold;
+    let next = free.runs.clone();
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    let rig = Rig::disc("makemkv-mends", vec![make, free], &files, None).await;
+    let (report, _) = rig.run("read", DAY).await;
+    assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::MakeMkv)), "{}", report.detail);
+    assert_eq!((rig.reads(), next.load(Ordering::SeqCst), report.tried.len()), (2, 0, 1));
+    assert!(report.accepted.iter().all(|f| f.reader == ReaderKind::MakeMkv), "{:?}", report.accepted);
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// What MakeMKV finished of a read that failed is kept, and a later pass sends
+/// it first. FreeMKV does not follow it then, though MakeMKV cannot be used any
+/// more or fails again. A pass that does not name MakeMKV sends none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_makemkv_left_is_sent_first_unless_it_is_not_named() {
+    use ReaderKind::{FreeMkv, MakeMkv};
+    let registration = (MakeMkv, PassEnd::PassReaderRegistrationRequired, Some(ReadCauseKind::ReaderNotStarted));
+    let cases = [
+        ("unregistered", vec![MakeMkv, FreeMkv], registration, (1, 0)),
+        ("fails", vec![MakeMkv, FreeMkv], (MakeMkv, PassEnd::PassReaderFailed, None), (2, 0)),
+        ("unnamed", vec![FreeMkv], (FreeMkv, PassEnd::PassDone, None), (1, 1)),
+    ];
+    for (tag, asked, last, runs) in cases {
+        let (mut make, free) = (makemkv(), reader());
+        make.script = [PassEnd::PassReaderReadError, PassEnd::PassReaderFailed]
+            .map(|end| FakeFaults { end_before: Some((THIRD.into(), end)), ..make.faults.clone() })
+            .to_vec();
+        let next = free.runs.clone();
+        let mut rig = Rig::of(&format!("makemkv-later-{tag}"), vec![make, free], &[(THIRD, THIRD_DATA)]).await;
+        let (report, _) = rig.run("one", DAY).await;
+        assert_eq!(tried(&report), [(MakeMkv, PassEnd::PassReaderReadError, None)], "{tag}");
+        assert!(rig.kept().join("f0").exists(), "{tag}: the finished file is kept");
+        if tag == "unregistered" {
+            rig.unregister_makemkv().await;
+        }
+        rig.spec.disc_read.as_mut().unwrap().readers = asked;
+        let (report, uploads) = rig.run("two", DAY).await;
+        assert_eq!((report.end, report.reader), (last.1, Some(last.0)), "{tag}: {}", report.detail);
+        assert_eq!(tried(&report), [last], "{tag}");
+        assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), runs, "{tag}");
+        assert!(report.accepted.iter().all(|f| f.reader == last.0), "{tag}: {:?}", report.accepted);
+        if last.0 == FreeMkv {
+            assert!(uploads == three(), "{tag}: other bytes than the disc's");
+            rig.keeps_nothing().await;
+        }
+        rig.end().await;
+    }
+}
+
+/// The look at MakeMKV's DVD failed and the pass was cancelled in its one more
+/// read, so the core has accepted nothing. By the next pass MakeMKV has no
+/// registration: what it left goes, and FreeMKV reads the disc.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_pass_hands_what_makemkv_left_unsent_to_freemkv() {
+    const VIDEO: &str = "VIDEO_TS/VTS_01_1.VOB";
+    let title = menu_fixture::DvdTitle { cells: &[(0, 199)], still: false };
+    let disc = menu_fixture::dvd_titles_disc(&[title], &menu_fixture::dvd_title_video(&[100; 2]), &[200]);
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    let video = files.iter().find(|(path, _)| *path == VIDEO).unwrap().1.clone();
+    let (mut make, free, again) = (FakeReader::new(ReaderKind::MakeMkv), reader(), gate(VIDEO));
+    let untold = FakeFaults { unknown_damage: true, no_file_events: true, ..FakeFaults::default() };
+    let spoiled = Some((VIDEO.to_owned(), 20 * SECTOR as u64..30 * SECTOR as u64));
+    make.script = vec![FakeFaults { spoiled, ..untold.clone() }, FakeFaults { gate: Some(again.clone()), ..untold }];
+    let next = free.runs.clone();
+    let mut rig = Rig::disc("makemkv-unsent", vec![make, free], &files, None).await;
+    rig.push("one", DAY).await;
+    reached(&again).await;
+    rig.core.push(&Push::Cancel { job: "one".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "one").await.expect("the drive is free");
+    assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (2, 0));
+    assert!(rig.kept().join("f0").exists());
+    rig.unregister_makemkv().await;
+
+    let (report, uploads) = rig.run("two", DAY).await;
+    assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::FreeMkv)), "{}", report.detail);
+    let given_way = (ReaderKind::MakeMkv, PassEnd::PassReaderRegistrationRequired, Some(ReadCauseKind::ReaderNotStarted));
+    assert_eq!(tried(&report), [given_way, (ReaderKind::FreeMkv, PassEnd::PassDone, None)]);
+    assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (2, 1));
+    assert!(uploads == [(Target::Disc { run: 1, index: 0 }, video)], "other bytes than the disc's");
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// The reverse: what FreeMKV finished of a read that failed goes when a later
+/// pass names MakeMKV alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_pass_hands_what_freemkv_left_to_makemkv() {
+    let (mut free, mut make) = (late_reader(), FakeReader::new(ReaderKind::MakeMkv));
+    free.faults.altered = Some("BDMV/STREAM/00001.m2ts".into());
+    free.script = vec![FakeFaults { end_before: Some((THIRD.into(), PassEnd::PassReaderFailed)), ..free.faults.clone() }];
+    make.faults.no_file_events = true;
+    let next = make.runs.clone();
+    let mut rig = Rig::of("freemkv-later", vec![free, make], &[(THIRD, THIRD_DATA)]).await;
+    let (report, _) = rig.run("one", DAY).await;
+    assert_eq!((report.end, report.reader), (PassEnd::PassReaderFailed, Some(ReaderKind::FreeMkv)), "{}", report.detail);
+    assert!(rig.kept().join("f0").exists());
+    rig.spec.disc_read.as_mut().unwrap().readers = vec![ReaderKind::MakeMkv];
+    let (report, uploads) = rig.run("two", DAY).await;
+    assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::MakeMkv)), "{}", report.detail);
+    assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (1, 1));
+    assert!(uploads == three(), "other bytes than the disc's");
+    assert!(report.accepted.iter().all(|f| f.reader == ReaderKind::MakeMkv), "{:?}", report.accepted);
     rig.keeps_nothing().await;
     rig.end().await;
 }

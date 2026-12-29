@@ -1,16 +1,21 @@
 //! The disc read pass: the pass's readers in order, with one fallback rule.
 //! A reader moves on to the next only after it ended unavailable, without
-//! keys, unable to open the disc or failed, when the next one is usable for
-//! the disc and no file of this run has been accepted. Each reader is tried
-//! at most once a run and starts on an empty tree, so two readers' output
-//! never mixes. A reader that left finished files is not followed by another. A
-//! damaged, removed or changed disc is never a reason to fall back.
+//! keys or registration, unable to open the disc or failed, and no file of this
+//! run has been accepted. One that is not usable for the disc is passed over.
+//! Each reader is tried at most once a run and starts on an empty tree, so two
+//! readers' output never mixes. A reader that left finished files is not
+//! followed by another. A damaged, removed or changed disc is never a reason to
+//! fall back.
 //!
-//! libdvdcss, first in a list that names it, is the exception wherever a later
-//! reader could take over: nothing it wrote is sent before its sectors were
-//! looked at ([`walked`]), and when that look fails, or it fails with files
-//! finished, those go and the next reader reads the disc from the start.
-//! Without a later reader it is as any other.
+//! libdvdcss ([`yields`]) is the exception wherever a reader named after it
+//! could take over: none of its files is finished with the core before the sectors
+//! were looked at ([`walked`]). When that look fails, or it fails with files
+//! finished, in this run or an earlier one, those go and the next reader reads
+//! the disc from the start. Without such a reader it is as any other.
+//!
+//! What an earlier pass kept of libdvdcss or MakeMKV goes too when that reader
+//! cannot be used any more, a later one can, and the core has accepted none of
+//! it in this run.
 //!
 //! The reader writes the disc's tree under the run folder. Only files of
 //! the pass's listing are uploaded, each from the one name it has in the
@@ -110,8 +115,8 @@ struct Copying<'a> {
     held_back: Option<HeldBack>,
     /// The reader's copy was started.
     started: bool,
-    /// Nothing goes up before the sectors were looked at: another reader takes
-    /// the disc when that look fails.
+    /// No file is finished with the core before the sectors were looked at:
+    /// another reader takes the disc when the read or that look fails.
     vouch_first: bool,
     /// With a read that sends its menu first: what does so, until the copy
     /// starts, and which files that made out to be the menu's.
@@ -214,10 +219,15 @@ impl Worker {
     ) -> PassEnd {
         let JobSource::Drive(source) = &h.source else { return PassEnd::PassRefused };
         let Some(inv) = self.inventory.clone() else { return PassEnd::PassReaderUnavailable };
+        let format = format_of(read.files.iter().map(|f| f.path.as_str()));
         // What libdvdcss read may still give way to another reader's read, so
-        // none of it goes up before it was looked at.
-        let unchecked = |r: &Reading| r.reader() == Some(ReaderKind::DvdCss) && r.evidence().is_none();
-        if let Some(reading) = reading.as_mut().filter(|r| !unchecked(r))
+        // none of it goes up before it is whole and was looked at.
+        let unsure = |r: &&Reading| format == DiscFormat::Dvd && r.evidence().is_none() || !Missing::of(&read.files, &r.files()).is_empty();
+        let held = match reading.as_ref().filter(unsure).and_then(|r| r.reader()) {
+            Some(kind) => yields(kind) && self.later_usable(&inv, read, kind, format).await,
+            None => false,
+        };
+        if let Some(reading) = reading.as_mut().filter(|_| !held)
             && let Some(end) = self.deliver_kept(h, run, reading, report).await
         {
             return end;
@@ -226,7 +236,6 @@ impl Worker {
             Ok((target, navigation)) => (target, Arc::new(navigation)),
             Err(end) => return end,
         };
-        let format = format_of(read.files.iter().map(|f| f.path.as_str()));
         if format == DiscFormat::Dvd
             && let Some(reading) = reading.as_mut()
             && let Some(end) = self.walk_earlier(h, run, &navigation, read, reading, report).await
@@ -309,12 +318,20 @@ impl Worker {
         let missing = Missing::of(&read.files, &reading.as_ref().map(|r| r.files()).unwrap_or_default());
         let Some(fetch) = Fetch::of(&missing) else { return PassEnd::PassWorkerError };
         let mut end: Option<PassEnd> = None;
-        // The look at a read an earlier pass left found it bad.
+        // The look at a read an earlier pass left found it bad, or its reader
+        // cannot be used any more.
         let mut given_way = None;
-        if let Some(reading) = reading.as_deref_mut().filter(|r| r.doubted() && r.reader() == Some(ReaderKind::DvdCss))
+        if let Some(reading) = reading.as_deref_mut().filter(|r| r.has_files() && r.accepted().is_empty())
             && report.reader.is_none()
-            && reading.accepted().is_empty()
-            && self.any_usable(inv, read.readers.iter().copied().filter(|&kind| kind != ReaderKind::DvdCss), format).await
+            && let Some(kind) = reading.reader()
+            && let Some((gave_way, why)) = match kind {
+                ReaderKind::DvdCss if reading.doubted() => Some(checks_failed()),
+                ReaderKind::DvdCss | ReaderKind::MakeMkv => {
+                    usable(inv, kind, format).await.err().filter(|&end| falls_back(end)).map(|end| (end, Why::NotStarted))
+                }
+                ReaderKind::FreeMkv | ReaderKind::Unknown => None,
+            }
+            && self.later_usable(inv, read, kind, format).await
         {
             if let Err((end, why)) = reading.clear().await {
                 if let Some(why) = why {
@@ -322,10 +339,9 @@ impl Worker {
                 }
                 return end;
             }
-            let (gave_way, why) = checks_failed();
-            self.log_why(h, run, "worker::optical::read", why.level(), reader_line(ReaderKind::DvdCss, gave_way, Some(&why), None), report);
-            report.tried.push(ReaderAttempt::new(ReaderKind::DvdCss, gave_way).because(Some(why.cause())));
-            (end, given_way) = (Some(gave_way), Some(ReaderKind::DvdCss));
+            self.log_why(h, run, "worker::optical::read", why.level(), reader_line(kind, gave_way, Some(&why), None), report);
+            report.tried.push(ReaderAttempt::new(kind, gave_way).because(Some(why.cause())));
+            (end, given_way) = (Some(gave_way), Some(kind));
         }
         let (kept, begun) = reading.as_ref().map_or((0, 0), |r| (r.bytes(), r.image_bytes()));
         if let Err((end, why)) = self.room_beside(fetch, &read.files, kept, begun).await {
@@ -343,7 +359,7 @@ impl Worker {
                 order.push(kind);
             }
         }
-        for (at, &kind) in order.iter().enumerate() {
+        for kind in order {
             if let Some(e) = end
                 && (!falls_back(e) || report.reader.is_some() || reading.as_ref().is_some_and(|r| r.has_files()))
             {
@@ -356,18 +372,19 @@ impl Worker {
                     report.tried.push(ReaderAttempt::new(kind, e).because(Some(Why::NotStarted.cause())));
                     // The first reader's own end; a later one that cannot be
                     // used is never started and leaves the end as it was.
-                    if end.is_some() {
-                        break;
+                    match end {
+                        None => end = Some(e),
+                        Some(_) if falls_back(e) => {}
+                        Some(_) => break,
                     }
-                    end = Some(e);
                     continue;
                 }
             };
             let doubted = reading.as_ref().is_some_and(|r| r.doubted());
-            let vouch_first = kind == ReaderKind::DvdCss
+            let vouch_first = yields(kind)
                 && report.reader.is_none()
-                && reading.as_ref().is_none_or(|r| !r.has_files() && r.accepted().is_empty())
-                && self.any_usable(inv, order.iter().copied().skip(at + 1), format).await;
+                && reading.as_ref().is_none_or(|r| r.accepted().is_empty())
+                && self.later_usable(inv, read, kind, format).await;
             let mut attempt = self.with_reader(h, run, read, inv, source, disc, adapter.clone(), fetch, dir, reading.as_deref_mut(), vouch_first, report).await;
             // None of its files were sent, so the next reader can take over
             // whatever it left.
@@ -390,10 +407,10 @@ impl Worker {
         end.unwrap_or(PassEnd::PassReaderUnavailable)
     }
 
-    /// Whether one of `kinds` could read the disc.
-    async fn any_usable(&self, inv: &Inventory, kinds: impl Iterator<Item = ReaderKind>, format: DiscFormat) -> bool {
-        for kind in kinds {
-            if usable(inv, kind, format).await.is_ok() {
+    /// Whether a reader the pass names after `kind` could read the disc.
+    async fn later_usable(&self, inv: &Inventory, read: &DiscRead, kind: ReaderKind, format: DiscFormat) -> bool {
+        for &later in read.readers.iter().skip_while(|&&named| named != kind).skip(1) {
+            if usable(inv, later, format).await.is_ok() {
                 return true;
             }
         }
@@ -1078,6 +1095,16 @@ impl Worker {
             }
             Err(_) => Err(PassEnd::PassWorkerError),
         }
+    }
+}
+
+/// Whether `kind`'s files wait until its read is known good while a later
+/// reader could take the disc. The others' are sent as they come, and then no
+/// other reader follows.
+fn yields(kind: ReaderKind) -> bool {
+    match kind {
+        ReaderKind::DvdCss => true,
+        ReaderKind::FreeMkv | ReaderKind::MakeMkv | ReaderKind::Unknown => false,
     }
 }
 
