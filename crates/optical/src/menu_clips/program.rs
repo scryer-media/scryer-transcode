@@ -1,5 +1,7 @@
-//! Which program the worker starts to read a disc through MakeMKV's library
-//! ([`Program`]), and what that program does ([`main`]).
+//! Which program the worker starts to read a disc's menu, samples and clips
+//! ([`Program`]), and what that program does ([`main`]). It loads MakeMKV's
+//! library for a Blu-ray; what reads a protected DVD is part of it
+//! (`super::descrambled`).
 
 use std::ffi::OsString;
 use std::iter::Peekable;
@@ -8,7 +10,7 @@ use std::process::ExitCode;
 
 use super::{helper, ranges, samples};
 
-/// The program that loads MakeMKV's library.
+/// The program that reads the disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
     /// The worker's own executable, started again.

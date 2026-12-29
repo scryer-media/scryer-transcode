@@ -18,6 +18,11 @@ pub(super) fn raw(device: &Path) -> Option<PathBuf> {
     Some(device.to_owned())
 }
 
+/// What libdvdcss knows the drive by.
+pub(super) fn keyed(device: &Path) -> Option<PathBuf> {
+    Some(device.to_owned())
+}
+
 pub(super) fn length(mut disc: &File) -> io::Result<u64> {
     disc.seek(SeekFrom::End(0))
 }

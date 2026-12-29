@@ -15,6 +15,11 @@ pub(super) fn raw(_: &Path) -> Option<PathBuf> {
     None
 }
 
+/// What libdvdcss knows the drive by.
+pub(super) fn keyed(_: &Path) -> Option<PathBuf> {
+    None
+}
+
 pub(super) fn length(_: &File) -> io::Result<u64> {
     Err(io::ErrorKind::Unsupported.into())
 }

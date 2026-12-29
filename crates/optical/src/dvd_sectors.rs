@@ -831,6 +831,23 @@ enum Shown {
     },
 }
 
+/// Whether `sectors`, said to be descrambled, are not what they promise to be:
+/// they were with a wrong key, or were never scrambled the way they said. With
+/// the right one most that can tell pass, and with a wrong one hardly any.
+pub(crate) fn implausible(sectors: &[[u8; SECTOR]]) -> bool {
+    /// Fewer that fail may be the disc's own.
+    const FEWEST: u32 = 3;
+    let (mut failed, mut passed) = (0u32, 0u32);
+    for sector in sectors {
+        match shown(sector) {
+            Some(Shown::Failed) => failed += 1,
+            Some(Shown::Passed { .. }) => passed += 1,
+            Some(Shown::Nothing { .. }) | None => {}
+        }
+    }
+    failed >= FEWEST && failed > passed
+}
+
 /// Read the packets of `pack`. `None` when its clear part is wrong already.
 ///
 /// A packet past the clear part starts where the length of the one before it

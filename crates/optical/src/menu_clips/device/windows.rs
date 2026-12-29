@@ -23,6 +23,11 @@ pub(super) fn raw(device: &Path) -> Option<PathBuf> {
     super::raw_volume(device)
 }
 
+/// What libdvdcss knows the drive by.
+pub(super) fn keyed(device: &Path) -> Option<PathBuf> {
+    super::raw_volume(device).map(|_| device.to_owned())
+}
+
 /// The volume's length, which a seek to its end does not give.
 pub(super) fn length(volume: &File) -> io::Result<u64> {
     let (mut length, mut returned) = ([0u8; 8], 0u32);

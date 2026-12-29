@@ -1,8 +1,10 @@
 //! `scryer-optical-makemkv`: the helper a Linux worker starts from beside
-//! itself to read a disc through MakeMKV's library
-//! ([`scryer_transcode_optical::menu_clips::program`]). The worker is a static
-//! program, which cannot load a library; this one is linked to glibc, as the
-//! library is.
+//! itself to read a disc's menu, samples and clips
+//! ([`scryer_transcode_optical::menu_clips::program`]): a Blu-ray's through
+//! MakeMKV's library, a DVD's by itself, with libdvdcss compiled in. The worker
+//! is a static program, which cannot load a library; this one is linked to
+//! glibc, as MakeMKV's is. It comes with every worker and needs MakeMKV for a
+//! Blu-ray alone.
 
 use std::process::ExitCode;
 

@@ -26,6 +26,11 @@ pub(super) fn raw(device: &Path) -> Option<PathBuf> {
     whole_disk(device).map(|disk| PathBuf::from(format!("/dev/r{disk}")))
 }
 
+/// What libdvdcss knows the drive by.
+pub(super) fn keyed(device: &Path) -> Option<PathBuf> {
+    raw(device)
+}
+
 /// The disc's length, which a seek to a device's end does not give.
 pub(super) fn length(disc: &File) -> io::Result<u64> {
     let (mut size, mut blocks) = (0u32, 0u64);

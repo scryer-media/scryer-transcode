@@ -132,9 +132,11 @@ jobs:
               platforms+=(--filter-platform "${target%musl}gnu")
               programs=(scryer-optical-freemkv scryer-optical-makemkv)
             fi
+            # libdvdcss is in the worker itself, or in the MakeMKV helper on
+            # Linux.
             cargo metadata --locked --format-version 1 "${platforms[@]}" \
               --features scryer-optical-freemkv/library > "$RUNNER_TEMP/metadata.json"
-            python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" \
+            python3 container/third-party-notices.py --vendored-in scryer-transcode-worker "$RUNNER_TEMP/metadata.json" \
               "notices/$target/THIRD-PARTY-NOTICES.txt" "${programs[@]}"
             test -s "notices/$target/THIRD-PARTY-NOTICES.txt"
           done

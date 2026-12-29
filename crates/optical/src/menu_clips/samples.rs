@@ -22,9 +22,10 @@
 //!   it as the time is. From there
 //!   [`DVD_WINDOW`], which holds a few whole groups of pictures.
 //!
-//! The library knows no DVD. A DVD's titles are read as the disc has them,
-//! and one whose title is scrambled has none, but where the menu needed an
-//! image that reaches so far.
+//! The library knows no DVD. A DVD's titles are read as the disc has them, and
+//! where they are scrambled through libdvdcss (`super::descrambled`). One
+//! that does not descramble has none, but where the menu needed an image that
+//! reaches so far.
 //!
 //! Each window is a file of its own in the folder, told of as one line of
 //! JSON ([`Sampled`]) once it is whole. The worker removes it when it is done
@@ -260,6 +261,7 @@ fn sample_to_folder(mut args: impl Iterator<Item = OsString>) -> (Result<(), Ear
 
     use mediaprobe::DiscReader;
 
+    use super::descrambled::is_dvd;
     use super::device;
     use super::helper::{Overlaid, from_hex, say};
     use crate::decrypt::library::Mmbd;
@@ -274,9 +276,12 @@ fn sample_to_folder(mut args: impl Iterator<Item = OsString>) -> (Result<(), Ear
     };
     let Some((drive, fingerprint, into, image, room)) = asked() else { return (Err(EarlyPreviewFault::HelperFailed), None) };
     let libraries: Vec<PathBuf> = args.map(PathBuf::from).collect();
-    let disc = device::open(&drive).and_then(|disc| Overlaid::new(disc, image)).and_then(|disc| DiscReader::open(disc, 0));
+    let disc = device::open_descrambled(&drive).and_then(|(disc, dvd)| Ok((DiscReader::open(Overlaid::new(disc, image)?, 0)?, dvd)));
     let disc = match disc {
-        Ok(disc) => disc,
+        Ok((disc, dvd)) => {
+            dvd.set(is_dvd(&disc));
+            disc
+        }
         Err(e) => {
             eprintln!("the disc could not be opened: {:?}", crate::unread::io_fault(&e));
             return (Err(EarlyPreviewFault::DiscUnreadable), None);
@@ -583,7 +588,7 @@ mod sampling {
         }
 
         /// Hand the `sectors` of the title video of `set` to `take`, as the
-        /// disc has them. A scrambled one ends it.
+        /// disc gives them. A scrambled one ends it.
         fn sectors(&self, set: u8, sectors: Range<u64>, mut take: impl FnMut(&[u8])) -> Result<(), Unsampled> {
             let sector = SECTOR as u64;
             let mut piece = Vec::new();
@@ -796,6 +801,7 @@ mod sampling {
 
         use super::*;
         use crate::iso_fixture::iso;
+        use crate::menu_clips::descrambled::stand::{Does, drive};
         use crate::menu_fixture::{DvdTitle, TITLE_UNITS, dvd_title_video, dvd_titles_disc, scrambled, titles_disc};
 
         /// Clear clips, but for the one it cannot decrypt.
@@ -846,15 +852,35 @@ mod sampling {
         /// Sample the disc of `files` by `out`.
         fn sampled(files: &[(&str, Vec<u8>)], open: Result<Option<u32>, OpenFault>, out: &Out<'_>) -> Result<(), EarlyPreviewFault> {
             let image = iso(files);
-            let disc = || DiscReader::open(Cursor::new(image.clone()), 0).unwrap();
-            let frame = navigation::encode(&Folder(Rc::new(RefCell::new(disc()))), None, &|| false).unwrap();
+            sampled_from(&image, Cursor::new(image.clone()), open, out)
+        }
+
+        /// [`sampled`], from `drive`, which has the disc `image` in it.
+        fn sampled_from<R: Read + Seek + 'static>(
+            image: &[u8],
+            drive: R,
+            open: Result<Option<u32>, OpenFault>,
+            out: &Out<'_>,
+        ) -> Result<(), EarlyPreviewFault> {
+            let disc = DiscReader::open(Cursor::new(image.to_vec()), 0).unwrap();
+            let frame = navigation::encode(&Folder(Rc::new(RefCell::new(disc))), None, &|| false).unwrap();
             let fingerprint = navigation::decode(&frame).unwrap().fingerprint;
-            sample(disc(), fingerprint, |disc| disc, || open.map(|fails| Stand { fails }), out).0
+            sample(DiscReader::open(drive, 0).unwrap(), fingerprint, |disc| disc, || open.map(|fails| Stand { fails }), out).0
         }
 
         /// What came of a disc whose windows are each taken at once, with
         /// their bytes.
         fn all(files: &[(&str, Vec<u8>)], open: Result<Option<u32>, OpenFault>) -> (Result<(), EarlyPreviewFault>, Vec<(Sampled, Vec<u8>)>) {
+            let image = iso(files);
+            all_from(&image, Cursor::new(image.clone()), open)
+        }
+
+        /// [`all`], from `drive`, which has the disc `image` in it.
+        fn all_from<R: Read + Seek + 'static>(
+            image: &[u8],
+            drive: R,
+            open: Result<Option<u32>, OpenFault>,
+        ) -> (Result<(), EarlyPreviewFault>, Vec<(Sampled, Vec<u8>)>) {
             let (into, told) = (Into::new(), RefCell::new(Vec::new()));
             let tell = |sampled: &Sampled| {
                 let bytes = match sampled {
@@ -869,7 +895,7 @@ mod sampling {
                 };
                 told.borrow_mut().push((sampled.clone(), bytes));
             };
-            let end = sampled(files, open, &Out { folder: &into.0, room: ROOM, create, tell: &tell, stopped: &|| false });
+            let end = sampled_from(image, drive, open, &Out { folder: &into.0, room: ROOM, create, tell: &tell, stopped: &|| false });
             assert!(into.names().is_empty());
             (end, told.into_inner())
         }
@@ -1086,6 +1112,39 @@ mod sampling {
             assert_eq!(end, Ok(()));
             let scrambled = |sample| Sampled::Missing(MissingPreview { title: 1, part: None, sample, fault: EarlyPreviewFault::Scrambled });
             assert_eq!(told.into_iter().map(|(sampled, _)| sampled).collect::<Vec<_>>(), [0, 1, 2].map(scrambled));
+        }
+
+        #[test]
+        fn a_scrambled_dvds_titles_are_sampled_through_the_library() {
+            let cells: Vec<(u32, u32)> = (0..30).map(|n| (n * 10, n * 10 + 9)).collect();
+            let video = dvd_title_video(&[10; 30]);
+            let image = |video: &[u8]| {
+                let files = dvd_titles_disc(&[DvdTitle { cells: &cells, still: false }], video, &[155, 145]);
+                iso(&files.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect::<Vec<_>>())
+            };
+            let (clear, disc) = (image(&video), image(&scrambled(&video)));
+            let title = (clear.windows(video.len()).position(|w| w == video).unwrap() / SECTOR) as u64;
+            let sampled = |does| {
+                let (drive, asked) = drive(Cursor::new(disc.clone()), &disc, &clear, does);
+                (all_from(&disc, drive, Err(OpenFault::LibraryMissing)), asked)
+            };
+            // Each window, one of them in both files, is what the clear disc's is.
+            let ((end, told), asked) = sampled(Does::Right);
+            assert_eq!((end, told.len()), (Ok(()), 3));
+            for (cell, (sampled, bytes)) in [5_usize, 15, 25].into_iter().zip(&told) {
+                assert!(matches!(sampled, Sampled::Taken(_)));
+                let at = cell * 10 * SECTOR;
+                assert!(bytes[..] == video[at..at + 10 * SECTOR], "cell {cell}");
+            }
+            // The set's titles have one key, taken where the first file starts.
+            assert_eq!((asked.opened.get(), &*asked.keys.borrow()), (1, &vec![title]));
+            let missing = |sample| Sampled::Missing(MissingPreview { title: 1, part: None, sample, fault: EarlyPreviewFault::Scrambled });
+            for does in [Does::NotOpen, Does::SayClear, Does::FindNoKey, Does::Nothing, Does::FailToRead] {
+                let ((end, told), asked) = sampled(does);
+                assert_eq!(end, Ok(()));
+                assert_eq!(told.into_iter().map(|(sampled, _)| sampled).collect::<Vec<_>>(), [0, 1, 2].map(missing), "{does:?}");
+                assert_eq!(asked.opened.get(), 1);
+            }
         }
 
         #[test]

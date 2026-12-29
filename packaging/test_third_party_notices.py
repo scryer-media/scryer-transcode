@@ -95,6 +95,50 @@ LICENSE of shared
         _, text = self.write("scryer-transcode-tray", "scryer-transcode-worker", HELPER)
         self.assertEqual(self.crates(text), ["below", "of-helper", "of-tray", "of-worker", "shared"])
 
+    def vendoring(self):
+        self.workspace()
+        self.nodes["scryer-transcode-worker"].append(("holds-c", None))
+        told = {"name": "libc-code", "version": "1.6.0", "license": "GPL-2.0-or-later", "folder": "vendor/libc-code",
+                "repository": "https://example.invalid/libc-code", "files": ["COPYING", "AUTHORS"]}
+        self.crate("holds-c", source=None, metadata={"vendored": told})
+        folder = self.root / "holds-c/vendor/libc-code"
+        folder.mkdir(parents=True)
+        for file in ("COPYING", "AUTHORS", "NEWS"):
+            (folder / file).write_text(f"{file} of the C code\n")
+        return f"""{"=" * 78}
+libc-code 1.6.0
+License: GPL-2.0-or-later
+Source: https://example.invalid/libc-code
+
+--- COPYING
+
+COPYING of the C code
+
+--- AUTHORS
+
+AUTHORS of the C code
+
+"""
+
+    def test_vendored_code_is_listed_with_its_authors(self):
+        notice = self.vendoring()
+        _, text = self.write("scryer-transcode-worker")
+        self.assertEqual(self.crates(text), ["below", "libc-code", "of-worker", "shared"])
+        self.assertIn(notice, text)
+        # The crate itself, when it is the program.
+        self.assertEqual(self.crates(self.write("holds-c")[1]), ["libc-code"])
+        self.assertNotIn("libc-code", self.write()[1])
+
+    def test_vendored_code_alone_of_a_program(self):
+        notice = self.vendoring()
+        _, text = self.write("--vendored-in", "scryer-transcode-worker")
+        self.assertEqual(self.crates(text), ["below", "libc-code", "of-helper", "shared"])
+        self.assertIn(notice, text)
+        # Once, however many programs it is in.
+        _, text = self.write("--vendored-in", "scryer-transcode-worker", "scryer-transcode-worker", HELPER)
+        self.assertEqual(self.crates(text), ["below", "libc-code", "of-helper", "of-worker", "shared"])
+        self.assertEqual(self.write("--vendored-in", "other")[0].returncode, 1)
+
     def test_unknown_program(self):
         self.workspace()
         result, _ = self.write("scryer-transcode-tray", "other")

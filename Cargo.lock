@@ -2159,6 +2159,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scryer-dvdcss-sys"
+version = "0.2.7"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "scryer-optical-freemkv"
 version = "0.2.7"
 dependencies = [
@@ -2236,6 +2243,7 @@ dependencies = [
  "blake3",
  "libc",
  "mediaprobe 0.6.0",
+ "scryer-dvdcss-sys",
  "scryer-optical-freemkv",
  "scryer-transcode-command",
  "scryer-transcode-link",

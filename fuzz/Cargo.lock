@@ -918,6 +918,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
+name = "scryer-dvdcss-sys"
+version = "0.2.7"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "scryer-optical-freemkv"
 version = "0.2.7"
 dependencies = [
@@ -998,6 +1005,7 @@ dependencies = [
  "blake3",
  "libc",
  "mediaprobe",
+ "scryer-dvdcss-sys",
  "scryer-optical-freemkv",
  "scryer-transcode-command",
  "scryer-transcode-link",

@@ -4,14 +4,18 @@
 //!
 //! What is a system's own is only what names the device to be read, tells its
 //! length, reads it and tells where its volume is mounted ([`system`]).
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use scryer_dvdcss_sys::{Dvd, Fault};
 use scryer_transcode_command::DiscFile;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::navigation_fault::NavigationFaultKind;
 
+use super::descrambled::{Descrambled, Keyed, log};
 use crate::device_folder::{Folder, Mounted};
 use crate::volume::Tree;
 use crate::{DiscFolder, Unread};
@@ -24,9 +28,27 @@ mod system;
 
 /// The drive's device, only to be read, beside the system's own use of it.
 pub(super) fn open(device: &Path) -> io::Result<Aligned<system::Disc>> {
+    opened(device).map(|(disc, length)| Aligned::new(disc, length))
+}
+
+fn opened(device: &Path) -> io::Result<(system::Disc, u64)> {
     let disc = File::open(system::raw(device).ok_or(io::ErrorKind::InvalidInput)?)?;
     let length = system::length(&disc)?;
-    Ok(Aligned::new(system::disc(disc), length))
+    Ok((system::disc(disc), length))
+}
+
+/// [`open`], where a protected DVD's scrambled sectors come descrambled once
+/// what is given beside it is set: it says that the disc is a DVD.
+pub(super) fn open_descrambled(device: &Path) -> io::Result<(Aligned<Descrambled<system::Disc>>, Rc<Cell<bool>>)> {
+    let (disc, length) = opened(device)?;
+    let name = system::keyed(device);
+    let library = move || {
+        let dvd = Dvd::open(name.as_deref().ok_or(Fault::BadPath)?)?;
+        Ok(Box::new(dvd) as Box<dyn Keyed>)
+    };
+    let dvd = Rc::new(Cell::new(false));
+    let disc = Descrambled::new(disc, length, dvd.clone(), Box::new(library), Box::new(log));
+    Ok((Aligned::new(disc, length), dvd))
 }
 
 /// Where the worker took a disc's navigation from.

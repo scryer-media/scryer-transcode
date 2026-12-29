@@ -1,0 +1,23 @@
+[package]
+name = "scryer-dvdcss-sys"
+description = "libdvdcss, compiled in: a DVD's sectors read from its drive, descrambled."
+version.workspace = true
+edition.workspace = true
+# As the crate that uses it.
+rust-version = "1.97.1"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# What is compiled into the programs from this folder and is no crate of its
+# own: container/third-party-notices.py gives its licence and its authors.
+[package.metadata.vendored]
+name = "libdvdcss"
+version = "1.6.0"
+license = "GPL-2.0-or-later"
+repository = "https://code.videolan.org/videolan/libdvdcss"
+folder = "vendor/libdvdcss-1.6.0"
+files = ["COPYING", "AUTHORS"]
+
+[build-dependencies]
+cc = "1.2"
