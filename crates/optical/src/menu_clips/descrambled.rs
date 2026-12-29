@@ -44,7 +44,7 @@ pub(super) fn is_dvd<R: Read + Seek>(disc: &DiscReader<R>) -> bool {
 }
 
 /// What descrambles a disc's sectors.
-pub(super) trait Keyed {
+pub(crate) trait Keyed {
     /// Whether the disc is protected.
     fn is_scrambled(&self) -> bool;
     /// Take the key for what starts at `sector`.
@@ -75,11 +75,11 @@ impl Keyed for Dvd {
 }
 
 /// Opens the disc through libdvdcss.
-pub(super) type Library = Box<dyn FnMut() -> Result<Box<dyn Keyed>, Fault>>;
+pub(crate) type Library = Box<dyn FnMut() -> Result<Box<dyn Keyed>, Fault>>;
 
 /// The files one key is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Group {
+pub(crate) enum Group {
     /// The disc's own menu.
     DiscMenu,
     /// The menu of a title set.
@@ -174,12 +174,20 @@ pub(super) fn log(note: &Note) {
 }
 
 /// A video file on the disc.
-struct Placed {
-    group: Group,
+pub(crate) struct Placed {
+    pub(crate) group: Group,
     /// Its sectors.
-    sectors: Range<u64>,
+    pub(crate) sectors: Range<u64>,
     /// Where the key of its group is taken.
-    key: u64,
+    pub(crate) key: u64,
+}
+
+/// Where a DVD's video files are.
+pub(crate) struct Places {
+    pub(crate) files: Vec<Placed>,
+    /// Whether there is video that is not among them: in a file of several
+    /// pieces, or under a name no key goes with.
+    pub(crate) left_out: bool,
 }
 
 /// Reads, until it is told to be `quiet`: then every read fails, and nothing
@@ -203,12 +211,12 @@ impl<R: Seek> Seek for Quiet<R> {
 
 /// Where the video files of `disc` are. One in several pieces is left out.
 /// Only the file system is read.
-fn placed(disc: impl Read + Seek) -> io::Result<Vec<Placed>> {
+pub(crate) fn placed(disc: impl Read + Seek) -> io::Result<Places> {
     let quiet = Rc::new(Cell::new(false));
     let (disc, span) = Tracked::new(Quiet { inner: disc, quiet: quiet.clone() })?;
     let mut disc = DiscReader::open(disc, 0)?;
-    let files: Vec<(String, Group, u64)> =
-        disc.files().filter(|(_, length)| *length > 0).filter_map(|(path, length)| Some((path.to_owned(), Group::of(path)?, length))).collect();
+    let video = disc.files().filter(|(path, length)| *length > 0 && (disc_stream_file(path) || Group::of(path).is_some()));
+    let video: Vec<(String, u64)> = video.map(|(path, length)| (path.to_owned(), length)).collect();
     quiet.set(true);
     let mut at = |path: &str, offset| {
         span.set(None);
@@ -218,13 +226,19 @@ fn placed(disc: impl Read + Seek) -> io::Result<Vec<Placed>> {
     };
     let sector = SECTOR as u64;
     let mut keys = HashMap::new();
-    let mut places = Vec::new();
+    let mut places = Places { files: Vec::new(), left_out: false };
     // In the order of their names, so the first of a set's titles comes first.
-    for (path, group, length) in files {
-        let Some(start) = at(&path, 0).filter(|start| start.is_multiple_of(sector)) else { continue };
+    for (path, length) in video {
+        let start = at(&path, 0).filter(|start| start.is_multiple_of(sector));
+        let (Some(group), Some(start)) = (Group::of(&path), start) else {
+            places.left_out = true;
+            continue;
+        };
         let key = *keys.entry(group).or_insert(start / sector);
         if at(&path, length - 1).and_then(|last| last.checked_sub(start)) == Some(length - 1) {
-            places.push(Placed { group, sectors: start / sector..(start + length).div_ceil(sector), key });
+            places.files.push(Placed { group, sectors: start / sector..start.saturating_add(length).div_ceil(sector), key });
+        } else {
+            places.left_out = true;
         }
     }
     Ok(places)
@@ -307,7 +321,7 @@ impl<D: Read + Seek> Descrambled<D> {
     fn through(&mut self, sector: u64, sectors: &mut [[u8; SECTOR]]) -> Through {
         if matches!(self.state, State::Unasked) {
             match placed(Aligned::new(&mut self.disc, self.length)) {
-                Ok(files) if !files.is_empty() => self.state = State::Mapped(files),
+                Ok(places) if !places.files.is_empty() => self.state = State::Mapped(places.files),
                 Ok(_) | Err(_) => return self.off(GaveUp::NoPlaces),
             }
         }
@@ -426,9 +440,26 @@ impl<D: Read + Seek> Seek for Descrambled<D> {
 
 /// What stands in for the library and for the drive in this crate's tests.
 #[cfg(test)]
-pub(super) mod stand {
+pub(crate) mod stand {
     use super::*;
     use std::cell::RefCell;
+
+    #[cfg(unix)]
+    pub(crate) const FILES: [&str; 5] =
+        ["VIDEO_TS/VIDEO_TS.VOB", "VIDEO_TS/VTS_01_0.VOB", "VIDEO_TS/VTS_01_1.VOB", "VIDEO_TS/VTS_01_2.VOB", "VIDEO_TS/VTS_02_1.VOB"];
+
+    /// A DVD of [`FILES`], 40 sectors each: as it is when it is clear, and
+    /// with its video scrambled.
+    #[cfg(unix)]
+    pub(crate) fn discs() -> (Vec<u8>, Vec<u8>) {
+        let video = crate::menu_fixture::dvd_title_video(&[10; 20]);
+        let disc = |video: &[u8]| {
+            let mut files = vec![("VIDEO_TS/VIDEO_TS.IFO", vec![0; SECTOR])];
+            files.extend(FILES.iter().zip(video.chunks(40 * SECTOR)).map(|(path, bytes)| (*path, bytes.to_vec())));
+            crate::iso_fixture::iso(&files)
+        };
+        (disc(&video), disc(&crate::menu_fixture::scrambled(&video)))
+    }
 
     /// What the library does wrong.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,12 +481,12 @@ pub(super) mod stand {
         pub(crate) opened: Cell<u32>,
         pub(crate) keys: RefCell<Vec<u64>>,
         pub(crate) reads: Cell<u32>,
-        pub(crate) notes: RefCell<Vec<Note>>,
+        pub(in crate::menu_clips) notes: RefCell<Vec<Note>>,
     }
 
     impl Asked {
         /// Why each group, or the disc, was given up.
-        pub(crate) fn gave_up(&self) -> Vec<(Option<Group>, GaveUp)> {
+        pub(in crate::menu_clips) fn gave_up(&self) -> Vec<(Option<Group>, GaveUp)> {
             let gave_up = |note: &Note| match note {
                 Note::GaveUp { group, why, .. } => Some((*group, *why)),
                 Note::Opened { .. } | Note::Descrambled(_) | Note::NotRead { .. } => None,
@@ -505,22 +536,27 @@ pub(super) mod stand {
         }
     }
 
-    /// The drive `inner`, known to hold a DVD: `disc`, which is `clear` once
-    /// descrambled by a library that `does` that.
-    pub(crate) fn drive<D: Read + Seek>(inner: D, disc: &[u8], clear: &[u8], does: Does) -> (Aligned<Descrambled<D>>, Rc<Asked>) {
-        let asked = Rc::<Asked>::default();
-        let (length, of) = (disc.len() as u64, asked.clone());
-        let (disc, clear) = (disc.to_vec(), clear.to_vec());
-        let library = move || {
+    /// A library that `does` that with `disc`, which is `clear` once
+    /// descrambled. What is asked of it is noted in `asked`.
+    pub(crate) fn library(disc: &[u8], clear: &[u8], does: Does, asked: &Rc<Asked>) -> Library {
+        let (disc, clear, of) = (disc.to_vec(), clear.to_vec(), asked.clone());
+        Box::new(move || {
             of.opened.set(of.opened.get() + 1);
             if does == Does::NotOpen {
                 return Err(Fault::NotOpened { os: Some(13) });
             }
             Ok(Box::new(Stand { does, disc: disc.clone(), clear: clear.clone(), asked: of.clone(), keyed: false }) as Box<dyn Keyed>)
-        };
-        let of = asked.clone();
+        })
+    }
+
+    /// The drive `inner`, known to hold a DVD: `disc`, which is `clear` once
+    /// descrambled by a library that `does` that.
+    pub(in crate::menu_clips) fn drive<D: Read + Seek>(inner: D, disc: &[u8], clear: &[u8], does: Does) -> (Aligned<Descrambled<D>>, Rc<Asked>) {
+        let asked = Rc::<Asked>::default();
+        let (length, of) = (disc.len() as u64, asked.clone());
+        let library = library(disc, clear, does, &asked);
         let note = move |note: &Note| of.notes.borrow_mut().push(note.clone());
-        let layer = Descrambled::new(inner, length, Rc::new(Cell::new(true)), Box::new(library), Box::new(note));
+        let layer = Descrambled::new(inner, length, Rc::new(Cell::new(true)), library, Box::new(note));
         (Aligned::new(layer, length), asked)
     }
 }
@@ -529,28 +565,13 @@ pub(super) mod stand {
 mod tests {
     use std::io::Cursor;
 
-    use super::stand::{Does, drive};
+    use super::stand::{Does, FILES, discs, drive};
     use super::*;
     use crate::iso_fixture::iso;
-    use crate::menu_fixture::{dvd_title_video, scrambled};
-
-    const FILES: [&str; 5] = ["VIDEO_TS/VIDEO_TS.VOB", "VIDEO_TS/VTS_01_0.VOB", "VIDEO_TS/VTS_01_1.VOB", "VIDEO_TS/VTS_01_2.VOB", "VIDEO_TS/VTS_02_1.VOB"];
-
-    /// A DVD of [`FILES`], 40 sectors each: as it is when it is clear, and
-    /// with its video scrambled.
-    fn discs() -> (Vec<u8>, Vec<u8>) {
-        let video = dvd_title_video(&[10; 20]);
-        let disc = |video: &[u8]| {
-            let mut files = vec![("VIDEO_TS/VIDEO_TS.IFO", vec![0; SECTOR])];
-            files.extend(FILES.iter().zip(video.chunks(40 * SECTOR)).map(|(path, bytes)| (*path, bytes.to_vec())));
-            iso(&files)
-        };
-        (disc(&video), disc(&scrambled(&video)))
-    }
 
     /// Where the file at `path` starts, in sectors, by the disc's own words.
     fn start(disc: &[u8], path: &str) -> u64 {
-        let files = placed(Cursor::new(disc)).unwrap();
+        let files = placed(Cursor::new(disc)).unwrap().files;
         files[FILES.iter().position(|file| *file == path).unwrap()].sectors.start
     }
 
@@ -599,7 +620,8 @@ mod tests {
         let (disc, opening) = noting();
         DiscReader::open(disc, 0).unwrap();
         let (disc, placing) = noting();
-        let files = placed(disc).unwrap();
+        let Places { files, left_out } = placed(disc).unwrap();
+        assert!(!left_out);
         assert_eq!(placing, opening);
         assert_eq!(files.iter().map(|file| file.group).collect::<Vec<_>>(), FILES.map(|path| Group::of(path).unwrap()));
         assert!(files.iter().all(|file| file.sectors.end - file.sectors.start == 40));
@@ -607,6 +629,17 @@ mod tests {
         // The second file of a set's titles has the first one's key.
         assert_eq!(files[3].key, files[2].sectors.start);
         assert!([0, 1, 2, 4].iter().all(|n| files[*n].key == files[*n].sectors.start));
+    }
+
+    /// Whoever copies the whole disc must know of video it has no key for.
+    #[test]
+    fn video_under_a_name_no_key_goes_with_is_told_of() {
+        let of = |files: &[(&str, Vec<u8>)]| placed(Cursor::new(iso(files))).unwrap();
+        let places = of(&[(FILES[2], vec![1; SECTOR]), ("VIDEO_TS/VTS_AA_1.VOB", vec![1; SECTOR])]);
+        assert_eq!((places.files.len(), places.left_out), (1, true));
+        // What is empty, or no video, is nothing to have a key for.
+        let places = of(&[(FILES[2], vec![1; SECTOR]), (FILES[0], vec![]), ("VIDEO_TS/VTS_01_0.IFO", vec![1])]);
+        assert_eq!((places.files.len(), places.left_out), (1, false));
     }
 
     #[test]

@@ -38,7 +38,7 @@ use scryer_transcode_testcore::standin::{STILL, disc_ffmpeg_black_stills, disc_f
 use scryer_transcode_worker::config::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu_disc, menu_clip, menu_disc};
 #[cfg(unix)]
 use scryer_transcode_worker::config::{FakeDisc, FakeRanges};
-use scryer_transcode_worker::config::{FakeFaults, FakeGate, FakeMenuClips, FakeReader, JavaFiles, WorkerConfig};
+use scryer_transcode_worker::config::{FakeFaults, FakeGate, FakeMenuClips, FakeReader, GaveWay, JavaFiles, WorkerConfig};
 use scryer_transcode_worker::fault;
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
@@ -1542,20 +1542,27 @@ async fn a_large_file_goes_up_while_its_reader_writes_it() {
 /// accepted before the disc's check, and nothing is sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dvd_goes_up_while_its_image_is_written() {
-    const SECTORS: usize = 17_000;
-    let titles = [&[(0, SECTORS as u32 - 1)][..], &[(SECTORS as u32, SECTORS as u32 + 199)]].map(|cells| menu_fixture::DvdTitle { cells, still: false });
-    let disc = menu_fixture::dvd_titles_disc(&titles, &menu_fixture::dvd_title_video(&[100; 172]), &[SECTORS, 200]);
+    let disc = large_dvd();
     let video: Vec<_> = disc.iter().filter(|(path, _)| path.ends_with(".VOB")).map(|(_, bytes)| bytes.clone()).collect();
     let first = video[0].len() as u64;
     let chunks = first.div_ceil(CHUNK) as u32;
     // The image's file system takes less than a chunk before the first file.
-    for (tag, at, there) in [("dvd-within", 6 * CHUNK, 5), ("dvd-past", first + 100 * SECTOR as u64, chunks)] {
-        let (mut reader, pause) = (FakeReader::new(ReaderKind::MakeMkv), gate("disc.image"));
+    let cases = [
+        ("dvd-within", ReaderKind::MakeMkv, 6 * CHUNK, 5),
+        ("dvd-past", ReaderKind::MakeMkv, first + 100 * SECTOR as u64, chunks),
+        // Whose image lies in the read's own folder, and which FreeMKV follows.
+        ("dvd-css", ReaderKind::DvdCss, 6 * CHUNK, 5),
+    ];
+    for (tag, kind, at, there) in cases {
+        let (mut reader, pause) = (FakeReader::new(kind), gate("disc.image"));
         reader.faults = FakeFaults { image: true, paused: Some((at, pause.clone())), ..FakeFaults::default() };
         let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
-        let rig = Rig::disc(tag, vec![reader], &files, None).await;
+        let mut readers = vec![reader];
+        readers.extend((kind == ReaderKind::DvdCss).then(|| FakeReader::new(ReaderKind::FreeMkv)));
+        let rig = Rig::disc(tag, readers, &files, None).await;
         rig.push("read", DAY).await;
         reached(&pause).await;
+        assert_eq!(rig.kept().join("image.part").exists(), kind == ReaderKind::DvdCss, "{tag}");
         let early = rig.stored(there as usize).await;
         let expected: Vec<_> = (0..there).map(|chunk| (0, chunk, Some(Stored::Written))).collect();
         assert_eq!(sent(&early), expected, "{tag}");
@@ -1570,6 +1577,118 @@ async fn a_dvd_goes_up_while_its_image_is_written() {
         rig.keeps_nothing().await;
         rig.end().await;
     }
+}
+
+/// A DVD of two titles, each in a video file of its own, whose image is longer
+/// than 33 MiB.
+fn large_dvd() -> Vec<(String, Vec<u8>)> {
+    const SECTORS: usize = 17_000;
+    let titles = [&[(0, SECTORS as u32 - 1)][..], &[(SECTORS as u32, SECTORS as u32 + 199)]].map(|cells| menu_fixture::DvdTitle { cells, still: false });
+    menu_fixture::dvd_titles_disc(&titles, &menu_fixture::dvd_title_video(&[100; 172]), &[SECTORS, 200])
+}
+
+/// libdvdcss's read is cut off within the image: the next pass has it go on
+/// there, sends no chunk the core has, and ends with the disc's own bytes; and
+/// nothing is left of the image then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_cut_off_is_gone_on_with() {
+    const SYNCED: u64 = 32 << 20;
+    let disc = large_dvd();
+    let video: Vec<_> = disc.iter().filter(|(path, _)| path.ends_with(".VOB")).map(|(_, bytes)| bytes.clone()).collect();
+    let (mut reader, pause) = (FakeReader::new(ReaderKind::DvdCss), gate("disc.image"));
+    reader.faults = FakeFaults { image: true, ..FakeFaults::default() };
+    reader.script = vec![FakeFaults { paused: Some((SYNCED + (1 << 20), pause.clone())), ..reader.faults.clone() }];
+    let went_on_from = reader.went_on_from.clone();
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    let mut rig = Rig::disc("dvd-cut-off", vec![reader], &files, None).await;
+    rig.push("one", DAY).await;
+    reached(&pause).await;
+    rig.core.push(&Push::Cancel { job: "one".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "one").await.expect("the drive is free");
+    // Nor does it take the worker that began it.
+    rig.stop().await;
+    let image = rig.kept().join("image.part");
+    assert!(fs::metadata(&image).unwrap().len() > SYNCED);
+    rig.core.take_chunks_seen();
+    rig.start().await;
+    let (report, uploads) = rig.run("two", DAY).await;
+    assert_eq!((report.end, rig.reads()), (PassEnd::PassDone, 2), "{}", report.detail);
+    let from = went_on_from.lock().unwrap().clone();
+    assert!(from.len() == 2 && from[0] == 0 && from[1] >= SYNCED && from[1] % SECTOR as u64 == 0, "{from:?}");
+    let whole: Vec<_> = (0..).zip(&video).map(|(index, bytes)| (Target::Disc { run: 1, index }, bytes.clone())).collect();
+    assert!(uploads == whole, "other bytes than the disc's");
+    assert!(!image.exists());
+    rig.keeps_nothing().await;
+    rig.end().await;
+}
+
+/// libdvdcss leaves half an image, or a whole one the look at its sectors
+/// finds bad: nothing of it is sent or stays, and FreeMKV's read of the disc is
+/// the one the core gets, whether the read is kept or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_libdvdcss_left_goes_when_it_gives_way() {
+    let half = FakeFaults { image: true, gives_way: Some(GaveWay::SectorNotRead { sector: 77, os: None }), ..FakeFaults::default() };
+    let spoiled = Some(("VIDEO_TS/VTS_01_1.VOB".to_owned(), 20 * SECTOR as u64..30 * SECTOR as u64));
+    let bad = FakeFaults { spoiled, unknown_damage: true, no_file_events: true, ..FakeFaults::default() };
+    let cases = [("half", half, ReadCauseKind::DvdSectorNotRead), ("bad", bad, ReadCauseKind::DvdChecksFailed)];
+    let disc = dvd();
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    let video: Vec<_> = disc.iter().filter(|(path, _)| path.ends_with(".VOB")).map(|(_, bytes)| bytes.clone()).collect();
+    let whole: Vec<_> = (0..).zip(&video).map(|(index, bytes)| (Target::Disc { run: 1, index }, bytes.clone())).collect();
+    for (tag, faults, cause) in cases {
+        for resume in [DAY, None] {
+            let tag = format!("dvdcss-{tag}-{}", resume.is_some());
+            let (mut css, free) = (FakeReader::new(ReaderKind::DvdCss), reader());
+            css.faults = faults.clone();
+            let next = free.runs.clone();
+            let rig = Rig::disc(&tag, vec![css, free], &files, None).await;
+            let (report, uploads) = rig.run("read", resume).await;
+            assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::FreeMkv)), "{tag}: {}", report.detail);
+            assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (1, 1), "{tag}");
+            let tried: Vec<_> = report.tried.iter().map(|t| (t.reader, t.cause.as_ref().map(|c| c.kind))).collect();
+            assert_eq!(tried, [(ReaderKind::DvdCss, Some(cause)), (ReaderKind::FreeMkv, None)], "{tag}");
+            assert!(uploads == whole, "{tag}: other bytes than the disc's");
+            assert!(report.accepted.iter().all(|f| f.reader == ReaderKind::FreeMkv), "{tag}: {:?}", report.accepted);
+            rig.keeps_nothing().await;
+            rig.end().await;
+        }
+    }
+}
+
+/// The look at libdvdcss's read failed and the pass was cancelled in its one
+/// more read, with no other reader to take over. A later pass that names one
+/// hands the disc to it: what libdvdcss left is not sent, and it does not read
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_pass_hands_a_read_libdvdcss_failed_to_the_next_reader() {
+    const VIDEO: &str = "VIDEO_TS/VTS_01_1.VOB";
+    let title = menu_fixture::DvdTitle { cells: &[(0, 199)], still: false };
+    let disc = menu_fixture::dvd_titles_disc(&[title], &menu_fixture::dvd_title_video(&[100; 2]), &[200]);
+    let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+    let video = files.iter().find(|(path, _)| *path == VIDEO).unwrap().1.clone();
+    let (mut css, free, again) = (FakeReader::new(ReaderKind::DvdCss), reader(), gate(VIDEO));
+    let bad = Some((VIDEO.to_owned(), 20 * SECTOR as u64..30 * SECTOR as u64));
+    let untold = FakeFaults { unknown_damage: true, no_file_events: true, ..FakeFaults::default() };
+    css.script = vec![FakeFaults { spoiled: bad, ..untold.clone() }, FakeFaults { gate: Some(again.clone()), ..untold.clone() }];
+    css.faults = untold;
+    let next = free.runs.clone();
+    let mut rig = Rig::disc("dvdcss-later", vec![css, free], &files, None).await;
+    let both = std::mem::replace(&mut rig.spec.disc_read.as_mut().unwrap().readers, vec![ReaderKind::DvdCss]);
+    rig.push("one", DAY).await;
+    reached(&again).await;
+    rig.core.push(&Push::Cancel { job: "one".into() }, &[]).await.unwrap();
+    rig.core.wait_released(LIMIT, "one").await.expect("the drive is free");
+    assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (2, 0));
+
+    rig.spec.disc_read.as_mut().unwrap().readers = both;
+    let (report, uploads) = rig.run("two", DAY).await;
+    assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::FreeMkv)), "{}", report.detail);
+    let tried: Vec<_> = report.tried.iter().map(|t| (t.reader, t.cause.as_ref().map(|c| c.kind))).collect();
+    assert_eq!(tried, [(ReaderKind::DvdCss, Some(ReadCauseKind::DvdChecksFailed)), (ReaderKind::FreeMkv, None)]);
+    assert_eq!((rig.reads(), next.load(Ordering::SeqCst)), (2, 1));
+    assert!(uploads == [(Target::Disc { run: 1, index: 0 }, video)], "other bytes than the disc's");
+    rig.keeps_nothing().await;
+    rig.end().await;
 }
 
 /// A read that stays with the worker sends nothing, however large its files.

@@ -18,6 +18,7 @@ use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleUnmapped};
 use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::menu_clips::NoRoom;
+use scryer_transcode_optical::reader::dvdcss::GaveWay;
 use scryer_transcode_optical::reader::titles::ScanRefused;
 use scryer_transcode_optical::reader::{Cause, ImageFault};
 
@@ -287,6 +288,18 @@ impl Why {
                 Cause::Scan(ScanRefused::TooMany) => of(ReadCauseKind::ScanTooMany),
                 Cause::Unnamed => of(ReadCauseKind::TitleUnnamed),
                 Cause::NoFile => of(ReadCauseKind::TitleNoFile),
+                Cause::GaveWay(why) => {
+                    let kind = match why {
+                        GaveWay::NotOpened { .. } => ReadCauseKind::DvdNotOpened,
+                        GaveWay::KeyNotFound { .. } => ReadCauseKind::DvdKeyNotFound,
+                        GaveWay::StillScrambled { .. } => ReadCauseKind::DvdStillScrambled,
+                        GaveWay::KeyWrong { .. } => ReadCauseKind::DvdKeyWrong,
+                        GaveWay::NotPlaced => ReadCauseKind::DvdNotPlaced,
+                        GaveWay::SectorNotRead { .. } => ReadCauseKind::DvdSectorNotRead,
+                        GaveWay::ChecksFailed => ReadCauseKind::DvdChecksFailed,
+                    };
+                    ReadCause { error: why.os().and_then(|os| u32::try_from(os).ok()), ..of(kind) }
+                }
             },
             Self::DriveCheck(_) => of(ReadCauseKind::DriveCheckFailed),
             Self::Navigation(_) => of(ReadCauseKind::NavigationFailed),
@@ -340,9 +353,9 @@ impl Why {
     }
 
     /// How loud the log is about it: a read that sent everything is no
-    /// trouble.
+    /// trouble, and neither is a reader that leaves the disc to the next.
     pub fn level(&self) -> Level {
-        if matches!(self, Self::Unvouched { .. }) { Level::Info } else { Level::Warn }
+        if matches!(self, Self::Unvouched { .. } | Self::Reader(Cause::GaveWay(_))) { Level::Info } else { Level::Warn }
     }
 }
 
@@ -462,6 +475,7 @@ pub(super) fn reader_line(reader: ReaderKind, end: PassEnd, why: Option<&Why>, r
     let name = match reader {
         ReaderKind::FreeMkv => "FreeMKV",
         ReaderKind::MakeMkv => "MakeMKV",
+        ReaderKind::DvdCss => "libdvdcss",
         ReaderKind::Unknown => "a reader",
     };
     let mut line = match why {
@@ -595,6 +609,13 @@ mod tests {
             (Why::Reader(Cause::Scan(ScanRefused::TooMany)), of(ReadCauseKind::ScanTooMany)),
             (Why::Reader(Cause::Unnamed), of(ReadCauseKind::TitleUnnamed)),
             (Why::Reader(Cause::NoFile), of(ReadCauseKind::TitleNoFile)),
+            (Why::Reader(Cause::GaveWay(GaveWay::NotOpened { os: Some(5) })), ReadCause { error: Some(5), ..of(ReadCauseKind::DvdNotOpened) }),
+            (Why::Reader(Cause::GaveWay(GaveWay::KeyNotFound { sector: 9 })), of(ReadCauseKind::DvdKeyNotFound)),
+            (Why::Reader(Cause::GaveWay(GaveWay::StillScrambled { sector: 9 })), of(ReadCauseKind::DvdStillScrambled)),
+            (Why::Reader(Cause::GaveWay(GaveWay::KeyWrong { sector: 9 })), of(ReadCauseKind::DvdKeyWrong)),
+            (Why::Reader(Cause::GaveWay(GaveWay::NotPlaced)), of(ReadCauseKind::DvdNotPlaced)),
+            (Why::Reader(Cause::GaveWay(GaveWay::SectorNotRead { sector: 9, os: None })), of(ReadCauseKind::DvdSectorNotRead)),
+            (Why::Reader(Cause::GaveWay(GaveWay::ChecksFailed)), of(ReadCauseKind::DvdChecksFailed)),
             (Why::DriveCheck(PassEnd::PassDiscChanged.into()), of(ReadCauseKind::DriveCheckFailed)),
             (Why::DriveCheck(PassEnd::PassStalled.into()), of(ReadCauseKind::DriveCheckFailed)),
             (Why::Navigation(PassEnd::PassStopTimedOut.into()), of(ReadCauseKind::NavigationFailed)),

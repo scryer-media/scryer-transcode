@@ -73,8 +73,8 @@ use crate::reader::DriveTarget;
 use crate::reader::child::{Ran, Recording, reader_command, run_asked_to_end};
 use crate::reader::makemkv::{ImageRun, MakeMkv};
 
-mod descrambled;
-mod device;
+pub(crate) mod descrambled;
+pub(crate) mod device;
 pub mod helper;
 pub mod program;
 pub mod ranges;

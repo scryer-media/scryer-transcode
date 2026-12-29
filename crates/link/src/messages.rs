@@ -1969,7 +1969,7 @@ mod tests {
             reader_phase: Some(ReaderPhase::Reading),
             reader,
         };
-        for (reader, code) in [(ReaderKind::FreeMkv, "free_mkv"), (ReaderKind::MakeMkv, "make_mkv")] {
+        for (reader, code) in [(ReaderKind::DvdCss, "dvd_css"), (ReaderKind::FreeMkv, "free_mkv"), (ReaderKind::MakeMkv, "make_mkv")] {
             let json = serde_json::to_value(notice(Some(reader))).unwrap();
             assert_eq!(json["reader"], code);
             let mut r = NoticeReader::default();

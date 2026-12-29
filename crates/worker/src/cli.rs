@@ -52,6 +52,7 @@ use scryer_transcode_link::enrol::CoreCertificate;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::keys::MakeMkvKey;
 use scryer_transcode_optical::menu_clips::program::{self, Program};
+use scryer_transcode_optical::reader::dvdcss;
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
@@ -357,9 +358,13 @@ fn read_enrolment(path: &str) -> Result<String, ConfigError> {
 /// Where the worker is its own MakeMKV helper ([`Program::Worker`]) and the
 /// first argument is one of the helper's ([`program::main`]), this process is
 /// not a worker but the helper one started, and ends with the fetch it was
-/// given.
+/// given. So it is on every system where the first argument is that of the
+/// reader of DVDs ([`dvdcss::SUBCOMMAND`]), which is always this executable.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter().peekable();
+    if let Some(ended) = dvdcss::main(&mut args) {
+        return ended;
+    }
     if Program::HERE == Program::Worker
         && let Some(ended) = program::main(&mut args)
     {

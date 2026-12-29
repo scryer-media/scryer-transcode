@@ -149,7 +149,7 @@ const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
 
 /// Of a DVD's read, the share its unpacking is counted as: one part in this
 /// many, so that work shows as progress too.
-const UNPACK_SHARE: u64 = 64;
+pub(super) const UNPACK_SHARE: u64 = 64;
 
 #[derive(Debug, Clone)]
 pub struct MakeMkv {
@@ -1156,7 +1156,7 @@ pub(crate) fn robot_fields(line: &str, tag: &str) -> Option<Vec<String>> {
 
 /// The read that left `files`: none, or none at all, is no copy, whatever
 /// the exit status says.
-fn taken(files: Option<Vec<FileResult>>) -> Copied {
+pub(super) fn taken(files: Option<Vec<FileResult>>) -> Copied {
     match files {
         Some(files) if !files.is_empty() => Copied::done(files),
         Some(_) | None => Copied::because(PassEnd::PassReaderFailed, Cause::NoTree),
@@ -1165,7 +1165,15 @@ fn taken(files: Option<Vec<FileResult>>) -> Copied {
 
 /// The read that left a DVD's image at `image`, its files taken out into
 /// `into`. `share` of the `listed_bytes` is what the taking out counts as.
-fn unpacked(image: &Path, into: &Path, listed: &[ListedFile], listed_bytes: u64, share: u64, events: &EventSender, cancel: &CancellationToken) -> Copied {
+pub(super) fn unpacked(
+    image: &Path,
+    into: &Path,
+    listed: &[ListedFile],
+    listed_bytes: u64,
+    share: u64,
+    events: &EventSender,
+    cancel: &CancellationToken,
+) -> Copied {
     if !std::fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_file()) {
         return taken(None);
     }

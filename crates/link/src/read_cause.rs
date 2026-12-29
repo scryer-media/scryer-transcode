@@ -78,6 +78,24 @@ pub enum ReadCauseKind {
     /// The files of the disc image the reader left could not be written to
     /// the worker's scratch.
     ImageNotUnpacked,
+    /// libdvdcss could not open the disc, or its drive refused it; `error` is
+    /// the system's, when it gave one. This cause and the six after it are of
+    /// the reader `dvd_css` alone, which then gives way to the next one.
+    DvdNotOpened,
+    /// A key of the disc's video was not to be had.
+    DvdKeyNotFound,
+    /// Sectors were still scrambled with the key taken for them.
+    DvdStillScrambled,
+    /// Sectors made no sense with the key taken for them.
+    DvdKeyWrong,
+    /// The disc's file system does not say where all its video lies.
+    DvdNotPlaced,
+    /// The drive did not read a sector; `error` is the system's, when it gave
+    /// one.
+    DvdSectorNotRead,
+    /// Everything was read, and sectors the disc's titles play failed their
+    /// check. Nothing of the read was sent.
+    DvdChecksFailed,
     /// The title scan ran past its time bound.
     ScanTimedOut,
     /// The title scan has too many lines.
@@ -180,6 +198,13 @@ impl ReadCauseKind {
         Self::ReaderNoTree,
         Self::ImageUnreadable,
         Self::ImageNotUnpacked,
+        Self::DvdNotOpened,
+        Self::DvdKeyNotFound,
+        Self::DvdStillScrambled,
+        Self::DvdKeyWrong,
+        Self::DvdNotPlaced,
+        Self::DvdSectorNotRead,
+        Self::DvdChecksFailed,
         Self::ScanTimedOut,
         Self::ScanTooLong,
         Self::ScanTooMany,
@@ -229,6 +254,13 @@ impl ReadCauseKind {
             Self::ReaderNoTree => "READ_READER_NO_TREE",
             Self::ImageUnreadable => "READ_IMAGE_UNREADABLE",
             Self::ImageNotUnpacked => "READ_IMAGE_NOT_UNPACKED",
+            Self::DvdNotOpened => "READ_DVD_NOT_OPENED",
+            Self::DvdKeyNotFound => "READ_DVD_KEY_NOT_FOUND",
+            Self::DvdStillScrambled => "READ_DVD_STILL_SCRAMBLED",
+            Self::DvdKeyWrong => "READ_DVD_KEY_WRONG",
+            Self::DvdNotPlaced => "READ_DVD_NOT_PLACED",
+            Self::DvdSectorNotRead => "READ_DVD_SECTOR_NOT_READ",
+            Self::DvdChecksFailed => "READ_DVD_CHECKS_FAILED",
             Self::ScanTimedOut => "READ_SCAN_TIMED_OUT",
             Self::ScanTooLong => "READ_SCAN_TOO_LONG",
             Self::ScanTooMany => "READ_SCAN_TOO_MANY",

@@ -15,6 +15,13 @@
 //! room: `read.json` still names it, with its hashes, and the next run asks
 //! the core for it without its data.
 //!
+//! `image.part` is the start of a disc image, which a reader that goes on where
+//! it was cut off left ([`KeptCopy::begin_image`]). `read.json` names its reader
+//! before a byte of it is written, and a read with nothing but that stays like
+//! any other. It is of use to that reader alone: it goes when another reader
+//! takes the disc, when the files are taken out of it, and with the read; and
+//! one `read.json` does not name goes as any file taken in and never named.
+//!
 //! `read.json` also holds what no report the core answered has said yet of the
 //! files it accepted ([`AcceptedFile`]), whether or not anything else is kept
 //! of them. A read with nothing but that stays, until a report is answered.
@@ -72,6 +79,8 @@ const ROOT: &str = "kept";
 const MANIFEST: &str = "read.json";
 /// What [`write_private`] writes it under.
 const MANIFEST_TMP: &str = "read.tmp";
+/// The start of a disc image, for the reader that began it to go on with.
+pub(super) const IMAGE: &str = "image.part";
 /// The most reads kept at once.
 pub(super) const MAX_READS: usize = 8;
 /// The most bytes read of a `read.json`: room for [`MAX_DISC_FILES`] files and as
@@ -228,12 +237,15 @@ struct Manifest {
     /// The disc was read once more after a failed check, and what came of it.
     #[serde(default)]
     reread: Option<Reread>,
+    /// The reader that began [`IMAGE`] and is to go on with it.
+    #[serde(default)]
+    image: Option<ReaderKind>,
 }
 
 impl Manifest {
     /// It is not worth keeping.
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.owed.is_empty()
+        self.files.is_empty() && self.owed.is_empty() && self.image.is_none()
     }
 }
 
@@ -266,6 +278,9 @@ fn map_name(index: u32) -> String {
 
 /// Whether `name` is one this module gives a file of a read.
 fn is_ours(name: &str) -> bool {
+    if name == IMAGE {
+        return true;
+    }
     let index = name.strip_prefix('f').map(|n| n.strip_suffix(".map").or_else(|| n.strip_suffix(".tmp")).unwrap_or(n));
     index.is_some_and(|n| n.parse::<u32>().is_ok_and(|i| i.to_string() == n))
 }
@@ -301,7 +316,9 @@ struct Entry {
     named: u64,
     /// Bytes taken in and not named yet.
     loose: u64,
-    /// `read.json` names no file and owes the core no word.
+    /// Bytes of the image begun, when it was last looked at.
+    image: u64,
+    /// `read.json` names no file and no image and owes the core no word.
     empty: bool,
     /// `read.json` was read, or is known not to be there. Until then nothing
     /// above is known, and the read does not go for them.
@@ -318,7 +335,18 @@ struct Entry {
 
 impl Entry {
     fn unknown() -> Self {
-        Self { named: 0, loose: 0, empty: true, known: false, used_ms: 0, left: Duration::ZERO, rested: Instant::now(), using: Use::Free, over: false }
+        Self {
+            named: 0,
+            loose: 0,
+            image: 0,
+            empty: true,
+            known: false,
+            used_ms: 0,
+            left: Duration::ZERO,
+            rested: Instant::now(),
+            using: Use::Free,
+            over: false,
+        }
     }
 
     /// What `manifest` says at `now_ms`; without one the read holds nothing.
@@ -336,8 +364,14 @@ impl Entry {
         }
     }
 
+    /// [`Self::of`], with the image `manifest` names in `dir`.
+    fn at(dir: &Path, manifest: Option<&Manifest>, now_ms: u64) -> Self {
+        let image = if manifest.is_some_and(|m| m.image.is_some()) { image_length(dir).unwrap_or(0) } else { 0 };
+        Self { image, ..Self::of(manifest, now_ms) }
+    }
+
     fn bytes(&self) -> u64 {
-        self.named.saturating_add(self.loose)
+        self.named.saturating_add(self.loose).saturating_add(self.image)
     }
 
     fn idle(&self) -> bool {
@@ -377,7 +411,7 @@ impl KeptReads {
             if check_owned_dir(&e.path()).is_err() {
                 continue;
             }
-            reads.insert(id, read_manifest(&e.path()).map_or(Entry::unknown(), |m| Entry::of(m.as_ref(), now_ms)));
+            reads.insert(id, read_manifest(&e.path()).map_or(Entry::unknown(), |m| Entry::at(&e.path(), m.as_ref(), now_ms)));
         }
         Self { root, reads: Mutex::new(reads), making: Mutex::default(), changed: Notify::new(), freed: Notify::new() }
     }
@@ -464,10 +498,11 @@ impl KeptReads {
         if !self.hold(id) {
             return;
         }
-        let found = read_manifest(&self.dir(id));
+        let dir = self.dir(id);
+        let found = read_manifest(&dir).map_or(Entry::unknown(), |m| Entry::at(&dir, m.as_ref(), crate::logging::now_ms()));
         if let Some(e) = self.reads.locked().get_mut(&id) {
             let over = e.over;
-            *e = found.map_or(Entry::unknown(), |m| Entry::of(m.as_ref(), crate::logging::now_ms()));
+            *e = found;
             e.over |= over;
         }
         self.freed.notify_waiters();
@@ -517,6 +552,7 @@ impl KeptReads {
         check_owned_dir(&self.root).and_then(|()| check_owned_dir(&dir)).ok()?;
         let mut m = read_manifest(&dir).ok().flatten().filter(|m| !m.owed.is_empty())?;
         m.files.retain(|_, f| f.sent);
+        m.image = None;
         write_private(&dir.join(MANIFEST), &serde_json::to_vec(&m).ok()?).ok()?;
         let named: HashSet<String> = m.files.keys().map(|&i| map_name(i)).collect();
         remove_ours(&dir, |name| named.contains(name)).ok()?;
@@ -730,6 +766,7 @@ fn read_manifest(dir: &Path) -> io::Result<Option<Manifest>> {
     let sound = |m: &Manifest| {
         let listed = |i: &u32| (*i as usize) < MAX_DISC_FILES;
         m.reader.map_or(m.files.is_empty(), |r| r != ReaderKind::Unknown)
+            && m.image != Some(ReaderKind::Unknown)
             && m.files.keys().all(listed)
             && m.owed.iter().all(|(i, said)| listed(i) && *i == said.index)
             && m.evidence.as_ref().is_none_or(|e| e.validate().is_ok())
@@ -745,6 +782,11 @@ fn there<T>(read: io::Result<T>) -> io::Result<Option<T>> {
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// How long the image begun in `dir` is.
+fn image_length(dir: &Path) -> io::Result<u64> {
+    in_tree::open(dir, IMAGE).map(|(_, length)| length)
 }
 
 /// The bytes of data `m` names.
@@ -774,6 +816,9 @@ pub(super) struct KeptCopy {
     unsaved: bool,
     evidence: Option<DiscEvidence>,
     reread: Option<Reread>,
+    /// The reader that began the image, and how long that was when it was last
+    /// looked at.
+    image: Option<(ReaderKind, u64)>,
     /// Files `read.json` named that are not there or not of their length.
     lost: u32,
 }
@@ -796,7 +841,13 @@ impl KeptCopy {
         private_dir(&dir)?;
         let manifest = read_manifest(&dir)?;
         let keep_secs = keep_secs.or(manifest.as_ref().map(|m| m.keep_secs)).unwrap_or(0);
-        let (reader, named, owed, evidence, reread) = manifest.map_or_else(Default::default, |m| (m.reader, m.files, m.owed, m.evidence, m.reread));
+        let (reader, named, owed, evidence, reread, image) =
+            manifest.map_or_else(Default::default, |m| (m.reader, m.files, m.owed, m.evidence, m.reread, m.image));
+        // One named and not there was not begun.
+        let image = match image {
+            Some(by) => there(image_length(&dir))?.map(|length| (by, length)),
+            None => None,
+        };
         let (mut files, mut lost) = (BTreeMap::new(), 0);
         for (index, f) in named {
             let whole = f.sent || there(in_tree::open(&dir, &data_name(index)))?.is_some_and(|(_, length)| length == f.size);
@@ -816,7 +867,7 @@ impl KeptCopy {
             }
         }
         let evidence = evidence.filter(|_| lost == 0);
-        let copy = Self { claim, dir, keep_secs, reader, files, owed, unsaved: false, evidence, reread, lost };
+        let copy = Self { claim, dir, keep_secs, reader, files, owed, unsaved: false, evidence, reread, image, lost };
         if copy.claim.shared {
             // The first of those that share it put the folder in order.
             return Ok(copy);
@@ -826,14 +877,15 @@ impl KeptCopy {
         if lost > 0 {
             copy.write(&copy.manifest())?;
         }
-        let (named, empty) = (copy.bytes(), copy.is_empty());
-        copy.claim.update(|e| (e.named, e.loose, e.empty, e.known, e.left) = (named, 0, empty, true, Duration::from_secs(keep_secs.into())));
+        let (named, image, empty) = (copy.bytes(), copy.image_bytes(), copy.is_empty());
+        copy.claim.update(|e| (e.named, e.loose, e.image, e.empty, e.known, e.left) = (named, 0, image, empty, true, Duration::from_secs(keep_secs.into())));
         Ok(copy)
     }
 
     /// Remove the files of this read that it does not name.
     fn remove_unnamed(&self) -> io::Result<()> {
-        let named: HashSet<String> = self.files.iter().flat_map(|(&i, f)| [Some(map_name(i)), (!f.sent).then(|| data_name(i))]).flatten().collect();
+        let files = self.files.iter().flat_map(|(&i, f)| [Some(map_name(i)), (!f.sent).then(|| data_name(i))]).flatten();
+        let named: HashSet<String> = files.chain(self.image.map(|_| IMAGE.to_owned())).collect();
         remove_ours(&self.dir, |name| named.contains(name))
     }
 
@@ -858,6 +910,53 @@ impl KeptCopy {
     /// The bytes of data named.
     pub fn bytes(&self) -> u64 {
         self.files.values().filter(|f| !f.sent).fold(0, |n, f| n.saturating_add(f.size))
+    }
+
+    /// The bytes of the image begun, when it was last looked at.
+    pub fn image_bytes(&self) -> u64 {
+        self.image.map_or(0, |(_, length)| length)
+    }
+
+    /// `reader` is to write an image of the disc at [`IMAGE`] of this folder,
+    /// on from where it was cut off, which `settle` makes fit for that and
+    /// tells the length of. One another reader began goes. How long what is
+    /// there is. Blocks.
+    pub fn begin_image(&mut self, reader: ReaderKind, settle: impl FnOnce(&Path) -> io::Result<u64>) -> io::Result<u64> {
+        if self.image.is_none_or(|(by, _)| by != reader) {
+            self.drop_image()?;
+            // One no reader is known of.
+            remove_named(&self.dir, IMAGE)?;
+        }
+        let length = settle(&self.dir.join(IMAGE))?;
+        // Named before there is anything of it, so none is left unnamed.
+        self.image = Some((reader, length));
+        self.save()?;
+        self.claim.update(|e| e.image = length);
+        Ok(length)
+    }
+
+    /// The image is of no more use: stop naming it, then remove it. Blocks.
+    pub fn drop_image(&mut self) -> io::Result<()> {
+        if self.image.take().is_none() {
+            return Ok(());
+        }
+        self.save()?;
+        self.claim.update(|e| e.image = 0);
+        remove_named(&self.dir, IMAGE)
+    }
+
+    /// Its reader ended: see what there is of the image now. Blocks.
+    pub fn measure_image(&mut self) -> io::Result<()> {
+        let Some((reader, _)) = self.image else { return Ok(()) };
+        match there(image_length(&self.dir))? {
+            // The files were taken out of it, or it was never written.
+            None | Some(0) => self.drop_image(),
+            Some(length) => {
+                self.image = Some((reader, length));
+                self.claim.update(|e| e.image = length);
+                Ok(())
+            }
+        }
     }
 
     /// Count `length` bytes being taken in, until they are named or cleared.
@@ -921,12 +1020,13 @@ impl KeptCopy {
             owed: self.owed.clone(),
             evidence: self.evidence.clone(),
             reread: self.reread,
+            image: self.image.map(|(by, _)| by),
         }
     }
 
     /// Nothing in it is worth keeping.
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.owed.is_empty()
+        self.files.is_empty() && self.owed.is_empty() && self.image.is_none()
     }
 
     /// Write `read.json` as this is now.
@@ -1104,7 +1204,7 @@ impl KeptCopy {
     }
 
     /// Forget every file, and remove those taken in and never named, for a
-    /// reader that writes them all. Blocks.
+    /// reader that writes them all. An image begun stays. Blocks.
     pub fn clear(&mut self) -> io::Result<()> {
         (self.evidence, self.reread) = (None, None);
         if !std::mem::take(&mut self.files).is_empty() {
@@ -1306,6 +1406,88 @@ mod tests {
         assert_eq!((kept.size, kept.crc, kept.damage), (data.len() as u64, crc64(&data), Damage::Unplaced));
         assert_eq!(kept.map.root(), Some(scryer_transcode_link::blake3_digest(&data)));
         assert!(!copy.dir().join("f4").exists() && !copy.dir().join("f4.map").exists());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// Write `data` as what the reader `by` left of its image.
+    fn begin(copy: &mut KeptCopy, by: ReaderKind, data: &[u8]) {
+        let there = |at: &Path| Ok(std::fs::metadata(at).map_or(0, |m| m.len()));
+        assert_eq!(copy.begin_image(by, there).unwrap(), 0);
+        std::fs::write(copy.dir().join(IMAGE), data).unwrap();
+        copy.measure_image().unwrap();
+        assert_eq!(copy.image_bytes(), data.len() as u64);
+    }
+
+    /// What a reader that was cut off left of its image is there for it after
+    /// a restart, and goes when another reader takes the disc; so does one that
+    /// `read.json` does not name. A file this worker did not name stays.
+    #[tokio::test]
+    async fn an_image_begun_is_kept_for_its_reader_alone() {
+        let t = temp("image");
+        let reads = Arc::new(KeptReads::load(&t));
+        let mut copy = open(&reads, 1).await;
+        begin(&mut copy, ReaderKind::DvdCss, &[7; 9]);
+        let image = copy.dir().join(IMAGE);
+        std::fs::write(copy.dir().join("image.part.mine"), b"a neighbour").unwrap();
+        copy.close(false, false);
+
+        let reads = Arc::new(KeptReads::load(&t));
+        assert_eq!(reads.bytes(), 9);
+        let mut copy = open(&reads, 1).await;
+        let seen = std::cell::Cell::new(false);
+        let settle = |at: &Path| {
+            seen.set(at == image && std::fs::read(at)? == [7; 9]);
+            Ok(8)
+        };
+        assert_eq!((copy.begin_image(ReaderKind::DvdCss, settle).unwrap(), copy.image_bytes(), seen.get()), (8, 8, true));
+        // Another reader begins anew.
+        begin(&mut copy, ReaderKind::MakeMkv, &[8; 5]);
+        copy.drop_image().unwrap();
+        assert!(!image.exists() && copy.image_bytes() == 0);
+        // It ended with nothing left of it, or without having written any.
+        for left in [None, Some(&b""[..])] {
+            assert_eq!(copy.begin_image(ReaderKind::DvdCss, |_| Ok(0)).unwrap(), 0);
+            if let Some(left) = left {
+                std::fs::write(&image, left).unwrap();
+            }
+            copy.measure_image().unwrap();
+            assert!(!image.exists() && copy.manifest().image.is_none());
+        }
+        let file = take(&t, &copy, 0, b"kept");
+        copy.keep(ReaderKind::DvdCss, BTreeMap::from([(0, file)])).unwrap();
+        // One no `read.json` names, as a stop between two steps leaves it.
+        std::fs::write(&image, b"unnamed").unwrap();
+        copy.close(false, false);
+        let copy = open(&reads, 1).await;
+        assert!(!image.exists());
+        assert_eq!(std::fs::read(copy.dir().join("f0")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(copy.dir().join("image.part.mine")).unwrap(), b"a neighbour");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// The image goes with its read, released or making room, and nothing else
+    /// does.
+    #[tokio::test]
+    async fn an_image_begun_goes_with_its_read() {
+        let t = temp("image-goes");
+        let reads = Arc::new(KeptReads::load(&t));
+        for n in 1..=3 {
+            let mut copy = open(&reads, n).await;
+            begin(&mut copy, ReaderKind::DvdCss, &[n; 9]);
+            copy.close(false, false);
+        }
+        let folder = |n| t.join(ROOT).join(id(n).to_string());
+        std::fs::write(folder(1).join("mine"), b"a neighbour").unwrap();
+        std::fs::write(t.join(ROOT).join(IMAGE), b"beside the reads").unwrap();
+        reads.release(&[id(1)]);
+        reads.sweep(Instant::now());
+        assert!(!folder(1).join(IMAGE).exists());
+        assert_eq!(std::fs::read(folder(1).join("mine")).unwrap(), b"a neighbour");
+        assert_eq!((folder(2).join(IMAGE).exists(), folder(3).join(IMAGE).exists(), reads.idle_bytes()), (true, true, 18));
+        let free = || Some((2..=3).filter(|&n| !folder(n).exists()).count() as u64 * 9);
+        assert_eq!(reads.make_room(5, free), Some(9));
+        assert_eq!((2..=3).filter(|&n| folder(n).exists()).count(), 1, "one of them is enough");
+        assert_eq!(std::fs::read(t.join(ROOT).join(IMAGE)).unwrap(), b"beside the reads");
         std::fs::remove_dir_all(&t).unwrap();
     }
 

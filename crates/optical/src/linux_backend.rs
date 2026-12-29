@@ -220,7 +220,7 @@ impl DriveBackend for Linux {
         let device = self.devices().find(|d| d.id == drive).ok_or_else(crate::gone)?;
         let current = describe(device.id.clone(), Some(self.media(&device).map_err(|e| read_error(Fault::MediaNotRead, &e))?));
         crate::disc_end(&current, generation, None)?;
-        Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic, listed_bytes: 0, listed: Vec::new() })
+        Ok(DriveTarget { drive: device.id, generation, device: device.device, generic: device.generic, listed_bytes: 0, listed: Vec::new(), image: None })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {

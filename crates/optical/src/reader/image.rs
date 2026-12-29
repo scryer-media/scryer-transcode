@@ -1,7 +1,7 @@
 //! A disc image a reader left, unpacked into the disc's file tree.
 //!
-//! MakeMKV writes a DVD as one image, sector for sector as on the disc, and
-//! the read hands over files. The files are taken out from the image's end
+//! MakeMKV writes a DVD as one image, sector for sector as on the disc, and so
+//! does libdvdcss ([`super::dvdcss`]); the read hands over files. The files are taken out from the image's end
 //! towards its start, each from its last chunk to its first, and the image
 //! is cut short behind every chunk: the scratch holds the disc once, plus
 //! one chunk, never twice. (Where the scratch's file system cannot leave a
@@ -10,7 +10,7 @@
 //! The image is written from its start on, and each of the disc's files lies
 //! in it as on the disc. So once the file system at its start is written,
 //! [`placed`] says where the listed files are and will be, and their bytes can
-//! be read from the image while MakeMKV still writes it.
+//! be read from the image while the reader still writes it.
 //!
 //! What the image says is not trusted: only files the disc's navigation
 //! lists are taken, under the names it lists, and only at their listed

@@ -66,6 +66,36 @@ fn disc_listing_has_unambiguous_paths_and_bounded_lengths() {
     assert!(unknown.validate().is_err());
 }
 
+fn disc(readers: serde_json::Value, path: &str) -> PassSpec {
+    pass(json!({"kind":"disc_read","disc_read":{"readers":readers,"files":[{"path":path,"length":2048}]}}))
+}
+
+const DVD: &str = "VIDEO_TS/VTS_01_1.VOB";
+const BLU_RAY: &str = "BDMV/STREAM/00001.m2ts";
+
+#[test]
+fn libdvdcss_is_named_first_and_only_for_a_dvd() {
+    for readers in [json!(["dvd_css"]), json!(["dvd_css", "free_mkv"]), json!(["dvd_css", "make_mkv"]), json!(["dvd_css", "free_mkv", "make_mkv"])] {
+        valid_roundtrip(&disc(readers.clone(), DVD));
+        assert_eq!(disc(readers.clone(), BLU_RAY).validate().unwrap_err().code, codes::SPEC, "{readers}");
+    }
+    for readers in [json!([]), json!(["free_mkv", "dvd_css"]), json!(["dvd_css", "dvd_css"]), json!(["dvd_css", "later_mkv"])] {
+        assert_eq!(disc(readers.clone(), DVD).validate().unwrap_err().code, codes::SPEC, "{readers}");
+    }
+    let mut mixed = disc(json!(["dvd_css"]), DVD);
+    mixed.disc_read.as_mut().unwrap().files.push(DiscFile { path: BLU_RAY.into(), length: 1 });
+    assert!(mixed.validate().is_err());
+}
+
+#[test]
+fn the_reader_kinds_travel_and_an_unknown_one_still_decodes() {
+    for (kind, code) in [(ReaderKind::DvdCss, "dvd_css"), (ReaderKind::FreeMkv, "free_mkv"), (ReaderKind::MakeMkv, "make_mkv")] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(code));
+        assert_eq!(serde_json::from_value::<ReaderKind>(json!(code)).unwrap(), kind);
+    }
+    assert_eq!(serde_json::from_value::<ReaderKind>(json!("later_mkv")).unwrap(), ReaderKind::Unknown);
+}
+
 #[test]
 fn a_title_read_names_bounded_distinct_titles_by_source_and_clips() {
     let read = pass(json!({"kind":"disc_title_read","title_read":{"titles":[

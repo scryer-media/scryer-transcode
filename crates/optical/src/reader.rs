@@ -16,6 +16,7 @@ use scryer_transcode_link::messages::PassEnd;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod child;
+pub mod dvdcss;
 mod events;
 mod finished;
 pub mod freemkv;
@@ -51,6 +52,10 @@ pub struct DriveTarget {
     /// Every file the disc's navigation lists, for a reader that names a
     /// file it failed, or whose output is taken apart into them.
     pub listed: Vec<ListedFile>,
+    /// Where a reader that [resumes](ReaderAdapter::resumes) writes its image
+    /// of the disc, in place of its name in the tree: what is there is the
+    /// start of it, left by a read of the same disc that was cut off.
+    pub image: Option<PathBuf>,
 }
 
 /// How long a reader may go without a sign of work before its copy starts:
@@ -151,6 +156,8 @@ pub enum Cause {
     Unnamed,
     /// It exited well without the title's file.
     NoFile,
+    /// libdvdcss gives way to the next reader.
+    GaveWay(dvdcss::GaveWay),
 }
 
 impl std::fmt::Display for Cause {
@@ -171,6 +178,7 @@ impl std::fmt::Display for Cause {
             Self::Scan(titles::ScanRefused::TooMany) => f.write_str("its title scan has too many titles or clips, or no title count"),
             Self::Unnamed => f.write_str("its title scan names no file for the title"),
             Self::NoFile => f.write_str("it exited well without writing the title's file"),
+            Self::GaveWay(why) => why.fmt(f),
         }
     }
 }
@@ -215,6 +223,12 @@ pub trait ReaderAdapter: Send + Sync {
     /// from the image's start on, before it takes the files out of that. `None`
     /// when it writes the files themselves.
     fn image(&self, format: DiscFormat) -> Option<&'static str>;
+
+    /// Whether it goes on with the image it wrote before it was cut off, given
+    /// one at [`DriveTarget::image`].
+    fn resumes(&self) -> bool {
+        false
+    }
 
     /// Write the disc's file tree under `into`, emitting events, until done
     /// or `cancel` is cancelled.
@@ -285,6 +299,7 @@ pub(crate) mod test_support {
             generic: Some("/dev/sg-synthetic-fixture".into()),
             listed_bytes: 8_192,
             listed: vec![ListedFile { path: "BDMV/index.bdmv".into(), length: 10 }, ListedFile { path: "BDMV/STREAM/00001.m2ts".into(), length: 8_192 }],
+            image: None,
         }
     }
 }

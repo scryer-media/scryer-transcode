@@ -32,7 +32,9 @@
 //! the file ends, its last chunk too. Where the files lie is looked for as the
 //! image grows, each time it has doubled. When the reader has ended and the
 //! files are taken out, the image is cut from its end: what was not sent of a
-//! file by then goes at its finish.
+//! file by then goes at its finish. The image of a reader that can go on where
+//! it was cut off lies in the read's own folder, and all that an earlier pass
+//! wrote of it is there from the start.
 //!
 //! The reader never waits for any of this. Its files stay in the scratch
 //! folder until they are taken in, sent or not, so a slow link takes no more
@@ -335,8 +337,8 @@ impl Ahead {
         Self { folder, shows: Shows::Length, files, turns, sent }
     }
 
-    /// Of a reader that writes one image `name` of the disc's `files` in
-    /// `tree`: all but those the core has already, `earlier`.
+    /// Of a reader that writes one image `name` of the disc's `files` in the
+    /// folder `tree`: all but those the core has already, `earlier`.
     pub fn of_image(name: &'static str, files: &[DiscFile], tree: PathBuf, earlier: &HashSet<u32>, turns: Turns, sent: SentAhead) -> Self {
         let growing = (0..).zip(files).filter(|(index, _)| !earlier.contains(index));
         Self {

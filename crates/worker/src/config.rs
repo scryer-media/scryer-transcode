@@ -143,6 +143,8 @@ pub use scryer_transcode_optical::menu_fixture;
 /// The reader of chosen titles, run against a stand-in, for tests that
 /// configure it.
 #[cfg(any(test, feature = "optical-fake"))]
+pub use scryer_transcode_optical::reader::dvdcss::GaveWay;
+#[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::reader::makemkv::{KeyHome, MakeMkv};
 #[cfg(any(test, feature = "optical-fake"))]
 pub use scryer_transcode_optical::{FakeDisc, FakeFaults, FakeGate, FakeMenuClips, FakeRanges, FakeReader};
