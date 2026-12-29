@@ -21,6 +21,10 @@
 //! nothing of it arrives there while the disc is read, and the look is told as
 //! it goes ([`super::reader_progress`]).
 //!
+//! The large files of any other disc go up in parts while the reader still
+//! writes them ([`super::ahead`]). What is said here of sending a file is of
+//! sending it whole, which finds those parts with the core.
+//!
 //! A read that stays with this worker ([`Resume::hold`]) goes the same way but
 //! that nothing is sent: a file counts as accepted once it is kept, every
 //! chunk of one kept earlier is checked here first, the report says which files
@@ -35,6 +39,7 @@ use scryer_transcode_link::evidence::{DiscEvidence, Reread};
 use scryer_transcode_optical::dvd_sectors::is_title_video;
 use scryer_transcode_optical::reader::format_of;
 
+use super::ahead::SentAhead;
 use super::kept::{Compared, Damage, KeptCopy, KeptError, KeptFile, NotTaken, Standing, take_in};
 use super::why::{Fault, Why};
 use crate::client::{SendError, Sending, Tally, UploadError};
@@ -83,6 +88,8 @@ pub(super) struct Reading {
     of: usize,
     used: KeptUse,
     tally: Tally,
+    /// What went up of files before they were finished.
+    ahead: SentAhead,
     /// What the core has accepted in this pass.
     accepted: BTreeMap<u32, Damage>,
     /// A file accepted from the kept copy has hashes its reader did not check.
@@ -113,6 +120,11 @@ impl Reading {
     /// The read stays with this worker: its files are not removed.
     pub fn stays(&self) -> bool {
         self.hold
+    }
+
+    /// Where to count what is sent of files before they are finished.
+    pub fn ahead(&self) -> SentAhead {
+        self.ahead.clone()
     }
 
     /// The read's own folder.
@@ -285,7 +297,7 @@ impl Reading {
     /// delivered only by a pass that ended with all of it.
     pub fn ended(&mut self, end: PassEnd) -> KeptUse {
         self.read = matches!(end, PassEnd::PassDone | PassEnd::PassDiscUnreadable);
-        KeptUse { chunks_sent: self.tally.sent, chunks_held: self.tally.held, ..self.used }
+        KeptUse { chunks_sent: self.tally.sent + self.ahead.sent(), chunks_held: self.tally.held, ..self.used }
     }
 
     /// The report of the pass was `heard`, or not. Blocks.
@@ -362,6 +374,7 @@ impl Worker {
             of,
             used,
             tally: Tally::default(),
+            ahead: SentAhead::default(),
             accepted: BTreeMap::new(),
             unverified: false,
             read: false,
@@ -426,10 +439,15 @@ impl Worker {
         let limit = self.cfg.timeouts.pass_stall;
         #[cfg(any(test, feature = "fault-injection"))]
         let limit = crate::fault::patience(&h.job).unwrap_or(limit);
+        let mut tally = Tally::default();
         let sent = tokio::select! {
-            _ = h.cancel.cancelled() => return Err(Unsent::Cancelled),
-            r = self.links.upload_chunks(&h.job, target, data, file.map.clone(), file.crc, &mut reading.tally, &h.cancel, limit) => r,
+            _ = h.cancel.cancelled() => None,
+            r = self.links.upload_chunks(&h.job, target, data, file.map.clone(), file.crc, &mut tally, &h.cancel, limit) => Some(r),
         };
+        reading.tally.sent += tally.sent;
+        // Sent by this pass while the file was written: not held before it.
+        reading.tally.held += reading.ahead.held_before(index, tally.held);
+        let Some(sent) = sent else { return Err(Unsent::Cancelled) };
         match sent {
             Ok(()) => {
                 reading.accepted.insert(index, file.damage);

@@ -15,7 +15,9 @@
 //! With a pass whose read is kept ([`super::reading`]), what is kept goes up
 //! first, and no reader starts when that was everything. Otherwise the reader
 //! that made what was just accepted goes first and no other follows it. Each
-//! file a reader writes is taken in, with its hashes, before it goes up. An
+//! file a reader writes is taken in, with its hashes, before it goes up; of a
+//! Blu-ray's large files most is with the core by then, sent as the reader
+//! wrote them ([`super::ahead`]). An
 //! upload that fails because the core cannot be reached, is busy, or has no
 //! room for the file, cannot store it or could not verify it, does not stop
 //! the reader: the read is kept whole, and the next run sends what is missing
@@ -50,6 +52,7 @@ use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::{Copied, DriveTarget, EventReceiver, PRE_COPY_STALL, ReaderAdapter, ReaderEvent, events, falls_back, format_of};
 
+use super::ahead::{Ahead, Ring};
 use super::early::{MenuFirst, MenuOrder, Turns};
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
@@ -532,7 +535,8 @@ impl Worker {
 
     /// Run the reader, supervised like ffmpeg, uploading each file it
     /// reports done, and beside that the menu's files ahead of the others
-    /// ([`super::early`]).
+    /// ([`super::early`]) and the large files as they are written
+    /// ([`super::ahead`]).
     async fn copy(
         self: &Arc<Self>,
         h: &HeldJob,
@@ -547,7 +551,12 @@ impl Worker {
         let (events, received) = events();
         let (target, tree) = (target.clone(), c.tree.clone());
         // What is kept now went up before this reader started.
-        let earlier = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
+        let earlier: HashSet<u32> = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
+        // A DVD's files are there only once its reader has unpacked them.
+        let ahead = c.reading.as_ref().filter(|r| !r.stays() && c.dvd.is_none()).map(|r| {
+            let had = earlier.iter().chain(r.accepted().keys()).copied().collect();
+            (Ahead::of_disc(adapter.finished(), c.files, c.tree.clone(), &had, c.turns.clone(), r.ahead()), Ring::Events(received.activity()))
+        });
         let menu = c.menu.take().map(|menu| (menu.beside(earlier), received.activity()));
         let (begun, newest) = (h.reader.begin(run, c.kind, target.listed_bytes), received.newest());
         c.started = true;
@@ -571,10 +580,20 @@ impl Worker {
                 None => std::future::pending().await,
             }
         };
+        let streamed = async {
+            match ahead {
+                Some((ahead, ring)) => self.send_ahead(h, run, ahead, ring).await,
+                None => std::future::pending().await,
+            }
+        };
         let copying = self.take_events(h, run, supervised, received, &abort, c, report);
+        // The two that send ahead never end by themselves. Dropped with the
+        // reader's end, wherever they are, they leave the core chunks of files
+        // that are still to be finished.
         tokio::select! {
             copied = copying => copied,
             never = early => match never {},
+            never = streamed => match never {},
         }
     }
 

@@ -15,6 +15,20 @@ pub enum Finished {
     NextStarted,
 }
 
+/// What a reader that renames its files adds to the name of one it still
+/// writes: FreeMKV's library does.
+const PARTIAL: &str = ".partial";
+
+impl Finished {
+    /// The name the file `path` has in the tree while it is written.
+    pub fn growing(self, path: &str) -> String {
+        match self {
+            Self::Renamed => format!("{path}{PARTIAL}"),
+            Self::NextStarted => path.to_owned(),
+        }
+    }
+}
+
 /// The stream files seen so far in a tree, over successive looks at it.
 #[derive(Debug)]
 pub struct Watched {

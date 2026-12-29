@@ -34,7 +34,7 @@ use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{ChunkSeen, Event, TestCore};
 use scryer_transcode_testcore::standin::disc_ffmpeg;
 #[cfg(unix)]
-use scryer_transcode_testcore::standin::{STILL, disc_ffmpeg_stills};
+use scryer_transcode_testcore::standin::{STILL, disc_ffmpeg_black_stills, disc_ffmpeg_stills};
 use scryer_transcode_worker::config::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu_disc, menu_clip, menu_disc};
 #[cfg(unix)]
 use scryer_transcode_worker::config::{FakeDisc, FakeRanges};
@@ -1470,6 +1470,135 @@ async fn another_copy_of_a_kept_menu_file_is_not_sent_ahead() {
     rig.end().await;
 }
 
+/// A stream long enough to be sent while it is written.
+const LARGE: &str = "BDMV/STREAM/00001.m2ts";
+const LARGE_CHUNKS: u32 = 9;
+/// How many of its chunks are written when its reader pauses.
+const THERE: u32 = 5;
+
+/// No two of its chunks are alike, and none ends in zeroes.
+fn large_data() -> Vec<u8> {
+    (0..u64::from(LARGE_CHUNKS - 1) * CHUNK + 5).map(|i| (1 + i / CHUNK * 31 + i % 13) as u8).collect()
+}
+
+fn whole_large() -> Vec<(Target, Vec<u8>)> {
+    vec![(Target::Disc { run: 1, index: 0 }, large_data()), (Target::Disc { run: 1, index: 1 }, SECOND_DATA.to_vec())]
+}
+
+/// A disc with a large stream and a small one, whose reader reports no file
+/// and pauses within the large one.
+async fn large_rig(tag: &str, in_place: bool) -> (Rig, FakeGate) {
+    let (mut late, pause) = (late_reader(), gate(LARGE));
+    (late.faults.in_place, late.faults.paused) = (in_place, Some((u64::from(THERE) * CHUNK, pause.clone())));
+    let files = [("BDMV/index.bdmv", b"navigation".to_vec()), (LARGE, large_data()), (SECOND, SECOND_DATA.to_vec())];
+    let rig = Rig::disc(tag, vec![late], &files, None).await;
+    rig.core.push(&Push::LogLevel { level: Level::Debug }, &[]).await.unwrap();
+    (rig, pause)
+}
+
+impl Rig {
+    /// The chunks seen up to when the core has stored `count`.
+    async fn stored(&self, count: usize) -> Vec<ChunkSeen> {
+        let mut seen = Vec::new();
+        let all = async {
+            while seen.iter().filter(|chunk: &&ChunkSeen| chunk.stored.is_some()).count() < count {
+                tokio::task::yield_now().await;
+                seen.extend(self.core.take_chunks_seen());
+            }
+        };
+        tokio::time::timeout(LIMIT, all).await.expect("the chunks arrive while the reader is paused");
+        seen
+    }
+}
+
+/// What is written of a large file is with the core while its reader is still
+/// at it, and is not sent again when the file is finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_goes_up_while_its_reader_writes_it() {
+    for (tag, in_place) in [("ahead-renamed", false), ("ahead-in-place", true)] {
+        let (rig, pause) = large_rig(tag, in_place).await;
+        rig.push("read", DAY).await;
+        reached(&pause).await;
+        let early = rig.stored(THERE as usize).await;
+        let expected: Vec<_> = (0..THERE).map(|chunk| (0, chunk, Some(Stored::Written))).collect();
+        assert_eq!(sent(&early), expected, "{tag}");
+        pause.open.notify_one();
+        let (report, uploads) = rig.report("read").await;
+        assert_eq!(report.end, PassEnd::PassDone, "{tag}: {}", report.detail);
+        assert_eq!(uploads, whole_large(), "{tag}");
+        assert_eq!(report.accepted, [good(0, &large_data()), good(1, SECOND_DATA)], "{tag}");
+        let later = sent(&rig.core.take_chunks_seen());
+        assert!(later.iter().all(|(file, chunk, _)| (*file, *chunk) >= (0, THERE)), "{tag}: {later:?}");
+        let kept = report.kept.unwrap();
+        assert!(kept.chunks_sent > u64::from(LARGE_CHUNKS) && kept.chunks_held == 0, "{tag}: {kept:?}");
+        assert_eq!(rig.reads(), 1);
+        rig.keeps_nothing().await;
+        rig.end().await;
+    }
+}
+
+/// A read that stays with the worker sends nothing, however large its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_of_a_read_that_stays_is_sent_ahead() {
+    let (rig, pause) = large_rig("ahead-stays", false).await;
+    rig.push("read", Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: true })).await;
+    reached(&pause).await;
+    pause.open.notify_one();
+    let (report, uploads) = rig.report("read").await;
+    assert_eq!((report.end, uploads.len()), (PassEnd::PassDone, 0), "{}", report.detail);
+    assert!(rig.core.take_chunks_seen().is_empty());
+    assert_eq!(report.kept.unwrap().chunks_sent, 0);
+    rig.end().await;
+}
+
+/// The link is lost and a chunk spoilt while the reader runs: both chunks go
+/// again, and the disc is read once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_lost_while_the_reader_runs_is_sent_again() {
+    let (rig, pause) = large_rig("ahead-lost", false).await;
+    rig.core.corrupt_next_chunk(3);
+    rig.core.drop_link_after_chunks(2).await;
+    rig.push("read", DAY).await;
+    reached(&pause).await;
+    let mut there: Vec<u32> = rig.stored(THERE as usize).await.iter().filter(|chunk| chunk.stored.is_some()).map(|chunk| chunk.index).collect();
+    there.sort_unstable();
+    assert_eq!(there, (0..THERE).collect::<Vec<_>>());
+    pause.open.notify_one();
+    let (report, uploads) = rig.report("read").await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(uploads, whole_large());
+    assert_eq!(report.accepted, [good(0, &large_data()), good(1, SECOND_DATA)]);
+    assert_eq!(rig.reads(), 1);
+    rig.end().await;
+}
+
+/// The core cannot store anything while the reader runs: the reader goes on,
+/// and the whole read goes up once it has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_sent_ahead_goes_up_when_the_reader_has_ended() {
+    let (rig, pause) = large_rig("ahead-refused", false).await;
+    rig.core.fail_store(Some(std::io::ErrorKind::PermissionDenied));
+    rig.push("read", DAY).await;
+    reached(&pause).await;
+    let said = || rig.core.logs().0.into_iter().any(|r| r.record.message.contains("no more is sent while the reader runs"));
+    if !said() {
+        rig.core.wait_for(LIMIT, |_| said().then_some(())).await.expect("sending ahead is given up");
+    }
+    // Those that were on their way with the refused one.
+    tokio::time::timeout(LIMIT, rig.core.chunks_settled()).await.expect("the chunks are done with");
+    assert!(rig.core.take_chunks_seen().iter().all(|chunk| chunk.stored.is_none()));
+    rig.core.fail_store(None);
+    pause.open.notify_one();
+    let (report, uploads) = rig.report("read").await;
+    assert_eq!(report.end, PassEnd::PassDone, "{}", report.detail);
+    assert_eq!(uploads, whole_large());
+    let mut expected: Vec<_> = (0..LARGE_CHUNKS).map(|chunk| (0, chunk, Some(Stored::Written))).collect();
+    expected.push((1, 0, Some(Stored::Written)));
+    assert_eq!(sent(&rig.core.take_chunks_seen()), expected);
+    assert_eq!(rig.reads(), 1);
+    rig.end().await;
+}
+
 /// A pass that fetches the menu of the disc `files`.
 async fn fetch_rig(tag: &str, files: &[(&str, Vec<u8>)], fake: FakeMenuClips) -> Rig {
     let mut rig = Rig::disc(tag, vec![reader()], files, Some(fake)).await;
@@ -1916,7 +2045,7 @@ async fn early_previews_come_with_a_menu_and_without() {
         // The titles as long as an episode first.
         assert_eq!(previews.iter().map(|facts| facts.title).take(12).collect::<Vec<_>>(), [[20; 6], [21; 6]].concat(), "{tag}");
         assert_eq!([20, 21, 22].map(|title| samples_of(&previews, title).len()), [6, 6, 2], "{tag}");
-        assert_eq!((previews[0].at_ms, previews[0].chapter), (100_000, Some(2)), "{tag}");
+        assert_eq!((previews[0].at_ms, previews[0].chapter), (130_000, Some(2)), "{tag}");
         no_clips_left(&rig).await;
 
         rig.early_previews = false;
@@ -1924,6 +2053,29 @@ async fn early_previews_come_with_a_menu_and_without() {
         assert_eq!((report.early_previews, uploads), (None, vec![]), "{tag}");
         rig.end().await;
     }
+}
+
+/// Every picture is black: each still is looked for further on in its
+/// chapter, and what is there at the last try is sent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn black_early_previews_are_looked_for_further_on() {
+    let fake = FakeMenuClips { fault: Some(MenuClipsFault::NoMenu), ..FakeMenuClips::default() };
+    let mut rig = previews_rig("previews-black", &menu_fixture::titles_disc(), fake, false).await;
+    rig.stop().await;
+    rig.cfg.ffmpeg = disc_ffmpeg_black_stills(&rig.dir);
+    rig.start().await;
+    let (report, uploads) = rig.run("asked", None).await;
+    let mut previews = previews_of(&uploads);
+    let said = report.early_previews.expect("what came of them");
+    assert_eq!((said.state, said.cause, said.sent as usize), (EarlyPreviewsState::Complete, None, previews.len()));
+    assert_eq!([20, 21, 22].map(|title| samples_of(&previews, title).len()), [6, 6, 2]);
+    previews.retain(|facts| facts.title == 20);
+    previews.sort_by_key(|facts| facts.sample);
+    // Half a minute into a chapter of 100 seconds, and two thirds of the rest.
+    let of: Vec<_> = previews.iter().map(|facts| (facts.chapter, facts.at_ms)).collect();
+    assert_eq!(of, (1..=6_u32).map(|n| (Some(n + 1), u64::from(n) * 100_000 + 76_666)).collect::<Vec<_>>());
+    rig.end().await;
 }
 
 /// A read wants the drive: the sampling stops at once, and what had come

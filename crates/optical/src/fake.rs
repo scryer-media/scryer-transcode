@@ -2,6 +2,7 @@
 //! complete fixture into place to insert it and move it away to remove it.
 //! Poll only the root's identity. The disc's contents are looked at once per
 //! insertion, for its kind.
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -223,6 +224,9 @@ pub struct FakeFaults {
     pub no_file_events: bool,
     /// Stop before copying a file until told (a slow reader).
     pub gate: Option<FakeGate>,
+    /// Stop within the copy of a file, once this many of its bytes are written
+    /// and told of, until its gate opens.
+    pub paused: Option<(u64, FakeGate)>,
     /// Leave this file out, finishing as if it had copied everything.
     pub skip: Option<String>,
     /// Report this file done, then call it incomplete in the final result.
@@ -380,10 +384,25 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         if wrong {
             rewrite = Some((source.clone(), target.clone()));
         }
+        let paused = faults.paused.clone().filter(|(_, gate)| gate.path == path);
+        let on = tokio::runtime::Handle::current();
         let copied = tokio::task::spawn_blocking(move || {
             let write = if in_place { copy_in_place } else { copy_file };
+            let paused = Cell::new(paused);
             write(&source, &target, length, damaged, &stop, &|n| {
                 sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
+                match paused.take() {
+                    Some((at, gate)) if n >= at => {
+                        gate.reached.notify_one();
+                        on.block_on(async {
+                            tokio::select! {
+                                () = stop.cancelled() => {}
+                                () = gate.open.notified() => {}
+                            }
+                        });
+                    }
+                    later => paused.set(later),
+                }
             })?;
             if wrong || altered {
                 first_byte(&source, &target, |b| !b).map_err(|_| PassEnd::PassReaderFailed)?;

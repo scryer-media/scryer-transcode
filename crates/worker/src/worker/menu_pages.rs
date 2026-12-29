@@ -154,7 +154,7 @@ impl Tools {
 
     /// One frame of the clip in the file at `path`, its bytes checked for
     /// their number.
-    async fn frame(&self, path: &Path, read: &MenuFrameRead, stop: &CancellationToken, bound: Duration) -> Result<Vec<u8>, FrameFault> {
+    pub(super) async fn frame(&self, path: &Path, read: &MenuFrameRead, stop: &CancellationToken, bound: Duration) -> Result<Vec<u8>, FrameFault> {
         // An argument of ffmpeg's is text.
         let path = path.to_str().ok_or(FrameFault::Unsupported)?;
         let command = translate_menu_frame(read, &self.context(path, self.filters.as_deref()), self.muxers.as_deref()).map_err(|_| FrameFault::Unsupported)?;

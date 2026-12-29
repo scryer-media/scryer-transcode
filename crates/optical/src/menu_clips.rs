@@ -1391,7 +1391,7 @@ mod tests {
         let (dir, worker) = stand_in(name, body);
         let run = dir.join("run");
         std::fs::create_dir_all(&run).unwrap();
-        let (found, mut heard) = mpsc::channel(scryer_transcode_link::early_previews::MAX_PREVIEWS);
+        let (found, mut heard) = mpsc::channel(samples::MAX_SAMPLED);
         let end = fetcher(&dir, worker).sample_on(true, bound, &target(), [7; 32], scratch(&run, ROOM), (found, CancellationToken::new())).await;
         let mut count = 0;
         while heard.recv().await.is_some() {
@@ -1406,7 +1406,7 @@ mod tests {
     #[tokio::test]
     async fn a_sampling_ends_as_the_helper_says() {
         use EarlyPreviewFault as Fault;
-        let many = MISSING.repeat(scryer_transcode_link::early_previews::MAX_PREVIEWS + 1);
+        let many = MISSING.repeat(samples::MAX_SAMPLED + 1);
         for (name, body, bound, ended) in [
             (
                 "samples-done",

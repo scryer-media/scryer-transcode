@@ -23,6 +23,10 @@
 //! started, and stands whatever this one makes of it ([`super::read`]). The
 //! menu is read over the kept bytes, never over the new copy, and it is not
 //! sent here: a chunk of the new copy would open the accepted file again.
+//!
+//! A large file may be on its way in parts already, as its reader writes it
+//! ([`super::ahead`]). Whoever sends it whole says so with its turn, and from
+//! then on no part of it is sent there.
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::File;
@@ -48,10 +52,19 @@ const LOG: &str = "worker::optical::menu";
 /// went up.
 pub(super) type MenuOrder = Arc<Mutex<Vec<u32>>>;
 
-/// The files being sent now, by listing index: at most one by the read and one
-/// ahead of it.
+/// Whose turn it is to send a file. At most three files are sent at a time:
+/// one by the read, one of the menu's, and one as it is written.
 #[derive(Clone, Default)]
-pub(super) struct Turns(Arc<watch::Sender<Vec<u32>>>);
+pub(super) struct Turns(Arc<watch::Sender<Sent>>);
+
+/// By listing index.
+#[derive(Default)]
+struct Sent {
+    /// The files being sent now.
+    now: Vec<u32>,
+    /// Those that were, are or wait to be sent whole.
+    whole: HashSet<u32>,
+}
 
 /// The turn to send one file, over when this is dropped.
 pub(super) struct Turn {
@@ -60,19 +73,39 @@ pub(super) struct Turn {
 }
 
 impl Turns {
-    /// The turn to send file `index`, unless it is being sent.
+    /// The turn to send file `index` whole, unless it is being sent.
     pub fn free(&self, index: u32) -> Option<Turn> {
-        let taken = self.0.send_if_modified(|sending| {
-            let free = !sending.contains(&index);
-            if free {
-                sending.push(index);
+        self.take(index, |sent| {
+            sent.whole.insert(index);
+            true
+        })
+    }
+
+    /// The turn to send parts of file `index` ahead of its finish, unless it
+    /// is being sent or somebody is to send it whole.
+    pub fn ahead(&self, index: u32) -> Option<Turn> {
+        self.take(index, |sent| !sent.whole.contains(&index))
+    }
+
+    /// Somebody sent file `index` whole, or waits to: parts of it are not to
+    /// be sent any more.
+    pub fn left_whole(&self, index: u32) -> bool {
+        self.0.borrow().whole.contains(&index)
+    }
+
+    fn take(&self, index: u32, may: impl FnOnce(&mut Sent) -> bool) -> Option<Turn> {
+        let mut taken = false;
+        self.0.send_if_modified(|sent| {
+            taken = may(sent) && !sent.now.contains(&index);
+            if taken {
+                sent.now.push(index);
             }
-            free
+            taken
         });
         taken.then(|| Turn { sending: self.clone(), index })
     }
 
-    /// The turn to send file `index`, once nobody else sends it.
+    /// The turn to send file `index` whole, once nobody else sends it.
     pub async fn wait(&self, index: u32) -> Turn {
         let mut changes = self.0.subscribe();
         loop {
@@ -80,14 +113,14 @@ impl Turns {
                 return turn;
             }
             // Never an error: the sender is `self`'s.
-            let _ = changes.wait_for(|sending| !sending.contains(&index)).await;
+            let _ = changes.wait_for(|sent| !sent.now.contains(&index)).await;
         }
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.sending.0.send_modify(|sending| sending.retain(|index| *index != self.index));
+        self.sending.0.send_modify(|sent| sent.now.retain(|index| *index != self.index));
     }
 }
 
@@ -281,8 +314,8 @@ impl Worker {
         Some(menu)
     }
 
-    /// The turn to send file `index`, once it is not being sent by the other
-    /// of the two that may.
+    /// The turn to send file `index` whole, once nobody else is sending it or
+    /// parts of it.
     pub(super) async fn turn_to_send(&self, h: &HeldJob, run: u32, turns: &Turns, index: u32) -> Turn {
         if let Some(turn) = turns.free(index) {
             return turn;
@@ -334,6 +367,20 @@ mod tests {
         drop(first);
         let _second = waiting.await;
         assert!(turns.free(1).is_none());
+    }
+
+    #[test]
+    fn no_part_of_a_file_is_sent_once_somebody_is_to_send_it_whole() {
+        let turns = Turns::default();
+        let part = turns.ahead(1).expect("nobody sends it");
+        assert!(!turns.left_whole(1));
+        assert!(turns.free(1).is_none(), "parts of it are on their way");
+        assert!(turns.left_whole(1));
+        drop(part);
+        assert!(turns.ahead(1).is_none(), "the one that waits goes next");
+        drop(turns.free(1).expect("no part is on its way"));
+        assert!(turns.ahead(1).is_none(), "it was sent whole");
+        assert!(turns.ahead(2).is_some());
     }
 
     /// Of a file kept of an earlier read, the reader's new copy is never

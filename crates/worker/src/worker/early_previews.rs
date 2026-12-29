@@ -9,6 +9,13 @@
 //! ([`Target::EarlyPreview`]) before the next one is looked at. The window is
 //! removed then, which lets the fetcher read on.
 //!
+//! A picture that is near black or all of one shade ([`shows_nothing`]) tells
+//! no title from another, and chapters are often begun and ended with one. It
+//! is looked at small before a still is made of it, and the fetcher asked for
+//! a window further on in the chapter instead. At a place's last window, or
+//! when the picture could not be looked at, the still is made whatever it
+//! shows.
+//!
 //! The pass holds the drive meanwhile, and only as long as nobody else wants
 //! it: a read that does has the core cancel the job, which stops the fetcher
 //! and ffmpeg at once. What was sent by then stands. If another job took the
@@ -17,14 +24,16 @@
 //! `early_previews` alone.
 use std::collections::HashSet;
 
+use scryer_transcode_command::menu_frames::{FrameMatrix, MenuFrameRead};
+use scryer_transcode_command::{InputVideoCodec, Source, SourceFormat, Tonemap};
 use scryer_transcode_link::early_previews::{
-    EarlyPreviewFault as Fault, EarlyPreviewsReport, EarlyPreviewsState, MAX_PREVIEWS, MAX_STILL_BYTES, MissingPreview, PREVIEWS_BOUND, encode,
+    EarlyPreviewFault as Fault, EarlyPreviewsReport, EarlyPreviewsState, MAX_STILL_BYTES, MissingPreview, PREVIEWS_BOUND, encode,
 };
 use scryer_transcode_link::menu_clips::FETCH_ENDS_BOUND;
 use scryer_transcode_link::navigation_fault::NavigationFaultKind;
 use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::menu_clips::Scratch;
-use scryer_transcode_optical::menu_clips::samples::{SAMPLES_FOLDER, SampleStream, Sampled, TakenSample};
+use scryer_transcode_optical::menu_clips::samples::{MAX_SAMPLED, SAMPLES_FOLDER, SampleStream, Sampled, TakenSample, ask_another};
 
 use super::menu_pages::{FRAME_BOUND, LOG, Tools, tonemap_of};
 use super::*;
@@ -40,6 +49,54 @@ pub(super) struct MenuAsked {
 
 /// The folder ffmpeg leaves a still in, in the run's folder.
 const STILL_FOLDER: &str = "early-preview-still";
+
+/// The size a window's picture is looked at in: enough to tell a dim scene
+/// from a black one, and too little for a speck to count.
+const LOOK_WIDTH: u16 = 64;
+const LOOK_HEIGHT: u16 = 36;
+/// The luma up to which a pixel is black, of 255: above a black that is not
+/// quite one, and its noise.
+const BLACK_LUMA: usize = 28;
+/// How far from the picture's middle luma a pixel may be and still be of the
+/// same shade.
+const SAME_SHADE: usize = 6;
+/// A picture shows something if more than one in so many of its pixels do.
+const SHOWN_ONE_IN: usize = 50;
+
+/// Whether the picture `rgba`, four bytes a pixel, is near black, or all of
+/// one shade: no more than one in [`SHOWN_ONE_IN`] of its pixels is brighter
+/// than [`BLACK_LUMA`], or no more than that are further than [`SAME_SHADE`]
+/// from its median luma. So a night scene with a few lit windows shows
+/// something. One of no pixels shows nothing.
+fn shows_nothing(rgba: &[u8]) -> bool {
+    let mut of_luma = [0_usize; 256];
+    let pixels = rgba.as_chunks::<4>().0;
+    for &[r, g, b, _] in pixels {
+        // BT.709's weights, of 256.
+        let luma = (54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b)) >> 8;
+        if let Some(count) = of_luma.get_mut(luma as usize) {
+            *count += 1;
+        }
+    }
+    let mut below = 0;
+    let median = of_luma.iter().position(|count| {
+        below += count;
+        below * 2 >= pixels.len()
+    });
+    let within = |shades: std::ops::RangeInclusive<usize>| -> bool {
+        let of_them: usize = of_luma.iter().enumerate().filter(|(luma, _)| shades.contains(luma)).map(|(_, count)| count).sum();
+        (pixels.len() - of_them) * SHOWN_ONE_IN <= pixels.len()
+    };
+    let median = median.unwrap_or(0);
+    within(0..=BLACK_LUMA) || within(median.saturating_sub(SAME_SHADE)..=median + SAME_SHADE)
+}
+
+/// What came of a window.
+enum Looked {
+    Still(Vec<u8>),
+    /// Its picture shows nothing, and another window may be asked for.
+    Nothing,
+}
 
 /// What became of the samples.
 #[derive(Default)]
@@ -101,7 +158,7 @@ impl Worker {
         let (_, free) = free.await.map_err(|_| Fault::HelperFailed)?.ok_or(Fault::NoRoom)?;
         let scratch = Scratch { dir: dir.to_path_buf(), room: free.saturating_sub(self.cfg.scratch_floor_bytes) };
 
-        let (found, heard) = tokio::sync::mpsc::channel(MAX_PREVIEWS);
+        let (found, heard) = tokio::sync::mpsc::channel(MAX_SAMPLED);
         let work = Work::task(move |stop| fetcher.sample(&target, fingerprint, scratch, found, stop));
         // Its own bound is below this one.
         let (abort, quiet, stop) = (CancellationToken::new(), Some(PREVIEWS_BOUND + FETCH_ENDS_BOUND), h.cancel.child_token());
@@ -158,9 +215,20 @@ impl Worker {
             let facts = taken.facts;
             made.titles.insert((facts.title, facts.part));
             let still = tools.still_of(dir, &taken, stop, by).await;
-            // Gone, it makes room for another.
-            let _ = tokio::fs::remove_file(dir.join(SAMPLES_FOLDER).join(taken.file.to_string())).await;
-            let frame = still.and_then(|still| encode(&facts, &still).map_err(|_| Fault::NotDecoded));
+            let (windows, file, another) = (dir.join(SAMPLES_FOLDER), taken.file, matches!(still, Ok(Looked::Nothing)));
+            let let_go = tokio::task::spawn_blocking(move || {
+                let asked = if another { ask_another(&windows, file) } else { Ok(()) };
+                // Gone, it makes room for another.
+                let _ = std::fs::remove_file(windows.join(file.to_string()));
+                asked
+            });
+            let asked = matches!(let_go.await, Ok(Ok(())));
+            let frame = match still {
+                Ok(Looked::Still(still)) => encode(&facts, &still).map_err(|_| Fault::NotDecoded),
+                Ok(Looked::Nothing) if asked => continue,
+                Ok(Looked::Nothing) => Err(Fault::HelperFailed),
+                Err(fault) => Err(fault),
+            };
             let frame = match frame {
                 Ok(frame) => frame,
                 Err(Fault::Stopped) => break,
@@ -191,8 +259,21 @@ impl Worker {
 }
 
 impl Tools {
-    /// The still of the window `taken`, in the run's folder `dir`.
-    async fn still_of(&self, dir: &Path, taken: &TakenSample, stop: &CancellationToken, by: tokio::time::Instant) -> Result<Vec<u8>, Fault> {
+    /// Whether the first picture of the window in the file at `path` shows
+    /// nothing; not so when it could not be looked at.
+    async fn is_blank(&self, path: &Path, stream: SampleStream, tonemap: Option<Tonemap>, stop: &CancellationToken, bound: Duration) -> bool {
+        let (format, video_codec, matrix) = match stream {
+            SampleStream::Transport => (SourceFormat::Mpegts, None, FrameMatrix::Bt709),
+            SampleStream::Program => (SourceFormat::Mpeg, Some(InputVideoCodec::Mpeg2video), FrameMatrix::Bt601),
+        };
+        let source = Source { format, seek_cs: 0, probe: None, video_codec };
+        let read = MenuFrameRead { source, time_ms: 0, width: LOOK_WIDTH, height: LOOK_HEIGHT, matrix, tonemap };
+        self.frame(path, &read, stop, bound).await.is_ok_and(|rgba| shows_nothing(&rgba))
+    }
+
+    /// The still of the window `taken`, in the run's folder `dir`, unless its
+    /// picture shows nothing and it is not its place's last.
+    async fn still_of(&self, dir: &Path, taken: &TakenSample, stop: &CancellationToken, by: tokio::time::Instant) -> Result<Looked, Fault> {
         let (window, folder) = (dir.join(SAMPLES_FOLDER).join(taken.file.to_string()), dir.join(STILL_FOLDER));
         let (at, length, into, transport) = (window.clone(), taken.length, folder.clone(), taken.stream == SampleStream::Transport);
         let looked = tokio::task::spawn_blocking(move || {
@@ -203,6 +284,9 @@ impl Tools {
         });
         let tonemap = looked.await.ok().flatten().ok_or(Fault::HelperFailed)?;
         let by = by.min(tokio::time::Instant::now() + FRAME_BOUND);
+        if !taken.last && self.is_blank(&window, taken.stream, tonemap, stop, by.saturating_duration_since(tokio::time::Instant::now())).await {
+            return Ok(Looked::Nothing);
+        }
         let made = self.sample(&window, &folder, taken.stream, tonemap, stop, by).await;
         let still = folder.join(scryer_transcode_command::still_file(0));
         let read = tokio::task::spawn_blocking(move || {
@@ -211,7 +295,7 @@ impl Tools {
                 if found.len() > MAX_STILL_BYTES {
                     return Err(Fault::TooLarge);
                 }
-                std::fs::read(&still).map_err(|_| Fault::NotDecoded)
+                std::fs::read(&still).map(Looked::Still).map_err(|_| Fault::NotDecoded)
             });
             // The next one's is made anew.
             let _ = std::fs::remove_dir_all(&folder);
@@ -225,6 +309,31 @@ impl Tools {
 mod tests {
     use super::*;
     use crate::worker::lifecycle_tests::{answer, link_pair, worker};
+
+    /// A picture whose pixel `n` has the grey `of(n)`.
+    fn grey(of: impl Fn(usize) -> u8) -> Vec<u8> {
+        (0..usize::from(LOOK_WIDTH) * usize::from(LOOK_HEIGHT)).flat_map(|n| [of(n), of(n), of(n), 255]).collect()
+    }
+
+    #[test]
+    fn a_black_picture_or_one_of_one_shade_shows_nothing() {
+        for (what, picture, nothing) in [
+            ("black", grey(|_| 0), true),
+            ("a noisy black", grey(|n| 12 + (n % 9) as u8), true),
+            ("black with a speck", grey(|n| if n < 40 { 200 } else { 2 }), true),
+            ("a night with a lit window", grey(|n| if n % 20 == 0 { 70 } else { 8 + (n % 7) as u8 }), false),
+            ("a dim room", grey(|n| 15 + (n % 40) as u8), false),
+            ("a bright scene", grey(|n| (n % 256) as u8), false),
+            ("grey", grey(|_| 128), true),
+            ("a noisy white", grey(|n| 245 + (n % 8) as u8), true),
+            ("two halves of grey", grey(|n| if n % 64 < 32 { 90 } else { 140 }), false),
+            ("no picture", vec![], true),
+        ] {
+            assert_eq!(shows_nothing(&picture), nothing, "{what}");
+        }
+        let red: Vec<u8> = grey(|_| 0).as_chunks::<4>().0.iter().enumerate().flat_map(|(n, _)| [if n % 2 == 0 { 255 } else { 0 }, 0, 0, 255]).collect();
+        assert!(!shows_nothing(&red), "bright in one colour");
+    }
 
     /// A preview whose upload the core never confirms ends when the time of
     /// the previews is over, not when the pass would stall.
