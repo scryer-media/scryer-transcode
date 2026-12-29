@@ -30,7 +30,7 @@ async fn navigate() -> Result<()> {
     cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.drives = vec![std::env::args_os().nth(1).context("missing device")?.into()];
     cfg.scratch_floor_bytes = 0;
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.enrol = Some(core.enrolment());
     let stop = CancellationToken::new();
     let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await?;

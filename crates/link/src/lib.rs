@@ -1,7 +1,11 @@
 //! The worker link between Scryer (the core) and a transcode worker.
 //!
-//! One TCP connection, dialled by the worker. A post-quantum handshake
-//! ([`handshake`]) sets up an AES-256-GCM record stream ([`record`]); HTTP/2
+//! One connection, dialled by the worker: a WebSocket at the core's web
+//! address ([`carrier`]), so the link reaches the core through the port and
+//! the proxy its web app is served on, or a TCP connection to a port of the
+//! link's own. Which of the two an enrolment says ([`enrol`]); everything
+//! above is the same on both. A post-quantum handshake ([`handshake`]) sets
+//! up an AES-256-GCM record stream ([`record`]); HTTP/2
 //! runs over it with the worker as the client ([`api`], [`body`]). The core
 //! pushes work down one long-lived stream ([`messages`]); a pass may name its
 //! source as a file on the worker's host ([`mapped`]). The worker checks
@@ -30,8 +34,8 @@
 //! [`handshake::ServerPolicy`]. Every error carries an [`ErrorKind`] with a
 //! stable code.
 //!
-//! The connection itself ([`handshake`], [`record`], [`body`], [`accept`])
-//! and the cryptography under it are the `transport` feature, on by default. A
+//! The connection itself ([`carrier`], [`handshake`], [`record`], [`body`],
+//! [`accept`]) and the cryptography under it are the `transport` feature, on by default. A
 //! program that only shares the wire types builds without it.
 
 #[cfg(feature = "transport")]
@@ -41,6 +45,8 @@ pub mod attachments;
 #[cfg(feature = "transport")]
 pub mod body;
 pub mod capabilities;
+#[cfg(feature = "transport")]
+pub mod carrier;
 pub mod checkin;
 pub mod chunks;
 pub mod clip_ranges;

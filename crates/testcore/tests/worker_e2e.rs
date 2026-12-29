@@ -76,7 +76,7 @@ async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool
 async fn new_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: Option<String>, cache_units: usize) -> (Arc<Worker>, CancellationToken) {
     let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg_under_test().unwrap());
     cfg.enrol = enrol;
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = cache_units;
     cfg.nice = false;
@@ -185,7 +185,7 @@ async fn navigation_finishes_while_the_encoder_is_uploading() {
     cfg.optical.reading = scryer_transcode_worker::config::DiscReading::On;
     cfg.optical.fake = Some(slot.clone());
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     let stop = CancellationToken::new();
     let worker = Worker::new(cfg, Logger::stderr(Level::Warn), stop.clone()).await.unwrap();

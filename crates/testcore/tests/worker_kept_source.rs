@@ -105,7 +105,7 @@ impl Rig {
         cfg.cache_units = 16;
         cfg.nice = false;
         cfg.intervals.heartbeat = Duration::from_millis(200);
-        cfg.core = Some(core.addr.to_string());
+        cfg.core = Some(core.addr.into());
         cfg.enrol = Some(core.enrolment());
         let source = DriveSource { drive: String::new(), generation: 0, fingerprint: None };
         let mut rig = Self { core, dir, cfg, running: None, reads, source, read: spec(PassKind::DiscNavigation), first };

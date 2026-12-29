@@ -255,6 +255,8 @@ pub enum Takes {
     /// [`Self::ShortName`], not starting with a dot.
     FileName,
     LogLevel,
+    /// Either form of [`scryer_transcode_link::enrol::CoreAddress`].
+    CoreAddress,
     /// A path that is not empty.
     Path,
     #[cfg(any(test, feature = "optical-fake"))]
@@ -268,6 +270,7 @@ impl fmt::Display for Takes {
             Self::ShortName => f.write_str("up to 64 letters, digits, '.', '-' or '_'"),
             Self::FileName => f.write_str("a file name, not a path: up to 64 letters, digits, '.', '-' or '_', not starting with '.'"),
             Self::LogLevel => f.write_str("error, warn, info, debug or trace"),
+            Self::CoreAddress => f.write_str("http[s]://host[:port][/path] or host:port"),
             Self::Path => f.write_str("a path"),
             #[cfg(any(test, feature = "optical-fake"))]
             Self::FakeDamage => f.write_str("DISC_PATH=BYTES, bytes from 1"),

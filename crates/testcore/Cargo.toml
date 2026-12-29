@@ -21,6 +21,8 @@ scryer-transcode-link = { workspace = true, features = ["transport"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+# The core's end of a link at its web address.
+tokio-tungstenite = { workspace = true }
 
 [build-dependencies]
 scryer-transcode-link = { workspace = true }

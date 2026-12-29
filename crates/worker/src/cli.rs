@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::config::{ControlConfig, DiscReading, OpticalConfig, WorkerConfig};
-use crate::config_error::{ConfigError, Conflict, Flag, KeySource, Origin, Secret};
+use crate::config_error::{ConfigError, Conflict, Flag, KeySource, Origin, Secret, Takes};
 use crate::config_file::{self, Settings};
 use crate::control_pipe;
 use crate::discover;
@@ -54,7 +54,7 @@ use scryer_transcode_optical::menu_clips::program::{self, Program};
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
-pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core HOST:PORT]
+pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core URL|HOST:PORT]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--log-file NAME] [--image] [--config FILE] [--control-stdio]
   [--optical|--no-optical] [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--no-makemkv]
@@ -196,7 +196,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             Flag::CacheMib => flags.cache_units = Some(config_file::cache_units(text_after(flag, &mut it)?.parse().ok(), origin)?),
             Flag::Ffmpeg => flags.ffmpeg = Some(path_after(flag, &mut it)?),
             Flag::EnrolFile => enrol_file = Some(text_after(flag, &mut it)?),
-            Flag::Core => core = Some(text_after(flag, &mut it)?),
+            Flag::Core => core = Some(text_after(flag, &mut it)?.parse().map_err(|_| ConfigError::OutOfRange { origin, takes: Takes::CoreAddress })?),
             Flag::Name => flags.name = Some(config_file::short_name(&text_after(flag, &mut it)?, origin)?),
             Flag::HardwareOnly => flags.hardware_only = Some(true),
             Flag::NoNice => flags.nice = Some(false),
@@ -574,6 +574,18 @@ mod tests {
         assert!(parse_(args("--state s --scratch t --name has/slash")).is_err());
         assert!(parse_(args("--state s --scratch t --enrol scryer-tx1")).is_err(), "the enrolment string is never an argument");
         assert!(parse_(args("--version")).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_core_is_a_web_address_or_a_host_and_port() {
+        for (given, kept) in [("https://media.example/scryer/", "https://media.example/scryer"), ("nas:7975", "nas:7975")] {
+            let (c, _, _) = parse_(args(&format!("--state s --scratch t --core {given}"))).unwrap().unwrap();
+            assert_eq!(c.core.unwrap().to_string(), kept);
+        }
+        for bad in ["nas", "ftp://nas", "http://user@nas"] {
+            let e = parse_(args(&format!("--state s --scratch t --core {bad}"))).unwrap_err();
+            assert_eq!(e, ConfigError::OutOfRange { origin: Origin::Flag(Flag::Core), takes: Takes::CoreAddress }, "{bad}");
+        }
     }
 
     #[test]

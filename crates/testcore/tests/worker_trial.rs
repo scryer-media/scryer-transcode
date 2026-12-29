@@ -115,7 +115,7 @@ async fn a_trial_removes_only_its_own_folder_and_a_job_stops_it() {
 
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
     cfg.nice = false;

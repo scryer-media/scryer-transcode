@@ -161,7 +161,7 @@ impl Rig {
         cfg.optical.fake_menu_clips = menu_clips;
         cfg.scratch_floor_bytes = 0;
         cfg.intervals.heartbeat = Duration::from_millis(200);
-        cfg.core = Some(core.addr.to_string());
+        cfg.core = Some(core.addr.into());
         cfg.enrol = Some(core.enrolment());
         let source = DriveSource { drive: String::new(), generation: 0, fingerprint: None };
         let mut rig = Self {

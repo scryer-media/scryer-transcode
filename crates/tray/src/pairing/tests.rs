@@ -119,7 +119,9 @@ impl Scryer {
             assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
             assert!(["windows", "macos", "linux"].contains(&body["platform"].as_str().unwrap()));
             assert_eq!(body["worker_key"], hex(&WORKER));
-            assert_eq!(body.as_object().unwrap().len(), 6);
+            // Where the worker asks, for an enrolment that leads back there.
+            assert!(body["web_address"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{body}");
+            assert_eq!(body.as_object().unwrap().len(), 7);
             self.commitment = body["commitment"].as_str().unwrap().into();
             self.started += 1;
             return (201, "", started(&format!("pair-{}", self.started)).to_string());
@@ -146,7 +148,7 @@ fn started(id: &str) -> Value {
 }
 
 fn enrolment(core: &[u8; 32]) -> String {
-    Enrolment { address: "scryer.example:4500".into(), fingerprint: hex(core), token: "synthetic-token".into() }.encode()
+    Enrolment { address: "https://scryer.example/base".parse().unwrap(), fingerprint: hex(core), token: "synthetic-token".into() }.encode()
 }
 
 fn approved() -> Answer {

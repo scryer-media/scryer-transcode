@@ -323,7 +323,7 @@ async fn a_worker_waits_for_its_enrolment_and_enrols_over_the_channel() {
     let status = tray.until(WorkerState::Ready).await;
     assert!(status.connected && status.link_error.is_none() && status.problems.is_empty());
     let told = status.core.expect("the core dialled");
-    assert_eq!((told.address, told.link), (good.address.clone(), Some(ProtocolRange::OURS)));
+    assert_eq!((told.address, told.link), (good.address.to_string(), Some(ProtocolRange::OURS)));
     match tray.ask(Request::Status).await {
         Message::Status { status } => assert_eq!(status.state, WorkerState::Ready),
         other => panic!("no status: {other:?}"),
@@ -382,7 +382,7 @@ async fn one_enrolment_runs_at_a_time_and_a_stop_answers_it() {
     fake_ffmpeg(&dir);
     // Takes the connection and never says a word.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let text = Enrolment { address: silent.local_addr().unwrap().to_string(), fingerprint: "ab".repeat(32), token: "synthetic-token".into() }.encode();
+    let text = Enrolment { address: silent.local_addr().unwrap().into(), fingerprint: "ab".repeat(32), token: "synthetic-token".into() }.encode();
     let mut tray = Tray::greeted(&dir, &[]).await;
     let first = tray.send(enrol(text.clone())).await;
     assert_eq!(tray.refused(enrol(text)).await, plain(RefusalCode::EnrolmentUnderWay));

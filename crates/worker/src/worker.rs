@@ -47,6 +47,7 @@ use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PREVIE
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
+use scryer_transcode_link::carrier;
 use scryer_transcode_link::checkin::{
     self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, StatusSeq,
     WriteFailure, WriteTest,
@@ -54,7 +55,7 @@ use scryer_transcode_link::checkin::{
 use scryer_transcode_link::chunks::Resume;
 use scryer_transcode_link::control::RefusalCode;
 use scryer_transcode_link::crc64;
-use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::enrol::{CoreAddress, Enrolment, Scheme, WebAddress};
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::kept::KeptSource;
@@ -76,7 +77,6 @@ use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch
 use scryer_transcode_run::stderr::{LineCut, read_log};
 use scryer_transcode_run::supervise::{Supervision, Work, supervise_within};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -146,6 +146,7 @@ impl std::error::Error for StartFailure {}
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
 use crate::client::{Block, Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
+use crate::dial;
 use crate::fsx::{check_owned_dir, check_private_dir, private_dir, work_dir, write_private};
 use crate::guard::{self, PassContext};
 use crate::logging::Logger;
@@ -1062,8 +1063,8 @@ impl Worker {
             let is_asked = asked.is_some();
             let (addr, pin, presents) = match (asked, &pending, &core) {
                 // Used for this one dial, and gone with it.
-                (Some(given), ..) => given.into_dial(self.cfg.core.as_deref()),
-                (None, Some(given), _) => given.clone().into_dial(self.cfg.core.as_deref()),
+                (Some(given), ..) => given.into_dial(self.cfg.core.as_ref()),
+                (None, Some(given), _) => given.clone().into_dial(self.cfg.core.as_ref()),
                 (None, None, Some((public, addr))) => (self.cfg.core.as_ref().unwrap_or(addr).clone(), CorePin::Key(public.clone()), Presents::Key),
                 (None, None, None) if controlled => {
                     self.control.enter(Phase::NotEnrolled);
@@ -1248,11 +1249,39 @@ impl Worker {
 
     /// One connection. `Ok(Some(up))` when a session ran, with how long the
     /// connection was up; `Ok(None)` when the dial ended at shutdown.
-    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>> {
-        let t = &self.cfg.timeouts;
-        let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
-        let _ = tcp.set_nodelay(true);
-        self.connect(tcp, id, pin, presents).await
+    async fn dial(self: &Arc<Self>, addr: &CoreAddress, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>> {
+        let limit = self.cfg.timeouts.connect;
+        match addr {
+            CoreAddress::Tcp(a) => self.connect(dial::tcp(a.as_str(), limit).await?, id, pin, presents).await,
+            CoreAddress::Web(a) => {
+                let tcp = dial::tcp((a.host(), a.port()), limit).await?;
+                match a.scheme() {
+                    Scheme::Http => self.over_web(tcp, a, id, pin, presents).await,
+                    Scheme::Https => self.over_web(dial::tls(tcp, a.host(), limit).await?, a, id, pin, presents).await,
+                }
+            }
+        }
+    }
+
+    /// One connection inside a WebSocket at the core's web address, on `io`.
+    /// What went wrong with the WebSocket itself is told with its own code.
+    async fn over_web<S>(self: &Arc<Self>, io: S, to: &WebAddress, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let carrier = dial::within(self.cfg.timeouts.connect, "the upgrade at the web address", carrier::open(io, to)).await?;
+        let end = carrier.end();
+        let r = self.connect(carrier, id, pin, presents).await;
+        let Some(fault) = end.fault().filter(|f| f.kind() != ErrorKind::Io) else { return r };
+        match r {
+            // HTTP/2 only says that its transport failed.
+            Err(e) if control::kind_of(&e) == ErrorKind::Io && e.downcast_ref::<StartFailure>().is_none() => Err(fault.clone().into()),
+            r => {
+                let fields = vec![("code".into(), fault.code().into())];
+                self.log.with(Level::Warn, "worker::link", format!("the WebSocket failed: {}", fault.detail()), fields);
+                r
+            }
+        }
     }
 
     /// The handshake and one session on `io`. An enrolment (the address and

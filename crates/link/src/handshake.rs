@@ -335,6 +335,10 @@ async fn client_inner<S: AsyncRead + AsyncWrite + Unpin>(
                 | ErrorKind::Protocol
                 | ErrorKind::Timeout
                 | ErrorKind::Io
+                | ErrorKind::UpgradeRefused
+                | ErrorKind::Subprotocol
+                | ErrorKind::Tls
+                | ErrorKind::TlsCertificate
                 | ErrorKind::PushJsonTooLarge
                 | ErrorKind::PushAttachmentTooLarge
                 | ErrorKind::PushMalformed

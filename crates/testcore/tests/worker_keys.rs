@@ -49,7 +49,7 @@ async fn worker(core: &TestCore, dir: &Path, optical: bool) -> (CancellationToke
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), dir.join("missing-ffmpeg"));
     cfg.optical.reading = scryer_transcode_worker::config::DiscReading::of(Some(optical));
     cfg.optical.fake = Some(slot);
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.enrol = Some(core.enrolment());
     let stop = CancellationToken::new();
     let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();

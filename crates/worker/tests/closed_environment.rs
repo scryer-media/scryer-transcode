@@ -46,7 +46,7 @@ fn the_worker_starts_with_no_environment_in_a_read_only_folder() {
         // A core that is only a listener: the worker's first connection
         // shows it got through start-up.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        let address = listener.local_addr().unwrap().into();
         let enrol = base.join("enrol");
         std::fs::write(&enrol, Enrolment { address, fingerprint: "ab".repeat(32), token: "closed-test".into() }.encode()).unwrap();
 

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use scryer_transcode_link::checkin::FfmpegSource;
+use scryer_transcode_link::enrol::CoreAddress;
 use scryer_transcode_link::log::{BATCH_DELAY, Level};
 use scryer_transcode_link::version::Distribution;
 
@@ -295,7 +296,7 @@ pub struct WorkerConfig {
     /// Set by the all-in-one image's entry point.
     pub launcher_image: bool,
     /// The core address; when unset, the one saved at enrolment.
-    pub core: Option<String>,
+    pub core: Option<CoreAddress>,
     /// The enrolment string, taken once.
     pub enrol: Option<String>,
     /// RAM for one job's source cache, in 64 KiB units beyond the pinned

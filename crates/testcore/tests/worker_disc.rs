@@ -265,7 +265,7 @@ async fn run(case: Case, gate: Arc<Barrier>) {
     let held = FakeGate { path: FIRST.into(), reached: Arc::new(Notify::new()), open: Arc::new(Notify::new()) };
     cfg.optical.fake_readers = case.readers(&held);
     cfg.scratch_floor_bytes = 0;
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.enrol = Some(core.enrolment());
     let stop = CancellationToken::new();
     let worker = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();
@@ -622,7 +622,7 @@ impl Bench {
         cfg.optical.fake_readers = Some(vec![FakeReader::new(ReaderKind::FreeMkv), FakeReader::new(ReaderKind::MakeMkv)]);
         cfg.optical.fake_title_reader = Some(MakeMkv { executable: dir.join("never-started"), home: None, stated_registered: true, keyed: KeyHome::default() });
         cfg.scratch_floor_bytes = 0;
-        cfg.core = Some(core.addr.to_string());
+        cfg.core = Some(core.addr.into());
         cfg.enrol = Some(core.enrolment());
         set(&mut cfg);
         let stop = CancellationToken::new();

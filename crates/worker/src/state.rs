@@ -1,5 +1,6 @@
 //! The worker's state folder (private): `worker.key` (the ML-DSA-87 seed)
-//! and the enrolment: the core's address, the core key pinned at enrolment
+//! and the enrolment: the core's address (either form of
+//! [`CoreAddress`], as its text), the core key pinned at enrolment
 //! and `enrol.mac`. The one-time enrolment token is never written anywhere;
 //! `enrol.mac` is a BLAKE3 keyed hash of the enrolment string under a key
 //! derived from the worker's seed, kept so a later start can tell the
@@ -28,6 +29,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{anyhow, bail};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::crypto::{hex, secret_eq, unhex};
+use scryer_transcode_link::enrol::CoreAddress;
 use scryer_transcode_link::park::{ParkReason, ParkReport};
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +47,7 @@ struct CoreFile {
 }
 
 /// A pinned core key and the address it was reached at.
-pub type PinnedCore = (Vec<u8>, String);
+pub type PinnedCore = (Vec<u8>, CoreAddress);
 
 pub struct Saved {
     pub id: Identity,
@@ -120,11 +122,15 @@ pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
         Some(t) => {
             let f: CoreFile = serde_json::from_str(&t).map_err(|_| anyhow!("{CORE_FILE} is not an enrolment"))?;
             let public = unhex(&f.core_pub).ok_or_else(|| anyhow!("{CORE_FILE} holds no core key"))?;
-            (Some((public, f.addr)), Some(f.enrol_mac))
+            (Some((public, address_in(CORE_FILE, &f.addr)?)), Some(f.enrol_mac))
         }
         None => load_older_layout(dir)?,
     };
     Ok(Some(Saved { id: Identity::from_seed(seed), core, enrol_mac }))
+}
+
+fn address_in(file: &str, text: &str) -> anyhow::Result<CoreAddress> {
+    text.parse().map_err(|_| anyhow!("{file} holds no core address"))
 }
 
 /// The enrolment as builds before `core.json` wrote it: three files, with
@@ -134,8 +140,8 @@ fn load_older_layout(dir: &Path) -> anyhow::Result<(Option<PinnedCore>, Option<S
         None => None,
         Some(p) => {
             let public = unhex(p.trim()).ok_or_else(|| anyhow!("core.pub is not a key"))?;
-            let addr = read_optional(&dir.join("core.addr"))?.ok_or_else(|| anyhow!("core.pub without core.addr"))?.trim().to_string();
-            Some((public, addr))
+            let addr = read_optional(&dir.join("core.addr"))?.ok_or_else(|| anyhow!("core.pub without core.addr"))?;
+            Some((public, address_in("core.addr", addr.trim())?))
         }
     };
     let enrol_mac = match &core {
@@ -165,7 +171,8 @@ pub fn load_or_make(dir: &Path) -> anyhow::Result<Saved> {
     Ok(Saved { id, core: None, enrol_mac: None })
 }
 
-pub fn save_core(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &str) -> anyhow::Result<()> {
+pub fn save_core(dir: &Path, core_public: &[u8], addr: &CoreAddress, enrol_mac: &str) -> anyhow::Result<()> {
+    let addr = &addr.to_string();
     make_state_dir(dir)?;
     let unit = CoreFile { addr: addr.to_string(), core_pub: hex(core_public), enrol_mac: enrol_mac.to_string() };
     write_private(&dir.join(CORE_FILE), &serde_json::to_vec(&unit)?)?;
@@ -401,6 +408,10 @@ mod tests {
     use super::*;
     use crate::testutil::temp;
 
+    fn at(text: &str) -> CoreAddress {
+        text.parse().unwrap()
+    }
+
     /// A key written before the first dial loads as "key, not enrolled".
     #[test]
     fn a_key_saved_before_enrolment_loads_without_a_core() {
@@ -414,9 +425,9 @@ mod tests {
         assert_eq!(mac, enrol_mac(&id, "the string"), "surrounding space is not part of the string");
         assert_ne!(mac, enrol_mac(&id, "another string"));
         assert_ne!(mac, enrol_mac(&Identity::generate(), "the string"), "keyed by the worker");
-        save_core(&dir, b"core key", "127.0.0.1:1", &mac).unwrap();
+        save_core(&dir, b"core key", &at("127.0.0.1:1"), &mac).unwrap();
         let s = load(&dir).unwrap().unwrap();
-        assert_eq!(s.core, Some((b"core key".to_vec(), "127.0.0.1:1".to_string())));
+        assert_eq!(s.core, Some((b"core key".to_vec(), at("127.0.0.1:1"))));
         assert!(s.enrolled_with(&mac) && !s.enrolled_with(&enrol_mac(&id, "another string")));
         std::fs::write(dir.join("worker.key"), "zz").unwrap();
         assert!(load(&dir).is_err());
@@ -430,21 +441,21 @@ mod tests {
     fn a_crash_while_saving_an_enrolment_loads_the_old_or_the_new_one_whole() {
         let d = temp("state-crash");
         let id = Identity::generate();
-        let old = (b"old core key".to_vec(), "127.0.0.1:1".to_string(), "old-mac".to_string());
-        let new = (b"new core key".to_vec(), "127.0.0.2:2".to_string(), "new-mac".to_string());
+        let old = (b"old core key".to_vec(), at("127.0.0.1:1"), "old-mac".to_string());
+        let new = (b"new core key".to_vec(), at("https://media.example/scryer"), "new-mac".to_string());
         let loaded = |dir: &Path| {
             let s = load(dir).unwrap().unwrap();
             let (public, addr) = s.core.unwrap();
             (public, addr, s.enrol_mac.unwrap())
         };
-        let new_unit = || serde_json::to_vec(&CoreFile { addr: new.1.clone(), core_pub: hex(&new.0), enrol_mac: new.2.clone() }).unwrap();
+        let new_unit = || serde_json::to_vec(&CoreFile { addr: new.1.to_string(), core_pub: hex(&new.0), enrol_mac: new.2.clone() }).unwrap();
         for this_build in [false, true] {
             let dir = d.join(format!("start-{this_build}"));
             save_key(&dir, &id).unwrap();
             if this_build {
                 save_core(&dir, &old.0, &old.1, &old.2).unwrap();
             } else {
-                write_older_layout(&dir, &old.0, &old.1, &old.2).unwrap();
+                write_older_layout(&dir, &old.0, &old.1.to_string(), &old.2).unwrap();
             }
             assert_eq!(loaded(&dir), old);
             // Stopped with the new unit only in its temporary file.
@@ -453,7 +464,9 @@ mod tests {
             // The rename done; the older files then replaced one by one.
             write_private(&dir.join(CORE_FILE), &new_unit()).unwrap();
             assert_eq!(loaded(&dir), new, "after the rename: the new enrolment");
-            for (file, value) in [("core.addr", new.1.as_bytes().to_vec()), ("enrol.mac", new.2.as_bytes().to_vec()), ("core.pub", hex(&new.0).into_bytes())] {
+            for (file, value) in
+                [("core.addr", new.1.to_string().into_bytes()), ("enrol.mac", new.2.as_bytes().to_vec()), ("core.pub", hex(&new.0).into_bytes())]
+            {
                 write_private(&dir.join(file), &value).unwrap();
                 assert_eq!(loaded(&dir), new, "after {file}");
             }

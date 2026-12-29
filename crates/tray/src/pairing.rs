@@ -22,7 +22,7 @@ use std::time::Duration;
 use reqwest::{Client, Url};
 use scryer_transcode_link::control::SecretText;
 use scryer_transcode_link::crypto::{hex, unhex};
-use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::enrol::{Enrolment, WebAddress};
 use scryer_transcode_link::pairing::{Code, Kind, PAIRING_PROTOCOL, code, commitment};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -351,6 +351,11 @@ struct StartOut<'a> {
     version: &'a str,
     worker_key: String,
     commitment: String,
+    /// The web address this call goes to, which the worker can dial for the
+    /// link too: the enrolment may name it. Says so by being there; a Scryer
+    /// from before it passes over it and names a port for the link instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -551,17 +556,19 @@ async fn pair(ask: &Ask, rests: Rests, check: fn(&Url) -> Check, board: &Board) 
 async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, check: fn(&Url) -> Check, board: &Board) -> Result<Round, Refused> {
     let mut nonce = Zeroizing::new([0u8; 32]);
     aws_lc_rs::rand::fill(nonce.as_mut_slice()).map_err(|_| Refused::System)?;
-    let start = StartOut {
+    let mut start = StartOut {
         protocol: PAIRING_PROTOCOL,
         name: short(&ask.name),
         platform: PLATFORM,
         version: env!("CARGO_PKG_VERSION"),
         worker_key: hex(&ask.worker_key),
         commitment: hex(&commitment(Kind::TranscodeWorker, &ask.worker_key, &nonce)),
+        web_address: None,
     };
     let mut answer = Err(Miss::NoConnection);
     let mut on = None;
     for base in bases.iter() {
+        start.web_address = shown(base).parse::<WebAddress>().ok().map(|a| a.to_string());
         answer = call::<StartIn>(client, endpoint(base, &[]).ok_or(Refused::NotScryer)?, &start, ANSWER).await;
         on = Some(base.clone());
         // Only where nothing took the connection is the other scheme tried.

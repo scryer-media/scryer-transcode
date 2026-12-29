@@ -211,7 +211,7 @@ async fn rig(dir: &std::path::Path) -> Rig {
     cfg.scratch_floor_bytes = 0;
     cfg.nice = false;
     cfg.intervals.heartbeat = Duration::from_millis(200);
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.enrol = Some(core.enrolment());
     let stop = CancellationToken::new();
     let worker: Arc<Worker> = Worker::new(cfg, Logger::quiet(), stop.clone()).await.unwrap();

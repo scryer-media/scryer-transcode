@@ -115,11 +115,12 @@ impl Control {
         });
     }
 
-    pub(super) fn dialling(&self, address: &str) {
+    pub(super) fn dialling(&self, address: &CoreAddress) {
+        let address = address.to_string();
         self.tell(|t| {
             t.phase = Phase::Dialling;
             if t.core.as_ref().is_none_or(|c| c.address != address) {
-                t.core = Some(CoreFacts { address: address.into(), link: None });
+                t.core = Some(CoreFacts { address, link: None });
             }
         });
     }
@@ -213,7 +214,7 @@ impl Drop for HeldToken {
 /// An enrolment string to dial with.
 #[derive(Clone)]
 pub(super) struct Given {
-    address: String,
+    address: CoreAddress,
     fingerprint: String,
     token: Arc<HeldToken>,
     /// The keyed hash of the whole string ([`state::enrol_mac`]).
@@ -229,8 +230,8 @@ impl Given {
 
     /// The address to dial, the core to find there and what to show it.
     /// `core` is the address the operator set, which wins over the string's.
-    pub(super) fn into_dial(self, core: Option<&str>) -> (String, CorePin, Presents) {
-        let address = core.map_or(self.address, str::to_string);
+    pub(super) fn into_dial(self, core: Option<&CoreAddress>) -> (CoreAddress, CorePin, Presents) {
+        let address = core.cloned().unwrap_or(self.address);
         (address.clone(), CorePin::Fingerprint(self.fingerprint), Presents::Enrolment { token: self.token, address, mac: self.mac })
     }
 }
@@ -244,7 +245,7 @@ pub(super) enum Presents {
     Started,
     Enrolment {
         token: Arc<HeldToken>,
-        address: String,
+        address: CoreAddress,
         mac: String,
     },
 }
@@ -260,7 +261,7 @@ impl Presents {
 
     /// The token is used: let it go. The address and the hash to save the
     /// enrolment with.
-    pub(super) fn spent(self) -> Option<(String, String)> {
+    pub(super) fn spent(self) -> Option<(CoreAddress, String)> {
         match self {
             Self::Key | Self::Started => None,
             Self::Enrolment { address, mac, .. } => Some((address, mac)),

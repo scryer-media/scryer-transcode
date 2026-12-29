@@ -99,7 +99,7 @@ async fn start(core: &TestCore, dir: &Path, ffmpeg: PathBuf, field_scan: Duratio
 async fn start_bounded(core: &TestCore, dir: &Path, ffmpeg: PathBuf, field_scan: Duration, film_times: Duration) -> Running {
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 64;
     cfg.nice = false;

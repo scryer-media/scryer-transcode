@@ -3,7 +3,7 @@
 //!
 //! It is built on the link crate's accepting-side API
 //! ([`scryer_transcode_link::accept`]): the accept loop and h2 limits come
-//! from [`serve`], every route is resolved through the worker's lease
+//! from [`serve_through`], every route is resolved through the worker's lease
 //! ([`Leases::authorize`]), uploads are assembled through the lease's block
 //! window and committed under it, and logs go through a per-worker
 //! [`LogIntake`]. It serves sources from memory with a CRC64-NVMe on every
@@ -22,15 +22,16 @@ use crate::chunk_store::{self, ChunkStore, Stored};
 use bytes::Bytes;
 use h2::server::SendResponse;
 use scryer_transcode_link::accept::{
-    Authorized, BoxFuture, Closer, Commit, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve, serve_one, take_worker_report,
+    Authorized, BoxFuture, Closer, Commit, Door, Handler, JobGrant, Leases, ServeLimits, UploadLimits, serve_one, serve_through, take_worker_report,
 };
 use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_UPLOAD_BLOCK, REASON_HEADER, RECEIVED_HEADER, Route, Target, UNIT, crc_header_value, parse_crc_header,
 };
 use scryer_transcode_link::body::{read_body, send_all};
+use scryer_transcode_link::carrier::{self, Carrier, SUBPROTOCOL};
 use scryer_transcode_link::checkin::{CheckIn, Heartbeat, JobState, MAX_CHECKIN, MAX_HEARTBEAT, ProblemCode, Status};
 use scryer_transcode_link::chunks::{AcceptedFile, CHUNK_HASH_HEADER, ReadId, parse_hash_header};
-use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::enrol::{CoreAddress, Enrolment, WebAddress};
 use scryer_transcode_link::handshake::{Accepted, ServerPolicy, WorkerRecord};
 use scryer_transcode_link::log::{LogIntake, MAX_BATCH_BYTES, Received};
 use scryer_transcode_link::mapped::{MappedSource, read_sample};
@@ -286,6 +287,9 @@ pub struct TestCore {
     shared: Arc<Shared>,
     policy: Arc<Policy>,
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
+    door: Arc<Door>,
+    /// Links that came in at a web address ([`TestCore::web`]).
+    web_links: Arc<AtomicU64>,
 }
 
 impl Drop for TestCore {
@@ -342,8 +346,39 @@ impl TestCore {
             busy_chunked: Default::default(),
         });
         let me = Arc::new(Identity::from_seed(*shared.identity.seed()));
-        tokio::spawn(serve(listener, me, policy.clone(), ServeLimits::default(), shared.clone()));
-        Ok(Self { addr, shared, policy, events: tokio::sync::Mutex::new(rx) })
+        let door = Arc::new(Door::new(ServeLimits::default()));
+        tokio::spawn(serve_through(listener, door.clone(), me, policy.clone(), shared.clone()));
+        Ok(Self { addr, shared, policy, events: tokio::sync::Mutex::new(rx), door, web_links: Default::default() })
+    }
+
+    /// Take links at a web address too, under the path `base` (empty, or
+    /// `/` and more): a WebSocket at the link's path with its subprotocol,
+    /// and 404 for anything else. Served as those of [`TestCore::addr`] are.
+    pub async fn web(&self, base: &str) -> std::io::Result<WebAddress> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let at: WebAddress =
+            format!("http://{}{base}", listener.local_addr()?).parse().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let path = at.link_path();
+        let (door, policy, shared, links) = (self.door.clone(), self.policy.clone(), self.shared.clone(), self.web_links.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, peer)) = listener.accept().await {
+                let _ = tcp.set_nodelay(true);
+                let (path, policy, shared, links) = (path.clone(), policy.clone(), shared.clone(), links.clone());
+                let Some(admitted) = door.admit() else { continue };
+                tokio::spawn(async move {
+                    let Ok(socket) = accept_link(tcp, &path).await else { return };
+                    links.fetch_add(1, Ordering::Relaxed);
+                    let me = Identity::from_seed(*shared.identity.seed());
+                    let _ = admitted.serve(Carrier::new(socket), &peer.to_string(), &me, &*policy, shared).await;
+                });
+            }
+        });
+        Ok(at)
+    }
+
+    /// How many links came in at a web address so far.
+    pub fn web_links(&self) -> u64 {
+        self.web_links.load(Ordering::Relaxed)
     }
 
     /// The fingerprint of this core's key.
@@ -365,7 +400,12 @@ impl TestCore {
 
     /// The enrolment string a worker takes once.
     pub fn enrolment(&self) -> String {
-        Enrolment { address: self.addr.to_string(), fingerprint: self.shared.identity.fingerprint(), token: self.policy.token.clone() }.encode()
+        self.enrolment_at(self.addr.into())
+    }
+
+    /// The same, leading to `address`.
+    pub fn enrolment_at(&self, address: CoreAddress) -> String {
+        Enrolment { address, fingerprint: self.shared.identity.fingerprint(), token: self.policy.token.clone() }.encode()
     }
 
     pub fn add_source(&self, handle: &str, data: Bytes) {
@@ -1237,6 +1277,26 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             Err(e) => refuse(&mut respond, &e),
         },
     }
+}
+
+/// The core's side of the upgrade.
+async fn accept_link(
+    tcp: tokio::net::TcpStream,
+    path: &str,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    let offered = http::header::SEC_WEBSOCKET_PROTOCOL;
+    #[allow(clippy::result_large_err)]
+    let judge = |asked: &Request, mut answer: Response| {
+        if asked.uri().path() != path || asked.headers().get(&offered).is_none_or(|p| p != SUBPROTOCOL) {
+            let mut no = ErrorResponse::new(None);
+            *no.status_mut() = http::StatusCode::NOT_FOUND;
+            return Err(no);
+        }
+        answer.headers_mut().insert(&offered, http::HeaderValue::from_static(SUBPROTOCOL));
+        Ok(answer)
+    };
+    tokio_tungstenite::accept_hdr_async_with_config(tcp, judge, Some(carrier::config())).await
 }
 
 #[cfg(test)]
