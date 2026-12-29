@@ -48,6 +48,11 @@ dvdcss_t scryer_dvdcss_open( const char *target, int *error )
     forget_error();
     dvdcss = dvdcss_open( target );
     *error = dvdcss ? 0 : last_error();
+    /* The library allocates itself without clearing, and sets no title key
+     * until one is taken: a read before that would descramble with whatever
+     * the memory held. No key is all zeros, as the library itself has it. */
+    if( dvdcss )
+        memset( dvdcss->css.p_title_key, 0, sizeof( dvdcss->css.p_title_key ) );
     return dvdcss;
 }
 
@@ -90,5 +95,9 @@ int scryer_dvdcss_seek_key( dvdcss_t dvdcss, int block, int budget )
     dvdcss->pf_read = bounded_read;
     at = dvdcss_seek( dvdcss, block, DVDCSS_SEEK_KEY );
     dvdcss->pf_read = searched_read;
+    /* A title whose key was not found is not read with the key of the one
+     * before it: its scrambled sectors come as they are. */
+    if( at < 0 )
+        memset( dvdcss->css.p_title_key, 0, sizeof( dvdcss->css.p_title_key ) );
     return at;
 }
