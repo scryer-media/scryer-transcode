@@ -3,7 +3,8 @@
 #
 #   container/archive.sh --version VERSION --target TARGET --worker FILE
 #                        --helper FILE [--makemkv-helper FILE]
-#                        --notices FILE --out DIR [--ffmpeg-from DIR]
+#                        --notices FILE --key-files DIR --out DIR
+#                        [--ffmpeg-from DIR]
 #
 # TARGET is the worker's Rust target. Writes
 # DIR/scryer-transcode-worker-VERSION-TARGET.tar.gz, which holds one folder of
@@ -12,6 +13,9 @@
 #   scryer-transcode-worker    the worker (.exe for Windows)
 #   scryer-optical-freemkv     its FreeMKV helper (.exe for Windows)
 #   scryer-optical-makemkv     Linux only: its MakeMKV helper
+#   findvuk-keydb.cfg          FindVUK's community key file, which the worker
+#                              gives its FreeMKV helper after the operator's
+#   findvuk-keydb.txt          its source, date and BLAKE3
 #   LICENSE                    the worker's licence
 #   THIRD-PARTY-NOTICES.txt    --notices, the helpers' crates' licences
 #   ffmpeg/                    Scryer's ffmpeg release for the platform, whole:
@@ -24,6 +28,8 @@
 # any of its checks ends this with no archive written, and there is no option
 # to pack another. --ffmpeg-from takes the ffmpeg release's files from a
 # folder instead of downloading them; every check still runs.
+#
+# --key-files is the folder findvuk-fetch.sh wrote.
 #
 # --makemkv-helper is needed for Linux and refused for the others, whose
 # worker is its own MakeMKV helper. It is linked to glibc (makemkv-helper.sh),
@@ -48,6 +54,7 @@ worker=
 helper=
 makemkv_helper=
 notices=
+keys=
 out=
 from=
 
@@ -59,6 +66,7 @@ while [ $# -gt 0 ]; do
         --helper) helper=$2; shift 2 ;;
         --makemkv-helper) makemkv_helper=$2; shift 2 ;;
         --notices) notices=$2; shift 2 ;;
+        --key-files) keys=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --ffmpeg-from) from=$2; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -79,7 +87,7 @@ case "$target" in
     aarch64-pc-windows-msvc) build='' exe=.exe ;;
     *) echo "unsupported target: $target" >&2; exit 2 ;;
 esac
-for f in "$worker" "$helper" "$notices"; do
+for f in "$worker" "$helper" "$notices" "$keys/findvuk-keydb.cfg" "$keys/findvuk-keydb.txt"; do
     [ -s "$f" ] || { echo "no file, or an empty one, at '$f'" >&2; exit 1; }
 done
 if [ -n "$machine" ]; then
@@ -100,6 +108,7 @@ cp "$helper" "$dir/scryer-optical-freemkv$exe"
 [ -z "$machine" ] || cp "$makemkv_helper" "$dir/scryer-optical-makemkv"
 cp "$here/../LICENSE" "$dir/LICENSE"
 cp "$notices" "$dir/THIRD-PARTY-NOTICES.txt"
+cp "$keys/findvuk-keydb.cfg" "$keys/findvuk-keydb.txt" "$dir/"
 
 if [ -n "$build" ]; then
     set -- --target "$build" --out "$dir/ffmpeg"

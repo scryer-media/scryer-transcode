@@ -321,6 +321,9 @@ pub const MAX_DISC_FILES: usize = 100_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReaderKind {
+    /// libdvdcss, which a worker has built in: DVDs only, no key file and no
+    /// registration.
+    DvdCss,
     FreeMkv,
     MakeMkv,
     #[serde(other)]
@@ -380,8 +383,20 @@ pub struct DiscFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscRead {
+    /// The readers to try, these and no others, in this order. One that the
+    /// worker's check-in does not name must not be here. FreeMKV or MakeMKV
+    /// alone, or both in either order; of a DVD libdvdcss may come before
+    /// them, or be the only one. Each is named once.
     pub readers: Vec<ReaderKind>,
     pub files: Vec<DiscFile>,
+}
+
+impl DiscRead {
+    /// Whether the files are a DVD's, all of them.
+    fn is_dvd(&self) -> bool {
+        let of_a_dvd = |file: &DiscFile| file.path.split_once('/').is_some_and(|(top, _)| top.eq_ignore_ascii_case("VIDEO_TS"));
+        !self.files.is_empty() && self.files.iter().all(of_a_dvd)
+    }
 }
 
 /// The most titles one [`TitleRead`] names.
@@ -1974,7 +1989,18 @@ impl PassSpec {
             return no(codes::SPEC, "disc and preview passes have fixed outputs");
         }
         if let Some(read) = &self.disc_read {
-            if !matches!(read.readers.as_slice(), [ReaderKind::FreeMkv] | [ReaderKind::MakeMkv] | [ReaderKind::FreeMkv, ReaderKind::MakeMkv]) {
+            let (dvd_css, others) = match read.readers.as_slice() {
+                [ReaderKind::DvdCss, others @ ..] => (true, others),
+                others => (false, others),
+            };
+            let in_order = match others {
+                [ReaderKind::FreeMkv] | [ReaderKind::MakeMkv] => true,
+                [ReaderKind::FreeMkv, ReaderKind::MakeMkv] | [ReaderKind::MakeMkv, ReaderKind::FreeMkv] => true,
+                [] => dvd_css,
+                _ => false,
+            };
+            // It reads DVDs and nothing else.
+            if !in_order || dvd_css && !read.is_dvd() {
                 return no(codes::SPEC, "invalid optical reader order");
             }
             if read.files.is_empty() || read.files.len() > MAX_DISC_FILES {

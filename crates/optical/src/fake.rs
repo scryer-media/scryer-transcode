@@ -20,8 +20,9 @@ use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKi
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::reader::dvdcss::GaveWay;
 use crate::reader::image::{IMAGE, Stopped, unpack};
-use crate::reader::{Copied, Copy, DriveTarget, FileResult, Finished, ListedFile, ReaderAdapter, ReaderEvent, Suspect};
+use crate::reader::{Cause, Copied, Copy, DriveTarget, FileResult, Finished, ListedFile, ReaderAdapter, ReaderEvent, Suspect};
 use crate::volume::Tree;
 use crate::{DiscFolder, DriveBackend, Unread};
 
@@ -156,7 +157,7 @@ impl DriveBackend for Fake {
 
     fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, Unread> {
         drop(self.acquire(drive, generation)?);
-        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0, listed: Vec::new() })
+        Ok(DriveTarget { drive: ID.into(), generation, device: self.root.clone(), generic: None, listed_bytes: 0, listed: Vec::new(), image: None })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {
@@ -215,6 +216,9 @@ pub struct FakeFaults {
     /// End at once with this, writing nothing (a reader that cannot open
     /// the disc or lacks its keys).
     pub refuse: Option<PassEnd>,
+    /// Leave the disc to the next reader for this, as libdvdcss does: at
+    /// once, or with `image` once half the image is written.
+    pub gives_way: Option<GaveWay>,
     /// End with this just before copying this file.
     pub end_before: Option<(String, PassEnd)>,
     /// Zero-fill this many leading bytes of a file and report them.
@@ -254,7 +258,7 @@ pub struct FakeFaults {
     pub lower_case: bool,
     /// Write one image of the disc and then take the files out of it, as
     /// MakeMKV does with a DVD. `paused` is then of the image, by what is
-    /// written of it; no other fault is.
+    /// written of it, and so is `gives_way`; no other fault is.
     pub image: bool,
 }
 
@@ -268,7 +272,9 @@ pub struct FakeGate {
 }
 
 /// The test reader: copies the synthetic disc's tree from the fake drive's
-/// folder. It is the only reader adapter there is.
+/// folder. It is the only reader adapter there is. One of
+/// [`ReaderKind::DvdCss`] reads DVDs only and goes on with the image it is
+/// given the start of, as the real one does.
 #[derive(Debug, Clone)]
 pub struct FakeReader {
     pub kind: ReaderKind,
@@ -279,11 +285,21 @@ pub struct FakeReader {
     pub script: Vec<FakeFaults>,
     /// How many copies were started.
     pub runs: Arc<AtomicU64>,
+    /// Of each copy that writes an image, how much of it was there already.
+    pub went_on_from: Arc<Mutex<Vec<u64>>>,
 }
 
 impl FakeReader {
     pub fn new(kind: ReaderKind) -> Self {
-        Self { kind, ready: true, missing: ReaderMissing::None, faults: FakeFaults::default(), script: Vec::new(), runs: Arc::default() }
+        Self {
+            kind,
+            ready: true,
+            missing: ReaderMissing::None,
+            faults: FakeFaults::default(),
+            script: Vec::new(),
+            runs: Arc::default(),
+            went_on_from: Arc::default(),
+        }
     }
 }
 
@@ -306,7 +322,8 @@ impl ReaderAdapter for FakeReader {
 
     fn reads(&self, format: DiscFormat) -> bool {
         match format {
-            DiscFormat::BluRay | DiscFormat::Uhd | DiscFormat::Dvd => true,
+            DiscFormat::BluRay | DiscFormat::Uhd => self.kind != ReaderKind::DvdCss,
+            DiscFormat::Dvd => true,
             DiscFormat::Unknown => false,
         }
     }
@@ -323,17 +340,38 @@ impl ReaderAdapter for FakeReader {
         self.faults.image.then_some(IMAGE)
     }
 
+    fn resumes(&self) -> bool {
+        self.kind == ReaderKind::DvdCss
+    }
+
     fn copy(&self, drive: &DriveTarget, into: &Path, events: crate::reader::EventSender, cancel: CancellationToken) -> Copy {
         let run = self.runs.fetch_add(1, Ordering::SeqCst);
         let faults = usize::try_from(run).ok().and_then(|run| self.script.get(run)).unwrap_or(&self.faults).clone();
         let (root, into) = (drive.device.clone(), into.to_owned());
-        Box::pin(async move { copy_tree(root, into, faults, events, cancel).await.unwrap_or_else(Copied::ended) })
+        let image = ImageCopy { at: drive.image.clone().unwrap_or_else(|| into.join(IMAGE)), went_on_from: self.went_on_from.clone() };
+        Box::pin(async move { copy_tree(root, into, image, faults, events, cancel).await.unwrap_or_else(Copied::ended) })
     }
 }
 
-async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: crate::reader::EventSender, cancel: CancellationToken) -> Result<Copied, PassEnd> {
+/// Where a copy writes its image, and [`FakeReader::went_on_from`].
+struct ImageCopy {
+    at: PathBuf,
+    went_on_from: Arc<Mutex<Vec<u64>>>,
+}
+
+async fn copy_tree(
+    root: PathBuf,
+    into: PathBuf,
+    image: ImageCopy,
+    faults: FakeFaults,
+    events: crate::reader::EventSender,
+    cancel: CancellationToken,
+) -> Result<Copied, PassEnd> {
     if let Some(end) = faults.refuse {
         return Ok(Copied::ended(end));
+    }
+    if let Some(why) = faults.gives_way.filter(|_| !faults.image) {
+        return Ok(Copied::because(why.end(), Cause::GaveWay(why)));
     }
     let tree = root.clone();
     let mut files = tokio::task::spawn_blocking(move || walk(&tree)).await.map_err(|_| PassEnd::PassWorkerError)??;
@@ -341,7 +379,7 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
     let total = files.iter().map(|(_, length)| length).sum::<u64>();
     if faults.image {
         let on = tokio::runtime::Handle::current();
-        let copied = tokio::task::spawn_blocking(move || copy_image(&root, &into, files, faults.paused, &events, &cancel, &on));
+        let copied = tokio::task::spawn_blocking(move || copy_image(&root, &into, &image, files, &faults, &events, &cancel, &on));
         return copied.await.map_err(|_| PassEnd::PassWorkerError)?;
     }
     let mut done = 0;
@@ -454,13 +492,15 @@ fn pause(paused: &Cell<Option<(u64, FakeGate)>>, n: u64, stop: &CancellationToke
     }
 }
 
-/// Write the disc's `files` as one image, from its start on, and take them
-/// out of it.
+/// Write the disc's `files` as one image, from where the one that is there
+/// ends on, and take them out of it.
+#[allow(clippy::too_many_arguments)]
 fn copy_image(
     root: &Path,
     into: &Path,
+    image: &ImageCopy,
     files: Vec<(String, u64)>,
-    paused: Option<(u64, FakeGate)>,
+    faults: &FakeFaults,
     events: &crate::reader::EventSender,
     stop: &CancellationToken,
     on: &tokio::runtime::Handle,
@@ -470,10 +510,13 @@ fn copy_image(
     let bytes: Vec<_> = files.iter().map(|(path, _)| fs::read(root.join(path)).map(|b| (path.as_str(), b))).collect::<Result<_, _>>().map_err(failed)?;
     let disc = crate::iso_fixture::iso(&bytes);
     drop(bytes);
-    let (image, paused, mut written) = (into.join(IMAGE), Cell::new(paused), 0);
+    let paused = Cell::new(faults.paused.clone());
     fs::create_dir_all(into).map_err(failed)?;
-    let mut output = fs::File::create_new(&image).map_err(failed)?;
-    for part in disc.chunks(128 * 1024) {
+    let mut output = fs::OpenOptions::new().append(true).create(true).open(&image.at).map_err(failed)?;
+    let mut written = output.metadata().map_err(failed)?.len();
+    image.went_on_from.lock().unwrap_or_else(|e| e.into_inner()).push(written);
+    let rest = usize::try_from(written).ok().and_then(|there| disc.get(there..)).ok_or(PassEnd::PassReaderFailed)?;
+    for part in rest.chunks(128 * 1024) {
         if stop.is_cancelled() {
             return Err(PassEnd::PassCancelled);
         }
@@ -481,10 +524,13 @@ fn copy_image(
         written += part.len() as u64;
         events.send(ReaderEvent::Progress { bytes_done: written.min(bytes_total), bytes_total });
         pause(&paused, written, stop, on);
+        if let Some(why) = faults.gives_way.filter(|_| written >= disc.len() as u64 / 2) {
+            return Ok(Copied::because(why.end(), Cause::GaveWay(why)));
+        }
     }
     drop(output);
     let listed: Vec<_> = files.into_iter().map(|(path, length)| ListedFile { path, length }).collect();
-    let files = unpack(&image, into, &listed, |_, _| {}, || stop.is_cancelled()).map_err(|stopped| match stopped {
+    let files = unpack(&image.at, into, &listed, |_, _| {}, || stop.is_cancelled()).map_err(|stopped| match stopped {
         Stopped::Cancelled => PassEnd::PassCancelled,
         Stopped::Fault(_) => PassEnd::PassReaderFailed,
     })?;

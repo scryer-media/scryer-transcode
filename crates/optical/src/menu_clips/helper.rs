@@ -27,10 +27,14 @@
 //! empty file.
 //!
 //! A DVD's menu files are read from the disc as they are. Many protected
-//! DVDs leave them clear. Where one is scrambled, the helper says how far
-//! into the disc it reaches, and is started again beside MakeMKV's image of
-//! that much ([`Overlaid`]): sector for sector the disc, decrypted. A drive
-//! may hand out scrambled sectors as they are, or refuse them
+//! DVDs leave them clear. Where one is scrambled, it is read through libdvdcss
+//! from there on (`super::descrambled`), which is part of this program and
+//! needs nothing else on the machine. Only where that does not descramble it,
+//! the helper says how far into the disc it reaches, and is started again
+//! beside MakeMKV's image of that much ([`Overlaid`]): sector for sector the
+//! disc, decrypted. This process, and libdvdcss with it, is done with the
+//! drive before MakeMKV is started. A drive may hand out scrambled sectors as
+//! they are, or refuse them
 //! ([`IoFaultKind::CopyProtected`](scryer_transcode_link::navigation_fault::IoFaultKind::CopyProtected)):
 //! either way the file is one to decrypt.
 //!
@@ -215,6 +219,7 @@ fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<cr
 
     use mediaprobe::DiscReader;
 
+    use super::descrambled::is_dvd;
     use super::device;
     use crate::decrypt::library::Mmbd;
     use crate::java_files;
@@ -246,13 +251,14 @@ fn fetch_to_folder(mut args: impl Iterator<Item = OsString>) -> Result<Option<cr
     };
     let libraries: Vec<PathBuf> = args.map(PathBuf::from).collect();
     let imaged = image.is_some();
-    let opened = device::open(&drive).and_then(|disc| {
+    let opened = device::open_descrambled(&drive).and_then(|(disc, dvd)| {
         let disc = Overlaid::new(disc, image)?;
         let given = disc.given.clone();
-        Tracked::new(disc).map(|(disc, span)| (disc, span, given))
+        Tracked::new(disc).map(|(disc, span)| (disc, span, given, dvd))
     });
-    let (disc, span, given) = opened.map_err(unreadable(NavigationFaultKind::DeviceNotOpened))?;
+    let (disc, span, given, dvd) = opened.map_err(unreadable(NavigationFaultKind::DeviceNotOpened))?;
     let disc = DiscReader::open(disc, 0).map_err(unreadable(NavigationFaultKind::FileSystemNotRead))?;
+    dvd.set(is_dvd(&disc));
     let open = || Mmbd::open(&libraries, &drive).inspect_err(|fault| eprintln!("the library did not open the disc: {fault:?}"));
     let out = Out { folder: &into, room: Cell::new(room), create: device::create, tell: &tell };
     let java = |disc: &RefCell<DiscReader<_>>| {
@@ -431,7 +437,7 @@ mod fetching {
     /// caller to close. `java` is given a Blu-ray's disc once that is known,
     /// before its clips are looked for, to copy what its Java menu needs.
     /// `open` is called at most once, for the first clip of a Blu-ray: a
-    /// DVD's menu is read as the disc has it. `span` is where `disc` was
+    /// DVD's menu is read as `disc` gives it. `span` is where `disc` was
     /// read, and `given` how much of that an image gave. `navigation_of` is
     /// the folder the disc's navigation is taken from, over `disc`: as the
     /// worker took it, for the fingerprint to be the same.
@@ -852,7 +858,9 @@ mod tests {
     use crate::device_folder::{Folder, Mounted};
     use crate::iso_fixture::iso;
     use crate::java_files::{self, JavaFiles};
+    use crate::linux_sectors::{Ask, Asking, Withheld};
     use crate::menu::read_menu;
+    use crate::menu_clips::descrambled::{self, stand::Does};
     use crate::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu, dvd_menu_disc, long_menu_clip, menu_clip, menu_disc, scrambled};
     use crate::reader::image::Tracked;
     use crate::tests::SCRAMBLED;
@@ -1169,8 +1177,13 @@ mod tests {
 
     /// [`drive_fetched`], the menu in `language`.
     fn asked_fetched(disc: &[u8], held: Option<&[u8]>, refuses: fn(&[u8]) -> Option<i32>, room: u64, language: Option<&str>) -> Fetched {
+        source_fetched(disc, Drive { disc: Cursor::new(disc.to_vec()), refuses }, held, room, language)
+    }
+
+    /// [`asked_fetched`], from `drive`, which has `disc` in it.
+    fn source_fetched<R: Read + Seek + 'static>(disc: &[u8], drive: R, held: Option<&[u8]>, room: u64, language: Option<&str>) -> Fetched {
         let print = fingerprint(disc);
-        let source = Overlaid::new(Drive { disc: Cursor::new(disc.to_vec()), refuses }, held.map(|held| Cursor::new(held.to_vec()))).unwrap();
+        let source = Overlaid::new(drive, held.map(|held| Cursor::new(held.to_vec()))).unwrap();
         let given = source.given.clone();
         let (source, span) = Tracked::new(source).unwrap();
         let never = || -> Result<Stand, OpenFault> { panic!("the library is for Blu-rays") };
@@ -1360,6 +1373,104 @@ mod tests {
         assert_eq!((first.file.as_deref(), first.offset), (Some(DISC_MENU), Some(0)));
         assert_eq!(first.io, Some(IoFault { kind: IoFaultKind::CopyProtected, code: Some(SCRAMBLED) }));
         assert_eq!(drive_fetched(&disc, Some(&clear[..end]), refuses, u64::MAX).0, Ok(dvd_files()));
+    }
+
+    type Refuses = fn(&[u8]) -> Option<i32>;
+
+    /// The menu of `disc` from a drive on Linux, where a scrambled sector
+    /// fails a read as any bad one does, and the drive answers `ask` why.
+    fn linux_fetched(disc: &[u8], held: Option<&[u8]>, ask: Ask<Drive<Refuses>>) -> Fetched {
+        let refuses: Refuses = |sector| is_scrambled(sector).then_some(libc::EIO);
+        source_fetched(disc, Asking::new(Drive { disc: Cursor::new(disc.to_vec()), refuses }, ask), held, u64::MAX, None)
+    }
+
+    /// The menu of the scrambled `disc`, whose library `does` that, from a
+    /// drive that hands scrambled sectors out or refuses them.
+    fn library_fetched(disc: &[u8], held: Option<&[u8]>, refuses: bool, does: Does) -> (Fetched, Rc<descrambled::stand::Asked>) {
+        let refusing: Refuses = |sector| is_scrambled(sector).then_some(libc::EIO);
+        let giving: Refuses = |_| None;
+        let drive = Drive { disc: Cursor::new(disc.to_vec()), refuses: if refuses { refusing } else { giving } };
+        let ask: Ask<Drive<Refuses>> = |drive, number, sector| {
+            sector.copy_from_slice(&drive.disc.get_ref()[number as usize * 2048..][..2048]);
+            if is_scrambled(sector) { Err(Withheld::CopyProtected) } else { Ok(()) }
+        };
+        let (drive, asked) = descrambled::stand::drive(Asking::new(drive, ask), disc, &dvd(<[u8]>::to_vec), does);
+        (source_fetched(disc, drive, held, u64::MAX, None), asked)
+    }
+
+    #[test]
+    fn a_dvds_scrambled_menu_is_read_through_the_library_and_needs_no_image() {
+        let disc = dvd(scrambled);
+        let menu = disc.windows(dvd_menu(100).len()).position(|w| w == scrambled(&dvd_menu(100))).unwrap() / 2048;
+        for refuses in [false, true] {
+            let ((clips, told), asked) = library_fetched(&disc, None, refuses, Does::Right);
+            assert_eq!(clips, Ok(dvd_files()), "{refuses}");
+            assert_eq!(why(&told), None);
+            assert!(told.iter().all(|told| !matches!(told, Told::Clip(clip) if clip.from_image > 0)));
+            // Once, and with the key of the title set's menu.
+            assert_eq!((asked.opened.get(), &*asked.keys.borrow()), (1, &vec![menu as u64]));
+        }
+    }
+
+    #[test]
+    fn a_dvds_clear_menu_does_not_come_to_the_library() {
+        let ((clips, _), asked) = library_fetched(&dvd(<[u8]>::to_vec), None, false, Does::Right);
+        assert_eq!((clips, asked.opened.get()), (Ok(dvd_files()), 0));
+    }
+
+    /// The end and the fault are those of a program without the library, and
+    /// so is what the image then gives.
+    #[test]
+    fn a_dvds_menu_the_library_cannot_descramble_is_read_from_the_image() {
+        let (clear, disc) = (dvd(<[u8]>::to_vec), dvd(scrambled));
+        let menu = dvd_menu(100);
+        let end = clear.windows(menu.len()).position(|w| w == menu).unwrap() + menu.len();
+        let (without, without_told) = dvd_library_less(&disc);
+        assert_eq!(without, Err(End::NeedsImage(end as u64)));
+        for does in [Does::NotOpen, Does::SayClear, Does::FindNoKey, Does::Nothing, Does::FailToRead] {
+            let ((clips, told), asked) = library_fetched(&disc, None, false, does);
+            assert_eq!((&clips, &told), (&without, &without_told), "{does:?}");
+            assert_eq!(asked.opened.get(), 1);
+            let ((clips, told), _) = library_fetched(&disc, None, true, does);
+            assert_eq!(clips, without, "{does:?}");
+            assert_eq!(why(&told).and_then(|fault| fault.io).map(|io| io.kind), Some(IoFaultKind::CopyProtected), "{does:?}");
+            let ((clips, _), asked) = library_fetched(&disc, Some(&clear[..end]), true, does);
+            assert_eq!((clips, asked.opened.get()), (Ok(dvd_files()), 0), "{does:?}");
+        }
+    }
+
+    fn dvd_library_less(disc: &[u8]) -> Fetched {
+        drive_fetched(disc, None, |_| None, u64::MAX)
+    }
+
+    #[test]
+    fn a_dvds_menu_linux_only_says_the_drive_failed_to_read_is_read_from_the_image() {
+        let (clear, disc) = (dvd(<[u8]>::to_vec), dvd(scrambled));
+        let menu = dvd_menu(100);
+        let end = clear.windows(menu.len()).position(|w| w == menu).unwrap() + menu.len();
+        let ask: Ask<Drive<Refuses>> = |drive, number, sector| {
+            sector.copy_from_slice(&drive.disc.get_ref()[number as usize * 2048..][..2048]);
+            if is_scrambled(sector) { Err(Withheld::CopyProtected) } else { Ok(()) }
+        };
+        let (clips, told) = linux_fetched(&disc, None, ask);
+        assert_eq!(clips, Err(End::NeedsImage(end as u64)));
+        let fault = why(&told).unwrap();
+        assert_eq!((fault.kind, fault.file.as_deref()), (NavigationFaultKind::FileNotRead, Some(DVD_MENU)));
+        let first = scrambled(&menu).chunks(2048).position(is_scrambled).unwrap() * 2048;
+        assert_eq!(fault.offset, Some(first as u64), "the clear sectors before it are read");
+        assert_eq!(fault.io, Some(IoFault { kind: IoFaultKind::CopyProtected, code: Some(libc::EIO) }));
+        assert_eq!(linux_fetched(&disc, Some(&clear[..end]), ask).0, Ok(dvd_files()));
+    }
+
+    #[test]
+    fn a_dvds_menu_whose_drive_says_no_more_or_is_not_asked_is_unreadable() {
+        let disc = dvd(scrambled);
+        let asks: [Ask<Drive<Refuses>>; 2] = [|_, _, _| Err(Withheld::NotAsked), |_, _, _| Err(Withheld::Failed)];
+        for ask in asks {
+            let (clips, told) = linux_fetched(&disc, None, ask);
+            assert_eq!(clips, Err(MenuClipsFault::DiscUnreadable.into()));
+            assert_eq!(why(&told).unwrap().io, Some(IoFault { kind: IoFaultKind::DeviceError, code: Some(libc::EIO) }));
+        }
     }
 
     #[test]

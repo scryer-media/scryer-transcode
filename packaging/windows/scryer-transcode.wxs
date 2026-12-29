@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <!-- Built by build-msi.ps1, which defines StageDir, ProductVersion and
        SERVICEMODE_AVAILABLE, and generates texts.wxs: one component for each
-       licence and source note in the staged folder. -->
+       licence, source note and key file in the staged folder. -->
   <?define UpgradeCode = "{852B78DA-FE94-46B5-AD1F-511D20FBC57B}" ?>
   <?define TrayComponentGuid = "{55207462-FFF3-4F84-8976-E6F603052A97}" ?>
   <?define ShortcutComponentGuid = "{87BEBD4C-5786-4AF7-9FC6-B551813548E2}" ?>

@@ -8,7 +8,9 @@
 //!
 //! Keys: libfreemkv reads no key file itself. The helper's key sources are
 //! freemkv-keysources' `KeydbSource`, one over each `--keydb` file in the
-//! order given (libfreemkv asks file sources in that order): each reads
+//! order given (libfreemkv asks file sources in that order, and of two keys
+//! that open the same file takes the one it was given first, so an earlier
+//! file's entry for a disc wins over a later one's): each reads
 //! its file and keeps its index in this process only. Nothing of that
 //! crate's online source, its keydb download or save, or its default key
 //! file locations is called. The same sources serve the drive handshake
@@ -19,7 +21,7 @@
 //! disc, no segment key, a stream file no held key opens). A DVD needs no
 //! key file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use libfreemkv::error::{
@@ -49,7 +51,7 @@ impl Library for FreeMkv {
         let ctx = Ctx::new(halt.clone()).with_events(Arc::new(events));
         // One source per key file, each parse shared by the handshake and
         // the key lookup of this run.
-        let keydb: Vec<KeydbSource> = args.keydb.iter().map(|k| KeydbSource::new(k)).collect();
+        let keydb = key_sources(&args.keydb);
         let source = |k: &KeydbSource| Box::new(k.clone()) as Box<dyn KeySource>;
         let spec = KeySpec { key_sources: keydb.iter().map(source).collect(), ..KeySpec::default() };
         report.phase(Phase::Opening);
@@ -70,6 +72,11 @@ impl Library for FreeMkv {
         }
         Ok(result.files.into_iter().map(|f| LibFile { path: tree_path(&f.path), bytes_unreadable: f.bytes_unreadable, complete: f.complete }).collect())
     }
+}
+
+/// One source over each key file, in the order given.
+fn key_sources(keydb: &[PathBuf]) -> Vec<KeydbSource> {
+    keydb.iter().map(|k| KeydbSource::new(k)).collect()
 }
 
 /// The libfreemkv codes that mean the key files held open nothing this
@@ -331,6 +338,26 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(KeydbSource::new(&path).resolve_unit_keys(&Disc(HASH)).unwrap().keys.is_empty());
         assert!(listing(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disc_in_two_key_files_is_answered_by_the_earlier_one_first() {
+        const OTHER: &str = "0x0202020202020202020202020202020202020202";
+        let dir = std::env::temp_dir().join(format!("scryer-optical-freemkv-{}-two-keydb", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |hash: &str, key: &str| format!("{hash} = SYNTHETIC_TITLE | U | 1-0x{}\r\n", key.repeat(16));
+        let (operator, shipped) = (dir.join("operator.cfg"), dir.join("shipped.cfg"));
+        std::fs::write(&operator, row(HASH, "A0")).unwrap();
+        std::fs::write(&shipped, row(HASH, "B0") + &row(OTHER, "C0")).unwrap();
+        // The keys in the order libfreemkv gets them.
+        let given = |disc: &'static str| -> Vec<[u8; 16]> {
+            let sources = key_sources(&[operator.clone(), shipped.clone()]);
+            sources.iter().flat_map(|s| s.resolve_unit_keys(&Disc(disc)).unwrap().keys).map(|k| k.key).collect()
+        };
+        assert_eq!(given(HASH), [[0xA0; 16], [0xB0; 16]]);
+        assert_eq!(given(OTHER), [[0xC0; 16]], "a disc the operator's file lacks");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -16,7 +16,7 @@ use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_testcore::standin::disc_ffmpeg;
 use scryer_transcode_worker::cache::spill_key;
 use scryer_transcode_worker::config::menu_fixture::{DvdTitle, dvd_title_video, dvd_titles_disc};
-use scryer_transcode_worker::config::{FakeGate, FakeReader, KeyHome, MakeMkv, WorkerConfig};
+use scryer_transcode_worker::config::{FakeGate, FakeReader, GaveWay, KeyHome, MakeMkv, WorkerConfig};
 use scryer_transcode_worker::fsx::WORK_DIR;
 use scryer_transcode_worker::logging::Logger;
 use scryer_transcode_worker::worker::Worker;
@@ -731,6 +731,7 @@ async fn a_dvd_falls_back_to_makemkv() {
         [("VIDEO_TS/VIDEO_TS.IFO", b"navigation"), ("VIDEO_TS/VTS_01_0.VOB", b"the menu"), ("VIDEO_TS/VTS_01_1.VOB", b"first stream")];
     let read = DiscRead {
         readers: vec![ReaderKind::FreeMkv, ReaderKind::MakeMkv],
+
         files: DVD[1..].iter().map(|(path, bytes)| DiscFile { path: (*path).into(), length: bytes.len() as u64 }).collect(),
     };
     for registered in [true, false] {
@@ -770,6 +771,225 @@ async fn a_dvd_falls_back_to_makemkv() {
         }
         bench.finish().await;
     }
+}
+
+/// The report of one read of the disc `files` by `readers`, what each of them
+/// was started for, and what was sent.
+async fn read_with(name: &str, files: &[(&str, &[u8])], readers: Vec<FakeReader>, asked: Vec<ReaderKind>) -> (Box<PassReport>, Vec<u64>, Vec<(u32, Vec<u8>)>) {
+    let runs: Vec<_> = readers.iter().map(|r| r.runs.clone()).collect();
+    let bench = Bench::start(name, files, |cfg| cfg.optical.fake_readers = Some(readers)).await;
+    let listed = files.iter().filter(|(path, _)| path.ends_with(".VOB") || path.ends_with(".m2ts"));
+    let files = listed.map(|(path, bytes)| DiscFile { path: (*path).into(), length: bytes.len() as u64 }).collect();
+    let read = DiscRead { readers: asked, files };
+    let core = &bench.core;
+    core.push(&job("read", bench.fingerprinted().await), &[]).await.unwrap();
+    core.wait_taken(LIMIT, "read").await.expect("the job is held");
+    core.push(&pass("read", Some(read)), &[]).await.unwrap();
+    let mut sent = Vec::new();
+    let report = core
+        .wait_for(LIMIT, |e| match e {
+            Event::Uploaded { job, target: Target::Disc { index, .. }, data } if job == "read" => {
+                sent.push((index, data.to_vec()));
+                None
+            }
+            Event::Report { job, run: 1, report } if job == "read" => Some(report),
+            _ => None,
+        })
+        .await
+        .expect("the read's report");
+    sent.sort();
+    bench.finish().await;
+    (report, runs.iter().map(|r| r.load(std::sync::atomic::Ordering::SeqCst)).collect(), sent)
+}
+
+const SMALL_DVD: [(&str, &[u8]); 3] =
+    [("VIDEO_TS/VIDEO_TS.IFO", b"navigation"), ("VIDEO_TS/VTS_01_0.VOB", b"the menu"), ("VIDEO_TS/VTS_01_1.VOB", b"first stream")];
+
+/// Whatever libdvdcss gives way for, the next reader reads the disc in the
+/// same pass, its files are the ones sent, and the attempt says why in a code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn libdvdcss_gives_way_to_the_next_reader_and_says_why() {
+    let of = ReadCause::new;
+    let cases = [
+        (GaveWay::NotOpened { os: Some(5) }, ReadCause { error: Some(5), ..of(ReadCauseKind::DvdNotOpened) }),
+        (GaveWay::KeyNotFound { sector: 300 }, of(ReadCauseKind::DvdKeyNotFound)),
+        (GaveWay::StillScrambled { sector: 301 }, of(ReadCauseKind::DvdStillScrambled)),
+        (GaveWay::KeyWrong { sector: 302 }, of(ReadCauseKind::DvdKeyWrong)),
+        (GaveWay::NotPlaced, of(ReadCauseKind::DvdNotPlaced)),
+        (GaveWay::SectorNotRead { sector: 303, os: Some(5) }, ReadCause { error: Some(5), ..of(ReadCauseKind::DvdSectorNotRead) }),
+        (GaveWay::ChecksFailed, of(ReadCauseKind::DvdChecksFailed)),
+    ];
+    for (at, (why, cause)) in cases.into_iter().enumerate() {
+        let mut css = FakeReader::new(ReaderKind::DvdCss);
+        css.faults.gives_way = Some(why);
+        let readers = vec![css, FakeReader::new(ReaderKind::FreeMkv), FakeReader::new(ReaderKind::MakeMkv)];
+        let asked = vec![ReaderKind::DvdCss, ReaderKind::FreeMkv, ReaderKind::MakeMkv];
+        let (report, runs, sent) = read_with(&format!("dvdcss-gives-way-{at}"), &SMALL_DVD, readers, asked).await;
+        assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::FreeMkv)), "{why:?}: {}", report.detail);
+        let first = &report.tried[0];
+        assert_eq!((first.end, first.cause.as_ref()), (why.end(), Some(&cause)));
+        assert_eq!(report.tried.iter().map(|t| t.reader).collect::<Vec<_>>(), [ReaderKind::DvdCss, ReaderKind::FreeMkv]);
+        assert_eq!(runs, [1, 1, 0]);
+        assert_eq!(sent, [(0, b"the menu".to_vec()), (1, b"first stream".to_vec())]);
+    }
+}
+
+/// The core's list is the order and all of it: libdvdcss reads a DVD when it is
+/// named, and a disc whose list leaves it out is read without it, though the
+/// worker has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn libdvdcss_reads_a_dvd_when_the_core_names_it() {
+    use ReaderKind::{DvdCss, FreeMkv, MakeMkv};
+    const BLU_RAY: [(&str, &[u8]); 2] = [("BDMV/index.bdmv", b"navigation"), (FIRST, b"first stream")];
+    let cases: [(&str, &[(&str, &[u8])], &[ReaderKind], Vec<ReaderKind>, ReaderKind); 4] = [
+        ("named", &SMALL_DVD, &[DvdCss, FreeMkv, MakeMkv], vec![DvdCss, FreeMkv, MakeMkv], DvdCss),
+        // As a worker with `--no-makemkv` has them.
+        ("no-makemkv", &SMALL_DVD, &[DvdCss, FreeMkv], vec![DvdCss, FreeMkv], DvdCss),
+        ("left-out", &SMALL_DVD, &[DvdCss, FreeMkv, MakeMkv], vec![FreeMkv, MakeMkv], FreeMkv),
+        ("blu-ray", &BLU_RAY, &[DvdCss, FreeMkv, MakeMkv], vec![FreeMkv, MakeMkv], FreeMkv),
+    ];
+    for (name, files, has, asked, by) in cases {
+        let readers = has.iter().map(|&kind| FakeReader::new(kind)).collect();
+        let (report, runs, sent) = read_with(&format!("dvdcss-order-{name}"), files, readers, asked).await;
+        assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(by)), "{name}: {}", report.detail);
+        assert_eq!(runs, has.iter().map(|&kind| u64::from(kind == by)).collect::<Vec<_>>(), "{name}");
+        assert_eq!(sent.len(), files.len() - 1, "{name}");
+    }
+}
+
+const SMALL_BLU_RAY: [(&str, &[u8]); 3] = [("BDMV/index.bdmv", b"navigation"), (FIRST, b"first stream"), (SECOND, b"second stream")];
+
+/// The two discs MakeMKV is named before FreeMKV for, with the list of each:
+/// of the DVD libdvdcss is tried first and gives way.
+fn makemkv_first() -> [(&'static str, &'static [(&'static str, &'static [u8])], Vec<ReaderKind>); 3] {
+    use ReaderKind::{DvdCss, FreeMkv, MakeMkv};
+    [("blu-ray", &SMALL_BLU_RAY, vec![MakeMkv, FreeMkv]), ("dvd", &SMALL_DVD, vec![MakeMkv, FreeMkv]), ("dvd-led", &SMALL_DVD, vec![DvdCss, MakeMkv, FreeMkv])]
+}
+
+/// libdvdcss that cannot open the disc, which only a list that names it finds
+/// out.
+fn no_libdvdcss() -> FakeReader {
+    let mut css = FakeReader::new(ReaderKind::DvdCss);
+    css.faults.gives_way = Some(GaveWay::NotOpened { os: None });
+    css
+}
+
+/// The files of `disc` as they are to be sent.
+fn streams(disc: &[(&str, &[u8])]) -> Vec<(u32, Vec<u8>)> {
+    (0..).zip(&disc[1..]).map(|(index, (_, bytes))| (index, bytes.to_vec())).collect()
+}
+
+/// MakeMKV named before FreeMKV reads the disc, and FreeMKV is not started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makemkv_named_first_reads_the_disc_alone() {
+    for (name, disc, asked) in makemkv_first() {
+        let led = u64::from(asked[0] == ReaderKind::DvdCss);
+        let readers = vec![no_libdvdcss(), FakeReader::new(ReaderKind::FreeMkv), FakeReader::new(ReaderKind::MakeMkv)];
+        let (report, runs, sent) = read_with(&format!("makemkv-first-{name}"), disc, readers, asked.clone()).await;
+        assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(ReaderKind::MakeMkv)), "{name}: {}", report.detail);
+        assert_eq!(report.tried.iter().map(|t| t.reader).collect::<Vec<_>>(), asked[..asked.len() - 1], "{name}");
+        assert_eq!(runs, [led, 0, 1], "{name}");
+        assert_eq!(sent, streams(disc), "{name}");
+    }
+}
+
+/// Whatever keeps MakeMKV from reading the disc, FreeMKV named after it reads
+/// it from the start in the same pass while MakeMKV finished no file: FreeMKV's
+/// files are the ones sent, and MakeMKV's attempt says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makemkv_named_first_gives_way_to_freemkv_and_says_why() {
+    use PassEnd::*;
+    // What it lacks, or how its copy ends: at once, or at its first file.
+    #[derive(Debug, Clone, Copy)]
+    enum Fails {
+        NotInstalled,
+        Lacks(ReaderMissing),
+        AtOnce(PassEnd),
+        BeforeAny,
+        Short,
+    }
+    let unstarted = Some(ReadCauseKind::ReaderNotStarted);
+    let cases = [
+        (Fails::NotInstalled, PassReaderUnavailable, unstarted),
+        (Fails::Lacks(ReaderMissing::Executable), PassReaderUnavailable, unstarted),
+        (Fails::Lacks(ReaderMissing::Registration), PassReaderRegistrationRequired, unstarted),
+        (Fails::AtOnce(PassReaderUnavailable), PassReaderUnavailable, None),
+        (Fails::AtOnce(PassReaderRegistrationRequired), PassReaderRegistrationRequired, None),
+        (Fails::AtOnce(PassReaderKeysMissing), PassReaderKeysMissing, None),
+        (Fails::AtOnce(PassReaderCannotOpen), PassReaderCannotOpen, None),
+        (Fails::AtOnce(PassReaderAuthRefused), PassReaderAuthRefused, None),
+        (Fails::AtOnce(PassReaderDriveUnresolved), PassReaderDriveUnresolved, None),
+        (Fails::AtOnce(PassReaderFailed), PassReaderFailed, None),
+        (Fails::BeforeAny, PassReaderFailed, None),
+        (Fails::Short, PassReaderFailed, Some(ReadCauseKind::FileLength)),
+    ];
+    for (name, disc, asked) in makemkv_first() {
+        let led = u64::from(asked[0] == ReaderKind::DvdCss);
+        for (at, (fails, end, cause)) in cases.into_iter().enumerate() {
+            let mut make = FakeReader::new(ReaderKind::MakeMkv);
+            // What it writes is not what is on the disc, so any of it shows.
+            make.faults.altered = Some(disc[1].0.into());
+            let mut started = 1;
+            match fails {
+                Fails::NotInstalled => started = 0,
+                Fails::Lacks(missing) => (make.ready, make.missing, started) = (false, missing, 0),
+                Fails::AtOnce(end) => make.faults.refuse = Some(end),
+                Fails::BeforeAny => make.faults.end_before = Some((disc[1].0.into(), end)),
+                Fails::Short => make.faults.short = Some(disc[1].0.into()),
+            }
+            let make_runs = make.runs.clone();
+            let mut readers = vec![no_libdvdcss(), FakeReader::new(ReaderKind::FreeMkv)];
+            if !matches!(fails, Fails::NotInstalled) {
+                readers.push(make);
+            }
+            let (report, runs, sent) = read_with(&format!("makemkv-gives-way-{name}-{at}"), disc, readers, asked.clone()).await;
+            let of = format!("{name}, {fails:?}: {}", report.detail);
+            assert_eq!((report.end, report.reader), (PassDone, Some(ReaderKind::FreeMkv)), "{of}");
+            assert_eq!(report.tried.iter().map(|t| t.reader).collect::<Vec<_>>(), asked, "{of}");
+            let tried = &report.tried[asked.len() - 2];
+            assert_eq!((tried.end, tried.cause.as_ref().map(|c| c.kind)), (end, cause), "{of}");
+            assert_eq!((&runs[..2], make_runs.load(std::sync::atomic::Ordering::SeqCst)), (&[led, 1][..], started), "{of}");
+            assert_eq!(sent, streams(disc), "{of}");
+        }
+    }
+}
+
+/// A damaged disc and a stalled read are the pass's end, with FreeMKV named
+/// after MakeMKV or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makemkv_named_first_keeps_a_disc_it_found_damaged() {
+    use PassEnd::*;
+    for (at, end) in [PassReaderReadError, PassReaderHashMismatch, PassDiscUnreadable, PassStalled].into_iter().enumerate() {
+        let mut make = FakeReader::new(ReaderKind::MakeMkv);
+        make.faults.refuse = Some(end);
+        let readers = vec![FakeReader::new(ReaderKind::FreeMkv), make];
+        let asked = vec![ReaderKind::MakeMkv, ReaderKind::FreeMkv];
+        let (report, runs, sent) = read_with(&format!("makemkv-damaged-{at}"), &SMALL_BLU_RAY, readers, asked).await;
+        assert_eq!((report.end, report.reader, report.tried.len()), (end, None, 1), "{}", report.detail);
+        assert_eq!((runs, sent.len()), (vec![0, 1], 0), "{end:?}");
+    }
+}
+
+/// A reader that cannot be used is passed over wherever it is named, and with
+/// none left the pass ends as the first did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_cannot_be_used_is_passed_over() {
+    use ReaderKind::{DvdCss, FreeMkv, MakeMkv};
+    let without = |kind, missing| {
+        let mut reader = FakeReader::new(kind);
+        (reader.ready, reader.missing) = (false, missing);
+        reader
+    };
+    let readers = vec![no_libdvdcss(), without(FreeMkv, ReaderMissing::Executable), FakeReader::new(MakeMkv)];
+    let (report, runs, sent) = read_with("passed-over-middle", &SMALL_DVD, readers, vec![DvdCss, FreeMkv, MakeMkv]).await;
+    assert_eq!((report.end, report.reader), (PassEnd::PassDone, Some(MakeMkv)), "{}", report.detail);
+    assert_eq!((runs, sent), (vec![1, 0, 1], streams(&SMALL_DVD)));
+
+    let readers = vec![without(MakeMkv, ReaderMissing::Registration), without(FreeMkv, ReaderMissing::Keys)];
+    let (report, runs, sent) = read_with("passed-over-all", &SMALL_BLU_RAY, readers, vec![MakeMkv, FreeMkv]).await;
+    let ends: Vec<_> = report.tried.iter().map(|t| (t.reader, t.end)).collect();
+    assert_eq!(ends, [(MakeMkv, PassEnd::PassReaderRegistrationRequired), (FreeMkv, PassEnd::PassReaderKeysMissing)]);
+    assert_eq!((report.end, runs, sent.len()), (PassEnd::PassReaderRegistrationRequired, vec![0, 0], 0));
 }
 
 /// A core that asks for nothing to be kept: every reader's DVD is looked at

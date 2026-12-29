@@ -21,10 +21,15 @@ use super::{Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished,
 /// The helper's file name, beside the worker's own executable.
 pub const HELPER: &str = if cfg!(windows) { "scryer-optical-freemkv.exe" } else { "scryer-optical-freemkv" };
 
+/// FindVUK's community key file, as every release ships it with the worker
+/// (`container/findvuk-fetch.sh`). A build of one's own has none.
+pub const SHIPPED_KEYS: &str = "findvuk-keydb.cfg";
+
 /// The most `--keydb` files of the worker's own: the helper takes
-/// [`scryer_optical_freemkv::helper::MAX_KEY_FILES`] in all, and Scryer may
-/// hand [`scryer_transcode_link::keys::MAX_KEY_FILES`] more.
-pub const MAX_OWN_KEY_FILES: usize = scryer_optical_freemkv::helper::MAX_KEY_FILES - scryer_transcode_link::keys::MAX_KEY_FILES;
+/// [`scryer_optical_freemkv::helper::MAX_KEY_FILES`] in all, of which one is
+/// [`SHIPPED_KEYS`], and Scryer may hand
+/// [`scryer_transcode_link::keys::MAX_KEY_FILES`] more.
+pub const MAX_OWN_KEY_FILES: usize = scryer_optical_freemkv::helper::MAX_KEY_FILES - scryer_transcode_link::keys::MAX_KEY_FILES - 1;
 
 #[derive(Debug, Clone)]
 pub struct FreeMkv {
@@ -35,13 +40,36 @@ pub struct FreeMkv {
     pub keydb: Vec<PathBuf>,
     /// The key files Scryer handed this worker, asked after its own.
     pub handed: HandedKeys,
+    /// Where [`SHIPPED_KEYS`] may be. The one that is there is asked last:
+    /// of two keys that open the same file the helper takes the one from the
+    /// file asked first, so the operator's entries win over it.
+    pub shipped: Vec<PathBuf>,
 }
 
 impl FreeMkv {
-    /// The helper beside `worker`, the running worker's executable.
+    /// The helper and the shipped key file beside `worker`, the running
+    /// worker's executable.
     pub fn beside(worker: &Path, keydb: Vec<PathBuf>, handed: HandedKeys) -> Self {
-        Self { helper: worker.with_file_name(HELPER), keydb, handed }
+        Self { helper: worker.with_file_name(HELPER), keydb, handed, shipped: shipped_keys(worker) }
     }
+
+    /// The shipped key file, where there is one.
+    fn shipped(&self) -> Option<&PathBuf> {
+        self.shipped.iter().find(|k| is_file(k))
+    }
+}
+
+/// Where a release puts [`SHIPPED_KEYS`]: beside the worker, or in the macOS
+/// app, whose `Contents/MacOS` may hold programs only, in
+/// `Contents/Resources`.
+fn shipped_keys(worker: &Path) -> Vec<PathBuf> {
+    let mut places = vec![worker.with_file_name(SHIPPED_KEYS)];
+    if cfg!(target_os = "macos")
+        && let Some(contents) = worker.parent().filter(|folder| folder.ends_with("Contents/MacOS")).and_then(Path::parent)
+    {
+        places.push(contents.join("Resources").join(SHIPPED_KEYS));
+    }
+    places
 }
 
 /// The key files Scryer handed this worker, verified, in the order it
@@ -66,12 +94,12 @@ impl ReaderAdapter for FreeMkv {
     }
 
     /// Ready when the helper is there. Having no key file at all, of its
-    /// own or handed, is reported, but leaves it ready: a DVD needs none,
-    /// and a disc it has no key for ends `PASS_READER_KEYS_MISSING`.
+    /// own, handed or shipped, is reported, but leaves it ready: a DVD needs
+    /// none, and a disc it has no key for ends `PASS_READER_KEYS_MISSING`.
     fn check(&self) -> Reader {
         let missing = if !is_file(&self.helper) {
             ReaderMissing::Executable
-        } else if self.handed.get().is_empty() && !self.keydb.iter().any(|k| is_file(k)) {
+        } else if self.handed.get().is_empty() && !self.keydb.iter().any(|k| is_file(k)) && self.shipped().is_none() {
             ReaderMissing::Keys
         } else {
             ReaderMissing::None
@@ -110,8 +138,8 @@ impl ReaderAdapter for FreeMkv {
         // It ends itself when this process is gone and the pipe closes.
         let mut args: Vec<OsString> = vec!["--device".into(), device.into(), "--into".into(), into.into(), "--parent-pipe".into()];
         // Only paths go on the command line: the worker's own first, then
-        // the handed ones.
-        for keydb in self.keydb.iter().cloned().chain(self.handed.get()) {
+        // the handed ones, then the shipped one.
+        for keydb in self.keydb.iter().cloned().chain(self.handed.get()).chain(self.shipped().cloned()) {
             args.extend(["--keydb".into(), keydb.into()]);
         }
         let cmd = reader_command(&self.helper, &args, &[], true);
@@ -207,7 +235,7 @@ mod tests {
     use std::io::Read;
 
     fn adapter(helper: PathBuf, keydb: Option<PathBuf>) -> FreeMkv {
-        FreeMkv { helper, keydb: keydb.into_iter().collect(), handed: HandedKeys::default() }
+        FreeMkv { helper, keydb: keydb.into_iter().collect(), handed: HandedKeys::default(), shipped: Vec::new() }
     }
 
     /// Run the adapter over a stand-in helper printing `out` and exiting
@@ -443,5 +471,76 @@ mod tests {
         assert_eq!((handed.check().ready, handed.check().missing), (true, ReaderMissing::None), "a handed key file alone is enough");
         // The check never ran it.
         assert!(!helper.with_extension("sh.args").exists());
+    }
+
+    /// The key files a read by `reader` gives the helper, in order.
+    async fn key_files_given(dir: &Path, reader: &FreeMkv) -> Vec<PathBuf> {
+        let into = dir.join("tree");
+        std::fs::create_dir_all(&into).unwrap();
+        let copied = reader.copy(&target(), &into, crate::reader::events().0, CancellationToken::new()).await;
+        assert_eq!(copied.end, PassEnd::PassDone);
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        args.windows(2).filter(|pair| pair[0] == "--keydb").map(|pair| PathBuf::from(pair[1])).collect()
+    }
+
+    /// A release folder: a helper that writes its arguments to `args`, and
+    /// the adapter found beside the worker there.
+    fn release(name: &str, keydb: Vec<PathBuf>) -> (PathBuf, FreeMkv) {
+        let done = Event::End { end: End::Done, code: None }.line();
+        let (dir, helper) = stand_in(name, &format!("printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"\nprintf '%s' '{done}'\n"));
+        std::fs::rename(helper, dir.join(HELPER)).unwrap();
+        let reader = FreeMkv::beside(&dir.join("scryer-transcode-worker"), keydb, HandedKeys::default());
+        (dir, reader)
+    }
+
+    #[tokio::test]
+    async fn the_shipped_key_file_is_found_beside_the_worker_and_asked_last() {
+        let (dir, mut reader) = release("freemkv-shipped", Vec::new());
+        // A build without it behaves as one with no key file.
+        assert_eq!((reader.check().ready, reader.check().missing), (true, ReaderMissing::Keys));
+        assert!(key_files_given(&dir, &reader).await.is_empty());
+        // A folder of its name is no key file.
+        let shipped = dir.join(SHIPPED_KEYS);
+        std::fs::create_dir(&shipped).unwrap();
+        assert_eq!(reader.check().missing, ReaderMissing::Keys);
+        std::fs::remove_dir(&shipped).unwrap();
+
+        std::fs::write(&shipped, b"; synthetic key file\n").unwrap();
+        assert_eq!((reader.check().ready, reader.check().missing), (true, ReaderMissing::None), "nothing else is needed");
+        assert_eq!(key_files_given(&dir, &reader).await, [shipped.clone()]);
+
+        // The operator's files, the worker's own and the handed, come first.
+        reader.keydb = vec![dir.join("own.cfg")];
+        reader.handed.set(vec![dir.join("handed-1.cfg"), dir.join("handed-2.cfg")]);
+        let wanted = [dir.join("own.cfg"), dir.join("handed-1.cfg"), dir.join("handed-2.cfg"), shipped];
+        assert_eq!(key_files_given(&dir, &reader).await, wanted);
+    }
+
+    #[test]
+    fn every_key_file_there_may_be_fits_the_helper_s_arguments() {
+        let most = MAX_OWN_KEY_FILES + scryer_transcode_link::keys::MAX_KEY_FILES + 1;
+        let mut args: Vec<OsString> = ["--device", "d", "--into", "t"].map(OsString::from).to_vec();
+        args.extend((0..most).flat_map(|i| [OsString::from("--keydb"), format!("k{i}.cfg").into()]));
+        assert_eq!(scryer_optical_freemkv::helper::parse_args(args).unwrap().keydb.len(), most);
+        assert_eq!(MAX_OWN_KEY_FILES, 16);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_s_shipped_key_file_is_in_its_resources() {
+        let (dir, helper) = stand_in("freemkv-app", "exit 0\n");
+        let contents = dir.join("Synthetic.app/Contents");
+        for folder in ["MacOS", "Resources"] {
+            std::fs::create_dir_all(contents.join(folder)).unwrap();
+        }
+        std::fs::rename(helper, contents.join("MacOS").join(HELPER)).unwrap();
+        let reader = FreeMkv::beside(&contents.join("MacOS/scryer-transcode-worker"), Vec::new(), HandedKeys::default());
+        assert_eq!(reader.check().missing, ReaderMissing::Keys);
+        let shipped = contents.join("Resources").join(SHIPPED_KEYS);
+        std::fs::write(&shipped, b"; synthetic key file\n").unwrap();
+        assert_eq!((reader.check().missing, reader.shipped()), (ReaderMissing::None, Some(&shipped)));
+        // A worker outside an app does not look there.
+        assert_eq!(shipped_keys(&dir.join("bin/scryer-transcode-worker")), [dir.join("bin").join(SHIPPED_KEYS)]);
     }
 }

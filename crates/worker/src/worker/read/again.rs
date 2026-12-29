@@ -279,9 +279,10 @@ impl Copying<'_> {
 }
 
 impl Worker {
-    /// Room to get what is missing beside what is kept, which stays.
-    pub(super) async fn room_beside(&self, fetch: Fetch, files: &[DiscFile], kept: u64) -> Result<(), Ended> {
-        let need = fetch.bytes(files).saturating_add(self.cfg.scratch_floor_bytes);
+    /// Room to get what is missing beside what is `kept`, which stays. Of the
+    /// disc's image so much is there, `begun`.
+    pub(super) async fn room_beside(&self, fetch: Fetch, files: &[DiscFile], kept: u64, begun: u64) -> Result<(), Ended> {
+        let need = fetch.bytes(files).saturating_sub(begun).saturating_add(self.cfg.scratch_floor_bytes);
         self.room(need).await.map_err(|(end, why)| match why {
             Some(Why::Room { need, free }) if kept > 0 => (end, Some(Why::RereadRoom { need, free, kept })),
             why => (end, why),
@@ -372,6 +373,9 @@ impl Worker {
             self.log.job(Level::Info, LOG, &h.job, Some(run), format!("{count} files of {bytes} bytes the reader finished are kept for the next read"));
         }
         c.taken = files;
+        if c.vouch_first {
+            return end;
+        }
         for index in c.order() {
             match self.send_taken(h, run, index, c, report).await {
                 Ok(()) => {}

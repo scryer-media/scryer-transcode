@@ -3,15 +3,19 @@
 //! to write and read again.
 //!
 //! What is a system's own is only what names the device to be read, tells its
-//! length and tells where its volume is mounted ([`system`]).
+//! length, reads it and tells where its volume is mounted ([`system`]).
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use scryer_dvdcss_sys::{Dvd, Fault};
 use scryer_transcode_command::DiscFile;
 use scryer_transcode_link::messages::PassEnd;
 use scryer_transcode_link::navigation_fault::NavigationFaultKind;
 
+use super::descrambled::{Descrambled, Keyed, Library, log};
 use crate::device_folder::{Folder, Mounted};
 use crate::volume::Tree;
 use crate::{DiscFolder, Unread};
@@ -23,10 +27,37 @@ use crate::{DiscFolder, Unread};
 mod system;
 
 /// The drive's device, only to be read, beside the system's own use of it.
-pub(super) fn open(device: &Path) -> io::Result<Aligned<File>> {
+pub(super) fn open(device: &Path) -> io::Result<Aligned<system::Disc>> {
+    opened(device).map(|(disc, length)| Aligned::new(disc, length))
+}
+
+/// [`open`], and the disc's length: every sector of it as the drive gives it.
+pub(crate) fn whole(device: &Path) -> io::Result<(Aligned<impl Read + Seek>, u64)> {
+    opened(device).map(|(disc, length)| (Aligned::new(disc, length), length))
+}
+
+/// Opens the disc in the drive `device` names through libdvdcss.
+pub(crate) fn library(device: &Path) -> Library {
+    let name = system::keyed(device);
+    Box::new(move || {
+        let dvd = Dvd::open(name.as_deref().ok_or(Fault::BadPath)?)?;
+        Ok(Box::new(dvd) as Box<dyn Keyed>)
+    })
+}
+
+fn opened(device: &Path) -> io::Result<(system::Disc, u64)> {
     let disc = File::open(system::raw(device).ok_or(io::ErrorKind::InvalidInput)?)?;
     let length = system::length(&disc)?;
-    Ok(Aligned::new(disc, length))
+    Ok((system::disc(disc), length))
+}
+
+/// [`open`], where a protected DVD's scrambled sectors come descrambled once
+/// what is given beside it is set: it says that the disc is a DVD.
+pub(super) fn open_descrambled(device: &Path) -> io::Result<(Aligned<Descrambled<system::Disc>>, Rc<Cell<bool>>)> {
+    let (disc, length) = opened(device)?;
+    let dvd = Rc::new(Cell::new(false));
+    let disc = Descrambled::new(disc, length, dvd.clone(), library(device), Box::new(log));
+    Ok((Aligned::new(disc, length), dvd))
 }
 
 /// Where the worker took a disc's navigation from.
@@ -78,8 +109,8 @@ impl<R: Read + Seek + 'static> DiscFolder for Navigated<R> {
     }
 }
 
-/// A new file nobody else reads. It lies in the run's folder.
-pub(super) fn create(path: &Path) -> io::Result<File> {
+/// A new file nobody else reads. It lies in a folder of the worker's own.
+pub(crate) fn create(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     system::private(options.read(true).write(true).create_new(true)).open(path)
 }
@@ -119,7 +150,7 @@ fn disc_length(size: u32, blocks: u64) -> io::Result<u64> {
 /// memory aligned to them, given out at any place and length. No sector is
 /// read that holds none of the bytes asked for: one the drive cannot read
 /// must not fail a read beside it.
-pub(super) struct Aligned<D> {
+pub(crate) struct Aligned<D> {
     disc: D,
     /// The device's length, of whole sectors.
     length: u64,
@@ -133,7 +164,7 @@ pub(super) struct Aligned<D> {
 
 impl<D: Read + Seek> Aligned<D> {
     /// `disc`, of `length` bytes.
-    pub(super) fn new(disc: D, length: u64) -> Self {
+    pub(crate) fn new(disc: D, length: u64) -> Self {
         Self { disc, length: length - length % SECTOR as u64, at: 0, buffer: vec![0; MOST + SECTOR], held: (0, 0) }
     }
 

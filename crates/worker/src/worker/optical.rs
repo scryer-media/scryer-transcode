@@ -134,8 +134,10 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
     )
 }
 
-/// The real readers: FreeMKV's helper beside the worker's executable, with
-/// the worker's own key files and those Scryer hands it, and MakeMKV at
+/// The real readers: libdvdcss, which is this executable started again and
+/// reads DVDs only, FreeMKV's helper beside the worker's executable, with
+/// the worker's own key files, those Scryer hands it and the one shipped
+/// beside the worker, and MakeMKV at
 /// `makemkv`, named by `--makemkv` or found ([`crate::discover::makemkv`]),
 /// with the worker's MakeMKV home once a key is written there; a missing
 /// one is reported missing. Neither is started here. MakeMKV is the reader
@@ -149,9 +151,11 @@ fn readers(
     keyed: &KeyHome,
     makemkv: std::path::PathBuf,
 ) -> (Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>>, Arc<MakeMkv>) {
+    use scryer_transcode_optical::reader::dvdcss::DvdCss;
     use scryer_transcode_optical::reader::freemkv::FreeMkv;
     let mut readers: Vec<Arc<dyn scryer_transcode_optical::reader::ReaderAdapter>> = Vec::new();
     if let Some(worker) = worker {
+        readers.push(Arc::new(DvdCss::new(worker)));
         readers.push(Arc::new(FreeMkv::beside(worker, config.keydb.clone(), handed.clone())));
     }
     if config.no_makemkv {
@@ -417,23 +421,29 @@ mod tests {
         cfg.optical.makemkv_registered = true;
         // Off: no inventory, so no adapter that could start anything.
         assert!(inventory(&cfg.optical, &HandedKeys::default(), &KeyHome::default()).is_none());
-        // On: both readers, from the worker's arguments and its own folder.
+        // On: every reader, from the worker's arguments and its own folder.
         let worker = dir.join("scryer-transcode-worker");
         let (found, titles) = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), makemkv.clone());
         use scryer_transcode_command::ReaderKind;
-        assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
+        assert_eq!(found.iter().map(|r| r.kind()).collect::<Vec<_>>(), [ReaderKind::DvdCss, ReaderKind::FreeMkv, ReaderKind::MakeMkv]);
         // MakeMKV alone reads chosen titles.
         assert_eq!(scryer_transcode_optical::reader::titles::TitleReader::kind(&*titles), ReaderKind::MakeMkv);
         for reader in &found {
             assert_eq!(reader.check().version, None);
         }
-        assert!(found[0].check().ready, "the helper beside the worker, with no key file");
-        assert_eq!(found[0].check().missing, scryer_transcode_link::checkin::ReaderMissing::Keys);
+        let ready = found[0].check();
+        assert!(ready.ready && ready.missing == scryer_transcode_link::checkin::ReaderMissing::None, "libdvdcss needs nothing");
+        assert!(found[1].check().ready, "the helper beside the worker, with no key file");
+        assert_eq!(found[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::Keys);
+        // The key file a release ships beside the worker is enough.
+        std::fs::write(dir.join(scryer_transcode_optical::reader::freemkv::SHIPPED_KEYS), b"; synthetic key file\n").unwrap();
+        assert_eq!(found[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::None);
         assert!(!makemkv_ran.exists() && !helper_ran.exists(), "a check started a reader");
         // No makemkvcon found: MakeMKV is listed, missing its executable.
         let (absent, _) = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), dir.join("absent").join("makemkvcon"));
-        assert_eq!(absent[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
-        assert!(!absent[1].check().ready);
+        assert_eq!(absent[2].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
+        assert!(!absent[2].check().ready);
+        assert!(absent[0].check().ready, "libdvdcss needs no other program");
     }
 
     #[cfg(unix)]
@@ -451,12 +461,12 @@ mod tests {
         let makemkv = dir.join("absent").join("makemkvcon");
         // A helper only in another folder (as on PATH) is not used.
         let (found, _) = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), makemkv.clone());
-        assert_eq!(found[0].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
-        assert!(!found[0].check().ready);
+        assert_eq!(found[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::Executable);
+        assert!(!found[1].check().ready);
         // The helper the release puts beside the worker is.
         let (_, beside_ran) = marking(&install, HELPER);
         let (found, _) = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), makemkv);
-        assert!(found[0].check().ready, "the helper beside the managed worker");
+        assert!(found[1].check().ready, "the helper beside the managed worker");
         assert!(!beside_ran.exists() && !elsewhere_ran.exists(), "a check started a reader");
     }
 
@@ -491,7 +501,9 @@ mod tests {
         for no_makemkv in [false, true] {
             cfg.optical.no_makemkv = no_makemkv;
             let (found, makemkv) = readers(&cfg.optical, Some(&dir.join("worker")), &HandedKeys::default(), &keyed, dir.join("makemkvcon"));
-            assert_eq!(found.iter().any(|r| r.kind() == ReaderKind::MakeMkv), !no_makemkv);
+            let kinds: Vec<_> = found.iter().map(|r| r.kind()).collect();
+            let all = [ReaderKind::DvdCss, ReaderKind::FreeMkv, ReaderKind::MakeMkv];
+            assert_eq!(kinds, if no_makemkv { &all[..2] } else { &all[..] });
             if no_makemkv {
                 assert!(!makemkv.registered(), "its library is not used for a menu either");
             }

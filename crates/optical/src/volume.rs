@@ -380,7 +380,7 @@ impl<P: Platform> DriveBackend for Volumes<P> {
 
     fn target(&self, drive: &str, generation: u64) -> Result<DriveTarget, Unread> {
         let (_, device) = self.mounted(drive, generation)?;
-        Ok(DriveTarget { drive: drive.to_owned(), generation, device, generic: None, listed_bytes: 0, listed: Vec::new() })
+        Ok(DriveTarget { drive: drive.to_owned(), generation, device, generic: None, listed_bytes: 0, listed: Vec::new(), image: None })
     }
 
     fn eject(&self, drive: &str, generation: u64) -> Result<(), EjectRefusal> {

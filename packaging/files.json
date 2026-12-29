@@ -12,6 +12,8 @@
   "texts": [
     "LICENSE",
     "THIRD-PARTY-NOTICES.txt",
+    "findvuk-keydb.cfg",
+    "findvuk-keydb.txt",
     "ffmpeg/COPYING.GPLv3",
     "ffmpeg/SOURCE.txt",
     "ffmpeg/version.txt",

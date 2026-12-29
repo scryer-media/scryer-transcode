@@ -918,8 +918,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
+name = "scryer-dvdcss-sys"
+version = "0.2.7"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "scryer-optical-freemkv"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -927,14 +934,14 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-bdj"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
 
 [[package]]
 name = "scryer-transcode-command"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
 ]
@@ -955,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-link"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aws-lc-rs",
  "base64-simd",
@@ -978,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-menu"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "gif",
  "jpeg-turbo",
@@ -993,11 +1000,12 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-optical"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "blake3",
  "libc",
  "mediaprobe",
+ "scryer-dvdcss-sys",
  "scryer-optical-freemkv",
  "scryer-transcode-command",
  "scryer-transcode-link",
@@ -1011,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-run"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "crc-turbo",
@@ -1025,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-worker"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "blake3",

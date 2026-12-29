@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bdj", "crates/command", "crates/desktop-shell", "crates/link", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/optical-makemkv", "crates/run", "crates/tray", "crates/worker", "crates/testcore"]
+members = ["crates/bdj", "crates/command", "crates/desktop-shell", "crates/dvdcss-sys", "crates/link", "crates/menu", "crates/optical", "crates/optical-freemkv", "crates/optical-makemkv", "crates/run", "crates/tray", "crates/worker", "crates/testcore"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -9,7 +9,7 @@ edition = "2024"
 # link crate and every crate over it declare 1.97.1 (mediaprobe), the test
 # core 1.98.
 rust-version = "1.89"
-version = "0.2.6"
+version = "0.2.7"
 publish = false
 license = "GPL-3.0-or-later"
 repository = "https://github.com/scryer-media/scryer-transcode"
@@ -56,6 +56,7 @@ zeroize = "1.9.2"
 jpeg-turbo = "0.1.0"
 
 scryer-desktop-shell = { path = "crates/desktop-shell" }
+scryer-dvdcss-sys = { path = "crates/dvdcss-sys" }
 scryer-transcode-bdj = { path = "crates/bdj" }
 scryer-transcode-command = { path = "crates/command" }
 scryer-transcode-link = { path = "crates/link", default-features = false }

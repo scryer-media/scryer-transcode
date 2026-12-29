@@ -31,6 +31,8 @@ pub mod java_files;
 pub mod linux;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_backend;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod linux_sectors;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
 pub mod menu;

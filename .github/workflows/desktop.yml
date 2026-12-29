@@ -20,6 +20,7 @@ on:
       - crates/tray/**
       - crates/desktop-shell/**
       - container/ffmpeg-version
+      - container/findvuk-*
       - container/third-party-notices.py
       - .github/workflows/desktop.yml
   workflow_dispatch:
@@ -288,6 +289,21 @@ jobs:
             --features scryer-optical-freemkv/library > "$RUNNER_TEMP/metadata.json"
           python3 container/third-party-notices.py "$RUNNER_TEMP/metadata.json" THIRD-PARTY-NOTICES.txt \
             scryer-transcode-tray scryer-transcode-worker scryer-optical-freemkv
+      # release.yml's own, which the archives hold too.
+      - name: FindVUK's key file
+        if: inputs.release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: findvuk
+          path: findvuk
+      # Installers that ship nowhere need nothing from FindVUK's site.
+      - name: A made-up key file
+        if: ${{ !inputs.release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I container/findvuk-synthetic.py "$RUNNER_TEMP/findvuk.zip"
+          sh container/findvuk-fetch.sh --from "$RUNNER_TEMP/findvuk.zip" --out findvuk
       - name: Collect the files
         shell: bash
         env:
@@ -295,7 +311,7 @@ jobs:
         run: |
           set -euo pipefail
           sh packaging/stage.sh --target "$TARGET" --binaries built \
-            --notices THIRD-PARTY-NOTICES.txt --out stage
+            --notices THIRD-PARTY-NOTICES.txt --key-files findvuk --out stage
           tar -cf stage.tar -C stage .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

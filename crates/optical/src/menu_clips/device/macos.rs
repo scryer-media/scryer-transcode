@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 
 use super::{Taken, disc_length, whole_disk};
 
+/// Its errors are the system's. None is known here to say that the drive
+/// refused a read for the disc's protection.
+pub(super) type Disc = File;
+
+pub(super) fn disc(device: File) -> Disc {
+    device
+}
+
 /// `_IOR('d', 24, uint32_t)` (`sys/disk.h`).
 const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
 /// `_IOR('d', 25, uint64_t)` (`sys/disk.h`).
@@ -16,6 +24,11 @@ const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
 
 pub(super) fn raw(device: &Path) -> Option<PathBuf> {
     whole_disk(device).map(|disk| PathBuf::from(format!("/dev/r{disk}")))
+}
+
+/// What libdvdcss knows the drive by.
+pub(super) fn keyed(device: &Path) -> Option<PathBuf> {
+    raw(device)
 }
 
 /// The disc's length, which a seek to a device's end does not give.

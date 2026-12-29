@@ -15,8 +15,9 @@
 #                scryer-optical-freemkv, its MakeMKV helper
 #                scryer-optical-makemkv, linked to glibc
 #                (makemkv-helper.sh), and the helpers'
-#                THIRD-PARTY-NOTICES.txt, and bin/LICENSE the worker's
-#                licence; rootfs/ the empty state and scratch folders
+#                THIRD-PARTY-NOTICES.txt; bin/ FindVUK's community key file
+#                findvuk-keydb.cfg with its source and date, and LICENSE, the
+#                worker's licence; rootfs/ the empty state and scratch folders
 #
 # The build stages compile without network. The first builds the GPU user
 # space with Debian 13's compiler (gpu.sh), so its C++ libraries need
@@ -129,6 +130,9 @@ COPY --chmod=0755 bin/${TARGETARCH}/scryer-transcode-worker /usr/local/bin/scrye
 COPY --chmod=0755 bin/${TARGETARCH}/scryer-optical-freemkv /usr/local/bin/scryer-optical-freemkv
 # The MakeMKV helper, which the worker runs from beside itself too.
 COPY --chmod=0755 bin/${TARGETARCH}/scryer-optical-makemkv /usr/local/bin/scryer-optical-makemkv
+# FindVUK's community key file, which the worker finds beside itself and gives
+# the FreeMKV helper after the operator's own, and where it is from.
+COPY --chmod=0644 bin/findvuk-keydb.cfg bin/findvuk-keydb.txt /usr/local/bin/
 # The worker's licence, and the licences of the crates the helpers link.
 COPY --chmod=0644 bin/LICENSE /usr/share/licenses/scryer-transcode/LICENSE
 COPY --chmod=0644 bin/${TARGETARCH}/THIRD-PARTY-NOTICES.txt /usr/share/licenses/scryer-transcode/THIRD-PARTY-NOTICES.txt

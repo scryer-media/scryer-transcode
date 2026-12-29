@@ -14,8 +14,9 @@
 //! The drive is given up before the menu is drawn, for another job to take:
 //! the job is then held under a key of its own ([`Worker::let_drive_go`]).
 //!
-//! A protected DVD's menu can take more than an hour to fetch, while
-//! MakeMKV writes a decrypted image of the disc's start. When that begins,
+//! A protected DVD's menu that libdvdcss does not descramble can take more
+//! than an hour to fetch, while MakeMKV writes a decrypted image of the disc's
+//! start. When that begins,
 //! how far it is every [`IMAGE_LINE_EVERY`] and how it ended is in the log,
 //! and the core is told of its bytes.
 //!

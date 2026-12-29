@@ -4,9 +4,11 @@
 //!
 //! A Blu-ray's clips are decrypted through MakeMKV's own library. The
 //! library knows no DVD, whose menu files are often not scrambled at all and
-//! are then read as they are. A scrambled one is taken from MakeMKV's image
-//! of the disc, the one a read makes: it is written from the disc's start, so
-//! it is stopped as soon as it holds the last of them
+//! are then read as they are. A scrambled one is read through libdvdcss
+//! (`descrambled`), which is compiled into the program: it needs neither
+//! MakeMKV nor a registration. Where that fails, the file is taken from
+//! MakeMKV's image of the disc, the one a read makes: it is written from the
+//! disc's start, so it is stopped as soon as it holds the last of them
 //! ([`MakeMkv::start_of_image`]) and thrown away after the menu is out.
 //! MakeMKV has no argument for how much to write: [`MAX_IMAGE`], the room and
 //! the time are checked here. A slow drive may take well over an hour for it,
@@ -71,7 +73,8 @@ use crate::reader::DriveTarget;
 use crate::reader::child::{Ran, Recording, reader_command, run_asked_to_end};
 use crate::reader::makemkv::{ImageRun, MakeMkv};
 
-mod device;
+pub(crate) mod descrambled;
+pub(crate) mod device;
 pub mod helper;
 pub mod program;
 pub mod ranges;

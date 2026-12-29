@@ -9,11 +9,23 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::Taken;
 
+/// Its errors say why the drive refused a read ([`crate::unread`]).
+pub(super) type Disc = File;
+
+pub(super) fn disc(device: File) -> Disc {
+    device
+}
+
 /// `CTL_CODE(IOCTL_DISK_BASE, 0x17, METHOD_BUFFERED, FILE_READ_ACCESS)`.
 const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
 
 pub(super) fn raw(device: &Path) -> Option<PathBuf> {
     super::raw_volume(device)
+}
+
+/// What libdvdcss knows the drive by.
+pub(super) fn keyed(device: &Path) -> Option<PathBuf> {
+    super::raw_volume(device).map(|_| device.to_owned())
 }
 
 /// The volume's length, which a seek to its end does not give.

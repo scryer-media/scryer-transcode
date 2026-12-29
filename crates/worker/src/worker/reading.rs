@@ -38,10 +38,10 @@ use scryer_transcode_link::checkin::DiscFormat;
 use scryer_transcode_link::chunks::{AcceptedFile, KeptUse, ReadId, Resume};
 use scryer_transcode_link::evidence::{DiscEvidence, Reread};
 use scryer_transcode_optical::dvd_sectors::is_title_video;
-use scryer_transcode_optical::reader::format_of;
+use scryer_transcode_optical::reader::{dvdcss, format_of};
 
 use super::ahead::SentAhead;
-use super::kept::{Compared, Damage, KeptCopy, KeptError, KeptFile, NotTaken, Standing, take_in};
+use super::kept::{Compared, Damage, IMAGE, KeptCopy, KeptError, KeptFile, NotTaken, Standing, take_in};
 use super::why::{Fault, Why};
 use crate::client::{SendError, Sending, Tally, UploadError};
 use scryer_transcode_command::{RangeRead, ReaderKind};
@@ -142,6 +142,28 @@ impl Reading {
 
     pub fn bytes(&self) -> u64 {
         self.copy.as_ref().map_or(0, KeptCopy::bytes)
+    }
+
+    /// The bytes there are of the image a reader began.
+    pub fn image_bytes(&self) -> u64 {
+        self.copy.as_ref().map_or(0, KeptCopy::image_bytes)
+    }
+
+    /// `reader` writes its image of the disc into the read's folder, on from
+    /// where it was cut off: where, and how much there is of it.
+    pub async fn begin_image(&mut self, reader: ReaderKind) -> Result<(PathBuf, u64), Ended> {
+        let there = KeptCopy::off(&mut self.copy, move |c| c.begin_image(reader, dvdcss::settle)).await.map_err(unusable)?;
+        Ok((self.dir.join(IMAGE), there))
+    }
+
+    /// No reader goes on with the image one began.
+    pub async fn drop_image(&mut self) -> Result<(), Ended> {
+        KeptCopy::off(&mut self.copy, KeptCopy::drop_image).await.map_err(unusable)
+    }
+
+    /// The reader that wrote the image ended.
+    pub async fn measure_image(&mut self) -> Result<(), Ended> {
+        KeptCopy::off(&mut self.copy, KeptCopy::measure_image).await.map_err(unusable)
     }
 
     pub fn has_files(&self) -> bool {
