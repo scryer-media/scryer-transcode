@@ -31,12 +31,13 @@ words! {
     drive_no_rights, problem,
     settings_broken, data_folder, scratch_unusable, scratch_in_use, worker_missing, worker_blocked, incompatible, ended_with,
     // Why Scryer was not reached, or said no.
-    approval_lapsed, removed, not_expected, app_too_old, scryer_too_old, unreachable, scryer_busy, link_failed,
+    approval_lapsed, removed, not_expected, app_too_old, scryer_too_old, unreachable, scryer_busy, link_failed, untrusted,
     // Why something asked here was not done.
     not_an_address, not_scryer, pair_disabled, pair_busy, pair_limited, pair_denied, pair_mismatch, pair_failed, pair_unconfirmed, worker_too_old,
     enrolling_already, job_running, not_accepted, not_saved, key_malformed, key_not_taken, key_elsewhere, failed, no_worker,
     // First run.
-    step, connect_title, connect_text, scryer_url, points_to, connect, asking, pair_title, pair_where, pair_plain, pair_match,
+    step, connect_title, connect_text, scryer_url, points_to, connect, connect_anyway, asking, pair_title, pair_where, pair_plain,
+    pair_match,
     search, search_hint, found_here, looking, look_again, none_here, scryer_here, scratch_title, scratch_text, free, choose_folder, finish,
     // Settings.
     general, name, name_hint, scratch, floor, hardware_only, discs, optical, drives, drives_hint, makemkv, makemkv_hint, registered, found,

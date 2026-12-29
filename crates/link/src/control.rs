@@ -33,6 +33,7 @@ use crate::checkin::{
     DiscFormat, DriveState, Ffmpeg, FfmpegRelease, FfmpegSource, ForkLevel, GpuVendor, Hardware, HwProbe, IoKind, MAX_ENCODERS, MAX_PROBES, ProbeFailure,
     ProbeKind, ProblemCode, ReaderMissing, Registration,
 };
+use crate::enrol::CoreCertificate;
 use crate::error::ErrorKind;
 use crate::exit::ExitReason;
 use crate::log::Level;
@@ -217,7 +218,16 @@ pub enum Request {
     /// Enrol with this enrolment string. Answered once the core welcomed the
     /// worker ([`Message::Done`]) or the attempt failed; other requests are
     /// answered meanwhile. The string is used for one attempt and not kept.
-    Enrol { enrolment: SecretText },
+    /// `certificate` is saved with the enrolment, in place of what was saved
+    /// before; a worker before it passes over it and takes only a trusted
+    /// certificate.
+    Enrol { enrolment: SecretText, certificate: CoreCertificate },
+    /// Take any certificate from the core the worker is enrolled with
+    /// ([`CoreCertificate::Any`]), from now on and until it enrols again, and
+    /// dial at once if it waits to. Answered with [`Message::Done`] once
+    /// saved. A worker before it refuses it with
+    /// [`RefusalCode::UnknownRequest`].
+    AnyCertificate,
     /// Answered with [`Message::Config`].
     ReadConfig,
     /// Replace the settings in the worker's configuration file with these,
@@ -253,6 +263,7 @@ pub enum RequestKind {
     Resume,
     Drain,
     Enrol,
+    AnyCertificate,
     ReadConfig,
     WriteConfig,
     MakemkvKey,
@@ -271,6 +282,7 @@ impl Request {
             Self::Resume => RequestKind::Resume,
             Self::Drain => RequestKind::Drain,
             Self::Enrol { .. } => RequestKind::Enrol,
+            Self::AnyCertificate => RequestKind::AnyCertificate,
             Self::ReadConfig => RequestKind::ReadConfig,
             Self::WriteConfig { .. } => RequestKind::WriteConfig,
             Self::MakemkvKey { .. } => RequestKind::MakemkvKey,
@@ -291,6 +303,8 @@ struct RequestOut<'a> {
     protocol: Option<ProtocolRange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enrolment: Option<&'a SecretText>,
+    #[serde(skip_serializing_if = "CoreCertificate::is_trusted")]
+    any_certificate: CoreCertificate,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<&'a ConfigSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,6 +320,8 @@ struct RequestIn {
     #[serde(default)]
     enrolment: Option<SecretText>,
     #[serde(default)]
+    any_certificate: CoreCertificate,
+    #[serde(default)]
     settings: Option<Box<ConfigSettings>>,
     #[serde(default)]
     key: Option<SecretText>,
@@ -316,13 +332,22 @@ const REQUEST_ROOM: usize = 256;
 
 /// `request` as a frame.
 pub fn encode_request(id: u64, request: &Request) -> Result<Zeroizing<Vec<u8>>, ControlError> {
-    let mut out = RequestOut { id, request: request.kind(), protocol: None, enrolment: None, settings: None, key: None };
+    let mut out =
+        RequestOut { id, request: request.kind(), protocol: None, enrolment: None, any_certificate: CoreCertificate::Trusted, settings: None, key: None };
     match request {
         Request::Hello { protocol } => out.protocol = Some(*protocol),
-        Request::Enrol { enrolment } => out.enrolment = Some(enrolment),
+        Request::Enrol { enrolment, certificate } => (out.enrolment, out.any_certificate) = (Some(enrolment), *certificate),
         Request::WriteConfig { settings } => out.settings = Some(settings),
         Request::MakemkvKey { key } => out.key = key.as_ref(),
-        Request::Status | Request::Pause | Request::Resume | Request::Drain | Request::ReadConfig | Request::Identity | Request::Stop | Request::Unknown => {}
+        Request::Status
+        | Request::Pause
+        | Request::Resume
+        | Request::Drain
+        | Request::AnyCertificate
+        | Request::ReadConfig
+        | Request::Identity
+        | Request::Stop
+        | Request::Unknown => {}
     }
     // Room for the secret at its longest in JSON, so the buffer holding it
     // never moves.
@@ -339,7 +364,8 @@ pub fn decode_request(body: &[u8]) -> Result<(u64, Request), ControlError> {
         RequestKind::Pause => Request::Pause,
         RequestKind::Resume => Request::Resume,
         RequestKind::Drain => Request::Drain,
-        RequestKind::Enrol => Request::Enrol { enrolment: r.enrolment.ok_or(ControlError::Malformed)? },
+        RequestKind::Enrol => Request::Enrol { enrolment: r.enrolment.ok_or(ControlError::Malformed)?, certificate: r.any_certificate },
+        RequestKind::AnyCertificate => Request::AnyCertificate,
         RequestKind::ReadConfig => Request::ReadConfig,
         RequestKind::WriteConfig => Request::WriteConfig { settings: r.settings.ok_or(ControlError::Malformed)? },
         RequestKind::MakemkvKey => Request::MakemkvKey { key: r.key },
@@ -807,6 +833,9 @@ pub enum RefusalCode {
     /// The worker was started with a key, which wins.
     #[serde(rename = "CONTROL_MAKEMKV_KEY_CONFIGURED")]
     MakemkvKeyConfigured,
+    /// The worker is enrolled with no core.
+    #[serde(rename = "CONTROL_NOT_ENROLLED")]
+    NotEnrolled,
     /// A refusal of a newer worker.
     #[serde(other, rename = "CONTROL_UNKNOWN")]
     Unknown,
@@ -832,6 +861,7 @@ impl RefusalCode {
         Self::MakemkvKeyMalformed,
         Self::MakemkvKeyNotTaken,
         Self::MakemkvKeyConfigured,
+        Self::NotEnrolled,
     ];
 }
 
@@ -1156,7 +1186,9 @@ mod tests {
             Request::Pause,
             Request::Resume,
             Request::Drain,
-            Request::Enrol { enrolment: SecretText::new("synthetic enrolment".into()) },
+            Request::Enrol { enrolment: SecretText::new("synthetic enrolment".into()), certificate: CoreCertificate::Trusted },
+            Request::Enrol { enrolment: SecretText::new("synthetic enrolment".into()), certificate: CoreCertificate::Any },
+            Request::AnyCertificate,
             Request::ReadConfig,
             Request::WriteConfig { settings: Box::new(settings()) },
             Request::MakemkvKey { key: Some(SecretText::new("synthetic key".into())) },
@@ -1369,9 +1401,22 @@ mod tests {
         assert_eq!(s.stranger.as_deref(), Some("version"));
     }
 
+    /// An enrolment from a program that knows no choice of certificate, and
+    /// one to a worker that does not either.
+    #[test]
+    fn an_enrolment_without_a_word_on_the_certificate_takes_a_trusted_one() {
+        let (_, read) = decode_request(br#"{"id":1,"request":"enrol","enrolment":"e"}"#).unwrap();
+        let trusted = Request::Enrol { enrolment: SecretText::new("e".into()), certificate: CoreCertificate::Trusted };
+        assert_eq!(read, trusted);
+        let sent = |r: &Request| String::from_utf8(encode_request(1, r).unwrap()[HEAD..].to_vec()).unwrap();
+        assert_eq!(sent(&trusted), r#"{"id":1,"request":"enrol","enrolment":"e"}"#);
+        let any = Request::Enrol { enrolment: SecretText::new("e".into()), certificate: CoreCertificate::Any };
+        assert_eq!(sent(&any), r#"{"id":1,"request":"enrol","enrolment":"e","any_certificate":true}"#);
+    }
+
     #[test]
     fn the_enrolment_string_is_never_shown() {
-        let r = Request::Enrol { enrolment: SecretText::new("synthetic-enrolment".into()) };
+        let r = Request::Enrol { enrolment: SecretText::new("synthetic-enrolment".into()), certificate: CoreCertificate::Trusted };
         assert!(!format!("{r:?}").contains("synthetic"));
         let e = decode_request(br#"{"id":1,"request":"enrol","enrolment":["synthetic-enrolment"]}"#).unwrap_err();
         assert!(!format!("{e} {e:?}").contains("synthetic"));

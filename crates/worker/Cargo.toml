@@ -57,8 +57,8 @@ fault-injection = []
 optical-fake = ["scryer-transcode-optical/optical-fake"]
 
 [dev-dependencies]
-# Signs the TLS tests' own certificate.
-aws-lc-rs = { workspace = true }
+# The certificate signed by itself.
+scryer-transcode-link = { workspace = true, features = ["test-support"] }
 # The synthetic drive for the worker's own tests.
 scryer-transcode-optical = { workspace = true, features = ["optical-fake"] }
 # The reference core, for the binary started with its link on its standard

@@ -34,8 +34,8 @@
 //! take them: a relative one is relative to the folder the worker is
 //! started in, not to the file. The file holds no secret: the enrolment
 //! string and the MakeMKV key are refused in it. What starts a worker once
-//! or by hand (`--core`, `--enrol-file`, `--image`, `--link-stdio`) is a
-//! flag only.
+//! or by hand (`--core`, `--core-any-certificate`, `--enrol-file`, `--image`,
+//! `--link-stdio`) is a flag only.
 //!
 //! A program that runs the worker reads and replaces the file through it
 //! ([`write()`]). The file is then written anew: the comments and the order

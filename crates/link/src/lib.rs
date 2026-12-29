@@ -34,9 +34,9 @@
 //! [`handshake::ServerPolicy`]. Every error carries an [`ErrorKind`] with a
 //! stable code.
 //!
-//! The connection itself ([`carrier`], [`handshake`], [`record`], [`body`],
-//! [`accept`]) and the cryptography under it are the `transport` feature, on by default. A
-//! program that only shares the wire types builds without it.
+//! The connection itself ([`carrier`], [`web_tls`], [`handshake`],
+//! [`record`], [`body`], [`accept`]) and the cryptography under it are the
+//! `transport` feature, on by default. A program that only shares the wire types builds without it.
 
 #[cfg(feature = "transport")]
 pub mod accept;
@@ -84,6 +84,8 @@ pub mod titles;
 #[cfg(all(test, feature = "transport"))]
 mod vectors;
 pub mod version;
+#[cfg(feature = "transport")]
+pub mod web_tls;
 
 #[cfg(feature = "transport")]
 pub use crypto::{Identity, crc64, fingerprint, worker_id};

@@ -48,18 +48,22 @@ use crate::log_file::LogFile;
 use crate::logging::Logger;
 use crate::worker::{StartFailure, Worker, cancel_on_signal};
 use scryer_transcode_link::checkin::FfmpegSource;
+use scryer_transcode_link::enrol::CoreCertificate;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::keys::MakeMkvKey;
 use scryer_transcode_optical::menu_clips::program::{self, Program};
 use scryer_transcode_optical::reader::freemkv::MAX_OWN_KEY_FILES;
 use tokio_util::sync::CancellationToken;
 
-pub const USAGE: &str = "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core URL|HOST:PORT]
+pub const USAGE: &str =
+    "usage: scryer-transcode-worker --state DIR --scratch DIR [--ffmpeg PATH] [--enrol-file FILE|-] [--core URL|HOST:PORT] [--core-any-certificate]
   [--name NAME] [--scratch-label LABEL] [--scratch-floor-gib N] [--cache-mib N] [--hardware-only] [--no-nice]
   [--log-level error|warn|info|debug|trace] [--log-file NAME] [--image] [--config FILE] [--control-stdio]
   [--optical|--no-optical] [--optical-drive DEVICE] ... [--keydb PATH] ... [--makemkv PATH] [--no-makemkv]
   [--makemkv-registered] [--makemkv-key-file FILE|-] [--optical-keep-menu DIR]
   --config reads the settings from a TOML file; a flag wins over it, and it may hold --state and --scratch
+  --core-any-certificate connects over https though this system does not trust the certificate of Scryer's web address,
+    such as a self-signed one; it is kept until the worker enrols again
   --log-file writes the log to that file in the state folder's logs folder instead of to standard error
   --optical reads discs, --no-optical does not; with neither, discs are read if a drive is found at the start
   --makemkv-registered is for macOS only: elsewhere the worker finds MakeMKV's registration itself
@@ -176,6 +180,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
     let mut it = args.into_iter();
     let mut flags = Settings::default();
     let mut config = None;
+    let mut core_certificate = CoreCertificate::Trusted;
     let (mut core, mut enrol_file, mut image, mut keep_menu) = (None, None, false, None);
     let (mut stdio, mut core_fingerprint, mut control) = (false, None, false);
     let mut key_file: Option<String> = None;
@@ -197,6 +202,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
             Flag::Ffmpeg => flags.ffmpeg = Some(path_after(flag, &mut it)?),
             Flag::EnrolFile => enrol_file = Some(text_after(flag, &mut it)?),
             Flag::Core => core = Some(text_after(flag, &mut it)?.parse().map_err(|_| ConfigError::OutOfRange { origin, takes: Takes::CoreAddress })?),
+            Flag::CoreAnyCertificate => core_certificate = CoreCertificate::Any,
             Flag::Name => flags.name = Some(config_file::short_name(&text_after(flag, &mut it)?, origin)?),
             Flag::HardwareOnly => flags.hardware_only = Some(true),
             Flag::NoNice => flags.nice = Some(false),
@@ -244,7 +250,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
     let mode = match (stdio, core_fingerprint) {
         (true, _) if config.is_some() => return refused(Conflict::StdioWithConfig),
         (true, Some(fingerprint)) if !fingerprint.trim().is_empty() => {
-            if enrol_file.is_some() || core.is_some() {
+            if enrol_file.is_some() || core.is_some() || !core_certificate.is_trusted() {
                 return refused(Conflict::StdioWithEnrolment);
             }
             Mode::Stdio { core: fingerprint.trim().to_string() }
@@ -307,6 +313,7 @@ fn parse(args: Vec<OsString>, env_key: Option<OsString>) -> Result<Option<(Worke
         cfg.optical.fake_readers = fake_readers(fake_makemkv, fake_damage);
     }
     cfg.core = core;
+    cfg.core_certificate = core_certificate;
     cfg.name = s.name;
     cfg.scratch_label = s.scratch_label;
     cfg.scratch_floor_bytes = s.scratch_floor_bytes.unwrap_or(cfg.scratch_floor_bytes);
@@ -586,6 +593,18 @@ mod tests {
             let e = parse_(args(&format!("--state s --scratch t --core {bad}"))).unwrap_err();
             assert_eq!(e, ConfigError::OutOfRange { origin: Origin::Flag(Flag::Core), takes: Takes::CoreAddress }, "{bad}");
         }
+    }
+
+    /// On the command line, and after the image's own arguments.
+    #[test]
+    fn any_certificate_is_taken_only_with_its_flag() {
+        for start in ["--state s --scratch t", "--image --state s --scratch t --core https://nas"] {
+            let certificate = |more: &str| parse_(args(&format!("{start}{more}"))).unwrap().unwrap().0.core_certificate;
+            assert_eq!(certificate(""), CoreCertificate::Trusted);
+            assert_eq!(certificate(" --core-any-certificate"), CoreCertificate::Any);
+        }
+        let e = parse_(args("--link-stdio --core-fingerprint abc --scratch t --core-any-certificate")).unwrap_err();
+        assert_eq!(e, ConfigError::Conflict(Conflict::StdioWithEnrolment));
     }
 
     #[test]

@@ -14,9 +14,10 @@ default = ["transport"]
 # The connection: handshake, record layer and HTTP/2. The workspace's own
 # crates ask for it where they hold a connection; the MakeMKV helper, which
 # reaches the wire types through the optical crate, links none of it.
-transport = ["dep:aws-lc-rs", "dep:futures-util", "dep:h2", "dep:http", "dep:tokio-tungstenite"]
-# Builders for synthetic Matroska inputs of the join. Only tests, the fuzz
-# target and the measurement examples turn it on.
+transport = ["dep:aws-lc-rs", "dep:futures-util", "dep:h2", "dep:http", "dep:rustls", "dep:tokio-tungstenite"]
+# Builders for synthetic Matroska inputs of the join, and a certificate signed
+# by itself. Only tests, the fuzz target and the measurement examples turn it
+# on.
 test-support = []
 
 [dependencies]
@@ -33,6 +34,9 @@ h2 = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 # The join's MP4 packet reader.
 mediaprobe = { version = "0.6.0", default-features = false, features = ["probe"] }
+# TLS to a web address whose certificate the operator chose not to have
+# checked.
+rustls = { workspace = true, optional = true }
 scryer-transcode-command = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

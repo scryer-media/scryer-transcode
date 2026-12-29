@@ -19,14 +19,16 @@ use scryer_transcode_link::control::{
     SecretText, TakesEffect, WorkerState, WorkerStatus, decode_reply, encode_request,
 };
 use scryer_transcode_link::crypto::unhex;
-use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::enrol::{CoreAddress, CoreCertificate, Enrolment};
 use scryer_transcode_link::exit;
 use scryer_transcode_link::messages::{Notice, PassEnd, PassReport, PrefetchUnit, Push};
 use scryer_transcode_link::version::ProtocolRange;
+use scryer_transcode_link::web_tls::self_signed;
 use scryer_transcode_link::{Identity, crc64};
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// A failure bound only; a correct run never comes near it.
@@ -218,7 +220,44 @@ impl Tray {
 }
 
 fn enrol(text: String) -> Request {
-    Request::Enrol { enrolment: SecretText::new(text) }
+    enrol_with(text, CoreCertificate::Trusted)
+}
+
+fn enrol_with(text: String, certificate: CoreCertificate) -> Request {
+    Request::Enrol { enrolment: SecretText::new(text), certificate }
+}
+
+/// A server on this computer that takes TLS with a certificate it signed
+/// itself, for another name, and passes what is inside on to `core`'s web
+/// address.
+async fn self_signed_front(core: &TestCore) -> CoreAddress {
+    let web = core.web("/base").await.unwrap();
+    let (certificate, key) = self_signed::certificate();
+    let acceptor = tokio_rustls::TlsAcceptor::from(self_signed::server(certificate, &key));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, web) = (acceptor.clone(), web.clone());
+            tokio::spawn(async move {
+                // A worker that does not take the certificate ends here.
+                let Ok(mut outer) = acceptor.accept(tcp).await else { return };
+                let mut inner = TcpStream::connect((web.host(), web.port())).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut outer, &mut inner).await;
+            });
+        }
+    });
+    format!("https://{at}/base").parse().unwrap()
+}
+
+fn core_file(dir: &Path) -> PathBuf {
+    dir.join("state/core.json")
+}
+
+/// The saved choice, as the file has it.
+fn takes_any(dir: &Path) -> bool {
+    let core: serde_json::Value = serde_json::from_slice(&std::fs::read(core_file(dir)).unwrap()).unwrap();
+    core.get("any_certificate").is_some_and(|v| v == true)
 }
 
 fn plain(code: RefusalCode) -> Refusal {
@@ -343,6 +382,91 @@ async fn a_worker_waits_for_its_enrolment_and_enrols_over_the_channel() {
         let held = std::fs::read(file.unwrap().path()).unwrap_or_default();
         assert!(!held.windows(good.token.len()).any(|w| w == good.token.as_bytes()), "a token in the state folder");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn any_certificate_is_taken_once_told_and_is_kept() {
+    let dir = temp("control-certificate");
+    fake_ffmpeg(&dir);
+    let core = TestCore::start().await.unwrap();
+    let text = core.enrolment_at(self_signed_front(&core).await);
+    let untrusted = Some(LinkCause::Known(ErrorKind::TlsCertificate));
+    let mut tray = Tray::greeted(&dir, &[]).await;
+    tray.until(WorkerState::NotEnrolled).await;
+    assert_eq!(tray.refused(Request::AnyCertificate).await, plain(RefusalCode::NotEnrolled));
+    assert_eq!(tray.refused(enrol(text.clone())).await, Refusal { link: untrusted, ..plain(RefusalCode::EnrolmentFailed) });
+    assert_eq!(core.web_links(), 0);
+    assert_eq!(tray.ask(enrol_with(text, CoreCertificate::Any)).await, Message::Done);
+    tray.until(WorkerState::Ready).await;
+    assert_eq!(core.web_links(), 1);
+    tray.stop().await;
+    assert!(takes_any(&dir));
+
+    // Kept for the next start.
+    let mut tray = Tray::greeted(&dir, &[]).await;
+    tray.until(WorkerState::Ready).await;
+    tray.stop().await;
+
+    // An enrolment without the choice, whose server's certificate is not
+    // trusted (any more): it is made for it alone.
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(core_file(&dir)).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("any_certificate");
+    std::fs::write(core_file(&dir), saved.to_string()).unwrap();
+    let mut tray = Tray::greeted(&dir, &[]).await;
+    while tray.until(WorkerState::Connecting).await.link_error != untrusted {
+        assert!(tray.read().await);
+    }
+    assert_eq!(tray.ask(Request::AnyCertificate).await, Message::Done);
+    assert!(takes_any(&dir));
+    tray.until(WorkerState::Ready).await;
+    tray.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Start the worker by its flags alone; wait for a line of its log with all
+/// of `parts`, and end it.
+async fn logs(dir: &Path, more: &[&OsStr], parts: &[&str]) {
+    let mut child = command(dir).args(more).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let said = async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if parts.iter().all(|part| line.contains(part)) {
+                return;
+            }
+        }
+        panic!("ended without a line with {parts:?}");
+    };
+    tokio::time::timeout(LIMIT, said).await.expect("the line comes");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_without_a_program_names_the_flag_that_takes_any_certificate() {
+    let dir = temp("flag-certificate");
+    fake_ffmpeg(&dir);
+    let core = TestCore::start().await.unwrap();
+    let file = dir.join("enrolment");
+    std::fs::write(&file, core.enrolment_at(self_signed_front(&core).await)).unwrap();
+    let (flag, anyway) = ("--core-any-certificate", OsStr::new("--core-any-certificate"));
+    let enrolling = [OsStr::new("--enrol-file"), file.as_os_str()];
+    logs(&dir, &enrolling, &["link down", flag, "LINK_TLS_CERTIFICATE"]).await;
+    assert!(!core_file(&dir).exists());
+    logs(&dir, &[enrolling[0], enrolling[1], anyway], &["any certificate is taken"]).await;
+    assert!(takes_any(&dir));
+
+    // The worker is enrolled, and the choice is made afterwards.
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(core_file(&dir)).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("any_certificate");
+    std::fs::write(core_file(&dir), saved.to_string()).unwrap();
+    logs(&dir, &[], &["link down", flag, "LINK_TLS_CERTIFICATE"]).await;
+    logs(&dir, &[anyway], &["any certificate is taken"]).await;
+    assert!(takes_any(&dir));
+    // Kept without the flag.
+    let before = core.web_links();
+    let mut child = command(&dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    core.wait_for(LIMIT, |e| (matches!(e, Event::CheckIn(_)) && core.web_links() > before).then_some(())).await.expect("it links");
+    child.kill().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

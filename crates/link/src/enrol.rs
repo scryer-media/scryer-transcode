@@ -13,6 +13,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 pub const PREFIX: &str = "scryer-tx1";
 /// Largest enrolment token accepted.
 pub const MAX_TOKEN: usize = 256;
@@ -20,6 +22,44 @@ pub const MAX_TOKEN: usize = 256;
 const MAX_ENROLMENT: usize = 1024;
 /// Where the link is under the core's web address.
 pub const LINK_PATH: &str = "transcode-link";
+
+/// Which certificate a worker takes from the server at the core's `https` web
+/// address. The operator's choice, for one worker and its core. On disk and on
+/// the control channel it is whether any certificate is taken.
+///
+/// [`Self::Any`] does not weaken the link: the link's own handshake proves both
+/// ends and encrypts inside the TLS, and pairing pins both keys by the code
+/// people compare.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum CoreCertificate {
+    /// One this system trusts, for the address's own name.
+    #[default]
+    Trusted,
+    /// Any, such as one signed by itself.
+    Any,
+}
+
+impl CoreCertificate {
+    pub fn is_trusted(&self) -> bool {
+        match self {
+            Self::Trusted => true,
+            Self::Any => false,
+        }
+    }
+}
+
+impl From<bool> for CoreCertificate {
+    fn from(any: bool) -> Self {
+        if any { Self::Any } else { Self::Trusted }
+    }
+}
+
+impl From<CoreCertificate> for bool {
+    fn from(c: CoreCertificate) -> Self {
+        !c.is_trusted()
+    }
+}
 
 /// Where a worker reaches the core.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

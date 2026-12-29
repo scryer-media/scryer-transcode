@@ -2204,6 +2204,7 @@ dependencies = [
  "h2",
  "http",
  "mediaprobe 0.6.0",
+ "rustls",
  "scryer-transcode-command",
  "serde",
  "serde_json",
@@ -2305,7 +2306,6 @@ name = "scryer-transcode-worker"
 version = "0.2.6"
 dependencies = [
  "anyhow",
- "aws-lc-rs",
  "blake3",
  "bytes",
  "crc-turbo",

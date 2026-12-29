@@ -26,5 +26,9 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 toml = { workspace = true, features = ["serde"] }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+# A certificate signed by itself.
+scryer-transcode-link = { workspace = true, features = ["test-support"] }
+
 [build-dependencies]
 embed-resource = "3.0.12"

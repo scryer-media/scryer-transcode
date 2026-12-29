@@ -66,19 +66,22 @@ struct Told {
 
 type EnrolAnswer = Result<(), Refusal>;
 
-/// An enrolment asked for over the channel.
+/// What the run loop was asked for over the channel.
 #[derive(Default)]
 struct Asked {
-    /// Taken by the run loop for its one attempt.
-    text: Option<SecretText>,
+    /// An enrolment string and the certificate taken with it, for one
+    /// attempt.
+    text: Option<(SecretText, CoreCertificate)>,
     /// There until the attempt is answered.
     answer: Option<oneshot::Sender<EnrolAnswer>>,
+    /// The saved core changed: read it again and dial.
+    redial: bool,
 }
 
 pub(super) struct Control {
     told: Mutex<Told>,
     asked: Mutex<Asked>,
-    /// An enrolment was put in `asked`. One waiter: the run loop.
+    /// Something was put in `asked`. One waiter: the run loop.
     given: Notify,
     /// Something in the status may have changed. One waiter: the channel.
     changed: Notify,
@@ -141,13 +144,13 @@ impl Control {
 
     /// Hand an enrolment string to the run loop; `None` while another is
     /// not answered yet.
-    fn ask_enrolment(&self, text: SecretText) -> Option<oneshot::Receiver<EnrolAnswer>> {
+    fn ask_enrolment(&self, text: SecretText, certificate: CoreCertificate) -> Option<oneshot::Receiver<EnrolAnswer>> {
         let mut asked = self.asked.locked();
         if asked.answer.is_some() {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        *asked = Asked { text: Some(text), answer: Some(tx) };
+        (asked.text, asked.answer) = (Some((text, certificate)), Some(tx));
         drop(asked);
         self.given.notify_one();
         Some(rx)
@@ -156,17 +159,35 @@ impl Control {
     /// Wait until an enrolment string waits to be taken. Cancel-safe: it
     /// takes nothing.
     pub(super) async fn enrolment_given(&self) {
+        self.until_asked(|asked| asked.text.is_some()).await;
+    }
+
+    /// [`Self::enrolment_given`], or the saved core changed.
+    pub(super) async fn dial_asked(&self) {
+        self.until_asked(|asked| asked.text.is_some() || asked.redial).await;
+    }
+
+    async fn until_asked(&self, is: impl Fn(&Asked) -> bool) {
         loop {
             let given = self.given.notified();
-            if self.asked.locked().text.is_some() {
+            if is(&self.asked.locked()) {
                 return;
             }
             given.await;
         }
     }
 
-    pub(super) fn take_enrolment(&self) -> Option<SecretText> {
+    pub(super) fn take_enrolment(&self) -> Option<(SecretText, CoreCertificate)> {
         self.asked.locked().text.take()
+    }
+
+    fn ask_redial(&self) {
+        self.asked.locked().redial = true;
+        self.given.notify_one();
+    }
+
+    pub(super) fn take_redial(&self) -> bool {
+        std::mem::take(&mut self.asked.locked().redial)
     }
 
     pub(super) fn enrolment_unanswered(&self) -> bool {
@@ -215,6 +236,7 @@ impl Drop for HeldToken {
 #[derive(Clone)]
 pub(super) struct Given {
     address: CoreAddress,
+    certificate: CoreCertificate,
     fingerprint: String,
     token: Arc<HeldToken>,
     /// The keyed hash of the whole string ([`state::enrol_mac`]).
@@ -222,17 +244,19 @@ pub(super) struct Given {
 }
 
 impl Given {
-    pub(super) fn new(e: Enrolment, mac: String, log: &Logger) -> Self {
+    pub(super) fn new(e: Enrolment, certificate: CoreCertificate, mac: String, log: &Logger) -> Self {
         let text = Zeroizing::new(e.token);
         log.add_secret(&text);
-        Self { address: e.address, fingerprint: e.fingerprint, token: Arc::new(HeldToken { text, log: log.clone() }), mac }
+        Self { address: e.address, certificate, fingerprint: e.fingerprint, token: Arc::new(HeldToken { text, log: log.clone() }), mac }
     }
 
-    /// The address to dial, the core to find there and what to show it.
+    /// The address to dial, the certificate taken there, the core to find
+    /// there and what to show it.
     /// `core` is the address the operator set, which wins over the string's.
-    pub(super) fn into_dial(self, core: Option<&CoreAddress>) -> (CoreAddress, CorePin, Presents) {
+    pub(super) fn into_dial(self, core: Option<&CoreAddress>) -> (CoreAddress, CoreCertificate, CorePin, Presents) {
         let address = core.cloned().unwrap_or(self.address);
-        (address.clone(), CorePin::Fingerprint(self.fingerprint), Presents::Enrolment { token: self.token, address, mac: self.mac })
+        let presents = Presents::Enrolment { token: self.token, address: address.clone(), certificate: self.certificate, mac: self.mac };
+        (address, self.certificate, CorePin::Fingerprint(self.fingerprint), presents)
     }
 }
 
@@ -246,6 +270,7 @@ pub(super) enum Presents {
     Enrolment {
         token: Arc<HeldToken>,
         address: CoreAddress,
+        certificate: CoreCertificate,
         mac: String,
     },
 }
@@ -259,12 +284,12 @@ impl Presents {
         }
     }
 
-    /// The token is used: let it go. The address and the hash to save the
-    /// enrolment with.
-    pub(super) fn spent(self) -> Option<(CoreAddress, String)> {
+    /// The token is used: let it go. The address, the certificate and the
+    /// hash to save the enrolment with.
+    pub(super) fn spent(self) -> Option<(CoreAddress, CoreCertificate, String)> {
         match self {
             Self::Key | Self::Started => None,
-            Self::Enrolment { address, mac, .. } => Some((address, mac)),
+            Self::Enrolment { address, certificate, mac, .. } => Some((address, certificate, mac)),
         }
     }
 }
@@ -542,10 +567,11 @@ impl<W: AsyncWrite + Unpin> Channel<W> {
                 self.worker.taking_changed();
                 Message::Done
             }
-            Request::Enrol { enrolment } => match self.enrol(id, enrolment) {
+            Request::Enrol { enrolment, certificate } => match self.enrol(id, enrolment, certificate) {
                 Ok(()) => return Ok(()),
                 Err(code) => Message::Refused { refusal: code.into() },
             },
+            Request::AnyCertificate => done_or(self.any_certificate().await),
             Request::ReadConfig => match self.read_config().await {
                 Ok(settings) => Message::Config { settings: Box::new(settings) },
                 Err(refusal) => Message::Refused { refusal },
@@ -596,7 +622,7 @@ impl<W: AsyncWrite + Unpin> Channel<W> {
     }
 
     /// Hand the string to the run loop; its answer comes later.
-    fn enrol(&mut self, id: u64, text: SecretText) -> Result<(), RefusalCode> {
+    fn enrol(&mut self, id: u64, text: SecretText, certificate: CoreCertificate) -> Result<(), RefusalCode> {
         let w = &self.worker;
         // The run loop parses it again when it dials: only the text waits.
         match Enrolment::parse(text.expose()) {
@@ -609,8 +635,30 @@ impl<W: AsyncWrite + Unpin> Channel<W> {
         if w.links.current().is_some() && !w.held.locked().by_resource.is_empty() {
             return Err(RefusalCode::JobsHeld);
         }
-        let answer = w.control.ask_enrolment(text).ok_or(RefusalCode::EnrolmentUnderWay)?;
+        let answer = w.control.ask_enrolment(text, certificate).ok_or(RefusalCode::EnrolmentUnderWay)?;
         self.enrolling = Some((id, answer));
+        Ok(())
+    }
+
+    /// Saved before the answer, for the core the worker is enrolled with.
+    async fn any_certificate(&mut self) -> Result<(), Refusal> {
+        // Its own end says which core that is.
+        if self.enrolling.is_some() {
+            return Err(RefusalCode::EnrolmentUnderWay.into());
+        }
+        let w = &self.worker;
+        let dir = w.cfg.state.clone();
+        let saved = tokio::task::spawn_blocking(move || state::take_any_certificate(&dir)).await;
+        match saved.unwrap_or_else(|e| Err(e.into())) {
+            Ok(state::CertificateChoice::Saved) => w.log.info(LOG, ANY_CERTIFICATE),
+            Ok(state::CertificateChoice::Already) => {}
+            Ok(state::CertificateChoice::NotEnrolled) => return Err(RefusalCode::NotEnrolled.into()),
+            Err(e) => {
+                w.log.error(LOG, format!("the choice of certificate could not be saved: {e:#}"));
+                return Err(RefusalCode::StateUnusable.into());
+            }
+        }
+        w.control.ask_redial();
         Ok(())
     }
 

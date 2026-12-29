@@ -967,6 +967,7 @@ dependencies = [
  "h2",
  "http",
  "mediaprobe",
+ "rustls",
  "scryer-transcode-command",
  "serde",
  "serde_json",

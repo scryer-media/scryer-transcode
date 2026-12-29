@@ -9,6 +9,7 @@ use scryer_desktop_shell::relaunch;
 use scryer_desktop_shell::ui::{App, Event, MenuEntry, Question, Shell, Waker};
 use scryer_transcode_link::checkin::{DriveState, ReaderMissing};
 use scryer_transcode_link::control::{FfmpegFacts, MakeMkvFacts, RefusalCode, WorkerState};
+use scryer_transcode_link::enrol::CoreCertificate;
 
 use crate::TITLE;
 use crate::detected;
@@ -63,7 +64,6 @@ enum Pairing {
     Idle,
     /// The worker was asked for its key, when it had told it this many times.
     Key {
-        address: Address,
         told: u64,
     },
     Asking(Attempt),
@@ -104,6 +104,15 @@ impl NotPaired {
         }
     }
 
+    /// The certificate is all that stopped it.
+    fn untrusted(&self) -> bool {
+        match self {
+            Self::Refused(why) => *why == Refused::Certificate,
+            Self::Worker(why) => why.untrusted(),
+            Self::NotAnAddress | Self::WorkerTooOld => false,
+        }
+    }
+
     fn said(&self, w: &Words) -> String {
         match self {
             Self::NotAnAddress => w.not_an_address.clone(),
@@ -136,6 +145,8 @@ pub struct Tray {
     /// well.
     reconnecting: Option<u64>,
     pairing: Pairing,
+    /// What is or was last connected to, and which certificate is taken there.
+    asked: Option<(Address, CoreCertificate)>,
     /// The look for Scryer on this network, once the person asks for one.
     search: Search,
     /// The first run's folder is being written, when this many changes had
@@ -191,6 +202,7 @@ impl Tray {
             at_sign_in,
             reconnecting: None,
             pairing: Pairing::Idle,
+            asked: None,
             finishing: None,
             picked: None,
             pick: 0,
@@ -258,15 +270,44 @@ impl Tray {
         if self.pairing.under_way() || self.quitting {
             return;
         }
-        self.pairing = match Address::parse(text) {
-            None => Pairing::Failed(NotPaired::NotAnAddress),
+        match Address::parse(text) {
+            None => self.pairing = Pairing::Failed(NotPaired::NotAnAddress),
+            Some(address) => self.connect(address, CoreCertificate::Trusted),
+        }
+    }
+
+    fn connect(&mut self, address: Address, certificate: CoreCertificate) {
+        self.asked = Some((address, certificate));
+        self.pairing = if self.now.jobs() > 0 {
             // The worker would not take the enrolment at the end.
-            Some(_) if self.now.jobs() > 0 => Pairing::Failed(NotPaired::Worker(Failure::Refused(Box::new(RefusalCode::JobsHeld.into())))),
-            Some(address) => {
-                let told = self.now.identified;
-                if self.engine.ask(Command::Identity) { Pairing::Key { address, told } } else { Pairing::Failed(NotPaired::Worker(Failure::NoWorker)) }
-            }
+            Pairing::Failed(NotPaired::Worker(Failure::Refused(Box::new(RefusalCode::JobsHeld.into()))))
+        } else {
+            let told = self.now.identified;
+            if self.engine.ask(Command::Identity) { Pairing::Key { told } } else { Pairing::Failed(NotPaired::Worker(Failure::NoWorker)) }
         };
+    }
+
+    /// Whether the certificate is all that stopped the last connecting.
+    fn pairing_untrusted(&self) -> bool {
+        matches!(&self.pairing, Pairing::Failed(why) if why.untrusted()) && !self.quitting
+    }
+
+    /// Whether it is all that keeps the worker from its Scryer. What the
+    /// person just tried comes first.
+    fn link_untrusted(&self) -> bool {
+        self.now.status.untrusted() && !self.pairing.under_way() && !self.pairing_untrusted() && !self.quitting
+    }
+
+    /// Do again what the certificate stopped, and take any this time.
+    fn connect_anyway(&mut self) {
+        if self.pairing_untrusted() {
+            let Some((address, _)) = self.asked.take() else { return };
+            self.log.line(format_args!("connecting with a certificate that is not trusted, as asked"));
+            self.connect(address, CoreCertificate::Any);
+        } else if self.link_untrusted() {
+            self.log.line(format_args!("the worker is told to take a certificate that is not trusted, as asked"));
+            self.ask(Command::AnyCertificate);
+        }
     }
 
     /// Take the next step of pairing, where one is due.
@@ -274,11 +315,12 @@ impl Tray {
         let next = match &self.pairing {
             Pairing::Idle | Pairing::Failed(_) => return,
             Pairing::Key { told, .. } if self.now.identified == *told => return,
-            Pairing::Key { address, .. } => match &self.now.identity {
+            Pairing::Key { .. } => match &self.now.identity {
                 Some(Ok(worker_key)) => {
+                    let Some((address, certificate)) = &self.asked else { return };
                     let name = self.now.settings.as_ref().and_then(|s| s.name.clone()).unwrap_or_default();
                     let waker = self.waker.clone();
-                    let ask = Ask { address: address.clone(), worker_key: *worker_key, name };
+                    let ask = Ask { address: address.clone(), certificate: *certificate, worker_key: *worker_key, name };
                     Pairing::Asking(Attempt::start(ask, move || waker.wake()))
                 }
                 Some(Err(why)) => Pairing::Failed(NotPaired::key(why.clone())),
@@ -289,7 +331,8 @@ impl Tray {
                 pairing::Standing::Ended(why) => Pairing::Failed(NotPaired::Refused(why)),
                 pairing::Standing::Approved => {
                     let next = Pairing::Enrolling { well: self.now.enrolled, not: self.now.not_enrolled };
-                    let given = attempt.take_enrolment().is_some_and(|enrolment| self.engine.ask(Command::Enrol(enrolment)));
+                    let certificate = self.asked.as_ref().map(|(_, certificate)| *certificate).unwrap_or_default();
+                    let given = attempt.take_enrolment().is_some_and(|enrolment| self.engine.ask(Command::Enrol(enrolment, certificate)));
                     if given { next } else { Pairing::Failed(NotPaired::Worker(Failure::NoWorker)) }
                 }
             },
@@ -320,19 +363,20 @@ impl Tray {
             Pairing::Idle => PairingView::default(),
             Pairing::Key { .. } => busy(&w.asking, true),
             Pairing::Asking(attempt) => match attempt.standing() {
-                pairing::Standing::Code { code, address, check } => {
-                    let (plain, confirmed) = match check {
+                pairing::Standing::Code { code, address, check, .. } => {
+                    let (compare, confirmed) = match check {
                         Check::NotNeeded => (false, false),
                         Check::Awaited { .. } => (true, false),
                         Check::Confirmed => (true, true),
                     };
-                    PairingView { code: Some(CodeView { digits: code.to_string(), address, plain, confirmed }), stops: true, ..PairingView::default() }
+                    let note = compare.then(|| w.pair_plain.clone());
+                    PairingView { code: Some(CodeView { digits: code.to_string(), address, note, confirmed }), stops: true, ..PairingView::default() }
                 }
                 pairing::Standing::Approved => busy(&w.connecting, true),
                 pairing::Standing::Asking | pairing::Standing::Ended(_) => busy(&w.asking, true),
             },
             Pairing::Enrolling { .. } => busy(&w.connecting, false),
-            Pairing::Failed(why) => PairingView { failed: Some(why.said(w)), ..PairingView::default() },
+            Pairing::Failed(why) => PairingView { failed: Some(why.said(w)), connect_anyway: self.pairing_untrusted(), ..PairingView::default() },
         }
     }
 
@@ -581,6 +625,7 @@ impl Tray {
                 | Status::Incompatible
                 | Status::Unknown => false,
             },
+            connect_anyway: self.link_untrusted(),
             pairing: self.pairing_view(),
             nearby: self.search.look().map(|look| NearbyView { looking: look.state() == discovery::State::Looking, found: look.found() }),
             scryer_here: self.scryer_here,
@@ -768,6 +813,7 @@ impl Tray {
                 return;
             }
             FromPage::Pair { address } => self.pair(&address),
+            FromPage::ConnectAnyway => self.connect_anyway(),
             // An enrolment the worker has already is its to finish.
             FromPage::CancelPairing => {
                 if !matches!(self.pairing, Pairing::Enrolling { .. }) {
@@ -919,6 +965,16 @@ mod tests {
             assert_eq!(Choice::of(choice.id()), Some(choice));
         }
         assert_eq!(Choice::of(0), None);
+    }
+
+    #[test]
+    fn only_a_failure_at_the_certificate_is_offered_again() {
+        let words = crate::words::Locale::En.words().unwrap();
+        assert!(NotPaired::Refused(Refused::Certificate).untrusted());
+        assert_eq!(NotPaired::Refused(Refused::Certificate).said(&words), words.untrusted);
+        for other in [NotPaired::NotAnAddress, NotPaired::WorkerTooOld, NotPaired::Refused(Refused::Unreachable), NotPaired::Worker(Failure::NoWorker)] {
+            assert!(!other.untrusted(), "{other:?}");
+        }
     }
 
     #[test]

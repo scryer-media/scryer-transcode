@@ -4,7 +4,8 @@
 //!
 //! The link does not rely on this TLS; its own handshake proves the core.
 //! A certificate this system does not trust still refuses the connection,
-//! with a code of its own, and nothing turns that off.
+//! with a code of its own, unless the operator chose to take any
+//! ([`CoreCertificate`]).
 
 use std::io;
 use std::sync::Arc;
@@ -13,7 +14,8 @@ use std::time::Duration;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
-use scryer_transcode_link::{ErrorKind, LinkError};
+use scryer_transcode_link::enrol::CoreCertificate;
+use scryer_transcode_link::{ErrorKind, LinkError, web_tls};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -30,9 +32,20 @@ pub(crate) async fn tcp(to: impl ToSocketAddrs, limit: Duration) -> Result<TcpSt
 }
 
 /// TLS with the certificates this system trusts, read anew for each
-/// connection: one installed later counts at the next dial.
-pub(crate) async fn tls(tcp: TcpStream, host: &str, limit: Duration) -> Result<TlsStream<TcpStream>, LinkError> {
+/// connection: one installed later counts at the next dial. Or with any
+/// certificate, where no failure is the certificate's.
+pub(crate) async fn tls(tcp: TcpStream, host: &str, certificate: CoreCertificate, limit: Duration) -> Result<TlsStream<TcpStream>, LinkError> {
     within(limit, "TLS", async {
+        match certificate {
+            CoreCertificate::Trusted => {}
+            CoreCertificate::Any => {
+                let config = web_tls::any_certificate().map_err(refused)?;
+                return secure(tcp, host, config).await.map_err(|e| match e.kind() {
+                    ErrorKind::TlsCertificate => LinkError::new(ErrorKind::Tls, e.detail()),
+                    _ => e,
+                });
+            }
+        }
         // On Linux this reads the system's certificate files.
         let config = tokio::task::spawn_blocking(system_trust).await.map_err(|_| LinkError::new(ErrorKind::Tls, "the system's certificates were not read"))?;
         secure(tcp, host, config.map_err(refused)?).await
@@ -70,10 +83,9 @@ fn refused(e: rustls::Error) -> LinkError {
 
 #[cfg(test)]
 mod tests {
-    use aws_lc_rs::rand::SystemRandom;
-    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use rustls::{RootCertStore, ServerConfig};
+    use rustls::RootCertStore;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use scryer_transcode_link::web_tls::self_signed::{self, certificate};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
@@ -83,53 +95,15 @@ mod tests {
     /// A failure bound only.
     const LIMIT: Duration = Duration::from_secs(60);
 
-    fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
-        let body = parts.concat();
-        let mut out = vec![tag];
-        match body.len() {
-            n @ 0..=127 => out.push(n as u8),
-            n @ 128..=255 => out.extend([0x81, n as u8]),
-            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
-        }
-        out.extend(body);
-        out
-    }
-
-    /// A certificate for `core.test`, signed by itself, and its key.
-    fn certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        const SEQUENCE: u8 = 0x30;
-        const OID: u8 = 0x06;
-        let random = SystemRandom::new();
-        let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key.as_ref()).unwrap();
-        let ecdsa_sha256 = der(SEQUENCE, &[&der(OID, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]])]);
-        let name = der(SEQUENCE, &[&der(0x31, &[&der(SEQUENCE, &[&der(OID, &[&[0x55, 4, 3]]), &der(0x0c, &[b"core.test"])])])]);
-        let valid = der(SEQUENCE, &[&der(0x17, &[b"200101000000Z"]), &der(0x17, &[b"491231235959Z"])]);
-        let p256 = der(SEQUENCE, &[&der(OID, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]]), &der(OID, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7]])]);
-        let public = der(SEQUENCE, &[&p256, &der(3, &[&[0], pair.public_key().as_ref()])]);
-        let names = der(4, &[&der(SEQUENCE, &[&der(0x82, &[b"core.test"])])]);
-        let extensions = der(0xa3, &[&der(SEQUENCE, &[&der(SEQUENCE, &[&der(OID, &[&[0x55, 0x1d, 0x11]]), &names])])]);
-        let version = der(0xa0, &[&der(2, &[&[2]])]);
-        let body = der(SEQUENCE, &[&version, &der(2, &[&[1]]), &ecdsa_sha256, &name, &valid, &name, &public, &extensions]);
-        let signature = pair.sign(&random, &body).unwrap();
-        let whole = der(SEQUENCE, &[&body, &ecdsa_sha256, &der(3, &[&[0], signature.as_ref()])]);
-        (whole.into(), PrivatePkcs8KeyDer::from(key.as_ref().to_vec()).into())
-    }
-
     /// A TLS server on the loopback that sends back what it reads first, or
     /// ends with the handshake; and a connection to it.
     async fn server(certificate: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> (TcpStream, tokio::task::JoinHandle<io::Result<()>>) {
-        let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)
-            .unwrap();
+        let config = self_signed::server(certificate, &key);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let serving = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await?;
-            let mut tls = TlsAcceptor::from(Arc::new(config)).accept(tcp).await?;
+            let mut tls = TlsAcceptor::from(config).accept(tcp).await?;
             let mut said = [0; 5];
             tls.read_exact(&mut said).await?;
             tls.write_all(&said).await?;
@@ -142,7 +116,7 @@ mod tests {
     async fn a_certificate_this_system_does_not_trust_is_refused() {
         let (certificate, key) = certificate();
         let (tcp, serving) = server(certificate, key).await;
-        let e = tls(tcp, "core.test", LIMIT).await.err().expect("refused");
+        let e = tls(tcp, "core.test", CoreCertificate::Trusted, LIMIT).await.err().expect("refused");
         assert_eq!((e.kind(), e.code()), (ErrorKind::TlsCertificate, "LINK_TLS_CERTIFICATE"), "{e}");
         assert!(serving.await.unwrap().is_err(), "nothing was sent");
     }
@@ -170,18 +144,44 @@ mod tests {
         }
     }
 
+    /// Signed by itself and for another name: taken where any is.
+    #[tokio::test]
+    async fn any_certificate_opens_for_any_name_where_chosen() {
+        for host in ["core.test", "other.test", "127.0.0.1"] {
+            let (certificate, key) = certificate();
+            let (tcp, serving) = server(certificate, key).await;
+            let mut stream = tls(tcp, host, CoreCertificate::Any, LIMIT).await.unwrap();
+            stream.write_all(b"hello").await.unwrap();
+            let mut back = Vec::new();
+            tokio::time::timeout(LIMIT, stream.read_to_end(&mut back)).await.unwrap().unwrap();
+            assert_eq!(back, b"hello");
+            serving.await.unwrap().unwrap();
+        }
+    }
+
+    /// A server that does not hold the key of the certificate it shows.
+    #[tokio::test]
+    async fn the_handshake_is_signed_by_the_certificate_whichever_is_taken() {
+        let ((certificate, _), (_, another)) = (certificate(), certificate());
+        let (tcp, serving) = server(certificate, another).await;
+        assert_eq!(tls(tcp, "core.test", CoreCertificate::Any, LIMIT).await.err().expect("refused").kind(), ErrorKind::Tls);
+        assert!(serving.await.unwrap().is_err(), "nothing was sent");
+    }
+
     #[tokio::test]
     async fn a_server_without_tls_and_one_that_says_nothing_are_told_apart() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = listener.local_addr().unwrap();
-        let (tcp_, plain) = tokio::join!(tcp(at, LIMIT), listener.accept());
-        let (mut plain, _) = plain.unwrap();
-        plain.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await.unwrap();
-        assert_eq!(tls(tcp_.unwrap(), "core.test", LIMIT).await.err().expect("refused").kind(), ErrorKind::Tls);
+        for certificate in [CoreCertificate::Trusted, CoreCertificate::Any] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let (tcp_, plain) = tokio::join!(tcp(at, LIMIT), listener.accept());
+            let (mut plain, _) = plain.unwrap();
+            plain.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await.unwrap();
+            assert_eq!(tls(tcp_.unwrap(), "core.test", certificate, LIMIT).await.err().expect("refused").kind(), ErrorKind::Tls);
 
-        let (tcp_, silent) = tokio::join!(tcp(at, LIMIT), listener.accept());
-        let e = tls(tcp_.unwrap(), "core.test", Duration::from_millis(1)).await.err().expect("given up");
-        assert_eq!(e.kind(), ErrorKind::Timeout);
-        drop(silent);
+            let (tcp_, silent) = tokio::join!(tcp(at, LIMIT), listener.accept());
+            let e = tls(tcp_.unwrap(), "core.test", certificate, Duration::from_millis(1)).await.err().expect("given up");
+            assert_eq!(e.kind(), ErrorKind::Timeout);
+            drop(silent);
+        }
     }
 }
