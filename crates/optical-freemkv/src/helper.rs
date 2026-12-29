@@ -24,8 +24,9 @@ pub struct Args {
     pub parent_pipe: bool,
 }
 
-/// Key files one run takes.
-pub const MAX_KEY_FILES: usize = 32;
+/// Key files one run takes: 16 of the worker's own, 16 Scryer hands it and
+/// the one shipped with it.
+pub const MAX_KEY_FILES: usize = 33;
 
 /// `--device <path> --into <path> [--keydb <path>]... [--parent-pipe]`:
 /// the device and the folder once each, any number of key files up to

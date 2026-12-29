@@ -1,7 +1,7 @@
 #!/bin/sh
 # Test archive.sh with a made-up ffmpeg release: what each target's archive
 # holds, and that nothing is packed when a check on the ffmpeg or on the Linux
-# MakeMKV helper fails.
+# MakeMKV helper fails, or without FindVUK's key file.
 #
 #   container/archive-test.sh
 #
@@ -91,6 +91,9 @@ arm=/lib/ld-linux-aarch64.so.1
 helper makemkv-x86_64 "$intel" libgcc_s.so.1 "GLIBC_$glibc"
 helper makemkv-aarch64 "$arm" libgcc_s.so.1 "GLIBC_$glibc"
 echo "made-up notices" > "$work/notices"
+mkdir "$work/keys"
+echo "; a made-up key file" > "$work/keys/findvuk-keydb.cfg"
+echo "made-up source and date" > "$work/keys/findvuk-keydb.txt"
 pack() {
     # pack TARGET RELEASE OUT [MAKEMKV HELPER]
     target=$1 from=$2 to=$3 makemkv=${4:-}
@@ -98,7 +101,7 @@ pack() {
     set --
     [ -z "$makemkv" ] || set -- --makemkv-helper "$makemkv"
     sh "$here/archive.sh" --version 1.2.3 --target "$target" --worker "$work/worker" --helper "$work/helper" \
-        --notices "$work/notices" --ffmpeg-from "$from" --out "$to" "$@"
+        --notices "$work/notices" --key-files "${KEYS:-$work/keys}" --ffmpeg-from "$from" --out "$to" "$@"
 }
 
 # What each archive holds.
@@ -110,6 +113,7 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
     name="scryer-transcode-worker-1.2.3-$target"
     {
         printf '%s\n' "$name/LICENSE" "$name/THIRD-PARTY-NOTICES.txt" \
+            "$name/findvuk-keydb.cfg" "$name/findvuk-keydb.txt" \
             "$name/scryer-optical-freemkv$exe" "$name/scryer-transcode-worker$exe"
         case "$target" in *-linux-*) echo "$name/scryer-optical-makemkv" ;; esac
         [ "$target" = aarch64-pc-windows-msvc ] || printf '%s\n' "$name/ffmpeg/COPYING.GPLv3" "$name/ffmpeg/SOURCE.txt" \
@@ -121,6 +125,8 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple
     # Only the programs run.
     tar -tvzf "$work/out/$name.tar.gz" | grep '^-' | grep '^-rwxr-xr-x' | awk '{ print $NF }' | LC_ALL=C sort > "$work/got"
     grep -E "/(scryer-transcode-worker|scryer-optical-freemkv|scryer-optical-makemkv|ffmpeg)$exe\$" "$work/want" | diff -u - "$work/got" >&2 || fail "$target's modes"
+    tar -xOzf "$work/out/$name.tar.gz" "$name/findvuk-keydb.cfg" | cmp - "$work/keys/findvuk-keydb.cfg" >&2 ||
+        fail "$target's key file is another file"
     case "$target" in
         *-linux-*)
             tar -xOzf "$work/out/$name.tar.gz" "$name/scryer-optical-makemkv" | cmp - "$work/makemkv-${target%%-*}" >&2 ||
@@ -164,6 +170,17 @@ refused "another release's manifest" "$work/older" "the manifest is for"
 
 mkdir "$work/none"
 refused "a release that is not there" "$work/none" "scryer-ffmpeg.json"
+
+# Nor is an archive made without FindVUK's key file, or without its source.
+for missing in findvuk-keydb.cfg findvuk-keydb.txt; do
+    KEYS="$work/without-$missing"
+    cp -R "$work/keys" "$KEYS"
+    : > "$KEYS/$missing"
+    refused "an empty $missing" "$release" "no file, or an empty one, at '$KEYS/$missing'"
+    rm "$KEYS/$missing"
+    refused "an archive without $missing" "$release" "no file, or an empty one, at '$KEYS/$missing'"
+done
+unset KEYS
 
 # Nor is a MakeMKV helper that could not load the library, or not everywhere
 # the ffmpeg runs.

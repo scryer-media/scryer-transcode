@@ -22,6 +22,8 @@ What a workspace crate compiles in that is no crate itself, it states as
 it lies in and the files of it that give its licence and authors. It is listed
 with the crates of each program that links that crate. --vendored-in names a
 program of which this alone is listed, and none of its crates.
+
+FindVUK's key file, which every package holds (findvuk-fetch.sh), is named last.
 """
 import argparse, json, os, re, sys
 
@@ -128,4 +130,8 @@ for pkg in sorted(shipped, key=lambda p: (p["name"], p["version"])):
     for f in files:
         out += ["", f"--- {f}", "", open(os.path.join(root_dir, f), encoding="utf-8", errors="replace").read().rstrip()]
     out.append("")
+out += ["=" * 78, "FindVUK key file (findvuk-keydb.cfg)", "License: none is stated on the page it is downloaded from",
+        "Source: https://fvonline-db.bplaced.net/", "",
+        "The community's key file as FindVUK publishes it, unchanged. findvuk-keydb.txt",
+        "beside it has its date and checksum.", ""]
 open(asked.out, "w", encoding="utf-8").write("\n".join(out) + "\n")

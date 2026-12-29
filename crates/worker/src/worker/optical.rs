@@ -136,7 +136,8 @@ pub(super) fn inventory(config: &OpticalConfig, handed: &HandedKeys, keyed: &Key
 
 /// The real readers: libdvdcss, which is this executable started again and
 /// reads DVDs only, FreeMKV's helper beside the worker's executable, with
-/// the worker's own key files and those Scryer hands it, and MakeMKV at
+/// the worker's own key files, those Scryer hands it and the one shipped
+/// beside the worker, and MakeMKV at
 /// `makemkv`, named by `--makemkv` or found ([`crate::discover::makemkv`]),
 /// with the worker's MakeMKV home once a key is written there; a missing
 /// one is reported missing. Neither is started here. MakeMKV is the reader
@@ -434,6 +435,9 @@ mod tests {
         assert!(ready.ready && ready.missing == scryer_transcode_link::checkin::ReaderMissing::None, "libdvdcss needs nothing");
         assert!(found[1].check().ready, "the helper beside the worker, with no key file");
         assert_eq!(found[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::Keys);
+        // The key file a release ships beside the worker is enough.
+        std::fs::write(dir.join(scryer_transcode_optical::reader::freemkv::SHIPPED_KEYS), b"; synthetic key file\n").unwrap();
+        assert_eq!(found[1].check().missing, scryer_transcode_link::checkin::ReaderMissing::None);
         assert!(!makemkv_ran.exists() && !helper_ran.exists(), "a check started a reader");
         // No makemkvcon found: MakeMKV is listed, missing its executable.
         let (absent, _) = readers(&cfg.optical, Some(&worker), &HandedKeys::default(), &KeyHome::default(), dir.join("absent").join("makemkvcon"));

@@ -8,14 +8,16 @@
 
 files.json is the one list both installers are made from. Its paths are the
 paths in the staged folder stage.sh writes: `programs` run (Windows adds
-.exe), `texts` are licences and source notes, and every file below a
+.exe), `texts` are licences, source notes and FindVUK's key file with its
+source and date, which the worker reads, and every file below a
 `text_folders` folder is a licence too. The Windows installer keeps this
 layout; build-app.sh moves the texts to Contents/Resources, because macOS
-code signing takes every file under Contents/MacOS for a program.
+code signing takes every file under Contents/MacOS for a program. The worker
+looks for the key file in both places (crates/optical/src/reader/freemkv.rs).
 
 `check` refuses a folder that lacks a listed file, holds an empty one, or
 holds anything the list does not name. `programs` prints the programs and
-`texts` every licence and note in DIR, one path per line. `ffmpeg` prints the
+`texts` every text in DIR, one path per line. `ffmpeg` prints the
 build of the scryer-ffmpeg release the platform's installer holds, which
 `ffmpeg_builds` names.
 """
@@ -64,7 +66,7 @@ def _entries(root):
 
 
 def texts(root):
-    """The licences and notes in a staged folder: the listed ones, then the folders'."""
+    """The texts in a staged folder: the listed ones, then the folders'."""
     found = [p.relative_to(root).as_posix() for p in _entries(root)]
     return _listed()["texts"] + [name for name in found if _in_text_folder(name)]
 

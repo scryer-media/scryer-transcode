@@ -67,6 +67,7 @@ pub const USAGE: &str =
     such as a self-signed one; it is kept until the worker enrols again
   --log-file writes the log to that file in the state folder's logs folder instead of to standard error
   --optical reads discs, --no-optical does not; with neither, discs are read if a drive is found at the start
+  --keydb adds a key file of yours to the one shipped with the worker; your entry for a disc wins
   --makemkv-registered is for macOS only: elsewhere the worker finds MakeMKV's registration itself
   --control-stdio is for a program that starts and runs the worker: it speaks to it on standard input and output
   --optical-keep-menu is a development aid: the files fetched for a disc's menu are also copied to a new folder in DIR

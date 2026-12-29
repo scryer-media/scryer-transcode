@@ -6,10 +6,11 @@ name: release
 # included: Scryer's installer reads tar archives only.
 #
 # Each archive holds the worker, its FreeMKV helper `scryer-optical-freemkv`
-# (built with the `library` feature), LICENSE and THIRD-PARTY-NOTICES.txt,
-# the licences of the crates the helpers link for that target, and Scryer's
-# ffmpeg for the platform in `ffmpeg/`, with its licences and where its source
-# is. The Linux worker is a static musl build; its archives also hold
+# (built with the `library` feature), FindVUK's community key file
+# `findvuk-keydb.cfg` with its source and date in `findvuk-keydb.txt`,
+# LICENSE and THIRD-PARTY-NOTICES.txt, the licences of the crates the helpers
+# link for that target, and Scryer's ffmpeg for the platform in `ffmpeg/`,
+# with its licences and where its source is. The Linux worker is a static musl build; its archives also hold
 # `scryer-optical-makemkv`, the helper that loads MakeMKV's library, which is
 # linked to glibc (container/makemkv-helper.sh). The archives' ffmpeg is the
 # release container/ffmpeg-version names, the image's too, verified before it
@@ -146,6 +147,30 @@ jobs:
           path: notices
           if-no-files-found: error
 
+  # FindVUK's key file as it is today, once, so every package of a release
+  # holds the same one. A site that does not answer, or a file that fails a
+  # check, stops the release here: re-run this job then.
+  key-file:
+    name: FindVUK's key file
+    needs: trust
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
+        with:
+          tool: b3sum
+      - name: Fetch and check it
+        run: sh container/findvuk-fetch.sh --out findvuk | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: findvuk
+          path: findvuk
+          if-no-files-found: error
+
   binaries:
     needs: trust
     name: binary (${{ matrix.target }})
@@ -203,7 +228,7 @@ jobs:
   # Every target is packed on Linux by one script, which gets Scryer's ffmpeg
   # for it and checks its signature and checksums first.
   package:
-    needs: [binaries, notices]
+    needs: [binaries, notices, key-file]
     name: archive (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -240,6 +265,10 @@ jobs:
         with:
           name: notices
           path: notices
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: findvuk
+          path: findvuk
       - name: Package
         shell: bash
         env:
@@ -251,7 +280,7 @@ jobs:
           if [[ $TARGET == *-linux-* ]]; then makemkv=(--makemkv-helper built/scryer-optical-makemkv); fi
           sh container/archive.sh --version "${GITHUB_REF_NAME#v}" --target "$TARGET" \
             --worker "built/scryer-transcode-worker$EXE" --helper "built/scryer-optical-freemkv$EXE" "${makemkv[@]}" \
-            --notices "notices/$TARGET/THIRD-PARTY-NOTICES.txt" --out dist | tee -a "$GITHUB_STEP_SUMMARY"
+            --notices "notices/$TARGET/THIRD-PARTY-NOTICES.txt" --key-files findvuk --out dist | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: worker-${{ matrix.target }}
@@ -261,7 +290,7 @@ jobs:
   # Always called, so that nothing the jobs below need is ever skipped; with
   # `skip` it only says that there are no installers.
   desktop:
-    needs: trust
+    needs: [trust, key-file]
     permissions:
       contents: read
       id-token: write
@@ -547,7 +576,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INSTALLERS: ${{ needs.prepare.outputs.installers }}
         run: |
-          notes='Download the archive for your worker platform and extract it; it holds the worker, its disc-reading helpers and Scryer ffmpeg (GPL-3.0-or-later, licences and source notes in its ffmpeg folder), which the worker finds beside itself. Keep the folder together. The Linux ffmpeg needs glibc 2.28 or later, libva.so.2 and libva-drm.so.2; the Linux MakeMKV helper needs glibc 2.28 or later. The Windows on Arm archive ships without ffmpeg: Scryer ffmpeg has no build for it. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode. scryer-transcode-worker.json names each archive with its BLAKE3 and SHA-256 and is signed with Sigstore by this workflow at this tag (scryer-transcode-worker.json.sigstore.json).'
+          notes='Download the archive for your worker platform and extract it; it holds the worker, its disc-reading helpers, the FindVUK community key file and Scryer ffmpeg (GPL-3.0-or-later, licences and source notes in its ffmpeg folder), which the worker finds beside itself. Keep the folder together. The Linux ffmpeg needs glibc 2.28 or later, libva.so.2 and libva-drm.so.2; the Linux MakeMKV helper needs glibc 2.28 or later. The Windows on Arm archive ships without ffmpeg: Scryer ffmpeg has no build for it. Verify the download with gh attestation verify <archive> --repo scryer-media/scryer-transcode. scryer-transcode-worker.json names each archive with its BLAKE3 and SHA-256 and is signed with Sigstore by this workflow at this tag (scryer-transcode-worker.json.sigstore.json).'
           if [ "$INSTALLERS" = true ]; then
             notes="$notes For a desktop computer, the .msi (Windows x64) and the .dmg (Apple silicon with macOS 26 or later, Intel with macOS 13 or later) install Scryer Transcode, the same worker with a tray and Scryer ffmpeg. The macos-universal.tar.gz is for the app's own updates."
           fi
@@ -604,7 +633,7 @@ jobs:
           tar -xzf "dist/$name.tar.gz" -C dist
           sh container/prepare.sh --arch "$ARCH" --worker "dist/$name/scryer-transcode-worker" \
             --helper "dist/$name/scryer-optical-freemkv" --makemkv-helper "dist/$name/scryer-optical-makemkv" \
-            --notices "dist/$name/THIRD-PARTY-NOTICES.txt"
+            --notices "dist/$name/THIRD-PARTY-NOTICES.txt" --key-files "dist/$name"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:

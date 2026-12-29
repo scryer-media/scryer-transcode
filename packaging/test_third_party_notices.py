@@ -11,6 +11,17 @@ SCRIPT = Path(__file__).parents[1] / "container/third-party-notices.py"
 HELPER = "scryer-optical-freemkv"
 
 
+KEY_FILE = f"""{"=" * 78}
+FindVUK key file (findvuk-keydb.cfg)
+License: none is stated on the page it is downloaded from
+Source: https://fvonline-db.bplaced.net/
+
+The community's key file as FindVUK publishes it, unchanged. findvuk-keydb.txt
+beside it has its date and checksum.
+
+"""
+
+
 class Notices(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -50,7 +61,9 @@ class Notices(unittest.TestCase):
         return result, out.read_text() if result.returncode == 0 else None
 
     def crates(self, text):
-        lines = text.splitlines()
+        """The crates listed, in a file that names the key file once and last."""
+        self.assertTrue(text.endswith(KEY_FILE))
+        lines = text.removesuffix(KEY_FILE).splitlines()
         return [lines[at + 1].split()[0] for at, line in enumerate(lines) if line == "=" * 78]
 
     def test_default_is_the_helper_alone_in_the_known_form(self):
@@ -88,7 +101,7 @@ License: MIT
 
 LICENSE of shared
 
-""")
+{KEY_FILE}""")
 
     def test_every_named_program(self):
         self.workspace()

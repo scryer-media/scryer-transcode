@@ -6,6 +6,7 @@
 /.worktrees
 /container/bin
 /container/ffmpeg
+/container/findvuk
 /container/makemkv
 /container/rootfs
 /container/src

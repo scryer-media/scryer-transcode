@@ -96,7 +96,8 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $output) | Out-Nul
 $work = Join-Path ([IO.Path]::GetTempPath()) ("scryer-transcode-msi-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
-  # texts.wxs: a component for each licence and note, in the staged layout.
+  # texts.wxs: a component for each licence, note and key file, in the staged
+  # layout.
   # Identifiers come from the path, so they are the same in every version.
   $sha = [Security.Cryptography.SHA256]::Create()
   function Get-Id([string]$Prefix, [string]$Name) {

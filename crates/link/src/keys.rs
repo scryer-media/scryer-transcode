@@ -1,5 +1,6 @@
 //! The operator's own disc key files, handed from the core to workers with
-//! disc reading on, in addition to any key file a worker is given itself.
+//! disc reading on, in addition to any key file a worker is given itself
+//! or ships with.
 //!
 //! - The core announces the whole set it hands this worker with
 //!   [`crate::messages::Push::KeyFiles`]: per file an opaque id, its length
