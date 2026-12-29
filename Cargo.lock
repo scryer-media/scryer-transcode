@@ -2144,7 +2144,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scryer-desktop-shell"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "block2",
  "libc",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-optical-freemkv"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "freemkv-keysources",
  "libfreemkv",
@@ -2170,21 +2170,21 @@ dependencies = [
 
 [[package]]
 name = "scryer-optical-makemkv"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "scryer-transcode-optical",
 ]
 
 [[package]]
 name = "scryer-transcode-bdj"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
 
 [[package]]
 name = "scryer-transcode-command"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-link"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aws-lc-rs",
  "base64-simd",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-menu"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "gif",
  "jpeg-turbo",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-optical"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "blake3",
  "libc",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-run"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "crc-turbo",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-testcore"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-tray"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "application-updater",
  "artifact-trust",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "scryer-transcode-worker"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "blake3",

@@ -852,6 +852,7 @@ mod tests {
     use crate::device_folder::{Folder, Mounted};
     use crate::iso_fixture::iso;
     use crate::java_files::{self, JavaFiles};
+    use crate::linux_sectors::{Ask, Asking, Withheld};
     use crate::menu::read_menu;
     use crate::menu_fixture::{self, DVD_MENU, EPISODE_CLIP, MENU_CLIP, dvd_menu, dvd_menu_disc, long_menu_clip, menu_clip, menu_disc, scrambled};
     use crate::reader::image::Tracked;
@@ -1169,8 +1170,13 @@ mod tests {
 
     /// [`drive_fetched`], the menu in `language`.
     fn asked_fetched(disc: &[u8], held: Option<&[u8]>, refuses: fn(&[u8]) -> Option<i32>, room: u64, language: Option<&str>) -> Fetched {
+        source_fetched(disc, Drive { disc: Cursor::new(disc.to_vec()), refuses }, held, room, language)
+    }
+
+    /// [`asked_fetched`], from `drive`, which has `disc` in it.
+    fn source_fetched<R: Read + Seek + 'static>(disc: &[u8], drive: R, held: Option<&[u8]>, room: u64, language: Option<&str>) -> Fetched {
         let print = fingerprint(disc);
-        let source = Overlaid::new(Drive { disc: Cursor::new(disc.to_vec()), refuses }, held.map(|held| Cursor::new(held.to_vec()))).unwrap();
+        let source = Overlaid::new(drive, held.map(|held| Cursor::new(held.to_vec()))).unwrap();
         let given = source.given.clone();
         let (source, span) = Tracked::new(source).unwrap();
         let never = || -> Result<Stand, OpenFault> { panic!("the library is for Blu-rays") };
@@ -1360,6 +1366,45 @@ mod tests {
         assert_eq!((first.file.as_deref(), first.offset), (Some(DISC_MENU), Some(0)));
         assert_eq!(first.io, Some(IoFault { kind: IoFaultKind::CopyProtected, code: Some(SCRAMBLED) }));
         assert_eq!(drive_fetched(&disc, Some(&clear[..end]), refuses, u64::MAX).0, Ok(dvd_files()));
+    }
+
+    type Refuses = fn(&[u8]) -> Option<i32>;
+
+    /// The menu of `disc` from a drive on Linux, where a scrambled sector
+    /// fails a read as any bad one does, and the drive answers `ask` why.
+    fn linux_fetched(disc: &[u8], held: Option<&[u8]>, ask: Ask<Drive<Refuses>>) -> Fetched {
+        let refuses: Refuses = |sector| is_scrambled(sector).then_some(libc::EIO);
+        source_fetched(disc, Asking::new(Drive { disc: Cursor::new(disc.to_vec()), refuses }, ask), held, u64::MAX, None)
+    }
+
+    #[test]
+    fn a_dvds_menu_linux_only_says_the_drive_failed_to_read_is_read_from_the_image() {
+        let (clear, disc) = (dvd(<[u8]>::to_vec), dvd(scrambled));
+        let menu = dvd_menu(100);
+        let end = clear.windows(menu.len()).position(|w| w == menu).unwrap() + menu.len();
+        let ask: Ask<Drive<Refuses>> = |drive, number, sector| {
+            sector.copy_from_slice(&drive.disc.get_ref()[number as usize * 2048..][..2048]);
+            if is_scrambled(sector) { Err(Withheld::CopyProtected) } else { Ok(()) }
+        };
+        let (clips, told) = linux_fetched(&disc, None, ask);
+        assert_eq!(clips, Err(End::NeedsImage(end as u64)));
+        let fault = why(&told).unwrap();
+        assert_eq!((fault.kind, fault.file.as_deref()), (NavigationFaultKind::FileNotRead, Some(DVD_MENU)));
+        let first = scrambled(&menu).chunks(2048).position(is_scrambled).unwrap() * 2048;
+        assert_eq!(fault.offset, Some(first as u64), "the clear sectors before it are read");
+        assert_eq!(fault.io, Some(IoFault { kind: IoFaultKind::CopyProtected, code: Some(libc::EIO) }));
+        assert_eq!(linux_fetched(&disc, Some(&clear[..end]), ask).0, Ok(dvd_files()));
+    }
+
+    #[test]
+    fn a_dvds_menu_whose_drive_says_no_more_or_is_not_asked_is_unreadable() {
+        let disc = dvd(scrambled);
+        let asks: [Ask<Drive<Refuses>>; 2] = [|_, _, _| Err(Withheld::NotAsked), |_, _, _| Err(Withheld::Failed)];
+        for ask in asks {
+            let (clips, told) = linux_fetched(&disc, None, ask);
+            assert_eq!(clips, Err(MenuClipsFault::DiscUnreadable.into()));
+            assert_eq!(why(&told).unwrap().io, Some(IoFault { kind: IoFaultKind::DeviceError, code: Some(libc::EIO) }));
+        }
     }
 
     #[test]

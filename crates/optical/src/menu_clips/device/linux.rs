@@ -1,10 +1,18 @@
-//! The block device, which the worker reads the navigation from too.
+//! The block device, which the worker reads the navigation from too, and as it
+//! does: the drive is asked why a read failed ([`crate::linux_sectors`]).
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::Taken;
+use crate::linux_sectors::{Asking, asking};
+
+pub(super) type Disc = Asking<File>;
+
+pub(super) fn disc(device: File) -> Disc {
+    asking(device)
+}
 
 pub(super) fn raw(device: &Path) -> Option<PathBuf> {
     Some(device.to_owned())

@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 
 use super::Taken;
 
+pub(super) type Disc = File;
+
+pub(super) fn disc(device: File) -> Disc {
+    device
+}
+
 pub(super) fn raw(_: &Path) -> Option<PathBuf> {
     None
 }

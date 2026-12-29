@@ -3,7 +3,7 @@
 //! to write and read again.
 //!
 //! What is a system's own is only what names the device to be read, tells its
-//! length and tells where its volume is mounted ([`system`]).
+//! length, reads it and tells where its volume is mounted ([`system`]).
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,10 +23,10 @@ use crate::{DiscFolder, Unread};
 mod system;
 
 /// The drive's device, only to be read, beside the system's own use of it.
-pub(super) fn open(device: &Path) -> io::Result<Aligned<File>> {
+pub(super) fn open(device: &Path) -> io::Result<Aligned<system::Disc>> {
     let disc = File::open(system::raw(device).ok_or(io::ErrorKind::InvalidInput)?)?;
     let length = system::length(&disc)?;
-    Ok(Aligned::new(disc, length))
+    Ok(Aligned::new(system::disc(disc), length))
 }
 
 /// Where the worker took a disc's navigation from.

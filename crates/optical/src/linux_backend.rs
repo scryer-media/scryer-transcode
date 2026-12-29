@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 use crate::device_folder::Folder;
 use crate::linux::{self, Access, DriveOps, Media, Tray};
+use crate::linux_sectors::asking;
 use crate::reader::DriveTarget;
 use crate::{DiscFolder, DriveBackend, Inventory, Unread};
 
@@ -162,7 +163,7 @@ impl DriveBackend for Linux {
         let mut drives = Vec::new();
         for d in self.devices() {
             let mut drive = describe(d.id.clone(), self.media(&d).ok());
-            self.discs.learn(&mut drive, || read_disc(File::open(&d.device).ok()?));
+            self.discs.learn(&mut drive, || read_disc(asking(File::open(&d.device).ok()?)));
             drives.push(drive);
         }
         self.discs.keep(&drives);
@@ -201,7 +202,7 @@ impl DriveBackend for Linux {
         if !file.metadata().map_err(not_opened)?.file_type().is_block_device() {
             return Err(Unread::new(PassEnd::PassReaderUnavailable, Fault::NotABlockDevice));
         }
-        let reader = DiscReader::open(file, 0).map_err(|e| read_error(Fault::FileSystemNotRead, &e));
+        let reader = DiscReader::open(asking(file), 0).map_err(|e| read_error(Fault::FileSystemNotRead, &e));
         // A swap during filesystem traversal can look like a parse failure.
         // The end is then the swap's, and what is told is what failed.
         let failed = || reader.as_ref().err().and_then(|unread| unread.fault.clone());

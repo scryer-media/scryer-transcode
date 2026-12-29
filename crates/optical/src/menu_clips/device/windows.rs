@@ -9,6 +9,13 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::Taken;
 
+/// Its errors say why the drive refused a read ([`crate::unread`]).
+pub(super) type Disc = File;
+
+pub(super) fn disc(device: File) -> Disc {
+    device
+}
+
 /// `CTL_CODE(IOCTL_DISK_BASE, 0x17, METHOD_BUFFERED, FILE_READ_ACCESS)`.
 const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
 

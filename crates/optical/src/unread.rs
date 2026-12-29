@@ -57,6 +57,11 @@ impl Unread {
 
 /// The system's error as it travels: its kind and its own number.
 pub fn io_fault(error: &io::Error) -> IoFault {
+    // The kernel's number says nothing of it; the drive was asked.
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    if let Some(refused) = crate::linux_sectors::copy_protected(error) {
+        return IoFault { kind: IoFaultKind::CopyProtected, code: refused.raw_os_error() };
+    }
     let code = error.raw_os_error();
     let kind = code.and_then(drive_kind).unwrap_or_else(|| match error.kind() {
         io::ErrorKind::NotFound => IoFaultKind::NotFound,
