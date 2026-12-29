@@ -93,7 +93,7 @@ async fn a_pass_report_names_the_command_and_the_ffmpeg_that_ran_it() {
 
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
     cfg.nice = false;

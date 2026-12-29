@@ -139,6 +139,29 @@ impl Status {
         }
     }
 
+    /// The worker goes on trying, and only the certificate stops it.
+    pub fn untrusted(&self) -> bool {
+        match self {
+            Self::Connecting { error, .. } | Self::Paused(error) => untrusted(*error),
+            Self::Starting
+            | Self::Probing
+            | Self::NotConnected
+            | Self::Ready
+            | Self::Working { .. }
+            | Self::Draining
+            | Self::Drained
+            | Self::Attention(_)
+            | Self::Refused(_)
+            | Self::Stopping
+            | Self::Stopped(_)
+            | Self::Restarting { .. }
+            | Self::ScratchInUse
+            | Self::Updating
+            | Self::Incompatible
+            | Self::Unknown => false,
+        }
+    }
+
     pub fn said(&self, w: &Words) -> Said {
         let say = |tone, text: &str, detail: Option<String>| Said { text: text.to_string(), detail, tone };
         match self {
@@ -240,6 +263,11 @@ impl Ending {
     }
 }
 
+/// Whether the certificate of Scryer's address is why it was not reached.
+fn untrusted(cause: Option<LinkCause>) -> bool {
+    cause == Some(LinkCause::Known(ErrorKind::TlsCertificate))
+}
+
 /// Why Scryer was not reached, or what it said.
 pub fn link(cause: LinkCause, w: &Words) -> String {
     let kind = match cause {
@@ -253,6 +281,7 @@ pub fn link(cause: LinkCause, w: &Words) -> String {
         ErrorKind::ProtocolTooOld => &w.app_too_old,
         ErrorKind::ProtocolTooNew => &w.scryer_too_old,
         ErrorKind::Busy => &w.scryer_busy,
+        ErrorKind::TlsCertificate => &w.untrusted,
         ErrorKind::Timeout | ErrorKind::Io => &w.unreachable,
         // The rest are faults of the conversation; so is any added later.
         _ => return fill(&w.link_failed, "code", kind.code()),
@@ -271,6 +300,14 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// The worker did not enrol because of the certificate.
+    pub fn untrusted(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => refusal.code == RefusalCode::EnrolmentFailed && untrusted(refusal.link),
+            Self::NoWorker | Self::Unexpected => false,
+        }
+    }
+
     pub fn said(&self, w: &Words) -> String {
         let refusal = match self {
             Self::Refused(refusal) => refusal,
@@ -291,6 +328,7 @@ impl Failure {
             RefusalCode::MakemkvKeyMalformed => &w.key_malformed,
             RefusalCode::MakemkvKeyNotTaken => &w.key_not_taken,
             RefusalCode::MakemkvKeyConfigured => &w.key_elsewhere,
+            RefusalCode::NotEnrolled => &w.not_connected,
             RefusalCode::Stopping => &w.no_worker,
             RefusalCode::ProtocolUnsupported => &w.incompatible,
             RefusalCode::UnknownRequest
@@ -370,6 +408,23 @@ pub(crate) mod tests {
         assert!(said.text.contains("scryer.example:1"));
         assert_eq!(said.detail, Some(words.unreachable.clone()));
         assert_eq!(said.tone, Tone::Trouble);
+    }
+
+    #[test]
+    fn only_a_certificate_that_is_not_trusted_can_be_passed_over() {
+        let words = Locale::En.words().unwrap();
+        for state in [WorkerState::Connecting, WorkerState::Paused] {
+            let mut w = worker(state);
+            assert!(!Status::of(&w).untrusted());
+            w.link_error = Some(LinkCause::Known(ErrorKind::Tls));
+            assert!(!Status::of(&w).untrusted());
+            w.link_error = Some(LinkCause::Known(ErrorKind::TlsCertificate));
+            assert!(Status::of(&w).untrusted());
+            assert_eq!(Status::of(&w).said(&words).detail, Some(words.untrusted.clone()));
+        }
+        let failed = |kind| Failure::Refused(Box::new(Refusal { link: Some(LinkCause::Known(kind)), ..RefusalCode::EnrolmentFailed.into() }));
+        assert!(failed(ErrorKind::TlsCertificate).untrusted() && !failed(ErrorKind::Tls).untrusted());
+        assert_eq!(failed(ErrorKind::TlsCertificate).said(&words), words.untrusted);
     }
 
     #[test]

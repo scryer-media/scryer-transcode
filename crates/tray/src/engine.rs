@@ -20,6 +20,7 @@ use scryer_transcode_link::control::{
     CONTROL_PROTOCOL, ConfigSettings, Frame, FrameReader, Message, RefusalCode, Reply, Request, SecretText, TakesEffect, WorkerStatus, decode_reply,
     encode_request,
 };
+use scryer_transcode_link::enrol::CoreCertificate;
 use scryer_transcode_link::exit;
 use scryer_transcode_link::version::Semver;
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,10 @@ pub const MAX_DRIVES: usize = 64;
 /// What the window asks.
 #[derive(Debug)]
 pub enum Command {
-    Enrol(SecretText),
+    Enrol(SecretText, CoreCertificate),
+    /// Take any certificate from the Scryer the worker is enrolled with, and
+    /// connect at once.
+    AnyCertificate,
     Pause(bool),
     /// Write these into the worker's settings file.
     Save(Edit),
@@ -340,7 +344,7 @@ enum Purpose {
     Drain,
     /// Take jobs again after that.
     TakeJobs,
-    /// Pause, resume, stop: the next status says how it went.
+    /// Pause, resume, any certificate, stop: the next status says how it went.
     Plain,
 }
 
@@ -662,21 +666,29 @@ impl Runner {
         if self.now.status == Status::Updating {
             // These would start a worker, while its program is replaced.
             let purpose = match &command {
-                Command::Enrol(_) => Some(Purpose::Enrol),
+                Command::Enrol(..) => Some(Purpose::Enrol),
                 Command::Identity => Some(Purpose::Identity),
                 Command::Save(_) => Some(Purpose::Write),
                 Command::MakemkvKey(_) => Some(Purpose::Key),
-                Command::Pause(_) | Command::Look(_) | Command::Restart | Command::Drain | Command::TakeJobs | Command::MakeWay => None,
+                Command::AnyCertificate | Command::Pause(_) | Command::Look(_) | Command::Restart | Command::Drain | Command::TakeJobs | Command::MakeWay => {
+                    None
+                }
             };
             if let Some(purpose) = purpose {
                 return self.failed(&purpose, Failure::NoWorker);
             }
         }
         match command {
-            Command::Enrol(enrolment) => {
+            Command::Enrol(enrolment, certificate) => {
                 self.now.enrol = Outcome::Busy;
                 self.have_worker();
-                self.send(Request::Enrol { enrolment }, Purpose::Enrol);
+                self.send(Request::Enrol { enrolment, certificate }, Purpose::Enrol);
+            }
+            // Asked only of a worker that says what stops it.
+            Command::AnyCertificate => {
+                if let Phase::Running(_) = self.phase {
+                    self.send(Request::AnyCertificate, Purpose::Plain);
+                }
             }
             Command::Identity => {
                 self.have_worker();
@@ -1121,6 +1133,26 @@ mod run_tests {
         assert!(rig.engine.ask(Command::Identity));
         // The answer after the refusal is in.
         assert_eq!(rig.until(|s| s.identified == 1).steps_failed, 0);
+        rig.end();
+    }
+
+    /// The choice goes to the worker, which keeps it: with an enrolment, or
+    /// for the one it has.
+    #[test]
+    fn the_worker_is_told_to_take_any_certificate() {
+        let enrol = Request::Enrol { enrolment: SecretText::new("synthetic".into()), certificate: CoreCertificate::Any };
+        let first = [encode_request(2, &Request::ReadConfig).unwrap(), encode_request(3, &enrol).unwrap()].iter().flat_map(|b| b.to_vec()).collect::<Vec<u8>>();
+        let second = encode_request(4, &Request::AnyCertificate).unwrap();
+        let kept = |read: usize, file: &str, id, message| answer(read, id, message).replacen("> /dev/null 2>&1", &format!("> {file} 2> /dev/null"), 1);
+        let ready = Message::Status { status: Box::new(crate::status::tests::worker(scryer_transcode_link::control::WorkerState::Ready)) };
+        let script = format!("{}; {}; {}; exec cat > /dev/null", hello(), kept(first.len(), "first", 3, Message::Done), kept(second.len(), "second", 4, ready));
+        let rig = Rig::new("certificate", &script);
+        assert!(rig.engine.ask(Command::Enrol(SecretText::new("synthetic".into()), CoreCertificate::Any)));
+        rig.until(|s| s.enrolled == 1);
+        assert!(rig.engine.ask(Command::AnyCertificate));
+        rig.until(|s| s.status == Status::Ready);
+        assert_eq!(std::fs::read(rig.dir.join("first")).unwrap(), first.as_slice());
+        assert_eq!(std::fs::read(rig.dir.join("second")).unwrap(), second.as_slice());
         rig.end();
     }
 

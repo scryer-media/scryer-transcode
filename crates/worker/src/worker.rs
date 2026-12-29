@@ -47,6 +47,7 @@ use scryer_transcode_command::{Codecs, Dialect, Filters, Input, LogLevel, PREVIE
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::api::{MAX_JSON_BODY, MAX_SOURCE_BYTES, Route, Target, UNIT, UPLOAD_BLOCK};
 use scryer_transcode_link::attachments::Scanned;
+use scryer_transcode_link::carrier;
 use scryer_transcode_link::checkin::{
     self, CheckIn, FFMPEG_FLOOR, Ffmpeg, HealthInputs, Heartbeat, JobState, Listing, Problem, ProblemCode, ScratchConfig, ScratchStatus, Status, StatusSeq,
     WriteFailure, WriteTest,
@@ -54,7 +55,7 @@ use scryer_transcode_link::checkin::{
 use scryer_transcode_link::chunks::Resume;
 use scryer_transcode_link::control::RefusalCode;
 use scryer_transcode_link::crc64;
-use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::enrol::{CoreAddress, CoreCertificate, Enrolment, Scheme, WebAddress};
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::handshake::{ClientHello, ClockReading, CorePin, client_handshake};
 use scryer_transcode_link::kept::KeptSource;
@@ -76,7 +77,6 @@ use scryer_transcode_run::segments::{SegmentSite, SegmentWatch, dir_bytes, watch
 use scryer_transcode_run::stderr::{LineCut, read_log};
 use scryer_transcode_run::supervise::{Supervision, Work, supervise_within};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -146,6 +146,8 @@ impl std::error::Error for StartFailure {}
 use crate::cache::{CacheBounds, DEFAULT_SLICE_UNITS, JobCache, SPILL_ROOT, SourceRead, SpillListing, list_spill, source_size_ok, spill_key, unit_runs};
 use crate::client::{Block, Link, Links, METRICS_EVERY};
 use crate::config::WorkerConfig;
+use crate::config_error::Flag;
+use crate::dial;
 use crate::fsx::{check_owned_dir, check_private_dir, private_dir, work_dir, write_private};
 use crate::guard::{self, PassContext};
 use crate::logging::Logger;
@@ -166,6 +168,9 @@ use reading::Reading;
 pub const STDERR_KEEP: usize = scryer_transcode_run::stderr::STDERR_KEEP;
 /// Longest ffmpeg standard-error line before it is cut.
 const STDERR_LINE: usize = 4096;
+
+/// Logged once, when that choice is saved.
+const ANY_CERTIFICATE: &str = "any certificate is taken from Scryer's web address until this worker enrols again";
 /// ffmpeg standard-error bytes forwarded as records per pass; the rest is
 /// counted, and the tail still goes up when the pass fails.
 pub const FFMPEG_LOG_PER_PASS: u64 = 16 << 20;
@@ -1017,6 +1022,14 @@ impl Worker {
         // The key is on disk before the first dial: a Welcome lost after the
         // core burned the token is retried with the same key.
         let state::Saved { id, mut core, enrol_mac: saved_mac } = state::load_or_make(&self.cfg.state).context(StartFailure::StateUnusable)?;
+        if let Some(core) = &mut core
+            && self.cfg.core_certificate == CoreCertificate::Any
+        {
+            if state::take_any_certificate(&self.cfg.state).context(StartFailure::StateUnusable)? == state::CertificateChoice::Saved {
+                self.log.info("worker::link", ANY_CERTIFICATE);
+            }
+            core.certificate = CoreCertificate::Any;
+        }
         // A fixed start command can name the enrolment file on every start:
         // the string this worker enrolled with is recognised by its keyed
         // hash and ignored, and a different one is a new enrolment. A new
@@ -1036,7 +1049,7 @@ impl Worker {
                     self.log.info("worker::link", "a new enrolment string was given: enrolling again");
                 }
                 let e = Enrolment::parse(s).ok_or_else(|| anyhow!("malformed enrolment string"))?;
-                Some(control::Given::new(e, mac, &self.log))
+                Some(control::Given::new(e, self.cfg.core_certificate, mac, &self.log))
             }
         };
         let mut backoff = self.cfg.intervals.backoff_min;
@@ -1047,24 +1060,30 @@ impl Worker {
                 self.stopping().await;
                 return Ok(());
             }
+            if self.control.take_redial() {
+                core = state::load(&self.cfg.state).context(StartFailure::StateUnusable)?.and_then(|s| s.core);
+                (backoff, attempt) = (self.cfg.intervals.backoff_min, 0);
+            }
             let asked = match self.control.take_enrolment() {
                 None => None,
-                Some(text) => {
+                Some((text, chosen)) => {
                     let Some(e) = Enrolment::parse(text.expose()) else {
                         self.control.answer_enrolment(Err(RefusalCode::EnrolmentMalformed.into()));
                         continue;
                     };
                     self.log.info("worker::link", "an enrolment string was given on this machine: enrolling");
                     (backoff, attempt) = (self.cfg.intervals.backoff_min, 0);
-                    Some(control::Given::new(e, state::enrol_mac(&id, text.expose()), &self.log))
+                    // The flag of this start holds for every core it enrols with.
+                    let certificate = if chosen.is_trusted() { self.cfg.core_certificate } else { chosen };
+                    Some(control::Given::new(e, certificate, state::enrol_mac(&id, text.expose()), &self.log))
                 }
             };
             let is_asked = asked.is_some();
-            let (addr, pin, presents) = match (asked, &pending, &core) {
+            let (addr, certificate, pin, presents) = match (asked, &pending, &core) {
                 // Used for this one dial, and gone with it.
-                (Some(given), ..) => given.into_dial(self.cfg.core.as_deref()),
-                (None, Some(given), _) => given.clone().into_dial(self.cfg.core.as_deref()),
-                (None, None, Some((public, addr))) => (self.cfg.core.as_ref().unwrap_or(addr).clone(), CorePin::Key(public.clone()), Presents::Key),
+                (Some(given), ..) => given.into_dial(self.cfg.core.as_ref()),
+                (None, Some(given), _) => given.clone().into_dial(self.cfg.core.as_ref()),
+                (None, None, Some(c)) => (self.cfg.core.as_ref().unwrap_or(&c.address).clone(), c.certificate, CorePin::Key(c.public.clone()), Presents::Key),
                 (None, None, None) if controlled => {
                     self.control.enter(Phase::NotEnrolled);
                     tokio::select! {
@@ -1081,7 +1100,7 @@ impl Worker {
             dialled = true;
             attempt += 1;
             self.control.dialling(&addr);
-            let r = self.dial(&addr, &id, &pin, presents).await;
+            let r = self.dial(&addr, certificate, &id, &pin, presents).await;
             if let Err(e) = &r {
                 self.control.link_failed(e);
             }
@@ -1156,6 +1175,16 @@ impl Worker {
                                 fields,
                             );
                         }
+                        // A program that runs the worker has a way of its own.
+                        Some(le) if le.kind() == ErrorKind::TlsCertificate && !controlled => {
+                            let flag = Flag::CoreAnyCertificate.name();
+                            self.log.with(
+                                Level::Warn,
+                                "worker::link",
+                                format!("link down: this system does not trust the certificate of Scryer's web address; {flag} connects anyway: {e:#}"),
+                                fields,
+                            );
+                        }
                         _ => self.log.with(Level::Warn, "worker::link", format!("link down: {e:#}"), fields),
                     }
                 }
@@ -1166,7 +1195,7 @@ impl Worker {
                     self.stopping().await;
                     return Ok(());
                 }
-                _ = self.control.enrolment_given() => continue,
+                _ = self.control.dial_asked() => continue,
             }
             backoff = (backoff * 2).min(self.cfg.intervals.backoff_max);
         }
@@ -1248,11 +1277,46 @@ impl Worker {
 
     /// One connection. `Ok(Some(up))` when a session ran, with how long the
     /// connection was up; `Ok(None)` when the dial ended at shutdown.
-    async fn dial(self: &Arc<Self>, addr: &str, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>> {
-        let t = &self.cfg.timeouts;
-        let tcp = tokio::time::timeout(t.connect, TcpStream::connect(addr)).await.map_err(|_| LinkError::new(ErrorKind::Timeout, "connect"))??;
-        let _ = tcp.set_nodelay(true);
-        self.connect(tcp, id, pin, presents).await
+    async fn dial(
+        self: &Arc<Self>,
+        addr: &CoreAddress,
+        certificate: CoreCertificate,
+        id: &Identity,
+        pin: &CorePin,
+        presents: Presents,
+    ) -> anyhow::Result<Option<Duration>> {
+        let limit = self.cfg.timeouts.connect;
+        match addr {
+            CoreAddress::Tcp(a) => self.connect(dial::tcp(a.as_str(), limit).await?, id, pin, presents).await,
+            CoreAddress::Web(a) => {
+                let tcp = dial::tcp((a.host(), a.port()), limit).await?;
+                match a.scheme() {
+                    Scheme::Http => self.over_web(tcp, a, id, pin, presents).await,
+                    Scheme::Https => self.over_web(dial::tls(tcp, a.host(), certificate, limit).await?, a, id, pin, presents).await,
+                }
+            }
+        }
+    }
+
+    /// One connection inside a WebSocket at the core's web address, on `io`.
+    /// What went wrong with the WebSocket itself is told with its own code.
+    async fn over_web<S>(self: &Arc<Self>, io: S, to: &WebAddress, id: &Identity, pin: &CorePin, presents: Presents) -> anyhow::Result<Option<Duration>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let carrier = dial::within(self.cfg.timeouts.connect, "the upgrade at the web address", carrier::open(io, to)).await?;
+        let end = carrier.end();
+        let r = self.connect(carrier, id, pin, presents).await;
+        let Some(fault) = end.fault().filter(|f| f.kind() != ErrorKind::Io) else { return r };
+        match r {
+            // HTTP/2 only says that its transport failed.
+            Err(e) if control::kind_of(&e) == ErrorKind::Io && e.downcast_ref::<StartFailure>().is_none() => Err(fault.clone().into()),
+            r => {
+                let fields = vec![("code".into(), fault.code().into())];
+                self.log.with(Level::Warn, "worker::link", format!("the WebSocket failed: {}", fault.detail()), fields);
+                r
+            }
+        }
     }
 
     /// The handshake and one session on `io`. An enrolment (the address and
@@ -1270,9 +1334,13 @@ impl Worker {
             .inspect_err(|_| m::handshake_failures().inc())?;
         *self.clock.locked() = Some(link.clock);
         self.control.linked(link.core_range);
-        if let Some((address, mac)) = presents.spent() {
-            state::save_core(&self.cfg.state, &link.core_public, &address, &mac).context(StartFailure::StateUnusable)?;
+        if let Some((address, certificate, mac)) = presents.spent() {
+            let core = state::PinnedCore { public: link.core_public.clone(), address, certificate };
+            state::save_core(&self.cfg.state, &core, &mac).context(StartFailure::StateUnusable)?;
             self.log.info("worker::link", format!("enrolled as worker {}", link.worker_id));
+            if !certificate.is_trusted() {
+                self.log.info("worker::link", ANY_CERTIFICATE);
+            }
             self.control.answer_enrolment(Ok(()));
         } else {
             self.log.info("worker::link", format!("connected as worker {} (link protocol {})", link.worker_id, link.protocol));

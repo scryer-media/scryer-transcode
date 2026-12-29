@@ -1,5 +1,6 @@
 //! The worker's state folder (private): `worker.key` (the ML-DSA-87 seed)
-//! and the enrolment: the core's address, the core key pinned at enrolment
+//! and the enrolment: the core's address (either form of
+//! [`CoreAddress`], as its text), the core key pinned at enrolment
 //! and `enrol.mac`. The one-time enrolment token is never written anywhere;
 //! `enrol.mac` is a BLAKE3 keyed hash of the enrolment string under a key
 //! derived from the worker's seed, kept so a later start can tell the
@@ -12,8 +13,11 @@
 //! atomically with one rename, so a crash leaves either the whole old
 //! enrolment or the whole new one. The same values are then written to the
 //! older layout (`core.addr`, `enrol.mac`, `core.pub`) for builds that read
-//! it; a folder with `core.json` is read from it alone, and one without it
-//! (written by an older build) from the older layout.
+//! it. Which certificate is taken from the core's web address
+//! ([`CoreCertificate`]) is in `core.json` only: an enrolment sets it, and
+//! [`take_any_certificate`] changes it alone. A folder with `core.json` is
+//! read from it alone, and one without it (written by an older build) from
+//! the older layout.
 //!
 //! `jobs.json` is the job ledger ([`JobLedger`]): the passes under way, the
 //! failures in a row per job, and the jobs parked for the operator.
@@ -28,6 +32,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{anyhow, bail};
 use scryer_transcode_link::Identity;
 use scryer_transcode_link::crypto::{hex, secret_eq, unhex};
+use scryer_transcode_link::enrol::{CoreAddress, CoreCertificate};
 use scryer_transcode_link::park::{ParkReason, ParkReport};
 use serde::{Deserialize, Serialize};
 
@@ -41,15 +46,28 @@ struct CoreFile {
     addr: String,
     /// The pinned core key, hex.
     core_pub: String,
+    /// Empty when none was recorded.
     enrol_mac: String,
+    /// Absent in a file written before it, and passed over by a build before
+    /// it: either way a trusted certificate is needed.
+    #[serde(default, skip_serializing_if = "CoreCertificate::is_trusted")]
+    any_certificate: CoreCertificate,
 }
 
-/// A pinned core key and the address it was reached at.
-pub type PinnedCore = (Vec<u8>, String);
+/// The core this worker is enrolled with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedCore {
+    /// Its pinned key.
+    pub public: Vec<u8>,
+    /// Where it was reached.
+    pub address: CoreAddress,
+    /// The certificate taken there, over `https`.
+    pub certificate: CoreCertificate,
+}
 
 pub struct Saved {
     pub id: Identity,
-    /// The pinned core key and its address; `None` until a Welcome arrived.
+    /// `None` until a Welcome arrived.
     pub core: Option<PinnedCore>,
     /// The keyed hash of the enrolment string `core` was enrolled with;
     /// `None` when there is no enrolment or none was recorded.
@@ -120,11 +138,15 @@ pub fn load(dir: &Path) -> anyhow::Result<Option<Saved>> {
         Some(t) => {
             let f: CoreFile = serde_json::from_str(&t).map_err(|_| anyhow!("{CORE_FILE} is not an enrolment"))?;
             let public = unhex(&f.core_pub).ok_or_else(|| anyhow!("{CORE_FILE} holds no core key"))?;
-            (Some((public, f.addr)), Some(f.enrol_mac))
+            (Some(PinnedCore { public, address: address_in(CORE_FILE, &f.addr)?, certificate: f.any_certificate }), Some(f.enrol_mac).filter(|m| !m.is_empty()))
         }
         None => load_older_layout(dir)?,
     };
     Ok(Some(Saved { id: Identity::from_seed(seed), core, enrol_mac }))
+}
+
+fn address_in(file: &str, text: &str) -> anyhow::Result<CoreAddress> {
+    text.parse().map_err(|_| anyhow!("{file} holds no core address"))
 }
 
 /// The enrolment as builds before `core.json` wrote it: three files, with
@@ -134,8 +156,8 @@ fn load_older_layout(dir: &Path) -> anyhow::Result<(Option<PinnedCore>, Option<S
         None => None,
         Some(p) => {
             let public = unhex(p.trim()).ok_or_else(|| anyhow!("core.pub is not a key"))?;
-            let addr = read_optional(&dir.join("core.addr"))?.ok_or_else(|| anyhow!("core.pub without core.addr"))?.trim().to_string();
-            Some((public, addr))
+            let addr = read_optional(&dir.join("core.addr"))?.ok_or_else(|| anyhow!("core.pub without core.addr"))?;
+            Some(PinnedCore { public, address: address_in("core.addr", addr.trim())?, certificate: CoreCertificate::Trusted })
         }
     };
     let enrol_mac = match &core {
@@ -165,11 +187,48 @@ pub fn load_or_make(dir: &Path) -> anyhow::Result<Saved> {
     Ok(Saved { id, core: None, enrol_mac: None })
 }
 
-pub fn save_core(dir: &Path, core_public: &[u8], addr: &str, enrol_mac: &str) -> anyhow::Result<()> {
+/// Held while `core.json` is written: the run loop saves an enrolment, the
+/// control channel the choice of certificate.
+static CORE_SAVE: Mutex<()> = Mutex::new(());
+
+/// Save an enrolment, in place of the one before with all that was chosen
+/// for it.
+pub fn save_core(dir: &Path, core: &PinnedCore, enrol_mac: &str) -> anyhow::Result<()> {
+    let _one = CORE_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
     make_state_dir(dir)?;
-    let unit = CoreFile { addr: addr.to_string(), core_pub: hex(core_public), enrol_mac: enrol_mac.to_string() };
+    write_core_file(dir, core, enrol_mac)?;
+    write_older_layout(dir, &core.public, &core.address.to_string(), enrol_mac)
+}
+
+fn write_core_file(dir: &Path, core: &PinnedCore, enrol_mac: &str) -> anyhow::Result<()> {
+    let unit = CoreFile { addr: core.address.to_string(), core_pub: hex(&core.public), enrol_mac: enrol_mac.to_string(), any_certificate: core.certificate };
     write_private(&dir.join(CORE_FILE), &serde_json::to_vec(&unit)?)?;
-    write_older_layout(dir, core_public, addr, enrol_mac)
+    Ok(())
+}
+
+/// What [`take_any_certificate`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateChoice {
+    Saved,
+    /// It was the choice before.
+    Already,
+    /// There is no core it could be for.
+    NotEnrolled,
+}
+
+/// Take any certificate from the saved core until the next enrolment.
+/// Blocking.
+pub fn take_any_certificate(dir: &Path) -> anyhow::Result<CertificateChoice> {
+    let _one = CORE_SAVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(Saved { core: Some(mut core), enrol_mac, .. }) = load(dir)? else { return Ok(CertificateChoice::NotEnrolled) };
+    match core.certificate {
+        CoreCertificate::Any => Ok(CertificateChoice::Already),
+        CoreCertificate::Trusted => {
+            core.certificate = CoreCertificate::Any;
+            write_core_file(dir, &core, enrol_mac.as_deref().unwrap_or_default())?;
+            Ok(CertificateChoice::Saved)
+        }
+    }
 }
 
 /// The older three-file layout, written after `core.json` and never read
@@ -401,6 +460,10 @@ mod tests {
     use super::*;
     use crate::testutil::temp;
 
+    fn core(public: &[u8], address: &str) -> PinnedCore {
+        PinnedCore { public: public.to_vec(), address: address.parse().unwrap(), certificate: CoreCertificate::Trusted }
+    }
+
     /// A key written before the first dial loads as "key, not enrolled".
     #[test]
     fn a_key_saved_before_enrolment_loads_without_a_core() {
@@ -414,9 +477,9 @@ mod tests {
         assert_eq!(mac, enrol_mac(&id, "the string"), "surrounding space is not part of the string");
         assert_ne!(mac, enrol_mac(&id, "another string"));
         assert_ne!(mac, enrol_mac(&Identity::generate(), "the string"), "keyed by the worker");
-        save_core(&dir, b"core key", "127.0.0.1:1", &mac).unwrap();
+        save_core(&dir, &core(b"core key", "127.0.0.1:1"), &mac).unwrap();
         let s = load(&dir).unwrap().unwrap();
-        assert_eq!(s.core, Some((b"core key".to_vec(), "127.0.0.1:1".to_string())));
+        assert_eq!(s.core, Some(core(b"core key", "127.0.0.1:1")));
         assert!(s.enrolled_with(&mac) && !s.enrolled_with(&enrol_mac(&id, "another string")));
         std::fs::write(dir.join("worker.key"), "zz").unwrap();
         assert!(load(&dir).is_err());
@@ -430,21 +493,22 @@ mod tests {
     fn a_crash_while_saving_an_enrolment_loads_the_old_or_the_new_one_whole() {
         let d = temp("state-crash");
         let id = Identity::generate();
-        let old = (b"old core key".to_vec(), "127.0.0.1:1".to_string(), "old-mac".to_string());
-        let new = (b"new core key".to_vec(), "127.0.0.2:2".to_string(), "new-mac".to_string());
+        let old = (core(b"old core key", "127.0.0.1:1"), "old-mac".to_string());
+        let new = (core(b"new core key", "https://media.example/scryer"), "new-mac".to_string());
         let loaded = |dir: &Path| {
             let s = load(dir).unwrap().unwrap();
-            let (public, addr) = s.core.unwrap();
-            (public, addr, s.enrol_mac.unwrap())
+            (s.core.unwrap(), s.enrol_mac.unwrap())
         };
-        let new_unit = || serde_json::to_vec(&CoreFile { addr: new.1.clone(), core_pub: hex(&new.0), enrol_mac: new.2.clone() }).unwrap();
+        let (new_addr, new_pub) = (new.0.address.to_string(), hex(&new.0.public));
+        // As a build before the choice of certificate wrote it.
+        let new_unit = || format!(r#"{{"addr":"{new_addr}","core_pub":"{new_pub}","enrol_mac":"{}"}}"#, new.1).into_bytes();
         for this_build in [false, true] {
             let dir = d.join(format!("start-{this_build}"));
             save_key(&dir, &id).unwrap();
             if this_build {
-                save_core(&dir, &old.0, &old.1, &old.2).unwrap();
+                save_core(&dir, &old.0, &old.1).unwrap();
             } else {
-                write_older_layout(&dir, &old.0, &old.1, &old.2).unwrap();
+                write_older_layout(&dir, &old.0.public, &old.0.address.to_string(), &old.1).unwrap();
             }
             assert_eq!(loaded(&dir), old);
             // Stopped with the new unit only in its temporary file.
@@ -453,18 +517,51 @@ mod tests {
             // The rename done; the older files then replaced one by one.
             write_private(&dir.join(CORE_FILE), &new_unit()).unwrap();
             assert_eq!(loaded(&dir), new, "after the rename: the new enrolment");
-            for (file, value) in [("core.addr", new.1.as_bytes().to_vec()), ("enrol.mac", new.2.as_bytes().to_vec()), ("core.pub", hex(&new.0).into_bytes())] {
-                write_private(&dir.join(file), &value).unwrap();
+            for (file, value) in [("core.addr", &new_addr), ("enrol.mac", &new.1), ("core.pub", &new_pub)] {
+                write_private(&dir.join(file), value.as_bytes()).unwrap();
                 assert_eq!(loaded(&dir), new, "after {file}");
             }
             // And the whole save, start to end.
-            save_core(&dir, &old.0, &old.1, &old.2).unwrap();
+            save_core(&dir, &old.0, &old.1).unwrap();
             assert_eq!(loaded(&dir), old);
         }
         // A damaged unit is an error, not a fall back to the older files.
         let dir = d.join("start-false");
         std::fs::write(dir.join(CORE_FILE), b"{").unwrap();
         assert!(load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The choice of certificate is kept, leaves the rest of the enrolment as
+    /// it was, and goes with the next one.
+    #[test]
+    fn any_certificate_is_taken_until_the_next_enrolment() {
+        let d = temp("state-certificate");
+        let taken = |dir: &Path| load(dir).unwrap().unwrap().core.map(|c| c.certificate);
+        for (n, mac) in ["mac", ""].into_iter().enumerate() {
+            let dir = d.join(n.to_string());
+            assert_eq!(take_any_certificate(&dir).unwrap(), CertificateChoice::NotEnrolled);
+            save_key(&dir, &Identity::generate()).unwrap();
+            assert_eq!(take_any_certificate(&dir).unwrap(), CertificateChoice::NotEnrolled);
+            let first = core(b"core key", "https://media.example/scryer");
+            if mac.is_empty() {
+                // Enrolled by a build that kept no hash.
+                write_older_layout(&dir, &first.public, &first.address.to_string(), mac).unwrap();
+                std::fs::remove_file(dir.join("enrol.mac")).unwrap();
+            } else {
+                save_core(&dir, &first, mac).unwrap();
+            }
+            assert_eq!(taken(&dir), Some(CoreCertificate::Trusted));
+            assert_eq!(take_any_certificate(&dir).unwrap(), CertificateChoice::Saved);
+            assert_eq!(take_any_certificate(&dir).unwrap(), CertificateChoice::Already);
+            let saved = load(&dir).unwrap().unwrap();
+            assert_eq!(saved.core, Some(PinnedCore { certificate: CoreCertificate::Any, ..first.clone() }));
+            assert_eq!(saved.enrol_mac.as_deref(), (!mac.is_empty()).then_some(mac));
+            save_core(&dir, &first, "next-mac").unwrap();
+            assert_eq!(taken(&dir), Some(CoreCertificate::Trusted));
+            save_core(&dir, &PinnedCore { certificate: CoreCertificate::Any, ..first }, "next-mac").unwrap();
+            assert_eq!(taken(&dir), Some(CoreCertificate::Any));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

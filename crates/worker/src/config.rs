@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use scryer_transcode_link::checkin::FfmpegSource;
+use scryer_transcode_link::enrol::{CoreAddress, CoreCertificate};
 use scryer_transcode_link::log::{BATCH_DELAY, Level};
 use scryer_transcode_link::version::Distribution;
 
@@ -295,7 +296,11 @@ pub struct WorkerConfig {
     /// Set by the all-in-one image's entry point.
     pub launcher_image: bool,
     /// The core address; when unset, the one saved at enrolment.
-    pub core: Option<String>,
+    pub core: Option<CoreAddress>,
+    /// [`CoreCertificate::Any`] is saved for the core the worker is enrolled
+    /// with or enrols with now, and holds until the next enrolment; the
+    /// other leaves what is saved.
+    pub core_certificate: CoreCertificate,
     /// The enrolment string, taken once.
     pub enrol: Option<String>,
     /// RAM for one job's source cache, in 64 KiB units beyond the pinned
@@ -334,6 +339,7 @@ impl WorkerConfig {
             distribution: Distribution::Standalone,
             launcher_image: false,
             core: None,
+            core_certificate: CoreCertificate::Trusted,
             enrol: None,
             cache_units: CACHE_UNITS,
             hardware_only: false,

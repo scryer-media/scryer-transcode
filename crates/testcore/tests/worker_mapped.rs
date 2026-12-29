@@ -94,7 +94,7 @@ impl Running {
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path, enrol: bool) -> Running {
     let mut cfg = WorkerConfig::new(state.into(), scratch.into(), ffmpeg_under_test().unwrap());
     cfg.enrol = enrol.then(|| core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
     cfg.nice = false;

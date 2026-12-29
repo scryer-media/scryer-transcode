@@ -31,6 +31,9 @@ pub enum FromPage {
     Pair {
         address: String,
     },
+    /// Connect though this system does not trust the certificate that just
+    /// stopped it.
+    ConnectAnyway,
     CancelPairing,
     /// The code Scryer shows is the one with these digits, which the page
     /// showed when the person said so.
@@ -96,6 +99,8 @@ pub struct View<'a> {
     pub status: Said,
     /// Not running, and only started again when asked, or late.
     pub try_again: bool,
+    /// Only the certificate of its Scryer stops the worker.
+    pub connect_anyway: bool,
     pub pairing: PairingView,
     /// None until the person asks for a look.
     pub nearby: Option<NearbyView>,
@@ -138,6 +143,8 @@ pub struct PairingView {
     /// It can be called off.
     pub stops: bool,
     pub failed: Option<String>,
+    /// It failed at the certificate alone.
+    pub connect_anyway: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,9 +152,9 @@ pub struct CodeView {
     pub digits: String,
     /// The Scryer that answered.
     pub address: String,
-    /// Over HTTP from another computer, where the person has to say here too
-    /// that the codes match.
-    pub plain: bool,
+    /// Why the person has to say here too that the codes match, where they
+    /// have to.
+    pub note: Option<String>,
     /// They said so.
     pub confirmed: bool,
 }
@@ -232,6 +239,7 @@ mod tests {
         assert!(matches!(ask(r#"{"do":"pair","address":"a"}"#), Ok(FromPage::Pair { address }) if address == "a"));
         assert!(matches!(ask(r#"{"do":"cancel_pairing"}"#), Ok(FromPage::CancelPairing)));
         assert!(matches!(ask(r#"{"do":"codes_match","digits":"007 042"}"#), Ok(FromPage::CodesMatch { digits }) if digits == "007 042"));
+        assert!(matches!(ask(r#"{"do":"connect_anyway"}"#), Ok(FromPage::ConnectAnyway)));
         assert!(matches!(ask(r#"{"do":"search"}"#), Ok(FromPage::Search)));
         let settings = serde_json::to_string(&Shown::default()).unwrap();
         assert!(matches!(ask(&format!(r#"{{"do":"save","settings":{settings}}}"#)), Ok(FromPage::Save { .. })));

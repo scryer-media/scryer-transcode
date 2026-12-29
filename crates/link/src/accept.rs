@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
 use crate::checkin::Ffmpeg;
@@ -1515,6 +1515,79 @@ pub async fn take_worker_report<H: Handler + ?Sized>(
     })
 }
 
+/// How many workers may be on their way in and how many linked at once,
+/// whichever way they come: a core that takes links at its web address and
+/// on a port of their own counts them together.
+pub struct Door {
+    limits: ServeLimits,
+    connections: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    busy: Arc<Semaphore>,
+}
+
+/// Leave for one connection to come in, taken before anything is read from
+/// it. Dropped, its place is free again.
+pub struct Admitted {
+    limits: ServeLimits,
+    place: Place,
+}
+
+enum Place {
+    Served {
+        connection: OwnedSemaphorePermit,
+        handshake: OwnedSemaphorePermit,
+    },
+    /// No room: the worker is told so and dials again later.
+    Busy(OwnedSemaphorePermit),
+}
+
+impl Door {
+    pub fn new(limits: ServeLimits) -> Self {
+        let places = |n| Arc::new(Semaphore::new(n));
+        Self { limits, connections: places(limits.connections), handshakes: places(limits.handshakes), busy: places(limits.busy_answers) }
+    }
+
+    /// `None` when there is no room even for a busy answer: the connection is
+    /// dropped, or a web server refuses it before the upgrade.
+    pub fn admit(&self) -> Option<Admitted> {
+        let served = self.connections.clone().try_acquire_owned().ok().zip(self.handshakes.clone().try_acquire_owned().ok());
+        let place = match served {
+            Some((connection, handshake)) => Place::Served { connection, handshake },
+            None => Place::Busy(self.busy.clone().try_acquire_owned().ok()?),
+        };
+        Some(Admitted { limits: self.limits, place })
+    }
+}
+
+impl Admitted {
+    /// Serve the worker on `io` until its connection ends: the handshake,
+    /// then its requests. With no room for it, only the signed `LINK_BUSY`
+    /// answer. Returns the handshake's error when the link never opened.
+    pub async fn serve<S, H>(self, io: S, peer: &str, me: &Identity, policy: &dyn ServerPolicy, handler: Arc<H>) -> Result<(), LinkError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        H: Handler,
+    {
+        let limits = self.limits;
+        match self.place {
+            Place::Served { connection, handshake } => {
+                let opened = open(io, peer, me, policy, limits).await;
+                drop(handshake);
+                let (conn, accepted) = opened?;
+                run_connection(conn, Arc::new(accepted), peer, limits, handler).await;
+                drop(connection);
+                Ok(())
+            }
+            Place::Busy(answer) => {
+                let deadlines = HandshakeDeadlines { frame: limits.handshake_frame, total: limits.handshake };
+                let told = refuse_busy(io, me, deadlines).await;
+                drop(answer);
+                told
+            }
+        }
+    }
+}
+
 /// Accept worker connections until the listener fails. Each handshake runs
 /// in its own task under a semaphore; the accept loop itself never waits
 /// on a peer.
@@ -1525,32 +1598,23 @@ pub async fn serve<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
     limits: ServeLimits,
     handler: Arc<H>,
 ) {
-    let handshakes = Arc::new(Semaphore::new(limits.handshakes));
-    let busy = Arc::new(Semaphore::new(limits.busy_answers));
-    let connections = Arc::new(Semaphore::new(limits.connections));
-    let deadlines = HandshakeDeadlines { frame: limits.handshake_frame, total: limits.handshake };
+    serve_through(listener, Arc::new(Door::new(limits)), me, policy, handler).await;
+}
+
+/// [`serve`] through a [`Door`] that other ways in share.
+pub async fn serve_through<P: ServerPolicy + Send + Sync + 'static, H: Handler>(
+    listener: TcpListener,
+    door: Arc<Door>,
+    me: Arc<Identity>,
+    policy: Arc<P>,
+    handler: Arc<H>,
+) {
     while let Ok((tcp, peer)) = listener.accept().await {
         let _ = tcp.set_nodelay(true);
-        let slot = connections.clone().try_acquire_owned().ok().zip(handshakes.clone().try_acquire_owned().ok());
-        let Some((conn_permit, hs_permit)) = slot else {
-            if let Ok(p) = busy.clone().try_acquire_owned() {
-                let me = me.clone();
-                tokio::spawn(async move {
-                    let _ = refuse_busy(tcp, &me, deadlines).await;
-                    drop(p);
-                });
-            }
-            continue;
-        };
+        let Some(admitted) = door.admit() else { continue };
         let (me, policy, handler) = (me.clone(), policy.clone(), handler.clone());
         tokio::spawn(async move {
-            let peer = peer.to_string();
-            let opened = open(tcp, &peer, &me, &*policy, limits).await;
-            drop(hs_permit);
-            if let Ok((conn, accepted)) = opened {
-                run_connection(conn, Arc::new(accepted), &peer, limits, handler).await;
-            }
-            drop(conn_permit);
+            let _ = admitted.serve(tcp, &peer.to_string(), &me, &*policy, handler).await;
         });
     }
 }
@@ -2739,6 +2803,91 @@ mod tests {
                 let _ = crate::body::send_all(&mut tx, vec![1u8; 1 << 20].into(), true).await;
             })
         }
+    }
+
+    /// Under an open link HTTP/2 only says that its transport failed: the
+    /// carrier's end keeps the code. Something between the two ends turns a
+    /// message into text.
+    #[tokio::test]
+    async fn a_fault_of_the_carrier_under_an_open_link_keeps_its_code() {
+        use crate::carrier::{Carrier, config};
+        use crate::handshake::{ClientHello, CorePin, client_handshake};
+        use crate::version::{Distribution, HelloFacts, Platform, Semver};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+        let socket = |io, role| WebSocketStream::from_raw_socket(io, role, Some(config()));
+        let (worker_io, near) = tokio::io::duplex(64 * 1024);
+        let (far, core_io) = tokio::io::duplex(64 * 1024);
+        let (worker_io, mut near) = (Carrier::new(socket(worker_io, Role::Client).await), socket(near, Role::Server).await);
+        let (mut far, core_io) = (socket(far, Role::Client).await, Carrier::new(socket(core_io, Role::Server).await));
+        let (core_end, worker_end) = (core_io.end(), worker_io.end());
+        let (cut, mut told) = tokio::sync::oneshot::channel::<()>();
+        let between = async move {
+            loop {
+                tokio::select! {
+                    _ = &mut told => break,
+                    Some(Ok(m)) = near.next() => far.send(m).await.unwrap(),
+                    Some(Ok(m)) = far.next() => near.send(m).await.unwrap(),
+                }
+            }
+            let _ = far.send(Message::text("not the link")).await;
+            let _ = near.send(Message::Close(None)).await;
+        };
+
+        let (me, worker) = (Identity::generate(), Identity::generate());
+        let limits = ServeLimits::default();
+        let pin = CorePin::Key(me.public().to_vec());
+        let facts = HelloFacts { worker_version: Semver::this_build(), platform: Platform::this_build(), distribution: Distribution::Standalone };
+        let served = Door::new(limits).admit().expect("room").serve(core_io, "a worker", &me, &OneWorker, Arc::new(LargeAnswers));
+        let dialled = async {
+            let hello = ClientHello { token: Some("t"), name: "w", facts: &facts };
+            let link = client_handshake(worker_io, &worker, &pin, hello, limits.handshake).await.unwrap();
+            let (mut send, mut conn) = h2_client_builder().handshake::<_, Bytes>(link.stream).await.unwrap();
+            let (answer, _) = send.send_request(http::Request::post("https://core/x").body(()).unwrap(), true).unwrap();
+            tokio::select! {
+                r = answer => assert_eq!(r.unwrap().status(), 200),
+                r = &mut conn => panic!("the connection ended: {r:?}"),
+            }
+            cut.send(()).unwrap();
+            let _ = conn.await;
+        };
+        let all = async { tokio::join!(served, dialled, between) };
+        let (served, ..) = tokio::time::timeout(Duration::from_secs(60), all).await.expect("both ends let go");
+        served.expect("the link had opened");
+        assert_eq!(core_end.fault().map(LinkError::code), Some("LINK_PROTOCOL"));
+        assert!(worker_end.fault().is_none() && worker_end.get().is_some(), "closed: {worker_end:?}");
+    }
+
+    /// Before the link is open the error itself says it.
+    #[tokio::test]
+    async fn a_carrier_that_fails_in_the_handshake_ends_it_with_its_code() {
+        use crate::carrier::{Carrier, config};
+        use futures_util::SinkExt;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+        for (sent, kind) in [(Message::text("hello"), ErrorKind::Protocol), (Message::Close(None), ErrorKind::Io)] {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let mut worker = WebSocketStream::from_raw_socket(a, Role::Client, Some(config())).await;
+            let core = Carrier::new(WebSocketStream::from_raw_socket(b, Role::Server, Some(config())).await);
+            worker.send(Message::Binary(Bytes::from_static(&[0, 0]))).await.unwrap();
+            worker.send(sent).await.unwrap();
+            let e = serve_one(core, "a worker", &Identity::generate(), &OneWorker, ServeLimits::default(), Arc::new(LargeAnswers)).await.unwrap_err();
+            assert_eq!(e.kind(), kind, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_door_says_busy_and_then_nothing_until_a_place_is_free() {
+        let door = Door::new(ServeLimits { connections: 1, busy_answers: 1, ..ServeLimits::default() });
+        let first = door.admit().expect("room");
+        assert!(matches!(first.place, Place::Served { .. }));
+        let second = door.admit().expect("a busy answer");
+        assert!(matches!(second.place, Place::Busy(_)));
+        assert!(door.admit().is_none());
+        drop(first);
+        assert!(matches!(door.admit().expect("room again").place, Place::Served { .. }));
     }
 
     /// A small report whose body never ends is refused in the end, though

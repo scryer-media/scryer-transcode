@@ -135,6 +135,7 @@ footer p { flex: 1; min-width: 12em; margin: 0; }
   <div id="state" role="status"><span id="dot"></span><span id="said"></span></div>
   <p id="detail" hidden></p>
   <button id="again" type="button" data-w="try_again" hidden></button>
+  <button id="anyway" type="button" data-w="connect_anyway" hidden></button>
 </header>
 <main>
   <section class="pane" id="connect" hidden>
@@ -154,10 +155,11 @@ footer p { flex: 1; min-width: 12em; margin: 0; }
       <p data-w="pair_where"></p>
       <p id="code" role="status"></p>
       <p class="points" id="points"></p>
-      <p class="note" id="plain" data-w="pair_plain" hidden></p>
+      <p class="note" id="plain" hidden></p>
     </div>
     <div class="row">
       <button class="first" id="pair" type="button"></button>
+      <button id="pair-anyway" type="button" data-w="connect_anyway" hidden></button>
       <button class="first" id="match" type="button" data-w="pair_match" hidden></button>
       <button id="back" type="button" data-w="cancel" hidden></button>
     </div>
@@ -283,7 +285,7 @@ const send = message => {
 const put = (at, text) => { at.textContent = text || ""; at.hidden = !text; };
 const fill = (text, name, value) => text.split("{{" + name + "}}").join(value);
 
-let words = null, view = null, optical = null, reading = -1, pick = 0, dirty = false, screen = null, shown = "[]";
+let words = null, view = null, optical = null, reading = -1, pick = 0, dirty = false, screen = null, shown = "[]", tried = null;
 
 const ticks = { hardware_only: "hardware", registered: "registered" };
 const texts = { name: "name", scratch: "scratch", makemkv: "makemkv" };
@@ -332,10 +334,13 @@ function nearby(v) {
     button.type = "button";
     address.textContent = f.address;
     button.append(f.name, address);
-    button.addEventListener("click", () => { $("address").value = f.address; $("pair").disabled = false; $("pair").focus(); });
+    button.addEventListener("click", () => { $("address").value = f.address; $("pair").disabled = false; anyway(); $("pair").focus(); });
     return button;
   }));
 }
+
+// For the address that failed, and no other.
+function anyway() { $("pair-anyway").hidden = !view.pairing.connect_anyway || $("address").value !== tried; }
 
 function draw() {
   const v = view;
@@ -343,6 +348,7 @@ function draw() {
   $("dot").className = v.status.tone;
   put($("detail"), v.status.detail);
   $("again").hidden = !v.try_again;
+  $("anyway").hidden = !v.connect_anyway;
 
   $("connect").hidden = v.screen !== "connect";
   $("folder").hidden = v.screen !== "scratch";
@@ -362,11 +368,12 @@ function draw() {
   if (code) {
     if ($("code").textContent !== code.digits) $("code").textContent = code.digits;
     $("points").textContent = fill(words.points_to, "address", code.address);
-    $("plain").hidden = !code.plain;
+    put($("plain"), code.note);
   }
   put($("pair-failed"), failed);
   $("pair").hidden = !!code;
-  $("match").hidden = !code || !code.plain;
+  anyway();
+  $("match").hidden = !code || !code.note;
   $("match").disabled = !code || code.confirmed;
   $("pair").textContent = busy || words.connect;
   $("pair").disabled = !!busy || !$("address").value.trim();
@@ -444,10 +451,15 @@ window.receive = v => {
 if (window.chrome && chrome.webview) chrome.webview.addEventListener("message", e => window.receive(e.data));
 
 const on = (id, f) => $(id).addEventListener("click", f);
-const pair = () => { if (!$("pair").disabled) send({ do: "pair", address: $("address").value }); };
-$("address").addEventListener("input", () => { $("pair").disabled = !$("address").value.trim(); });
+const pair = () => {
+  if ($("pair").disabled) return;
+  tried = $("address").value;
+  send({ do: "pair", address: tried });
+};
+$("address").addEventListener("input", () => { $("pair").disabled = !$("address").value.trim(); if (view) anyway(); });
 $("address").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) pair(); });
 on("pair", pair);
+for (const id of ["anyway", "pair-anyway"]) on(id, () => send({ do: "connect_anyway" }));
 on("match", () => { if (view.pairing.code) send({ do: "codes_match", digits: view.pairing.code.digits }); });
 on("search", () => send({ do: "search" }));
 on("back", () => send({ do: view.pairing.busy || view.pairing.code ? "cancel_pairing" : "back" }));

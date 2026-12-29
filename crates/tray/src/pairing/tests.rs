@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use scryer_transcode_link::web_tls::self_signed;
 use serde_json::{Value, json};
 
 use super::*;
@@ -27,7 +29,7 @@ fn refusal(status: u16, code: &str) -> Answer {
     (status, "", json!({ "code": code, "message": "words that say something else" }).to_string())
 }
 
-/// A stand-in for Scryer: plain HTTP on this computer, one call a connection.
+/// A stand-in for Scryer on this computer, one call a connection.
 struct Standin {
     at: SocketAddr,
     over: Arc<AtomicBool>,
@@ -36,7 +38,17 @@ struct Standin {
 
 impl Standin {
     /// `answer` is given the path and the body of each call.
-    fn new(mut answer: impl FnMut(&str, Value) -> Answer + Send + 'static) -> Self {
+    fn new(answer: impl FnMut(&str, Value) -> Answer + Send + 'static) -> Self {
+        Self::over(None, answer)
+    }
+
+    /// Over HTTPS, with a certificate it signed itself.
+    fn self_signed(answer: impl FnMut(&str, Value) -> Answer + Send + 'static) -> Self {
+        let (certificate, key) = self_signed::certificate();
+        Self::over(Some(self_signed::server(certificate, &key)), answer)
+    }
+
+    fn over(tls: Option<Arc<ServerConfig>>, mut answer: impl FnMut(&str, Value) -> Answer + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let over = Arc::new(AtomicBool::new(false));
@@ -47,7 +59,12 @@ impl Standin {
                     return;
                 }
                 // A client that went away is no concern of the server's.
-                let _ = serve(stream.unwrap(), &mut answer);
+                let stream = stream.unwrap();
+                stream.set_read_timeout(Some(LIMIT)).unwrap();
+                let _ = match &tls {
+                    None => serve(stream, &mut answer),
+                    Some(tls) => serve(StreamOwned::new(ServerConnection::new(tls.clone()).unwrap(), stream), &mut answer),
+                };
             }
         });
         Self { at, over, thread: Some(thread) }
@@ -69,9 +86,8 @@ impl Drop for Standin {
     }
 }
 
-fn serve(stream: TcpStream, answer: &mut impl FnMut(&str, Value) -> Answer) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(LIMIT))?;
-    let mut reader = BufReader::new(&stream);
+fn serve(stream: impl Read + Write, answer: &mut impl FnMut(&str, Value) -> Answer) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
     // The start of a TLS handshake: this server speaks none.
     if reader.fill_buf()?.first() != Some(&b'P') {
         return Ok(());
@@ -94,7 +110,9 @@ fn serve(stream: TcpStream, answer: &mut impl FnMut(&str, Value) -> Answer) -> s
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     let (status, head, body) = answer(&path, serde_json::from_slice(&body).unwrap());
-    write!(&stream, "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{head}\r\n{body}", body.len())
+    let stream = reader.get_mut();
+    write!(stream, "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{head}\r\n{body}", body.len())?;
+    stream.flush()
 }
 
 /// A Scryer that keeps to the exchange, with these answers to the waits.
@@ -119,7 +137,9 @@ impl Scryer {
             assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
             assert!(["windows", "macos", "linux"].contains(&body["platform"].as_str().unwrap()));
             assert_eq!(body["worker_key"], hex(&WORKER));
-            assert_eq!(body.as_object().unwrap().len(), 6);
+            // Where the worker asks, for an enrolment that leads back there.
+            assert!(body["web_address"].as_str().unwrap().contains("://127.0.0.1:"), "{body}");
+            assert_eq!(body.as_object().unwrap().len(), 7);
             self.commitment = body["commitment"].as_str().unwrap().into();
             self.started += 1;
             return (201, "", started(&format!("pair-{}", self.started)).to_string());
@@ -146,7 +166,7 @@ fn started(id: &str) -> Value {
 }
 
 fn enrolment(core: &[u8; 32]) -> String {
-    Enrolment { address: "scryer.example:4500".into(), fingerprint: hex(core), token: "synthetic-token".into() }.encode()
+    Enrolment { address: "https://scryer.example/base".parse().unwrap(), fingerprint: hex(core), token: "synthetic-token".into() }.encode()
 }
 
 fn approved() -> Answer {
@@ -155,8 +175,8 @@ fn approved() -> Answer {
 
 /// The stand-in listens on this computer, where no click is needed. This has
 /// it judged as a Scryer on another one, by the same rule.
-fn as_if_elsewhere(_: &Url) -> Check {
-    Check::of(&Url::parse("http://scryer.example").unwrap())
+fn as_if_elsewhere(base: &Url, certificate: CoreCertificate) -> Check {
+    Check::of(&Url::parse(&format!("{}://scryer.example", base.scheme())).unwrap(), certificate)
 }
 
 struct Run {
@@ -169,8 +189,12 @@ impl Run {
         Self::judged(typed, QUICK, as_if_elsewhere)
     }
 
-    fn judged(typed: &str, rests: Rests, check: fn(&Url) -> Check) -> Self {
-        let ask = Ask { address: Address::parse(typed).unwrap(), worker_key: WORKER, name: "Attic".into() };
+    fn judged(typed: &str, rests: Rests, check: Judge) -> Self {
+        Self::taking(CoreCertificate::Trusted, typed, rests, check)
+    }
+
+    fn taking(certificate: CoreCertificate, typed: &str, rests: Rests, check: Judge) -> Self {
+        let ask = Ask { address: Address::parse(typed).unwrap(), certificate, worker_key: WORKER, name: "Attic".into() };
         let (tell, woken) = channel();
         let (every, changed) = channel();
         let attempt = Attempt::run(ask, rests, check, move || {
@@ -237,7 +261,7 @@ fn an_approved_computer_gets_its_enrolment_once() {
     let run = Run::at(&server.typed());
     asked.recv_timeout(LIMIT).unwrap();
     let shown = codes.recv_timeout(LIMIT).unwrap();
-    let stands = |check| Standing::Code { code: shown, address: format!("http://{}", server.at), check };
+    let stands = |check| Standing::Code { code: shown, address: format!("http://{}", server.at), encrypted: false, check };
     assert_eq!(run.attempt.standing(), stands(Check::Awaited { approved: false }));
     assert!(run.attempt.take_enrolment().is_none());
     release.send(()).unwrap();
@@ -250,6 +274,32 @@ fn an_approved_computer_gets_its_enrolment_once() {
     run.until(|s| *s == Standing::Approved);
     assert_eq!(run.attempt.take_enrolment().unwrap().expose(), enrolment(&CORE));
     assert!(run.attempt.take_enrolment().is_none());
+}
+
+#[test]
+fn a_certificate_that_is_not_trusted_is_told_and_nothing_is_asked() {
+    let server = Standin::self_signed(|path, _| panic!("asked {path}"));
+    // Without a scheme HTTPS is tried first, and the attempt ends there.
+    for typed in [format!("https://{}", server.at), server.typed()] {
+        assert_eq!(Run::at(&typed).end(), Refused::Certificate, "{typed}");
+    }
+}
+
+#[test]
+fn any_certificate_is_taken_where_the_person_chose_so_with_no_comparison_asked() {
+    let (mut scryer, _codes) = Scryer::new(vec![approved()]);
+    let server = Standin::self_signed(move |path, body| scryer.answer(path, body));
+    // Judged as a Scryer on another computer, it still asks for no click.
+    let run = Run::taking(CoreCertificate::Any, &server.typed(), QUICK, as_if_elsewhere);
+    run.until(|s| *s == Standing::Approved);
+    assert_eq!(run.attempt.take_enrolment().unwrap().expose(), enrolment(&CORE));
+}
+
+#[test]
+fn a_server_without_tls_is_not_reached_over_https_whichever_certificate_is_taken() {
+    let server = Standin::new(|path, _| panic!("asked {path}"));
+    let run = Run::taking(CoreCertificate::Any, &format!("https://{}", server.at), QUICK, as_if_elsewhere);
+    assert_eq!(run.end(), Refused::Unreachable);
 }
 
 /// A server whose first wait is answered only when the test says so: what
@@ -307,7 +357,11 @@ fn an_approval_over_http_that_nobody_confirms_here_is_not_used() {
 
 #[test]
 fn only_https_and_this_computer_need_no_word_from_the_person() {
-    let check = |base: &str| Check::of(&Url::parse(base).unwrap());
+    let check = |base: &str| Check::of(&Url::parse(base).unwrap(), CoreCertificate::Trusted);
+    let any = |base: &str| Check::of(&Url::parse(base).unwrap(), CoreCertificate::Any);
+    // Taking any certificate is the person's word for that Scryer.
+    assert_eq!(any("https://scryer.example"), Check::NotNeeded);
+    assert_eq!(any("https://localhost"), Check::NotNeeded);
     for safe in [
         "https://scryer.example",
         "https://192.168.1.10",
@@ -347,7 +401,7 @@ fn an_approval_from_this_computer_is_used_at_once() {
 #[test]
 fn an_approval_over_https_is_used_at_once() {
     let code = code(Kind::TranscodeWorker, &WORKER, &CORE, &[0x44; 32], &CORE_NONCE);
-    let standing = Standing::Code { code, address: "https://scryer.example".into(), check: Check::NotNeeded };
+    let standing = Standing::Code { code, address: "https://scryer.example".into(), encrypted: true, check: Check::NotNeeded };
     let board = Board { shared: Arc::new(Mutex::new(Shared { standing, enrolment: None })), confirmed: Arc::default(), changed: Box::new(|| ()) };
     assert!(board.settled(code));
 }

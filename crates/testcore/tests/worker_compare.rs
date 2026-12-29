@@ -124,7 +124,7 @@ async fn compare_with(dir: &Path, ffmpeg: PathBuf) -> (Box<PassReport>, Vec<(Tar
     core.add_source("src-job-1", data.clone());
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg);
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
     cfg.nice = false;

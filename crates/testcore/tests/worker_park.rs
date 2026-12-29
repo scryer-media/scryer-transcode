@@ -28,7 +28,7 @@ const LIMIT: Duration = Duration::from_secs(180);
 async fn start_worker(core: &TestCore, state: &Path, scratch: &Path) -> (Arc<Worker>, CancellationToken) {
     let mut cfg = WorkerConfig::new(state.into(), scratch.into(), PathBuf::from("/nonexistent/ffmpeg"));
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
     cfg.nice = false;

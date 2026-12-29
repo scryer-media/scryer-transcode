@@ -23,6 +23,7 @@ pub enum Flag {
     Ffmpeg,
     EnrolFile,
     Core,
+    CoreAnyCertificate,
     Name,
     HardwareOnly,
     NoNice,
@@ -61,6 +62,7 @@ impl Flag {
         Self::Ffmpeg,
         Self::EnrolFile,
         Self::Core,
+        Self::CoreAnyCertificate,
         Self::Name,
         Self::HardwareOnly,
         Self::NoNice,
@@ -100,6 +102,7 @@ impl Flag {
             Self::Ffmpeg => "--ffmpeg",
             Self::EnrolFile => "--enrol-file",
             Self::Core => "--core",
+            Self::CoreAnyCertificate => "--core-any-certificate",
             Self::Name => "--name",
             Self::HardwareOnly => "--hardware-only",
             Self::NoNice => "--no-nice",
@@ -255,6 +258,8 @@ pub enum Takes {
     /// [`Self::ShortName`], not starting with a dot.
     FileName,
     LogLevel,
+    /// Either form of [`scryer_transcode_link::enrol::CoreAddress`].
+    CoreAddress,
     /// A path that is not empty.
     Path,
     #[cfg(any(test, feature = "optical-fake"))]
@@ -268,6 +273,7 @@ impl fmt::Display for Takes {
             Self::ShortName => f.write_str("up to 64 letters, digits, '.', '-' or '_'"),
             Self::FileName => f.write_str("a file name, not a path: up to 64 letters, digits, '.', '-' or '_', not starting with '.'"),
             Self::LogLevel => f.write_str("error, warn, info, debug or trace"),
+            Self::CoreAddress => f.write_str("http[s]://host[:port][/path] or host:port"),
             Self::Path => f.write_str("a path"),
             #[cfg(any(test, feature = "optical-fake"))]
             Self::FakeDamage => f.write_str("DISC_PATH=BYTES, bytes from 1"),
@@ -448,7 +454,7 @@ impl fmt::Display for ConfigError {
                 }
                 Conflict::ControlWithLinkStdio => "--control-stdio and --link-stdio both take the standard streams",
                 Conflict::StdioWithConfig => "--link-stdio takes no --config",
-                Conflict::StdioWithEnrolment => "--link-stdio takes no --enrol-file or --core",
+                Conflict::StdioWithEnrolment => "--link-stdio takes no --enrol-file, --core or --core-any-certificate",
                 Conflict::StdioWithoutFingerprint => "--link-stdio needs --core-fingerprint",
                 Conflict::FingerprintWithoutStdio => "--core-fingerprint is for --link-stdio",
                 Conflict::StdioKeyFromStdin => "--link-stdio takes no --makemkv-key-file -: standard input carries the link",

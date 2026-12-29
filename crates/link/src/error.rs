@@ -96,6 +96,19 @@ pub mod codes {
     /// The core could not read or write a disc's files on its own disk, for
     /// another reason than room. The worker does as for a full one.
     pub const STORE_FAILED: &str = "LINK_STORE_FAILED";
+    /// The core's web address answered, but not by opening the link's
+    /// WebSocket: another status, a redirect, or something that is no HTTP
+    /// upgrade.
+    pub const UPGRADE_REFUSED: &str = "LINK_UPGRADE_REFUSED";
+    /// A WebSocket opened at the core's web address, but not for the link's
+    /// subprotocol.
+    pub const SUBPROTOCOL: &str = "LINK_SUBPROTOCOL";
+    /// No TLS connection to the core's web address could be made, for another
+    /// reason than its certificate.
+    pub const TLS: &str = "LINK_TLS";
+    /// The certificate at the core's web address is not one this host trusts
+    /// for that name.
+    pub const TLS_CERTIFICATE: &str = "LINK_TLS_CERTIFICATE";
 
     pub const ALL: &[&str] = &[
         TOKEN_UNKNOWN,
@@ -135,6 +148,10 @@ pub mod codes {
         UPLOAD_INCOMPLETE,
         STORE_FULL,
         STORE_FAILED,
+        UPGRADE_REFUSED,
+        SUBPROTOCOL,
+        TLS,
+        TLS_CERTIFICATE,
     ];
 }
 
@@ -178,6 +195,10 @@ pub enum ErrorKind {
     UploadIncomplete,
     StoreFull,
     StoreFailed,
+    UpgradeRefused,
+    Subprotocol,
+    Tls,
+    TlsCertificate,
 }
 
 impl ErrorKind {
@@ -219,6 +240,10 @@ impl ErrorKind {
         Self::UploadIncomplete,
         Self::StoreFull,
         Self::StoreFailed,
+        Self::UpgradeRefused,
+        Self::Subprotocol,
+        Self::Tls,
+        Self::TlsCertificate,
     ];
 
     pub fn code(self) -> &'static str {
@@ -261,6 +286,10 @@ impl ErrorKind {
             Self::UploadIncomplete => UPLOAD_INCOMPLETE,
             Self::StoreFull => STORE_FULL,
             Self::StoreFailed => STORE_FAILED,
+            Self::UpgradeRefused => UPGRADE_REFUSED,
+            Self::Subprotocol => SUBPROTOCOL,
+            Self::Tls => TLS,
+            Self::TlsCertificate => TLS_CERTIFICATE,
         }
     }
 
@@ -325,16 +354,29 @@ pub struct LinkError {
     kind: ErrorKind,
     detail: String,
     protocol: Option<ProtocolMismatch>,
+    http_status: Option<u16>,
 }
 
 impl LinkError {
     pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
-        Self { kind, detail: detail.into(), protocol: None }
+        Self { kind, detail: detail.into(), protocol: None, http_status: None }
     }
 
     /// An error of `kind` that also carries both protocol ranges.
     pub fn with_protocol(kind: ErrorKind, detail: impl Into<String>, ours: ProtocolRange, peer: ProtocolRange) -> Self {
-        Self { kind, detail: detail.into(), protocol: Some(ProtocolMismatch { ours, peer }) }
+        Self { kind, detail: detail.into(), protocol: Some(ProtocolMismatch { ours, peer }), http_status: None }
+    }
+
+    /// The core's web address answered the upgrade with `status`.
+    pub fn upgrade_refused(status: u16) -> Self {
+        let detail = format!("the web address answered with status {status} instead of opening the link");
+        Self { kind: ErrorKind::UpgradeRefused, detail, protocol: None, http_status: Some(status) }
+    }
+
+    /// The HTTP status an upgrade was refused with, when it was an HTTP
+    /// answer that refused it.
+    pub fn http_status(&self) -> Option<u16> {
+        self.http_status
     }
 
     /// Both protocol ranges, for a handshake refused for its versions.
@@ -368,8 +410,12 @@ impl fmt::Display for LinkError {
 impl std::error::Error for LinkError {}
 
 impl From<io::Error> for LinkError {
+    /// The [`LinkError`] a carrier put inside `e`, else a transport failure.
     fn from(e: io::Error) -> Self {
-        Self::new(ErrorKind::Io, e.to_string())
+        match e.get_ref().and_then(|inner| inner.downcast_ref::<LinkError>()) {
+            Some(cause) => cause.clone(),
+            None => Self::new(ErrorKind::Io, e.to_string()),
+        }
     }
 }
 
@@ -401,10 +447,29 @@ mod tests {
 
     #[test]
     fn transport_trouble_and_version_mismatches_are_never_final() {
-        for k in
-            [ErrorKind::Io, ErrorKind::Timeout, ErrorKind::Protocol, ErrorKind::Busy, ErrorKind::Stream, ErrorKind::ProtocolTooOld, ErrorKind::ProtocolTooNew]
-        {
+        for k in [
+            ErrorKind::Io,
+            ErrorKind::Timeout,
+            ErrorKind::Protocol,
+            ErrorKind::Busy,
+            ErrorKind::Stream,
+            ErrorKind::ProtocolTooOld,
+            ErrorKind::ProtocolTooNew,
+            ErrorKind::UpgradeRefused,
+            ErrorKind::Subprotocol,
+            ErrorKind::Tls,
+            ErrorKind::TlsCertificate,
+        ] {
             assert!(!k.is_final(), "{k}");
+            assert!(!k.is_refusal_code() || matches!(k, ErrorKind::Busy | ErrorKind::ProtocolTooOld | ErrorKind::ProtocolTooNew), "{k}");
         }
+    }
+
+    #[test]
+    fn a_coded_cause_inside_an_io_error_keeps_its_code() {
+        let e = io::Error::new(io::ErrorKind::InvalidData, LinkError::upgrade_refused(502));
+        let e = LinkError::from(e);
+        assert_eq!((e.kind(), e.http_status()), (ErrorKind::UpgradeRefused, Some(502)));
+        assert_eq!(LinkError::from(io::Error::from(io::ErrorKind::BrokenPipe)).kind(), ErrorKind::Io);
     }
 }

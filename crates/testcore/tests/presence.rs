@@ -142,7 +142,7 @@ async fn the_worker_lists_a_linked_title_s_streams() {
     core.add_source("src-dvd", data.clone());
     let mut cfg = WorkerConfig::new(dir.join("state"), dir.join("scratch"), ffmpeg_under_test().expect("an ffmpeg under test"));
     cfg.enrol = Some(core.enrolment());
-    cfg.core = Some(core.addr.to_string());
+    cfg.core = Some(core.addr.into());
     cfg.scratch_floor_bytes = 0;
     cfg.cache_units = 16;
     let kept = scryer_transcode_worker::cache::hold_cap(cfg.cache_units, SLICE_UNITS.into()) as u64 * UNIT;

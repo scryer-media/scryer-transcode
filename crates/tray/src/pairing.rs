@@ -12,6 +12,11 @@
 //! Scryer named, and the enrolment string that comes with the approval has
 //! to name that same key.
 //!
+//! A certificate this system does not trust ends the attempt
+//! ([`Refused::Certificate`]), unless the person chose to connect anyway
+//! ([`CoreCertificate::Any`]). That choice is their word for the Scryer at
+//! the address, so no comparison of the codes is asked for on top of it.
+//!
 //! The nonce, the poll secret and the enrolment string are zeroed when
 //! dropped here; the HTTP client keeps buffers of its own.
 
@@ -22,8 +27,9 @@ use std::time::Duration;
 use reqwest::{Client, Url};
 use scryer_transcode_link::control::SecretText;
 use scryer_transcode_link::crypto::{hex, unhex};
-use scryer_transcode_link::enrol::Enrolment;
+use scryer_transcode_link::enrol::{CoreCertificate, Enrolment, WebAddress};
 use scryer_transcode_link::pairing::{Code, Kind, PAIRING_PROTOCOL, code, commitment};
+use scryer_transcode_link::web_tls;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
@@ -95,6 +101,10 @@ fn shown(base: &Url) -> String {
     base.as_str().trim_end_matches('/').to_string()
 }
 
+fn is_https(base: &Url) -> bool {
+    base.scheme() == "https"
+}
+
 /// Whether the address names this computer itself: a loopback address, or
 /// `localhost`. No name is looked up, so one that only leads here does not
 /// count.
@@ -121,6 +131,8 @@ fn endpoint(base: &Url, last: &[&str]) -> Option<Url> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     Unreachable,
+    /// This system does not trust the certificate that was shown.
+    Certificate,
     /// Something answered, and not as a Scryer that can pair does.
     NotScryer,
     Disabled,
@@ -149,6 +161,7 @@ impl Refused {
     pub fn said(self, w: &Words) -> String {
         let text = match self {
             Self::Unreachable => &w.unreachable,
+            Self::Certificate => &w.untrusted,
             Self::NotScryer => &w.not_scryer,
             Self::Disabled => &w.pair_disabled,
             Self::Busy => &w.pair_busy,
@@ -170,10 +183,11 @@ impl Refused {
 /// Whether the person here has to say that the codes match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
-    /// The approval comes from the Scryer at the address: over HTTPS, or over
-    /// HTTP that does not leave this computer.
+    /// The approval comes from the Scryer at the address: over HTTPS, with
+    /// a certificate this system trusts or one the person chose to take, or
+    /// without leaving this computer.
     NotNeeded,
-    /// Over any other HTTP they have to, and did not yet.
+    /// Over anything else they have to, and did not yet.
     Awaited {
         /// The approval is here and waits for it.
         approved: bool,
@@ -182,9 +196,9 @@ pub enum Check {
 }
 
 impl Check {
-    /// For a code from the Scryer at `base`.
-    fn of(base: &Url) -> Self {
-        if base.scheme() == "https" || on_this_computer(base) { Self::NotNeeded } else { Self::Awaited { approved: false } }
+    /// For a code from the Scryer at `base`, which showed such a certificate.
+    fn of(base: &Url, _certificate: CoreCertificate) -> Self {
+        if is_https(base) || on_this_computer(base) { Self::NotNeeded } else { Self::Awaited { approved: false } }
     }
 }
 
@@ -198,6 +212,7 @@ pub enum Standing {
         code: Code,
         /// The Scryer that answered, with the scheme it answered on.
         address: String,
+        encrypted: bool,
         check: Check,
     },
     /// Approved: the enrolment string can be taken.
@@ -208,6 +223,7 @@ pub enum Standing {
 /// What is asked, and for whom.
 pub struct Ask {
     pub address: Address,
+    pub certificate: CoreCertificate,
     /// The fingerprint of the worker's key.
     pub worker_key: [u8; 32],
     /// Empty where the person gave the worker none.
@@ -227,6 +243,9 @@ struct Rests {
     /// The longest an approval over HTTP waits for the person here.
     confirm: Duration,
 }
+
+/// Whether the person here has to compare a code.
+type Judge = fn(&Url, CoreCertificate) -> Check;
 
 const RESTS: Rests =
     Rests { waits: Duration::from_secs(1), starts: Duration::from_secs(10), failure: Duration::from_secs(3), confirm: Duration::from_secs(10 * 60) };
@@ -252,7 +271,7 @@ impl Attempt {
     }
 
     /// `check` judges the address that answered.
-    fn run(ask: Ask, rests: Rests, check: fn(&Url) -> Check, changed: impl Fn() + Send + 'static) -> Self {
+    fn run(ask: Ask, rests: Rests, check: Judge, changed: impl Fn() + Send + 'static) -> Self {
         let shared = Arc::new(Mutex::new(Shared { standing: Standing::Asking, enrolment: None }));
         let (cancel, cancelled) = oneshot::channel();
         let confirmed = Arc::new(Notify::new());
@@ -351,6 +370,11 @@ struct StartOut<'a> {
     version: &'a str,
     worker_key: String,
     commitment: String,
+    /// The web address this call goes to, which the worker can dial for the
+    /// link too: the enrolment may name it. Says so by being there; a Scryer
+    /// from before it passes over it and names a port for the link instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -457,6 +481,8 @@ impl ErrorIn {
 enum Miss {
     /// No connection was made, or none that is encrypted.
     NoConnection,
+    /// None was made, because of the certificate.
+    Certificate,
     /// Cut off, too late, or a server in between that is not well.
     Lost,
     /// An answer that is none of this exchange.
@@ -468,6 +494,7 @@ impl From<Miss> for Refused {
     fn from(miss: Miss) -> Self {
         match miss {
             Miss::NoConnection | Miss::Lost => Self::Unreachable,
+            Miss::Certificate => Self::Certificate,
             Miss::Strange => Self::NotScryer,
             Miss::Refused(why) => why,
         }
@@ -477,18 +504,45 @@ impl From<Miss> for Refused {
 /// The updater's client takes HTTPS only and follows redirects. This one
 /// takes both schemes and follows none: the address is the person's to give.
 /// What is for this computer goes through no proxy, as it would leave it.
-fn client(address: &Address) -> Result<Client, Refused> {
+fn client(address: &Address, certificate: CoreCertificate) -> Result<Client, Refused> {
     let mut client = Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT).user_agent(ASKER);
     if address.bases.iter().all(on_this_computer) {
         client = client.no_proxy();
     }
+    match certificate {
+        CoreCertificate::Trusted => {}
+        // The choice is about Scryer's certificate alone. A proxy reached
+        // over HTTPS would have its own go unchecked with it, so there is
+        // none: the link the pairing leads to goes through none either.
+        CoreCertificate::Any => client = client.no_proxy().tls_backend_preconfigured(web_tls::any_certificate().map_err(|_| Refused::System)?),
+    }
     client.build().map_err(|_| Refused::System)
+}
+
+/// Whether the certificate is why there is no connection.
+fn untrusted(e: &reqwest::Error) -> bool {
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(e) = at {
+        if let Some(e) = e.downcast_ref::<rustls::Error>() {
+            return matches!(e, rustls::Error::InvalidCertificate(_));
+        }
+        // An I/O error names the source of what it holds, and not that.
+        at = match e.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref) {
+            Some(held) => Some(held),
+            None => e.source(),
+        };
+    }
+    false
 }
 
 async fn call<T: DeserializeOwned>(client: &Client, url: Url, body: &impl Serialize, within: Duration) -> Result<T, Miss> {
     let body = serde_json::to_vec(body).map_err(|_| Miss::Strange)?;
     let sent = client.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).timeout(within).send().await;
-    let mut answer = sent.map_err(|e| if e.is_connect() { Miss::NoConnection } else { Miss::Lost })?;
+    let mut answer = sent.map_err(|e| match e.is_connect() {
+        true if untrusted(&e) => Miss::Certificate,
+        true => Miss::NoConnection,
+        false => Miss::Lost,
+    })?;
     let status = answer.status();
     // At its full size from the start, so a secret in it is never moved.
     let mut held = Zeroizing::new(Vec::with_capacity(MAX_ANSWER));
@@ -527,8 +581,8 @@ enum Round {
 
 /// One code after another until someone decides or it cannot go on. There
 /// is no bound on the codes: the window shows each and has a way to stop.
-async fn pair(ask: &Ask, rests: Rests, check: fn(&Url) -> Check, board: &Board) -> Result<SecretText, Refused> {
-    let client = client(&ask.address)?;
+async fn pair(ask: &Ask, rests: Rests, check: Judge, board: &Board) -> Result<SecretText, Refused> {
+    let client = client(&ask.address, ask.certificate)?;
     let mut bases = ask.address.bases.clone();
     let mut forgotten = 0;
     loop {
@@ -548,25 +602,30 @@ async fn pair(ask: &Ask, rests: Rests, check: fn(&Url) -> Check, board: &Board) 
     }
 }
 
-async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, check: fn(&Url) -> Check, board: &Board) -> Result<Round, Refused> {
+async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, check: Judge, board: &Board) -> Result<Round, Refused> {
     let mut nonce = Zeroizing::new([0u8; 32]);
     aws_lc_rs::rand::fill(nonce.as_mut_slice()).map_err(|_| Refused::System)?;
-    let start = StartOut {
+    let mut start = StartOut {
         protocol: PAIRING_PROTOCOL,
         name: short(&ask.name),
         platform: PLATFORM,
         version: env!("CARGO_PKG_VERSION"),
         worker_key: hex(&ask.worker_key),
         commitment: hex(&commitment(Kind::TranscodeWorker, &ask.worker_key, &nonce)),
+        web_address: None,
     };
     let mut answer = Err(Miss::NoConnection);
     let mut on = None;
     for base in bases.iter() {
+        start.web_address = shown(base).parse::<WebAddress>().ok().map(|a| a.to_string());
         answer = call::<StartIn>(client, endpoint(base, &[]).ok_or(Refused::NotScryer)?, &start, ANSWER).await;
         on = Some(base.clone());
         // Only where nothing took the connection is the other scheme tried.
-        if !matches!(answer, Err(Miss::NoConnection)) {
-            break;
+        // An HTTPS server whose certificate is not trusted did take it: the
+        // attempt stays on HTTPS and says so, and never drops to HTTP.
+        match answer {
+            Err(Miss::NoConnection) => {}
+            Ok(_) | Err(Miss::Certificate | Miss::Lost | Miss::Strange | Miss::Refused(_)) => break,
         }
     }
     let (answer, base) = (answer?, on.ok_or(Refused::NotScryer)?);
@@ -582,7 +641,7 @@ async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, c
     let reveal = RevealOut { poll: &answer.poll, worker_nonce: &shown_nonce };
     call::<RevealIn>(client, endpoint(&base, &[&answer.pairing, "reveal"]).ok_or(Refused::NotScryer)?, &reveal, ANSWER).await?;
     let code = code(Kind::TranscodeWorker, &ask.worker_key, &core_key, &nonce, &core_nonce);
-    board.put(Standing::Code { code, address: shown(&base), check: check(&base) });
+    board.put(Standing::Code { code, address: shown(&base), encrypted: is_https(&base), check: check(&base, ask.certificate) });
 
     let wait = endpoint(&base, &[&answer.pairing, "wait"]).ok_or(Refused::NotScryer)?;
     while started.elapsed() < life {
@@ -602,7 +661,7 @@ async fn round(ask: &Ask, bases: &mut Vec<Url>, client: &Client, rests: Rests, c
             Err(Miss::Refused(Refused::RateLimited { retry_after_s })) => sleep(Duration::from_secs(retry_after_s.min(MAX_PAUSE))).await,
             // A Scryer that starts again, or a network that went away.
             Err(Miss::NoConnection | Miss::Lost | Miss::Refused(Refused::Busy)) => sleep(rests.failure).await,
-            Err(miss @ (Miss::Strange | Miss::Refused(_))) => return Err(miss.into()),
+            Err(miss @ (Miss::Certificate | Miss::Strange | Miss::Refused(_))) => return Err(miss.into()),
         }
     }
     Ok(Round::Expired)
