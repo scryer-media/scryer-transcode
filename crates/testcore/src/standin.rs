@@ -56,14 +56,27 @@ pub const STILL: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0mif1avif";
 /// it runs in.
 #[cfg(unix)]
 pub fn disc_ffmpeg_stills(dir: &Path) -> PathBuf {
+    makes_stills(dir, "exit 1")
+}
+
+/// [`disc_ffmpeg_stills`], but that every frame it writes to standard output
+/// is black, of the size the worker looks at a sample in.
+#[cfg(unix)]
+pub fn disc_ffmpeg_black_stills(dir: &Path) -> PathBuf {
+    makes_stills(dir, "head -c 9216 /dev/zero; exit 0")
+}
+
+#[cfg(unix)]
+fn makes_stills(dir: &Path, frame: &str) -> PathBuf {
     let rest = r#"{
   for last; do :; done
   case "$last" in
+    pipe:1) FRAME ;;
     *.avif) printf '\000\000\000\030ftypavif\000\000\000\000mif1avif' > s0.avif; exit 0 ;;
   esac
   exit 1
 }"#;
-    that_runs(dir, &fork_version(FFMPEG_FLOOR, ForkLevel::DISC_AND_MENU_WORK), rest)
+    that_runs(dir, &fork_version(FFMPEG_FLOOR, ForkLevel::DISC_AND_MENU_WORK), &rest.replace("FRAME", frame))
 }
 
 /// The ffmpeg `real`, which a worker takes for Scryer's build at that level:

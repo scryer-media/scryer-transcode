@@ -231,7 +231,7 @@ pub struct UploadError {
 }
 
 impl UploadError {
-    fn block(offset: u64, error: SendError) -> Self {
+    pub(crate) fn block(offset: u64, error: SendError) -> Self {
         Self { sending: Sending::Block(offset), error }
     }
 
@@ -843,7 +843,7 @@ impl Links {
     }
 
     /// Which chunks of `target` the core holds verified, and their hashes.
-    async fn held_chunks(&self, job: &str, target: Target, size: u64, stop: &CancellationToken, limit: Duration) -> Result<ChunkMap, UploadError> {
+    pub(crate) async fn held_chunks(&self, job: &str, target: Target, size: u64, stop: &CancellationToken, limit: Duration) -> Result<ChunkMap, UploadError> {
         let mut held = ChunkMap::new(size).ok_or(UploadError { sending: Sending::Ask(0), error: SendError::Internal })?;
         let mut from = 0;
         while from < held.chunks() {
@@ -899,6 +899,24 @@ impl Links {
         .map_err(|e| failed(SendError::Source(e.kind())))?
         .ok_or(failed(SendError::Damaged))?;
         self.put_chunk(Route::UploadChunk { job: job.into(), target, size, index }, hash, Bytes::from(data), stop, limit).await.map_err(failed)
+    }
+
+    /// Send chunk `index`, `data` with its `hash`, of a file whose finish
+    /// comes later, or never. Returns how many times it was sent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upload_chunk(
+        &self,
+        job: &str,
+        target: Target,
+        size: u64,
+        index: u32,
+        hash: Hash,
+        data: Bytes,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<u64, UploadError> {
+        let sent = self.put_chunk(Route::UploadChunk { job: job.into(), target, size, index }, hash, data, stop, limit).await;
+        sent.map_err(|error| UploadError::block(u64::from(index) * CHUNK, error))
     }
 
     /// Send one chunk until the core holds it. A send that got no answer, or

@@ -74,8 +74,9 @@ pub struct PreviewFacts {
     pub at_ms: u64,
     /// How long the title (or the part) is.
     pub length_ms: u64,
-    /// The chapter that starts there, counted from 1; `None` where the place
-    /// was not taken from a chapter.
+    /// The chapter the place was picked in, counted from 1: it lies a little
+    /// way into it, or at its start from a worker older than that. `None`
+    /// where the place was not taken from a chapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter: Option<u32>,
 }

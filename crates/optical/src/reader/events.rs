@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use super::{ReaderEvent, Suspect};
 
@@ -71,7 +71,7 @@ struct Shared {
     waiting: Mutex<Waiting>,
     ready: Notify,
     /// Rung with every event, for [`Activity`].
-    activity: Notify,
+    activity: watch::Sender<()>,
     senders: AtomicUsize,
     /// Every event sent, for a test of what a reader sends.
     #[cfg(test)]
@@ -90,14 +90,21 @@ pub struct EventSender(Arc<Shared>);
 /// The read's side.
 pub struct EventReceiver(Arc<Shared>);
 
-/// Rings whenever the reader sent anything, for one waiter beside the
-/// [`EventReceiver`], which may be busy with an event for long.
-pub struct Activity(Arc<Shared>);
+/// Rings whenever the reader sent anything, for whoever waits beside the
+/// [`EventReceiver`], which may be busy with an event for long. Each has one
+/// of its own.
+pub struct Activity {
+    rung: watch::Receiver<()>,
+    /// Keeps the sender of `rung`.
+    _shared: Arc<Shared>,
+}
 
 impl Activity {
-    /// Until an event was sent since this last returned.
+    /// Until an event was sent since this last returned, or since it was made.
+    /// Cancel-safe.
     pub async fn next(&mut self) {
-        self.0.activity.notified().await;
+        // Never an error: the sender is there as long as this.
+        let _ = self.rung.changed().await;
     }
 }
 
@@ -136,7 +143,7 @@ impl EventSender {
         }
         drop(w);
         self.0.ready.notify_one();
-        self.0.activity.notify_one();
+        self.0.activity.send_replace(());
     }
 }
 
@@ -157,7 +164,7 @@ impl Drop for EventSender {
 
 impl EventReceiver {
     pub fn activity(&self) -> Activity {
-        Activity(self.0.clone())
+        Activity { rung: self.0.activity.subscribe(), _shared: self.0.clone() }
     }
 
     pub fn newest(&self) -> Newest {
@@ -275,6 +282,16 @@ mod tests {
             tx.send(ReaderEvent::Suspect(Suspect::File(n.to_string())));
         }
         assert_eq!(rx.try_recv(), suspect(Suspect::Any));
+    }
+
+    #[tokio::test]
+    async fn everyone_who_waits_for_activity_hears_of_it() {
+        let (tx, rx) = events();
+        let (mut one, mut other) = (rx.activity(), rx.activity());
+        tx.send(file(1));
+        one.next().await;
+        // Not taken from it by the first.
+        other.next().await;
     }
 
     #[tokio::test]

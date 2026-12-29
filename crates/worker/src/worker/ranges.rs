@@ -11,7 +11,8 @@
 //! starts.
 //!
 //! With a pass whose read is kept ([`super::reading`]), the files kept go up
-//! first and only the others are read. An upload the core's connection or its
+//! first and only the others are read. A large one goes up in parts while it is
+//! written ([`super::ahead`]). An upload the core's connection or its
 //! store failed does not end the read: the files are kept and sent once the
 //! reader has ended.
 //!
@@ -28,6 +29,8 @@ use scryer_transcode_optical::menu_clips::ranges::{RANGES_FOLDER, RangeEvents, R
 use scryer_transcode_optical::menu_clips::{MenuClipFetcher, Scratch};
 use scryer_transcode_optical::reader::DriveTarget;
 
+use super::ahead::{Ahead, Ring};
+use super::early::Turns;
 use super::in_tree;
 use super::reading::{Ended as PassEnded, KeptUnsent, NotRead, Reading, Unsent};
 use super::why::{Read, Why, reader_line};
@@ -279,14 +282,31 @@ impl Worker {
                 h.reader.read(reached(bytes), total);
             }
         };
+        let turns = Turns::default();
+        let ahead = reading.as_ref().filter(|r| !r.stays()).map(|r| {
+            let files = missing.iter().map(|file| (file.index, file.range.length));
+            (Ahead::of_numbered(files, dir.join(RANGES_FOLDER), turns.clone(), r.ahead()), Ring::Bytes(newest.clone()))
+        });
+        let streamed = async {
+            match ahead {
+                Some((ahead, ring)) => self.send_ahead(h, run, ahead, ring).await,
+                None => std::future::pending().await,
+            }
+        };
         let taking = async {
-            let taken = self.ranges_taken(h, run, p, dir.join(RANGES_FOLDER), heard, &stop, &newest, reading.as_deref_mut(), results, report).await;
+            let folder = dir.join(RANGES_FOLDER);
+            let taken = self.ranges_taken(h, run, p, folder, heard, &stop, &newest, &turns, reading.as_deref_mut(), results, report).await;
             if taken.is_err() {
                 abort.cancel();
             }
             taken
         };
-        let (fetched, (), taken) = tokio::join!(fetching, telling, taking);
+        // What is sent ahead never ends by itself, and is dropped when the
+        // read has ended.
+        let (fetched, (), taken) = tokio::select! {
+            ended = async { tokio::join!(fetching, telling, taking) } => ended,
+            never = streamed => match never {},
+        };
         let done = reached(*newest.borrow());
 
         let (ended, supervised) = match fetched {
@@ -356,6 +376,7 @@ impl Worker {
         mut heard: mpsc::Receiver<RangeResult>,
         stop: &CancellationToken,
         read: &tokio::sync::watch::Receiver<u64>,
+        turns: &Turns,
         mut reading: Option<&mut Reading>,
         results: &mut Results,
         report: &mut PassReport,
@@ -419,7 +440,13 @@ impl Worker {
             if held_back {
                 continue;
             }
-            match self.send_kept(h, Target::Disc { run, index }, index, &file, READER, reading).await {
+            let turn = tokio::select! {
+                () = h.cancel.cancelled() => return Err((PassEnd::PassCancelled, None)),
+                turn = self.turn_to_send(h, run, turns, index) => turn,
+            };
+            let sent = self.send_kept(h, Target::Disc { run, index }, index, &file, READER, reading).await;
+            drop(turn);
+            match sent {
                 Ok(()) => {
                     report.reader = Some(READER);
                     if !reading.stays() {

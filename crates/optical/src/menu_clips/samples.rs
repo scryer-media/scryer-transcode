@@ -12,14 +12,14 @@
 //!
 //! The titles are the disc's as its navigation alone tells them, the long
 //! ones first ([`plan`]), at most [`MAX_TITLES`]. For each, a few places are
-//! picked ([`places`]): at chapters where there are enough, else evenly
-//! spread. At each place one window of the clip is read, decrypted, from
+//! picked ([`places`]): a little way into chapters where there are enough,
+//! else evenly spread. At each place one window of the clip is read, decrypted, from
 //! where its video can be decoded:
 //! - A Blu-ray's: the play item the time falls in names the clip, whose
 //!   information file has the last entry point before it
 //!   ([`crate::access_points`]). From there [`BLURAY_WINDOW`].
-//! - A DVD's: the cell the time falls in names the sectors, from its first one
-//!   on for a chapter, else as far into it as the time is. From there
+//! - A DVD's: the cell the time falls in names the sectors, from as far into
+//!   it as the time is. From there
 //!   [`DVD_WINDOW`], which holds a few whole groups of pictures.
 //!
 //! The library knows no DVD. A DVD's titles are read as the disc has them,
@@ -30,6 +30,13 @@
 //! JSON ([`Sampled`]) once it is whole. The worker removes it when it is done
 //! with it, and there are never more than [`MAX_WAITING`]: the disc is not
 //! read on until one is gone.
+//!
+//! A window whose picture shows nothing is asked to be made up for
+//! ([`ask_another`]) before it is removed. One further on in the same chapter
+//! is read then, before any other title's, up to [`TRIES`] at a place; the
+//! last of them says so ([`TakenSample::last`]). So a still costs one window
+//! of the disc, and `TRIES - 1` more at worst. The helper stays until nobody
+//! can ask any more, at most [`LAST_WAIT`] from its last window.
 use std::ffi::OsString;
 use std::path::Path;
 use std::pin::Pin;
@@ -63,6 +70,16 @@ pub const DVD_WINDOW: u64 = 2 << 20;
 /// How many windows wait to be decoded at most: enough that the drive and the
 /// decoding do not wait for each other.
 pub const MAX_WAITING: u64 = 4;
+/// How many windows are read for one still at most: the place itself, and two
+/// spread over the rest of its chapter. A chapter that is dark at all three
+/// is taken for a dark one.
+pub const TRIES: u32 = 3;
+/// The most a sampling tells of.
+pub const MAX_SAMPLED: usize = MAX_PREVIEWS * TRIES as usize;
+/// How long the helper waits at most, with nothing left to read, for the
+/// windows that are being looked at: [`MAX_WAITING`] of them at half a minute
+/// each.
+pub const LAST_WAIT: Duration = Duration::from_secs(120);
 
 const DONE: &str = "EARLY_PREVIEWS_DONE";
 /// Before a [`Sampled`] as JSON.
@@ -84,6 +101,21 @@ pub struct TakenSample {
     pub file: u32,
     pub length: u64,
     pub stream: SampleStream,
+    /// No other is read in its stead, whoever asks.
+    pub last: bool,
+}
+
+/// What asks for another window in the stead of window `file`, by its being
+/// in the folder.
+fn asked_name(file: u32) -> String {
+    format!("{file}.another")
+}
+
+/// Ask for another window in the stead of window `file` in `folder`, one
+/// further on in its chapter. It is for whoever looks at the windows, before
+/// that one is removed.
+pub fn ask_another(folder: &Path, file: u32) -> std::io::Result<()> {
+    std::fs::File::create_new(folder.join(asked_name(file))).map(drop)
 }
 
 /// What a window is a piece of.
@@ -159,7 +191,7 @@ pub(super) async fn sampled(
         let running = run_asked_to_end(cmd, recording, Some(STOP_BOUND), &stop, |line| match said(line) {
             Some(Said::Sampled(sampled)) => {
                 heard += 1;
-                overfull |= heard > MAX_PREVIEWS || found.try_send(sampled).is_err();
+                overfull |= heard > MAX_SAMPLED || found.try_send(sampled).is_err();
             }
             Some(Said::Ended(end)) => {
                 told.send_if_modified(|told| {
@@ -266,12 +298,12 @@ pub(super) use sampling::*;
 
 mod sampling {
     use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs::File;
     use std::io::{self, Read, Seek, Write};
     use std::ops::Range;
-    use std::path::PathBuf;
     use std::rc::Rc;
+    use std::time::Instant;
 
     use mediaprobe::{DiscReader, DiscTitle};
     use scryer_transcode_link::early_previews::MAX_TITLES;
@@ -300,6 +332,13 @@ mod sampling {
     /// How much of a title's start and end is passed over: this part of its
     /// length each. They tell no titles apart.
     const PASSED_OVER: f64 = 0.02;
+    /// How far into a chapter its still is taken: past a fade from black and a
+    /// title card, and still at what the chapter starts with. Half way into a
+    /// shorter chapter than twice this.
+    const INTO_CHAPTER_SECS: f64 = 30.0;
+    /// Tries at a place that lie closer together than this show the same, and
+    /// are not worth a read: there is one then.
+    const LEAST_STEP_SECS: f64 = 2.0;
     /// How far a time may lie before a cell or a play item and still be its
     /// start: sums of seconds are not exact.
     const ROUNDING_SECS: f64 = 0.001;
@@ -328,13 +367,32 @@ mod sampling {
     struct Place {
         /// Seconds from the title's start.
         at: f64,
-        /// The chapter that starts there, counted from 1.
+        /// Where what it stands for ends: its chapter, or the way to the next
+        /// place.
+        until: f64,
+        /// The chapter it lies in, counted from 1, if it was picked for one.
         chapter: Option<u32>,
     }
 
+    impl Place {
+        /// How far apart its tries are.
+        fn step(&self) -> f64 {
+            (self.until - self.at) / f64::from(TRIES)
+        }
+
+        fn tries(&self) -> u32 {
+            if self.step() < LEAST_STEP_SECS { 1 } else { TRIES }
+        }
+
+        /// Where try `number` is, counted from 0; always before its end.
+        fn of_try(&self, number: u32) -> f64 {
+            self.at + self.step() * f64::from(number)
+        }
+    }
+
     /// The places to sample in `title`, which is `length` seconds long, in
-    /// the order they lie in it: the starts of chapters spread over it when
-    /// there are [`FEWEST_CHAPTERS`], and else as many places as it is long
+    /// the order they lie in it: [`INTO_CHAPTER_SECS`] into chapters spread
+    /// over it when there are [`FEWEST_CHAPTERS`], and else as many places as it is long
     /// enough for, evenly spread. Never its start.
     fn places(title: &DiscTitle, length: f64) -> Vec<Place> {
         // Bounded, so the conversion does not cut anything off.
@@ -343,14 +401,22 @@ mod sampling {
         let mut chapters: Vec<Place> = (1..)
             .zip(&title.chapters)
             .filter(|(_, chapter)| within.contains(&chapter.start_seconds))
-            .map(|(number, chapter)| Place { at: chapter.start_seconds, chapter: Some(number) })
+            .map(|(number, chapter)| Place { at: chapter.start_seconds, until: length, chapter: Some(number) })
             .collect();
         chapters.dedup_by(|a, b| a.at <= b.at);
+        // Each lasts to the next one that starts, one passed over too.
+        let mut next = title.chapters.iter().map(|chapter| chapter.start_seconds).peekable();
+        for place in &mut chapters {
+            while next.next_if(|start| *start <= place.at).is_some() {}
+            place.until = next.peek().map_or(length, |start| start.min(length));
+            place.at += INTO_CHAPTER_SECS.min((place.until - place.at) / 2.0);
+        }
         if count >= FEWEST_CHAPTERS && chapters.len() >= FEWEST_CHAPTERS {
             let (of, count) = (chapters.len(), count.min(chapters.len()));
             return (0..count).filter_map(|n| chapters.get((2 * n + 1) * of / (2 * count)).copied()).collect();
         }
-        (1..=count).map(|n| Place { at: length * n as f64 / (count + 1) as f64, chapter: None }).collect()
+        let at = |n: usize| length * n as f64 / (count + 1) as f64;
+        (1..=count).map(|n| Place { at: at(n), until: at(n + 1), chapter: None }).collect()
     }
 
     /// A title to sample.
@@ -461,7 +527,7 @@ mod sampling {
                 let (first, end) = (u64::from(cell.first_sector), u64::from(cell.last_sector) + 1);
                 let sectors = end.checked_sub(first).filter(|n| *n > 0).ok_or(EarlyPreviewFault::NoAccessPoint)?;
                 let window = DVD_WINDOW / SECTOR as u64;
-                // A chapter is the start of a cell.
+                // One may be asked for at a cell's start.
                 let into = if offset <= 2.0 * ROUNDING_SECS { 0.0 } else { offset / (segment.out_seconds - segment.in_seconds) };
                 let start = (first + (sectors as f64 * into.clamp(0.0, 1.0)) as u64).min(end.saturating_sub(window)).max(first);
                 return Ok(Window::Sectors { set, sectors: start..end.min(start + window) });
@@ -590,6 +656,44 @@ mod sampling {
         (end, clips.disc.into_decryptor())
     }
 
+    /// A window to read.
+    #[derive(Clone, Copy)]
+    struct Try<'a> {
+        planned: &'a Planned<'a>,
+        place: Place,
+        sample: u32,
+        /// Which one at its place, counted from 0.
+        number: u32,
+    }
+
+    impl Try<'_> {
+        fn is_last(&self) -> bool {
+            self.number + 1 >= self.place.tries()
+        }
+    }
+
+    /// The windows in the folder that somebody is to look at.
+    struct Waiting<'a> {
+        folder: &'a Path,
+        windows: Vec<(u32, Try<'a>)>,
+        /// What is to be read in the stead of those that showed nothing.
+        again: VecDeque<Try<'a>>,
+    }
+
+    impl Waiting<'_> {
+        /// See which are gone, and whether another was asked for.
+        fn settle(&mut self) {
+            let Self { folder, windows, again } = self;
+            windows.retain(|(file, of)| {
+                let waits = folder.join(file.to_string()).exists();
+                if !waits && !of.is_last() && folder.join(asked_name(*file)).exists() {
+                    again.push_back(Try { number: of.number + 1, ..*of });
+                }
+                waits
+            });
+        }
+    }
+
     fn sample_titles<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>>(
         clips: &mut Clips<'_, R, D, O>,
         out: &Out<'_>,
@@ -603,65 +707,91 @@ mod sampling {
         if most == 0 {
             return Err(EarlyPreviewFault::NoRoom);
         }
-        let (mut waiting, mut file): (Vec<PathBuf>, u32) = (Vec::new(), 0);
-        for Planned { title, number, part, length, places } in &plan {
-            let millis = |seconds: f64| (seconds * 1000.0) as u64;
-            for (sample, place) in (0..).zip(places) {
-                while waiting.len() >= most && !(out.stopped)() {
-                    waiting.retain(|at| at.exists());
-                    if waiting.len() >= most {
-                        std::thread::sleep(WAIT_STEP);
-                    }
+        let mut firsts = plan.iter().flat_map(|planned| {
+            let places = (0..).zip(&planned.places);
+            places.map(move |(sample, place)| Try { planned, place: *place, sample, number: 0 })
+        });
+        let (mut waiting, mut file) = (Waiting { folder: out.folder, windows: Vec::new(), again: VecDeque::new() }, 0);
+        let mut read_all: Option<Instant> = None;
+        loop {
+            if (out.stopped)() {
+                return Err(EarlyPreviewFault::Stopped);
+            }
+            waiting.settle();
+            if waiting.windows.len() >= most {
+                std::thread::sleep(WAIT_STEP);
+                continue;
+            }
+            let Some(next) = waiting.again.pop_front().or_else(|| firsts.next()) else {
+                if waiting.windows.is_empty() || read_all.get_or_insert_with(Instant::now).elapsed() >= LAST_WAIT {
+                    break;
                 }
-                if (out.stopped)() {
-                    return Err(EarlyPreviewFault::Stopped);
-                }
-                let missing = |fault| (out.tell)(&Sampled::Missing(MissingPreview { title: *number, part: *part, sample, fault }));
-                let window = match clips.window(title, place.at) {
-                    Ok(window) => window,
-                    Err(fault) => {
-                        missing(fault);
-                        continue;
-                    }
-                };
-                let at = out.folder.join(file.to_string());
-                let mut to = (out.create)(&at).map_err(|_| EarlyPreviewFault::HelperFailed)?;
-                let copied = clips.copy(&window, &mut to);
-                // Nobody else opens it while it is open here.
-                drop(to);
-                match copied {
-                    Ok(length_read) => {
-                        let facts = PreviewFacts {
-                            title: *number,
-                            part: *part,
-                            sample,
-                            samples: places.len() as u32,
-                            at_ms: millis(place.at),
-                            length_ms: millis(*length),
-                            chapter: place.chapter,
-                        };
-                        (out.tell)(&Sampled::Taken(TakenSample { facts, file, length: length_read, stream: window.stream() }));
-                        waiting.push(at);
-                        file += 1;
-                    }
-                    Err(unsampled) => {
-                        // Its own, made above.
-                        let _ = std::fs::remove_file(&at);
-                        match unsampled {
-                            Unsampled::Here(fault) => missing(fault),
-                            Unsampled::All(fault) => return Err(fault),
-                        }
-                    }
-                }
+                std::thread::sleep(WAIT_STEP);
+                continue;
+            };
+            read_all = None;
+            if let Some(told) = read_one(clips, &next, file, out)? {
+                (out.tell)(&Sampled::Taken(told));
+                waiting.windows.push((file, next));
+                file += 1;
             }
         }
         if left { Err(EarlyPreviewFault::TitleLimit) } else { Ok(()) }
+    }
+
+    /// Read the window `of` to the file of this number, or tell why there is
+    /// none. An error ends the sampling.
+    fn read_one<R: Read + Seek, D: Decryptor, O: FnMut() -> Result<D, OpenFault>>(
+        clips: &mut Clips<'_, R, D, O>,
+        of: &Try<'_>,
+        file: u32,
+        out: &Out<'_>,
+    ) -> Result<Option<TakenSample>, EarlyPreviewFault> {
+        let Planned { title, number, part, length, places } = of.planned;
+        let millis = |seconds: f64| (seconds * 1000.0) as u64;
+        let missing = |fault| {
+            (out.tell)(&Sampled::Missing(MissingPreview { title: *number, part: *part, sample: of.sample, fault }));
+            Ok(None)
+        };
+        let place = of.place.of_try(of.number);
+        let window = match clips.window(title, place) {
+            Ok(window) => window,
+            Err(fault) => return missing(fault),
+        };
+        let at = out.folder.join(file.to_string());
+        let mut to = (out.create)(&at).map_err(|_| EarlyPreviewFault::HelperFailed)?;
+        let copied = clips.copy(&window, &mut to);
+        // Nobody else opens it while it is open here.
+        drop(to);
+        match copied {
+            Ok(length_read) => {
+                let facts = PreviewFacts {
+                    title: *number,
+                    part: *part,
+                    sample: of.sample,
+                    samples: places.len() as u32,
+                    at_ms: millis(place),
+                    length_ms: millis(*length),
+                    chapter: of.place.chapter,
+                };
+                Ok(Some(TakenSample { facts, file, length: length_read, stream: window.stream(), last: of.is_last() }))
+            }
+            Err(unsampled) => {
+                // Its own, made above.
+                let _ = std::fs::remove_file(&at);
+                match unsampled {
+                    Unsampled::Here(fault) => missing(fault),
+                    Unsampled::All(fault) => Err(fault),
+                }
+            }
+        }
     }
 
     #[cfg(all(test, unix))]
     mod tests {
         use std::cell::{Cell, RefCell};
         use std::io::Cursor;
+        use std::path::PathBuf;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         use super::*;
@@ -780,9 +910,10 @@ mod sampling {
                 let (length, unit, stream) = window(at);
                 (facts, length, unit, stream)
             };
-            // Chapters 2 to 7; the clip is played from its first second.
+            // Half a minute into chapters 2 to 7; the clip is played from its
+            // first second.
             let chapters = (0..6_u32).map(|n| {
-                let at = f64::from(n + 1) * 100.0;
+                let at = f64::from(n + 1) * 100.0 + 30.0;
                 let facts =
                     PreviewFacts { title: 20, part: None, sample: n, samples: 6, at_ms: (at * 1000.0) as u64, length_ms: 700_000, chapter: Some(n + 2) };
                 expected(facts, at + 1.0)
@@ -799,6 +930,52 @@ mod sampling {
             };
             assert_eq!(of(21), even(21, 650.0, 6));
             assert_eq!(of(22), even(22, 20.0, 2));
+        }
+
+        /// The window that showed nothing is made up for by later ones of its
+        /// chapter, as often as it is asked but no more than there are tries,
+        /// and nothing else of the disc is read again.
+        #[test]
+        fn a_window_that_shows_nothing_is_made_up_for_further_on() {
+            for (dark, places) in [(1, vec![130_000, 153_333]), (9, vec![130_000, 153_333, 176_666])] {
+                let (into, told) = (Into::new(), RefCell::new(Vec::new()));
+                let tell = |sampled: &Sampled| {
+                    let Sampled::Taken(taken) = sampled else { panic!("{sampled:?}") };
+                    let mut told = told.borrow_mut();
+                    let unit = unit_at(&std::fs::read(into.0.join(taken.file.to_string())).unwrap());
+                    told.push((taken.clone(), unit));
+                    let first = |taken: &TakenSample| (taken.facts.title, taken.facts.sample) == (20, 0);
+                    if first(taken) && told.iter().filter(|(taken, _)| first(taken)).count() <= dark {
+                        ask_another(&into.0, taken.file).unwrap();
+                    }
+                    std::fs::remove_file(into.0.join(taken.file.to_string())).unwrap();
+                };
+                assert_eq!(sampled(&titles_disc(), Ok(None), &Out { folder: &into.0, room: ROOM, create, tell: &tell, stopped: &|| false }), Ok(()));
+                let told = told.into_inner();
+                let of_first: Vec<_> = told.iter().filter(|(taken, _)| (taken.facts.title, taken.facts.sample) == (20, 0)).collect();
+                assert_eq!(of_first.iter().map(|(taken, _)| taken.facts.at_ms).collect::<Vec<_>>(), places);
+                assert!(of_first.iter().all(|(taken, _)| taken.facts.chapter == Some(2) && taken.last == (taken.facts.at_ms == 176_666)));
+                assert!(of_first.windows(2).all(|two| two[0].1 < two[1].1), "from further on in the clip");
+                // At once: the title is finished before the next one.
+                assert_eq!(told[1].0.facts.at_ms, 153_333);
+                let others: HashSet<_> = told.iter().map(|(taken, _)| (taken.facts.title, taken.facts.sample)).collect();
+                assert_eq!(told.len(), others.len() + places.len() - 1);
+            }
+        }
+
+        /// In a chapter too short for that, half way; and one that ends the
+        /// title lasts as long as it.
+        #[test]
+        fn a_place_lies_in_its_chapter_at_every_try() {
+            let mut title = probe(&titles_disc()).into_iter().find(|title| title.id == "00020").unwrap();
+            for (chapter, start) in title.chapters.iter_mut().zip([0.0, 100.0, 110.0, 113.0, 113.0, 600.0]) {
+                chapter.start_seconds = start;
+            }
+            title.chapters.truncate(6);
+            let places = places(&title, 700.0);
+            let of: Vec<_> = places.iter().map(|place| (place.chapter.unwrap(), place.at, place.until, place.tries())).collect();
+            assert_eq!(of, [(2, 105.0, 110.0, 1), (3, 111.5, 113.0, 1), (4, 143.0, 600.0, 3), (6, 630.0, 700.0, 3)]);
+            assert!(places.iter().all(|place| place.of_try(place.tries() - 1) < place.until));
         }
 
         #[test]
@@ -852,10 +1029,12 @@ mod sampling {
                     told.set(told.get() + 1);
                     seen.set(seen.get().max(into.names().len()));
                 };
-                // Asked while it waits, too: one is done with then.
+                // Asked while it waits, too: one is done with then, and when
+                // nothing more is told of.
+                let before = Cell::new(u32::MAX);
                 let stopped = || {
                     let names = into.names();
-                    if names.len() >= most {
+                    if names.len() >= most || (before.replace(told.get()) == told.get() && !names.is_empty()) {
                         std::fs::remove_file(&names[0]).unwrap();
                     }
                     false
@@ -887,11 +1066,19 @@ mod sampling {
             let (end, told) = disc(&video);
             assert_eq!(end, Ok(()));
             assert_eq!(told.len(), 3);
-            // A cell and chapter a second.
+            // A cell and chapter a second, so half of one into it; its cell is
+            // shorter than a window and read whole.
             for ((n, cell), (sampled, bytes)) in (0..).zip([5_u32, 15, 25]).zip(&told) {
-                let facts =
-                    PreviewFacts { title: 1, part: None, sample: n, samples: 3, at_ms: u64::from(cell) * 1000, length_ms: 30_000, chapter: Some(cell + 1) };
-                assert_eq!(*sampled, Sampled::Taken(TakenSample { facts, file: n, length: 10 * SECTOR as u64, stream: SampleStream::Program }));
+                let facts = PreviewFacts {
+                    title: 1,
+                    part: None,
+                    sample: n,
+                    samples: 3,
+                    at_ms: u64::from(cell) * 1000 + 500,
+                    length_ms: 30_000,
+                    chapter: Some(cell + 1),
+                };
+                assert_eq!(*sampled, Sampled::Taken(TakenSample { facts, file: n, length: 10 * SECTOR as u64, stream: SampleStream::Program, last: true }));
                 let at = cell as usize * 10 * SECTOR;
                 assert!(bytes[..] == video[at..at + 10 * SECTOR], "cell {cell}");
             }
@@ -943,7 +1130,7 @@ mod tests {
     #[test]
     fn a_line_says_what_the_helper_said_and_no_other_does() {
         let facts = PreviewFacts { title: 1, part: None, sample: 0, samples: 2, at_ms: 1, length_ms: 2, chapter: None };
-        let taken = |length| Sampled::Taken(TakenSample { facts, file: 3, length, stream: SampleStream::Program });
+        let taken = |length| Sampled::Taken(TakenSample { facts, file: 3, length, stream: SampleStream::Program, last: false });
         let missing = |sample| Sampled::Missing(MissingPreview { title: 1, part: Some(2), sample, fault: EarlyPreviewFault::Scrambled });
         let line = |sampled: &Sampled| format!("{SAMPLE}{}\n", serde_json::to_string(sampled).unwrap());
         for sampled in [taken(1), taken(BLURAY_WINDOW), missing(0)] {
