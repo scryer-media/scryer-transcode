@@ -2394,17 +2394,22 @@ mod tests {
         struct OlderResume {
             keep_secs: u32,
         }
-        let asked = Resume { keep_secs: 60, menu_first: true, hold: false };
+        let asked = Resume { keep_secs: 60, menu_first: true, hold: false, size_later: false };
         let json = serde_json::to_value(asked).unwrap();
         assert_eq!(json, serde_json::json!({"keep_secs": 60, "menu_first": true}));
         assert_eq!(serde_json::from_value::<OlderResume>(json.clone()).unwrap(), OlderResume { keep_secs: 60 });
         assert_eq!(serde_json::from_value::<Resume>(json).unwrap(), asked);
         assert!(!serde_json::from_value::<Resume>(serde_json::json!({"keep_secs": 60})).unwrap().menu_first);
-        let held = Resume { keep_secs: 60, menu_first: false, hold: true };
+        let held = Resume { keep_secs: 60, menu_first: false, hold: true, size_later: false };
         let json = serde_json::to_value(held).unwrap();
         assert_eq!(json, serde_json::json!({"keep_secs": 60, "hold": true}));
         assert_eq!(serde_json::from_value::<OlderResume>(json.clone()).unwrap(), OlderResume { keep_secs: 60 });
         assert_eq!(serde_json::from_value::<Resume>(json).unwrap(), held);
+        let later = Resume { keep_secs: 60, menu_first: false, hold: false, size_later: true };
+        let json = serde_json::to_value(later).unwrap();
+        assert_eq!(json, serde_json::json!({"keep_secs": 60, "size_later": true}));
+        assert_eq!(serde_json::from_value::<OlderResume>(json.clone()).unwrap(), OlderResume { keep_secs: 60 });
+        assert_eq!(serde_json::from_value::<Resume>(json).unwrap(), later);
         let spec = |v| serde_json::from_value::<PassSpec>(v).unwrap();
         let read = serde_json::json!({"readers": ["make_mkv"], "files": [{"path": "a", "length": 3}]});
         assert!(asked.valid_for(&spec(serde_json::json!({"kind": "disc_read", "tracks": [], "disc_read": read}))));
@@ -2442,12 +2447,18 @@ mod tests {
         let plain = serde_json::to_value(pass(None)).unwrap();
         assert!(plain.get("resume").is_none());
         assert_eq!(serde_json::from_value::<Push>(plain.clone()).unwrap(), pass(None));
-        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60, menu_first: false, hold: false }))).unwrap();
+        let resumed = serde_json::to_value(pass(Some(Resume { keep_secs: 60, menu_first: false, hold: false, size_later: false }))).unwrap();
         assert_eq!(resumed["resume"], serde_json::json!({"keep_secs": 60}));
-        assert_eq!(serde_json::from_value::<Push>(resumed.clone()).unwrap(), pass(Some(Resume { keep_secs: 60, menu_first: false, hold: false })));
+        assert_eq!(
+            serde_json::from_value::<Push>(resumed.clone()).unwrap(),
+            pass(Some(Resume { keep_secs: 60, menu_first: false, hold: false, size_later: false }))
+        );
         assert_eq!(serde_json::from_value::<OlderPush>(resumed).unwrap(), OlderPush::Pass { run: 2 });
         for keep_secs in [0, MAX_KEEP_SECS + 1] {
-            assert_eq!(encode_push(&pass(Some(Resume { keep_secs, menu_first: false, hold: false })), &[]).unwrap_err().kind(), ErrorKind::PushMalformed);
+            assert_eq!(
+                encode_push(&pass(Some(Resume { keep_secs, menu_first: false, hold: false, size_later: false })), &[]).unwrap_err().kind(),
+                ErrorKind::PushMalformed
+            );
         }
 
         let id = ReadId::of(&[1; 32], &spec).unwrap();

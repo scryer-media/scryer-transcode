@@ -14,11 +14,12 @@ use scryer_transcode_command::{PassKind, PassSpec, ReaderKind, TitleRead, TitleR
 use scryer_transcode_link::api::Target;
 use scryer_transcode_link::blake3_digest;
 use scryer_transcode_link::checkin::DriveState;
-use scryer_transcode_link::chunks::{AcceptedFile, FileDamage, ReadId, Resume};
+use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, FileDamage, ReadId, Resume};
 use scryer_transcode_link::log::{Level, Record};
 use scryer_transcode_link::messages::{DriveSource, Notice, PassEnd, PassReport, Push, ReaderAttempt, ReaderPhase, Unreadable};
 use scryer_transcode_link::read_cause::{ReadCause, ReadCauseKind};
 use scryer_transcode_link::titles::{TitleOutcome, TitleResult, TitleUnmapped};
+use scryer_transcode_testcore::chunk_store::Stored;
 use scryer_transcode_testcore::fixture::temp;
 use scryer_transcode_testcore::server::{Event, TestCore};
 use scryer_transcode_testcore::standin::disc_ffmpeg;
@@ -58,6 +59,9 @@ const TITLE_ZERO: &[u8] = b"synthetic title zero";
 /// the scan, and title reads that write the title's MKV and a file
 /// nobody asked for; title 2's read is refused by the drive. With a file
 /// `fail-scan` or `fail-read` beside it, the scan or title 2's read exits 7.
+/// With a file `large` there, title 0 is that: it writes the bytes of `there`,
+/// waits until something is written to the pipe `go`, writes the rest, and
+/// last of all changes the first byte, as a header filled in at the end.
 /// Each scan and each title read adds a line to the file `runs` there.
 fn stand_in(dir: &std::path::Path, device: &str) -> std::path::PathBuf {
     let script = format!(
@@ -65,7 +69,9 @@ fn stand_in(dir: &std::path::Path, device: &str) -> std::path::PathBuf {
          if [ \"$3\" = info ]; then\necho 'DRV:0,2,999,12,\"SYNTHETIC DRIVE\",\"SYNTHETIC_DISC\",\"{device}\"'\necho 'TCOUNT:0'\nexit 0\nfi\n\
          if [ \"$4\" = info ]; then\necho scan >> '{d}/runs'\nif [ -e '{d}/fail-scan' ]; then exit 7; fi\ncat <<'EOF'\n{SCAN}EOF\nexit 0\nfi\n\
          if [ \"$5\" = mkv ]; then\necho \"title $7\" >> '{d}/runs'\nif [ \"$7\" = 2 ] && [ -e '{d}/fail-read' ]; then exit 7; fi\n\
-         echo 'PRGV:0,0,65536'\necho 'PRGV:65536,65536,65536'\n\
+         echo 'PRGV:0,0,65536'\nif [ ! -e '{d}/large' ]; then echo 'PRGV:65536,65536,65536'; fi\n\
+         if [ \"$7\" = 0 ] && [ -e '{d}/large' ]; then\ncat '{d}/there' > \"$8/SYNTH_t00.mkv\"\necho 'PRGV:32768,32768,65536'\ncat '{d}/go' > /dev/null\n\
+         cat '{d}/rest' >> \"$8/SYNTH_t00.mkv\"\nprintf M | dd of=\"$8/SYNTH_t00.mkv\" bs=1 count=1 conv=notrunc 2>/dev/null\nexit 0\nfi\n\
          if [ \"$7\" = 0 ]; then printf '{zero}' > \"$8/SYNTH_t00.mkv\"; fi\n\
          if [ \"$7\" = 1 ]; then printf 'synthetic title one, past its cap' > \"$8/SYNTH_t01.mkv\"; fi\n\
          if [ \"$7\" = 2 ]; then echo 'MSG:3306,0,0,\"x\",\"%1\"'; exit 0; fi\n\
@@ -137,7 +143,7 @@ fn resumed(job: &str, spec: PassSpec) -> Push {
         run: 1,
         keep_from: None,
         mapped: None,
-        resume: Some(Resume { keep_secs: 3600, menu_first: false, hold: false }),
+        resume: Some(Resume { keep_secs: 3600, menu_first: false, hold: false, size_later: false }),
         spec: Box::new(spec),
     }
 }
@@ -481,6 +487,78 @@ async fn titles_kept_after_a_failed_upload_are_not_read_again() {
     stop.cancel();
     runner.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(dir);
+}
+
+/// A large title is with the core, but for its end, while MakeMKV still writes
+/// it, and only what that changes afterwards goes again. A core that does not
+/// ask for this gets each chunk once, after the read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_title_goes_up_while_it_is_written() {
+    // Its last chunk is short, and MakeMKV waits within the one before.
+    const CHUNKS: u32 = 10;
+    const THERE: u32 = 8;
+    let mut title: Vec<u8> = (0..u64::from(CHUNKS - 1) * CHUNK + 5).map(|i| (1 + i / CHUNK * 31 + i % 13) as u8).collect();
+    for size_later in [true, false] {
+        let dir = temp(if size_later { "title-ahead" } else { "title-after" });
+        let Rig { core, source, stop, runner, .. } = rig(&dir).await;
+        title[0] = 1;
+        let (there, rest) = title.split_at((u64::from(THERE) * CHUNK) as usize + 1);
+        fs::write(dir.join("there"), there).unwrap();
+        fs::write(dir.join("rest"), rest).unwrap();
+        fs::write(dir.join("large"), b"").unwrap();
+        let go = dir.join("go");
+        assert!(std::process::Command::new("mkfifo").arg(&go).status().unwrap().success());
+        title[0] = b'M';
+
+        released(&core).await;
+        core.push(&drive_job("read", source), &[]).await.unwrap();
+        core.wait_taken(LIMIT, "read").await.expect("the job is held");
+        let titles = TitleRead { titles: vec![request(TitleSource::Playlist { number: 1 }, &[1, 2], 20 * CHUNK)] };
+        let mut push = resumed("read", spec(PassKind::DiscTitleRead, Some(titles)));
+        if let Push::Pass { resume: Some(resume), .. } = &mut push {
+            resume.size_later = size_later;
+        }
+        core.push(&push, &[]).await.unwrap();
+
+        let mut seen = Vec::new();
+        if size_later {
+            let all = async {
+                while seen.len() < THERE as usize {
+                    tokio::task::yield_now().await;
+                    seen.extend(core.take_chunks_seen());
+                }
+            };
+            tokio::time::timeout(LIMIT, all).await.expect("the chunks arrive while MakeMKV waits");
+        }
+        // Opens once MakeMKV waits at the other end.
+        let opened = tokio::task::spawn_blocking(move || fs::write(go, b"go"));
+        tokio::time::timeout(LIMIT, opened).await.expect("MakeMKV waits").unwrap().unwrap();
+        let (report, uploads) = uploads_until_report(&core, "read").await;
+        // MakeMKV names no damaged range, so a read sent whole ends so.
+        assert_eq!(report.end, PassEnd::PassDiscUnreadable, "{}", report.detail);
+        assert!(uploads == [(Target::Title { run: 1, index: 0 }, title.clone())], "the title as it is at the end");
+
+        let chunks = |seen: &[scryer_transcode_testcore::server::ChunkSeen]| {
+            assert!(seen.iter().all(|c| c.target == Target::Title { run: 1, index: 0 }), "{seen:?}");
+            let mut chunks: Vec<_> = seen.iter().map(|c| c.index).collect();
+            chunks.sort_unstable();
+            chunks
+        };
+        let later = chunks(&core.take_chunks_seen());
+        if size_later {
+            assert_eq!(chunks(&seen), (0..THERE).collect::<Vec<_>>());
+            assert!(seen.iter().all(|c| c.stored == Some(Stored::Written)), "{seen:?}");
+            // Its first again, for the byte that changed. One of the end may
+            // have been under way as MakeMKV ended, and gone twice.
+            assert!(later.contains(&0) && later.contains(&(CHUNKS - 1)), "{later:?}");
+            assert!(later.iter().all(|chunk| *chunk == 0 || *chunk >= THERE), "{later:?}");
+        } else {
+            assert_eq!(later, (0..CHUNKS).collect::<Vec<_>>());
+        }
+        stop.cancel();
+        runner.await.unwrap().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 /// The bytes of MKVs and kept titles anywhere under `dir`.

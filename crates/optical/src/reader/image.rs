@@ -7,12 +7,18 @@
 //! one chunk, never twice. (Where the scratch's file system cannot leave a
 //! gap in a file, plus the largest file.) One chunk is held in memory.
 //!
+//! The image is written from its start on, and each of the disc's files lies
+//! in it as on the disc. So once the file system at its start is written,
+//! [`placed`] says where the listed files are and will be, and their bytes can
+//! be read from the image while MakeMKV still writes it.
+//!
 //! What the image says is not trusted: only files the disc's navigation
 //! lists are taken, under the names it lists, and only at their listed
 //! lengths, so neither a name nor a length ever comes from the image.
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -26,6 +32,18 @@ const CHUNK: u64 = 8 * 1024 * 1024;
 
 /// The sector a disc is read in: a read may take whole ones.
 const SECTOR: u64 = 2048;
+
+/// The image of a DVD, in the folder its files are unpacked into. No file of
+/// a disc's own has this name there: those lie under `VIDEO_TS`.
+pub(crate) const IMAGE: &str = "disc.image";
+
+/// The longest image whose sectors can be counted. That of one still being
+/// written is not known, and no file of it is said to lie past this.
+const LONGEST: u64 = (1 << 32) * SECTOR;
+
+/// The file system may say where it begins in the image's last 257 sectors.
+/// Those of an image still being written are not there to ask.
+const LAST_ASKED: u64 = LONGEST - 257 * SECTOR;
 
 /// Why an image was not unpacked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +161,77 @@ fn fill<R: Read + Seek>(disc: &mut DiscReader<R>, name: &str, mut offset: u64, b
         }
     }
     Ok(())
+}
+
+/// The first `written` bytes of an image as the start of a longest one. What
+/// is not written yet cannot be read, but for the sectors at the end that are
+/// asked for another copy of what its start says: they say nothing.
+struct Unfinished<R> {
+    inner: R,
+    at: u64,
+    written: u64,
+}
+
+impl<R: Read + Seek> Read for Unfinished<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let read = if self.at >= LAST_ASKED {
+            buf.fill(0);
+            buf.len()
+        } else {
+            let there = self.written.saturating_sub(self.at).min(buf.len() as u64) as usize;
+            self.inner.seek(SeekFrom::Start(self.at))?;
+            match self.inner.read(&mut buf[..there])? {
+                0 => return Err(ErrorKind::UnexpectedEof.into()),
+                read => read,
+            }
+        };
+        self.at = self.at.saturating_add(read as u64);
+        Ok(read)
+    }
+}
+
+impl<R> Seek for Unfinished<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => LONGEST.checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        };
+        self.at = at.ok_or(ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
+/// Where each of the `listed` files lies in `image`, of which `written` bytes
+/// are there so far; of a file in several pieces, and of an empty one, `None`.
+///
+/// `None` for all when the image does not say yet: its file system is not all
+/// written, or it lacks one of them or gives it another length. Only the file
+/// system is read, within the bounds of its reader. Blocks.
+pub fn placed(image: impl Read + Seek, written: u64, listed: &[ListedFile]) -> Option<Vec<Option<Range<u64>>>> {
+    let (source, span) = Tracked::new(Unfinished { inner: image, at: 0, written }).ok()?;
+    let mut disc = DiscReader::open(source, LONGEST).ok()?;
+    let lengths: HashMap<&str, u64> = disc.files().collect();
+    let names: Vec<String> = listed.iter().map(|f| f.path.to_ascii_uppercase()).collect();
+    if names.iter().zip(listed).any(|(name, f)| lengths.get(name.as_str()) != Some(&f.length)) {
+        return None;
+    }
+    drop(lengths);
+    // Asked for one byte of it: where that is read, there or not.
+    let mut at = |name: &str, offset| {
+        span.set(None);
+        let _ = disc.read_at(name, offset, &mut [0]);
+        span.get().map(|s| s.start)
+    };
+    let places = names.iter().zip(listed).map(|(name, f)| {
+        let last = f.length.checked_sub(1)?;
+        let (start, end) = (at(name, 0)?, at(name, last)?);
+        (end.checked_sub(start) == Some(last)).then(|| start..end + 1)
+    });
+    Some(places.collect())
 }
 
 /// Take the `listed` files out of the image `image` into `into`, under their
@@ -324,6 +413,29 @@ mod tests {
         let total = first.len() as u64 + 5_009;
         assert!(heard.windows(2).all(|w| w[0].0 < w[1].0) && heard.last() == Some(&(total, total)), "{heard:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Where the files lie is told as soon as the file system is written, long
+    /// before they are, and not before that.
+    #[test]
+    fn files_are_placed_once_the_file_system_is_written() {
+        let (first, second) = (bytes(1, 300 * 2048 + 700), bytes(2, 5_000));
+        let image = iso(&[("VIDEO_TS/VTS_01_1.VOB", first.clone()), ("VIDEO_TS/VTS_01_2.VOB", second.clone()), ("VIDEO_TS/EMPTY.VOB", vec![])]);
+        let list = listed(&[("VIDEO_TS/VTS_01_2.VOB", 5_000), ("VIDEO_TS/vts_01_1.vob", first.len() as u64), ("VIDEO_TS/EMPTY.VOB", 0)]);
+        let placed = |written: usize, list: &[ListedFile]| placed(io::Cursor::new(&image[..written]), written as u64, list);
+        let whole = placed(image.len(), &list).expect("all of it is there");
+        let taken = |place: &Option<Range<u64>>| place.clone().map(|p| image[p.start as usize..p.end as usize].to_vec());
+        assert_eq!(whole.iter().map(taken).collect::<Vec<_>>(), [Some(second), Some(first), None]);
+        // Descriptors, two folders, and what is asked at sector 256.
+        for written in [0, 1, 17 * 2048, 19 * 2048, 20 * 2048 - 1, 256 * 2048] {
+            assert_eq!(placed(written, &list), None, "{written} bytes");
+        }
+        assert_eq!(placed(257 * 2048, &list), Some(whole), "before the first file is all there");
+        for other in [("VIDEO_TS/VTS_01_2.VOB", 4_999), ("VIDEO_TS/VTS_09_1.VOB", 7)] {
+            assert_eq!(placed(image.len(), &listed(&[other])), None);
+        }
+        let zeroes = vec![0; 300 * 2048];
+        assert_eq!(super::placed(io::Cursor::new(&zeroes), zeroes.len() as u64, &list), None);
     }
 
     /// Two files over the same sectors, as some discs list them, both come

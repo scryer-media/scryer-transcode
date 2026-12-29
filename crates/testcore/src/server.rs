@@ -1122,7 +1122,7 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             let (store, size) = (s.chunks(), file.size());
             let window = tokio::task::spawn_blocking(move || {
                 // Nothing held, or a file of another size: no chunk is.
-                Ok(store.held(read, index, size)?.or_else(|| scryer_transcode_link::chunks::ChunkMap::new(size)).and_then(|m| m.window(from, count)))
+                Ok(store.held(read, index, size)?.or_else(|| scryer_transcode_link::chunks::ChunkMap::of(size)).and_then(|m| m.window(from, count)))
             });
             match window.await? {
                 Ok(Some(window)) => with_body(&mut respond, &[], Bytes::from(window)).await,
@@ -1191,7 +1191,7 @@ async fn request(s: Arc<Shared>, who: Arc<Accepted>, req: http::Request<h2::Recv
             let (shared, target, job) = (s.clone(), upload.target(), upload.job().to_string());
             let accepted = tokio::task::spawn_blocking(move || {
                 let store = shared.chunks();
-                shared.leases.accept_chunks(&upload, &f, || Ok(store.lock(read, index, f.size)))?;
+                shared.leases.accept_chunks(&upload, &f, || Ok(store.lock(read, index)))?;
                 store.accepted(read, index).map_err(chunk_store::failed)
             });
             match accepted.await? {

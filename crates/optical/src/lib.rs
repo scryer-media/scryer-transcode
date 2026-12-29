@@ -47,7 +47,7 @@ mod volume;
 #[cfg(any(windows, test))]
 mod windows;
 
-#[cfg(any(test, all(feature = "optical-fake", unix)))]
+#[cfg(any(test, feature = "optical-fake"))]
 mod iso_fixture;
 #[cfg(test)]
 mod tests;

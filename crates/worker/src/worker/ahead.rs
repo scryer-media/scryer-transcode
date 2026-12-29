@@ -17,6 +17,23 @@
 //! its bytes later, so a chunk of a file it is not done with is left alone
 //! while its last bytes ([`TAIL`]) are zeroes, which no stream has there.
 //!
+//! A title is read to a new file whose length nobody knows before the reader
+//! ends. When the core takes chunks of such a file
+//! ([`Resume::size_later`](scryer_transcode_link::chunks::Resume::size_later)),
+//! its whole chunks go up as they are written, never what may be its last
+//! chunk, and none past the title's cap. A reader that goes back to fill in
+//! the start of its file, as an MKV's is once its end is known, changes that
+//! chunk; it goes again at the finish.
+//!
+//! A DVD's files come out of one image that its reader writes first, from its
+//! start on, sector for sector as on the disc
+//! ([`placed`](scryer_transcode_optical::reader::placed)). A file that lies in
+//! it in one piece is sent out of it, and as the image is longer than where
+//! the file ends, its last chunk too. Where the files lie is looked for as the
+//! image grows, each time it has doubled. When the reader has ended and the
+//! files are taken out, the image is cut from its end: what was not sent of a
+//! file by then goes at its finish.
+//!
 //! The reader never waits for any of this. Its files stay in the scratch
 //! folder until they are taken in, sent or not, so a slow link takes no more
 //! room than before. What is in memory is [`UPLOADS_IN_FLIGHT`] chunks.
@@ -31,17 +48,18 @@
 //! - a read that stays with this worker, of which nothing is sent;
 //! - files kept of an earlier read, which went up before the reader started;
 //! - files under [`SMALLEST`];
-//! - a DVD read whole: its reader writes one image, and the files are taken
-//!   out of that once it is there;
-//! - a title read to a new file: its length, which every chunk is sent with,
-//!   is not known before the reader ends.
+//! - a file in several pieces of a DVD's image, and any of an image that does
+//!   not say where its files lie;
+//! - a title, for a core that has to be told a file's length with its first
+//!   chunk.
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::io;
+use std::ops::Range;
 
 use scryer_transcode_command::DiscFile;
-use scryer_transcode_link::chunks::{CHUNK, ChunkMap, Hash, chunk_count, chunk_hash, chunk_span};
-use scryer_transcode_optical::reader::{Activity, Finished, Watched};
+use scryer_transcode_link::chunks::{CHUNK, ChunkMap, FileSize, Hash, MAX_CHUNKED_FILE, chunk_count};
+use scryer_transcode_optical::reader::{Activity, Finished, ListedFile, Watched, placed};
 use tokio::sync::watch;
 use tokio::task::{JoinSet, spawn_blocking};
 
@@ -59,6 +77,9 @@ const SMALLEST: u64 = 8 * CHUNK;
 
 /// How many bytes at a chunk's end say whether it was written.
 const TAIL: usize = 4096;
+
+/// How long a disc image is when it is first asked where its files lie.
+const FIRST_ASKED: u64 = 1024 * 1024;
 
 /// What rings when the reader may have written more.
 pub(super) enum Ring {
@@ -128,7 +149,9 @@ impl SentAhead {
 struct Growing {
     index: u32,
     path: String,
-    length: u64,
+    size: FileSize,
+    /// How many it has; of a file whose size comes later, how many whole ones
+    /// it may have.
     chunks: u32,
     /// Every chunk below this was sent, or was with the core.
     next: u32,
@@ -143,6 +166,16 @@ enum Shows {
     /// By their length alone: whoever is told that one is finished takes it
     /// out of the folder.
     Length,
+    /// Within the disc image of this name, as far as that is written.
+    Image { name: &'static str, places: Places },
+}
+
+/// Where the files lie in a disc image.
+enum Places {
+    /// Not known: asked again once the image has this length.
+    Asked { again: u64 },
+    /// By listing index. One for each file sent here.
+    Known(BTreeMap<u32, Range<u64>>),
 }
 
 /// The files of a read that are sent while they are written.
@@ -158,16 +191,25 @@ pub(super) struct Ahead {
 struct Ready {
     /// Where the file is in [`Ahead::files`].
     at: usize,
-    /// Its name in the folder now.
+    /// The name in the folder now of the file that has its bytes, and where
+    /// in that they begin.
     name: String,
+    from: u64,
     through: u32,
     finished: bool,
 }
 
-/// How many of the leading chunks of a file of `listed` bytes are written when
-/// it has `length` now: every whole one, but the file's last chunk only once
-/// the reader has `finished` it.
-fn written(length: u64, listed: u64, finished: bool) -> u32 {
+/// How many of the leading chunks of a file of `size` are written when it has
+/// `length` now: every whole one, but the file's last chunk only once the
+/// reader has `finished` it. While the size is not known, the last may be any
+/// that nothing follows; and none is there before the file is one that is
+/// sent ahead.
+fn written(length: u64, size: FileSize, finished: bool) -> u32 {
+    let listed = match size {
+        FileSize::Known(listed) => listed,
+        FileSize::Open if length < SMALLEST => return 0,
+        FileSize::Open => return u32::try_from((length - 1) / CHUNK).unwrap_or(u32::MAX),
+    };
     let all = chunk_count(listed).unwrap_or(0);
     if finished {
         return if length == listed { all } else { 0 };
@@ -188,39 +230,88 @@ fn ends_written(tail: &[u8]) -> bool {
 impl Growing {
     fn new(index: u32, path: String, length: u64) -> Option<Self> {
         let chunks = chunk_count(length).filter(|_| length >= SMALLEST)?;
-        Some(Self { index, path, length, chunks, next: 0, held: None })
+        Some(Self { index, path, size: FileSize::Known(length), chunks, next: 0, held: None })
+    }
+
+    /// One whose size comes later, and is at most `cap`.
+    fn open(index: u32, path: String, cap: u64) -> Option<Self> {
+        let chunks = u32::try_from(cap.min(MAX_CHUNKED_FILE) / CHUNK).ok().filter(|_| cap >= SMALLEST)?;
+        Some(Self { index, path, size: FileSize::Open, chunks, next: 0, held: None })
+    }
+
+    /// What it is sent as. Only a title's size comes later.
+    fn target(&self, run: u32) -> Target {
+        let index = self.index;
+        match self.size {
+            FileSize::Known(_) => Target::Disc { run, index },
+            FileSize::Open => Target::Title { run, index },
+        }
     }
 
     /// How far the file `name` of `folder` is written, when that is past what
     /// was sent.
     fn ready(&self, folder: &Path, name: &str, finished: bool) -> io::Result<Option<u32>> {
         let (file, length) = in_tree::open(folder, name)?;
-        let through = written(length, self.length, finished);
+        self.ready_in(&file, 0, written(length, self.size, finished), finished)
+    }
+
+    /// Whether the chunks up to `through` are more than was sent, and the next
+    /// one looks written in `file`, where the first is at `from`.
+    fn ready_in(&self, file: &std::fs::File, from: u64, through: u32, finished: bool) -> io::Result<Option<u32>> {
+        let through = through.min(self.chunks);
         if through <= self.next {
             return Ok(None);
         }
         if finished {
             return Ok(Some(through));
         }
-        let Some((offset, len)) = chunk_span(self.length, self.next) else { return Ok(None) };
-        let mut tail = [0; TAIL];
-        let from = (offset + len).saturating_sub(TAIL as u64);
-        read_exact_at(&file, &mut tail, from)?;
+        let Some((offset, len)) = self.size.span(self.next) else { return Ok(None) };
+        let last = len.min(TAIL as u64);
+        let mut tail = vec![0; last as usize];
+        read_exact_at(file, &mut tail, from + offset + len - last)?;
         Ok(ends_written(&tail).then_some(through))
     }
 }
 
-/// Chunk `index` of the file `name`, with its hash, unless it is not written
-/// yet. The file is open no longer than this. Blocks.
-fn load(folder: &Path, name: &str, size: u64, index: u32, finished: bool) -> io::Result<Option<(Hash, Vec<u8>)>> {
-    let Some((offset, len)) = chunk_span(size, index) else { return Ok(None) };
+/// Chunk `index` of the file whose bytes begin at `from` of the file `name`,
+/// with its hash, unless it is not written yet. The file is open no longer
+/// than this. Blocks.
+fn load(folder: &Path, name: &str, from: u64, size: FileSize, index: u32, finished: bool) -> io::Result<Option<(Hash, Vec<u8>)>> {
+    let Some((offset, len)) = size.span(index) else { return Ok(None) };
     let (file, _) = in_tree::open(folder, name)?;
     let mut data = vec![0; len as usize];
-    read_exact_at(&file, &mut data, offset)?;
+    read_exact_at(&file, &mut data, from + offset)?;
     if !finished && !ends_written(&data[data.len().saturating_sub(TAIL)..]) {
         return Ok(None);
     }
-    Ok(chunk_hash(size, index, &data).map(|hash| (hash, data)))
+    Ok(size.hash(index, &data).map(|hash| (hash, data)))
+}
+
+impl Places {
+    /// Ask `image`, of which `written` bytes are there, for the places of
+    /// `files`; those it has in several pieces are not sent from it. `None`
+    /// while it does not say. Blocks.
+    fn ask(&mut self, image: &std::fs::File, written: u64, files: &mut Vec<Growing>) -> Option<&BTreeMap<u32, Range<u64>>> {
+        if let Self::Asked { again } = self {
+            if written < *again {
+                return None;
+            }
+            *again = written.saturating_mul(2);
+            let known = |f: &Growing| match f.size {
+                FileSize::Known(length) => Some((f.index, ListedFile { path: f.path.clone(), length })),
+                FileSize::Open => None,
+            };
+            let (indexes, listed): (Vec<u32>, Vec<ListedFile>) = files.iter().filter_map(known).unzip();
+            let places = placed(image, written, &listed)?;
+            let places: BTreeMap<_, _> = indexes.into_iter().zip(places).filter_map(|(index, place)| Some((index, place?))).collect();
+            files.retain(|f| places.contains_key(&f.index));
+            *self = Self::Known(places);
+        }
+        match self {
+            Self::Known(places) => Some(places),
+            Self::Asked { .. } => None,
+        }
+    }
 }
 
 impl Ahead {
@@ -244,6 +335,26 @@ impl Ahead {
         Self { folder, shows: Shows::Length, files, turns, sent }
     }
 
+    /// Of a reader that writes one image `name` of the disc's `files` in
+    /// `tree`: all but those the core has already, `earlier`.
+    pub fn of_image(name: &'static str, files: &[DiscFile], tree: PathBuf, earlier: &HashSet<u32>, turns: Turns, sent: SentAhead) -> Self {
+        let growing = (0..).zip(files).filter(|(index, _)| !earlier.contains(index));
+        Self {
+            folder: tree,
+            shows: Shows::Image { name, places: Places::Asked { again: FIRST_ASKED } },
+            files: growing.filter_map(|(index, f)| Growing::new(index, f.path.clone(), f.length)).collect(),
+            turns,
+            sent,
+        }
+    }
+
+    /// Of title `index` alone, which its reader writes as the file `name` of
+    /// `folder` and which is no longer than `cap`.
+    pub fn of_title(index: u32, name: String, cap: u64, folder: PathBuf, sent: SentAhead) -> Self {
+        let files = Growing::open(index, name, cap).into_iter().collect();
+        Self { folder, shows: Shows::Length, files, turns: Turns::default(), sent }
+    }
+
     /// The first file with a chunk to send. Blocks.
     fn look(&mut self) -> Option<Ready> {
         match &mut self.shows {
@@ -258,13 +369,24 @@ impl Ahead {
                     let finished = own.is_some() && watched.finished(&file.path);
                     let name = if finished { own?.clone() } else { growing.ok()? };
                     let through = file.ready(&self.folder, &name, finished).ok()??;
-                    Some(Ready { at, name, through, finished })
+                    Some(Ready { at, name, from: 0, through, finished })
                 })
             }
             Shows::Length => self.files.iter().enumerate().find_map(|(at, file)| {
                 let through = file.ready(&self.folder, &file.path, false).ok()??;
-                Some(Ready { at, name: file.path.clone(), through, finished: false })
+                Some(Ready { at, name: file.path.clone(), from: 0, through, finished: false })
             }),
+            Shows::Image { name, places } => {
+                let (image, length) = in_tree::open(&self.folder, name).ok()?;
+                let places = places.ask(&image, length, &mut self.files)?;
+                self.files.iter().enumerate().find_map(|(at, file)| {
+                    let place = places.get(&file.index)?;
+                    // An image that goes on past the file has its last chunk.
+                    let through = if length >= place.end { file.chunks } else { written(length.saturating_sub(place.start), file.size, false) };
+                    let through = file.ready_in(&image, place.start, through, false).ok()??;
+                    Some(Ready { at, name: (*name).to_owned(), from: place.start, through, finished: false })
+                })
+            }
         }
     }
 }
@@ -305,20 +427,20 @@ impl Worker {
     /// Send the chunks that are `ready`, for as long as nobody is to send the
     /// file whole.
     async fn sent_as_written(&self, h: &HeldJob, run: u32, ahead: &mut Ahead, ready: Ready, stop: &CancellationToken) -> Result<(), UploadError> {
-        let Ready { at, name, through, finished } = ready;
+        let Ready { at, name, from, through, finished } = ready;
         let Ahead { folder, files, turns, sent, .. } = ahead;
         let Some(file) = files.get_mut(at) else { return Ok(()) };
-        let (index, size) = (file.index, file.length);
+        let (index, size) = (file.index, file.size);
         let Some(_turn) = turns.ahead(index) else {
             files.remove(at);
             return Ok(());
         };
-        let (target, limit) = (Target::Disc { run, index }, self.cfg.timeouts.pass_stall);
+        let (target, limit) = (file.target(run), self.cfg.timeouts.pass_stall);
         #[cfg(any(test, feature = "fault-injection"))]
         let limit = crate::fault::patience(&h.job).unwrap_or(limit);
         if file.held.is_none() {
             // Of an earlier upload that was cut short.
-            file.held = Some(self.links.held_chunks(&h.job, target, size, stop, limit).await?);
+            file.held = Some(self.links.held_chunks(&h.job, target, size, file.chunks, stop, limit).await?);
             self.log.job(Level::Debug, LOG, &h.job, Some(run), format!("file {index} goes up while the reader writes it"));
         }
         // Dropped with this, it ends every send in it.
@@ -327,16 +449,16 @@ impl Worker {
         loop {
             while more && puts.len() < UPLOADS_IN_FLIGHT && file.next < through && !turns.left_whole(index) {
                 let (folder, name, next) = (folder.clone(), name.clone(), file.next);
-                let loaded = spawn_blocking(move || load(&folder, &name, size, next, finished));
+                let loaded = spawn_blocking(move || load(&folder, &name, from, size, next, finished));
                 let (hash, data) = match loaded.await.map_err(|_| UploadError::block(0, SendError::Internal))? {
                     Ok(Some(chunk)) => chunk,
-                    // Not there yet, or the file has another name by now: the
-                    // next look says.
+                    // Not there yet, or the file has another name by now or
+                    // was cut: the next look says.
                     Ok(None) => {
                         more = false;
                         continue;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) => {
                         more = false;
                         continue;
                     }
@@ -373,21 +495,30 @@ mod tests {
 
     #[test]
     fn only_whole_chunks_below_a_growing_file_s_length_are_written() {
-        assert_eq!(written(0, LISTED, false), 0);
-        assert_eq!(written(CHUNK - 1, LISTED, false), 0);
-        assert_eq!(written(3 * CHUNK + 1, LISTED, false), 3);
+        let listed = FileSize::Known(LISTED);
+        assert_eq!(written(0, listed, false), 0);
+        assert_eq!(written(CHUNK - 1, listed, false), 0);
+        assert_eq!(written(3 * CHUNK + 1, listed, false), 3);
         // The last chunk waits for the reader's end of the file, whole or not.
-        assert_eq!(written(LISTED, LISTED, false), 10);
-        assert_eq!(written(10 * CHUNK, 10 * CHUNK, false), 9);
-        assert_eq!(written(LISTED, LISTED, true), 11);
-        assert_eq!(written(LISTED + 1, LISTED, false), 0);
-        assert_eq!(written(LISTED - 1, LISTED, true), 0);
+        assert_eq!(written(LISTED, listed, false), 10);
+        assert_eq!(written(10 * CHUNK, FileSize::Known(10 * CHUNK), false), 9);
+        assert_eq!(written(LISTED, listed, true), 11);
+        assert_eq!(written(LISTED + 1, listed, false), 0);
+        assert_eq!(written(LISTED - 1, listed, true), 0);
+        // Of a file whose size comes later, the last may be any so far.
+        assert_eq!(written(SMALLEST - 1, FileSize::Open, false), 0);
+        assert_eq!(written(SMALLEST, FileSize::Open, false), 7);
+        assert_eq!(written(SMALLEST + 1, FileSize::Open, false), 8);
     }
 
     #[test]
     fn a_small_file_is_not_sent_ahead() {
         assert!(Growing::new(0, "a".into(), SMALLEST - 1).is_none());
         assert!(Growing::new(0, "a".into(), SMALLEST).is_some());
+        assert!(Growing::open(0, "a".into(), SMALLEST - 1).is_none());
+        // Whole chunks within the cap, and within the largest file.
+        assert_eq!(Growing::open(0, "a".into(), SMALLEST + CHUNK - 1).unwrap().chunks, 8);
+        assert_eq!(Growing::open(0, "a".into(), u64::MAX).unwrap().chunks, 1 << 18);
     }
 
     #[test]
@@ -430,8 +561,8 @@ mod tests {
         grown(path, &vec![7; CHUNK as usize]);
         let ready = in_place.look().expect("its first chunk");
         assert_eq!((ready.at, ready.through, ready.finished, ready.name.as_str()), (0, 10, false, path));
-        assert!(load(&dir, path, LISTED, 0, false).unwrap().is_some());
-        assert!(load(&dir, path, LISTED, 1, false).unwrap().is_none(), "zeroes");
+        assert!(load(&dir, path, 0, FileSize::Known(LISTED), 0, false).unwrap().is_some());
+        assert!(load(&dir, path, 0, FileSize::Known(LISTED), 1, false).unwrap().is_none(), "zeroes");
         in_place.files[0].next = 1;
         assert!(in_place.look().is_none());
 
@@ -443,6 +574,23 @@ mod tests {
         std::fs::rename(dir.join(&partial), dir.join(path)).unwrap();
         let ready = renamed.look().expect("all of it");
         assert_eq!((ready.through, ready.finished, ready.name.as_str()), (11, true, path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A title is ready as far as whole chunks are followed by more of it, and
+    /// never past its cap.
+    #[test]
+    fn a_title_is_ready_below_what_may_be_its_end() {
+        let dir = std::env::temp_dir().join(format!("scryer-worker-ahead-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut title = Ahead::of_title(4, "t.mkv".into(), 10 * CHUNK + 9, dir.clone(), SentAhead::default());
+        assert!(title.look().is_none(), "nothing is there");
+        for (length, through) in [(CHUNK, None), (SMALLEST, Some(7)), (12 * CHUNK, Some(10))] {
+            std::fs::write(dir.join("t.mkv"), vec![7; length as usize]).unwrap();
+            assert_eq!(title.look().map(|ready| ready.through), through, "{length} bytes");
+        }
+        assert_eq!(title.files[0].target(3), Target::Title { run: 3, index: 4 });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -484,12 +632,12 @@ mod tests {
                 };
                 let path = request.uri().path_and_query().unwrap().as_str();
                 match Route::parse(request.method().as_str(), path).unwrap() {
-                    Route::HeldChunks { target: Target::Disc { run: 1, index: 3 }, size: SMALLEST, count, .. } => {
+                    Route::HeldChunks { target: Target::Disc { run: 1, index: 3 }, size: FileSize::Known(SMALLEST), count, .. } => {
                         // None.
                         let mut body = to.send_response(http::Response::new(()), false).unwrap();
                         body.send_data(vec![0; count.div_ceil(8) as usize].into(), true).unwrap();
                     }
-                    Route::UploadChunk { target: Target::Disc { run: 1, index: 3 }, size: SMALLEST, index, .. } => {
+                    Route::UploadChunk { target: Target::Disc { run: 1, index: 3 }, size: FileSize::Known(SMALLEST), index, .. } => {
                         let mut body = request.into_body();
                         bodies.spawn(async move {
                             while let Some(data) = body.data().await {

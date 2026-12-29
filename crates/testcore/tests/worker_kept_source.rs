@@ -36,7 +36,7 @@ const LIMIT: Duration = Duration::from_secs(180);
 const FIRST: &str = "BDMV/STREAM/00001.m2ts";
 const SECOND: &str = "BDMV/STREAM/00002.m2ts";
 const SECOND_DATA: &[u8] = b"second stream";
-const HELD: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: true });
+const HELD: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: true, size_later: false });
 
 struct Rig {
     core: TestCore,

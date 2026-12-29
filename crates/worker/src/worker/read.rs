@@ -552,10 +552,14 @@ impl Worker {
         let (target, tree) = (target.clone(), c.tree.clone());
         // What is kept now went up before this reader started.
         let earlier: HashSet<u32> = c.reading.as_ref().map(|r| r.files().into_iter().map(|(index, _)| index).collect()).unwrap_or_default();
-        // A DVD's files are there only once its reader has unpacked them.
-        let ahead = c.reading.as_ref().filter(|r| !r.stays() && c.dvd.is_none()).map(|r| {
+        let ahead = c.reading.as_ref().filter(|r| !r.stays()).map(|r| {
             let had = earlier.iter().chain(r.accepted().keys()).copied().collect();
-            (Ahead::of_disc(adapter.finished(), c.files, c.tree.clone(), &had, c.turns.clone(), r.ahead()), Ring::Events(received.activity()))
+            let (tree, turns, sent) = (c.tree.clone(), c.turns.clone(), r.ahead());
+            let ahead = match adapter.image(format_of(c.files.iter().map(|f| f.path.as_str()))) {
+                Some(image) => Ahead::of_image(image, c.files, tree, &had, turns, sent),
+                None => Ahead::of_disc(adapter.finished(), c.files, tree, &had, turns, sent),
+            };
+            (ahead, Ring::Events(received.activity()))
         });
         let menu = c.menu.take().map(|menu| (menu.beside(earlier), received.activity()));
         let (begun, newest) = (h.reader.begin(run, c.kind, target.listed_bytes), received.newest());

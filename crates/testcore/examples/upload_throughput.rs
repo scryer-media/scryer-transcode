@@ -37,7 +37,7 @@ use scryer_transcode_link::accept::{Authorized, BoxFuture, ChunkLease, Closer, H
 use scryer_transcode_link::api::{CRC_HEADER, MAX_UPLOAD_BLOCK, REASON_HEADER, Route, Target, crc_header_value};
 use scryer_transcode_link::body::{read_body, send_all};
 use scryer_transcode_link::checkin::{Ffmpeg, FfmpegSource, OPTICAL_CONTRACT, Optical};
-use scryer_transcode_link::chunks::{CHUNK_HASH_HEADER, ChunkMap, Hash, chunk_hash, chunk_span, parse_hash_header};
+use scryer_transcode_link::chunks::{CHUNK_HASH_HEADER, ChunkMap, FileSize, Hash, chunk_hash, chunk_span, parse_hash_header};
 use scryer_transcode_link::handshake::{Accepted, ClientHello, CorePin, ServerPolicy, WorkerRecord, client_handshake};
 use scryer_transcode_link::messages::{MAX_UPLOAD_FINISH, PassSpec, UploadFinish};
 use scryer_transcode_link::version::{Distribution, HelloFacts, Platform, Semver};
@@ -297,7 +297,10 @@ async fn send_from(o: &Options, dir: &Path, core: SocketAddr, fingerprint: &str)
                     links.upload_chunks(&job, target, Some(Arc::new(file)), map.clone(), 0, &mut tally, &stop, LIMIT).await?;
                     ensure!(tally.sent == u64::from(map.chunks()), "{} chunks sent of {}", tally.sent, map.chunks());
                 }
-                Way::Whole => drop(links.upload_open(&job, target, file, map.size(), &stop, LIMIT).await?),
+                Way::Whole => {
+                    let size = file.metadata()?.len();
+                    links.upload_open(&job, target, file, size, &stop, LIMIT).await?;
+                }
             }
         }
         let took = began.elapsed().as_secs_f64();
@@ -411,7 +414,7 @@ impl HeldFile for Finished {
     fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
         Ok(self.0.clone())
     }
-    fn accept(self) -> Result<(), LinkError> {
+    fn accept(self, _whole: &ChunkMap) -> Result<(), LinkError> {
         Ok(())
     }
 }
@@ -443,20 +446,20 @@ impl Core {
     }
 
     /// Check, write, sync, read back and check again.
-    fn put(&self, path: &Path, size: u64, index: u32, hash: Hash, data: &[u8]) -> Result<(), LinkError> {
+    fn put(&self, path: &Path, size: FileSize, index: u32, hash: Hash, data: &[u8]) -> Result<(), LinkError> {
         let changed = || LinkError::new(ErrorKind::ChunkMismatch, "not what its hash says");
-        if chunk_hash(size, index, data) != Some(hash) {
+        if size.hash(index, data) != Some(hash) {
             return Err(changed());
         }
         if !self.options.store {
             return Ok(());
         }
-        let (offset, _) = chunk_span(size, index).ok_or_else(changed)?;
+        let (offset, _) = size.span(index).ok_or_else(changed)?;
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(io)?;
         file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(data)).and_then(|()| file.sync_all()).map_err(io)?;
         let mut back = vec![0; data.len()];
         file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut back)).map_err(io)?;
-        if chunk_hash(size, index, &back) == Some(hash) { Ok(()) } else { Err(changed()) }
+        if size.hash(index, &back) == Some(hash) { Ok(()) } else { Err(changed()) }
     }
 
     async fn chunk(self: Arc<Self>, file: ChunkLease, index: u32, hash: Hash, data: Bytes) -> Result<(), LinkError> {
@@ -471,7 +474,7 @@ impl Core {
             admitted.stands()?;
             self.put(&path, size, index, hash, &data)?;
             if map.is_none() {
-                *map = ChunkMap::new(size);
+                *map = ChunkMap::of(size);
             }
             if let Some(map) = &mut *map {
                 map.set(index, Some(hash));
@@ -500,7 +503,7 @@ impl Core {
             }
             Authorized::HeldChunks { file, from, count } => {
                 let held = me.held((file.upload().job().to_string(), file.upload().target())).lock().await.clone();
-                let window = held.or_else(|| ChunkMap::new(file.size())).and_then(|m| m.window(from, count));
+                let window = held.or_else(|| ChunkMap::of(file.size())).and_then(|m| m.window(from, count));
                 return window.map(|w| (w.into(), None)).ok_or(LinkError::new(ErrorKind::Protocol, "no such chunks"));
             }
             Authorized::UploadChunk { file, index } => {

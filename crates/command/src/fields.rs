@@ -208,6 +208,100 @@ pub const ALL: &[&str] = &[
     FILM_RATE,
 ];
 
+/// A field of [`ALL`], typed: what the core holds of a worker's check-in once
+/// it has read the names. Each variant is the constant of the same name.
+macro_rules! typed {
+    ($($variant:ident => $name:ident,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Field {
+            $($variant,)*
+        }
+
+        impl Field {
+            /// Every field this build reads, in the order of [`ALL`].
+            pub const ALL: &[Self] = &[$(Self::$variant,)*];
+
+            /// The name the field travels by.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+typed! {
+    BitDepth => BIT_DEPTH,
+    Attachments => ATTACHMENTS,
+    VideoStream => VIDEO_STREAM,
+    StreamId => STREAM_ID,
+    Subtitle => SUBTITLE,
+    Title => TITLE,
+    Default => DEFAULT,
+    Probe => PROBE,
+    Threads => THREADS,
+    RateCap => RATE_CAP,
+    RateQuality => RATE_QUALITY,
+    CropEven => CROP_EVEN,
+    Scale => SCALE,
+    Covers => COVERS,
+    VideotoolboxHdr => VIDEOTOOLBOX_HDR,
+    DolbyVision => DOLBY_VISION,
+    DolbyVisionDualLayer => DOLBY_VISION_DUAL_LAYER,
+    Remux => REMUX,
+    CutEvery => CUT_EVERY,
+    MsSsimTune => MS_SSIM_TUNE,
+    FilmGrainDenoise => FILM_GRAIN_DENOISE,
+    Sharpness => SHARPNESS,
+    VarianceBoost => VARIANCE_BOOST,
+    QuantMatrices => QUANT_MATRICES,
+    AcBias => AC_BIAS,
+    PsyRd => PSY_RD,
+    PsyRdoq => PSY_RDOQ,
+    AqMode => AQ_MODE,
+    AqStrength => AQ_STRENGTH,
+    Deblock => DEBLOCK,
+    Bframes => BFRAMES,
+    FilmGrainTune => FILM_GRAIN_TUNE,
+    PqVarianceCurve => PQ_VARIANCE_CURVE,
+    ChromaQuantMatrices => CHROMA_QUANT_MATRICES,
+    QpScaleCompress => QP_SCALE_COMPRESS,
+    NoiseNorm => NOISE_NORM,
+    SharpTx => SHARP_TX,
+    TxBias => TX_BIAS,
+    ComplexHvs => COMPLEX_HVS,
+    TenBitDecisions => TEN_BIT_DECISIONS,
+    TemporalFilter => TEMPORAL_FILTER,
+    TfStrength => TF_STRENGTH,
+    KfTfStrength => KF_TF_STRENGTH,
+    QmPsnr => QM_PSNR,
+    NoiseAdaptiveFiltering => NOISE_ADAPTIVE_FILTERING,
+    CdefScaling => CDEF_SCALING,
+    CdefOff => CDEF_OFF,
+    RestorationOff => RESTORATION_OFF,
+    LuminanceQpBias => LUMINANCE_QP_BIAS,
+    MaxTx32 => MAX_TX_32,
+    AltSsim => ALT_SSIM,
+    NoiseSynthesis => NOISE_SYNTHESIS,
+    ExpertVideo => EXPERT_VIDEO,
+    ExpertAudio => EXPERT_AUDIO,
+    ExpertLength => EXPERT_LENGTH,
+    Compare => COMPARE,
+    H264 => H264,
+    Tonemap => TONEMAP,
+    Fields => FIELDS,
+    FilmRate => FILM_RATE,
+}
+
+impl Field {
+    /// The field a check-in names; `None` for a name this build does not
+    /// know, which a newer worker may send.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|field| field.name() == name)
+    }
+}
+
 /// Longest field name; the check-in bounds what it carries by this.
 pub const MAX_NAME: usize = 64;
 
@@ -540,5 +634,21 @@ mod tests {
         }
         assert_eq!(p.fields_used(), vec![DOLBY_VISION]);
         assert_eq!(p.fields_unread(&[VIDEOTOOLBOX_HDR]), vec![DOLBY_VISION]);
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::{ALL, Field};
+
+    #[test]
+    fn every_name_is_a_field_and_no_other_is() {
+        let names: Vec<&str> = Field::ALL.iter().map(|field| field.name()).collect();
+        assert_eq!(names, ALL);
+        for (field, name) in Field::ALL.iter().zip(ALL) {
+            assert_eq!(Field::named(name), Some(*field));
+        }
+        assert_eq!(Field::named("sao"), None);
+        assert_eq!(Field::named(""), None);
     }
 }

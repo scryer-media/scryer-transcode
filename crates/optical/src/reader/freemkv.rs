@@ -100,6 +100,10 @@ impl ReaderAdapter for FreeMkv {
         Finished::Renamed
     }
 
+    fn image(&self, _format: DiscFormat) -> Option<&'static str> {
+        None
+    }
+
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {
         // Linux names the drive by its generic SCSI node.
         let device = drive.generic.clone().unwrap_or_else(|| drive.device.clone());
