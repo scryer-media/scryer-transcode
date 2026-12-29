@@ -25,14 +25,14 @@
 //! reconnect goes on from there.
 //!
 //! The two chunk requests, and the finish that follows them, are described in
-//! [`crate::chunks`].
+//! [`crate::chunks`]. Their `size` is `open` for a file whose size comes later.
 //!
 //! The core reads a whole upload back before it answers its finish, so the
 //! answer may take minutes for a large file. The worker waits longer the
 //! larger the file is. A finish sent again meanwhile is refused as
 //! `LINK_BUSY`, and once the file is committed as `LINK_UPLOAD_COMMITTED`.
 
-use crate::chunks::{chunk_count, chunk_span, window_fits};
+use crate::chunks::{FileSize, OPEN, window_fits};
 use crate::error::{ErrorKind, LinkError};
 
 /// Cache and pre-fetch granularity of the source file.
@@ -112,6 +112,11 @@ fn parse_u64(s: &str) -> Option<u64> {
         return None;
     }
     s.parse().ok()
+}
+
+/// The size of a file sent in chunks: a number, or the one word for none yet.
+fn parse_size(s: &str) -> Option<FileSize> {
+    if s == OPEN { Some(FileSize::Open) } else { parse_u64(s).map(FileSize::Known) }
 }
 
 /// Job ids and handles: `[A-Za-z0-9_-]{1,MAX_ID}`.
@@ -264,20 +269,20 @@ pub enum Route {
         job: String,
         target: Target,
     },
-    /// Which of `count` chunks from `from` of a file of `size` bytes the core
+    /// Which of `count` chunks from `from` of a file of this `size` the core
     /// holds ([`crate::chunks`]).
     HeldChunks {
         job: String,
         target: Target,
-        size: u64,
+        size: FileSize,
         from: u32,
         count: u32,
     },
-    /// Chunk `index` of a file of `size` bytes ([`crate::chunks`]).
+    /// Chunk `index` of a file of this `size` ([`crate::chunks`]).
     UploadChunk {
         job: String,
         target: Target,
-        size: u64,
+        size: FileSize,
         index: u32,
     },
     Crcs {
@@ -383,21 +388,21 @@ impl Route {
             ("GET", ["up", j, t, "chunks"], Some(q)) => {
                 let (size, from, count) = match query_pairs(q).as_deref() {
                     Some([("size", s), ("from", f), ("count", c)]) => {
-                        (parse_u64(s).ok_or_else(bad)?, small(f, u32::MAX).ok_or_else(bad)?, small(c, u32::MAX).ok_or_else(bad)?)
+                        (parse_size(s).ok_or_else(bad)?, small(f, u32::MAX).ok_or_else(bad)?, small(c, u32::MAX).ok_or_else(bad)?)
                     }
                     _ => return Err(bad()),
                 };
-                if !chunk_count(size).is_some_and(|chunks| window_fits(chunks, from, count)) {
+                if !size.chunks().is_some_and(|chunks| window_fits(chunks, from, count)) {
                     return Err(bad());
                 }
                 Self::HeldChunks { job: id(j)?, target: target(t)?, size, from, count }
             }
             ("PUT", ["up", j, t, "chunk"], Some(q)) => {
                 let (size, index) = match query_pairs(q).as_deref() {
-                    Some([("size", s), ("index", i)]) => (parse_u64(s).ok_or_else(bad)?, small(i, u32::MAX).ok_or_else(bad)?),
+                    Some([("size", s), ("index", i)]) => (parse_size(s).ok_or_else(bad)?, small(i, u32::MAX).ok_or_else(bad)?),
                     _ => return Err(bad()),
                 };
-                if chunk_span(size, index).is_none() {
+                if size.span(index).is_none() {
                     return Err(bad());
                 }
                 Self::UploadChunk { job: id(j)?, target: target(t)?, size, index }
@@ -451,8 +456,10 @@ mod tests {
             Route::UploadBlock { job: "job_1".into(), target: Target::Still { run: 4, index: 0 }, offset: 4 },
             Route::UploadFinish { job: "job_1".into(), target: Target::Clip { run: 5 } },
             Route::UploadFinish { job: "job_1".into(), target: Target::Title { run: 6, index: 255 } },
-            Route::HeldChunks { job: "job_1".into(), target: Target::Disc { run: 3, index: 0 }, size: 1 << 40, from: 16384, count: 16384 },
-            Route::UploadChunk { job: "job_1".into(), target: Target::Title { run: 3, index: 1 }, size: (4 << 20) + 1, index: 1 },
+            Route::HeldChunks { job: "job_1".into(), target: Target::Disc { run: 3, index: 0 }, size: FileSize::Known(1 << 40), from: 16384, count: 16384 },
+            Route::HeldChunks { job: "job_1".into(), target: Target::Title { run: 3, index: 0 }, size: FileSize::Open, from: 245_760, count: 16384 },
+            Route::UploadChunk { job: "job_1".into(), target: Target::Title { run: 3, index: 1 }, size: FileSize::Known((4 << 20) + 1), index: 1 },
+            Route::UploadChunk { job: "job_1".into(), target: Target::Title { run: 3, index: 1 }, size: FileSize::Open, index: 262_143 },
             Route::Crcs { handle: "h".into() },
             Route::Report { job: "job_1".into(), run: 3 },
             Route::Park { job: "job_1".into() },
@@ -524,6 +531,10 @@ mod tests {
             ("GET", "/v1/up/j/r0-d0/chunks?size=1&from=1&count=1"),
             ("GET", "/v1/up/j/r0-d0/chunks?size=1099511627776&from=0&count=16385"),
             ("GET", "/v1/up/j/r0-d0/chunks?size=1&count=1"),
+            ("GET", "/v1/up/j/r0-t0/chunks?size=open&from=262143&count=2"),
+            ("GET", "/v1/up/j/r0-t0/chunks?size=OPEN&from=0&count=1"),
+            ("PUT", "/v1/up/j/r0-t0/chunk?size=open&index=262144"),
+            ("PUT", "/v1/up/j/r0-t0/chunk?size=&index=0"),
             ("POST", "/v1/report/j/00"),
             ("POST", &format!("/v1/report/{}/1", "a".repeat(MAX_ID + 1))),
             ("POST", "/v2/heartbeat"),

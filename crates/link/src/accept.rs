@@ -16,7 +16,8 @@
 //!   it ran is reported, so the file is taken back ([`Leases::commit`]).
 //! - Chunked disc files ([`crate::chunks`]): under a lease opened with
 //!   [`Leases::allow_resumed_read`], a chunk is admitted at its place in a
-//!   file of the size the pass allows ([`Leases::admit_chunk`]), one writer
+//!   file of the size the pass allows, or within it while the size is not
+//!   known yet ([`Leases::admit_chunk`]), one writer
 //!   per chunk, and the finish is accepted only when the core's own map of
 //!   verified chunks, read once no chunk can be written any more, is whole
 //!   and gives the finish's BLAKE3 ([`Leases::accept_chunks`]). What is held
@@ -37,7 +38,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::api::{MAX_OUTPUT_BYTES, MAX_UPLOAD_BLOCK, Route, Target};
 use crate::checkin::Ffmpeg;
-use crate::chunks::ChunkMap;
+use crate::chunks::{ChunkMap, FileSize};
 use crate::crypto::Identity;
 use crate::error::{ErrorKind, LinkError};
 use crate::handshake::{Accepted, HandshakeDeadlines, ServerPolicy, refuse_busy, server_handshake};
@@ -190,6 +191,8 @@ struct TargetState {
     /// lie past the finished size.
     reached: u64,
     bytes: u64,
+    /// With a file sent in chunks: the size its last admitted chunk stated.
+    stated: Option<FileSize>,
     phase: Phase,
     /// With a file sent in chunks: the chunks being written.
     writing: BTreeSet<u32>,
@@ -197,7 +200,7 @@ struct TargetState {
 
 impl TargetState {
     fn new() -> Self {
-        Self { received: 0, ranges: BTreeMap::new(), reached: 0, bytes: 0, phase: Phase::Open, writing: BTreeSet::new() }
+        Self { received: 0, ranges: BTreeMap::new(), reached: 0, bytes: 0, stated: None, phase: Phase::Open, writing: BTreeSet::new() }
     }
 
     /// Move `received` over the written blocks that now follow it in
@@ -308,6 +311,16 @@ impl FileLength {
         match self {
             Self::Exact(n) => size == n,
             Self::AtMost(n) => size <= n,
+        }
+    }
+
+    /// Whether the chunks up to `last` of a file stated as `size` are of a file
+    /// the pass allows. Only a title's size may come later.
+    fn takes(self, size: FileSize, last: u32) -> bool {
+        match (size, self) {
+            (FileSize::Known(size), length) => length.fits(size),
+            (FileSize::Open, Self::Exact(_)) => false,
+            (FileSize::Open, Self::AtMost(cap)) => size.span(last).is_some_and(|(at, len)| at + len <= cap),
         }
     }
 }
@@ -424,20 +437,21 @@ impl UploadLease {
 }
 
 /// A chunk of a disc file of a run whose files go up in chunks, or the
-/// question which of them are held. The size is one the pass allows and the
-/// chunks are the file's.
+/// question which of them are held. The size is one the pass allows, or open
+/// for a title, and the chunks are the file's and end within what the pass
+/// allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkLease {
     upload: UploadLease,
-    size: u64,
+    size: FileSize,
 }
 
 impl ChunkLease {
     pub fn upload(&self) -> &UploadLease {
         &self.upload
     }
-    /// The size of the whole file.
-    pub fn size(&self) -> u64 {
+    /// The size of the whole file, as the request states it.
+    pub fn size(&self) -> FileSize {
         self.size
     }
 }
@@ -792,12 +806,13 @@ impl Leases {
                 .map(|(j, l)| SourceLease { key: key(j, l), handle: l.handle.clone(), size: l.size })
                 .ok_or_else(unknown)
         };
-        let file = |j: &str, target: Target, size: u64| {
+        // `last`: the last chunk the request is about.
+        let file = |j: &str, target: Target, size: FileSize, last: u32| {
             let (j, l) = job(j)?;
             if !l.allows(target) || !l.chunked(target) {
                 return Err(unknown());
             }
-            if !l.file_length(target).is_some_and(|length| length.fits(size)) {
+            if !l.file_length(target).is_some_and(|length| length.takes(size, last)) {
                 return Err(LinkError::new(ErrorKind::UploadQuota, "not the listed disc file length, or past the title cap"));
             }
             Ok(ChunkLease { upload: UploadLease { key: key(j, l), target }, size })
@@ -830,8 +845,10 @@ impl Leases {
                 let upload = UploadLease { key: key(j, l), target };
                 if l.chunked(target) { Authorized::FinishChunks { upload } } else { Authorized::UploadFinish { upload } }
             }
-            Route::HeldChunks { job, target, size, from, count } => Authorized::HeldChunks { file: file(&job, target, size)?, from, count },
-            Route::UploadChunk { job, target, size, index } => Authorized::UploadChunk { file: file(&job, target, size)?, index },
+            Route::HeldChunks { job, target, size, from, count } => {
+                Authorized::HeldChunks { file: file(&job, target, size, from.saturating_add(count).saturating_sub(1))?, from, count }
+            }
+            Route::UploadChunk { job, target, size, index } => Authorized::UploadChunk { file: file(&job, target, size, index)?, index },
             Route::Report { job: j, run } => {
                 let (j, l) = job(&j)?;
                 if !l.runs.contains_key(&run) {
@@ -970,7 +987,8 @@ impl Leases {
     /// is being checked, as `LINK_UPLOAD_COMMITTED` once it was accepted
     /// (unless the lease opens it again,
     /// [`allow_menu_first_read`](Self::allow_menu_first_read)), and
-    /// as `LINK_UPLOAD_OFFSET` when `len` is not the chunk's length. The chunk
+    /// as `LINK_UPLOAD_OFFSET` when `len` is not the chunk's length. Chunks
+    /// sent with different sizes for one file are not written side by side. The chunk
     /// is free again when the value is dropped, so drop it only once nothing
     /// more is written for it and the map says what became of it. Being
     /// admitted is no leave to write later: the caller takes the file's lock
@@ -978,9 +996,9 @@ impl Leases {
     pub fn admit_chunk(&self, file: &ChunkLease, index: u32, len: u64) -> Result<ChunkWrite, LinkError> {
         let per_worker = self.limits.per_worker;
         let up = &file.upload;
-        if crate::chunks::chunk_span(file.size, index).is_none_or(|(_, n)| n != len) {
+        let Some((at, _)) = file.size.span(index).filter(|&(_, n)| n == len) else {
             return Err(LinkError::new(ErrorKind::UploadOffset, format!("chunk {index} of {len} bytes")));
-        }
+        };
         let mut st = self.lock();
         let WorkerLeases { jobs, bytes: worker_bytes } = st.workers.get_mut(&up.key.worker).ok_or_else(unknown)?;
         let j = jobs.get_mut(&up.key.job).filter(|j| j.generation == up.key.generation).ok_or_else(unknown)?;
@@ -996,17 +1014,23 @@ impl Leases {
             },
             Phase::Failed => return Err(mismatch("the target is no longer open")),
         }
-        if t.writing.contains(&index) || t.writing.len() >= MAX_CHUNKS_IN_FLIGHT || (t.bytes != file.size && !t.writing.is_empty()) {
+        if t.writing.contains(&index) || t.writing.len() >= MAX_CHUNKS_IN_FLIGHT || (t.stated != Some(file.size) && !t.writing.is_empty()) {
             return Err(LinkError::new(ErrorKind::Busy, "the chunk, or as many as are taken at once, are being written"));
         }
-        // The file counts whole from its first chunk on.
+        // The file counts whole from its first chunk on, and one whose size
+        // comes later as far as its chunks reach.
+        let counts = match file.size {
+            FileSize::Known(size) => size,
+            FileSize::Open => t.bytes.max(at + len),
+        };
         let others = *worker_bytes - t.bytes;
-        if others.checked_add(file.size).is_none_or(|n| n > per_worker) {
+        if others.checked_add(counts).is_none_or(|n| n > per_worker) {
             return Err(LinkError::new(ErrorKind::UploadQuota, "the worker's upload budget"));
         }
-        *worker_bytes = others + file.size;
-        j.bytes = j.bytes - t.bytes + file.size;
-        t.bytes = file.size;
+        *worker_bytes = others + counts;
+        j.bytes = j.bytes - t.bytes + counts;
+        t.bytes = counts;
+        t.stated = Some(file.size);
         // Once nothing refuses the chunk any more.
         t.phase = Phase::Open;
         t.writing.insert(index);
@@ -1021,7 +1045,9 @@ impl Leases {
     /// 2. `lock` takes the core's own lock on the file, the one its writers
     ///    hold, and keeps it until the end;
     /// 3. the map is read under it and checked: `LINK_UPLOAD_INCOMPLETE` while
-    ///    a chunk is missing (no map, or one of another size, holds none),
+    ///    a chunk is missing (no map, or one of another size, holds none; one
+    ///    of a file whose size comes later is taken as
+    ///    [`stated`](ChunkMap::stated) for the finish's size),
     ///    `LINK_UPLOAD_MISMATCH` when the chunks do not give the finish's
     ///    BLAKE3;
     /// 4. the lease is checked once more and [`HeldFile::accept`] runs, under
@@ -1041,13 +1067,18 @@ impl Leases {
     pub fn accept_chunks<F: HeldFile>(&self, up: &UploadLease, fin: &UploadFinish, lock: impl FnOnce() -> Result<F, LinkError>) -> Result<(), LinkError> {
         let sealed = self.seal_chunks(up, fin)?;
         let file = lock()?;
-        let held = file.map()?.or_else(|| ChunkMap::new(0)).filter(|h| h.size() == fin.size);
-        match held.as_ref().and_then(ChunkMap::root) {
-            None => return Err(LinkError::new(ErrorKind::UploadIncomplete, "chunks of the file are missing")),
-            Some(root) if Some(root) != fin.blake3 => return Err(mismatch("the chunks do not give the finish's BLAKE3")),
-            Some(_) => {}
+        let size = FileSize::Known(fin.size);
+        let held = match file.map()? {
+            Some(map) => map.stated(size),
+            None => ChunkMap::of(size),
+        };
+        let Some((map, root)) = held.and_then(|map| map.root().map(|root| (map, root))) else {
+            return Err(LinkError::new(ErrorKind::UploadIncomplete, "chunks of the file are missing"));
+        };
+        if Some(root) != fin.blake3 {
+            return Err(mismatch("the chunks do not give the finish's BLAKE3"));
         }
-        self.commit(sealed, || file.accept())?.standing()
+        self.commit(sealed, || file.accept(&map))?.standing()
     }
 
     /// Close a chunked target to chunks until the seal is committed or dropped.
@@ -1242,7 +1273,15 @@ pub trait HeldFile {
     fn map(&self) -> Result<Option<ChunkMap>, LinkError>;
     /// Make it the accepted file: a rename, under the file's own lock and off
     /// the lease lock. A file accepted before is accepted again.
-    fn accept(self) -> Result<(), LinkError>;
+    ///
+    /// `whole` is the map it is accepted by, of the finish's size. When the map
+    /// kept is of a file whose size was still to come, `whole` is kept in its
+    /// place first. Then the file is cut to that size when it is longer, as one
+    /// may be of which chunks were sent before its size was known: whatever the
+    /// map kept says, since a crash may have come between the two. Both are
+    /// synced before the rename, and a crash anywhere leaves a file in progress
+    /// whose next finish is accepted.
+    fn accept(self, whole: &ChunkMap) -> Result<(), LinkError>;
 }
 
 impl Drop for ChunkWrite {
@@ -1856,7 +1895,7 @@ mod tests {
         assert!(!l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()), "the budget is the files' sum");
         grant(18432);
         assert!(l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()));
-        let chunk = |index, size| Route::UploadChunk { job: "read".into(), target: Target::Disc { run: 0, index }, size, index: 0 };
+        let chunk = |index, size| Route::UploadChunk { job: "read".into(), target: Target::Disc { run: 0, index }, size: FileSize::Known(size), index: 0 };
         assert!(l.authorize(W, chunk(0, 12288)).is_ok() && l.authorize(W, chunk(1, 6144)).is_ok());
         assert!(l.authorize(W, chunk(2, 6144)).is_err() && l.authorize(W, chunk(1, 6145)).is_err());
         assert!(l.authorize(W, Route::UploadFinish { job: "read".into(), target: Target::MenuPages { run: 0 } }).is_err());
@@ -1884,7 +1923,7 @@ mod tests {
 
         let kind = |r: Result<(), LinkError>| r.unwrap_err().kind();
         let target = |index| Target::Disc { run: 0, index };
-        let chunk = |size, index| Route::UploadChunk { job: "read".into(), target: target(0), size, index };
+        let chunk = |size, index| Route::UploadChunk { job: "read".into(), target: target(0), size: FileSize::Known(size), index };
         assert_eq!(kind(l.authorize(W, Route::UploadBlock { job: "read".into(), target: target(0), offset: 0 }).map(drop)), ErrorKind::LeaseUnknown);
         assert_eq!(kind(l.authorize(W, chunk(size + 1, 0)).map(drop)), ErrorKind::UploadQuota, "not the listed length");
         assert_eq!(kind(l.authorize("worker-b", chunk(size, 0)).map(drop)), ErrorKind::LeaseUnknown);
@@ -1902,7 +1941,7 @@ mod tests {
             fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
                 Ok(self.0.clone())
             }
-            fn accept(self) -> Result<(), LinkError> {
+            fn accept(self, _whole: &ChunkMap) -> Result<(), LinkError> {
                 self.1
             }
         }
@@ -1942,6 +1981,84 @@ mod tests {
         finish(&empty, &fin, None).unwrap();
         l.end(W, "read");
         assert_eq!(kind(l.admit_chunk(&file, 0, CHUNK).map(drop)), ErrorKind::LeaseUnknown);
+    }
+
+    /// The whole chunks of a title are taken before its size is known, within
+    /// its cap and no disc file's; they are not written beside chunks of a
+    /// size, and the title is accepted by the size its finish gives.
+    #[test]
+    fn a_title_takes_whole_chunks_before_its_size_is_known() {
+        use crate::chunks::CHUNK;
+        let cap = 4 * CHUNK + 9;
+        let mut optical = crate::checkin::tests::optical();
+        (optical.resume_reads, optical.menu_pages) = (true, false);
+        optical.readers[1].title_read = true;
+        let read = optical_spec(&format!(
+            r#"{{"kind":"disc_title_read","title_read":{{"titles":[{{"source":{{"kind":"playlist","number":1}},"clips":[1],"max_bytes":{cap}}}]}}}}"#
+        ));
+        let l = leases();
+        l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: cap });
+        assert!(l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()));
+        let kind = |r: Result<(), LinkError>| r.unwrap_err().kind();
+        let target = Target::Title { run: 0, index: 0 };
+        let chunk = |size, index| {
+            let route = Route::UploadChunk { job: "read".into(), target, size, index };
+            l.authorize(W, route).map(|a| match a {
+                Authorized::UploadChunk { file, .. } => file,
+                other => panic!("{other:?}"),
+            })
+        };
+        let ask = |count| l.authorize(W, Route::HeldChunks { job: "read".into(), target, size: FileSize::Open, from: 0, count }).map(drop);
+        ask(4).unwrap();
+        assert_eq!(kind(ask(5)), ErrorKind::UploadQuota, "a whole chunk past the cap");
+        assert_eq!(kind(chunk(FileSize::Open, 4).map(drop)), ErrorKind::UploadQuota);
+
+        let open = chunk(FileSize::Open, 3).unwrap();
+        assert_eq!(kind(l.admit_chunk(&open, 3, CHUNK - 1).map(drop)), ErrorKind::UploadOffset, "only whole chunks");
+        let first = l.admit_chunk(&open, 1, CHUNK).unwrap();
+        assert_eq!(l.upload_counts(W, "read").unwrap().bytes, 2 * CHUNK, "as far as its chunks reach");
+        let second = l.admit_chunk(&open, 3, CHUNK).unwrap();
+        assert_eq!(l.upload_counts(W, "read").unwrap().bytes, 4 * CHUNK);
+        let size = 3 * CHUNK + 5;
+        let sized = chunk(FileSize::Known(size), 3).unwrap();
+        assert_eq!(kind(l.admit_chunk(&sized, 3, 5).map(drop)), ErrorKind::Busy, "chunks of no size are being written");
+        drop((first, second));
+        drop(l.admit_chunk(&sized, 3, 5).unwrap());
+        assert_eq!(l.upload_counts(W, "read").unwrap().bytes, size);
+
+        /// Notes the map it is accepted by.
+        struct Held<'a>(ChunkMap, &'a std::cell::RefCell<Option<ChunkMap>>);
+        impl HeldFile for Held<'_> {
+            fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
+                Ok(Some(self.0.clone()))
+            }
+            fn accept(self, whole: &ChunkMap) -> Result<(), LinkError> {
+                *self.1.borrow_mut() = Some(whole.clone());
+                Ok(())
+            }
+        }
+        let Authorized::FinishChunks { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target }).unwrap() else { panic!() };
+        let (data, by) = (vec![5; 3 * CHUNK as usize], std::cell::RefCell::default());
+        let mut map = ChunkMap::open();
+        (0..4).for_each(|i| map.set(i, FileSize::Open.hash(i, &data[..CHUNK as usize])));
+        let finish = |size: u64| {
+            let blake3 = Some(crate::blake3_digest(&data));
+            l.accept_chunks(&upload, &UploadFinish { size, crc: 0, blake3 }, || Ok(Held(map.clone(), &by)))
+        };
+        assert_eq!(kind(finish(size)), ErrorKind::UploadIncomplete, "its last chunk is not there");
+        assert_eq!(kind(finish(cap + 1)), ErrorKind::UploadMismatch, "past the cap");
+        finish(3 * CHUNK).unwrap();
+        let by = by.into_inner().expect("accepted");
+        assert_eq!((by.size(), by.root()), (FileSize::Known(3 * CHUNK), Some(crate::blake3_digest(&data))), "without the chunk past its end");
+    }
+
+    /// A disc file's length is on the disc: its chunks always say it.
+    #[test]
+    fn a_disc_file_has_no_chunks_without_a_size() {
+        let length = FileLength::Exact(8 * crate::chunks::CHUNK);
+        assert!(!length.takes(FileSize::Open, 0));
+        assert!(length.takes(FileSize::Known(8 * crate::chunks::CHUNK), 0));
+        assert!(!FileLength::AtMost(u64::MAX).takes(FileSize::Open, 1 << 18), "past the largest file");
     }
 
     /// A key file is fetched only by the worker it was announced to, only
@@ -2388,7 +2505,9 @@ mod tests {
             l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: 5 });
             assert!(l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()));
             let Authorized::FinishChunks { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target }).unwrap() else { panic!() };
-            let Authorized::UploadChunk { file, .. } = l.authorize(W, Route::UploadChunk { job: "read".into(), target, size: 5, index: 0 }).unwrap() else {
+            let Authorized::UploadChunk { file, .. } =
+                l.authorize(W, Route::UploadChunk { job: "read".into(), target, size: FileSize::Known(5), index: 0 }).unwrap()
+            else {
                 panic!()
             };
             (upload, file)
@@ -2400,7 +2519,7 @@ mod tests {
             fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
                 Ok(Some(self.0.clone()))
             }
-            fn accept(self) -> Result<(), LinkError> {
+            fn accept(self, _whole: &ChunkMap) -> Result<(), LinkError> {
                 (self.1)()
             }
         }
@@ -2450,7 +2569,9 @@ mod tests {
         assert!(l.allow_menu_first_read(W, "read", 0, &read, &optical, &disc_ffmpeg()), "the same grant again");
         assert!(!l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()), "another grant of the run");
         let Authorized::FinishChunks { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target }).unwrap() else { panic!() };
-        let Authorized::UploadChunk { file, .. } = l.authorize(W, Route::UploadChunk { job: "read".into(), target, size: 5, index: 0 }).unwrap() else {
+        let Authorized::UploadChunk { file, .. } =
+            l.authorize(W, Route::UploadChunk { job: "read".into(), target, size: FileSize::Known(5), index: 0 }).unwrap()
+        else {
             panic!()
         };
         struct Held(ChunkMap);
@@ -2458,7 +2579,7 @@ mod tests {
             fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
                 Ok(Some(self.0.clone()))
             }
-            fn accept(self) -> Result<(), LinkError> {
+            fn accept(self, _whole: &ChunkMap) -> Result<(), LinkError> {
                 Ok(())
             }
         }
@@ -2583,7 +2704,7 @@ mod tests {
         l.grant(W, JobGrant { job: "read".into(), handle: String::new(), size: 0, output_budget: size + menu_pages_room(&optical) });
         assert!(l.allow_resumed_read(W, "read", 0, &read, &optical, &disc_ffmpeg()));
         let target = Target::MenuPages { run: 0 };
-        let chunk = Route::UploadChunk { job: "read".into(), target, size: 5, index: 0 };
+        let chunk = Route::UploadChunk { job: "read".into(), target, size: FileSize::Known(5), index: 0 };
         assert_eq!(refused(l.authorize(W, chunk)), ErrorKind::LeaseUnknown);
         assert!(l.authorize(W, Route::UploadBlock { job: "read".into(), target, offset: 0 }).is_ok());
         let Authorized::UploadFinish { upload } = l.authorize(W, Route::UploadFinish { job: "read".into(), target }).unwrap() else { panic!() };
@@ -2593,7 +2714,7 @@ mod tests {
         l.commit(sealed, || Ok(())).unwrap().standing().unwrap();
         // The file of the read is still sent in chunks.
         let file = Target::Disc { run: 0, index: 0 };
-        assert!(l.authorize(W, Route::UploadChunk { job: "read".into(), target: file, size, index: 0 }).is_ok());
+        assert!(l.authorize(W, Route::UploadChunk { job: "read".into(), target: file, size: FileSize::Known(size), index: 0 }).is_ok());
         assert_eq!(refused(l.authorize(W, Route::UploadBlock { job: "read".into(), target: file, offset: 0 })), ErrorKind::LeaseUnknown);
     }
 

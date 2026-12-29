@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use scryer_transcode_link::accept::{ChunkWrite, HeldFile};
-use scryer_transcode_link::chunks::{AcceptedFile, ChunkMap, Hash, ReadId, chunk_hash, chunk_span};
+use scryer_transcode_link::chunks::{AcceptedFile, ChunkMap, FileSize, Hash, ReadId};
 use scryer_transcode_link::{ErrorKind, LinkError, blake3_digest};
 
 /// What became of a chunk that was sent.
@@ -40,7 +40,6 @@ pub struct Locked<'a> {
     store: &'a ChunkStore,
     read: ReadId,
     index: u32,
-    size: u64,
     _turn: MutexGuard<'a, ()>,
 }
 
@@ -59,6 +58,20 @@ fn remove(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Cut the file at `path`, when there is one, to `size` bytes. It is longer
+/// only by chunks sent before its size was known.
+fn cut(path: &Path, size: u64) -> io::Result<()> {
+    let file = match OpenOptions::new().write(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    if file.metadata()?.len() > size {
+        file.set_len(size)?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Make the names in `dir` as they are now survive a crash.
@@ -91,12 +104,18 @@ impl ChunkStore {
         self.folder(read).join(format!("{index}.{kind}"))
     }
 
-    /// The chunks of file `index` that are held, when it is of this size.
-    /// Only a map that is not there, is no map or is of another size says
-    /// that none are; one that cannot be read is an error.
-    pub fn held(&self, read: ReadId, index: u32, size: u64) -> Result<Option<ChunkMap>, LinkError> {
+    /// The chunks of file `index` that are held, when it is of this size or
+    /// the size is not known on one side. Only a map that is not there, is no
+    /// map or is of another size says that none are; one that cannot be read
+    /// is an error.
+    pub fn held(&self, read: ReadId, index: u32, size: FileSize) -> Result<Option<ChunkMap>, LinkError> {
+        Ok(self.kept(read, index)?.and_then(|map| map.stated(size)))
+    }
+
+    /// The map of file `index` as it was last kept.
+    fn kept(&self, read: ReadId, index: u32) -> Result<Option<ChunkMap>, LinkError> {
         match fs::read(self.file(read, index, "map")) {
-            Ok(bytes) => Ok(ChunkMap::decode(&bytes).filter(|m| m.size() == size)),
+            Ok(bytes) => Ok(ChunkMap::decode(&bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(failed(e)),
         }
@@ -176,21 +195,24 @@ impl ChunkStore {
     /// it in the map. `admitted` is the chunk's leave to be written, which
     /// counts only if it still stands once the store's lock is held.
     #[allow(clippy::too_many_arguments)]
-    pub fn store(&self, admitted: &ChunkWrite, read: ReadId, index: u32, size: u64, chunk: u32, hash: Hash, data: &[u8]) -> Result<Stored, LinkError> {
+    pub fn store(&self, admitted: &ChunkWrite, read: ReadId, index: u32, size: FileSize, chunk: u32, hash: Hash, data: &[u8]) -> Result<Stored, LinkError> {
         let changed = || LinkError::new(ErrorKind::ChunkMismatch, format!("chunk {chunk} is not what its hash says"));
-        if chunk_hash(size, chunk, data) != Some(hash) {
+        if size.hash(chunk, data) != Some(hash) {
             return Err(changed());
         }
         let _turn = self.turn.lock().unwrap();
         admitted.stands()?;
-        let mut map = match self.held(read, index, size)? {
+        let kept = self.kept(read, index)?;
+        let mut stated_anew = kept.as_ref().is_some_and(|map| map.size() != size);
+        let mut map = match kept.and_then(|map| map.stated(size)) {
             Some(map) => map,
             None => {
                 // New, or of another size: the map goes before its bytes do.
                 for kind in ["map", "part", "done"] {
                     remove(&self.file(read, index, kind)).map_err(failed)?;
                 }
-                ChunkMap::new(size).ok_or_else(changed)?
+                stated_anew = false;
+                ChunkMap::of(size).ok_or_else(changed)?
             }
         };
         if map.get(chunk) == Some(hash) {
@@ -202,11 +224,13 @@ impl ChunkStore {
                 sync_names(&self.root)?;
             }
             self.reopen(read, index)?;
-            if map.get(chunk).is_some() {
+            // The map kept names neither the chunk nor, once it is of another
+            // size, what this one may overwrite.
+            if stated_anew || map.get(chunk).is_some() {
                 map.set(chunk, None);
                 self.keep(read, index, &map)?;
             }
-            let (offset, _) = chunk_span(size, chunk).ok_or(io::ErrorKind::InvalidInput)?;
+            let (offset, _) = size.span(chunk).ok_or(io::ErrorKind::InvalidInput)?;
             let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.file(read, index, "part"))?;
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(data)?;
@@ -214,7 +238,7 @@ impl ChunkStore {
             let mut back = vec![0; data.len()];
             f.seek(SeekFrom::Start(offset))?;
             f.read_exact(&mut back)?;
-            if chunk_hash(size, chunk, &back) != Some(hash) {
+            if size.hash(chunk, &back) != Some(hash) {
                 return Ok(false);
             }
             map.set(chunk, Some(hash));
@@ -228,8 +252,8 @@ impl ChunkStore {
     }
 
     /// File `index` for its finish, locked against every writer.
-    pub fn lock(&self, read: ReadId, index: u32, size: u64) -> Locked<'_> {
-        Locked { store: self, read, index, size, _turn: self.turn.lock().unwrap() }
+    pub fn lock(&self, read: ReadId, index: u32) -> Locked<'_> {
+        Locked { store: self, read, index, _turn: self.turn.lock().unwrap() }
     }
 
     /// An accepted file.
@@ -249,19 +273,25 @@ impl ChunkStore {
 
 impl HeldFile for Locked<'_> {
     fn map(&self) -> Result<Option<ChunkMap>, LinkError> {
-        self.store.held(self.read, self.index, self.size)
+        self.store.kept(self.read, self.index)
     }
 
     /// Its name says so, and it keeps its map. A crash that undoes the rename
     /// leaves a whole file in progress, whose next finish is accepted.
-    fn accept(self) -> Result<(), LinkError> {
+    fn accept(self, whole: &ChunkMap) -> Result<(), LinkError> {
+        let FileSize::Known(size) = whole.size() else { return Err(failed(io::ErrorKind::InvalidInput.into())) };
         let done = self.store.file(self.read, self.index, "done");
-        if self.size == 0 {
+        if size == 0 {
             // An empty file has no chunk that would have made it.
             fs::create_dir_all(self.store.folder(self.read)).map_err(failed)?;
             return File::create(done).map(drop).map_err(failed);
         }
-        match fs::rename(self.store.file(self.read, self.index, "part"), &done) {
+        if self.map()?.as_ref() != Some(whole) {
+            self.store.keep(self.read, self.index, whole).map_err(failed)?;
+        }
+        let part = self.store.file(self.read, self.index, "part");
+        cut(&part, size).map_err(failed)?;
+        match fs::rename(part, &done) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && done.exists() => Ok(()),
             r => r.map_err(failed),
         }
@@ -274,7 +304,7 @@ mod tests {
     use scryer_transcode_command::ReaderKind;
     use scryer_transcode_link::accept::{Authorized, JobGrant, Leases, UploadLimits};
     use scryer_transcode_link::api::{Route, Target};
-    use scryer_transcode_link::chunks::{CHUNK, FileDamage};
+    use scryer_transcode_link::chunks::{CHUNK, FileDamage, chunk_hash, chunk_span};
     use scryer_transcode_link::messages::UploadFinish;
 
     const W: &str = "worker-a";
@@ -286,13 +316,20 @@ mod tests {
         leases: Leases,
         read: ReadId,
         size: u64,
+        /// The file is a title, whose size comes with its finish. It may be
+        /// of `size` at most.
+        title: bool,
     }
 
     impl Core {
         fn new(tag: &str, size: u64) -> Self {
+            Self::of(tag, size, false)
+        }
+
+        fn of(tag: &str, size: u64, title: bool) -> Self {
             let dir = crate::fixture::temp(tag);
             let read = "00000000000000000000000000000001".parse().unwrap();
-            let core = Self { store: ChunkStore::open(dir.clone()).unwrap(), dir, leases: Leases::new(UploadLimits::default()), read, size };
+            let core = Self { store: ChunkStore::open(dir.clone()).unwrap(), dir, leases: Leases::new(UploadLimits::default()), read, size, title };
             core.run();
             core
         }
@@ -301,12 +338,14 @@ mod tests {
         fn run(&self) {
             self.leases.end(W, "job");
             self.leases.grant(W, JobGrant { job: "job".into(), handle: String::new(), size: 0, output_budget: self.size });
+            let titles = serde_json::json!({"kind": "disc_title_read", "title_read": {"titles": [{"source": {"kind": "playlist", "number": 1}, "clips": [1], "max_bytes": self.size}]}});
             let files = serde_json::json!({"kind": "disc_read", "disc_read": {"readers": ["free_mkv"], "files": [{"path": "BDMV/STREAM/00001.m2ts", "length": self.size}]}});
-            let spec = serde_json::from_value(files).unwrap();
+            let spec = serde_json::from_value(if self.title { titles } else { files }).unwrap();
+            let reader = serde_json::json!({"kind": "make_mkv", "ready": true, "missing": "none", "title_read": true});
             let optical = scryer_transcode_link::checkin::Optical {
                 resume_reads: true,
                 contract: scryer_transcode_link::checkin::OPTICAL_CONTRACT,
-                readers: vec![],
+                readers: vec![serde_json::from_value(reader).unwrap()],
                 drives: vec![],
                 menu_clips: false,
                 menu_pages: false,
@@ -324,11 +363,14 @@ mod tests {
         }
 
         fn target(&self) -> Target {
-            Target::Disc { run: 0, index: 0 }
+            match self.title {
+                true => Target::Title { run: 0, index: 0 },
+                false => Target::Disc { run: 0, index: 0 },
+            }
         }
 
         fn admit(&self, chunk: u32) -> ChunkWrite {
-            let route = Route::UploadChunk { job: "job".into(), target: self.target(), size: self.size, index: chunk };
+            let route = Route::UploadChunk { job: "job".into(), target: self.target(), size: FileSize::Known(self.size), index: chunk };
             let Authorized::UploadChunk { file, .. } = self.leases.authorize(W, route).unwrap() else { panic!() };
             self.leases.admit_chunk(&file, chunk, chunk_span(self.size, chunk).unwrap().1).unwrap()
         }
@@ -336,7 +378,7 @@ mod tests {
         fn write(&self, admitted: &ChunkWrite, file: &[u8], chunk: u32) -> Result<Stored, LinkError> {
             let (offset, len) = chunk_span(self.size, chunk).unwrap();
             let data = &file[offset as usize..(offset + len) as usize];
-            self.store.store(admitted, self.read, 0, self.size, chunk, chunk_hash(self.size, chunk, data).unwrap(), data)
+            self.store.store(admitted, self.read, 0, FileSize::Known(self.size), chunk, chunk_hash(self.size, chunk, data).unwrap(), data)
         }
 
         fn send(&self, file: &[u8], chunk: u32) -> Result<Stored, LinkError> {
@@ -349,11 +391,29 @@ mod tests {
                 panic!()
             };
             let fin = UploadFinish { size: self.size, crc: 0, blake3: Some(blake3_digest(file)) };
-            self.leases.accept_chunks(&upload, &fin, || Ok(lock(self.store.lock(self.read, 0, self.size))))
+            self.leases.accept_chunks(&upload, &fin, || Ok(lock(self.store.lock(self.read, 0))))
+        }
+
+        /// Send chunk `chunk` of title `file` as of a file of `size`.
+        fn send_as(&self, file: &[u8], size: FileSize, chunk: u32) -> Result<Stored, LinkError> {
+            let route = Route::UploadChunk { job: "job".into(), target: self.target(), size, index: chunk };
+            let Authorized::UploadChunk { file: lease, .. } = self.leases.authorize(W, route).unwrap() else { panic!() };
+            let (offset, len) = size.span(chunk).unwrap();
+            let data = &file[offset as usize..(offset + len) as usize];
+            let admitted = self.leases.admit_chunk(&lease, chunk, len).unwrap();
+            self.store.store(&admitted, self.read, 0, size, chunk, size.hash(chunk, data).unwrap(), data)
+        }
+
+        /// Finish title `file` by its own size.
+        fn finish_title(&self, file: &[u8]) -> Result<(), LinkError> {
+            let route = Route::UploadFinish { job: "job".into(), target: self.target() };
+            let Authorized::FinishChunks { upload } = self.leases.authorize(W, route).unwrap() else { panic!() };
+            let fin = UploadFinish { size: file.len() as u64, crc: 0, blake3: Some(blake3_digest(file)) };
+            self.leases.accept_chunks(&upload, &fin, || Ok(self.store.lock(self.read, 0)))
         }
 
         fn held(&self) -> Option<ChunkMap> {
-            self.store.held(self.read, 0, self.size).unwrap()
+            self.store.held(self.read, 0, FileSize::Known(self.size)).unwrap()
         }
 
         fn end(self) {
@@ -404,7 +464,7 @@ mod tests {
         let (old, new) = (vec![1; CHUNK as usize + 5], vec![2; CHUNK as usize + 5]);
         let mut c = Core::new("chunk-store", old.len() as u64);
         assert_eq!(c.send(&old, 1).unwrap(), Stored::Written);
-        let bad = c.store.store(&c.admit(0), c.read, 0, c.size, 0, [0; 32], &old[..CHUNK as usize]);
+        let bad = c.store.store(&c.admit(0), c.read, 0, FileSize::Known(c.size), 0, [0; 32], &old[..CHUNK as usize]);
         assert_eq!(bad.unwrap_err().kind(), ErrorKind::ChunkMismatch);
 
         c.store = ChunkStore::open(c.dir.clone()).unwrap();
@@ -425,11 +485,68 @@ mod tests {
         assert_eq!(c.finish(&new, |f| f).unwrap_err().kind(), ErrorKind::UploadMismatch);
         assert_eq!(c.send(&new, 0).unwrap(), Stored::Written);
         c.finish(&new, |f| f).unwrap();
-        assert!(c.store.held(c.read, 0, c.size + 1).unwrap().is_none());
+        assert!(c.store.held(c.read, 0, FileSize::Known(c.size + 1)).unwrap().is_none());
 
         c.store.forget(c.read).unwrap();
         assert!(c.held().is_none());
         c.end();
+    }
+
+    /// Whole chunks of a title are held before its size is known, by a store
+    /// opened again too; its last chunk settles the size, and the finish takes
+    /// it. The same bytes sent again change nothing; others open it again.
+    #[test]
+    fn a_title_is_kept_before_its_size_is_known() {
+        let title: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (1 + i / CHUNK * 31 + i % 13) as u8).collect();
+        let size = FileSize::Known(title.len() as u64);
+        let mut c = Core::of("chunk-open", 6 * CHUNK, true);
+        assert_eq!(c.send_as(&title, FileSize::Open, 0).unwrap(), Stored::Written);
+        c.store = ChunkStore::open(c.dir.clone()).unwrap();
+        c.run();
+        assert_eq!(c.send_as(&title, FileSize::Open, 0).unwrap(), Stored::Held);
+        assert_eq!(c.send_as(&title, FileSize::Open, 1).unwrap(), Stored::Written);
+        assert_eq!(c.finish_title(&title).unwrap_err().kind(), ErrorKind::UploadIncomplete);
+        assert_eq!(c.store.held(c.read, 0, size).unwrap().unwrap().held(), 2, "asked by the size it turned out to have");
+        assert_eq!(c.send_as(&title, size, 0).unwrap(), Stored::Held);
+        assert_eq!(c.send_as(&title, size, 2).unwrap(), Stored::Written);
+        c.finish_title(&title).unwrap();
+        assert_eq!(c.store.accepted(c.read, 0).unwrap(), title);
+
+        c.run();
+        assert_eq!(c.send_as(&title, FileSize::Open, 1).unwrap(), Stored::Held);
+        assert_eq!(c.store.accepted(c.read, 0).unwrap(), title, "still accepted");
+        let mut other = title.clone();
+        other[0] ^= 1;
+        assert_eq!(c.send_as(&other, FileSize::Open, 0).unwrap(), Stored::Written);
+        assert!(c.store.accepted(c.read, 0).is_err(), "in progress again");
+        assert_eq!(c.finish_title(&title).unwrap_err().kind(), ErrorKind::UploadIncomplete, "its last chunk went with its size");
+        assert_eq!(c.send_as(&other, size, 2).unwrap(), Stored::Written);
+        assert_eq!(c.finish_title(&title).unwrap_err().kind(), ErrorKind::UploadMismatch);
+        c.finish_title(&other).unwrap();
+        assert_eq!(c.store.accepted(c.read, 0).unwrap(), other);
+        c.end();
+    }
+
+    /// A title that ends with a whole chunk is finished without one that says
+    /// its size, and one shorter than what was sent of it is cut, also when a
+    /// crash came after its map was settled and before that.
+    #[test]
+    fn a_title_is_cut_to_the_size_it_turns_out_to_have() {
+        let long: Vec<u8> = (0..4 * CHUNK).map(|i| (1 + i / CHUNK * 31 + i % 13) as u8).collect();
+        let title = &long[..2 * CHUNK as usize];
+        for crashed in [false, true] {
+            let c = Core::of("chunk-cut", 6 * CHUNK, true);
+            for chunk in 0..4 {
+                assert_eq!(c.send_as(&long, FileSize::Open, chunk).unwrap(), Stored::Written);
+            }
+            if crashed {
+                let settled = c.store.held(c.read, 0, FileSize::Known(title.len() as u64)).unwrap().unwrap();
+                c.store.keep(c.read, 0, &settled).unwrap();
+            }
+            c.finish_title(title).unwrap();
+            assert_eq!(c.store.accepted(c.read, 0).unwrap(), title);
+            c.end();
+        }
     }
 
     /// A writer admitted under a lease that has ended changes nothing,
@@ -445,8 +562,8 @@ mod tests {
                 self.1.send(()).unwrap();
                 map
             }
-            fn accept(self) -> Result<(), LinkError> {
-                self.0.accept()
+            fn accept(self, whole: &ChunkMap) -> Result<(), LinkError> {
+                self.0.accept(whole)
             }
         }
         let (file, other) = (vec![1; CHUNK as usize + 5], vec![2; CHUNK as usize + 5]);
@@ -481,7 +598,7 @@ mod tests {
         let map = c.store.file(c.read, 0, "map");
         fs::rename(&map, c.dir.join("aside")).unwrap();
         fs::create_dir(&map).unwrap();
-        assert_eq!(c.store.held(c.read, 0, c.size).unwrap_err().kind(), ErrorKind::StoreFailed);
+        assert_eq!(c.store.held(c.read, 0, FileSize::Known(c.size)).unwrap_err().kind(), ErrorKind::StoreFailed);
         assert_eq!(c.send(&file, 0).unwrap_err().kind(), ErrorKind::StoreFailed);
         assert_eq!(c.finish(&file, |f| f).unwrap_err().kind(), ErrorKind::StoreFailed);
         assert_eq!(c.store.accepted(c.read, 0).unwrap(), file);

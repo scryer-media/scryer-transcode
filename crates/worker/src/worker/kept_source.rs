@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 
-use scryer_transcode_link::chunks::{CHUNK, ChunkMap, chunk_hash, chunk_span};
+use scryer_transcode_link::chunks::{CHUNK, ChunkMap};
 use scryer_transcode_link::kept::KeptSource;
 use tokio::sync::Semaphore;
 
@@ -102,10 +102,10 @@ impl KeptRead {
         let open = self.open.locked().clone().context("no pass has the kept read")?;
         let (file, map) = open.files.get(of.0).cloned().context("no such file")?;
         let read = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<u8>>> {
-            let (at, length) = chunk_span(map.size(), of.1).ok_or(std::io::ErrorKind::InvalidInput)?;
+            let (at, length) = map.size().span(of.1).ok_or(std::io::ErrorKind::InvalidInput)?;
             let mut data = vec![0; length.min(CHUNK) as usize];
             read_exact_at(&file, &mut data, at)?;
-            Ok(map.get(of.1).filter(|&hash| chunk_hash(map.size(), of.1, &data) == Some(hash)).map(|_| data))
+            Ok(map.get(of.1).filter(|&hash| map.size().hash(of.1, &data) == Some(hash)).map(|_| data))
         })
         .await?;
         let mut damaged = self.damaged.locked();

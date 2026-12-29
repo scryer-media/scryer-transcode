@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use scryer_transcode_command::{MAX_DISC_FILES, ReaderKind};
-use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, ChunkMap, FileDamage, ReadId, chunk_hash, chunk_span, max_map_bytes};
+use scryer_transcode_link::chunks::{AcceptedFile, CHUNK, ChunkMap, FileDamage, FileSize, ReadId, chunk_hash, chunk_span, max_map_bytes};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::evidence::{DiscEvidence, FileEvidence, FileFinding, ReaderWord, Reread};
 use scryer_transcode_optical::dvd_sectors::SECTOR;
@@ -804,7 +804,7 @@ impl KeptCopy {
                 Some(max) => there(read_bounded(&dir, &map_name(index), max as u64))?.and_then(|b| ChunkMap::decode(&b)),
                 None => None,
             };
-            match map.filter(|m| whole && m.whole() && m.size() == f.size) {
+            match map.filter(|m| whole && m.whole() && m.size() == FileSize::Known(f.size)) {
                 Some(map) => {
                     let (map, hashes_unverified) = (Arc::new(map), f.hashes_unverified);
                     files.insert(
@@ -893,7 +893,7 @@ impl KeptCopy {
     /// as the file takes to read.
     pub fn still_whole(dir: &Path, index: u32, map: &ChunkMap, stop: &CancellationToken) -> bool {
         let Ok((file, length)) = in_tree::open(dir, &data_name(index)) else { return false };
-        length == map.size() && hash_open(&file, length, stop).is_ok_and(|(found, _)| found == *map)
+        map.size() == FileSize::Known(length) && hash_open(&file, length, stop).is_ok_and(|(found, _)| found == *map)
     }
 
     /// Open a kept file for its upload.

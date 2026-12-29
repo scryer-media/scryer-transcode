@@ -26,7 +26,7 @@ pub mod titles;
 
 pub use events::{Activity, EventReceiver, EventSender, MAX_READER_FILES, Newest, events};
 pub use finished::{Finished, Watched};
-pub use image::ImageFault;
+pub use image::{ImageFault, placed};
 
 /// A file the disc's navigation lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +210,11 @@ pub trait ReaderAdapter: Send + Sync {
 
     /// How the tree shows that it is done with a file while it still copies.
     fn finished(&self) -> Finished;
+
+    /// The name in the tree of the image it writes of a disc of this format,
+    /// from the image's start on, before it takes the files out of that. `None`
+    /// when it writes the files themselves.
+    fn image(&self, format: DiscFormat) -> Option<&'static str>;
 
     /// Write the disc's file tree under `into`, emitting events, until done
     /// or `cancel` is cancelled.

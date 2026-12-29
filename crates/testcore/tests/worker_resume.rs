@@ -73,8 +73,8 @@ const SECOND_DATA: &[u8] = b"second stream";
 const THIRD: &str = "BDMV/STREAM/00003.m2ts";
 const THIRD_DATA: &[u8] = b"third stream";
 /// The read of a disc whose menu is to come first.
-const MENU_FIRST: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: true, hold: false });
-const DAY: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: false });
+const MENU_FIRST: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: true, hold: false, size_later: false });
+const DAY: Option<Resume> = Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: false, size_later: false });
 
 /// The first stream: three chunks and a short one, no two alike.
 fn first_data() -> Vec<u8> {
@@ -530,7 +530,7 @@ async fn a_lapsed_or_released_read_is_removed_and_nothing_beside_it() {
     rig.keeps_nothing().await;
     // Kept for a second after its pass.
     rig.core.refuse_chunked_finishes(Some(0));
-    let (report, _) = rig.run("two", Some(Resume { keep_secs: 1, menu_first: false, hold: false })).await;
+    let (report, _) = rig.run("two", Some(Resume { keep_secs: 1, menu_first: false, hold: false, size_later: false })).await;
     assert_eq!((report.end, rig.reads()), (PassEnd::PassUploadFailed, 2));
     rig.keeps_nothing().await;
     assert_eq!(fs::read(beside.join("a")).unwrap(), b"a");
@@ -1537,11 +1537,46 @@ async fn a_large_file_goes_up_while_its_reader_writes_it() {
     }
 }
 
+/// A DVD's files go up out of the image its reader writes: whole chunks of the
+/// file that is being written, and all of one that the image is past. None is
+/// accepted before the disc's check, and nothing is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dvd_goes_up_while_its_image_is_written() {
+    const SECTORS: usize = 17_000;
+    let titles = [&[(0, SECTORS as u32 - 1)][..], &[(SECTORS as u32, SECTORS as u32 + 199)]].map(|cells| menu_fixture::DvdTitle { cells, still: false });
+    let disc = menu_fixture::dvd_titles_disc(&titles, &menu_fixture::dvd_title_video(&[100; 172]), &[SECTORS, 200]);
+    let video: Vec<_> = disc.iter().filter(|(path, _)| path.ends_with(".VOB")).map(|(_, bytes)| bytes.clone()).collect();
+    let first = video[0].len() as u64;
+    let chunks = first.div_ceil(CHUNK) as u32;
+    // The image's file system takes less than a chunk before the first file.
+    for (tag, at, there) in [("dvd-within", 6 * CHUNK, 5), ("dvd-past", first + 100 * SECTOR as u64, chunks)] {
+        let (mut reader, pause) = (FakeReader::new(ReaderKind::MakeMkv), gate("disc.image"));
+        reader.faults = FakeFaults { image: true, paused: Some((at, pause.clone())), ..FakeFaults::default() };
+        let files: Vec<(&str, Vec<u8>)> = disc.iter().map(|(path, bytes)| (path.as_str(), bytes.clone())).collect();
+        let rig = Rig::disc(tag, vec![reader], &files, None).await;
+        rig.push("read", DAY).await;
+        reached(&pause).await;
+        let early = rig.stored(there as usize).await;
+        let expected: Vec<_> = (0..there).map(|chunk| (0, chunk, Some(Stored::Written))).collect();
+        assert_eq!(sent(&early), expected, "{tag}");
+        assert_eq!(rig.said(2), [None, None], "{tag}: accepted before its check");
+        pause.open.notify_one();
+        let (report, uploads) = rig.report("read").await;
+        assert_eq!((report.end, rig.reads()), (PassEnd::PassDone, 1), "{tag}: {}", report.detail);
+        let whole: Vec<_> = (0..).zip(&video).map(|(index, bytes)| (Target::Disc { run: 1, index }, bytes.clone())).collect();
+        assert!(uploads == whole, "{tag}: other bytes than the disc's");
+        let later = sent(&rig.core.take_chunks_seen());
+        assert!(later.iter().all(|(file, chunk, _)| (*file, *chunk) >= (0, there)), "{tag}: {later:?}");
+        rig.keeps_nothing().await;
+        rig.end().await;
+    }
+}
+
 /// A read that stays with the worker sends nothing, however large its files.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_of_a_read_that_stays_is_sent_ahead() {
     let (rig, pause) = large_rig("ahead-stays", false).await;
-    rig.push("read", Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: true })).await;
+    rig.push("read", Some(Resume { keep_secs: 24 * 3600, menu_first: false, hold: true, size_later: false })).await;
     reached(&pause).await;
     pause.open.notify_one();
     let (report, uploads) = rig.report("read").await;

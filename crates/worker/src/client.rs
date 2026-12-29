@@ -13,7 +13,7 @@ use scryer_transcode_link::api::{
     CRC_HEADER, KEEP_FROM_HEADER, MAX_JSON_BODY, MAX_READ, REASON_HEADER, RECEIVED_HEADER, Route, Target, UPLOAD_BLOCK, crc_header_value, parse_crc_header,
     parse_keep_from_header, parse_reason_header, parse_received_header,
 };
-use scryer_transcode_link::chunks::{CHUNK, CHUNK_HASH_HEADER, ChunkMap, Hash, MAX_WINDOW, MAX_WINDOW_BYTES, chunk_hash, chunk_span, hash_header_value};
+use scryer_transcode_link::chunks::{CHUNK, CHUNK_HASH_HEADER, ChunkMap, FileSize, Hash, MAX_WINDOW, MAX_WINDOW_BYTES, hash_header_value};
 use scryer_transcode_link::crc64;
 use scryer_transcode_link::error::{ErrorKind, LinkError};
 use scryer_transcode_link::messages::UploadFinish;
@@ -804,11 +804,12 @@ impl Links {
         stop: &CancellationToken,
         limit: Duration,
     ) -> Result<(), UploadError> {
-        let size = kept.size();
+        // What is kept is a whole file, whose size is known.
+        let FileSize::Known(size) = kept.size() else { return Err(UploadError { sending: Sending::Ask(0), error: SendError::Internal }) };
         let failed = |error| UploadError { sending: Sending::Finish(size), error };
         let blake3 = Some(kept.root().ok_or(failed(SendError::Damaged))?);
         for round in 0..ASKS {
-            let missing = kept.missing_from(&self.held_chunks(job, target, size, stop, limit).await?);
+            let missing = kept.missing_from(&self.held_chunks(job, target, kept.size(), kept.chunks(), stop, limit).await?);
             if round == 0 {
                 tally.held += u64::from(kept.chunks()) - missing.len() as u64;
             }
@@ -842,12 +843,21 @@ impl Links {
         Err(failed(SendError::Refused(Refusal { status: 409, reason: Some(ErrorKind::UploadIncomplete) })))
     }
 
-    /// Which chunks of `target` the core holds verified, and their hashes.
-    pub(crate) async fn held_chunks(&self, job: &str, target: Target, size: u64, stop: &CancellationToken, limit: Duration) -> Result<ChunkMap, UploadError> {
-        let mut held = ChunkMap::new(size).ok_or(UploadError { sending: Sending::Ask(0), error: SendError::Internal })?;
+    /// Which of the first `chunks` chunks of `target` the core holds verified,
+    /// and their hashes.
+    pub(crate) async fn held_chunks(
+        &self,
+        job: &str,
+        target: Target,
+        size: FileSize,
+        chunks: u32,
+        stop: &CancellationToken,
+        limit: Duration,
+    ) -> Result<ChunkMap, UploadError> {
+        let mut held = ChunkMap::of(size).ok_or(UploadError { sending: Sending::Ask(0), error: SendError::Internal })?;
         let mut from = 0;
-        while from < held.chunks() {
-            let count = MAX_WINDOW.min(held.chunks() - from);
+        while from < chunks {
+            let count = MAX_WINDOW.min(chunks - from);
             let route = Route::HeldChunks { job: job.into(), target, size, from, count };
             let failed = |error| UploadError { sending: Sending::Ask(from), error };
             let body = Link::resend(
@@ -888,11 +898,11 @@ impl Links {
     ) -> Result<u64, UploadError> {
         let size = kept.size();
         let failed = |error| UploadError::block(u64::from(index) * CHUNK, error);
-        let ((offset, len), hash) = chunk_span(size, index).zip(kept.get(index)).ok_or(failed(SendError::Internal))?;
+        let ((offset, len), hash) = size.span(index).zip(kept.get(index)).ok_or(failed(SendError::Internal))?;
         let data = tokio::task::spawn_blocking(move || {
             let mut buf = vec![0; len as usize];
             read_exact_at(&file, &mut buf, offset)?;
-            std::io::Result::Ok((chunk_hash(size, index, &buf) == Some(hash)).then_some(buf))
+            std::io::Result::Ok((size.hash(index, &buf) == Some(hash)).then_some(buf))
         })
         .await
         .map_err(|_| failed(SendError::Internal))?
@@ -908,7 +918,7 @@ impl Links {
         &self,
         job: &str,
         target: Target,
-        size: u64,
+        size: FileSize,
         index: u32,
         hash: Hash,
         data: Bytes,

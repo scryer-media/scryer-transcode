@@ -20,7 +20,8 @@ use scryer_transcode_link::navigation_fault::{NavigationFault, NavigationFaultKi
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::reader::{Copied, Copy, DriveTarget, FileResult, Finished, ReaderAdapter, ReaderEvent, Suspect};
+use crate::reader::image::{IMAGE, Stopped, unpack};
+use crate::reader::{Copied, Copy, DriveTarget, FileResult, Finished, ListedFile, ReaderAdapter, ReaderEvent, Suspect};
 use crate::volume::Tree;
 use crate::{DiscFolder, DriveBackend, Unread};
 
@@ -251,6 +252,10 @@ pub struct FakeFaults {
     /// Write every file name in lower case, as MakeMKV does, its folders
     /// as they are, and name the files so in its events and results.
     pub lower_case: bool,
+    /// Write one image of the disc and then take the files out of it, as
+    /// MakeMKV does with a DVD. `paused` is then of the image, by what is
+    /// written of it; no other fault is.
+    pub image: bool,
 }
 
 /// The fake reader rings `reached` before copying `path`, then waits for
@@ -314,6 +319,10 @@ impl ReaderAdapter for FakeReader {
         if self.faults.in_place { Finished::NextStarted } else { Finished::Renamed }
     }
 
+    fn image(&self, _format: DiscFormat) -> Option<&'static str> {
+        self.faults.image.then_some(IMAGE)
+    }
+
     fn copy(&self, drive: &DriveTarget, into: &Path, events: crate::reader::EventSender, cancel: CancellationToken) -> Copy {
         let run = self.runs.fetch_add(1, Ordering::SeqCst);
         let faults = usize::try_from(run).ok().and_then(|run| self.script.get(run)).unwrap_or(&self.faults).clone();
@@ -330,6 +339,11 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
     let mut files = tokio::task::spawn_blocking(move || walk(&tree)).await.map_err(|_| PassEnd::PassWorkerError)??;
     files.sort_by_key(|(path, _)| faults.order.iter().position(|first| first == path).unwrap_or(faults.order.len()));
     let total = files.iter().map(|(_, length)| length).sum::<u64>();
+    if faults.image {
+        let on = tokio::runtime::Handle::current();
+        let copied = tokio::task::spawn_blocking(move || copy_image(&root, &into, files, faults.paused, &events, &cancel, &on));
+        return copied.await.map_err(|_| PassEnd::PassWorkerError)?;
+    }
     let mut done = 0;
     let mut results = Vec::new();
     let mut rewrite = None;
@@ -391,18 +405,7 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
             let paused = Cell::new(paused);
             write(&source, &target, length, damaged, &stop, &|n| {
                 sink.send(ReaderEvent::Progress { bytes_done: base + n, bytes_total: total });
-                match paused.take() {
-                    Some((at, gate)) if n >= at => {
-                        gate.reached.notify_one();
-                        on.block_on(async {
-                            tokio::select! {
-                                () = stop.cancelled() => {}
-                                () = gate.open.notified() => {}
-                            }
-                        });
-                    }
-                    later => paused.set(later),
-                }
+                pause(&paused, n, &stop, &on);
             })?;
             if wrong || altered {
                 first_byte(&source, &target, |b| !b).map_err(|_| PassEnd::PassReaderFailed)?;
@@ -433,6 +436,59 @@ async fn copy_tree(root: PathBuf, into: PathBuf, faults: FakeFaults, events: cra
         first_byte(&source, &target, |b| b).map_err(|_| PassEnd::PassReaderFailed)?;
     }
     Ok(Copied { end: PassEnd::PassDone, files: results, hashes_unverified: false, said: String::new(), cause: None })
+}
+
+/// Wait at the gate `paused` has once `n` bytes are written.
+fn pause(paused: &Cell<Option<(u64, FakeGate)>>, n: u64, stop: &CancellationToken, on: &tokio::runtime::Handle) {
+    match paused.take() {
+        Some((at, gate)) if n >= at => {
+            gate.reached.notify_one();
+            on.block_on(async {
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = gate.open.notified() => {}
+                }
+            });
+        }
+        later => paused.set(later),
+    }
+}
+
+/// Write the disc's `files` as one image, from its start on, and take them
+/// out of it.
+fn copy_image(
+    root: &Path,
+    into: &Path,
+    files: Vec<(String, u64)>,
+    paused: Option<(u64, FakeGate)>,
+    events: &crate::reader::EventSender,
+    stop: &CancellationToken,
+    on: &tokio::runtime::Handle,
+) -> Result<Copied, PassEnd> {
+    let failed = |_| PassEnd::PassReaderFailed;
+    let bytes_total = files.iter().map(|(_, length)| length).sum::<u64>();
+    let bytes: Vec<_> = files.iter().map(|(path, _)| fs::read(root.join(path)).map(|b| (path.as_str(), b))).collect::<Result<_, _>>().map_err(failed)?;
+    let disc = crate::iso_fixture::iso(&bytes);
+    drop(bytes);
+    let (image, paused, mut written) = (into.join(IMAGE), Cell::new(paused), 0);
+    fs::create_dir_all(into).map_err(failed)?;
+    let mut output = fs::File::create_new(&image).map_err(failed)?;
+    for part in disc.chunks(128 * 1024) {
+        if stop.is_cancelled() {
+            return Err(PassEnd::PassCancelled);
+        }
+        output.write_all(part).map_err(failed)?;
+        written += part.len() as u64;
+        events.send(ReaderEvent::Progress { bytes_done: written.min(bytes_total), bytes_total });
+        pause(&paused, written, stop, on);
+    }
+    drop(output);
+    let listed: Vec<_> = files.into_iter().map(|(path, length)| ListedFile { path, length }).collect();
+    let files = unpack(&image, into, &listed, |_, _| {}, || stop.is_cancelled()).map_err(|stopped| match stopped {
+        Stopped::Cancelled => PassEnd::PassCancelled,
+        Stopped::Fault(_) => PassEnd::PassReaderFailed,
+    })?;
+    Ok(Copied { end: PassEnd::PassDone, files, hashes_unverified: false, said: String::new(), cause: None })
 }
 
 /// Every file of the disc's tree, in path order, as a reader that walks

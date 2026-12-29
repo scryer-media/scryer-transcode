@@ -16,6 +16,11 @@
 //! title sent is listed unreadable in an unknown range, as a MakeMKV
 //! backup's files are: Scryer holds it until someone looks.
 //!
+//! When the core takes chunks of a title before its size is known, its whole
+//! chunks go up while MakeMKV still writes it ([`super::ahead`]). They say
+//! nothing of the title: one that then is too large or fails is not sent, and
+//! what the core has of it is a file nobody finished.
+//!
 //! With a pass whose read is kept ([`super::reading`]), the titles kept go up
 //! first; nothing is scanned when that was all of them, and only the others
 //! are read. A title is kept from the moment its MKV is whole until the core
@@ -32,6 +37,7 @@ use scryer_transcode_optical::Unread;
 use scryer_transcode_optical::reader::titles::{Scan, TitleEnd, TitleReader};
 use scryer_transcode_optical::reader::{DriveTarget, PRE_COPY_STALL, ReaderEvent, events};
 
+use super::ahead::{Ahead, Ring};
 use super::in_tree;
 use super::kept::{Damage, KeptFile};
 use super::reading::{KeptUnsent, NotRead, Reading, Unsent as NotSent};
@@ -416,6 +422,10 @@ impl Worker {
         report: &mut PassReport,
     ) -> Result<Result<u64, TitleOutcome>, PassEnd> {
         let (events, mut received) = events();
+        let ahead = reading.as_ref().filter(|r| r.sends_open()).and_then(|r| {
+            let name = scan.names.get(&title)?.clone();
+            Some((Ahead::of_title(index, name, max_bytes, into.to_path_buf(), r.ahead()), Ring::Events(received.activity())))
+        });
         let (reader, target, scan, folder) = (p.reader.clone(), p.target.clone(), scan.clone(), into.to_path_buf());
         let ends = (progress.last == Some(index)).then(|| (h.reader.clone(), received.newest()));
         let (before, total) = (progress.before, progress.total);
@@ -435,10 +445,23 @@ impl Worker {
         let supervised =
             self.supervise_work(h, "the title read", work, &abort, Some(PRE_COPY_STALL), move || [d.load(Ordering::Relaxed), w.load(Ordering::Relaxed)]);
         tokio::pin!(supervised);
-        let copy = loop {
-            tokio::select! {
-                copy = &mut supervised => break copy?,
-                Some(event) = received.recv() => self.on_title_event(h, event, &done, &preparing, progress),
+        let copy = {
+            let streamed = async {
+                match ahead {
+                    Some((ahead, ring)) => self.send_ahead(h, run, ahead, ring).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(streamed);
+            // Sending ahead never ends by itself. Dropped with the reader's
+            // end, wherever it is, it leaves the core chunks of a title that
+            // is still to be finished.
+            loop {
+                tokio::select! {
+                    copy = &mut supervised => break copy?,
+                    Some(event) = received.recv() => self.on_title_event(h, event, &done, &preparing, progress),
+                    never = &mut streamed => match never {},
+                }
             }
         };
         while let Some(event) = received.try_recv() {

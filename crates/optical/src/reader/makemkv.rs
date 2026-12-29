@@ -68,7 +68,7 @@ use tokio_util::sync::CancellationToken;
 use crate::menu_clips::{FetchEnd, ImageExit};
 
 use super::child::{Ran, Recording, reader_command, run};
-use super::image::{self, ImageFault, Stopped};
+use super::image::{self, IMAGE, ImageFault, Stopped};
 use super::{
     Cause, Copied, Copy, DriveTarget, EventSender, FileResult, Finished, ListedFile, MAX_READER_FILES, ReaderAdapter, ReaderEvent, Suspect, format_of,
 };
@@ -146,10 +146,6 @@ const DRV_FIELDS: usize = 7;
 /// The arguments of the drive listing. `disc:9999` names no drive, so
 /// MakeMKV lists the drives and opens none.
 const LISTING_ARGS: [&str; 4] = ["-r", "--cache=1", "info", "disc:9999"];
-
-/// The image of a DVD, in the folder its files are unpacked into. No file of
-/// a disc's own has this name there: those lie under `VIDEO_TS`.
-const IMAGE: &str = "disc.image";
 
 /// Of a DVD's read, the share its unpacking is counted as: one part in this
 /// many, so that work shows as progress too.
@@ -364,6 +360,13 @@ impl ReaderAdapter for MakeMkv {
     /// and a file can have its full length before its bytes are right.
     fn finished(&self) -> Finished {
         Finished::NextStarted
+    }
+
+    fn image(&self, format: DiscFormat) -> Option<&'static str> {
+        match format {
+            DiscFormat::Dvd => Some(IMAGE),
+            DiscFormat::BluRay | DiscFormat::Uhd | DiscFormat::Unknown => None,
+        }
     }
 
     fn copy(&self, drive: &DriveTarget, into: &Path, events: EventSender, cancel: CancellationToken) -> Copy {

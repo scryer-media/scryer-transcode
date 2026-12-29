@@ -18,12 +18,13 @@
 //! The title video of a DVD is not sent before its sectors were looked at
 //! ([`super::read`]), and not while a failed check of it waits for the one more
 //! read that may mend it: the core takes one version of a file from a pass. So
-//! nothing of it arrives there while the disc is read, and the look is told as
+//! none of it is accepted there while the disc is read, and the look is told as
 //! it goes ([`super::reader_progress`]).
 //!
-//! The large files of any other disc go up in parts while the reader still
-//! writes them ([`super::ahead`]). What is said here of sending a file is of
-//! sending it whole, which finds those parts with the core.
+//! The large files of a disc, and a title when the core takes one whose size
+//! comes later, go up in parts while the reader still writes them
+//! ([`super::ahead`]). What is said here of sending a file is of sending it
+//! whole, which finds those parts with the core.
 //!
 //! A read that stays with this worker ([`Resume::hold`]) goes the same way but
 //! that nothing is sent: a file counts as accepted once it is kept, every
@@ -99,6 +100,8 @@ pub(super) struct Reading {
     /// An accepted file's data goes at once: the files are read one by one.
     one_by_one: bool,
     menu_first: bool,
+    /// The core takes chunks of a title before its size is known.
+    size_later: bool,
     /// The read stays here: nothing of it is sent.
     hold: bool,
     /// Of a DVD read whole: the listed files its titles play. Empty for any
@@ -120,6 +123,11 @@ impl Reading {
     /// The read stays with this worker: its files are not removed.
     pub fn stays(&self) -> bool {
         self.hold
+    }
+
+    /// A title goes up while its reader still writes it.
+    pub fn sends_open(&self) -> bool {
+        self.size_later && !self.hold
     }
 
     /// Where to count what is sent of files before they are finished.
@@ -380,6 +388,7 @@ impl Worker {
             read: false,
             one_by_one: spec.title_read.is_some() || spec.range_read.is_some(),
             menu_first: resume.menu_first,
+            size_later: resume.size_later,
             hold: resume.hold,
             title_video,
         });

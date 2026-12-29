@@ -79,7 +79,8 @@
 //! the same hash is answered at once and not written.
 //!
 //! Nothing is held of a file when it has no map, when its map does not decode,
-//! and when the map is of another `size`; the next chunk then starts it anew.
+//! and when the map is of another `size`, but for a file whose size comes later
+//! (next section); the next chunk then starts it anew.
 //! A map that cannot be read for any other reason says nothing about the file:
 //! the request is refused, and nothing of the file is removed or replaced.
 //!
@@ -89,6 +90,49 @@
 //! ended, and when the core still answers so then, reports the code and keeps
 //! the read for the next run. `LINK_BUSY`, 408, 429 and every 5xx status mean "send it
 //! again", which a full disk is not.
+//!
+//! # A file whose size comes later
+//!
+//! The reader of a title writes an MKV whose length nobody knows before it
+//! ends. With [`Resume::size_later`] the worker sends the whole chunks of such
+//! a file while it is written, with `size=open` ([`FileSize::Open`]) in place
+//! of a number. The size is settled when the reader has ended: the worker then
+//! asks and sends with the number, as for any other file, and its finish says
+//! it.
+//!
+//! This is sound because the hash of a whole chunk is the same in every file
+//! longer than one chunk: the tree above it changes with the file's length, its
+//! own subtree and place do not. So
+//!
+//! - an open file takes only whole chunks, hashed as chunks of a longer file.
+//!   They are checked, written, read back and mapped as any other;
+//! - its map ([`ChunkMap::open`]) has no root and is never whole, so nothing
+//!   accepts the file before its size is said;
+//! - [`ChunkMap::stated`] turns the map of an open file into the map of a file
+//!   of a size, and back. It keeps the chunks that are whole in both, and drops
+//!   a last, shorter one and what is past the end. Of a file of one chunk or
+//!   less it keeps none: that chunk's hash is the file's own BLAKE3.
+//!
+//! A question changes nothing: it is answered from the map as `stated` for the
+//! size asked about. The size a file is held under changes when a chunk is
+//! written, and before it is: the core keeps the map as stated for the chunk's
+//! size first, so the map on its disk never names bytes that chunk overwrites.
+//! It changes too when the file is accepted ([`HeldFile::accept`]): that keeps
+//! the settled map, and cuts the file to its size, since a longer one may have
+//! been there. A chunk that is held already changes nothing, so asking about an
+//! accepted title as an open file, or sending it the same chunks, leaves it
+//! accepted.
+//!
+//! No size stated is no size unbounded: a chunk of an open title ends within
+//! the title's cap and [`MAX_CHUNKED_FILE`], and the finish is held to the cap
+//! as before. Neither end sets room aside for a cap: the map grows to the last
+//! chunk held, and a file counts toward the worker's budget as far as its
+//! chunks reach.
+//!
+//! An older worker passes `size_later` by and an older core does not ask for
+//! it; the title then goes up once its reader has ended.
+//!
+//! [`HeldFile::accept`]: crate::accept::HeldFile::accept
 //!
 //! # Who may change a file
 //!
@@ -267,6 +311,14 @@ pub struct Resume {
     /// built before it would send the files.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
+    /// The core takes the whole chunks of a title while its reader still writes
+    /// it, before anyone knows its size ("A file whose size comes later").
+    /// Only for a `disc_title_read`. Absent, so false, from a core built before
+    /// it, which would refuse them: the worker then sends a title once its
+    /// reader has ended. A worker built before it passes over it and does the
+    /// same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub size_later: bool,
 }
 
 impl Resume {
@@ -277,6 +329,7 @@ impl Resume {
             && (!self.menu_first || spec.kind == PassKind::DiscRead)
             && (!self.hold || matches!(spec.kind, PassKind::DiscRead | PassKind::DiscRangeRead))
             && !(self.menu_first && self.hold)
+            && (!self.size_later || spec.kind == PassKind::DiscTitleRead)
     }
 }
 
@@ -466,10 +519,61 @@ pub fn chunk_hash(size: u64, index: u32, data: &[u8]) -> Option<Hash> {
     Some(h.finalize_non_root())
 }
 
+/// The size of a file sent in chunks, as a request about them states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSize {
+    /// This many bytes.
+    Known(u64),
+    /// Not known yet: its reader still writes it. Only whole chunks of it are
+    /// sent ("A file whose size comes later").
+    Open,
+}
+
+/// How [`FileSize::Open`] is spelt in a request.
+pub(crate) const OPEN: &str = "open";
+
+impl fmt::Display for FileSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(size) => size.fmt(f),
+            Self::Open => f.write_str(OPEN),
+        }
+    }
+}
+
+impl FileSize {
+    /// The size the hashes of the file's chunks are taken for. That of an
+    /// open file is any past one chunk: its whole chunks hash the same in all
+    /// of them.
+    fn hashed_as(self) -> u64 {
+        match self {
+            Self::Known(size) => size,
+            Self::Open => MAX_CHUNKED_FILE,
+        }
+    }
+
+    /// How many chunks the file has, or may have; `None` past
+    /// [`MAX_CHUNKED_FILE`].
+    pub fn chunks(self) -> Option<u32> {
+        chunk_count(self.hashed_as())
+    }
+
+    /// [`chunk_span`]; every chunk of an open file is a whole one.
+    pub fn span(self, index: u32) -> Option<(u64, u64)> {
+        chunk_span(self.hashed_as(), index)
+    }
+
+    /// [`chunk_hash`]; of an open file, as a chunk of one longer than it.
+    pub fn hash(self, index: u32, data: &[u8]) -> Option<Hash> {
+        chunk_hash(self.hashed_as(), index, data)
+    }
+}
+
 /// Which chunks of a file are held, and their hashes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChunkMap {
-    size: u64,
+    size: FileSize,
+    /// One for each chunk; of an open file, up to the last one held.
     hashes: Vec<Option<Hash>>,
     held: u32,
 }
@@ -480,14 +584,17 @@ impl fmt::Debug for ChunkMap {
     }
 }
 
-/// The first bytes of [`ChunkMap::encode`].
+/// The first bytes of [`ChunkMap::encode`], of a file of a known size and of
+/// an open one. One that does not know the second takes it for no map.
 const MAP_MAGIC: &[u8; 8] = b"stchunk1";
-/// Magic and size before the window, BLAKE3 of all of it after.
+const OPEN_MAGIC: &[u8; 8] = b"stchunko";
+/// Magic and size (of an open file, the count of chunks) before the window,
+/// BLAKE3 of all of it after.
 const MAP_HEAD: usize = 16;
 const MAP_SEAL: usize = 32;
 
-/// The largest [`ChunkMap::encode`] of a file of `size` bytes; `None` past
-/// [`MAX_CHUNKED_FILE`].
+/// The largest [`ChunkMap::encode`] of a file of `size` bytes, and of an open
+/// file no longer than that; `None` past [`MAX_CHUNKED_FILE`].
 pub fn max_map_bytes(size: u64) -> Option<usize> {
     let n = chunk_count(size)? as usize;
     Some(MAP_HEAD + n.div_ceil(8) + n * 32 + MAP_SEAL)
@@ -497,14 +604,49 @@ impl ChunkMap {
     /// No chunk held of a file of `size` bytes; `None` past
     /// [`MAX_CHUNKED_FILE`].
     pub fn new(size: u64) -> Option<Self> {
-        Some(Self { size, hashes: vec![None; chunk_count(size)? as usize], held: 0 })
+        Some(Self { size: FileSize::Known(size), hashes: vec![None; chunk_count(size)? as usize], held: 0 })
     }
 
-    pub fn size(&self) -> u64 {
+    /// No chunk held of a file whose size comes later. It takes no room for
+    /// chunks it does not hold.
+    pub fn open() -> Self {
+        Self { size: FileSize::Open, hashes: Vec::new(), held: 0 }
+    }
+
+    /// No chunk held of a file of `size`; `None` past [`MAX_CHUNKED_FILE`].
+    pub fn of(size: FileSize) -> Option<Self> {
+        match size {
+            FileSize::Known(size) => Self::new(size),
+            FileSize::Open => Some(Self::open()),
+        }
+    }
+
+    pub fn size(&self) -> FileSize {
         self.size
     }
 
-    /// How many chunks the file has.
+    /// What this holds of the file when its size is `size`: all of it when that
+    /// is this map's own, and between an open file and one of a known size the
+    /// chunks that are whole in both. `None` between two known sizes, which are
+    /// two files, and past [`MAX_CHUNKED_FILE`].
+    pub fn stated(self, size: FileSize) -> Option<Self> {
+        if self.size == size {
+            return Some(self);
+        }
+        let known = match (self.size, size) {
+            (FileSize::Known(known), FileSize::Open) | (FileSize::Open, FileSize::Known(known)) => known,
+            (FileSize::Known(_), FileSize::Known(_)) | (FileSize::Open, FileSize::Open) => return None,
+        };
+        let mut stated = Self::of(size)?;
+        // The hash of a file's only chunk is the file's own.
+        let whole = if known > CHUNK { known / CHUNK } else { 0 };
+        for (index, hash) in (0..).zip(self.hashes).take_while(|(index, _)| u64::from(*index) < whole) {
+            stated.set(index, hash);
+        }
+        Some(stated)
+    }
+
+    /// How many chunks the file has; of an open one, up to the last one held.
     pub fn chunks(&self) -> u32 {
         self.hashes.len() as u32
     }
@@ -514,9 +656,12 @@ impl ChunkMap {
         self.held
     }
 
-    /// Whether every chunk is held.
+    /// Whether every chunk is held. Never of an open file.
     pub fn whole(&self) -> bool {
-        self.held == self.chunks()
+        match self.size {
+            FileSize::Known(_) => self.held == self.chunks(),
+            FileSize::Open => false,
+        }
     }
 
     /// The hash of chunk `index`, when it is held.
@@ -527,10 +672,17 @@ impl ChunkMap {
     /// Note chunk `index` as held with `hash`, or as not held. An index past
     /// the file changes nothing.
     pub fn set(&mut self, index: u32, hash: Option<Hash>) {
+        let open = self.size == FileSize::Open;
+        if open && hash.is_some() && index >= self.chunks() && self.size.span(index).is_some() {
+            self.hashes.resize(index as usize + 1, None);
+        }
         if let Some(slot) = self.hashes.get_mut(index as usize) {
             self.held -= u32::from(slot.is_some());
             self.held += u32::from(hash.is_some());
             *slot = hash;
+        }
+        while open && self.hashes.last().is_some_and(Option::is_none) {
+            self.hashes.pop();
         }
     }
 
@@ -539,14 +691,16 @@ impl ChunkMap {
         (0..self.chunks()).filter(|&i| other.size != self.size || other.get(i).is_none() || other.get(i) != self.get(i)).collect()
     }
 
-    /// The BLAKE3 of the whole file; `None` while a chunk is not held.
+    /// The BLAKE3 of the whole file; `None` while a chunk is not held, and of
+    /// an open file.
     pub fn root(&self) -> Option<Hash> {
+        let FileSize::Known(size) = self.size else { return None };
         let all: Vec<Hash> = self.hashes.iter().copied().collect::<Option<_>>()?;
         Some(match all.as_slice() {
             [] => *blake3::hash(b"").as_bytes(),
             [one] => *one,
             _ => {
-                let (left, right) = halves(&all, self.size);
+                let (left, right) = halves(&all, size);
                 *hazmat::merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
             }
         })
@@ -554,15 +708,15 @@ impl ChunkMap {
 
     /// The answer for `count` chunks from `from`, as this module's
     /// documentation gives it; `None` when they are not all chunks of the file
-    /// or are more than [`MAX_WINDOW`].
+    /// (which an open one may yet have) or are more than [`MAX_WINDOW`].
     pub fn window(&self, from: u32, count: u32) -> Option<Vec<u8>> {
-        window_fits(self.chunks(), from, count).then(|| self.part(from, count))
+        window_fits(self.size.chunks()?, from, count).then(|| self.part(from, count))
     }
 
     fn part(&self, from: u32, count: u32) -> Vec<u8> {
-        let slots = &self.hashes[from as usize..][..count as usize];
-        let mut out = vec![0; slots.len().div_ceil(8)];
-        for (i, hash) in slots.iter().enumerate() {
+        let slots = self.hashes.iter().skip(from as usize).take(count as usize);
+        let mut out = vec![0; count.div_ceil(8) as usize];
+        for (i, hash) in slots.enumerate() {
             if let Some(hash) = hash {
                 out[i / 8] |= 1 << (i % 8);
                 out.extend_from_slice(hash);
@@ -574,7 +728,7 @@ impl ChunkMap {
     /// Take in a peer's [`window`](Self::window) of the same request. A body
     /// that is not exactly one changes nothing.
     pub fn take_window(&mut self, from: u32, count: u32, body: &[u8]) -> Result<(), LinkError> {
-        if !window_fits(self.chunks(), from, count) {
+        if !self.size.chunks().is_some_and(|chunks| window_fits(chunks, from, count)) {
             return Err(LinkError::new(ErrorKind::Protocol, "a window outside the file"));
         }
         self.take_part(from, count, body)
@@ -602,8 +756,12 @@ impl ChunkMap {
     /// and a BLAKE3 of all that, so a torn or damaged file is not taken.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MAP_HEAD + self.hashes.len().div_ceil(8) + self.held as usize * 32 + MAP_SEAL);
-        out.extend_from_slice(MAP_MAGIC);
-        out.extend_from_slice(&self.size.to_be_bytes());
+        let (magic, size) = match self.size {
+            FileSize::Known(size) => (MAP_MAGIC, size),
+            FileSize::Open => (OPEN_MAGIC, u64::from(self.chunks())),
+        };
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&size.to_be_bytes());
         out.extend_from_slice(&self.part(0, self.chunks()));
         let seal = blake3::hash(&out);
         out.extend_from_slice(seal.as_bytes());
@@ -615,12 +773,18 @@ impl ChunkMap {
         let (body, seal) = b.split_last_chunk::<MAP_SEAL>()?;
         let (magic, rest) = body.split_first_chunk::<8>()?;
         let (size, window) = rest.split_first_chunk::<8>()?;
-        if magic != MAP_MAGIC || blake3::hash(body) != *seal {
+        if blake3::hash(body) != *seal {
             return None;
         }
-        let mut map = Self::new(u64::from_be_bytes(*size))?;
-        map.take_part(0, map.chunks(), window).ok()?;
-        Some(map)
+        let size = u64::from_be_bytes(*size);
+        let (mut map, chunks) = match magic {
+            MAP_MAGIC => (Self::new(size)?, chunk_count(size)?),
+            OPEN_MAGIC => (Self::open(), u32::try_from(size).ok().filter(|chunks| Some(*chunks) <= FileSize::Open.chunks())?),
+            _ => return None,
+        };
+        map.take_part(0, chunks, window).ok()?;
+        // That of an open file ends with a chunk it holds.
+        (map.chunks() == chunks).then_some(map)
     }
 }
 
@@ -795,6 +959,84 @@ mod tests {
         assert_eq!(all.missing_from(&ChunkMap::new(5 * CHUNK + 8).unwrap()).len(), 6, "another size holds nothing of this file");
     }
 
+    /// The whole chunks of a file still being written, hashed before its size
+    /// is known, are those of the file it becomes; its last one is not, and a
+    /// file of one chunk has none of them.
+    #[test]
+    fn chunks_sent_before_the_size_is_known_are_the_finished_files() {
+        for size in [1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 3 * CHUNK + 1023, 5 * CHUNK] {
+            let data = bytes(size);
+            let mut open = ChunkMap::open();
+            for (i, chunk) in (0..).zip(data.as_chunks::<{ CHUNK as usize }>().0) {
+                open.set(i, FileSize::Open.hash(i, chunk));
+            }
+            assert_eq!(u64::from(open.held()), size / CHUNK);
+            assert!(!open.whole() && open.root().is_none(), "nothing accepts a file without a size");
+            let whole = map_of(&data);
+            let mut settled = open.clone().stated(FileSize::Known(size)).unwrap();
+            let last = whole.chunks() - 1;
+            let expected: Vec<u32> = match size {
+                ..=CHUNK => vec![0],
+                _ if size.is_multiple_of(CHUNK) => vec![],
+                _ => vec![last],
+            };
+            assert_eq!(whole.missing_from(&settled), expected, "{size} bytes");
+            settled.set(last, whole.get(last));
+            assert_eq!(settled.root(), Some(*blake3::hash(&data).as_bytes()), "{size} bytes");
+            // And back, for a read of the same title again.
+            let expected = if size > CHUNK { open } else { ChunkMap::open() };
+            assert_eq!(whole.stated(FileSize::Open), Some(expected), "{size} bytes");
+        }
+    }
+
+    #[test]
+    fn a_size_settled_below_what_is_held_drops_what_is_past_it() {
+        let mut open = ChunkMap::open();
+        (0..6).for_each(|i| open.set(i, Some([i as u8; 32])));
+        let settled = open.clone().stated(FileSize::Known(3 * CHUNK + 1)).unwrap();
+        assert_eq!((settled.held(), settled.chunks(), settled.get(3)), (3, 4, None));
+        assert_eq!(settled.clone().stated(FileSize::Known(3 * CHUNK + 2)), None, "two sizes are two files");
+        assert_eq!(open.clone().stated(FileSize::Open), Some(open.clone()));
+        assert_eq!(open.stated(FileSize::Known(MAX_CHUNKED_FILE + 1)), None);
+    }
+
+    /// The map of an open file is as long as what it holds, answers for chunks
+    /// it may yet have, and is kept and read back as itself.
+    #[test]
+    fn an_open_map_grows_with_its_chunks_and_reads_back() {
+        let mut map = ChunkMap::open();
+        assert_eq!(map.window(0, 9).unwrap(), [0, 0]);
+        map.set(4, Some([4; 32]));
+        map.set(1, Some([1; 32]));
+        map.set(1 << 18, Some([9; 32]));
+        assert_eq!((map.chunks(), map.held()), (5, 2), "nothing past the largest file");
+        let window = map.window(1, 9).unwrap();
+        assert_eq!(window, [&[0b1001, 0][..], &[1; 32], &[4; 32]].concat());
+        let mut read = ChunkMap::open();
+        read.take_window(1, 9, &window).unwrap();
+        assert_eq!(read, map);
+        assert!(map.window((1 << 18) - 1, 2).is_none() && map.window((1 << 18) - 1, 1).is_some());
+
+        let file = map.encode();
+        assert!(file.len() <= max_map_bytes(5 * CHUNK).unwrap());
+        assert_eq!(ChunkMap::decode(&file), Some(map.clone()));
+        for cut in 0..file.len() {
+            assert_eq!(ChunkMap::decode(&file[..cut]), None);
+        }
+        let sealed = |chunks: u64, window: &[u8]| {
+            let body = [&OPEN_MAGIC[..], &chunks.to_be_bytes(), window].concat();
+            [&body[..], blake3::hash(&body).as_bytes()].concat()
+        };
+        assert_eq!(ChunkMap::decode(&sealed(0, &[])), Some(ChunkMap::open()));
+        assert_eq!(ChunkMap::decode(&sealed(3, &[0])), None, "longer than what it holds");
+        assert_eq!(ChunkMap::decode(&sealed(u64::MAX, &[])), None);
+
+        map.set(4, None);
+        assert_eq!((map.chunks(), map.held()), (2, 1));
+        map.set(1, None);
+        assert_eq!(map, ChunkMap::open());
+    }
+
     #[test]
     fn windows_round_trip_and_refuse_every_other_body() {
         let size = 19 * CHUNK + 1;
@@ -897,12 +1139,15 @@ mod tests {
 
     #[test]
     fn only_a_disc_read_within_its_bounds_is_resumed() {
-        let keep = |keep_secs| Resume { keep_secs, menu_first: false, hold: false };
+        let keep = |keep_secs| Resume { keep_secs, menu_first: false, hold: false, size_later: false };
         let read = files(vec![ReaderKind::MakeMkv], 10);
         assert!(keep(1).valid_for(&read) && keep(MAX_KEEP_SECS).valid_for(&read));
         assert!(!keep(0).valid_for(&read) && !keep(MAX_KEEP_SECS + 1).valid_for(&read));
         assert!(!keep(1).valid_for(&files(vec![ReaderKind::MakeMkv], MAX_CHUNKED_FILE + 1)));
         assert!(keep(1).valid_for(&titles(TitleSource::Playlist { number: 1 }, vec![1], u64::MAX)));
+        // Only a title's size comes later.
+        let later = Resume { size_later: true, ..keep(1) };
+        assert!(later.valid_for(&titles(TitleSource::Playlist { number: 1 }, vec![1], 10)) && !later.valid_for(&read));
         // Only a read of the disc's own files stays with the worker, and then nothing goes
         // ahead of it.
         let held = Resume { hold: true, ..keep(1) };
@@ -925,7 +1170,7 @@ mod tests {
         };
         let id = |spec: &PassSpec| ReadId::of(&[9; 32], spec).unwrap();
         let read = ranges(vec![part(1, 0, 2 * CLIP_UNIT), part(2, 192, 192)]);
-        let keep = Resume { keep_secs: 60, menu_first: false, hold: false };
+        let keep = Resume { keep_secs: 60, menu_first: false, hold: false, size_later: false };
         assert!(resumable(&read) && keep.valid_for(&read) && Resume { hold: true, ..keep }.valid_for(&read));
         assert!(!Resume { menu_first: true, ..keep }.valid_for(&read));
         assert_eq!(id(&read), id(&ranges(vec![part(2, 0, CLIP_UNIT), part(1, CLIP_UNIT, 1), part(1, 1, CLIP_UNIT - 1)])));
