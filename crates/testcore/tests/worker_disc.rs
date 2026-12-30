@@ -667,6 +667,9 @@ impl Bench {
     /// The source with the disc's fingerprint, from a navigation of it.
     async fn fingerprinted(&self) -> DriveSource {
         self.core.push(&job("nav", self.source.clone()), &[]).await.unwrap();
+        // A check-in from before the worker took the job, still on its way
+        // when the listing is in, would say below that the drive is free.
+        self.core.wait_taken(LIMIT, "nav").await.expect("the navigation job is held");
         self.core.push(&pass("nav", None), &[]).await.unwrap();
         let frame = self
             .core
