@@ -2,8 +2,9 @@
 //! links libfreemkv and reports in typed JSON lines
 //! ([`scryer_optical_freemkv::wire`]).
 //!
-//! The library gives each file's result when the copy ends, not as each
-//! file finishes, so the files are taken when the helper ends.
+//! The helper reports a file as soon as it finds it whole, and the rest when
+//! the copy ends. Each whole file is passed on as its line comes; all of
+//! them together are the result when the helper ends done.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -120,7 +121,7 @@ impl ReaderAdapter for FreeMkv {
     }
 
     fn per_file(&self) -> bool {
-        false
+        true
     }
 
     /// The library writes `<name>.partial` and renames it once whole.
@@ -189,6 +190,11 @@ impl Lines {
             Some(Event::Unreadable { path }) => events.send(ReaderEvent::Suspect(path.map_or(Suspect::Writing, Suspect::File))),
             Some(Event::File { .. }) if self.files.len() == MAX_READER_FILES => self.garbled = true,
             Some(Event::File { path, bytes_unreadable, complete }) => {
+                // Nothing is taken on the word of a helper whose output
+                // cannot be read.
+                if complete && !self.garbled {
+                    events.send(ReaderEvent::FileDone { path: path.clone(), bytes_unreadable: Some(bytes_unreadable) });
+                }
                 self.files.push(FileResult { path, complete, bytes_unreadable: Some(bytes_unreadable) });
             }
             Some(Event::End { end, code }) => (self.end, self.code) = (Some(end), code),
@@ -305,6 +311,8 @@ mod tests {
                 ReaderEvent::Preparing,
                 ReaderEvent::Progress { bytes_done: 4_096, bytes_total: 8_192 },
                 ReaderEvent::Progress { bytes_done: 8_192, bytes_total: 8_192 },
+                ReaderEvent::FileDone { path: "BDMV/STREAM/00001.m2ts".into(), bytes_unreadable: Some(0) },
+                ReaderEvent::FileDone { path: "BDMV/STREAM/00002.m2ts".into(), bytes_unreadable: Some(6_144) },
             ]
         );
         assert_eq!(copied.end, PassEnd::PassDone);
@@ -370,6 +378,25 @@ mod tests {
         assert_eq!(copied.end, PassEnd::PassReaderFailed);
         assert_eq!(copied.said.len(), super::super::child::MAX_SAID);
         assert!(copied.said.ends_with("xxx last\n"), "{}", &copied.said[copied.said.len() - 20..]);
+    }
+
+    #[test]
+    fn a_whole_file_is_passed_on_as_its_line_comes() {
+        let (tx, mut rx) = crate::reader::events();
+        let mut lines = Lines::default();
+        let file = |path: &str, complete| Event::File { path: path.into(), bytes_unreadable: 2_048, complete }.line();
+        lines.take(&Event::Progress { done: 1, total: 8_192 }.line(), &tx);
+        while rx.try_recv().is_some() {}
+        lines.take(&file("BDMV/STREAM/00001.m2ts", true), &tx);
+        assert_eq!(rx.try_recv(), Some(ReaderEvent::FileDone { path: "BDMV/STREAM/00001.m2ts".into(), bytes_unreadable: Some(2_048) }));
+        // One that is not whole is only a result.
+        lines.take(&file("BDMV/STREAM/00002.m2ts", false), &tx);
+        assert_eq!(rx.try_recv(), None);
+        assert_eq!(lines.files.iter().map(|f| f.complete).collect::<Vec<_>>(), [true, false]);
+        // Nor is any passed on once the output is garbled.
+        lines.take("not an event", &tx);
+        lines.take(&file("BDMV/STREAM/00003.m2ts", true), &tx);
+        assert_eq!(rx.try_recv(), None);
     }
 
     #[test]

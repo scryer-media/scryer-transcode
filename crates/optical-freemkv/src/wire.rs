@@ -20,9 +20,11 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
-    /// One file's result, after the copy has ended. `path` is the file's
-    /// path within the tree, `/`-separated. A file with unreadable bytes was
-    /// written in full with those ranges zero-filled.
+    /// One file's result, once a file: while the copy goes on for one found
+    /// whole, under the name it keeps, and after the copy has ended for the
+    /// rest. `path` is the file's path within the tree, `/`-separated. A file
+    /// with unreadable bytes was written in full with those ranges
+    /// zero-filled. One reported before the end stands whatever the end is.
     File { path: String, bytes_unreadable: u64, complete: bool },
     /// The last line. `code` is the library's error code when it had one.
     End {
@@ -48,7 +50,7 @@ pub enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum End {
-    /// The copy ran to its end. Its `File` lines say what it is worth.
+    /// The copy ran to its end. The `File` lines say what it is worth.
     Done,
     Cancelled,
     /// The drive could not be opened or used.
