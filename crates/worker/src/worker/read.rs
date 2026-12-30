@@ -93,7 +93,9 @@ struct Copying<'a> {
     unreadable: BTreeMap<u32, Option<u64>>,
     /// Bytes the reader has copied, for its stall bound.
     done: Arc<AtomicU64>,
-    /// Signs of work before the copy started, for the pre-copy bound.
+    /// Signs of work before the copy started, for the pre-copy bound, and
+    /// one for each file event dealt with: the reader is not watched while a
+    /// file goes up, and its quiet is counted from the end of that.
     preparing: Arc<AtomicU64>,
     removed: u64,
     /// Why the reader's end is not done, once known.
@@ -728,9 +730,13 @@ impl Worker {
             tokio::select! {
                 copied = &mut supervised => break copied,
                 Some(event) = received.recv(), if failed.is_none() => {
+                    let file = matches!(event, ReaderEvent::FileDone { .. });
                     if let Err(end) = self.on_event(h, run, event, c, report).await {
                         failed = Some(end);
                         abort.cancel();
+                    }
+                    if file {
+                        c.preparing.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
