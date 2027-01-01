@@ -1,10 +1,19 @@
 name: Fuzz
-description: Runs every fuzz target, sharing one time budget equally between them.
+description: >-
+  Runs every fuzz target, sharing one time budget equally between them. A
+  failing run says only which target failed: the input and the trace are kept
+  as an artifact, encrypted (.github/scripts/run-fuzz.sh).
 
 inputs:
   seconds:
     description: Seconds of fuzzing in all, shared between the targets
     required: true
+  age-recipient:
+    description: >-
+      The age public key a failing input is encrypted to. Without one, as in a
+      pull request from a fork, the input is not kept.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -19,10 +28,17 @@ runs:
       run: cargo +"$NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
     - shell: bash
       run: cargo +"$NIGHTLY" fuzz build -O --target "$FUZZ_TARGET"
+    - name: Install age
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends age
     - name: Run every target for its share of the budget
       shell: bash
       env:
         FUZZ_BUDGET: ${{ inputs.seconds }}
+        FUZZ_AGE_RECIPIENT: ${{ inputs.age-recipient }}
+        FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
       run: |
         set -eu
         targets=$(cargo +"$NIGHTLY" fuzz list)
@@ -32,12 +48,15 @@ runs:
         echo "$count targets, $each seconds each"
         for t in $targets; do
           echo "::group::$t"
-          cargo +"$NIGHTLY" fuzz run -O --target "$FUZZ_TARGET" "$t" -- -max_total_time="$each" -rss_limit_mb=2048
+          .github/scripts/run-fuzz.sh "$t" "fuzz/artifacts/$t" \
+            cargo +"$NIGHTLY" fuzz run -O --target "$FUZZ_TARGET" "$t" -- -max_total_time="$each" -rss_limit_mb=2048
           echo "::endgroup::"
         done
-    - if: failure()
+    - name: Keep the encrypted failure
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: fuzz-artifacts
-        path: fuzz/artifacts
+        name: fuzz-failure
+        path: ${{ runner.temp }}/fuzz-failure
         if-no-files-found: ignore
+        retention-days: 90
