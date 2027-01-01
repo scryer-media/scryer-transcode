@@ -179,3 +179,4 @@ jobs:
       - uses: ./.github/actions/fuzz
         with:
           seconds: 900
+          age-recipient: ${{ secrets.FUZZ_AGE_RECIPIENT }}
